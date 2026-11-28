@@ -2069,9 +2069,14 @@ fn subst_exec_expr(expr: &ExecExpr, params: &HashMap<Ident, ExecExpr>) -> ExecEx
             op: op.clone(),
             args: args.iter().map(|a| subst_exec_expr(a, params)).collect(),
         },
-        ExecExpr::Assert { cond, message } => ExecExpr::Assert {
+        ExecExpr::Assert {
+            cond,
+            message,
+            show_values,
+        } => ExecExpr::Assert {
             cond: Box::new(subst_exec_expr(cond, params)),
             message: message.clone(),
+            show_values: *show_values,
         },
         ExecExpr::CheckPromise { ret_var, promise } => {
             let next = without_shadowed(params, [ret_var.as_str()]);
@@ -2657,9 +2662,14 @@ fn optimize_exec_expr_impl(
                 .map(|a| optimize_exec_expr_impl(a, prog, inlining, stats))
                 .collect(),
         },
-        ExecExpr::Assert { cond, message } => ExecExpr::Assert {
+        ExecExpr::Assert {
+            cond,
+            message,
+            show_values,
+        } => ExecExpr::Assert {
             cond: Box::new(optimize_exec_expr_impl(cond, prog, inlining, stats)),
             message: message.clone(),
+            show_values: *show_values,
         },
         ExecExpr::CheckPromise { ret_var, promise } => ExecExpr::CheckPromise {
             ret_var: ret_var.clone(),

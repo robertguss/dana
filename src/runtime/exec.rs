@@ -174,12 +174,23 @@ struct FakeLocalEndpointState {
     request_bodies: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct FakeWriteTableState {
+    upsert_count: usize,
+    key_col: Option<String>,
+    rows: Vec<(Val, Vec<Val>)>,
+}
+
+type FakeWrittenFileEntry = (String, Vec<u8>, Option<String>);
+
 #[derive(Debug)]
 struct ExecWorld {
     world: World,
     fake_args: Vec<Vec<String>>,
     fake_console_tables: Vec<Vec<TableVal>>,
     fake_binary_files: HashMap<usize, Vec<(String, Vec<u8>)>>,
+    fake_written_files: HashMap<usize, Vec<FakeWrittenFileEntry>>,
+    fake_write_tables: Vec<FakeWriteTableState>,
     written_binary_files: Vec<(String, Vec<u8>)>,
     json_responses: Vec<JsonResponse>,
     fake_https_bodies: HashMap<usize, Vec<String>>,
@@ -219,6 +230,8 @@ impl ExecWorld {
             fake_args: Vec::new(),
             fake_console_tables: Vec::new(),
             fake_binary_files: HashMap::new(),
+            fake_written_files: HashMap::new(),
+            fake_write_tables: Vec::new(),
             written_binary_files: Vec::new(),
             json_responses: Vec::new(),
             fake_https_bodies: HashMap::new(),
@@ -1392,18 +1405,12 @@ impl<'a> Evaluator<'a> {
                     }
                     return self.eval_exec_host(op, &vals);
                 }
-                ExecExpr::Assert { cond, message } => {
-                    return match self.eval_expr(cond, cur_env) {
-                        EvalOut::Ok(Val::Bool(true)) => EvalOut::Ok(Val::Unit),
-                        EvalOut::Ok(Val::Bool(false)) => EvalOut::Stopped(Bug {
-                            kind: BugKind::PromiseViolation,
-                            message: message.clone(),
-                        }),
-                        EvalOut::Ok(_) => {
-                            EvalOut::Failed("`assert` evaluated to non-Bool".to_string())
-                        }
-                        other => other,
-                    };
+                ExecExpr::Assert {
+                    cond,
+                    message,
+                    show_values,
+                } => {
+                    return self.eval_assert_expr(cond, message, *show_values, cur_env);
                 }
                 ExecExpr::CheckPromise { ret_var, promise } => {
                     return self.eval_promise(ret_var, promise, cur_env);
@@ -2701,6 +2708,77 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => EvalOut::Failed("Files.in_memory requires Map(Text, Text|Bytes)".to_string()),
             },
+            ExecHostOp::FakeWriteFiles { root, allows } => {
+                let idx = self.ew.world.fake_files.len();
+                self.ew.world.fake_files.push(FakeFilesState::default());
+                self.ew.fake_binary_files.insert(idx, Vec::new());
+                self.ew.fake_written_files.insert(idx, Vec::new());
+                EvalOut::Ok(Val::CapWriteFiles {
+                    handle: CapHandle::Fake(idx),
+                    root: root.clone(),
+                    allows: allows.clone(),
+                })
+            }
+            ExecHostOp::FakeFilesMakeWriter { root, allows } => match args {
+                [Val::CapReadFiles(CapHandle::Fake(idx))] => {
+                    self.ew.fake_written_files.entry(*idx).or_default();
+                    EvalOut::Ok(Val::CapWriteFiles {
+                        handle: CapHandle::Fake(*idx),
+                        root: root.clone(),
+                        allows: allows.clone(),
+                    })
+                }
+                _ => EvalOut::Failed("read_write requires an in-memory Files handle".to_string()),
+            },
+            ExecHostOp::FakeWriteFilesMap => match args {
+                [
+                    Val::CapWriteFiles {
+                        handle: CapHandle::Fake(idx),
+                        ..
+                    },
+                ] => {
+                    let pairs = self
+                        .ew
+                        .fake_written_files
+                        .get(idx)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|(path, bytes, text_opt)| {
+                                    let rendered = text_opt.clone().unwrap_or_else(|| {
+                                        String::from_utf8_lossy(bytes).into_owned()
+                                    });
+                                    (Val::Text(path.clone()), Val::Text(rendered))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    EvalOut::Ok(Val::Map(pairs))
+                }
+                _ => EvalOut::Failed("written_files requires fake WriteFiles".to_string()),
+            },
+            ExecHostOp::FakeWriteFilesPaths => match args {
+                [
+                    Val::CapWriteFiles {
+                        handle: CapHandle::Fake(idx),
+                        ..
+                    },
+                ] => {
+                    let paths = self
+                        .ew
+                        .fake_written_files
+                        .get(idx)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|(path, _, _)| Val::Text(path.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    EvalOut::Ok(Val::List(paths))
+                }
+                _ => EvalOut::Failed("written_paths requires fake WriteFiles".to_string()),
+            },
             ExecHostOp::FakeDbInMemory { db, table_names } => {
                 let mut tables = Vec::with_capacity(table_names.len());
                 for (tname, val) in table_names.iter().zip(args.iter()) {
@@ -2731,6 +2809,60 @@ impl<'a> Evaluator<'a> {
                     db: db.clone(),
                 })
             }
+            ExecHostOp::FakeWriteTable { db, table } => {
+                let mut rows = Vec::new();
+                if let Some(tv_val) = args.first()
+                    && let Some(tv) = tv_val.to_table_val()
+                {
+                    for row in tv.rows {
+                        let key_cell = row.cells.first().cloned().unwrap_or(Val::Unit);
+                        rows.push((key_cell, row.cells));
+                    }
+                }
+                let idx = self.ew.fake_write_tables.len();
+                self.ew.fake_write_tables.push(FakeWriteTableState {
+                    upsert_count: 0,
+                    key_col: None,
+                    rows,
+                });
+                EvalOut::Ok(Val::CapWriteTable {
+                    handle: CapHandle::Fake(idx),
+                    db: db.clone(),
+                    table_name: table.clone(),
+                })
+            }
+            ExecHostOp::FakeWriteTableUpsertCount => match args {
+                [
+                    Val::CapWriteTable {
+                        handle: CapHandle::Fake(idx),
+                        ..
+                    },
+                ] => {
+                    let cnt = self
+                        .ew
+                        .fake_write_tables
+                        .get(*idx)
+                        .map_or(0, |st| st.upsert_count);
+                    EvalOut::Ok(Val::Int(BigInt::from(cnt as i64)))
+                }
+                _ => EvalOut::Failed("upsert_count requires fake WriteTable".to_string()),
+            },
+            ExecHostOp::FakeWriteTableRowCount => match args {
+                [
+                    Val::CapWriteTable {
+                        handle: CapHandle::Fake(idx),
+                        ..
+                    },
+                ] => {
+                    let cnt = self
+                        .ew
+                        .fake_write_tables
+                        .get(*idx)
+                        .map_or(0, |st| st.rows.len());
+                    EvalOut::Ok(Val::Int(BigInt::from(cnt as i64)))
+                }
+                _ => EvalOut::Failed("row_count requires fake WriteTable".to_string()),
+            },
             ExecHostOp::FakeConsoleLines => match args {
                 [
                     Val::CapConsole {
@@ -3084,7 +3216,10 @@ impl<'a> Evaluator<'a> {
                         dest_row_tags: TagSet::empty(),
                         allows: allows.clone(),
                     };
-                    if let Err(err) = check_cap_against_policy(self.prog.policy.as_ref(), &cap_ty) {
+                    if matches!(handle, CapHandle::Real)
+                        && let Err(err) =
+                            check_cap_against_policy(self.prog.policy.as_ref(), &cap_ty)
+                    {
                         return EvalOut::Stopped(Bug {
                             kind: BugKind::ExportGateDenied,
                             message: err.message,
@@ -3110,6 +3245,68 @@ impl<'a> Evaluator<'a> {
                         .and_then(|l| l.find_db(db))
                         .and_then(|d| d.resolve_table(table_name).ok())
                         .map_or_else(|| table_name.clone(), |t| t.name.clone());
+                    if let CapHandle::Fake(idx) = handle {
+                        if tv.cols.is_empty() {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(
+                                "cannot upsert table with zero columns".to_string(),
+                            ))));
+                        }
+                        let Some(key_idx) = tv.cols.iter().position(|c| c.name == *key_col) else {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "upsert key column `{key_col}` not found in table `{effective_table}`"
+                            )))));
+                        };
+                        let Some(state) = self.ew.fake_write_tables.get_mut(*idx) else {
+                            return EvalOut::Failed("invalid fake WriteTable handle".to_string());
+                        };
+                        if !state.rows.is_empty() && state.key_col.is_none() {
+                            for (stored_k, cells) in &mut state.rows {
+                                if let Some(kc) = cells.get(key_idx) {
+                                    *stored_k = kc.clone();
+                                }
+                            }
+                        }
+                        state.key_col = Some(key_col.clone());
+                        let diff = match crate::db::compute_upsert_diff(
+                            &effective_table,
+                            key_idx,
+                            tv,
+                            |key_val| {
+                                Ok(state
+                                    .rows
+                                    .iter()
+                                    .find(|(ek, _)| val_eq(ek, key_val))
+                                    .map(|(_, c)| c.clone()))
+                            },
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(
+                                    e.to_string(),
+                                ))));
+                            }
+                        };
+                        for row in &tv.rows {
+                            let kv = row.cells[key_idx].clone();
+                            if let Some((_, existing_cells)) =
+                                state.rows.iter_mut().find(|(ek, _)| val_eq(ek, &kv))
+                            {
+                                *existing_cells = row.cells.clone();
+                            } else {
+                                state.rows.push((kv, row.cells.clone()));
+                            }
+                        }
+                        state.upsert_count += 1;
+                        return EvalOut::Ok(Val::ResOk(Box::new(Val::Ctor {
+                            type_name: "__UpsertStats".to_string(),
+                            ctor_name: "__UpsertStats".to_string(),
+                            fields: vec![
+                                Val::Int(BigInt::from(diff.inserted as i64)),
+                                Val::Int(BigInt::from(diff.updated as i64)),
+                                Val::Int(BigInt::from(diff.unchanged as i64)),
+                            ],
+                        })));
+                    }
                     let dry_run = self.ew.dry_run;
                     let upsert_res = if dry_run
                         && let Ok(uri) = self.ew.db_registry.resolve_uri(db)
@@ -3704,6 +3901,137 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn format_assert_val(val: &Val) -> String {
+        let s = match val {
+            Val::Text(t) => format!("{t:?}"),
+            Val::OptNone => "None".to_string(),
+            Val::OptSome(inner) => format!("Some({})", Self::format_assert_val(inner)),
+            _ => format_display_val(val),
+        };
+        let mut chars = s.chars();
+        let prefix: String = chars.by_ref().take(77).collect();
+        if chars.next().is_some() {
+            format!("{prefix}...")
+        } else {
+            s
+        }
+    }
+
+    fn is_assert_cmp_op(op: &ExecPrimOp) -> bool {
+        matches!(
+            op,
+            ExecPrimOp::TableEq
+                | ExecPrimOp::Core(
+                    PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+                )
+        )
+    }
+
+    fn eval_assert_expr(
+        &mut self,
+        cond: &ExecExpr,
+        message: &str,
+        show_values: bool,
+        env: &RTEnv,
+    ) -> EvalOut {
+        if show_values {
+            let cmp = match cond {
+                ExecExpr::Prim { op, args } if args.len() == 2 && Self::is_assert_cmp_op(op) => {
+                    Some((op, &args[0], &args[1], false))
+                }
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::NotBool),
+                    args,
+                } if args.len() == 1 => match &args[0] {
+                    ExecExpr::Prim { op, args: inner }
+                        if inner.len() == 2 && Self::is_assert_cmp_op(op) =>
+                    {
+                        Some((op, &inner[0], &inner[1], true))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((op, lhs, rhs, negate)) = cmp {
+                let lhs_val = match self.eval_expr(lhs, env) {
+                    EvalOut::Ok(v) => v,
+                    other => return other,
+                };
+                let rhs_val = match self.eval_expr(rhs, env) {
+                    EvalOut::Ok(v) => v,
+                    other => return other,
+                };
+                let passed = match self.eval_exec_prim(op, &[lhs_val.clone(), rhs_val.clone()]) {
+                    EvalOut::Ok(Val::Bool(b)) => {
+                        if negate {
+                            !b
+                        } else {
+                            b
+                        }
+                    }
+                    EvalOut::Ok(_) => {
+                        return EvalOut::Failed("assert condition must be Bool".to_string());
+                    }
+                    other => return other,
+                };
+                return if passed {
+                    EvalOut::Ok(Val::Unit)
+                } else {
+                    EvalOut::Stopped(Bug {
+                        kind: BugKind::PromiseViolation,
+                        message: format!(
+                            "{message} (left: {}, right: {})",
+                            Self::format_assert_val(&lhs_val),
+                            Self::format_assert_val(&rhs_val),
+                        ),
+                    })
+                };
+            }
+        }
+        match self.eval_expr(cond, env) {
+            EvalOut::Ok(Val::Bool(true)) => EvalOut::Ok(Val::Unit),
+            EvalOut::Ok(Val::Bool(false)) => EvalOut::Stopped(Bug {
+                kind: BugKind::PromiseViolation,
+                message: message.to_string(),
+            }),
+            EvalOut::Ok(_) => EvalOut::Failed("assert condition must be Bool".to_string()),
+            other => other,
+        }
+    }
+
+    fn record_fake_write_text(&mut self, idx: usize, full_rel: &str, text: String) {
+        if let Some(ff) = self.ew.world.fake_files.get_mut(idx) {
+            if let Some(slot) = ff.files.iter_mut().find(|(p, _)| p == full_rel) {
+                slot.1 = text.clone();
+            } else {
+                ff.files.push((full_rel.to_string(), text.clone()));
+            }
+        }
+        let written = self.ew.fake_written_files.entry(idx).or_default();
+        let entry = (full_rel.to_string(), text.as_bytes().to_vec(), Some(text));
+        if let Some(slot) = written.iter_mut().find(|(p, _, _)| p == full_rel) {
+            *slot = entry;
+        } else {
+            written.push(entry);
+        }
+    }
+
+    fn record_fake_write_bytes(&mut self, idx: usize, full_rel: &str, bytes: Vec<u8>) {
+        let bin_files = self.ew.fake_binary_files.entry(idx).or_default();
+        if let Some(slot) = bin_files.iter_mut().find(|(p, _)| p == full_rel) {
+            slot.1 = bytes.clone();
+        } else {
+            bin_files.push((full_rel.to_string(), bytes.clone()));
+        }
+        let written = self.ew.fake_written_files.entry(idx).or_default();
+        let entry = (full_rel.to_string(), bytes, None);
+        if let Some(slot) = written.iter_mut().find(|(p, _, _)| p == full_rel) {
+            *slot = entry;
+        } else {
+            written.push(entry);
+        }
+    }
+
     fn check_export_gate(
         &self,
         handle: CapHandle,
@@ -3745,6 +4073,9 @@ impl<'a> Evaluator<'a> {
             CapHandle::Fake(idx) => {
                 if let Some(fc) = self.ew.world.fake_consoles.get_mut(idx) {
                     fc.stdout.push(rendered);
+                }
+                if let Some(ft) = self.ew.fake_console_tables.get_mut(idx) {
+                    ft.push(dyn_table_to_table_val(headers, rows));
                 }
             }
         }
@@ -4179,9 +4510,7 @@ impl<'a> Evaluator<'a> {
                     } => format_csv_table_with_options(tv, delimiter, sanitize_formulas),
                     TableWriteFmt::Jsonl => format_jsonl_table(tv),
                 };
-                if let Some(ff) = self.ew.world.fake_files.get_mut(idx) {
-                    ff.files.push((full_rel.to_string(), text));
-                }
+                self.record_fake_write_text(idx, full_rel, text);
                 EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)))
             }
             CapHandle::Real => {
@@ -4255,9 +4584,7 @@ impl<'a> Evaluator<'a> {
                     } => format_csv_vm_table_with_options(vm, delimiter, sanitize_formulas),
                     TableWriteFmt::Jsonl => format_jsonl_vm_table(vm),
                 };
-                if let Some(ff) = self.ew.world.fake_files.get_mut(idx) {
-                    ff.files.push((full_rel.to_string(), text));
-                }
+                self.record_fake_write_text(idx, full_rel, text);
                 EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)))
             }
             CapHandle::Real => {
@@ -4322,9 +4649,7 @@ impl<'a> Evaluator<'a> {
     ) -> EvalOut {
         match handle {
             CapHandle::Fake(idx) => {
-                if let Some(ff) = self.ew.world.fake_files.get_mut(idx) {
-                    ff.files.push((full_rel.to_string(), content));
-                }
+                self.record_fake_write_text(idx, full_rel, content);
                 EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)))
             }
             CapHandle::Real => {
@@ -4403,11 +4728,7 @@ impl<'a> Evaluator<'a> {
     ) -> EvalOut {
         match handle {
             CapHandle::Fake(idx) => {
-                self.ew
-                    .fake_binary_files
-                    .entry(idx)
-                    .or_default()
-                    .push((full_rel.to_string(), bytes));
+                self.record_fake_write_bytes(idx, full_rel, bytes);
                 EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)))
             }
             CapHandle::Real => {
@@ -7563,6 +7884,77 @@ fn make_json_response_val(idx: usize) -> Val {
         type_name: "__JsonResponse".to_string(),
         ctor_name: "__JsonResponse".to_string(),
         fields: vec![Val::Int(BigInt::from(idx))],
+    }
+}
+
+fn infer_dyn_scalar_ty(val: &Val) -> ScalarTy {
+    match val {
+        Val::Bool(_) => ScalarTy::Bool,
+        Val::Int(_) => ScalarTy::Int,
+        Val::Decimal(_) => ScalarTy::Decimal,
+        Val::Float(_) => ScalarTy::Float,
+        Val::Date(_) => ScalarTy::Date,
+        Val::Timestamp(_) => ScalarTy::Timestamp,
+        Val::Duration(_) => ScalarTy::Duration,
+        Val::Bytes(_) => ScalarTy::Bytes,
+        Val::OptSome(inner) => infer_dyn_scalar_ty(inner),
+        _ => ScalarTy::Text,
+    }
+}
+
+fn dyn_table_to_table_val(headers: &[String], rows: &[Vec<Val>]) -> TableVal {
+    let cols = headers
+        .iter()
+        .enumerate()
+        .map(|(ci, name)| {
+            let mut has_opt = false;
+            let mut base_ty: Option<ScalarTy> = None;
+            for row in rows {
+                let Some(cell) = row.get(ci) else {
+                    continue;
+                };
+                match cell {
+                    Val::OptNone => {
+                        has_opt = true;
+                    }
+                    Val::OptSome(inner) => {
+                        has_opt = true;
+                        if base_ty.is_none() {
+                            base_ty = Some(infer_dyn_scalar_ty(inner));
+                        }
+                    }
+                    other => {
+                        if base_ty.is_none() {
+                            base_ty = Some(infer_dyn_scalar_ty(other));
+                        }
+                    }
+                }
+            }
+            let inner_ty = base_ty.unwrap_or(ScalarTy::Text);
+            let ty = if has_opt {
+                ScalarTy::Option(Box::new(inner_ty))
+            } else {
+                inner_ty
+            };
+            ColSpec {
+                name: name.clone(),
+                ty,
+                tags: TagSet::empty(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            }
+        })
+        .collect();
+    let table_rows = rows
+        .iter()
+        .map(|r| TableRow {
+            cells: r.clone(),
+            group_meta: None,
+        })
+        .collect();
+    TableVal {
+        cols,
+        rows: table_rows,
     }
 }
 

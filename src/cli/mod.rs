@@ -2,8 +2,9 @@
 //!
 //! Subcommands:
 //! - `dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>`
-//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] <FILE> [-- ARGS...]`
-//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] <FILE> [-- ARGS...]`
+//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]`
+//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]`
+//! - `dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]`
 //! - `dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]`
 //! - `dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>`
 //! - `dana repl [--policy FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--show-sensitive TAGS] [--eval EXPR]`
@@ -35,8 +36,10 @@ use crate::db::{SqlDialect, open_connection, parse_attach_spec};
 use crate::formats::compress::{AutoEncodeWriter, detect_compression_path, strip_compression_ext};
 use crate::formats::fake::{FakeFormat, write_fake_rows};
 use crate::formats::infer::{InferFormat, default_schema_name_from_path, infer_schema_from_file};
+use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::infer_parquet_schema_from_file;
 use crate::formats::xlsx::infer_xlsx_schema_from_file;
+use crate::kernel::{KernelConfig, run_kernel_blocking};
 use crate::lower::lower_program;
 use crate::oracle::cli::parse_comma_tags;
 use crate::plan::{
@@ -60,12 +63,15 @@ USAGE:
 COMMANDS:
   check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
       Parse, type-check, privacy-check, and verify Dana source file(s) (with offline schema.lock).
-  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] <FILE> [-- ARGS...]
+  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
       Compile and execute a Dana program's `main` function (vectorized columnar VM + SQL pushdown
-      by default; pass `--oracle` for the reference row-by-row engine). `Secret(\"name\")` resolves
-      from uppercase environment variable `NAME` (e.g. `FERPA_SALT=...` for `Secret(\"ferpa_salt\")`).
-  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] <FILE> [-- ARGS...]
+      by default; pass `--oracle` for the reference row-by-row engine or `--json` for structured
+      JSON output). `Secret(\"name\")` resolves from uppercase environment variable `NAME` (e.g.
+      `FERPA_SALT=...` for `Secret(\"ferpa_salt\")`).
+  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
       Execute strictly read-only, printing redacted WriteTable diffs and suppressing disk/DB/network writes.
+  kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
+      Start a reactive, privacy-redacted loopback HTTP/JSON kernel for notebooks and tooling.
   schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]
       Introspect live SQLite/PostgreSQL databases and update schema.lock while preserving sensitivity tags.
   explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -116,6 +122,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "schema-sync" => cmd_schema_sync(rest),
         "explain" => cmd_explain(rest),
         "repl" => cmd_repl(rest),
+        "kernel" => cmd_kernel(rest),
         "vendor" => cmd_vendor(rest),
         "infer-schema" => cmd_infer_schema(rest),
         "fake" => cmd_fake(rest),
@@ -724,6 +731,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut allow_export = TagSet::empty();
     let mut emit_core = false;
+    let mut json_out = false;
     let mut script_path: Option<PathBuf> = None;
     let mut prog_args = Vec::new();
     let mut i = 0;
@@ -819,6 +827,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     }
                 }
                 "--emit-core" if !dry_run => emit_core = true,
+                "--json" => json_out = true,
                 "--attach" => {
                     i += 1;
                     let Some(raw) = args.get(i) else {
@@ -922,11 +931,11 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 "--help" | "-h" if script_path.is_none() => {
                     if dry_run {
                         println!(
-                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] <FILE> [-- ARGS...]"
+                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
                         );
                     } else {
                         println!(
-                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] <FILE> [-- ARGS...]"
+                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]"
                         );
                     }
                     return 0;
@@ -947,48 +956,45 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         return 2;
     };
 
+    let emit_diag_err = |diags: &[Diagnostic], sm: &SourceMap| -> i32 {
+        if json_out {
+            let diag_json = render_diagnostics_json(diags, sm);
+            println!(
+                "{{\"ok\":false,\"exit_code\":1,\"stdout\":[],\"stderr\":[],\"diagnostics\":{diag_json}}}"
+            );
+        } else {
+            for d in diags {
+                eprint!("{}", render_diagnostic(d, sm));
+            }
+        }
+        1
+    };
+
     let mut sm = SourceMap::new();
     let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
         Ok(p) => p,
-        Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
-            return 1;
-        }
+        Err(d) => return emit_diag_err(&[d], &sm),
     };
     let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
         Ok(l) => l,
-        Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
-            return 1;
-        }
+        Err(d) => return emit_diag_err(&[d], &sm),
     };
     let resolved = match resolve_path(&path, policy, &mut sm) {
         Ok(r) => r,
-        Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
-            }
-            return 1;
-        }
+        Err(ds) => return emit_diag_err(&ds, &sm),
     };
     let checked = match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
         Ok(c) => c,
-        Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
-            }
-            return 1;
-        }
+        Err(ds) => return emit_diag_err(&ds, &sm),
     };
-    for w in &checked.warnings {
-        eprint!("{}", render_diagnostic(w, &sm));
+    if !json_out {
+        for w in &checked.warnings {
+            eprint!("{}", render_diagnostic(w, &sm));
+        }
     }
     let lowered = match lower_program(checked) {
         Ok(l) => l,
-        Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
-            return 1;
-        }
+        Err(d) => return emit_diag_err(&[d], &sm),
     };
 
     if emit_core {
@@ -1026,6 +1032,9 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     } else {
         run_exec_program_vm(&lowered.exec, &cfg, &VmConfig::default())
     };
+    if json_out {
+        return emit_run_result_json(&res);
+    }
     match res {
         RunResult::Ok {
             exit_code,
@@ -1066,6 +1075,66 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 eprintln!("{line}");
             }
             eprintln!("dana runtime error: {message}");
+            1
+        }
+    }
+}
+
+fn emit_run_result_json(res: &RunResult) -> i32 {
+    let str_arr = |lines: &[String]| -> JsonValue {
+        JsonValue::Array(lines.iter().cloned().map(JsonValue::Str).collect())
+    };
+    match res {
+        RunResult::Ok {
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            let code = i32::try_from(*exit_code).unwrap_or(1);
+            let obj = JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(code == 0)),
+                ("exit_code".to_string(), JsonValue::Number(code.to_string())),
+                ("stdout".to_string(), str_arr(stdout)),
+                ("stderr".to_string(), str_arr(stderr)),
+            ]);
+            println!("{}", to_json_compact(&obj));
+            code
+        }
+        RunResult::Stopped {
+            bug,
+            stdout,
+            stderr,
+        } => {
+            let bug_obj = JsonValue::Object(vec![
+                (
+                    "kind".to_string(),
+                    JsonValue::Str(format!("{:?}", bug.kind)),
+                ),
+                ("message".to_string(), JsonValue::Str(bug.message.clone())),
+            ]);
+            let obj = JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(false)),
+                ("exit_code".to_string(), JsonValue::Number("1".to_string())),
+                ("stdout".to_string(), str_arr(stdout)),
+                ("stderr".to_string(), str_arr(stderr)),
+                ("bug".to_string(), bug_obj),
+            ]);
+            println!("{}", to_json_compact(&obj));
+            1
+        }
+        RunResult::Failed {
+            message,
+            stdout,
+            stderr,
+        } => {
+            let obj = JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(false)),
+                ("exit_code".to_string(), JsonValue::Number("1".to_string())),
+                ("stdout".to_string(), str_arr(stdout)),
+                ("stderr".to_string(), str_arr(stderr)),
+                ("error".to_string(), JsonValue::Str(message.clone())),
+            ]);
+            println!("{}", to_json_compact(&obj));
             1
         }
     }
@@ -2053,6 +2122,200 @@ fn cmd_repl(args: &[String]) -> i32 {
         let interactive = io::stdin().is_terminal();
         run_repl_stdio(&mut session, interactive)
     }
+}
+
+fn cmd_kernel(args: &[String]) -> i32 {
+    let mut cfg = KernelConfig::default();
+    let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--host=") {
+            cfg.host = v.to_string();
+        } else if let Some(v) = arg.strip_prefix("--port=") {
+            let Ok(p) = v.parse::<u16>() else {
+                eprintln!("dana kernel: invalid `--port={v}`");
+                return 2;
+            };
+            cfg.port = p;
+        } else if let Some(v) = arg.strip_prefix("--token=") {
+            cfg.token = v.to_string();
+        } else if let Some(v) = arg.strip_prefix("--ready-file=") {
+            cfg.ready_file = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--work-dir=") {
+            cfg.work_dir = PathBuf::from(v);
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--db=") {
+            match parse_db_binding(v) {
+                Ok(pair) => cfg.db_bindings.push(pair),
+                Err(e) => {
+                    eprintln!("dana kernel: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--attach=") {
+            match parse_attach_spec(v) {
+                Ok(spec) => cfg.sqlite_attachments.push(spec),
+                Err(e) => {
+                    eprintln!("dana kernel: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--show-sensitive=") {
+            match parse_comma_tags(v) {
+                Ok(tags) => cfg.show_sensitive = cfg.show_sensitive.union(&tags),
+                Err(e) => {
+                    eprintln!("dana kernel: invalid `--show-sensitive`: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            match arg {
+                "--host" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--host` requires a value");
+                        return 2;
+                    };
+                    cfg.host = v.clone();
+                }
+                "--port" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--port` requires a port number");
+                        return 2;
+                    };
+                    let Ok(p) = v.parse::<u16>() else {
+                        eprintln!("dana kernel: invalid `--port {v}`");
+                        return 2;
+                    };
+                    cfg.port = p;
+                }
+                "--token" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--token` requires a value");
+                        return 2;
+                    };
+                    cfg.token = v.clone();
+                }
+                "--ready-file" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--ready-file` requires a path");
+                        return 2;
+                    };
+                    cfg.ready_file = Some(PathBuf::from(v));
+                }
+                "--work-dir" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--work-dir` requires a directory path");
+                        return 2;
+                    };
+                    cfg.work_dir = PathBuf::from(v);
+                }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--policy` requires a file path");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--schema-lock` requires a file path");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(v));
+                }
+                "--db" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--db` requires `Name=URI`");
+                        return 2;
+                    };
+                    match parse_db_binding(v) {
+                        Ok(pair) => cfg.db_bindings.push(pair),
+                        Err(e) => {
+                            eprintln!("dana kernel: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--attach" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--attach` requires `[DB:]schema=PATH`");
+                        return 2;
+                    };
+                    match parse_attach_spec(v) {
+                        Ok(spec) => cfg.sqlite_attachments.push(spec),
+                        Err(e) => {
+                            eprintln!("dana kernel: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--show-sensitive" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana kernel: `--show-sensitive` requires comma-separated tags");
+                        return 2;
+                    };
+                    match parse_comma_tags(v) {
+                        Ok(tags) => cfg.show_sensitive = cfg.show_sensitive.union(&tags),
+                        Err(e) => {
+                            eprintln!("dana kernel: invalid `--show-sensitive`: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]"
+                    );
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana kernel: unknown flag `{flag}`");
+                    return 2;
+                }
+                other => {
+                    eprintln!("dana kernel: unexpected argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut sm = SourceMap::new();
+    cfg.policy =
+        match load_policy_from_dir_or_ancestors(&cfg.work_dir, policy_path.as_deref(), &mut sm) {
+            Ok(p) => p,
+            Err(d) => {
+                eprint!("{}", render_diagnostic(&d, &sm));
+                return 1;
+            }
+        };
+    cfg.schema_lock =
+        match load_schema_lock_for(&cfg.work_dir.join("notebook.dana"), lock_path.as_deref()) {
+            Ok(l) => l,
+            Err(d) => {
+                eprint!("{}", render_diagnostic(&d, &sm));
+                return 1;
+            }
+        };
+
+    run_kernel_blocking(cfg)
 }
 
 fn cmd_infer_schema(args: &[String]) -> i32 {

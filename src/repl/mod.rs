@@ -2133,15 +2133,18 @@ fn format_dyn_table(headers: &[String], rows: &[Vec<Val>], redact_marker: Option
 // Internal Helpers (`untyped` AST scanning, explain helpers, schema rendering)
 // ===========================================================================
 
-struct UntypedCallSite {
-    start: usize,
-    end: usize,
-    method: String,
-    path: String,
-    sheet: Option<String>,
+pub(crate) struct UntypedCallSite {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) sheet: Option<String>,
 }
 
-fn collect_untyped_calls_stmt(st: &Stmt, out: &mut Vec<UntypedCallSite>) -> Result<(), String> {
+pub(crate) fn collect_untyped_calls_stmt(
+    st: &Stmt,
+    out: &mut Vec<UntypedCallSite>,
+) -> Result<(), String> {
     walk_stmt_exprs(st, &mut |expr| {
         if let ExprKind::Call { callee, args } = &expr.kind
             && let ExprKind::Field { receiver, member } = &callee.kind
@@ -2187,7 +2190,7 @@ fn collect_untyped_calls_stmt(st: &Stmt, out: &mut Vec<UntypedCallSite>) -> Resu
     })
 }
 
-fn walk_stmt_exprs<F: FnMut(&Expr) -> Result<bool, String>>(
+pub(crate) fn walk_stmt_exprs<F: FnMut(&Expr) -> Result<bool, String>>(
     st: &Stmt,
     visit: &mut F,
 ) -> Result<(), String> {
@@ -2369,7 +2372,7 @@ fn walk_expr_tree<F: FnMut(&Expr) -> Result<bool, String>>(
     }
 }
 
-fn locked_table_to_schema_name(raw: &str) -> String {
+pub(crate) fn locked_table_to_schema_name(raw: &str) -> String {
     let is_valid_cap = !raw.is_empty()
         && raw.as_bytes()[0].is_ascii_uppercase()
         && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -2436,7 +2439,7 @@ fn scalar_ty_contains_data(ty: &ScalarTy) -> bool {
     }
 }
 
-fn incompatible_locked_table_reason(tbl: &LockedTable) -> Option<String> {
+pub(crate) fn incompatible_locked_table_reason(tbl: &LockedTable) -> Option<String> {
     if tbl.cols.is_empty() {
         return Some("table has zero columns".to_string());
     }
@@ -2457,7 +2460,10 @@ fn incompatible_locked_table_reason(tbl: &LockedTable) -> Option<String> {
     None
 }
 
-fn render_locked_table_schema(schema_name: &str, tbl: &LockedTable) -> (String, Vec<String>) {
+pub(crate) fn render_locked_table_schema(
+    schema_name: &str,
+    tbl: &LockedTable,
+) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut custom_tags = Vec::new();
     let _ = writeln!(out, "schema {schema_name}");
@@ -2484,7 +2490,7 @@ fn render_locked_table_schema(schema_name: &str, tbl: &LockedTable) -> (String, 
     (out, custom_tags)
 }
 
-fn escape_dana_str(s: &str) -> String {
+pub(crate) fn escape_dana_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -2499,7 +2505,7 @@ fn escape_dana_str(s: &str) -> String {
     out
 }
 
-fn collect_lhs_bound_names(lhs: &Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_lhs_bound_names(lhs: &Expr, out: &mut Vec<String>) {
     match &lhs.kind {
         ExprKind::Ident(n) => out.push(n.clone()),
         ExprKind::Tuple(elems) => {
@@ -2511,7 +2517,7 @@ fn collect_lhs_bound_names(lhs: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn render_untyped_public_schema(schema_name: &str, inferred: &InferredSchema) -> String {
+pub(crate) fn render_untyped_public_schema(schema_name: &str, inferred: &InferredSchema) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "schema {schema_name}");
     for c in &inferred.cols {
@@ -2522,7 +2528,7 @@ fn render_untyped_public_schema(schema_name: &str, inferred: &InferredSchema) ->
     out
 }
 
-fn render_table_ty_as_schema(schema_name: &str, tt: &TableTy) -> String {
+pub(crate) fn render_table_ty_as_schema(schema_name: &str, tt: &TableTy) -> String {
     let mut out = String::new();
     if tt.row_tags.is_empty() {
         let _ = writeln!(out, "schema {schema_name}");
@@ -2550,7 +2556,7 @@ fn render_table_ty_as_schema(schema_name: &str, tt: &TableTy) -> String {
     out
 }
 
-fn collect_let_plans_and_scope<'a>(
+pub(crate) fn collect_let_plans_and_scope<'a>(
     mut expr: &'a ExecExpr,
     local_plans: &mut HashMap<String, ExecPlan>,
     var_tags: &mut HashMap<Ident, TagSet>,
@@ -2587,7 +2593,7 @@ fn collect_let_plans_and_scope<'a>(
     }
 }
 
-fn collect_plans_in_expr<'a>(expr: &'a ExecExpr, out: &mut Vec<&'a ExecPlan>) {
+pub(crate) fn collect_plans_in_expr<'a>(expr: &'a ExecExpr, out: &mut Vec<&'a ExecPlan>) {
     match expr {
         ExecExpr::Rel(plan) => out.push(plan),
         ExecExpr::LetE { bound, body, .. }
@@ -2661,7 +2667,10 @@ fn collect_plans_in_expr<'a>(expr: &'a ExecExpr, out: &mut Vec<&'a ExecPlan>) {
     }
 }
 
-fn apply_span_replacements(src: &str, replacements: &[(usize, usize, String)]) -> String {
+pub(crate) fn apply_span_replacements(
+    src: &str,
+    replacements: &[(usize, usize, String)],
+) -> String {
     let mut sorted = replacements.to_vec();
     sorted.sort_by_key(|(s, _, _)| *s);
     let mut out = String::with_capacity(src.len());
@@ -2678,14 +2687,14 @@ fn apply_span_replacements(src: &str, replacements: &[(usize, usize, String)]) -
     out
 }
 
-fn is_comment_only(s: &str) -> bool {
+pub(crate) fn is_comment_only(s: &str) -> bool {
     s.lines().all(|l| {
         let t = l.trim();
         t.is_empty() || t.starts_with('#')
     })
 }
 
-fn is_valid_lower_ident(s: &str) -> bool {
+pub(crate) fn is_valid_lower_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;

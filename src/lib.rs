@@ -31,6 +31,8 @@ pub mod ffi;
 #[forbid(unsafe_code)]
 pub mod formats;
 #[forbid(unsafe_code)]
+pub mod kernel;
+#[forbid(unsafe_code)]
 pub mod lower;
 #[forbid(unsafe_code)]
 pub mod net;

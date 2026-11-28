@@ -1067,14 +1067,22 @@ keyword) and runtime-checked `promise ...` postconditions (`promise unique(.a, .
 `promise all(row_pred)`, `promise sum(.x) == input.sum(.y)`, `promise . >= 0.00`). Top-level
 `test "description" ... end` blocks use `assert cond`.
 
+When a public `assert` fails (such as `assert a == b` on non-sensitive values), the runtime stop
+diagnostic reports the source line number, expression snippet, and `(left: ..., right: ...)` values.
+Comparisons involving sensitive (`[pii]`, `[ferpa]`, etc.) values omit `left`/`right` values while
+still reporting line number and snippet.
+
 **In-memory test fakes** are strictly scoped to `test` and `examples` blocks (using them in
 production code is a compile error):
 
 | Fake Constructor | Returns | Inspection Helpers |
 | --- | --- | --- |
 | `Files.in_memory({"a.csv": "..."}).read_only` | `ReadFiles` | Serves in-memory CSV/TSV/JSONL fixtures |
+| `Files.in_memory({"a.csv": "..."}).read_write("out/", allows: [pii])` | `WriteFiles` | Shared fixture + write sink (`allows:` optional); `.written_files : Map(Text, Text)`, `.written_paths : List(Text)` |
+| `Files.fake_writer("out/", allows: [pii])` | `WriteFiles` | In-memory write sink (`allows:` optional); `.written_files : Map(Text, Text)`, `.written_paths : List(Text)` |
 | `DB.in_memory(DbName, {Schema1: tbl1, ...})` | `ReadDB(DbName)` | Serves typed in-memory tables |
-| `Console.fake()` | `Console` | `.printed_lines : List(Text)`, `.printed_errors : List(Text)`, `.printed_tables : List(Table)` |
+| `DB.fake_write_table(DbName, "tbl", initial: tbl, allows: [pii])` | `WriteTable(DbName, "tbl")` | In-memory upsert sink (`initial:`, `allows:` optional); `.upsert_count : Int`, `.row_count : Int` |
+| `Console.fake()` | `Console` | `.printed_lines : List(Text)`, `.printed_errors : List(Text)`, `.printed_tables : List(Table)` (captures both `Table` and `crosstab`/`pivot` `DynamicTable`) |
 | `Https.fake("host", responses: {"https://host/...": "{...}"}, allows: [pii])` | `HttpsAllow` | Stubbed JSON responses (`allows:` optional); `.requests : List(Text)` & `.request_bodies : List(Text)` |
 | `LocalHttp.fake(Name \| "127.0.0.1:8091", responses: {"GET /p": "{...}"}, allows: [pii])` | `LocalHttpAllow` | Stubbed local HTTP JSON (`allows:` optional); `.requests : List(Text)` & `.request_bodies : List(Text)` |
 | `LocalSocket.fake(Name \| "/run/mo.sock", responses: {"POST /p": "{...}"}, allows: [pii])` | `LocalSocketAllow` | Stubbed local UDS JSON (`allows:` optional); `.requests : List(Text)` & `.request_bodies : List(Text)` |
@@ -1175,8 +1183,9 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 
 ```sh
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
-dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] <FILE> [-- ARGS...]
-dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] <FILE> [-- ARGS...]
+dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
 dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
 dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]
@@ -1188,6 +1197,13 @@ dana fake <FILE.dana> [--schema Name] [--rows N] [--seed S] [--format csv|tsv|js
 dana guide [SECTION]
 dana --version | -V
 ```
+
+**Canonical `dana format` & `Decimal` formatting rules:**
+- `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
+  around operators/annotations (`fn f(x: Int) : Int`), and aligned `|>` multi-line pipelines.
+  Run `dana format --check` cleanly before CI checks.
+- Fixed-point `Decimal` values preserve canonical scale (`12.50` renders as `"12.50"`, `.round(2)`
+  renders with 2 decimal digits) inside `"#{...}"` string interpolation as well as `Console.print`.
 
 ---
 

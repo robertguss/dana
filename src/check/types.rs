@@ -859,6 +859,50 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn extract_fake_allows_list(&mut self, args: &[CallArg]) -> TagSet {
+        let mut allows = TagSet::empty();
+        if let Some(Expr {
+            kind: ExprKind::List(items),
+            ..
+        }) = named_expr_arg(args, "allows")
+        {
+            let mut tags = Vec::new();
+            for item in items {
+                if let ExprKind::Ident(t) = &item.kind {
+                    tags.push(t.clone());
+                }
+            }
+            allows = TagSet::of_list(tags);
+        }
+        allows
+    }
+
+    fn format_assert_message(&self, prefix: &str, span: Span) -> String {
+        let lc = self.sm.line_col(span.file, span.start);
+        let snippet = self
+            .sm
+            .file(span.file)
+            .and_then(|sf| sf.source.get(span.start as usize..span.end as usize))
+            .map(|raw| {
+                let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if collapsed.chars().count() > 96 {
+                    let mut trunc: String = collapsed.chars().take(93).collect();
+                    trunc.push_str("...");
+                    trunc
+                } else {
+                    collapsed
+                }
+            })
+            .unwrap_or_default();
+        if lc.line == 0 {
+            prefix.to_string()
+        } else if snippet.is_empty() {
+            format!("{prefix} at line {}", lc.line)
+        } else {
+            format!("{prefix} at line {}: {snippet}", lc.line)
+        }
+    }
+
     fn extract_fake_net_args(
         &mut self,
         args: &[CallArg],
@@ -877,20 +921,7 @@ impl<'a> Checker<'a> {
         } else {
             ExecExpr::Lit(Literal::Unit)
         };
-        let mut allows = TagSet::empty();
-        if let Some(Expr {
-            kind: ExprKind::List(items),
-            ..
-        }) = named_expr_arg(args, "allows")
-        {
-            let mut tags = Vec::new();
-            for item in items {
-                if let ExprKind::Ident(t) = &item.kind {
-                    tags.push(t.clone());
-                }
-            }
-            allows = TagSet::of_list(tags);
-        }
+        let allows = self.extract_fake_allows_list(args);
         (resp_ex, allows)
     }
 
@@ -2053,11 +2084,14 @@ impl<'a> Checker<'a> {
                             .with_span(cond.span),
                         );
                     }
+                    let assert_msg = self.format_assert_message("assertion failed", cond.span);
+                    let show_values = clty.tags.is_empty() && cur_pc.is_empty();
                     steps.push(BlockStep::Effect(
                         LTy::new(Ty::Unit, cur_pc.clone()),
                         ExecExpr::Assert {
                             cond: Box::new(cex),
-                            message: "assertion failed".to_string(),
+                            message: assert_msg,
+                            show_values,
                         },
                     ));
                 }
@@ -2245,11 +2279,17 @@ impl<'a> Checker<'a> {
                     );
                     lty.tags = lty.tags.union(&cur_pc);
                     if assert_bare_bool_exprs && lty.ty == Ty::Bool {
+                        let assert_msg = self.format_assert_message(
+                            &format!("example assertion failed in `{spec_name}`"),
+                            e.span,
+                        );
+                        let show_values = lty.tags.is_empty() && cur_pc.is_empty();
                         steps.push(BlockStep::Effect(
                             LTy::new(Ty::Unit, cur_pc.clone()),
                             ExecExpr::Assert {
                                 cond: Box::new(ex),
-                                message: format!("example assertion failed in `{spec_name}`"),
+                                message: assert_msg,
+                                show_values,
                             },
                         ));
                     } else if want_val {
@@ -8277,6 +8317,49 @@ impl<'a> Checker<'a> {
                     LTy::public(Ty::List(Box::new(LTy::public(Ty::Text)))),
                 );
             }
+            (Ty::WriteFiles { .. }, "written_files") => {
+                self.require_spec_scope(scope, span, "`WriteFiles.written_files`");
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteFilesMap,
+                        args: vec![rex],
+                    },
+                    LTy::public(Ty::Map {
+                        key: Box::new(LTy::public(Ty::Text)),
+                        val: Box::new(LTy::public(Ty::Text)),
+                    }),
+                );
+            }
+            (Ty::WriteFiles { .. }, "written_paths") => {
+                self.require_spec_scope(scope, span, "`WriteFiles.written_paths`");
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteFilesPaths,
+                        args: vec![rex],
+                    },
+                    LTy::public(Ty::List(Box::new(LTy::public(Ty::Text)))),
+                );
+            }
+            (Ty::WriteTable { .. }, "upsert_count") => {
+                self.require_spec_scope(scope, span, "`WriteTable.upsert_count`");
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteTableUpsertCount,
+                        args: vec![rex],
+                    },
+                    LTy::public(Ty::Int),
+                );
+            }
+            (Ty::WriteTable { .. }, "row_count") => {
+                self.require_spec_scope(scope, span, "`WriteTable.row_count`");
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteTableRowCount,
+                        args: vec![rex],
+                    },
+                    LTy::public(Ty::Int),
+                );
+            }
             (Ty::LinearModel, "slope" | "intercept" | "r_squared") => {
                 let idx = match member.name.as_str() {
                     "slope" => 0,
@@ -8897,6 +8980,36 @@ impl<'a> Checker<'a> {
                     LTy::public(Ty::Data(TY_IN_MEMORY_FILES.to_string())),
                 )
             }
+            ("Files", "fake_writer") => {
+                self.require_spec_scope(scope, span, "`Files.fake_writer(...)`");
+                let root = match args.first() {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::Text { value, .. },
+                        ..
+                    })) => value.clone(),
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::CapabilityError,
+                                "`Files.fake_writer` requires a directory prefix string literal",
+                            )
+                            .with_span(span),
+                        );
+                        String::new()
+                    }
+                };
+                let allows = self.extract_fake_allows_list(args);
+                (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteFiles {
+                            root: root.clone(),
+                            allows: allows.clone(),
+                        },
+                        args: Vec::new(),
+                    },
+                    LTy::public(Ty::WriteFiles { root, allows }),
+                )
+            }
             ("Console", "fake") => {
                 self.require_spec_scope(scope, span, "`Console.fake()`");
                 (
@@ -9087,6 +9200,80 @@ impl<'a> Checker<'a> {
                         args: tbl_args,
                     },
                     LTy::public(Ty::ReadDB(db)),
+                )
+            }
+            ("DB", "fake_write_table") => {
+                self.require_spec_scope(scope, span, "`DB.fake_write_table(...)`");
+                let db = match args.first() {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::CapName(s),
+                        ..
+                    })) => s.clone(),
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::CapabilityError,
+                                "`DB.fake_write_table` requires a capitalized database name as first argument",
+                            )
+                            .with_span(span),
+                        );
+                        "InMemory".to_string()
+                    }
+                };
+                let table_name = match args.get(1) {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::Text { value, .. },
+                        ..
+                    })) => value.clone(),
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::CapabilityError,
+                                "`DB.fake_write_table` requires a table name string literal as second argument",
+                            )
+                            .with_span(span),
+                        );
+                        String::new()
+                    }
+                };
+                let allows = self.extract_fake_allows_list(args);
+                let mut op_args = Vec::new();
+                if let Some(init_e) = named_expr_arg(args, "initial") {
+                    let (iex, ilty) = self.check_expr(init_e, env, None, pc, scope, ret_ctx);
+                    if !matches!(ilty.ty, Ty::Table(_)) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`DB.fake_write_table(initial: ...)` expects a `Table`",
+                            )
+                            .with_span(init_e.span),
+                        );
+                    }
+                    op_args.push(iex);
+                }
+                let mut resolved_table = table_name;
+                let mut dest_cols = Vec::new();
+                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(&db))
+                    && let Ok(tbl) = locked_db.resolve_table(&resolved_table)
+                {
+                    resolved_table = tbl.name.clone();
+                    dest_cols = tbl.cols.iter().map(LockedCol::to_col_spec).collect();
+                }
+                (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeWriteTable {
+                            db: db.clone(),
+                            table: resolved_table.clone(),
+                        },
+                        args: op_args,
+                    },
+                    LTy::public(Ty::WriteTable {
+                        db,
+                        table_name: resolved_table,
+                        dest_cols,
+                        dest_row_tags: TagSet::empty(),
+                        allows,
+                    }),
                 )
             }
             ("Stats", "corr") => {
@@ -10776,6 +10963,36 @@ impl<'a> Checker<'a> {
                         args: vec![rex, fex],
                     },
                     LTy::public(Ty::Int),
+                );
+            }
+            (Ty::Data(dname), "read_write") if dname == TY_IN_MEMORY_FILES => {
+                self.require_spec_scope(scope, span, "`files.read_write(...)`");
+                let root = match args.first() {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::Text { value, .. },
+                        ..
+                    })) => value.clone(),
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::CapabilityError,
+                                "`read_write` requires a directory prefix string literal",
+                            )
+                            .with_span(span),
+                        );
+                        String::new()
+                    }
+                };
+                let allows = self.extract_fake_allows_list(args);
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeFilesMakeWriter {
+                            root: root.clone(),
+                            allows: allows.clone(),
+                        },
+                        args: vec![rex],
+                    },
+                    LTy::public(Ty::WriteFiles { root, allows }),
                 );
             }
             (Ty::Data(dname), "has?") if dname == TY_JSON_RESPONSE => {

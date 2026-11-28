@@ -187,11 +187,32 @@ pub enum ExecHostOp {
     ArgsFirst,
     /// `Files.in_memory(map)` -> fake `ReadFiles` seeded with inline file contents.
     FakeFilesInMemory,
+    /// `Files.fake_writer("prefix/", allows: [...])` -> fake `WriteFiles`.
+    FakeWriteFiles {
+        root: String,
+        allows: TagSet,
+    },
+    /// `mem_files.read_write("prefix/", allows: [...])` -> fake `WriteFiles` sharing in-memory store.
+    FakeFilesMakeWriter {
+        root: String,
+        allows: TagSet,
+    },
+    /// `out.written_files` / `out.written_paths` (fake `WriteFiles` inspection).
+    FakeWriteFilesMap,
+    FakeWriteFilesPaths,
     /// `DB.in_memory(db, map)` -> fake `ReadDB` seeded with inline tables.
     FakeDbInMemory {
         db: Ident,
         table_names: Vec<Ident>,
     },
+    /// `DB.fake_write_table(db, "table", ...)` -> fake `WriteTable`.
+    FakeWriteTable {
+        db: Ident,
+        table: Ident,
+    },
+    /// `w.upsert_count` / `w.row_count` (fake `WriteTable` inspection).
+    FakeWriteTableUpsertCount,
+    FakeWriteTableRowCount,
     /// `console.printed_lines` / `printed_errors` / `printed_tables` (fake Console inspection).
     FakeConsoleLines,
     FakeConsoleErrors,
@@ -621,6 +642,7 @@ pub enum ExecExpr {
     Assert {
         cond: Box<ExecExpr>,
         message: String,
+        show_values: bool,
     },
     /// Evaluate `promise` predicate against table or return value.
     CheckPromise {
@@ -724,7 +746,7 @@ enum CloneBuildExpr<'a> {
     Prim(&'a ExecPrimOp, usize),
     Rel,
     Host(&'a ExecHostOp, usize),
-    Assert(&'a str),
+    Assert(&'a str, bool),
     CheckPromiseAll(&'a Ident),
     CheckPromiseBool(&'a Ident),
     Stop(BugKind, &'a TagSet, bool),
@@ -1468,8 +1490,15 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         tasks.push(ExecCloneTask::Expr(a));
                     }
                 }
-                ExecExpr::Assert { cond, message } => {
-                    tasks.push(ExecCloneTask::BuildExpr(CloneBuildExpr::Assert(message)));
+                ExecExpr::Assert {
+                    cond,
+                    message,
+                    show_values,
+                } => {
+                    tasks.push(ExecCloneTask::BuildExpr(CloneBuildExpr::Assert(
+                        message,
+                        *show_values,
+                    )));
                     tasks.push(ExecCloneTask::Expr(cond));
                 }
                 ExecExpr::CheckPromise { ret_var, promise } => match promise {
@@ -1651,11 +1680,12 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         args,
                     });
                 }
-                CloneBuildExpr::Assert(msg) => {
+                CloneBuildExpr::Assert(msg, show_values) => {
                     if let Some(cond) = exprs.pop() {
                         exprs.push(ExecExpr::Assert {
                             cond: Box::new(cond),
                             message: msg.to_string(),
+                            show_values,
                         });
                     }
                 }
