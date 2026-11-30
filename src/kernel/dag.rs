@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::base::{FileId, SourceMap, render_diagnostic};
@@ -17,6 +18,7 @@ use crate::core::syntax::{
     AggKind, BUILT_IN_TAGS, ColSpec, Float64, Ident, LTy, LocalHttpTarget, Policy, ScalarTy,
     TableTy, TagSet, Ty,
 };
+use crate::db::postgres::PostgresDriver;
 use crate::db::schema_lock::{
     LockedCol, LockedTable, SCHEMA_LOCK_VERSION, SchemaLock, SchemaLockFile, merge_schema_lock,
 };
@@ -24,8 +26,8 @@ use crate::db::{DbUri, SqlDialect, open_connection, parse_attach_spec};
 use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteValueType, StepResult};
 use crate::formats::compress::strip_compression_ext;
 use crate::formats::infer::{
-    InferFormat, InferredSchema, InferredTy, default_schema_name_from_path, infer_schema_from_file,
-    looks_like_pii_column, read_csv_file_untyped, read_jsonl_file_untyped,
+    InferFormat, InferredSchema, InferredTy, classify_text_cell, default_schema_name_from_path,
+    infer_schema_from_file, looks_like_pii_column, read_csv_file_untyped, read_jsonl_file_untyped,
 };
 use crate::formats::json::JsonValue;
 use crate::formats::parquet::{infer_parquet_schema_from_file, read_parquet_file_untyped};
@@ -101,6 +103,7 @@ pub enum CellStatus {
     Pending,
     Ok,
     Error,
+    Interrupted,
 }
 
 impl CellStatus {
@@ -110,6 +113,7 @@ impl CellStatus {
             Self::Pending => "pending",
             Self::Ok => "ok",
             Self::Error => "error",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -122,6 +126,7 @@ pub struct CellSpec {
     pub source: String,
     pub order: Option<usize>,
     pub db: Option<String>,
+    pub result_var: Option<String>,
 }
 
 /// Cached evaluated binding from a notebook cell.
@@ -140,6 +145,9 @@ pub struct CellState {
     pub source: String,
     pub order: usize,
     pub db: Option<String>,
+    pub result_var: Option<String>,
+    pub source_hash: u64,
+    pub dirty: bool,
     pub uses: Vec<String>,
     pub top_decls: Vec<TopDeclRecord>,
     pub defines_vars: Vec<String>,
@@ -323,29 +331,53 @@ impl KernelEngine {
         order: usize,
         existing: Option<&CellState>,
     ) -> Result<CellState, KernelErr> {
-        let mut state = CellState {
-            id: spec.id,
-            kind: spec.kind,
-            source: spec.source.clone(),
-            order,
-            db: spec.db,
-            uses: Vec::new(),
-            top_decls: Vec::new(),
-            defines_vars: Vec::new(),
-            defines_decls: Vec::new(),
-            reads: Vec::new(),
-            exec_count: existing.map_or(0, |e| e.exec_count),
-            last_elapsed_ms: existing.map_or(0, |e| e.last_elapsed_ms),
-            status: CellStatus::Pending,
-            bindings: Vec::new(),
-            primary_val: None,
-            struct_layouts: HashMap::new(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            error: None,
-            replay_code: None,
-            untyped_schemas: Vec::new(),
+        let source_hash = compute_cell_hash(
+            spec.kind,
+            &spec.source,
+            spec.db.as_deref(),
+            spec.result_var.as_deref(),
+        );
+        let unchanged = existing.is_some_and(|e| {
+            e.source_hash == source_hash && e.status == CellStatus::Ok && !e.dirty
+        });
+        let mut state = if unchanged && let Some(prev) = existing {
+            let mut cloned = prev.clone();
+            cloned.order = order;
+            return Ok(cloned);
+        } else {
+            CellState {
+                id: spec.id,
+                kind: spec.kind,
+                source: spec.source.clone(),
+                order,
+                db: spec.db,
+                result_var: spec.result_var.clone(),
+                source_hash,
+                dirty: true,
+                uses: Vec::new(),
+                top_decls: Vec::new(),
+                defines_vars: Vec::new(),
+                defines_decls: Vec::new(),
+                reads: Vec::new(),
+                exec_count: existing.map_or(0, |e| e.exec_count),
+                last_elapsed_ms: existing.map_or(0, |e| e.last_elapsed_ms),
+                status: CellStatus::Pending,
+                bindings: Vec::new(),
+                primary_val: None,
+                struct_layouts: HashMap::new(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                error: None,
+                replay_code: None,
+                untyped_schemas: Vec::new(),
+            }
         };
+        if state.kind == CellKind::Sql
+            && let Some(ref var_name) = state.result_var
+            && !var_name.trim().is_empty()
+        {
+            state.defines_vars.push(var_name.trim().to_string());
+        }
 
         if spec.kind != CellKind::Code {
             return Ok(state);
@@ -459,6 +491,21 @@ impl KernelEngine {
         validate_no_duplicates(&candidate)?;
         let _ = topo_sort_cells(&candidate)?;
 
+        let mut dirty_roots = Vec::new();
+        for cid in &touched {
+            if candidate.get(cid).is_some_and(|c| c.dirty) {
+                dirty_roots.push(cid.clone());
+            }
+        }
+        for root in &dirty_roots {
+            let deps = downstream_closure(&candidate, root);
+            for dep_id in deps {
+                if let Some(c) = candidate.get_mut(&dep_id) {
+                    c.dirty = true;
+                }
+            }
+        }
+
         self.cells = candidate;
         self.next_order = next_ord;
         Ok(touched)
@@ -489,25 +536,109 @@ impl KernelEngine {
     /// # Errors
     /// Returns [`KernelErr::NotFound`] if `target` is missing or [`KernelErr::BadRequest`] on DAG cycle.
     pub fn run_cells(&mut self, target: Option<&str>) -> Result<Vec<String>, KernelErr> {
+        let targets = target.map(|t| vec![t.to_string()]);
+        let (executed, _) =
+            self.run_cells_with_opts(targets.as_deref(), true, false, None, |_, _| {})?;
+        Ok(executed)
+    }
+
+    /// Run a batch of target cells (or all cells when `targets == None`) in one topological pass,
+    /// skipping clean unchanged cells when `force == false`, supporting cooperative cancellation,
+    /// policy-checked `dry_run`, and live SSE event callbacks.
+    ///
+    /// # Errors
+    /// Returns [`KernelErr::NotFound`] if any target is missing or [`KernelErr::BadRequest`] on cycle.
+    pub fn run_cells_with_opts<F>(
+        &mut self,
+        targets: Option<&[String]>,
+        force: bool,
+        dry_run: bool,
+        cancel: Option<&Arc<AtomicBool>>,
+        mut on_event: F,
+    ) -> Result<(Vec<String>, bool), KernelErr>
+    where
+        F: FnMut(&str, &JsonValue),
+    {
         let order = topo_sort_cells(&self.cells)?;
-        let wave: Vec<String> = match target {
+        let wave: Vec<String> = match targets {
             None => order,
-            Some(root_id) => {
-                if !self.cells.contains_key(root_id) {
-                    return Err(KernelErr::NotFound(format!("cell `{root_id}` not found")));
+            Some(roots) => {
+                let mut closure = HashSet::new();
+                for root_id in roots {
+                    if !self.cells.contains_key(root_id) {
+                        return Err(KernelErr::NotFound(format!("cell `{root_id}` not found")));
+                    }
+                    closure.extend(downstream_closure(&self.cells, root_id));
                 }
-                let deps = downstream_closure(&self.cells, root_id);
-                order.into_iter().filter(|id| deps.contains(id)).collect()
+                order
+                    .into_iter()
+                    .filter(|id| closure.contains(id))
+                    .collect()
             }
         };
 
+        let mut executed = Vec::new();
+        let mut interrupted = false;
         for cid in &wave {
-            self.execute_single_cell(cid)?;
+            if !force
+                && self
+                    .cells
+                    .get(cid)
+                    .is_some_and(|c| !c.dirty && c.status == CellStatus::Ok)
+            {
+                continue;
+            }
+            if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                interrupted = true;
+                if let Some(c) = self.cells.get_mut(cid) {
+                    c.status = CellStatus::Interrupted;
+                }
+                on_event(
+                    "interrupted",
+                    &json_obj(vec![("cell_id", json_str(cid.clone()))]),
+                );
+                break;
+            }
+            on_event(
+                "cell_started",
+                &json_obj(vec![("cell_id", json_str(cid.clone()))]),
+            );
+            self.execute_single_cell(cid, dry_run)?;
+            executed.push(cid.clone());
+            if let Some(c) = self.cells.get(cid) {
+                for line in &c.stdout {
+                    on_event(
+                        "stdout",
+                        &json_obj(vec![
+                            ("cell_id", json_str(cid.clone())),
+                            ("line", json_str(line.clone())),
+                        ]),
+                    );
+                }
+                if c.status == CellStatus::Error {
+                    on_event(
+                        "cell_error",
+                        &json_obj(vec![
+                            ("cell_id", json_str(cid.clone())),
+                            ("error", json_str(c.error.clone().unwrap_or_default())),
+                        ]),
+                    );
+                } else {
+                    on_event(
+                        "cell_finished",
+                        &json_obj(vec![
+                            ("cell_id", json_str(cid.clone())),
+                            ("status", json_str(c.status.as_str())),
+                            ("elapsed_ms", json_u64(c.last_elapsed_ms)),
+                        ]),
+                    );
+                }
+            }
         }
-        Ok(wave)
+        Ok((executed, interrupted))
     }
 
-    fn execute_single_cell(&mut self, cell_id: &str) -> Result<(), KernelErr> {
+    fn execute_single_cell(&mut self, cell_id: &str, dry_run: bool) -> Result<(), KernelErr> {
         let cell = self
             .cells
             .get(cell_id)
@@ -519,6 +650,7 @@ impl KernelEngine {
             CellKind::Markdown => {
                 if let Some(c) = self.cells.get_mut(cell_id) {
                     c.status = CellStatus::Ok;
+                    c.dirty = false;
                     c.exec_count += 1;
                     c.last_elapsed_ms = elapsed_ms(start.elapsed());
                     c.error = None;
@@ -537,17 +669,29 @@ impl KernelEngine {
                     c.last_elapsed_ms = elapsed;
                     c.stdout.clear();
                     c.stderr.clear();
+                    c.bindings.clear();
                     match res {
                         Ok((vm, tt)) => {
                             let arc_vm = Arc::new(vm);
                             let lty = LTy::new(Ty::Table(tt), TagSet::empty());
                             let val = Val::Columnar(arc_vm);
                             c.status = CellStatus::Ok;
+                            c.dirty = false;
                             c.error = None;
+                            if let Some(ref var_name) = c.result_var
+                                && !var_name.trim().is_empty()
+                            {
+                                c.bindings.push(CachedBinding {
+                                    name: var_name.trim().to_string(),
+                                    lty: lty.clone(),
+                                    val: val.clone(),
+                                });
+                            }
                             c.primary_val = Some((lty, val));
                         }
                         Err(msg) => {
                             c.status = CellStatus::Error;
+                            c.dirty = true;
                             c.error = Some(msg);
                             c.primary_val = None;
                         }
@@ -565,7 +709,7 @@ impl KernelEngine {
             .unwrap_or(order.len());
         let upstream_ids = &order[..pos];
 
-        let outcome = self.compile_and_eval_code_cell(&cell, upstream_ids);
+        let outcome = self.compile_and_eval_code_cell(&cell, upstream_ids, dry_run);
         let elapsed = elapsed_ms(start.elapsed());
 
         if let Some(c) = self.cells.get_mut(cell_id) {
@@ -574,6 +718,7 @@ impl KernelEngine {
             match outcome {
                 Ok(ok) => {
                     c.status = CellStatus::Ok;
+                    c.dirty = false;
                     c.error = None;
                     c.bindings = ok.bindings;
                     c.primary_val = ok.primary_val;
@@ -585,6 +730,7 @@ impl KernelEngine {
                 }
                 Err(err_msg) => {
                     c.status = CellStatus::Error;
+                    c.dirty = true;
                     c.error = Some(err_msg);
                     c.bindings.clear();
                     c.primary_val = None;
@@ -809,6 +955,7 @@ impl KernelEngine {
         &self,
         cell: &CellState,
         upstream_ids: &[String],
+        dry_run: bool,
     ) -> Result<CellExecOk, String> {
         let (_, body_src) = split_use_lines(&cell.source);
         if is_comment_only(&body_src) {
@@ -867,7 +1014,7 @@ impl KernelEngine {
                 "Unit",
             );
             let lowered = self.compile_module(&module_src)?;
-            let run_cfg = self.make_run_config();
+            let run_cfg = self.make_run_config(dry_run);
             match eval_exec_entry_vm(
                 &lowered.exec,
                 KERNEL_ENTRY_FN,
@@ -938,7 +1085,7 @@ impl KernelEngine {
             &tail_expr,
         );
         let lowered = self.compile_module(&module_src)?;
-        let run_cfg = self.make_run_config();
+        let run_cfg = self.make_run_config(dry_run);
         let eval_res = eval_exec_entry_vm(
             &lowered.exec,
             KERNEL_ENTRY_FN,
@@ -996,79 +1143,130 @@ impl KernelEngine {
             .ok_or_else(|| format!("database `{db_name}` is not bound"))?;
 
         let parsed = DbUri::parse(uri).map_err(|e| e.to_string())?;
-        let DbUri::Sqlite(sqlite_uri) = parsed else {
-            return Err("ad-hoc SQL cells currently support SQLite databases only (use `<Db>.table(...)` for Postgres)".to_string());
-        };
-        let conn = if sqlite_uri.path == ":memory:" {
-            SqliteConn::open_in_memory().map_err(|e| e.message)?
-        } else {
-            SqliteConn::open(&sqlite_uri.path, SqliteOpenMode::ReadOnly).map_err(|e| e.message)?
-        };
-        let _ = conn.busy_timeout(5_000);
-        for (schema_alias, path) in &sqlite_uri.attachments {
-            let escaped = path.replace('\'', "''");
-            conn.execute_batch(&format!(
-                "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                schema_alias.replace('"', "\"\"")
-            ))
-            .map_err(|e| e.message)?;
-        }
-        for (filter, schema_alias, path) in &self.sqlite_attachments {
-            if filter.is_none() || filter.as_deref() == Some(db_name) {
-                let escaped = path.replace('\'', "''");
-                conn.execute_batch(&format!(
-                    "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                    schema_alias.replace('"', "\"\"")
-                ))
-                .map_err(|e| e.message)?;
+        let (raw_col_names, raw_rows, col_types, has_null) = match parsed {
+            DbUri::Postgres(pg_uri) => {
+                let mut pg = PostgresDriver::connect(&pg_uri).map_err(|e| e.to_string())?;
+                let (pg_cols, pg_rows) =
+                    pg.query_readonly_dynamic(sql).map_err(|e| e.to_string())?;
+                let ncols = pg_cols.len();
+                let mut inf_tys = vec![InferredTy::Empty; ncols];
+                let mut nulls = vec![false; ncols];
+                for r in &pg_rows {
+                    for (ci, opt_s) in r.iter().enumerate() {
+                        match opt_s.as_deref().and_then(classify_text_cell) {
+                            None => nulls[ci] = true,
+                            Some(t) => inf_tys[ci] = inf_tys[ci].join(t),
+                        }
+                    }
+                }
+                let scalar_tys: Vec<Option<ScalarTy>> = inf_tys
+                    .iter()
+                    .map(|t| Some(t.to_scalar_ty(false)))
+                    .collect();
+                let vals: Vec<Vec<Val>> = pg_rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .enumerate()
+                            .map(|(ci, opt_s)| match opt_s {
+                                None => Val::OptNone,
+                                Some(s) => match inf_tys[ci] {
+                                    InferredTy::Int => s.trim().parse::<i64>().map_or_else(
+                                        |_| Val::Text(s),
+                                        |n| Val::Int(BigInt::from(n)),
+                                    ),
+                                    InferredTy::Float => s.trim().parse::<f64>().map_or_else(
+                                        |_| Val::Text(s),
+                                        |f| Val::Float(Float64::from_f64(f)),
+                                    ),
+                                    InferredTy::Bool => Val::Bool(
+                                        s.eq_ignore_ascii_case("t")
+                                            || s.eq_ignore_ascii_case("true"),
+                                    ),
+                                    _ => Val::Text(s),
+                                },
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (pg_cols, vals, scalar_tys, nulls)
             }
-        }
-
-        let mut stmt = conn.prepare(sql).map_err(|e| e.message)?;
-        let ncols = stmt.column_count();
-        let mut raw_col_names = Vec::with_capacity(ncols);
-        for ci in 0..ncols {
-            raw_col_names.push(stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}")));
-        }
-
-        let mut raw_rows: Vec<Vec<Val>> = Vec::new();
-        let mut col_types: Vec<Option<ScalarTy>> = vec![None; ncols];
-        let mut has_null: Vec<bool> = vec![false; ncols];
-
-        while stmt.step().map_err(|e| e.message)? == StepResult::Row {
-            let mut row = Vec::with_capacity(ncols);
-            for ci in 0..ncols {
-                let v = match stmt.column_type(ci) {
-                    SqliteValueType::Null => {
-                        has_null[ci] = true;
-                        Val::OptNone
-                    }
-                    SqliteValueType::Integer => {
-                        if col_types[ci].is_none() {
-                            col_types[ci] = Some(ScalarTy::Int);
-                        }
-                        Val::Int(BigInt::from(stmt.column_int64(ci)))
-                    }
-                    SqliteValueType::Float => {
-                        col_types[ci] = Some(ScalarTy::Float);
-                        Val::Float(Float64::from_f64(stmt.column_double(ci)))
-                    }
-                    SqliteValueType::Text => {
-                        col_types[ci] = Some(ScalarTy::Text);
-                        let s = stmt.column_text(ci).map_err(|e| e.message)?;
-                        Val::Text(s)
-                    }
-                    SqliteValueType::Blob => {
-                        if col_types[ci].is_none() {
-                            col_types[ci] = Some(ScalarTy::Bytes);
-                        }
-                        Val::Bytes(stmt.column_blob(ci))
-                    }
+            DbUri::Sqlite(sqlite_uri) => {
+                let conn = if sqlite_uri.path == ":memory:" {
+                    SqliteConn::open_in_memory().map_err(|e| e.message)?
+                } else {
+                    SqliteConn::open(&sqlite_uri.path, SqliteOpenMode::ReadOnly)
+                        .map_err(|e| e.message)?
                 };
-                row.push(v);
+                let _ = conn.busy_timeout(5_000);
+                for (schema_alias, path) in &sqlite_uri.attachments {
+                    let escaped = path.replace('\'', "''");
+                    conn.execute_batch(&format!(
+                        "ATTACH DATABASE '{escaped}' AS \"{}\";",
+                        schema_alias.replace('"', "\"\"")
+                    ))
+                    .map_err(|e| e.message)?;
+                }
+                for (filter, schema_alias, path) in &self.sqlite_attachments {
+                    if filter.is_none() || filter.as_deref() == Some(db_name) {
+                        let escaped = path.replace('\'', "''");
+                        conn.execute_batch(&format!(
+                            "ATTACH DATABASE '{escaped}' AS \"{}\";",
+                            schema_alias.replace('"', "\"\"")
+                        ))
+                        .map_err(|e| e.message)?;
+                    }
+                }
+
+                let mut stmt = conn.prepare(sql).map_err(|e| e.message)?;
+                let ncols = stmt.column_count();
+                let mut raw_col_names = Vec::with_capacity(ncols);
+                for ci in 0..ncols {
+                    raw_col_names.push(stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}")));
+                }
+
+                let mut raw_rows: Vec<Vec<Val>> = Vec::new();
+                let mut col_types: Vec<Option<ScalarTy>> = vec![None; ncols];
+                let mut has_null: Vec<bool> = vec![false; ncols];
+
+                while stmt.step().map_err(|e| e.message)? == StepResult::Row {
+                    let mut row = Vec::with_capacity(ncols);
+                    for ci in 0..ncols {
+                        let v = match stmt.column_type(ci) {
+                            SqliteValueType::Null => {
+                                has_null[ci] = true;
+                                Val::OptNone
+                            }
+                            SqliteValueType::Integer => {
+                                if col_types[ci].is_none() {
+                                    col_types[ci] = Some(ScalarTy::Int);
+                                }
+                                Val::Int(BigInt::from(stmt.column_int64(ci)))
+                            }
+                            SqliteValueType::Float => {
+                                col_types[ci] = Some(ScalarTy::Float);
+                                Val::Float(Float64::from_f64(stmt.column_double(ci)))
+                            }
+                            SqliteValueType::Text => {
+                                col_types[ci] = Some(ScalarTy::Text);
+                                let s = stmt.column_text(ci).map_err(|e| e.message)?;
+                                Val::Text(s)
+                            }
+                            SqliteValueType::Blob => {
+                                if col_types[ci].is_none() {
+                                    col_types[ci] = Some(ScalarTy::Bytes);
+                                }
+                                Val::Bytes(stmt.column_blob(ci))
+                            }
+                        };
+                        row.push(v);
+                    }
+                    raw_rows.push(row);
+                }
+                (raw_col_names, raw_rows, col_types, has_null)
             }
-            raw_rows.push(row);
-        }
+        };
+        let ncols = raw_col_names.len();
 
         // Collect known tags from locked tables for this DB to prevent tag laundering in SQL cells.
         let mut col_tag_map: HashMap<String, TagSet> = HashMap::new();
@@ -1179,7 +1377,7 @@ impl KernelEngine {
         lower_program(checked).map_err(|d| render_diagnostic(&d, &sm))
     }
 
-    fn make_run_config(&self) -> RunConfig {
+    fn make_run_config(&self, dry_run: bool) -> RunConfig {
         let mut db_map = HashMap::new();
         for (n, uri) in &self.db_bindings {
             db_map.insert(n.clone(), uri.clone());
@@ -1192,7 +1390,7 @@ impl KernelEngine {
             db_bindings: db_map,
             sqlite_attachments: self.sqlite_attachments.clone(),
             schema_lock: self.schema_lock.clone(),
-            dry_run: true,
+            dry_run: dry_run || true,
             ..RunConfig::default()
         }
     }
@@ -2195,12 +2393,37 @@ fn downstream_closure(cells: &HashMap<String, CellState>, root_id: &str) -> Hash
     visited
 }
 
+fn compute_cell_hash(
+    kind: CellKind,
+    source: &str,
+    db: Option<&str>,
+    result_var: Option<&str>,
+) -> u64 {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    let mut mix = |s: &str| {
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(1_099_511_628_211);
+    };
+    mix(kind.as_str());
+    mix(source);
+    mix(db.unwrap_or(""));
+    mix(result_var.unwrap_or(""));
+    h
+}
+
 pub fn split_use_lines(src: &str) -> (Vec<String>, String) {
     let mut uses = Vec::new();
     let mut rest = String::with_capacity(src.len());
+    let mut in_triple = false;
     for line in src.lines() {
         let trimmed = line.trim();
-        if let Ok(lexed) = lex(FileId(0), trimmed)
+        let triple_count = line.matches("\"\"\"").count();
+        if !in_triple
+            && let Ok(lexed) = lex(FileId(0), trimmed)
             && matches!(
                 lexed.tokens.first().map(|t| &t.kind),
                 Some(TokenKind::KwUse)
@@ -2209,6 +2432,9 @@ pub fn split_use_lines(src: &str) -> (Vec<String>, String) {
             uses.push(trimmed.to_string());
             rest.push('\n');
             continue;
+        }
+        if triple_count % 2 == 1 {
+            in_triple = !in_triple;
         }
         rest.push_str(line);
         rest.push('\n');

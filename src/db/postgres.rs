@@ -131,6 +131,9 @@ pub struct PostgresDriver {
     in_tls: bool,
 }
 
+/// Column names and text-encoded optional cell values returned by [`PostgresDriver::query_readonly_dynamic`].
+pub type DynamicQueryRows = (Vec<String>, Vec<Vec<Option<String>>>);
+
 impl PostgresDriver {
     /// Connect to a PostgreSQL server specified by `uri`, negotiating TLS and authentication.
     ///
@@ -164,6 +167,31 @@ impl PostgresDriver {
     #[must_use]
     pub fn server_param(&self, key: &str) -> Option<&str> {
         self.server_params.get(key).map(String::as_str)
+    }
+
+    /// Execute an ad-hoc read-only SQL query inside `BEGIN TRANSACTION READ ONLY` and return
+    /// column names and text-encoded cell rows (for `dana kernel` PostgreSQL SQL cells).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the read-only transaction or query fails.
+    pub fn query_readonly_dynamic(&mut self, sql: &str) -> Result<DynamicQueryRows, DbError> {
+        self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
+        let mut col_names: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let res = self.run_extended_query(sql, &[], |fields, cells| {
+            if col_names.is_empty() {
+                col_names = fields.iter().map(|f| f.name.clone()).collect();
+            }
+            let row = cells
+                .iter()
+                .map(|c| c.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
+                .collect();
+            rows.push(row);
+            Ok(())
+        });
+        let _ = self.execute("ROLLBACK", &[]);
+        res?;
+        Ok((col_names, rows))
     }
 
     /// Introspect tables across one or more PostgreSQL schemas using parameterized
