@@ -2,7 +2,7 @@ CC ?= gcc
 BISON ?= bison
 CFLAGS ?= -std=c17 -Wall -Wextra -Werror -O2
 
-.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-wave2 test-diff fuzz-parsers fuzz-soak soak learnability bench keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 clean
+.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-wave2 test-wave3 test-diff fuzz-parsers fuzz-soak soak learnability bench keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 check-v10 clean
 
 build/dana.tab.c build/dana.tab.h: grammar/dana.y
 	mkdir -p build
@@ -82,6 +82,9 @@ test-wave1:
 test-wave2:
 	cargo test --test wave2_twin --test wave2_attest --test wave2_trace --test wave2_platform
 
+test-wave3:
+	cargo test --test wave3_s3_quarantine --test wave3_spill --test wave3_lang_stats --test wave3_dp
+
 test-diff:
 	cargo test --test differential_vm --test differential_sql --test differential_lean
 
@@ -114,6 +117,8 @@ check-v05: grammar formal oracle fuzz-parsers fuzz-soak learnability
 check-v06: grammar formal oracle fuzz-parsers fuzz-soak learnability
 
 check-v07: grammar formal oracle fuzz-parsers fuzz-soak learnability test-v06 test-v07 test-v073 test-kernel test-wave0
+
+check-v10: grammar formal oracle fuzz-soak learnability test-wave0 test-wave1 test-wave2 test-wave3
 
 clean:
 	rm -rf build

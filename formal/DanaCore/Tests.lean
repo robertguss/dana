@@ -8,6 +8,7 @@ import DanaCore.Check
 import DanaCore.Eval
 import DanaCore.Soundness
 import DanaCore.NonInterference
+import DanaCore.CoreV02
 import DanaCore.Text
 
 namespace DanaCore.Tests
@@ -1063,5 +1064,12 @@ private def mkBadPercentileProg (p : Float64) : Program := {
 #print axioms theorem2_program_noninterference_ok
 #print axioms theorem2_public_noninterference
 #print axioms theorem2_redacted_stop_noninterference
+#print axioms DanaCore.CoreV02.theorem3_dp_budget_monotonic
+#print axioms DanaCore.CoreV02.theorem3_dp_forbids_secret_clearance
+#print axioms DanaCore.CoreV02.theorem3_dp_budget_composition
+#print axioms DanaCore.CoreV02.theorem4_clear_preserves_secret
+#print axioms DanaCore.CoreV02.theorem4_l_diversity_invariant
+#print axioms DanaCore.CoreV02.theorem5_row_poly_preserves_tail_tags
+#print axioms DanaCore.CoreV02.theorem6_attestation_rejects_tamper
 
 end DanaCore.Tests

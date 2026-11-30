@@ -54,6 +54,9 @@ make test-v07              # run v0.7 LocalHttpAllow / LocalSocketAllow suite
 make test-v073             # run v0.7.3 DX regression suite
 make test-kernel           # run DanaBook kernel e2e suite
 make test-wave0            # run Wave 0 security/privacy/pushdown hardening suite
+make test-wave1            # run Wave 1 UX/REPL/instant-mode/MCP/reports/kernel/CLI suites
+make test-wave2            # run Wave 2 twin/attest/trace/LSP/lineage/schema-clauses suites
+make test-wave3            # run Wave 3 S3-SigV4/quarantine/spill/regex/stats/DP suites
 make test-diff             # run Lean/oracle/VM/SQL-pushdown differential verification suites (6,000+ cases)
 make fuzz-parsers          # run 13-parser zero-crate fuzzer (--release)
 make fuzz-soak             # run extended differential soak & 47-probe adversarial privacy suite (--release)
@@ -65,6 +68,7 @@ make check-all             # run grammar, formal, and oracle checks end-to-end
 make check-v04             # run full v0.4 verification (grammar, formal, oracle, fuzz-parsers, fuzz-soak, learnability)
 make check-v05             # run full v0.5 verification (grammar, formal, oracle, fuzz-parsers, fuzz-soak, learnability)
 make check-v07             # run full v0.7.3/Wave 0 verification gate
+make check-v10             # run full v1.0 Waves 0–3 release verification gate
 ```
 
 ## Non-Negotiable Engineering Rules
