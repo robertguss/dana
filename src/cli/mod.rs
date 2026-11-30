@@ -17,6 +17,7 @@
 pub mod diff;
 pub mod peek;
 pub mod query;
+pub mod twin;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -91,6 +92,8 @@ COMMANDS:
       Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
   diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
+  twin [--from SOURCE]... [--db URI] [--fk child.col=parent.col]... [--rows N] [--scale F] [--seed S] [--min-group-size K] [--epsilon E] [--format sqlite|parquet|csv] --out PATH
+      Synthesize a privacy-safe, FK-coherent, Gaussian-copula synthetic twin from aggregates only (zero real sensitive rows copied).
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -138,6 +141,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "peek" => peek::cmd_peek(rest),
         "q" => query::cmd_query(rest),
         "diff" => diff::cmd_diff(rest),
+        "twin" => twin::cmd_twin(rest),
         "kernel" => cmd_kernel(rest),
         "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
