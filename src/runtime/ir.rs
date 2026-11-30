@@ -67,6 +67,10 @@ pub enum ExecPrimOp {
     SliceText,
     StartsWithText,
     EndsWithText,
+    RegexMatch,
+    RegexExtract,
+    RegexReplace,
+    JsonGet,
     // Safe text parsing (Text -> T?)
     TryParseDate,
     TryParseInt,

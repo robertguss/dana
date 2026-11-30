@@ -830,6 +830,14 @@ impl Parser {
     }
 
     fn parse_type_arg(&mut self) -> Result<TypeArg, Diagnostic> {
+        if matches!(self.peek_kind(), TokenKind::DotDot) {
+            let dd = self.advance().span;
+            let name = self.parse_cap_name()?;
+            return Ok(TypeArg::RowRest {
+                span: dd.merge(name.span),
+                name,
+            });
+        }
         if let TokenKind::Text { value, raw, .. } = self.peek_kind().clone() {
             let span = self.advance().span;
             return Ok(TypeArg::Text { value, raw, span });

@@ -3149,6 +3149,55 @@ pub fn eval_scalar_exec_prim(
                 "EndsWithText requires (Text, Text)".to_string(),
             )),
         },
+        ExecPrimOp::RegexMatch => match args {
+            [Val::Text(s), Val::Text(pat)] => match crate::formats::regex::Regex::compile(pat) {
+                Ok(re) => Ok(Val::Bool(re.is_match(s))),
+                Err(e) => Err(RowEvalErr::Failed(format!("invalid regex `{pat}`: {e}"))),
+            },
+            _ => Err(RowEvalErr::Failed(
+                "RegexMatch requires (Text, Text)".to_string(),
+            )),
+        },
+        ExecPrimOp::RegexExtract => match args {
+            [Val::Text(s), Val::Text(pat), Val::Int(g)] => {
+                let grp = g
+                    .to_i64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                match crate::formats::regex::Regex::compile(pat) {
+                    Ok(re) => Ok(match re.extract_group(s, grp) {
+                        Some(m) => Val::OptSome(Box::new(Val::Text(m))),
+                        None => Val::OptNone,
+                    }),
+                    Err(e) => Err(RowEvalErr::Failed(format!("invalid regex `{pat}`: {e}"))),
+                }
+            }
+            _ => Err(RowEvalErr::Failed(
+                "RegexExtract requires (Text, Text, Int)".to_string(),
+            )),
+        },
+        ExecPrimOp::RegexReplace => match args {
+            [Val::Text(s), Val::Text(pat), Val::Text(repl)] => {
+                match crate::formats::regex::Regex::compile(pat) {
+                    Ok(re) => Ok(Val::Text(re.replace_all(s, repl))),
+                    Err(e) => Err(RowEvalErr::Failed(format!("invalid regex `{pat}`: {e}"))),
+                }
+            }
+            _ => Err(RowEvalErr::Failed(
+                "RegexReplace requires (Text, Text, Text)".to_string(),
+            )),
+        },
+        ExecPrimOp::JsonGet => match args {
+            [Val::Text(s), Val::Text(path)] => {
+                Ok(match crate::formats::regex::json_get_path(s, path) {
+                    Some(v) => Val::OptSome(Box::new(Val::Text(v))),
+                    None => Val::OptNone,
+                })
+            }
+            _ => Err(RowEvalErr::Failed(
+                "JsonGet requires (Text, Text)".to_string(),
+            )),
+        },
         ExecPrimOp::TryParseDate => match args {
             [Val::Text(s)] => Ok(try_parse_date_text(s)),
             _ => Err(RowEvalErr::Failed("TryParseDate requires Text".to_string())),

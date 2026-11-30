@@ -1020,6 +1020,9 @@ impl<'a> Checker<'a> {
                         agg_kind: AggKind::Raw,
                     });
                 }
+                ast::TypeArg::RowRest { .. } => {
+                    // Row-polymorphic `..R` tail allows callers to pass tables with extra columns.
+                }
                 _ => {
                     self.diags.push(
                         Diagnostic::error(
@@ -12179,10 +12182,96 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            (Ty::Text, "contains?" | "starts_with?" | "ends_with?") => {
+            (Ty::Text, "json_get") => {
+                if let Some(arg_e) = extract_one_arg(args, "path") {
+                    let (aex, alty) =
+                        self.check_expr(arg_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                    return (
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::JsonGet,
+                            args: vec![rex, aex],
+                        },
+                        LTy::new(Ty::Option(Box::new(Ty::Text)), rlty.tags.union(&alty.tags)),
+                    );
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "`.json_get` requires 1 `Text` path argument",
+                    )
+                    .with_span(span),
+                );
+                return (
+                    ExecExpr::Lit(Literal::Unit),
+                    LTy::public(Ty::Option(Box::new(Ty::Text))),
+                );
+            }
+            (Ty::Text, "regex_extract") => {
+                if args.len() == 2
+                    && let (CallArg::Positional(pat_e), CallArg::Positional(grp_e)) =
+                        (&args[0], &args[1])
+                {
+                    let (pex, plty) =
+                        self.check_expr(pat_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                    let (gex, glty) =
+                        self.check_expr(grp_e, env, Some(&Ty::Int), pc, scope, ret_ctx);
+                    return (
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::RegexExtract,
+                            args: vec![rex, pex, gex],
+                        },
+                        LTy::new(
+                            Ty::Option(Box::new(Ty::Text)),
+                            rlty.tags.union(&plty.tags).union(&glty.tags),
+                        ),
+                    );
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "`.regex_extract` requires `(pattern: Text, group: Int)`",
+                    )
+                    .with_span(span),
+                );
+                return (
+                    ExecExpr::Lit(Literal::Unit),
+                    LTy::public(Ty::Option(Box::new(Ty::Text))),
+                );
+            }
+            (Ty::Text, "regex_replace") => {
+                if args.len() == 2
+                    && let (CallArg::Positional(pat_e), CallArg::Positional(rep_e)) =
+                        (&args[0], &args[1])
+                {
+                    let (pex, plty) =
+                        self.check_expr(pat_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                    let (repex, replty) =
+                        self.check_expr(rep_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                    return (
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::RegexReplace,
+                            args: vec![rex, pex, repex],
+                        },
+                        LTy::new(Ty::Text, rlty.tags.union(&plty.tags).union(&replty.tags)),
+                    );
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "`.regex_replace` requires `(pattern: Text, replacement: Text)`",
+                    )
+                    .with_span(span),
+                );
+                return (
+                    ExecExpr::Lit(Literal::Text(String::new())),
+                    LTy::public(Ty::Text),
+                );
+            }
+            (Ty::Text, "contains?" | "starts_with?" | "ends_with?" | "matches?") => {
                 let (key, op) = match member.name.as_str() {
                     "contains?" => ("sub", ExecPrimOp::Core(PrimOp::ContainsText)),
                     "starts_with?" => ("prefix", ExecPrimOp::StartsWithText),
+                    "matches?" => ("pattern", ExecPrimOp::RegexMatch),
                     _ => ("suffix", ExecPrimOp::EndsWithText),
                 };
                 if let Some(arg_e) = extract_one_arg(args, key) {
@@ -14256,7 +14345,89 @@ impl<'a> Checker<'a> {
             return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty, rtags));
         }
         match member {
-            "contains?" | "starts_with?" | "ends_with?" => {
+            "json_get" => {
+                let Some(arg_e) = extract_one_arg(args, "path") else {
+                    return Some((
+                        ExecRowExpr::Lit(Literal::Unit),
+                        Ty::Option(Box::new(Ty::Text)),
+                        rtags,
+                    ));
+                };
+                let (are, _, atags) =
+                    self.check_row_expr(arg_e, cols, outer_env, Some(&Ty::Text), allow_dot_self);
+                Some((
+                    ExecRowExpr::Prim {
+                        op: ExecPrimOp::JsonGet,
+                        args: vec![re, are],
+                    },
+                    Ty::Option(Box::new(Ty::Text)),
+                    rtags.union(&atags),
+                ))
+            }
+            "regex_extract" => {
+                if args.len() == 2
+                    && let (CallArg::Positional(pat_e), CallArg::Positional(grp_e)) =
+                        (&args[0], &args[1])
+                {
+                    let (pre, _, ptags) = self.check_row_expr(
+                        pat_e,
+                        cols,
+                        outer_env,
+                        Some(&Ty::Text),
+                        allow_dot_self,
+                    );
+                    let (gre, _, gtags) =
+                        self.check_row_expr(grp_e, cols, outer_env, Some(&Ty::Int), allow_dot_self);
+                    return Some((
+                        ExecRowExpr::Prim {
+                            op: ExecPrimOp::RegexExtract,
+                            args: vec![re, pre, gre],
+                        },
+                        Ty::Option(Box::new(Ty::Text)),
+                        rtags.union(&ptags).union(&gtags),
+                    ));
+                }
+                Some((
+                    ExecRowExpr::Lit(Literal::Unit),
+                    Ty::Option(Box::new(Ty::Text)),
+                    rtags,
+                ))
+            }
+            "regex_replace" => {
+                if args.len() == 2
+                    && let (CallArg::Positional(pat_e), CallArg::Positional(rep_e)) =
+                        (&args[0], &args[1])
+                {
+                    let (pre, _, ptags) = self.check_row_expr(
+                        pat_e,
+                        cols,
+                        outer_env,
+                        Some(&Ty::Text),
+                        allow_dot_self,
+                    );
+                    let (rre, _, rep_tags) = self.check_row_expr(
+                        rep_e,
+                        cols,
+                        outer_env,
+                        Some(&Ty::Text),
+                        allow_dot_self,
+                    );
+                    return Some((
+                        ExecRowExpr::Prim {
+                            op: ExecPrimOp::RegexReplace,
+                            args: vec![re, pre, rre],
+                        },
+                        Ty::Text,
+                        rtags.union(&ptags).union(&rep_tags),
+                    ));
+                }
+                Some((
+                    ExecRowExpr::Lit(Literal::Text(String::new())),
+                    Ty::Text,
+                    rtags,
+                ))
+            }
+            "contains?" | "starts_with?" | "ends_with?" | "matches?" => {
                 if rty != Ty::Text {
                     self.diags.push(
                         Diagnostic::error(
@@ -14270,6 +14441,7 @@ impl<'a> Checker<'a> {
                 let (key, op) = match member {
                     "contains?" => ("sub", ExecPrimOp::Core(PrimOp::ContainsText)),
                     "starts_with?" => ("prefix", ExecPrimOp::StartsWithText),
+                    "matches?" => ("pattern", ExecPrimOp::RegexMatch),
                     _ => ("suffix", ExecPrimOp::EndsWithText),
                 };
                 let Some(arg_e) = extract_one_arg(args, key) else {

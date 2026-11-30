@@ -1095,6 +1095,7 @@ fn render_type_arg(arg: &TypeArg) -> String {
         TypeArg::NamedTags { name, tags, .. } => {
             format!("{}: {}", name.name, render_tags(tags))
         }
+        TypeArg::RowRest { name, .. } => format!("..{}", name.name),
     }
 }
 

@@ -290,6 +290,10 @@ pub enum TypeArg {
         tags: Vec<SpannedName>,
         span: Span,
     },
+    RowRest {
+        name: SpannedName,
+        span: Span,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +789,7 @@ fn push_type_children(t: &mut TypeExpr, stack: &mut Vec<AstDropNode>) {
                     TypeArg::Type(ty) | TypeArg::NamedType { ty, .. } => {
                         stack.push(AstDropNode::Type(ty));
                     }
-                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } => {}
+                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } | TypeArg::RowRest { .. } => {}
                 }
             }
         }

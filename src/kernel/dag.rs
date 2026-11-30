@@ -2575,7 +2575,7 @@ fn collect_type_expr_reads(ty: &TypeExpr, reads: &mut HashSet<String>) {
                 match a {
                     TypeArg::Type(t) => collect_type_expr_reads(t, reads),
                     TypeArg::NamedType { ty, .. } => collect_type_expr_reads(ty, reads),
-                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } => {}
+                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } | TypeArg::RowRest { .. } => {}
                 }
             }
         }

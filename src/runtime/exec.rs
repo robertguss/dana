@@ -2050,8 +2050,48 @@ impl<'a> Evaluator<'a> {
                 _ => EvalOut::Failed("StartsWithText requires (Text, Text)".to_string()),
             },
             ExecPrimOp::EndsWithText => match args {
-                [Val::Text(s), Val::Text(suffix)] => EvalOut::Ok(Val::Bool(s.ends_with(suffix.as_str()))),
+                [Val::Text(s), Val::Text(suffix)] => {
+                    EvalOut::Ok(Val::Bool(s.ends_with(suffix.as_str())))
+                }
                 _ => EvalOut::Failed("EndsWithText requires (Text, Text)".to_string()),
+            },
+            ExecPrimOp::RegexMatch => match args {
+                [Val::Text(s), Val::Text(pat)] => match crate::formats::regex::Regex::compile(pat) {
+                    Ok(re) => EvalOut::Ok(Val::Bool(re.is_match(s))),
+                    Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                },
+                _ => EvalOut::Failed("RegexMatch requires (Text, Text)".to_string()),
+            },
+            ExecPrimOp::RegexExtract => match args {
+                [Val::Text(s), Val::Text(pat), Val::Int(g)] => {
+                    let grp = g.to_i64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                    match crate::formats::regex::Regex::compile(pat) {
+                        Ok(re) => match re.extract_group(s, grp) {
+                            Some(m) => EvalOut::Ok(Val::OptSome(Box::new(Val::Text(m)))),
+                            None => EvalOut::Ok(Val::OptNone),
+                        },
+                        Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                    }
+                }
+                _ => EvalOut::Failed("RegexExtract requires (Text, Text, Int)".to_string()),
+            },
+            ExecPrimOp::RegexReplace => match args {
+                [Val::Text(s), Val::Text(pat), Val::Text(repl)] => {
+                    match crate::formats::regex::Regex::compile(pat) {
+                        Ok(re) => EvalOut::Ok(Val::Text(re.replace_all(s, repl))),
+                        Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                    }
+                }
+                _ => EvalOut::Failed("RegexReplace requires (Text, Text, Text)".to_string()),
+            },
+            ExecPrimOp::JsonGet => match args {
+                [Val::Text(s), Val::Text(path)] => {
+                    match crate::formats::regex::json_get_path(s, path) {
+                        Some(v) => EvalOut::Ok(Val::OptSome(Box::new(Val::Text(v)))),
+                        None => EvalOut::Ok(Val::OptNone),
+                    }
+                }
+                _ => EvalOut::Failed("JsonGet requires (Text, Text)".to_string()),
             },
             ExecPrimOp::TryParseDate => match args {
                 [Val::Text(s)] => EvalOut::Ok(try_parse_date_text(s)),

@@ -350,6 +350,7 @@ type_arg
     | TEXT
     | ident COLON type_expr opt_tags
     | ident COLON LBRACK tag_list RBRACK
+    | DOTDOT CAPNAME
     ;
 
 /* Statements */

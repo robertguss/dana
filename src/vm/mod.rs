@@ -20,6 +20,7 @@ pub mod expr;
 pub mod key;
 pub mod ops;
 pub mod parallel;
+pub mod rel_ext;
 pub mod spill;
 pub mod trace;
 
