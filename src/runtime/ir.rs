@@ -224,6 +224,8 @@ pub enum ExecHostOp {
     ConsolePrintProfile,
     /// `files.read_jsonl(path, as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadJsonl(Ident),
+    /// `files.open_sqlite(path)` -> read-only `ReadDB` handle backed by a local SQLite file.
+    OpenSqlite,
     /// `files.read_csv(path, as: Schema, ...)` with Slice 6.2 `on_bad_rows` / `coerce_integral_floats`.
     ReadCsvEx {
         schema: Ident,

@@ -7,6 +7,7 @@ pub mod constraint;
 pub mod crypto;
 pub mod csv;
 pub mod fake;
+pub mod glob;
 pub mod infer;
 pub mod json;
 pub mod parquet;

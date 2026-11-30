@@ -735,9 +735,22 @@ pub fn read_csv_file_untyped(
     };
     let delim = delimiter_override.unwrap_or(if fmt == InferFormat::Tsv { b'\t' } else { b',' });
     let reader = open_auto_decoded_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_csv_reader_untyped(reader, schema_name, delim, &path.display().to_string())
+}
+
+/// Read CSV/TSV bytes from an arbitrary reader without a pre-declared schema.
+///
+/// # Errors
+/// Returns an error string on I/O or empty/malformed CSV errors.
+pub fn read_csv_reader_untyped<R: Read>(
+    reader: R,
+    schema_name: &str,
+    delim: u8,
+    source_label: &str,
+) -> Result<(InferredSchema, TableVal), String> {
     let mut csv_r = CsvBatchReader::new(BufReader::new(reader), delim);
     let Some(header) = csv_r.next_record().map_err(|e| e.to_string())? else {
-        return Err(format!("cannot read empty CSV file `{}`", path.display()));
+        return Err(format!("cannot read empty CSV file `{source_label}`"));
     };
     let mut seen_names = HashSet::new();
     let mut cols: Vec<InferredColumn> = header
@@ -834,6 +847,18 @@ pub fn read_jsonl_file_untyped(
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
     let reader = open_auto_decoded_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_jsonl_reader_untyped(reader, schema_name, &path.display().to_string())
+}
+
+/// Read JSONL/NDJSON bytes from an arbitrary reader without a pre-declared schema.
+///
+/// # Errors
+/// Returns an error string on I/O or empty/unparseable JSONL errors.
+pub fn read_jsonl_reader_untyped<R: Read>(
+    reader: R,
+    schema_name: &str,
+    source_label: &str,
+) -> Result<(InferredSchema, TableVal), String> {
     let mut jl_r = JsonlBatchReader::new(BufReader::new(reader));
     let mut cols: Vec<InferredColumn> = Vec::new();
     let mut trackers: Vec<InferredColumnTracker> = Vec::new();
@@ -891,8 +916,7 @@ pub fn read_jsonl_file_untyped(
 
     if cols.is_empty() {
         return Err(format!(
-            "cannot infer schema from empty or invalid JSONL file `{}`",
-            path.display()
+            "cannot infer schema from empty or invalid JSONL file `{source_label}`"
         ));
     }
     let rows_sampled = parsed_objs.len();

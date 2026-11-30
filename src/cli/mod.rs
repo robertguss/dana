@@ -14,6 +14,10 @@
 //! - `dana guide [SECTION]`
 //! - `dana infer-schema` / `dana fake`
 
+pub mod diff;
+pub mod peek;
+pub mod query;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -78,6 +82,12 @@ COMMANDS:
       Show logical/optimized plans, parameterized SQL pushdown, boundary reasons, and sensitivity provenance.
   repl [--policy FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--show-sensitive TAGS] [--eval EXPR]
       Start a safe read-only, privacy-redacted interactive REPL (or run a one-liner via `--eval`).
+  peek <SOURCE> [--policy FILE] [--show-sensitive TAGS] [--sheet NAME] [--hive|--no-hive] [--union-by-name] [--eject-out FILE.dana]
+      Launch the zero-boilerplate interactive TUI data explorer with auto-PII masking and `e` Eject Button.
+  q [--from SOURCE] [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\"
+      Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
+  diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
+      Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -122,6 +132,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         "schema-sync" => cmd_schema_sync(rest),
         "explain" => cmd_explain(rest),
         "repl" => cmd_repl(rest),
+        "peek" => peek::cmd_peek(rest),
+        "q" => query::cmd_query(rest),
+        "diff" => diff::cmd_diff(rest),
         "kernel" => cmd_kernel(rest),
         "vendor" => cmd_vendor(rest),
         "infer-schema" => cmd_infer_schema(rest),
@@ -2885,6 +2898,14 @@ fn load_policy_for(
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     load_policy_from_dir_or_ancestors(&start_dir, explicit, sm)
+}
+
+pub(crate) fn load_policy_for_dir(
+    start_dir: &Path,
+    explicit: Option<&Path>,
+) -> Result<Option<Policy>, Diagnostic> {
+    let mut sm = SourceMap::new();
+    load_policy_from_dir_or_ancestors(start_dir, explicit, &mut sm)
 }
 
 /// Load explicit `--policy` file, or auto-discover `dana.policy` in `start_dir` or an ancestor

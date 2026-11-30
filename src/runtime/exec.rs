@@ -3015,6 +3015,31 @@ impl<'a> Evaluator<'a> {
                     EvalOut::Failed("console.print_profile expects (Console, Profile)".to_string())
                 }
             }
+            ExecHostOp::OpenSqlite => {
+                if let [Val::CapReadFiles(CapHandle::Real), Val::Text(raw_path)] = args {
+                    if !self.ew.live_io {
+                        return EvalOut::Failed(format!(
+                            "file I/O disabled in spec mode: {raw_path}"
+                        ));
+                    }
+                    let resolved = match &self.ew.work_dir {
+                        Some(base) if !Path::new(raw_path).is_absolute() => base.join(raw_path),
+                        _ => PathBuf::from(raw_path),
+                    };
+                    let db_key = format!("__sqlite_file_{}", resolved.display());
+                    let uri = format!("sqlite://{}?mode=ro", resolved.display());
+                    self.ew.db_registry.register(db_key.clone(), uri);
+                    EvalOut::Ok(Val::CapReadDB {
+                        handle: CapHandle::Real,
+                        db: db_key,
+                    })
+                } else {
+                    EvalOut::Failed(
+                        "files.open_sqlite requires a real ReadFiles capability and Text path"
+                            .to_string(),
+                    )
+                }
+            }
             ExecHostOp::ReadJsonl(schema_name) => {
                 if let [Val::CapReadFiles(handle), Val::Text(path)] = args {
                     self.eval_read_jsonl(schema_name, *handle, path)

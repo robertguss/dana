@@ -10668,6 +10668,51 @@ impl<'a> Checker<'a> {
                     LTy::public(Ty::Unit),
                 );
             }
+            (Ty::ReadFiles, "open_sqlite") => {
+                let Some(CallArg::Positional(path_e)) = args.first() else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`files.open_sqlite` requires a file path argument",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                if plty.ty != Ty::Text {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "`files.open_sqlite` path must be `Text`, found `{:?}`",
+                                plty.ty
+                            ),
+                        )
+                        .with_span(path_e.span),
+                    );
+                }
+                let path_tags = plty.tags.union(pc);
+                if !path_tags.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            format!(
+                                "`files.open_sqlite` path cannot depend on sensitive tags [{}]",
+                                path_tags.elems().join(", ")
+                            ),
+                        )
+                        .with_span(path_e.span),
+                    );
+                }
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::OpenSqlite,
+                        args: vec![rex, pex],
+                    },
+                    LTy::public(Ty::ReadDB("SqliteFile".to_string())),
+                );
+            }
             (Ty::ReadFiles, "read_csv" | "read_jsonl" | "read_xlsx") => {
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     self.diags.push(
