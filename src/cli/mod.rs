@@ -1070,6 +1070,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut attest = false;
     let mut attest_key_path: Option<PathBuf> = None;
+    let mut memory_limit_bytes: Option<usize> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut db_bindings: HashMap<String, String> = HashMap::new();
     let mut local_http_bindings: HashMap<String, String> = HashMap::new();
@@ -1145,6 +1146,14 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         } else if let Some(val) = arg.strip_prefix("--attach=") {
             match crate::db::parse_attach_spec(val) {
                 Ok(spec) => sqlite_attachments.push(spec),
+                Err(e) => {
+                    eprintln!("{cmd_name}: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--memory-limit=") {
+            match crate::vm::spill::parse_memory_limit(val) {
+                Ok(n) => memory_limit_bytes = Some(n),
                 Err(e) => {
                     eprintln!("{cmd_name}: {e}");
                     return 2;
@@ -1284,6 +1293,22 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                         Ok((name, secret)) => {
                             secret_bindings.insert(name, secret);
                         }
+                        Err(e) => {
+                            eprintln!("{cmd_name}: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--memory-limit" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!(
+                            "{cmd_name}: `--memory-limit` requires a byte size (e.g. `512MB`)"
+                        );
+                        return 2;
+                    };
+                    match crate::vm::spill::parse_memory_limit(v) {
+                        Ok(n) => memory_limit_bytes = Some(n),
                         Err(e) => {
                             eprintln!("{cmd_name}: {e}");
                             return 2;
@@ -1449,7 +1474,11 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let res = if use_oracle {
         run_exec_program(&lowered.exec, &cfg)
     } else {
-        run_exec_program_vm(&lowered.exec, &cfg, &VmConfig::default())
+        let vm_cfg = VmConfig {
+            memory_limit_bytes,
+            ..VmConfig::default()
+        };
+        run_exec_program_vm(&lowered.exec, &cfg, &vm_cfg)
     };
     if let (Some(sink), RunResult::Ok { exit_code: 0, .. }) = (&attest_sink, &res) {
         let written: Vec<PathBuf> = sink.lock().map(|g| g.clone()).unwrap_or_default();

@@ -20,6 +20,7 @@ pub mod expr;
 pub mod key;
 pub mod ops;
 pub mod parallel;
+pub mod spill;
 pub mod trace;
 
 use crate::runtime::ir::PseudonymizeMode;
@@ -47,6 +48,8 @@ pub struct VmConfig {
     pub optimize: bool,
     /// Pseudonymization hash mode for Phase 2 `ExecProgram` execution (`CoreV01` always uses FNV-1a).
     pub pseudonymize_mode: PseudonymizeMode,
+    /// Optional memory cap in bytes triggering out-of-core spill operators (`--memory-limit`).
+    pub memory_limit_bytes: Option<usize>,
 }
 
 impl Default for VmConfig {
@@ -57,6 +60,7 @@ impl Default for VmConfig {
             max_threads: None,
             optimize: true,
             pseudonymize_mode: PseudonymizeMode::HmacSha256,
+            memory_limit_bytes: None,
         }
     }
 }
@@ -71,6 +75,7 @@ impl VmConfig {
             max_threads: Some(1),
             optimize: false,
             pseudonymize_mode: PseudonymizeMode::CoreV01Fnv1a,
+            memory_limit_bytes: None,
         }
     }
 
@@ -83,6 +88,7 @@ impl VmConfig {
             max_threads: Some(1),
             optimize: true,
             pseudonymize_mode: PseudonymizeMode::CoreV01Fnv1a,
+            memory_limit_bytes: None,
         }
     }
 
@@ -95,6 +101,7 @@ impl VmConfig {
             max_threads: Some(threads.max(1)),
             optimize: true,
             pseudonymize_mode: PseudonymizeMode::CoreV01Fnv1a,
+            memory_limit_bytes: None,
         }
     }
 }
