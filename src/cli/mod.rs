@@ -25,6 +25,10 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, IsTerminal};
 use std::path::{Path, PathBuf};
 
+use crate::attest::{
+    AttestationPayload, attest_artifact_file, load_or_generate_keypair, sha256_file_hex,
+    unix_timestamp_now, verify_artifact,
+};
 use crate::base::{
     DiagCode, Diagnostic, Severity, SourceMap, render_diagnostic, render_diagnostics_json,
 };
@@ -94,6 +98,8 @@ COMMANDS:
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
   twin [--from SOURCE]... [--db URI] [--fk child.col=parent.col]... [--rows N] [--scale F] [--seed S] [--min-group-size K] [--epsilon E] [--format sqlite|parquet|csv] --out PATH
       Synthesize a privacy-safe, FK-coherent, Gaussian-copula synthetic twin from aggregates only (zero real sensitive rows copied).
+  verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]
+      Verify an Ed25519 proof-carrying attestation receipt embedded in Parquet/HTML or sidecar `.dana-receipt.json`.
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -142,6 +148,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "q" => query::cmd_query(rest),
         "diff" => diff::cmd_diff(rest),
         "twin" => twin::cmd_twin(rest),
+        "verify" => cmd_verify(rest),
         "kernel" => cmd_kernel(rest),
         "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
@@ -1045,6 +1052,8 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut use_oracle = false;
     let mut oracle_steps: Option<usize> = None;
     let mut policy_path: Option<PathBuf> = None;
+    let mut attest = false;
+    let mut attest_key_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut db_bindings: HashMap<String, String> = HashMap::new();
     let mut local_http_bindings: HashMap<String, String> = HashMap::new();
@@ -1125,6 +1134,9 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--attest-key=") {
+            attest = true;
+            attest_key_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--allow-export=") {
             match parse_comma_tags(val) {
                 Ok(tags) => allow_export = allow_export.union(&tags),
@@ -1262,6 +1274,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                         }
                     }
                 }
+                "--attest" => attest = true,
+                "--attest-key" => {
+                    i += 1;
+                    let Some(p) = args.get(i) else {
+                        eprintln!("{cmd_name}: `--attest-key` requires a key file path");
+                        return 2;
+                    };
+                    attest = true;
+                    attest_key_path = Some(PathBuf::from(p));
+                }
                 "--allow-export" => {
                     i += 1;
                     let Some(ts) = args.get(i) else {
@@ -1323,6 +1345,18 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         Ok(p) => p,
         Err(d) => return emit_diag_err(&[d], &sm),
     };
+    let require_attest = policy.as_ref().is_some_and(|p| p.require_attestation);
+    if require_attest && !dry_run && !attest {
+        let diag = Diagnostic::error(
+            DiagCode::PolicyError,
+            "`dana.policy` sets `require attestation`: pass `--attest` (and optional `--attest-key FILE`) to `dana run`",
+        );
+        return emit_diag_err(&[diag], &sm);
+    }
+    let policy_min_k = policy
+        .as_ref()
+        .and_then(|p| p.min_group_size.to_i64())
+        .and_then(|v| usize::try_from(v).ok());
     let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
         Ok(l) => l,
         Err(d) => return emit_diag_err(&[d], &sm),
@@ -1360,6 +1394,13 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         }
     }
 
+    let attest_sink = if attest && !dry_run {
+        Some(std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<PathBuf>::new(),
+        )))
+    } else {
+        None
+    };
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         args: prog_args,
@@ -1374,6 +1415,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         sqlite_attachments,
         schema_lock,
         dry_run,
+        attest_sink: attest_sink.clone(),
         ..def_cfg
     };
     if let Err(message) = validate_required_entry_secrets(&lowered.exec, &cfg) {
@@ -1393,6 +1435,54 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     } else {
         run_exec_program_vm(&lowered.exec, &cfg, &VmConfig::default())
     };
+    if let (Some(sink), RunResult::Ok { exit_code: 0, .. }) = (&attest_sink, &res) {
+        let written: Vec<PathBuf> = sink.lock().map(|g| g.clone()).unwrap_or_default();
+        if !written.is_empty() {
+            let keypair = match load_or_generate_keypair(attest_key_path.as_deref()) {
+                Ok(kp) => kp,
+                Err(e) => {
+                    eprintln!("{cmd_name} --attest: {e}");
+                    return 1;
+                }
+            };
+            let formal_tier = if lowered.verified_core.is_some() {
+                "core-v0.1-lean-verified"
+            } else {
+                "surface-checked"
+            };
+            let src_hash = sha256_file_hex(&path);
+            let pol_hash = policy_path.as_deref().and_then(sha256_file_hex);
+            let lock_hash = lock_path.as_deref().and_then(sha256_file_hex);
+            let vendor_hash = path
+                .parent()
+                .map(|d| d.join("vendor/vendor.lock"))
+                .as_deref()
+                .and_then(sha256_file_hex);
+            for artifact in written {
+                let payload = AttestationPayload {
+                    schema_version: "dana.attestation.v1".to_string(),
+                    artifact_path: artifact.display().to_string(),
+                    artifact_sha256: String::new(),
+                    source_sha256: src_hash.clone(),
+                    vendor_lock_sha256: vendor_hash.clone(),
+                    schema_lock_sha256: lock_hash.clone(),
+                    policy_sha256: pol_hash.clone(),
+                    formal_tier: formal_tier.to_string(),
+                    min_group_size: policy_min_k,
+                    suppressed_rows: 0,
+                    inputs: Vec::new(),
+                    created_at_unix: unix_timestamp_now(),
+                };
+                if let Err(e) = attest_artifact_file(&artifact, payload, &keypair) {
+                    eprintln!(
+                        "{cmd_name} --attest: failed to attest `{}`: {e}",
+                        artifact.display()
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
     if json_out {
         return emit_run_result_json(&res);
     }
@@ -3484,6 +3574,117 @@ fn load_policy_for(
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     load_policy_from_dir_or_ancestors(&start_dir, explicit, sm)
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let mut artifact: Option<PathBuf> = None;
+    let mut pubkey_spec: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--pubkey=") {
+            pubkey_spec = Some(v.to_string());
+        } else {
+            match arg {
+                "--pubkey" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana verify: `--pubkey` requires a hex public key or file path");
+                        return 2;
+                    };
+                    pubkey_spec = Some(v.clone());
+                }
+                "--json" => json_out = true,
+                "--help" | "-h" => {
+                    println!("usage: dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]");
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana verify: unknown flag `{flag}`");
+                    return 2;
+                }
+                p if artifact.is_none() => artifact = Some(PathBuf::from(p)),
+                other => {
+                    eprintln!("dana verify: unexpected argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = artifact else {
+        eprintln!("dana verify: missing artifact path");
+        return 2;
+    };
+
+    let expected_pubkey = match pubkey_spec {
+        Some(raw) => {
+            let p = Path::new(&raw);
+            if p.is_file() {
+                match fs::read_to_string(p) {
+                    Ok(s) => Some(s.trim().to_string()),
+                    Err(e) => {
+                        eprintln!("dana verify: cannot read pubkey `{}`: {e}", p.display());
+                        return 2;
+                    }
+                }
+            } else {
+                Some(raw)
+            }
+        }
+        None => None,
+    };
+
+    match verify_artifact(&path, expected_pubkey.as_deref()) {
+        Ok(rep) => {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("artifact".to_string(), JsonValue::Str(rep.artifact_path)),
+                        (
+                            "source".to_string(),
+                            JsonValue::Str(rep.source_kind.to_string())
+                        ),
+                        ("public_key".to_string(), JsonValue::Str(rep.public_key_hex)),
+                        (
+                            "artifact_sha256".to_string(),
+                            JsonValue::Str(rep.artifact_sha256)
+                        ),
+                        ("formal_tier".to_string(), JsonValue::Str(rep.formal_tier)),
+                    ]))
+                );
+            } else {
+                println!(
+                    "VERIFIED {} (source={}, tier={}, pubkey={}, sha256={})",
+                    rep.artifact_path,
+                    rep.source_kind,
+                    rep.formal_tier,
+                    rep.public_key_hex,
+                    rep.artifact_sha256
+                );
+            }
+            0
+        }
+        Err(msg) => {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(false)),
+                        ("error".to_string(), JsonValue::Str(msg)),
+                    ]))
+                );
+            } else {
+                eprintln!("dana verify: FAILED: {msg}");
+            }
+            1
+        }
+    }
 }
 
 fn cmd_mcp(args: &[String]) -> i32 {

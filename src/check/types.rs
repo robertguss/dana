@@ -10783,6 +10783,8 @@ impl<'a> Checker<'a> {
                 let mut seen_bad_mode = false;
                 let mut seen_coerce = false;
                 let mut seen_sheet = false;
+                let mut seen_verified = false;
+                let mut require_verified = false;
                 for arg in args.iter().skip(1) {
                     match arg {
                         CallArg::Positional(e) => {
@@ -10851,6 +10853,31 @@ impl<'a> Checker<'a> {
                                         .with_span(value.span),
                                     );
                                 }
+                            }
+                        }
+                        CallArg::Named { name, value, .. }
+                            if member.name == "read_csv" && name.name == "require_verified" =>
+                        {
+                            if seen_verified {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate `require_verified:` argument",
+                                    )
+                                    .with_span(name.span),
+                                );
+                            }
+                            seen_verified = true;
+                            if let ExprKind::Bool(b) = value.kind {
+                                require_verified = b;
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`require_verified:` must be a boolean literal (`true` or `false`)",
+                                    )
+                                    .with_span(value.span),
+                                );
                             }
                         }
                         CallArg::Named { name, value, .. }
@@ -10925,13 +10952,14 @@ impl<'a> Checker<'a> {
                 let mut out_tags = plty.tags;
                 let hop = match member.name.as_str() {
                     "read_csv" => {
-                        if !error_on_bad_rows && !coerce_integral_floats {
+                        if !error_on_bad_rows && !coerce_integral_floats && !require_verified {
                             ExecHostOp::Core(HostOp::ReadCsv(schema_name))
                         } else {
                             ExecHostOp::ReadCsvEx {
                                 schema: schema_name,
                                 error_on_bad_rows,
                                 coerce_integral_floats,
+                                require_verified,
                             }
                         }
                     }
@@ -10996,13 +11024,36 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
+                let mut require_verified = false;
+                for extra in args.iter().skip(1) {
+                    if let CallArg::Named { name, value, .. } = extra
+                        && name.name == "require_verified"
+                    {
+                        if let ExprKind::Bool(b) = value.kind {
+                            require_verified = b;
+                        } else {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`require_verified:` must be a boolean literal (`true` or `false`)",
+                                )
+                                .with_span(value.span),
+                            );
+                        }
+                    }
+                }
                 let res_ty = Ty::Result {
                     ok_ty: Box::new(Ty::Table(cs.decl.schema.clone())),
                     err_ty: Box::new(Ty::Text),
                 };
+                let hop = if require_verified {
+                    ExecHostOp::ReadParquetVerified(schema_name)
+                } else {
+                    ExecHostOp::Core(HostOp::ReadParquet(cs.decl.schema))
+                };
                 return (
                     ExecExpr::Host {
-                        op: ExecHostOp::Core(HostOp::ReadParquet(cs.decl.schema)),
+                        op: hop,
                         args: vec![rex, pex],
                     },
                     LTy::new(res_ty, plty.tags),

@@ -237,12 +237,15 @@ pub enum ExecHostOp {
     ReadJsonl(Ident),
     /// `files.open_sqlite(path)` -> read-only `ReadDB` handle backed by a local SQLite file.
     OpenSqlite,
-    /// `files.read_csv(path, as: Schema, ...)` with Slice 6.2 `on_bad_rows` / `coerce_integral_floats`.
+    /// `files.read_csv(path, as: Schema, ...)` with Slice 6.2 `on_bad_rows` / `coerce_integral_floats` / `require_verified`.
     ReadCsvEx {
         schema: Ident,
         error_on_bad_rows: bool,
         coerce_integral_floats: bool,
+        require_verified: bool,
     },
+    /// `files.read_parquet(path, as: Schema, require_verified: true)` verifying Ed25519 receipt.
+    ReadParquetVerified(Ident),
     /// `files.read_xlsx(path, sheet: ..., as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadXlsx {
         schema: Ident,

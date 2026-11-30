@@ -87,6 +87,22 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
             continue;
         }
 
+        if let Some(rest) = code.strip_prefix("require")
+            && rest.starts_with(char::is_whitespace)
+        {
+            match rest.trim() {
+                "attestation" => policy.require_attestation = true,
+                other => {
+                    return Err(Diagnostic::error(
+                        DiagCode::PolicyError,
+                        format!("unknown `require` directive `{other}`"),
+                    )
+                    .with_span(span));
+                }
+            }
+            continue;
+        }
+
         if let Some(rest) = code.strip_prefix("forbid")
             && rest.starts_with(char::is_whitespace)
         {

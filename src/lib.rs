@@ -18,6 +18,8 @@
 //! - `oracle`: naive row-by-row differential reference oracle
 
 #[forbid(unsafe_code)]
+pub mod attest;
+#[forbid(unsafe_code)]
 pub mod base;
 #[forbid(unsafe_code)]
 pub mod check;

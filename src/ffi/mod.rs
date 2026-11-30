@@ -4,11 +4,14 @@
 //! Every `unsafe` block in this module is documented with a `// SAFETY:` justification,
 //! and all C resources are wrapped in safe RAII handles with deterministic cleanup.
 
+pub mod crypto;
 pub mod sqlite;
 pub mod tls;
 pub mod tty;
 pub mod zlib;
 pub mod zstd;
+
+pub use crypto::{Ed25519Keypair, ed25519_verify, os_random_bytes};
 
 pub use sqlite::{
     SqliteConn, SqliteFfiError, SqliteOpenMode, SqliteStmt, SqliteValueType, StepResult,

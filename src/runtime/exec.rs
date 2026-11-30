@@ -101,6 +101,8 @@ pub struct RunConfig {
     pub dry_run: bool,
     /// Optional PEM CA certificate file used by `HttpsAllow` (falls back to `DANA_HTTPS_CA_CERT`).
     pub https_ca_cert: Option<std::path::PathBuf>,
+    /// Optional collector receiving real filesystem paths written during execution (used by `dana run --attest`).
+    pub attest_sink: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
 }
 
 impl Default for RunConfig {
@@ -120,6 +122,7 @@ impl Default for RunConfig {
             schema_lock: None,
             dry_run: false,
             https_ca_cert: None,
+            attest_sink: None,
         }
     }
 }
@@ -237,6 +240,9 @@ impl ExecWorld {
             .https_ca_cert
             .clone()
             .or_else(|| std::env::var_os("DANA_HTTPS_CA_CERT").map(std::path::PathBuf::from));
+        ATTEST_WRITTEN_PATHS.with(|slot| {
+            *slot.borrow_mut() = cfg.attest_sink.clone();
+        });
         Self {
             world,
             fake_args: Vec::new(),
@@ -3579,15 +3585,49 @@ impl<'a> Evaluator<'a> {
                 schema,
                 error_on_bad_rows,
                 coerce_integral_floats,
+                require_verified,
             } => match args {
-                [Val::CapReadFiles(handle), Val::Text(path)] => self.eval_read_csv_with_opts(
-                    schema,
-                    *handle,
-                    path,
-                    *error_on_bad_rows,
-                    *coerce_integral_floats,
-                ),
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    if *require_verified && *handle == CapHandle::Real {
+                        let resolved = match &self.ew.work_dir {
+                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+                            _ => PathBuf::from(path),
+                        };
+                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "attestation verification failed: {e}"
+                            )))));
+                        }
+                    }
+                    self.eval_read_csv_with_opts(
+                        schema,
+                        *handle,
+                        path,
+                        *error_on_bad_rows,
+                        *coerce_integral_floats,
+                    )
+                }
                 _ => EvalOut::Failed("read_csv expects (ReadFiles, path)".to_string()),
+            },
+            ExecHostOp::ReadParquetVerified(schema_name) => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    if *handle == CapHandle::Real {
+                        let resolved = match &self.ew.work_dir {
+                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+                            _ => PathBuf::from(path),
+                        };
+                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "attestation verification failed: {e}"
+                            )))));
+                        }
+                    }
+                    let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
+                        return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
+                    };
+                    self.eval_read_parquet(&cs.decl.schema, *handle, path)
+                }
+                _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
             },
             ExecHostOp::ReadXlsx { schema, sheet } => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
@@ -8640,13 +8680,43 @@ fn write_file_maybe_private(
         Some(base) => base.join(full_rel),
         None => PathBuf::from(full_rel),
     };
+    let result = write_file_maybe_private_inner(&out_path, work_dir, full_rel, private, writer);
+    if result.is_ok() {
+        record_thread_written_path(out_path);
+    }
+    result
+}
+
+std::thread_local! {
+    static ATTEST_WRITTEN_PATHS: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_thread_written_path(path: PathBuf) {
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut guard) = sink.lock()
+            && !guard.contains(&path)
+        {
+            guard.push(path);
+        }
+    });
+}
+
+fn write_file_maybe_private_inner(
+    out_path: &Path,
+    work_dir: Option<&Path>,
+    full_rel: &str,
+    private: bool,
+    writer: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     if !private {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut f = File::create(&out_path)?;
+        let mut f = File::create(out_path)?;
         writer(&mut f)?;
         f.flush()?;
         return Ok(());
@@ -8721,7 +8791,7 @@ fn write_file_maybe_private(
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp_path, &out_path) {
+    if let Err(e) = fs::rename(&tmp_path, out_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }

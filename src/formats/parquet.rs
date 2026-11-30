@@ -764,6 +764,7 @@ struct FileMetaData {
     schema: Vec<SchemaElement>,
     num_rows: i64,
     row_groups: Vec<RowGroup>,
+    key_value_metadata: Vec<(String, Option<String>)>,
     created_by: Option<String>,
 }
 
@@ -934,6 +935,18 @@ fn write_file_metadata(w: &mut ThriftWriter, fm: &FileMetaData) {
     w.write_list_header(CT_STRUCT, fm.row_groups.len());
     for rg in &fm.row_groups {
         write_row_group(w, rg);
+    }
+    if !fm.key_value_metadata.is_empty() {
+        w.write_field_header(&mut last, 5, CT_LIST);
+        w.write_list_header(CT_STRUCT, fm.key_value_metadata.len());
+        for (k, v) in &fm.key_value_metadata {
+            let mut klast = 0i16;
+            w.write_str_field(&mut klast, 1, k);
+            if let Some(val) = v {
+                w.write_str_field(&mut klast, 2, val);
+            }
+            w.write_stop();
+        }
     }
     if let Some(cb) = &fm.created_by {
         w.write_str_field(&mut last, 6, cb);
@@ -1158,6 +1171,7 @@ fn read_file_metadata(r: &mut ThriftReader<'_>) -> Result<FileMetaData, String> 
         schema: Vec::new(),
         num_rows: 0,
         row_groups: Vec::new(),
+        key_value_metadata: Vec::new(),
         created_by: None,
     };
     while let Some((fid, ct)) = r.read_field_header(&mut last)? {
@@ -1174,6 +1188,22 @@ fn read_file_metadata(r: &mut ThriftReader<'_>) -> Result<FileMetaData, String> 
                 let (_, count) = r.read_list_header()?;
                 for _ in 0..count {
                     fm.row_groups.push(read_row_group(r)?);
+                }
+            }
+            (5, CT_LIST) => {
+                let (_, count) = r.read_list_header()?;
+                for _ in 0..count {
+                    let mut klast = 0i16;
+                    let mut key = String::new();
+                    let mut val = None;
+                    while let Some((kfid, kct)) = r.read_field_header(&mut klast)? {
+                        match (kfid, kct) {
+                            (1, CT_BINARY) => key = r.read_string()?,
+                            (2, CT_BINARY) => val = Some(r.read_string()?),
+                            _ => r.skip_field(kct)?,
+                        }
+                    }
+                    fm.key_value_metadata.push((key, val));
                 }
             }
             (6, CT_BINARY) => fm.created_by = Some(r.read_string()?),
@@ -2210,6 +2240,7 @@ pub fn write_parquet_bytes_with_options(
         schema: schema_elems,
         num_rows: tv.rows.len() as i64,
         row_groups,
+        key_value_metadata: Vec::new(),
         created_by: Some("dana native parquet writer 0.6".to_string()),
     };
     let mut fm_w = ThriftWriter::new();
@@ -4826,6 +4857,7 @@ pub fn write_parquet_vm_table_bytes_with_options(
         schema: schema_elems,
         num_rows: total_rows as i64,
         row_groups,
+        key_value_metadata: Vec::new(),
         created_by: Some("dana native parquet writer 0.6".to_string()),
     };
     let mut fm_w = ThriftWriter::new();
@@ -4839,4 +4871,87 @@ pub fn write_parquet_vm_table_bytes_with_options(
     out.extend_from_slice(PARQUET_MAGIC);
 
     Ok(out)
+}
+
+/// Read all `key_value_metadata` entries from a Parquet file's footer.
+///
+/// # Errors
+/// Returns an error string on malformed Parquet magic or footer metadata.
+pub fn read_parquet_kv_metadata(bytes: &[u8]) -> Result<Vec<(String, Option<String>)>, String> {
+    let fm = read_parquet_footer(bytes)?;
+    Ok(fm.key_value_metadata)
+}
+
+/// Embed or replace a `(key, value)` entry inside a Parquet file's footer `key_value_metadata`
+/// without re-encoding row groups.
+///
+/// # Errors
+/// Returns an error string on malformed Parquet bytes or oversized footer.
+pub fn embed_parquet_kv_metadata(bytes: &[u8], key: &str, value: &str) -> Result<Vec<u8>, String> {
+    if bytes.len() < 12
+        || &bytes[..4] != PARQUET_MAGIC
+        || &bytes[bytes.len() - 4..] != PARQUET_MAGIC
+    {
+        return Err("invalid Parquet file magic".to_string());
+    }
+    let footer_len = u32::from_le_bytes(
+        bytes[bytes.len() - 8..bytes.len() - 4]
+            .try_into()
+            .map_err(|_| "failed to read Parquet footer length".to_string())?,
+    ) as usize;
+    if footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12 > bytes.len() {
+        return Err(format!("invalid Parquet footer length ({footer_len})"));
+    }
+    let footer_start = bytes.len() - 8 - footer_len;
+    let mut fm = read_parquet_footer(bytes)?;
+    fm.key_value_metadata.retain(|(k, _)| k != key);
+    fm.key_value_metadata
+        .push((key.to_string(), Some(value.to_string())));
+
+    let mut fm_w = ThriftWriter::new();
+    write_file_metadata(&mut fm_w, &fm);
+    let fm_bytes = fm_w.into_bytes();
+    let new_len = u32::try_from(fm_bytes.len())
+        .map_err(|_| "Parquet footer metadata exceeds u32".to_string())?;
+
+    let mut out = Vec::with_capacity(footer_start + fm_bytes.len() + 8);
+    out.extend_from_slice(&bytes[..footer_start]);
+    out.extend_from_slice(&fm_bytes);
+    out.extend_from_slice(&new_len.to_le_bytes());
+    out.extend_from_slice(PARQUET_MAGIC);
+    Ok(out)
+}
+
+/// Compute a canonical tamper-evident SHA-256 hex digest over all Parquet data bytes and footer
+/// metadata excluding any `exclude_kv_key` entry (such as `dana.attestation.v1`).
+///
+/// # Errors
+/// Returns an error string on malformed Parquet bytes.
+pub fn parquet_attestable_digest(bytes: &[u8], exclude_kv_key: &str) -> Result<String, String> {
+    if bytes.len() < 12
+        || &bytes[..4] != PARQUET_MAGIC
+        || &bytes[bytes.len() - 4..] != PARQUET_MAGIC
+    {
+        return Err("invalid Parquet file magic".to_string());
+    }
+    let footer_len = u32::from_le_bytes(
+        bytes[bytes.len() - 8..bytes.len() - 4]
+            .try_into()
+            .map_err(|_| "failed to read Parquet footer length".to_string())?,
+    ) as usize;
+    if footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12 > bytes.len() {
+        return Err(format!("invalid Parquet footer length ({footer_len})"));
+    }
+    let footer_start = bytes.len() - 8 - footer_len;
+    let mut fm = read_parquet_footer(bytes)?;
+    fm.key_value_metadata.retain(|(k, _)| k != exclude_kv_key);
+    let mut fm_w = ThriftWriter::new();
+    write_file_metadata(&mut fm_w, &fm);
+    let fm_bytes = fm_w.into_bytes();
+    let mut canonical = Vec::with_capacity(footer_start + fm_bytes.len());
+    canonical.extend_from_slice(&bytes[..footer_start]);
+    canonical.extend_from_slice(&fm_bytes);
+    Ok(crate::formats::crypto::to_hex_lower(
+        &crate::formats::crypto::sha256(&canonical),
+    ))
 }
