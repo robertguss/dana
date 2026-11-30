@@ -6,6 +6,7 @@
 
 pub mod sqlite;
 pub mod tls;
+pub mod tty;
 pub mod zlib;
 pub mod zstd;
 
