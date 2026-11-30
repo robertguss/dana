@@ -10,6 +10,7 @@
 //! - Z-score and interquartile range (IQR) outlier flagging with privacy tag propagation
 //! - Privacy-redacted dataset profiling (`profile.rs`).
 
+pub mod dp;
 pub mod phase2;
 pub mod profile;
 

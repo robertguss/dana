@@ -87,6 +87,48 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
             continue;
         }
 
+        if let Some(rest) = code.strip_prefix("min_l_diversity")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let l_val: usize = rest.trim().parse().map_err(|_| {
+                Diagnostic::error(
+                    DiagCode::PolicyError,
+                    format!("invalid `min_l_diversity` integer `{}`", rest.trim()),
+                )
+                .with_span(span)
+            })?;
+            if l_val < 2 {
+                return Err(Diagnostic::error(
+                    DiagCode::PolicyError,
+                    "`min_l_diversity` must be at least 2",
+                )
+                .with_span(span));
+            }
+            policy.min_l_diversity = Some(l_val);
+            continue;
+        }
+
+        if let Some(rest) = code.strip_prefix("budget_ceiling")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let eps: f64 = rest.trim().parse().map_err(|_| {
+                Diagnostic::error(
+                    DiagCode::PolicyError,
+                    format!("invalid `budget_ceiling` epsilon `{}`", rest.trim()),
+                )
+                .with_span(span)
+            })?;
+            if !eps.is_finite() || eps <= 0.0 {
+                return Err(Diagnostic::error(
+                    DiagCode::PolicyError,
+                    "`budget_ceiling` must be a finite positive epsilon",
+                )
+                .with_span(span));
+            }
+            policy.dp_epsilon_ceiling_micros = Some((eps * 1_000_000.0).round() as u64);
+            continue;
+        }
+
         if let Some(rest) = code.strip_prefix("require")
             && rest.starts_with(char::is_whitespace)
         {

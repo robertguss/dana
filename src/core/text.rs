@@ -3252,6 +3252,8 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
     }
     Ok(Policy {
         min_group_size: decode_big_nat(mg)?,
+        min_l_diversity: None,
+        dp_epsilon_ceiling_micros: None,
         forbid_manual_declassify: decode_bool(fmd)?,
         forbid_repl_sensitive: decode_bool(frs)?,
         allow_console: decode_tag_set(ac)?,
