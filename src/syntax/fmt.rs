@@ -218,6 +218,38 @@ impl<'a> Formatter<'a> {
             self.emit_inline_comment_after(field.span);
             self.out.push('\n');
         }
+        for key in &s.keys {
+            self.emit_comments_before(key.span.start, 1, false);
+            self.indent(1);
+            if key.cols.len() == 1 {
+                let _ = write!(self.out, "key .{}", key.cols[0].name);
+            } else {
+                let list = key
+                    .cols
+                    .iter()
+                    .map(|c| format!(".{}", c.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = write!(self.out, "key ({list})");
+            }
+            self.emit_inline_comment_after(key.span);
+            self.out.push('\n');
+        }
+        for rel in &s.relations {
+            self.emit_comments_before(rel.span.start, 1, false);
+            self.indent(1);
+            let kw = match rel.kind {
+                SchemaRelKind::HasMany => "has_many",
+                SchemaRelKind::BelongsTo => "belongs_to",
+            };
+            let _ = write!(
+                self.out,
+                "{kw} {}: {} on .{}",
+                rel.name.name, rel.target_schema.name, rel.on_col.name
+            );
+            self.emit_inline_comment_after(rel.span);
+            self.out.push('\n');
+        }
         self.emit_comments_before(s.span.end, 1, false);
         self.out.push_str("end\n");
     }

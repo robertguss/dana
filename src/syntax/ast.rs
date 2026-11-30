@@ -111,11 +111,34 @@ pub struct TagDecl {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaRelKind {
+    HasMany,
+    BelongsTo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaKeyDecl {
+    pub cols: Vec<SpannedName>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaRelation {
+    pub kind: SchemaRelKind,
+    pub name: SpannedName,
+    pub target_schema: SpannedName,
+    pub on_col: SpannedName,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaDecl {
     pub name: SpannedName,
     pub tags: Vec<SpannedName>,
     pub fields: Vec<SchemaField>,
+    pub keys: Vec<SchemaKeyDecl>,
+    pub relations: Vec<SchemaRelation>,
     pub span: Span,
 }
 

@@ -477,6 +477,7 @@ impl<'a> Checker<'a> {
             for item in &rm.module.items {
                 if let TopItem::Schema(s) = item {
                     self.compile_schema_constraints(s);
+                    self.validate_schema_keys_and_relations(s);
                 }
             }
         }
@@ -1531,6 +1532,68 @@ impl<'a> Checker<'a> {
                 constraints: vec![None; s.fields.len()],
             },
         );
+    }
+
+    fn validate_schema_keys_and_relations(&mut self, s: &ast::SchemaDecl) {
+        let Some(existing) = self.schemas.get(&s.name.name).cloned() else {
+            return;
+        };
+        let mut seen_key_cols = std::collections::HashSet::new();
+        for key in &s.keys {
+            for col in &key.cols {
+                if !existing.decl.schema.cols.iter().any(|c| c.name == col.name) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::SchemaError,
+                            format!(
+                                "schema `{}` key references unknown column `.{}`",
+                                s.name.name, col.name
+                            ),
+                        )
+                        .with_span(col.span),
+                    );
+                } else {
+                    seen_key_cols.insert(col.name.clone());
+                }
+            }
+        }
+        for rel in &s.relations {
+            let Some(target) = self.schemas.get(&rel.target_schema.name).cloned() else {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::SchemaError,
+                        format!(
+                            "schema `{}` relation `{}` references unknown schema `{}`",
+                            s.name.name, rel.name.name, rel.target_schema.name
+                        ),
+                    )
+                    .with_span(rel.target_schema.span),
+                );
+                continue;
+            };
+            let check_schema = match rel.kind {
+                ast::SchemaRelKind::HasMany => (&target.decl.schema, &rel.target_schema.name),
+                ast::SchemaRelKind::BelongsTo => (&existing.decl.schema, &s.name.name),
+            };
+            if !check_schema
+                .0
+                .cols
+                .iter()
+                .any(|c| c.name == rel.on_col.name)
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::SchemaError,
+                        format!(
+                            "relation `{}` references unknown column `.{}` on schema `{}`",
+                            rel.name.name, rel.on_col.name, check_schema.1
+                        ),
+                    )
+                    .with_span(rel.on_col.span),
+                );
+            }
+        }
+        let _ = seen_key_cols;
     }
 
     fn compile_schema_constraints(&mut self, s: &ast::SchemaDecl) {

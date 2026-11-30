@@ -35,7 +35,11 @@ pub mod formats;
 #[forbid(unsafe_code)]
 pub mod kernel;
 #[forbid(unsafe_code)]
+pub mod lineage;
+#[forbid(unsafe_code)]
 pub mod lower;
+#[forbid(unsafe_code)]
+pub mod lsp;
 #[forbid(unsafe_code)]
 pub mod mcp;
 #[forbid(unsafe_code)]

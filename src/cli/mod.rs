@@ -103,6 +103,12 @@ COMMANDS:
       Verify an Ed25519 proof-carrying attestation receipt embedded in Parquet/HTML or sidecar `.dana-receipt.json`.
   trace [--from SOURCE] [--why-dropped col=val] [--blame-null .col] [--watch] [--json] [--policy FILE] [SOURCE] \"<pipeline>\"
       Trace pipeline stage waterfall, pinpoint dropped rows & null origins, or hot-reload incrementally with `--watch`.
+  lsp [--work-dir DIR] [--policy FILE] [--schema-lock FILE]
+      Start the zero-crate JSON-RPC 2.0 LSP server over stdio (diagnostics, hover, inlay hints, completions, quick-fixes, CodeLens).
+  lineage [--format mermaid|html|json|openlineage] [--out FILE] <PATH...>
+      Export multi-file column-level lineage and sensitivity-flow graphs.
+  index [--json] [PATH...]
+      Emit a zero-LLM symbol, schema, key, relation, and sink index for the codebase.
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -153,6 +159,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         "twin" => twin::cmd_twin(rest),
         "verify" => cmd_verify(rest),
         "trace" => trace::cmd_trace(rest),
+        "lsp" => cmd_lsp(rest),
+        "lineage" => cmd_lineage(rest),
+        "index" => cmd_index(rest),
         "kernel" => cmd_kernel(rest),
         "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
@@ -1621,6 +1630,7 @@ fn parse_schema_list(raw: &str) -> Result<Vec<String>, String> {
 
 fn cmd_schema_sync(args: &[String]) -> i32 {
     let mut db_specs: Vec<(String, String)> = Vec::new();
+    let mut modb_specs: Vec<(String, String)> = Vec::new();
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut schemas: Vec<String> = Vec::new();
     let mut out_path = PathBuf::from("schema.lock");
@@ -1637,6 +1647,12 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--modb=") {
+            let (name, url) = match val.split_once('=') {
+                Some((n, u)) if !n.contains("://") => (n.to_string(), u.to_string()),
+                _ => ("MoDB".to_string(), val.to_string()),
+            };
+            modb_specs.push((name, url));
         } else if let Some(val) = arg.strip_prefix("--attach=") {
             match parse_attach_spec(val) {
                 Ok(spec) => sqlite_attachments.push(spec),
@@ -1721,10 +1737,22 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
                     };
                     out_path = PathBuf::from(p);
                 }
+                "--modb" => {
+                    i += 1;
+                    let Some(val) = args.get(i) else {
+                        eprintln!("dana schema-sync: `--modb` requires `[Name=]URL`");
+                        return 2;
+                    };
+                    let (name, url) = match val.split_once('=') {
+                        Some((n, u)) if !n.contains("://") => (n.to_string(), u.to_string()),
+                        _ => ("MoDB".to_string(), val.clone()),
+                    };
+                    modb_specs.push((name, url));
+                }
                 "--json" => json_out = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock] [--json]"
+                        "usage: dana schema-sync --db Name=URI [--modb [Name=]URL]... [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock] [--json]"
                     );
                     return 0;
                 }
@@ -1741,8 +1769,8 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         i += 1;
     }
 
-    if db_specs.is_empty() {
-        eprintln!("dana schema-sync: provide at least one `--db Name=URI`");
+    if db_specs.is_empty() && modb_specs.is_empty() {
+        eprintln!("dana schema-sync: provide at least one `--db Name=URI` or `--modb [Name=]URL`");
         return 2;
     }
 
@@ -1798,6 +1826,20 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("dana schema-sync: failed introspecting `{db_name}`: {e}");
+                return 1;
+            }
+        };
+        let (merged, report) = merge_schema_lock(&lock, &fresh);
+        lock = merged;
+        if !json_out {
+            print!("{report}");
+        }
+    }
+    for (db_name, url) in &modb_specs {
+        let fresh = match crate::lineage::fetch_modb_locked_db(db_name, url) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("dana schema-sync --modb: {e}");
                 return 1;
             }
         };
@@ -3689,6 +3731,200 @@ fn cmd_verify(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn cmd_lsp(args: &[String]) -> i32 {
+    let mut work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--work-dir=") {
+            work_dir = PathBuf::from(v);
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(v));
+        } else {
+            match arg {
+                "--work-dir" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--work-dir` requires a directory");
+                        return 2;
+                    };
+                    work_dir = PathBuf::from(v);
+                }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--policy` requires a file");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--schema-lock` requires a file");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(v));
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana lsp [--work-dir DIR] [--policy FILE] [--schema-lock FILE]"
+                    );
+                    return 0;
+                }
+                other => {
+                    eprintln!("dana lsp: unknown argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let policy = load_policy_for_dir(&work_dir, policy_path.as_deref())
+        .ok()
+        .flatten();
+    let schema_lock = load_schema_lock_for(&work_dir.join("main.dana"), lock_path.as_deref())
+        .ok()
+        .flatten();
+    let cfg = crate::lsp::LspConfig {
+        work_dir,
+        policy,
+        schema_lock,
+    };
+    if let Err(e) = crate::lsp::run_lsp_stdio(cfg) {
+        eprintln!("dana lsp: {e}");
+        return 1;
+    }
+    0
+}
+
+fn cmd_lineage(args: &[String]) -> i32 {
+    let mut fmt = crate::lineage::LineageFormat::Mermaid;
+    let mut out_path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--format=") {
+            match crate::lineage::LineageFormat::parse(v) {
+                Ok(f) => fmt = f,
+                Err(e) => {
+                    eprintln!("dana lineage: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else {
+            match arg {
+                "--format" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!(
+                            "dana lineage: `--format` requires mermaid|html|json|openlineage"
+                        );
+                        return 2;
+                    };
+                    match crate::lineage::LineageFormat::parse(v) {
+                        Ok(f) => fmt = f,
+                        Err(e) => {
+                            eprintln!("dana lineage: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--out" | "-o" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lineage: `--out` requires a file path");
+                        return 2;
+                    };
+                    out_path = Some(PathBuf::from(v));
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana lineage [--format mermaid|html|json|openlineage] [--out FILE] [PATH...]"
+                    );
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana lineage: unknown flag `{flag}`");
+                    return 2;
+                }
+                p => paths.push(PathBuf::from(p)),
+            }
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let files = match expand_dana_paths(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dana lineage: {e}");
+            return 2;
+        }
+    };
+    let index = match crate::lineage::build_codebase_index(&files) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("dana lineage: {e}");
+            return 1;
+        }
+    };
+    let rendered = crate::lineage::render_lineage(&index, fmt);
+    if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, rendered) {
+            eprintln!("dana lineage: cannot write `{}`: {e}", p.display());
+            return 1;
+        }
+    } else {
+        print!("{rendered}");
+    }
+    0
+}
+
+fn cmd_index(args: &[String]) -> i32 {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for a in args {
+        if matches!(a.as_str(), "--help" | "-h") {
+            println!("usage: dana index [--json] [PATH...]");
+            return 0;
+        } else if a == "--json" {
+            continue;
+        } else if a.starts_with('-') {
+            eprintln!("dana index: unknown flag `{a}`");
+            return 2;
+        } else {
+            paths.push(PathBuf::from(a));
+        }
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let files = match expand_dana_paths(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dana index: {e}");
+            return 2;
+        }
+    };
+    let index = match crate::lineage::build_codebase_index(&files) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("dana index: {e}");
+            return 1;
+        }
+    };
+    print!("{}", crate::lineage::render_index_json(&index));
+    0
 }
 
 fn cmd_mcp(args: &[String]) -> i32 {

@@ -2,7 +2,7 @@ CC ?= gcc
 BISON ?= bison
 CFLAGS ?= -std=c17 -Wall -Wextra -Werror -O2
 
-.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-diff fuzz-parsers fuzz-soak soak learnability bench keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 clean
+.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-wave2 test-diff fuzz-parsers fuzz-soak soak learnability bench keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 clean
 
 build/dana.tab.c build/dana.tab.h: grammar/dana.y
 	mkdir -p build
@@ -78,6 +78,9 @@ test-wave0:
 
 test-wave1:
 	cargo test --test wave1_pii_infer --test wave1_repl_tty --test wave1_instant_mode --test wave1_mcp_privacy --test wave1_reports_viz --test wave1_kernel_async --test wave1_cli_parity
+
+test-wave2:
+	cargo test --test wave2_twin --test wave2_attest --test wave2_trace --test wave2_platform
 
 test-diff:
 	cargo test --test differential_vm --test differential_sql --test differential_lean
