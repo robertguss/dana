@@ -7,7 +7,7 @@ long-running systems and living services, Dana is built for databases, ETL pipel
 operational and financial analytics, practical statistics, and clean reporting—fast by
 default, batteries included, and safe around sensitive data like PII and FERPA records.
 
-> **Status: Dana v0.7 (`v0.7.2`, pre-1.0) — Capability-Gated Local HTTP (`LocalHttpAllow`) & Unix Domain Sockets (`LocalSocketAllow`), Typed `Json.encode` & `struct`/Row/`Map` JSON HTTP Bodies, `List(Text).join`, `JsonResponse.has?`, `ready:FILE` Dynamic Port Binding, Redacted `dry-run` Network & SQLite Previews, 13-Parser Fuzzer (`v1.0` GA held for production soak).**
+> **Status: Dana v0.7 (`v0.7.3`, pre-1.0, Wave 0 hardened) — Capability-Gated Local HTTP (`LocalHttpAllow`) & Unix Domain Sockets (`LocalSocketAllow`), Typed `Json.encode` & `struct`/Row/`Map` JSON HTTP Bodies, `List(Text).join`, `JsonResponse.has?`, `ready:FILE` Dynamic Port Binding, Redacted `dry-run` Network & SQLite Previews, 13-Parser Fuzzer (`v1.0` GA held for production soak).**
 > Dana's 0-conflict Bison IELR(1) executable grammar (`make grammar`), Lean 4 formal core with
 > soundness & non-interference proofs (`make formal`), **Zero-Crate Rust** compiler, 2,048-row
 > vectorized columnar VM with pure-UDF bytecode inlining, direct streaming-columnar CSV/TSV &
@@ -126,11 +126,11 @@ Rust 1.90+ and the system C libraries behind `src/ffi/` (`zlib`, `zstd`, `sqlite
 ```sh
 # macOS (Apple Silicon / Intel)
 brew install pkg-config openssl@3 zstd
-cargo install --git https://github.com/robertguss/dana --tag v0.7.2
+cargo install --git https://github.com/robertguss/dana --tag v0.7.3
 
 # Ubuntu / Debian
 sudo apt-get install -y pkg-config libssl-dev libsqlite3-dev libzstd-dev zlib1g-dev
-cargo install --git https://github.com/robertguss/dana --tag v0.7.2
+cargo install --git https://github.com/robertguss/dana --tag v0.7.3
 ```
 
 ## Quickstart CLI
@@ -170,16 +170,16 @@ dana repl --db Seminary=sqlite:///path/to/seminary.db
   parsed by the [0-conflict Bison IELR(1) grammar](grammar/README.md) (`make grammar`) and
   type-checked under `dana check`.
 - [End-to-End Benchmarks vs. Python](benchmarks/RESULTS.md): reproducible real-world pipeline
-  benchmarks comparing Dana `v0.7.2` against Python stdlib/`sqlite3`, Pandas, and Polars across
+  benchmarks comparing Dana `v0.7.3` against Python stdlib/`sqlite3`, Pandas, and Polars across
   CSV+UDF ETL (`368.3 ms / 116.9 MiB`, **5.04× faster than Pandas**), 500k×50k columnar Parquet joins
   (`152.8 ms / 99.2 MiB`, **1.83× faster than Polars**), 250k-row SQLite pushdown + FERPA privacy
   (`107.8 ms / 22.2 MiB`, **3.35× faster than Polars**), and 200k-row Zstd Parquet stats & HTML5
   reporting (`125.1 ms / 53.2 MiB`, **1.95× faster than Polars**), with exact cell-for-cell parity
-  assertions and full `v0.3.0 -> v0.7.2` speedup & RSS comparisons.
+  assertions and full `v0.3.0 -> v0.7.3` speedup & RSS comparisons.
 - [AI Learnability Evaluation v0.7](docs/evals/learnability-v0.7-results.md)
   ([Prospective Protocol](docs/evals/learnability-v0.7.md)): blind 4-model / 2-family
   evaluation (`claude-sonnet-5-5`, `claude-haiku-5-5`, `gemini-4-neon`, `gemini-4-argon`)
-  covering `v0.5–v0.7.2` features solely from `dana guide` — **16/16 (100%)** Stage 2 strict pass,
+  covering `v0.5–v0.7.3` features solely from `dana guide` — **16/16 (100%)** Stage 2 strict pass,
   **15/16 (93.8%)** Attempt-1 hidden E2E + privacy pass, **0** privacy/policy/secret leaks, and
   **100%** canonical formatting compliance.
 - [AI Learnability Evaluation v0.3](docs/evals/learnability-v0.3-results.md)
@@ -188,7 +188,7 @@ dana repl --db Seminary=sqlite:///path/to/seminary.db
   writing 6 unseen pipelines solely from `dana guide` — **24/24 (100%)** Stage 2 strict pass,
   **21/24 (87.5%)** Stage 1 first-shot functional pass, **0** privacy/policy leaks, and
   **100%** canonical formatting compliance.
-- [Eleven Sample Programs](examples/README.md): realistic `.dana` scripts across higher ed,
+- [Thirteen Sample Programs](examples/README.md): realistic `.dana` scripts across higher ed,
   SaaS, fintech, DevOps logs, healthcare, exploratory statistics, and local service/MoDB ETL sync.
 - [Design Charter v1](docs/CHARTER.md): locked-in design pillars, non-goals, and principles.
 - [Privacy & Declassification Model](docs/design/privacy.md): sensitivity tag algebra,
@@ -207,7 +207,9 @@ dana repl --db Seminary=sqlite:///path/to/seminary.db
 make check-all   # 0-conflict Bison grammar + Lean 4 proofs + Rust fmt/clippy/doc/test suite
 make test-v06    # run v0.6 dogfood hardening suite (numerics, CSV, coarsen, SQLite attach, date pushdown, dedupe_by)
 make test-v07    # run v0.7 capability-gated LocalHttpAllow / LocalSocketAllow suite
-make check-v06   # full v0.6 gate: check-all + 12-parser fuzzer + differential soak/privacy + learnability harness
+make test-v073   # run v0.7.3 DX regression suite
+make test-wave0  # run Wave 0 security/privacy/pushdown hardening suite
+make check-v07   # full v0.7.3/Wave 0 gate
 ```
 
 ## License

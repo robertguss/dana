@@ -2910,17 +2910,27 @@ impl PushedNode {
         if agg_items.is_empty() {
             return Err("empty Summarize cannot be pushed".to_string());
         }
-        // Core IR orders output group keys in input schema column order.
-        let ordered_group_cols: Vec<ColSpec> = self
-            .schema
-            .cols
-            .iter()
-            .filter(|c| group_keys_raw.contains(&c.name))
-            .map(|c| ColSpec {
-                agg_kind: AggKind::GroupKey,
-                ..c.clone()
-            })
-            .collect();
+        let ordered_group_cols: Vec<ColSpec> = if sort_groups_core {
+            self.schema
+                .cols
+                .iter()
+                .filter(|c| group_keys_raw.contains(&c.name))
+                .map(|c| ColSpec {
+                    agg_kind: AggKind::GroupKey,
+                    ..c.clone()
+                })
+                .collect()
+        } else {
+            group_keys_raw
+                .iter()
+                .filter_map(|key| {
+                    self.schema.find_col(key).map(|c| ColSpec {
+                        agg_kind: AggKind::GroupKey,
+                        ..c.clone()
+                    })
+                })
+                .collect()
+        };
         if ordered_group_cols.len() != group_keys_raw.len() {
             return Err("GroupBy references missing or duplicate key column".to_string());
         }

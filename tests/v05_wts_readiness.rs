@@ -357,6 +357,10 @@ fn rewrite_pg_sql_to_sqlite(sql: &str) -> String {
     // 1. Replace SUBSTRING(expr FROM start FOR len) -> SUBSTR(expr, start, len)
     //    and Postgres `COLLATE "C"` -> SQLite `COLLATE BINARY`
     let sql = sql
+        .replace(
+            "FROM __dana_upsert_stage ON CONFLICT",
+            "FROM __dana_upsert_stage WHERE 1=1 ON CONFLICT",
+        )
         .replace(r#"COLLATE "C""#, "COLLATE BINARY")
         .replace("BTRIM(", "TRIM(")
         .replace("CHR(", "CHAR(")
@@ -469,6 +473,154 @@ fn rewrite_substring_call(rest: &str) -> Option<(usize, String)> {
     Some((cp, format!("{s_part}, {start_part}, {len_part}")))
 }
 
+fn pg_copy_unescape(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= raw.len() {
+            return Err("dangling backslash in COPY text field".to_string());
+        }
+        let decoded = match raw[i] {
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b'\\' => b'\\',
+            other => other,
+        };
+        out.push(decoded);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn hex_decode_copy_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("odd-length hex bytea in COPY field".to_string());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("invalid bytea hex")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("invalid bytea hex")?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn bind_copy_text_field(
+    stmt: &mut dana::ffi::sqlite::SqliteStmt,
+    idx: i32,
+    raw: &[u8],
+) -> Result<(), String> {
+    if raw == b"\\N" {
+        return stmt.bind_null(idx).map_err(|e| e.to_string());
+    }
+    let decoded = pg_copy_unescape(raw)?;
+    let text = String::from_utf8_lossy(&decoded).into_owned();
+    if let Some(hex) = text.strip_prefix("\\x") {
+        let bytes = hex_decode_copy_bytes(hex)?;
+        return stmt.bind_blob(idx, &bytes).map_err(|e| e.to_string());
+    }
+    if text == "true" || text == "t" {
+        return stmt.bind_int64(idx, 1).map_err(|e| e.to_string());
+    }
+    if text == "false" || text == "f" {
+        return stmt.bind_int64(idx, 0).map_err(|e| e.to_string());
+    }
+    if let Ok(n) = text.parse::<i64>() {
+        return stmt.bind_int64(idx, n).map_err(|e| e.to_string());
+    }
+    if let Ok(f) = text.parse::<f64>()
+        && text.contains(['.', 'e', 'E'])
+    {
+        return stmt.bind_double(idx, f).map_err(|e| e.to_string());
+    }
+    stmt.bind_text(idx, &text).map_err(|e| e.to_string())
+}
+
+fn handle_copy_query(
+    stream: &mut TcpStream,
+    sqlite: &SqliteConn,
+    sql: &str,
+) -> Result<bool, String> {
+    let trimmed = sql.trim();
+    if !trimmed.to_ascii_uppercase().starts_with("COPY ") {
+        return Ok(false);
+    }
+    let rest = trimmed[5..].trim_start();
+    let table_end = rest
+        .find(char::is_whitespace)
+        .ok_or("COPY missing column list")?;
+    let table = &rest[..table_end];
+    let after_table = rest[table_end..].trim_start();
+    if !after_table.starts_with('(') {
+        return Err("COPY missing parenthesized column list".to_string());
+    }
+    let close = after_table
+        .find(')')
+        .ok_or("COPY unterminated column list")?;
+    let cols_sql = &after_table[..=close];
+    let inner_cols = &after_table[1..close];
+    let ncols = inner_cols
+        .split(',')
+        .filter(|c| !c.trim().is_empty())
+        .count();
+
+    let mut response = Vec::with_capacity(3 + ncols * 2);
+    response.push(0);
+    response.extend_from_slice(&(ncols as i16).to_be_bytes());
+    for _ in 0..ncols {
+        response.extend_from_slice(&0i16.to_be_bytes());
+    }
+    srv_write_msg(stream, b'G', &response).map_err(|e| e.to_string())?;
+
+    let mut copy_buf = Vec::new();
+    loop {
+        let Some((tag, payload)) = srv_read_msg(stream).map_err(|e| e.to_string())? else {
+            return Err("EOF during COPY data".to_string());
+        };
+        match tag {
+            b'd' => copy_buf.extend_from_slice(&payload),
+            b'c' => break,
+            b'f' => return Err("COPY failed by client".to_string()),
+            other => return Err(format!("unexpected COPY message tag {other}")),
+        }
+    }
+
+    let insert_sql = format!(
+        "INSERT INTO {table} {cols_sql} VALUES ({})",
+        vec!["?"; ncols].join(", ")
+    );
+    let mut row_count = 0usize;
+    for line in copy_buf.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
+        if fields.len() != ncols {
+            return Err(format!(
+                "COPY row has {} fields, expected {ncols}",
+                fields.len()
+            ));
+        }
+        let mut stmt = sqlite.prepare(&insert_sql).map_err(|e| e.to_string())?;
+        for (idx, field) in fields.iter().enumerate() {
+            bind_copy_text_field(&mut stmt, (idx + 1) as i32, field)?;
+        }
+        while stmt.step().map_err(|e| e.to_string())? == StepResult::Row {}
+        row_count += 1;
+    }
+    srv_write_msg(stream, b'C', format!("COPY {row_count}\0").as_bytes())
+        .map_err(|e| e.to_string())?;
+    srv_write_msg(stream, b'Z', b"I").map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 fn serve_pg_conn(
     mut stream: TcpStream,
     main_db: &Path,
@@ -519,6 +671,15 @@ fn serve_pg_conn(
             b'Q' => {
                 let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
                 let sql = String::from_utf8_lossy(&body[..end]).into_owned();
+                match handle_copy_query(&mut stream, &sqlite, &sql) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        let _ = srv_send_error(&mut stream, &e);
+                        srv_write_msg(&mut stream, b'Z', b"I").map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                }
                 if let Err(e) = exec_pg_query(&mut stream, &sqlite, &sql, &[], queries) {
                     let _ = srv_send_error(&mut stream, &e);
                 }

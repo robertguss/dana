@@ -6603,7 +6603,7 @@ impl<'a> Evaluator<'a> {
         for agg in aggs {
             out_cols.push(ColSpec {
                 name: agg.name.clone(),
-                ty: ScalarTy::Unit,
+                ty: infer_exec_agg_output_ty(agg.op, agg.arg.as_ref(), &tv.cols),
                 tags: TagSet::empty(),
                 bucketed: false,
                 agg_kind: if agg.op.is_blending() {
@@ -6664,6 +6664,47 @@ fn extract_group_keys(plan: &ExecPlan) -> Vec<Ident> {
     match plan {
         ExecPlan::GroupBy { keys, .. } => keys.clone(),
         _ => Vec::new(),
+    }
+}
+
+pub(crate) fn infer_exec_agg_output_ty(
+    op: ExecAggOp,
+    arg: Option<&ExecRowExpr>,
+    input_cols: &[ColSpec],
+) -> ScalarTy {
+    let arg_ty = arg.and_then(|e| match e {
+        ExecRowExpr::Col(name) => input_cols
+            .iter()
+            .find(|c| c.name == *name)
+            .map(|c| c.ty.clone()),
+        _ => None,
+    });
+    let base_ty = arg_ty.as_ref().map(|ty| match ty {
+        ScalarTy::Option(inner) => inner.as_ref().clone(),
+        other => other.clone(),
+    });
+    let core = match op {
+        ExecAggOp::CountIf => return ScalarTy::Int,
+        ExecAggOp::Core(op) => op,
+    };
+    match core {
+        AggOp::Count | AggOp::CountDistinct => ScalarTy::Int,
+        AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
+        AggOp::Mean => {
+            if matches!(base_ty, Some(ScalarTy::Decimal)) {
+                ScalarTy::Option(Box::new(ScalarTy::Decimal))
+            } else {
+                ScalarTy::Option(Box::new(ScalarTy::Float))
+            }
+        }
+        AggOp::Stddev | AggOp::Variance | AggOp::Percentile(_) => {
+            ScalarTy::Option(Box::new(ScalarTy::Float))
+        }
+        AggOp::Median => ScalarTy::Option(Box::new(ScalarTy::Float)),
+        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => base_ty.map_or_else(
+            || ScalarTy::Option(Box::new(ScalarTy::Unit)),
+            |ty| ScalarTy::Option(Box::new(ty)),
+        ),
     }
 }
 
@@ -6731,13 +6772,10 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
                     }
                 }
                 Val::Float(_) => {
-                    let s: f64 = non_null
-                        .iter()
-                        .filter_map(|v| match v {
-                            Val::Float(f) => Some(f.to_f64()),
-                            _ => None,
-                        })
-                        .sum();
+                    let s = kbn_sum(non_null.iter().filter_map(|v| match v {
+                        Val::Float(f) => Some(f.to_f64()),
+                        _ => None,
+                    }));
                     EvalOut::Ok(Val::Float(Float64::from_f64(s)))
                 }
                 _ => EvalOut::Failed("sum on non-numeric column".to_string()),
@@ -6768,7 +6806,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
                 }
                 _ => {
                     let fs = to_f64_vec(&non_null);
-                    let m = fs.iter().sum::<f64>() / (fs.len() as f64);
+                    let m = kbn_sum(fs) / (non_null.len() as f64);
                     EvalOut::Ok(Val::OptSome(Box::new(Val::Float(Float64::from_f64(m)))))
                 }
             }
@@ -6990,6 +7028,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
         (AggOp::Sum, NumLayout::Float) => {
             let mut sum = 0.0_f64;
+            let mut err = 0.0_f64;
             let mut seen_any = false;
             for b in &vm.batches {
                 let c = &b.cols[idx];
@@ -7000,14 +7039,26 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             continue;
                         }
                         seen_any = true;
-                        sum += f64::from_bits(vs[r]);
+                        let x = f64::from_bits(vs[r]);
+                        let s = sum;
+                        let t = s + x;
+                        if s.abs() > x.abs() {
+                            err += (s - t) + x;
+                        } else {
+                            err += (x - t) + s;
+                        }
+                        sum = t;
                     }
                 }
             }
             if !seen_any {
                 EvalOut::Ok(Val::Int(BigInt::ZERO))
             } else {
-                EvalOut::Ok(Val::Float(Float64::from_f64(sum)))
+                EvalOut::Ok(Val::Float(Float64::from_f64(if err.is_nan() {
+                    sum
+                } else {
+                    sum + err
+                })))
             }
         }
         (AggOp::Mean, NumLayout::Decimal) => {
@@ -7051,6 +7102,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
         (AggOp::Mean, NumLayout::Float | NumLayout::Int) => {
             let mut sum = 0.0_f64;
+            let mut err = 0.0_f64;
             let mut count = 0usize;
             for b in &vm.batches {
                 let c = &b.cols[idx];
@@ -7061,7 +7113,15 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
                                 continue;
                             }
-                            sum += f64::from_bits(vs[r]);
+                            let x = f64::from_bits(vs[r]);
+                            let s = sum;
+                            let t = s + x;
+                            if s.abs() > x.abs() {
+                                err += (s - t) + x;
+                            } else {
+                                err += (x - t) + s;
+                            }
+                            sum = t;
                             count += 1;
                         }
                     }
@@ -7071,7 +7131,15 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
                                 continue;
                             }
-                            sum += vs[r] as f64;
+                            let x = vs[r] as f64;
+                            let s = sum;
+                            let t = s + x;
+                            if s.abs() > x.abs() {
+                                err += (s - t) + x;
+                            } else {
+                                err += (x - t) + s;
+                            }
+                            sum = t;
                             count += 1;
                         }
                     }
@@ -7082,7 +7150,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                 EvalOut::Ok(Val::OptNone)
             } else {
                 EvalOut::Ok(Val::OptSome(Box::new(Val::Float(Float64::from_f64(
-                    sum / (count as f64),
+                    (if err.is_nan() { sum } else { sum + err }) / (count as f64),
                 )))))
             }
         }
@@ -7841,6 +7909,22 @@ fn val_to_f64(v: &Val) -> Option<f64> {
         Val::Decimal(d) => render_decimal(d).parse::<f64>().ok(),
         _ => None,
     }
+}
+
+fn kbn_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut err = 0.0_f64;
+    for x in values {
+        let s = sum;
+        let t = s + x;
+        if s.abs() > x.abs() {
+            err += (s - t) + x;
+        } else {
+            err += (x - t) + s;
+        }
+        sum = t;
+    }
+    if err.is_nan() { sum } else { sum + err }
 }
 
 fn to_f64_vec(vals: &[&Val]) -> Vec<f64> {

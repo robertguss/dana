@@ -313,7 +313,15 @@ end
   `if cond:\n  a\nelse if cond2:\n  b\nelse:\n  c`.
 - **Block `if` statement/expression** (no `:`, closed by `end`): `if cond \n ... \n else \n ... \n end`.
 - **Pattern matching `case ... end`:** matches constructors (`Ok(v)`, `Error(e)`, `Some(x)`,
-  `None`), literals, lists (`[]`, `[p]`, `[a, b]`), tuples, and wildcard `_`.
+  `None`, and declared enum variants, including nested constructor arguments), literals
+  (including negative numeric literals), exact lists (`[]`, `[p]`, `[a, b]`), tuples, atoms,
+  binders, and wildcard `_`. Patterns may nest (`Some((a, b))`, `[1, x]`). `case` must be
+  exhaustive: `Bool` needs both literals, `Option` needs `Some`/`None`, `Result` needs
+  `Ok`/`Error`, enums need every variant, and open scalar/list types need a catch-all `_` or
+  binder arm.
+- **Type and variant tests:** `x is Some`, `x is None`, `x is Ok`, `x is Error`, or
+  `x is Variant` tests the constructor of an `Option`, `Result`, or enum value. `x is TypeName`
+  performs a static type test for built-in scalar/collection types and declared types.
 - **Loops:** `for x in items ... end` (iterates lists or table rows), `while cond ... end`,
   with `break`, `continue`, and `return` supporting optional trailing guards
   (`break if not more`, `return 2 if bad`).
@@ -607,9 +615,11 @@ There is no unguarded manual `declassify` escape hatch. Use Dana's audited decla
      (or `>= k` distinct non-null `distinct_by` values), dropping rows from smaller classes;
      `min: k` must be a literal integer `>= 2` and `>= policy.min_group_size`.
    - Statically rejects with **`E0202`** if `[pii]` or `[secret]` remains tagged on any column
-     (`.drop`, `.select`, `redact`, or `pseudonymize` direct identifiers first).
-   - **Clears:** `row_tags` and `[ferpa]` on `by:` columns and coarsened (`bucket` / `.round_to`)
-     columns; **keeps `[ferpa]`** on un-coarsened columns. Logs `K_ANON` in `dana explain`.
+     (`.drop`, `.select`, `redact`, or `pseudonymize` direct identifiers first), and rejects
+     tables carrying row-level `[pii]` or `[secret]` tags before row-level publication.
+   - **Clears:** `row_tags` and all non-`[pii]`/non-`[secret]` sensitivity tags on `by:` columns
+     and coarsened (`bucket` / `.round_to`) columns; uncoarsened non-`by:` columns keep their
+     tags. Logs `K_ANON` in `dana explain`.
    - Pair with `|> shuffle(seed: Int)` to deterministically permute row order and clear
      `order_tags`.
 
@@ -1194,8 +1204,8 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 
 ```sh
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
-dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
-dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+dana dry-run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
 dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
 dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -1209,12 +1219,17 @@ dana guide [SECTION]
 dana --version | -V
 ```
 
+`dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
+but checking is offline: database shape is verified against `schema.lock` when supplied. Live
+database schema validation during `dana check` is planned for Wave 1.
+
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
   around operators/annotations (`fn f(x: Int) : Int`), and aligned `|>` multi-line pipelines.
   Run `dana format --check` cleanly before CI checks.
-- Fixed-point `Decimal` values preserve canonical scale (`12.50` renders as `"12.50"`, `.round(2)`
-  renders with 2 decimal digits) inside `"#{...}"` string interpolation as well as `Console.print`.
+- Fixed-point `Decimal` values render canonically by stripping trailing fractional zeros
+  (`12.50` renders as `"12.5"`, `.round(2)` on `12.50` likewise renders as `"12.5"`) inside
+  `"#{...}"` string interpolation as well as `Console.print`.
 
 ---
 

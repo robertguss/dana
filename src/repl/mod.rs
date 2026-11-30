@@ -1447,7 +1447,8 @@ pub fn run_repl_reader<R: BufRead, W: Write, E: Write>(
     if interactive {
         let _ = writeln!(
             out,
-            "Dana v0.6 Safe REPL (read-only, sensitive values redacted by default). Type :help or :quit."
+            "Dana v{} Safe REPL (read-only, sensitive values redacted by default). Type :help or :quit.",
+            env!("CARGO_PKG_VERSION")
         );
     }
     let mut buf = String::new();

@@ -33,7 +33,8 @@ use crate::plan::{
 };
 use crate::runtime::exec::{
     EvalProgramResult, RunConfig, RunResult, TestOutcome, eval_exec_entry_with_engine,
-    eval_pure_exec_call, run_exec_program_with_engine, run_program_tests_with_engine,
+    eval_pure_exec_call, infer_exec_agg_output_ty, run_exec_program_with_engine,
+    run_program_tests_with_engine,
 };
 use crate::runtime::ir::{ExecAggOp, ExecDeriveItem, ExecExpr, ExecPlan, ExecProgram};
 use crate::vm::VmConfig;
@@ -726,7 +727,7 @@ fn eval_exec_plan_to_table(
                 for a in aggs {
                     let spec = ColSpec {
                         name: a.name.clone(),
-                        ty: ScalarTy::Unit,
+                        ty: infer_exec_agg_output_ty(a.op, a.arg.as_ref(), &cur.cols),
                         tags: TagSet::empty(),
                         bucketed: false,
                         agg_kind: if a.op.is_blending() {
