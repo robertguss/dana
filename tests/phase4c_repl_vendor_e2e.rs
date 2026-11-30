@@ -1391,10 +1391,15 @@ fn e2e_03_research_export_live() -> TestResult {
     db_bindings.insert("Seminary".to_string(), db_uri);
 
     // Without `--allow-export counseling`, MUST stop with ExportGateDenied!
+    let secret_bindings = HashMap::from([(
+        "ir_pseudonym_key".to_string(),
+        "ir-test-hmac-key-16+".to_string(),
+    )]);
     let denied_cfg = RunConfig {
         work_dir: Some(tmp.path().to_path_buf()),
         db_bindings: db_bindings.clone(),
         allow_export: TagSet::empty(),
+        secret_bindings: secret_bindings.clone(),
         live_io: true,
         ..RunConfig::default()
     };
@@ -1408,6 +1413,7 @@ fn e2e_03_research_export_live() -> TestResult {
         work_dir: Some(tmp.path().to_path_buf()),
         db_bindings,
         allow_export: TagSet::singleton("counseling"),
+        secret_bindings,
         live_io: true,
         ..RunConfig::default()
     };
@@ -1756,6 +1762,10 @@ fn e2e_05_registrar_sync_live_tls_and_sqlite_upsert() -> TestResult {
             db_bindings,
             allow_export: TagSet::of_list(vec!["pii".to_string(), "ferpa".to_string()]),
             https_ca_cert: Some(PathBuf::from(&cert_path)),
+            secret_bindings: HashMap::from([(
+                "populi_api_token".to_string(),
+                "registrar-test-token".to_string(),
+            )]),
             live_io: true,
             ..RunConfig::default()
         };

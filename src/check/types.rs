@@ -5318,10 +5318,140 @@ impl<'a> Checker<'a> {
                         String::new()
                     }
                 };
-                let key_expr = args.iter().find_map(|a| match a {
-                    CallArg::Named { name, value, .. } if name.name == "key" => Some(value),
-                    _ => None,
-                });
+                let mut key_expr: Option<&Expr> = None;
+                let mut version: Option<String> = None;
+                let mut clears: Option<Vec<String>> = None;
+                for arg in args.iter().skip(1) {
+                    match arg {
+                        CallArg::Positional(e) => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "unexpected positional argument in `pseudonymize`",
+                                )
+                                .with_span(e.span),
+                            );
+                        }
+                        CallArg::Named { name, value, .. } if name.name == "key" => {
+                            if key_expr.is_some() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate `key:` argument in `pseudonymize`",
+                                    )
+                                    .with_span(name.span),
+                                );
+                            } else {
+                                key_expr = Some(value);
+                            }
+                        }
+                        CallArg::Named { name, value, .. } if name.name == "version" => {
+                            if version.is_some() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate `version:` argument in `pseudonymize`",
+                                    )
+                                    .with_span(name.span),
+                                );
+                                continue;
+                            }
+                            match &value.kind {
+                                ExprKind::Text { value: v, .. }
+                                    if !v.is_empty()
+                                        && v.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                                        }) =>
+                                {
+                                    version = Some(v.clone());
+                                }
+                                _ => {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            "`pseudonymize` version must be a non-empty ASCII alphanumeric string literal containing only `_` or `-` separators",
+                                        )
+                                        .with_span(value.span),
+                                    );
+                                }
+                            }
+                        }
+                        CallArg::Named { name, value, .. } if name.name == "clears" => {
+                            if clears.is_some() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate `clears:` argument in `pseudonymize`",
+                                    )
+                                    .with_span(name.span),
+                                );
+                                continue;
+                            }
+                            match &value.kind {
+                                ExprKind::List(items) => {
+                                    let mut tags = Vec::new();
+                                    for item in items {
+                                        let tag = match &item.kind {
+                                            ExprKind::Ident(t) => Some(t.clone()),
+                                            ExprKind::Text { value: t, .. } => Some(t.clone()),
+                                            _ => None,
+                                        };
+                                        if let Some(tag) = tag {
+                                            if tag == "secret" {
+                                                self.diags.push(
+                                                    Diagnostic::error(
+                                                        DiagCode::PrivacyError,
+                                                        "`pseudonymize` cannot clear the `secret` tag",
+                                                    )
+                                                    .with_span(item.span),
+                                                );
+                                            } else if tag.is_empty() {
+                                                self.diags.push(
+                                                    Diagnostic::error(
+                                                        DiagCode::TypeError,
+                                                        "`pseudonymize` clears tags must be non-empty",
+                                                    )
+                                                    .with_span(item.span),
+                                                );
+                                            } else {
+                                                tags.push(tag);
+                                            }
+                                        } else {
+                                            self.diags.push(
+                                                Diagnostic::error(
+                                                    DiagCode::TypeError,
+                                                    "`pseudonymize` clears must be a list of tag identifiers or string literals",
+                                                )
+                                                .with_span(item.span),
+                                            );
+                                        }
+                                    }
+                                    tags.sort();
+                                    tags.dedup();
+                                    clears = Some(tags);
+                                }
+                                _ => {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            "`pseudonymize` clears must be a list literal `[tag1, ...]`",
+                                        )
+                                        .with_span(value.span),
+                                    );
+                                }
+                            }
+                        }
+                        CallArg::Named { name, .. } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!("unknown argument `{}:` in `pseudonymize`", name.name),
+                                )
+                                .with_span(name.span),
+                            );
+                        }
+                    }
+                }
                 let secret_ex = if let Some(ke) = key_expr {
                     let (sex, slty) = self.check_expr(ke, env, None, pc, scope, ret_ctx);
                     if !matches!(slty.ty, Ty::Secret(_)) {
@@ -5344,10 +5474,13 @@ impl<'a> Checker<'a> {
                     );
                     ExecExpr::Lit(Literal::Unit)
                 };
+                let clears = clears.unwrap_or_else(|| vec!["pii".to_string()]);
                 let mut out_tt = in_tt;
                 if let Some(c) = out_tt.cols.iter_mut().find(|c| c.name == col_name) {
                     c.ty = ScalarTy::Text;
-                    c.tags = c.tags.remove("pii");
+                    for tag in &clears {
+                        c.tags = c.tags.remove(tag);
+                    }
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.diags.push(
@@ -5363,6 +5496,8 @@ impl<'a> Checker<'a> {
                         input: Box::new(in_plan),
                         col: col_name,
                         secret: Box::new(secret_ex),
+                        version,
+                        clears,
                     })),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )

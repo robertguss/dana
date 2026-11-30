@@ -1916,9 +1916,14 @@ end
     let prog = compile_source(&dana_src, None)?;
 
     // 1a. WITHOUT `--allow-export pii`, PII egress MUST stop with ExportGateDenied BEFORE connecting!
+    let secret_bindings = HashMap::from([(
+        "api_token".to_string(),
+        "loopback-api-test-token".to_string(),
+    )]);
     let denied_cfg = RunConfig {
         https_ca_cert: Some(PathBuf::from(&cert_path)),
         allow_export: TagSet::empty(),
+        secret_bindings: secret_bindings.clone(),
         ..RunConfig::default()
     };
     match run_exec_program_vm(&prog, &denied_cfg, &VmConfig::default()) {
@@ -1930,6 +1935,7 @@ end
     let ok_cfg = RunConfig {
         https_ca_cert: Some(PathBuf::from(&cert_path)),
         allow_export: TagSet::singleton("pii"),
+        secret_bindings,
         ..RunConfig::default()
     };
     for (label, res) in [

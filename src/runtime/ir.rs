@@ -538,6 +538,8 @@ pub enum ExecPlan {
         input: Box<ExecPlan>,
         col: Ident,
         secret: Box<ExecExpr>,
+        version: Option<String>,
+        clears: Vec<String>,
     },
 }
 
@@ -727,7 +729,7 @@ enum CloneBuildPlan<'a> {
     PivotLonger(&'a [Ident], &'a Ident, &'a Ident, &'a ScalarTy, &'a TagSet),
     Crosstab(&'a Ident, &'a Ident, &'a Ident, &'a Literal),
     Redact(&'a Ident, &'a str),
-    Pseudonymize(&'a Ident),
+    Pseudonymize(&'a Ident, &'a Option<String>, &'a [String]),
 }
 
 enum CloneBuildExpr<'a> {
@@ -1034,8 +1036,16 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                     )));
                     tasks.push(ExecCloneTask::Plan(input));
                 }
-                ExecPlan::Pseudonymize { input, col, secret } => {
-                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Pseudonymize(col)));
+                ExecPlan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version,
+                    clears,
+                } => {
+                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Pseudonymize(
+                        col, version, clears,
+                    )));
                     tasks.push(ExecCloneTask::Expr(secret));
                     tasks.push(ExecCloneTask::Plan(input));
                 }
@@ -1324,12 +1334,14 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         });
                     }
                 }
-                CloneBuildPlan::Pseudonymize(col) => {
+                CloneBuildPlan::Pseudonymize(col, version, clears) => {
                     if let (Some(secret), Some(input)) = (exprs.pop(), plans.pop()) {
                         plans.push(ExecPlan::Pseudonymize {
                             input: Box::new(input),
                             col: col.clone(),
                             secret: Box::new(secret),
+                            version: version.clone(),
+                            clears: clears.to_vec(),
                         });
                     }
                 }
@@ -2554,7 +2566,16 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     tasks.push(ConvTask::BuildPlan(BuildPlanOp::Redact(col, replacement)));
                     tasks.push(ConvTask::Plan(input));
                 }
-                ExecPlan::Pseudonymize { input, col, secret } => {
+                ExecPlan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version,
+                    clears,
+                } => {
+                    if version.is_some() || clears.as_slice() != ["pii"] {
+                        return None;
+                    }
                     tasks.push(ConvTask::BuildPlan(BuildPlanOp::Pseudonymize(col)));
                     tasks.push(ConvTask::Expr(secret));
                     tasks.push(ConvTask::Plan(input));

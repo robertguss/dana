@@ -2,8 +2,8 @@
 //!
 //! Subcommands:
 //! - `dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>`
-//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]`
-//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]`
+//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]`
+//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]`
 //! - `dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]`
 //! - `dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]`
 //! - `dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>`
@@ -27,7 +27,7 @@ use crate::check::{
     check_resolved, check_resolved_with_lock, expected_vendor_module_rel_path, parse_policy,
     pin_vendor_dir, resolve_path, verify_vendor_dir,
 };
-use crate::core::syntax::{Ident, Policy, TableTy, TagSet};
+use crate::core::syntax::{Ident, Policy, TableTy, TagSet, Ty};
 use crate::core::text::print_program;
 use crate::db::schema_lock::{
     SchemaLock, SchemaLockFile, format_schema_lock, merge_schema_lock, parse_schema_lock,
@@ -63,12 +63,12 @@ USAGE:
 COMMANDS:
   check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
       Parse, type-check, privacy-check, and verify Dana source file(s) (with offline schema.lock).
-  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
       Compile and execute a Dana program's `main` function (vectorized columnar VM + SQL pushdown
       by default; pass `--oracle` for the reference row-by-row engine or `--json` for structured
       JSON output). `Secret(\"name\")` resolves from uppercase environment variable `NAME` (e.g.
       `FERPA_SALT=...` for `Secret(\"ferpa_salt\")`).
-  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
       Execute strictly read-only, printing redacted WriteTable diffs and suppressing disk/DB/network writes.
   kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
       Start a reactive, privacy-redacted loopback HTTP/JSON kernel for notebooks and tooling.
@@ -728,6 +728,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut db_bindings: HashMap<String, String> = HashMap::new();
     let mut local_http_bindings: HashMap<String, String> = HashMap::new();
     let mut local_socket_bindings: HashMap<String, String> = HashMap::new();
+    let mut secret_bindings: HashMap<String, String> = HashMap::new();
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut allow_export = TagSet::empty();
     let mut emit_core = false;
@@ -779,6 +780,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
             match parse_cap_kv_binding(val, "--local-socket", "Name=/path/to/socket.sock") {
                 Ok((name, target)) => {
                     local_socket_bindings.insert(name, target);
+                }
+                Err(e) => {
+                    eprintln!("{cmd_name}: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--secret-file=") {
+            match read_secret_file_binding(val) {
+                Ok((name, secret)) => {
+                    secret_bindings.insert(name, secret);
                 }
                 Err(e) => {
                     eprintln!("{cmd_name}: {e}");
@@ -914,6 +925,22 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                         }
                     }
                 }
+                "--secret-file" => {
+                    i += 1;
+                    let Some(raw) = args.get(i) else {
+                        eprintln!("{cmd_name}: `--secret-file` requires `Name=PATH`");
+                        return 2;
+                    };
+                    match read_secret_file_binding(raw) {
+                        Ok((name, secret)) => {
+                            secret_bindings.insert(name, secret);
+                        }
+                        Err(e) => {
+                            eprintln!("{cmd_name}: {e}");
+                            return 2;
+                        }
+                    }
+                }
                 "--allow-export" => {
                     i += 1;
                     let Some(ts) = args.get(i) else {
@@ -931,11 +958,11 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 "--help" | "-h" if script_path.is_none() => {
                     if dry_run {
                         println!(
-                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
                         );
                     } else {
                         println!(
-                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]"
                         );
                     }
                     return 0;
@@ -1019,6 +1046,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         work_dir: None,
         live_io: true,
         fuel: oracle_steps.unwrap_or(def_cfg.fuel),
+        secret_bindings,
         db_bindings,
         local_http_bindings,
         local_socket_bindings,
@@ -1027,6 +1055,18 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         dry_run,
         ..def_cfg
     };
+    if let Err(message) = validate_required_entry_secrets(&lowered.exec, &cfg) {
+        if json_out {
+            let res = RunResult::Failed {
+                message,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            return emit_run_result_json(&res);
+        }
+        eprintln!("{cmd_name}: {message}");
+        return 1;
+    }
     let res = if use_oracle {
         run_exec_program(&lowered.exec, &cfg)
     } else {
@@ -2632,6 +2672,56 @@ fn cmd_fake(args: &[String]) -> i32 {
         }
         0
     }
+}
+
+fn read_secret_file_binding(raw: &str) -> Result<(String, String), String> {
+    let (name, path) = parse_named_kv_binding(
+        raw,
+        "--secret-file",
+        "Name=PATH",
+        "both secret name and file path must be non-empty",
+    )?;
+    let mut secret = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read `--secret-file` for `{name}`: {e}"))?;
+    while secret.ends_with('\n') || secret.ends_with('\r') {
+        secret.pop();
+    }
+    Ok((name, secret))
+}
+
+fn validate_required_entry_secrets(
+    prog: &crate::runtime::ExecProgram,
+    cfg: &RunConfig,
+) -> Result<(), String> {
+    let Some(entry_name) = &prog.entry else {
+        return Ok(());
+    };
+    let Some(entry_fn) = prog.find_fun(entry_name) else {
+        return Ok(());
+    };
+    for (_, plty) in &entry_fn.params {
+        let Ty::Secret(name) = &plty.ty else {
+            continue;
+        };
+        let value = cfg
+            .secret_bindings
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name.to_ascii_uppercase()).ok());
+        match value {
+            None => {
+                return Err(format!(
+                    "missing required Secret(\"{name}\"): set environment variable `{}` or pass `--secret-file {name}=PATH`",
+                    name.to_ascii_uppercase()
+                ));
+            }
+            Some(v) if v.is_empty() => {
+                return Err(format!("Secret(\"{name}\") must not be empty"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_db_binding(raw: &str) -> Result<(String, String), String> {

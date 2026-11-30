@@ -17,6 +17,7 @@ use crate::core::syntax::{
 };
 use crate::db::schema_lock::SchemaLockFile;
 use crate::db::{SqlDialect, SqlParam, quote_sql_ident};
+use crate::formats::crypto::{MIN_PSEUDONYM_KEY_BYTES, split_secret_key_version, zeroize_string};
 use crate::oracle::eval::{PrimResult, RuntimeError, eval_literal, eval_prim_op};
 use crate::oracle::value::{
     Bug, CapHandle, ClosureVal, EnvEntry, EnvList, GroupMeta, ReportVal, TableRow, TableVal, Val,
@@ -148,7 +149,7 @@ pub trait ExecPlanBridge {
         table_name: &str,
         schema: &TableTy,
     ) -> Result<TableVal, OpErr>;
-    fn resolve_secret_material(&self, sec_val: &Val) -> String;
+    fn resolve_secret_material(&self, sec_val: &Val) -> Result<String, OpErr>;
 
     /// If `cap_val` is a live `ReadDB(db_name)`, resolve/open its connection and return
     /// `(db_name, dialect)`. Returns `Ok(None)` for in-memory fake DB handles.
@@ -803,10 +804,42 @@ fn eval_exec_plan_to_table(
             ExecPlan::Redact {
                 col, replacement, ..
             } => op_redact(cur, col, replacement, &TagSet::empty(), cfg)?,
-            ExecPlan::Pseudonymize { col, secret, .. } => {
+            ExecPlan::Pseudonymize {
+                col,
+                secret,
+                version,
+                clears,
+                ..
+            } => {
                 let sec_val = bridge.eval_outer_expr(secret, env)?;
-                let key_mat = bridge.resolve_secret_material(&sec_val);
-                op_pseudonymize(cur, col, &key_mat, &TagSet::empty(), cfg)?
+                let mut key_mat = bridge.resolve_secret_material(&sec_val)?;
+                if matches!(
+                    sec_val,
+                    Val::CapSecret {
+                        handle: CapHandle::Real,
+                        ..
+                    }
+                ) && cfg.pseudonymize_mode == crate::runtime::ir::PseudonymizeMode::HmacSha256
+                {
+                    let (_, effective_key) = split_secret_key_version(key_mat.as_bytes());
+                    if effective_key.len() < MIN_PSEUDONYM_KEY_BYTES {
+                        zeroize_string(&mut key_mat);
+                        return Err(OpErr::Failed(format!(
+                            "pseudonymize HMAC key material is below the {MIN_PSEUDONYM_KEY_BYTES}-byte minimum after any key-version prefix"
+                        )));
+                    }
+                }
+                let result = op_pseudonymize(
+                    cur,
+                    col,
+                    &key_mat,
+                    version.as_deref(),
+                    clears,
+                    &TagSet::empty(),
+                    cfg,
+                );
+                zeroize_string(&mut key_mat);
+                result?
             }
             ExecPlan::Crosstab { .. } => {
                 return Err(OpErr::Failed(
@@ -1840,7 +1873,7 @@ fn eval_core_plan_to_table(
                     .cloned()
                     .unwrap_or_else(|| s_name.clone()),
             };
-            op_pseudonymize(t, col, &key_mat, pc, cfg).map_err(VmStep::boxed_op_err)
+            op_pseudonymize(t, col, &key_mat, None, &[], pc, cfg).map_err(VmStep::boxed_op_err)
         }
         Plan::Crosstab { .. } => Err(Box::new(VmStep::Wrong)),
     }

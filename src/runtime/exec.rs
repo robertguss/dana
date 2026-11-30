@@ -25,7 +25,10 @@ use crate::formats::compress::{
     open_auto_decoded_file, strip_compression_ext,
 };
 use crate::formats::constraint::FastColConstraint;
-use crate::formats::crypto::hmac_sha256_pseudonym;
+use crate::formats::crypto::{
+    MIN_PSEUDONYM_KEY_BYTES, hmac_sha256_pseudonym_versioned, split_secret_key_version,
+    zeroize_string,
+};
 use crate::formats::csv::{
     CsvReadOptions, format_csv_table_with_options, format_csv_vm_table_with_options,
     read_csv_stream_to_vm_table_with_options, read_csv_stream_with_options,
@@ -81,6 +84,8 @@ pub struct RunConfig {
     pub live_io: bool,
     pub fuel: usize,
     pub pseudonymize_mode: PseudonymizeMode,
+    /// Named real `Secret("name")` bindings supplied out-of-band (e.g. `--secret-file`).
+    pub secret_bindings: HashMap<String, String>,
     /// Logical Dana DB name -> connection URI bindings (e.g. `"Seminary" -> "sqlite:///..."`).
     pub db_bindings: HashMap<String, String>,
     /// Named `LocalHttpAllow(Name)` bindings (`"MoShop" -> "http://127.0.0.1:PORT"` or `"ready:..."`).
@@ -106,6 +111,7 @@ impl Default for RunConfig {
             live_io: true,
             fuel: DEFAULT_FUEL,
             pseudonymize_mode: PseudonymizeMode::HmacSha256,
+            secret_bindings: HashMap::new(),
             db_bindings: HashMap::new(),
             local_http_bindings: HashMap::new(),
             local_socket_bindings: HashMap::new(),
@@ -211,6 +217,11 @@ impl ExecWorld {
     fn from_config(cfg: &RunConfig) -> Self {
         let world = World {
             args: cfg.args.clone(),
+            real_secrets: cfg
+                .secret_bindings
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
             runtime_allow_export: cfg.allow_export.clone(),
             ..World::default()
         };
@@ -703,31 +714,44 @@ impl crate::vm::exec::ExecPlanBridge for Evaluator<'_> {
         }
     }
 
-    fn resolve_secret_material(&self, sec_val: &Val) -> String {
+    fn resolve_secret_material(&self, sec_val: &Val) -> Result<String, crate::vm::OpErr> {
         match sec_val {
             Val::CapSecret {
                 handle: CapHandle::Fake(idx),
                 ..
-            } => self
+            } => Ok(self
                 .ew
                 .world
                 .fake_secrets
                 .get(*idx)
                 .cloned()
-                .unwrap_or_default(),
+                .unwrap_or_default()),
             Val::CapSecret {
                 handle: CapHandle::Real,
                 name,
-            } => self
-                .ew
-                .world
-                .real_secrets
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var(name.to_ascii_uppercase()).ok())
-                .unwrap_or_else(|| format!("env:{name}")),
-            _ => String::new(),
+            } => {
+                let value = self
+                    .ew
+                    .world
+                    .real_secrets
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var(name.to_ascii_uppercase()).ok());
+                let Some(value) = value else {
+                    return Err(crate::vm::OpErr::Failed(format!(
+                        "missing required Secret(\"{name}\"): set environment variable `{}` or pass `--secret-file {name}=PATH`",
+                        name.to_ascii_uppercase()
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(crate::vm::OpErr::Failed(format!(
+                        "Secret(\"{name}\") must not be empty"
+                    )));
+                }
+                Ok(value)
+            }
+            _ => Ok(String::new()),
         }
     }
 
@@ -1909,9 +1933,18 @@ impl<'a> Evaluator<'a> {
                 _ => EvalOut::Failed("DecToFloat requires Decimal".to_string()),
             },
             ExecPrimOp::ValToText => match args {
-                [v @ Val::CapSecret { .. }] => EvalOut::Ok(Val::Text(
-                    <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(self, v),
-                )),
+                [v @ Val::CapSecret { .. }] => {
+                    match <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(
+                        self, v,
+                    ) {
+                        Ok(material) => EvalOut::Ok(Val::Text(material)),
+                        Err(crate::vm::OpErr::Stopped(bug)) => EvalOut::Stopped(bug),
+                        Err(crate::vm::OpErr::Failed(message)) => EvalOut::Failed(message),
+                        Err(crate::vm::OpErr::Wrong) => {
+                            EvalOut::Failed("secret resolution type mismatch".to_string())
+                        }
+                    }
+                }
                 [v] => EvalOut::Ok(Val::Text(format_display_val(v))),
                 _ => EvalOut::Failed("ValToText requires 1 arg".to_string()),
             },
@@ -6411,53 +6444,66 @@ impl<'a> Evaluator<'a> {
                 }
                 EvalOut::Ok(Val::Table(tv))
             }
-            ExecPlan::Pseudonymize { col, secret, .. } => {
+            ExecPlan::Pseudonymize {
+                col,
+                secret,
+                version,
+                clears,
+                ..
+            } => {
                 let mut tv = tv;
                 let sec_val = match self.eval_expr(secret, env) {
                     EvalOut::Ok(v) => v,
                     other => return other,
                 };
-                let sec_material = match &sec_val {
-                    Val::CapSecret {
-                        handle: CapHandle::Fake(idx),
-                        ..
-                    } => self
-                        .ew
-                        .world
-                        .fake_secrets
-                        .get(*idx)
-                        .cloned()
-                        .unwrap_or_default(),
+                let mut sec_material =
+                    match <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(
+                        self, &sec_val,
+                    ) {
+                        Ok(material) => material,
+                        Err(crate::vm::OpErr::Stopped(bug)) => return EvalOut::Stopped(bug),
+                        Err(crate::vm::OpErr::Failed(message)) => return EvalOut::Failed(message),
+                        Err(crate::vm::OpErr::Wrong) => {
+                            return EvalOut::Failed("secret resolution type mismatch".to_string());
+                        }
+                    };
+                if matches!(
+                    sec_val,
                     Val::CapSecret {
                         handle: CapHandle::Real,
-                        name,
-                    } => self
-                        .ew
-                        .world
-                        .real_secrets
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, v)| v.clone())
-                        .or_else(|| std::env::var(name.to_ascii_uppercase()).ok())
-                        .unwrap_or_else(|| format!("env:{name}")),
-                    _ => String::new(),
-                };
+                        ..
+                    }
+                ) && self.ew.pseudonymize_mode == PseudonymizeMode::HmacSha256
+                {
+                    let (_, effective_key) = split_secret_key_version(sec_material.as_bytes());
+                    if effective_key.len() < MIN_PSEUDONYM_KEY_BYTES {
+                        zeroize_string(&mut sec_material);
+                        return EvalOut::Failed(format!(
+                            "pseudonymize HMAC key material is below the {MIN_PSEUDONYM_KEY_BYTES}-byte minimum after any key-version prefix"
+                        ));
+                    }
+                }
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    tv.cols[idx].tags = tv.cols[idx].tags.remove("pii");
+                    for tag in clears {
+                        tv.cols[idx].tags = tv.cols[idx].tags.remove(tag);
+                    }
                     let mode = self.ew.pseudonymize_mode;
                     for r in &mut tv.rows {
                         let tok = match mode {
                             PseudonymizeMode::CoreV01Fnv1a => {
                                 pseudonymize_token(&sec_material, &r.cells[idx])
                             }
-                            PseudonymizeMode::HmacSha256 => {
-                                hmac_sha256_pseudonym(sec_material.as_bytes(), &r.cells[idx])
-                            }
+                            PseudonymizeMode::HmacSha256 => hmac_sha256_pseudonym_versioned(
+                                sec_material.as_bytes(),
+                                &r.cells[idx],
+                                version.as_deref(),
+                            ),
                         };
                         r.cells[idx] = Val::Text(tok);
                     }
                 }
+                zeroize_string(&mut sec_material);
                 EvalOut::Ok(Val::Table(tv))
             }
             _ => EvalOut::Failed("unexpected leaf in eval_plan_unary_stage".to_string()),

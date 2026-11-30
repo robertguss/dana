@@ -7,6 +7,9 @@ use std::fmt::Write as _;
 
 use crate::oracle::value::{Val, render_public_val};
 
+/// Minimum effective HMAC key material accepted for real-capability `pseudonymize`.
+pub const MIN_PSEUDONYM_KEY_BYTES: usize = 16;
+
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -234,8 +237,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = sha256(key);
+        let mut hashed = sha256(key);
         key_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -255,7 +259,42 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_hash);
-    outer.finalize()
+    let out = outer.finalize();
+    zeroize_bytes(&mut key_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    out
+}
+
+/// Best-effort zeroization of sensitive byte buffers without `unsafe` or external crates.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+/// Best-effort zeroization of a sensitive string, leaving it empty.
+pub fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+/// Split an optional `v<digits>:` key-version prefix from raw secret key material.
+#[must_use]
+pub fn split_secret_key_version(key: &[u8]) -> (Option<&str>, &[u8]) {
+    if key.len() < 3 || key[0] != b'v' {
+        return (None, key);
+    }
+    let mut pos = 1usize;
+    while pos < key.len() && key[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == 1 || pos >= key.len() || key[pos] != b':' {
+        return (None, key);
+    }
+    let Ok(ver) = std::str::from_utf8(&key[..pos]) else {
+        return (None, key);
+    };
+    (Some(ver), &key[pos + 1..])
 }
 
 /// Format bytes as lowercase hexadecimal.
@@ -274,12 +313,36 @@ pub fn to_hex_lower(bytes: &[u8]) -> String {
 /// tokens, and encodes raw `Bytes` directly (avoiding length-only collisions).
 #[must_use]
 pub fn hmac_sha256_pseudonym(key: &[u8], val: &Val) -> String {
+    hmac_sha256_pseudonym_versioned(key, val, None)
+}
+
+/// Compute a keyed HMAC-SHA256 pseudonym token, optionally using an explicit key version.
+///
+/// A `v<digits>:` prefix in `key` selects that version and is stripped from the raw key material.
+/// Unversioned keys preserve the original `"dana.pseudonym.v1"` domain and `"ps_<32-hex>"` format.
+#[must_use]
+pub fn hmac_sha256_pseudonym_versioned(
+    key: &[u8],
+    val: &Val,
+    explicit_version: Option<&str>,
+) -> String {
+    let (parsed_prefix_ver, stripped_key) = split_secret_key_version(key);
+    let effective_version = explicit_version.or(parsed_prefix_ver);
+    let effective_key = if parsed_prefix_ver.is_some() {
+        stripped_key
+    } else {
+        key
+    };
     let mut cur = val;
     while let Val::OptSome(inner) = cur {
         cur = inner.as_ref();
     }
     let mut payload = Vec::new();
-    payload.extend_from_slice(b"dana.pseudonym.v1\0");
+    if let Some(ver) = effective_version {
+        payload.extend_from_slice(format!("dana.pseudonym.{ver}\0").as_bytes());
+    } else {
+        payload.extend_from_slice(b"dana.pseudonym.v1\0");
+    }
     match cur {
         Val::OptNone => payload.extend_from_slice(b"none"),
         Val::Text(s) => {
@@ -295,6 +358,10 @@ pub fn hmac_sha256_pseudonym(key: &[u8], val: &Val) -> String {
             payload.extend_from_slice(render_public_val(other).as_bytes());
         }
     }
-    let mac = hmac_sha256(key, &payload);
-    format!("ps_{}", to_hex_lower(&mac[..16]))
+    let mac = hmac_sha256(effective_key, &payload);
+    if let Some(ver) = effective_version {
+        format!("ps_{ver}_{}", to_hex_lower(&mac[..16]))
+    } else {
+        format!("ps_{}", to_hex_lower(&mac[..16]))
+    }
 }

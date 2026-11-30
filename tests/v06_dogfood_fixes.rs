@@ -5667,6 +5667,7 @@ end
         work_dir: Some(ora_dir.clone()),
         allow_export: TagSet::singleton("pii"),
         db_bindings: db_bindings.clone(),
+        secret_bindings: HashMap::from([("salt_k".to_string(), "salt-key-1234567890".to_string())]),
         ..RunConfig::default()
     };
     let vm_cfg = RunConfig {
@@ -5674,6 +5675,7 @@ end
         work_dir: Some(vm_dir.clone()),
         allow_export: TagSet::singleton("pii"),
         db_bindings,
+        secret_bindings: HashMap::from([("salt_k".to_string(), "salt-key-1234567890".to_string())]),
         ..RunConfig::default()
     };
     let ora = run_exec_program(&checked.exec, &ora_cfg);
@@ -5812,6 +5814,10 @@ end
             work_dir: Some(ora_dir.clone()),
             allow_export: TagSet::singleton("pii"),
             db_bindings: db_bindings.clone(),
+            secret_bindings: HashMap::from([(
+                "salt_k".to_string(),
+                "salt-key-1234567890".to_string(),
+            )]),
             ..RunConfig::default()
         };
         let vm_cfg = RunConfig {
@@ -5819,6 +5825,10 @@ end
             work_dir: Some(vm_dir.clone()),
             allow_export: TagSet::singleton("pii"),
             db_bindings,
+            secret_bindings: HashMap::from([(
+                "salt_k".to_string(),
+                "salt-key-1234567890".to_string(),
+            )]),
             ..RunConfig::default()
         };
         let ora = run_exec_program(&checked.exec, &ora_cfg);

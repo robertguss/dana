@@ -1111,6 +1111,8 @@ fn soak_extended_differential_exec_and_sqlite_pushdown() -> TestResult {
                                 }),
                                 col: "email".to_string(),
                                 secret: Box::new(ExecExpr::Var("salt".to_string())),
+                                version: None,
+                                clears: vec!["pii".to_string()],
                             }),
                             keys: vec!["email".to_string()],
                         }),
@@ -1145,6 +1147,10 @@ fn soak_extended_differential_exec_and_sqlite_pushdown() -> TestResult {
                 };
                 let cfg = RunConfig {
                     pseudonymize_mode: mode,
+                    secret_bindings: HashMap::from([(
+                        "SOAK_SALT".to_string(),
+                        "soak-test-hmac-key-16+".to_string(),
+                    )]),
                     ..RunConfig::default()
                 };
                 total_rows_verified +=

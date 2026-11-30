@@ -3092,10 +3092,18 @@ fn rewrite_exec_plan(plan: &ExecPlan, prog: &ExecProgram, stats: &mut OptStats) 
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { input, col, secret } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => ExecPlan::Pseudonymize {
             input: Box::new(rewrite_exec_plan(input, prog, stats)),
             col: col.clone(),
             secret: Box::new(optimize_exec_expr(secret, prog, stats)),
+            version: version.clone(),
+            clears: clears.clone(),
         },
     }
 }
@@ -3566,10 +3574,18 @@ fn prune_exec_plan_derives(
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { input, col, secret } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => ExecPlan::Pseudonymize {
             input: Box::new(prune_exec_plan_derives(input, None, stats)),
             col: col.clone(),
             secret: Box::new((**secret).clone()),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other @ (ExecPlan::SourceExpr(_) | ExecPlan::SourceDB { .. }) => other.clone(),
     }

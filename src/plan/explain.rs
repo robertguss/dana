@@ -1918,12 +1918,17 @@ fn trace_exec_provenance(
                 ..TableTy::default()
             })
         }
-        ExecPlan::Pseudonymize { input, col, .. } => {
+        ExecPlan::Pseudonymize {
+            input, col, clears, ..
+        } => {
             let tt = trace_exec_provenance(input, prog, var_tags, table_vars, lines)?;
-            let had_pii = tt.find_col(col).is_some_and(|c| c.tags.contains("pii"));
-            if had_pii {
+            let cleared = tt
+                .find_col(col)
+                .is_some_and(|c| clears.iter().any(|tag| c.tags.contains(tag)));
+            if cleared {
                 lines.push(format!(
-                    "CLEAR Pseudonymize({col}): cleared [pii] from column `{col}`"
+                    "CLEAR Pseudonymize({col}): cleared [{}] from column `{col}`",
+                    clears.join(", ")
                 ));
             }
             let out_cols = tt
@@ -1933,7 +1938,9 @@ fn trace_exec_provenance(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: c.tags.remove("pii"),
+                            tags: clears
+                                .iter()
+                                .fold(c.tags.clone(), |tags, tag| tags.remove(tag)),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c

@@ -570,10 +570,18 @@ pub fn bind_exec_plan_sources(plan: &ExecPlan, bindings: &HashMap<Ident, ExecPla
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { input, col, secret } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => ExecPlan::Pseudonymize {
             input: Box::new(bind_exec_plan_sources(input, bindings)),
             col: col.clone(),
             secret: secret.clone(),
+            version: version.clone(),
+            clears: clears.clone(),
         },
     }
 }
@@ -6459,10 +6467,18 @@ fn rebuild_exec_unary(stage: &ExecPlan, new_input: ExecPlan) -> ExecPlan {
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { col, secret, .. } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            col,
+            secret,
+            version,
+            clears,
+            ..
+        } => ExecPlan::Pseudonymize {
             input: Box::new(new_input),
             col: col.clone(),
             secret: secret.clone(),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other => other.clone(),
     }

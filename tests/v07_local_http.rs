@@ -562,7 +562,11 @@ end
     .map_err(|ds| format!("{ds:?}"))?;
 
     // Without `--allow-export pii`, live run stops on ExportGateDenied
-    let gate_stop = run_exec_program_vm(&checked.exec, &RunConfig::default(), &VmConfig::default());
+    let gate_cfg = RunConfig {
+        secret_bindings: HashMap::from([("mo_tok".to_string(), "mo-test-secret".to_string())]),
+        ..RunConfig::default()
+    };
+    let gate_stop = run_exec_program_vm(&checked.exec, &gate_cfg, &VmConfig::default());
     assert!(
         matches!(
             gate_stop,
@@ -582,6 +586,7 @@ end
         live_io: true,
         dry_run: true,
         allow_export: dana::core::syntax::TagSet::singleton("pii"),
+        secret_bindings: HashMap::from([("mo_tok".to_string(), "mo-test-secret".to_string())]),
         ..RunConfig::default()
     };
     let dry_ora = run_exec_program(&checked.exec, &dry_cfg);
@@ -600,7 +605,7 @@ end
             assert!(vs.iter().any(|l| l == "STATUS=ok"));
             let joined = vs.join("\n");
             assert!(
-                !joined.contains("env:mo_tok"),
+                !joined.contains("mo-test-secret"),
                 "secret value leaked in dry-run output: {joined}"
             );
             assert!(
@@ -812,6 +817,7 @@ end
     let tcp_cfg = RunConfig {
         live_io: true,
         local_http_bindings,
+        secret_bindings: HashMap::from([("mo_tok".to_string(), "mo-test-secret".to_string())]),
         ..RunConfig::default()
     };
     let out = assert_oracle_vm_parity_with_cfg(tcp_src, &tcp_cfg)?;
@@ -825,7 +831,7 @@ end
             log[0]
                 .headers
                 .iter()
-                .any(|(k, v)| k == "Authorization" && v == "Bearer env:mo_tok")
+                .any(|(k, v)| k == "Authorization" && v == "Bearer mo-test-secret")
         );
     }
 

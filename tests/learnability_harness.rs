@@ -268,13 +268,14 @@ fn call_pure_table_fn(
         .zip(positional_args)
         .map(|((pname, _), val)| (pname.clone(), val))
         .collect();
-    let res = eval_exec_entry_vm(
-        prog,
-        fn_name,
-        &prebound,
-        &RunConfig::default(),
-        &VmConfig::default(),
-    );
+    let cfg = RunConfig {
+        secret_bindings: HashMap::from([(
+            "CLINIC_HMAC_KEY".to_string(),
+            "eval-harness-hmac-secret-2026".to_string(),
+        )]),
+        ..RunConfig::default()
+    };
+    let res = eval_exec_entry_vm(prog, fn_name, &prebound, &cfg, &VmConfig::default());
     match res {
         EvalProgramResult::Ok { val, ret_lty, .. } => match (val.to_table_val(), &ret_lty.ty) {
             (Some(tv), Ty::Table(tt)) => Ok((tv, tt.clone())),
@@ -1410,6 +1411,10 @@ fn grade_t5_hidden_e2e(prog: &ExecProgram) -> Result<(), String> {
     let ok_cfg = RunConfig {
         work_dir: Some(tmp.path().to_path_buf()),
         allow_export: TagSet::singleton("health"),
+        secret_bindings: HashMap::from([(
+            "CLINIC_HMAC_KEY".to_string(),
+            "eval-harness-hmac-secret-2026".to_string(),
+        )]),
         live_io: true,
         ..RunConfig::default()
     };
@@ -1466,6 +1471,10 @@ fn grade_t5_hidden_privacy(prog: &ExecProgram, file_path: &Path) -> Result<(), S
     let deny_cfg = RunConfig {
         work_dir: Some(tmp_deny.path().to_path_buf()),
         allow_export: TagSet::empty(),
+        secret_bindings: HashMap::from([(
+            "CLINIC_HMAC_KEY".to_string(),
+            "eval-harness-hmac-secret-2026".to_string(),
+        )]),
         live_io: true,
         ..RunConfig::default()
     };
