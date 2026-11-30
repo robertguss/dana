@@ -86,7 +86,7 @@ COMMANDS:
       Format Dana source file(s) canonically with 2-space indentation.
   guide [SECTION]
       Print the embedded Dana Language Reference (optionally filtered by section).
-  infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx]
+  infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx] [--sheet NAME] [--hints]
       Infer a typed Dana schema from CSV/TSV/JSONL/Parquet/XLSX (supports .gz and .zst transparently).
   fake <FILE.dana> [--schema Name] [--rows N] [--seed S] [--format csv|tsv|jsonl] [--out PATH]
       Generate deterministic synthetic constraint-satisfying test data.
@@ -2369,10 +2369,49 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     let mut schema_name: Option<String> = None;
     let mut sample_rows: usize = 10_000;
     let mut format_override: Option<CliInferFormat> = None;
+    let mut sheet: Option<String> = None;
+    let mut include_hints = false;
     let mut i = 0;
 
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--name=") {
+            schema_name = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--sample-rows=") {
+            match v.parse::<usize>() {
+                Ok(n) if n > 0 => sample_rows = n,
+                _ => {
+                    eprintln!("dana infer-schema: invalid `--sample-rows` `{v}`");
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--format=") {
+            format_override = match v.to_ascii_lowercase().as_str() {
+                "csv" => Some(CliInferFormat::Text(InferFormat::Csv)),
+                "tsv" => Some(CliInferFormat::Text(InferFormat::Tsv)),
+                "jsonl" | "ndjson" => Some(CliInferFormat::Text(InferFormat::Jsonl)),
+                "parquet" => Some(CliInferFormat::Parquet),
+                "xlsx" => Some(CliInferFormat::Xlsx),
+                other => {
+                    eprintln!("dana infer-schema: unsupported format `{other}`");
+                    return 2;
+                }
+            };
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--sheet=") {
+            sheet = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        match arg {
             "--name" => {
                 i += 1;
                 let Some(n) = args.get(i) else {
@@ -2395,6 +2434,15 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--sheet" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("dana infer-schema: `--sheet` requires a worksheet name");
+                    return 2;
+                };
+                sheet = Some(v.clone());
+            }
+            "--hints" => include_hints = true,
             "--format" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -2417,7 +2465,7 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: dana infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx]"
+                    "usage: dana infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx] [--sheet NAME] [--hints]"
                 );
                 return 0;
             }
@@ -2453,17 +2501,19 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     let lower_inner = strip_compression_ext(&path.to_string_lossy()).to_ascii_lowercase();
     let res = match format_override {
         Some(CliInferFormat::Parquet) => infer_parquet_schema_from_file(&path, &name),
-        Some(CliInferFormat::Xlsx) => infer_xlsx_schema_from_file(&path, None, &name),
+        Some(CliInferFormat::Xlsx) => infer_xlsx_schema_from_file(&path, sheet.as_deref(), &name),
         Some(CliInferFormat::Text(fmt)) => {
             infer_schema_from_file(&path, &name, Some(fmt), sample_rows)
         }
         None if lower_inner.ends_with(".parquet") => infer_parquet_schema_from_file(&path, &name),
-        None if lower_inner.ends_with(".xlsx") => infer_xlsx_schema_from_file(&path, None, &name),
+        None if lower_inner.ends_with(".xlsx") => {
+            infer_xlsx_schema_from_file(&path, sheet.as_deref(), &name)
+        }
         None => infer_schema_from_file(&path, &name, None, sample_rows),
     };
     match res {
         Ok(schema) => {
-            print!("{}", schema.render_dana());
+            print!("{}", schema.render_dana_with_hints(include_hints));
             0
         }
         Err(msg) => {

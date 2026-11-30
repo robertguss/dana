@@ -10,6 +10,7 @@ pub mod fake;
 pub mod infer;
 pub mod json;
 pub mod parquet;
+pub mod pii_scan;
 pub mod time;
 pub mod xlsx;
 pub mod zip;

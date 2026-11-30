@@ -20,9 +20,9 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::ffi::{GzipReader, GzipWriter, ZstdReader, zstd_compress_block, zstd_decompress_block};
 use crate::formats::constraint::FastColConstraint;
 use crate::formats::infer::{
-    InferredColumn, InferredSchema, InferredTy, looks_like_pii_column, sanitize_col_name,
+    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, sanitize_col_name,
 };
-use crate::oracle::value::{TableRow, TableVal, Val};
+use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, unwrap_numeric_float};
 use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
 use crate::vm::ops::VmTable;
 
@@ -742,6 +742,7 @@ struct ColumnMetaData {
     total_compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
+    null_count: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1069,6 +1070,7 @@ fn read_column_metadata(r: &mut ThriftReader<'_>) -> Result<ColumnMetaData, Stri
         total_compressed_size: 0,
         data_page_offset: 0,
         dictionary_page_offset: None,
+        null_count: None,
     };
     while let Some((fid, ct)) = r.read_field_header(&mut last)? {
         match (fid, ct) {
@@ -1091,10 +1093,23 @@ fn read_column_metadata(r: &mut ThriftReader<'_>) -> Result<ColumnMetaData, Stri
             (7, CT_I64) => cm.total_compressed_size = r.read_zigzag_i64()?,
             (9, CT_I64) => cm.data_page_offset = r.read_zigzag_i64()?,
             (11, CT_I64) => cm.dictionary_page_offset = Some(r.read_zigzag_i64()?),
+            (12, CT_STRUCT) => cm.null_count = read_column_statistics(r)?,
             _ => r.skip_field(ct)?,
         }
     }
     Ok(cm)
+}
+
+fn read_column_statistics(r: &mut ThriftReader<'_>) -> Result<Option<i64>, String> {
+    let mut last = 0i16;
+    let mut null_count = None;
+    while let Some((fid, ct)) = r.read_field_header(&mut last)? {
+        match (fid, ct) {
+            (3, CT_I64) => null_count = Some(r.read_zigzag_i64()?),
+            _ => r.skip_field(ct)?,
+        }
+    }
+    Ok(null_count)
 }
 
 fn read_column_chunk(r: &mut ThriftReader<'_>) -> Result<ColumnChunk, String> {
@@ -2178,6 +2193,7 @@ pub fn write_parquet_bytes_with_options(
                     total_compressed_size: total_comp,
                     data_page_offset,
                     dictionary_page_offset: None,
+                    null_count: None,
                 }),
             });
         }
@@ -2459,39 +2475,8 @@ pub fn infer_parquet_schema_from_bytes(
     bytes: &[u8],
     schema_name: &str,
 ) -> Result<InferredSchema, String> {
-    let fm = read_parquet_footer(bytes)?;
-    if fm.schema.is_empty() {
-        return Err("Parquet file has empty schema".to_string());
-    }
-    let rows_sampled = usize::try_from(fm.num_rows).unwrap_or(0);
-    let mut seen_names = HashSet::new();
-    let mut cols = Vec::new();
-    for se in fm.schema.iter().skip(1) {
-        if se.phys_type.is_none() {
-            continue;
-        }
-        let ty = infer_parquet_inferred_ty(se)?;
-        let nullable = se.repetition_type == Some(REP_OPTIONAL);
-        let mut name = sanitize_col_name(&se.name, cols.len());
-        while !seen_names.insert(name.clone()) {
-            name.push('_');
-        }
-        cols.push(InferredColumn {
-            pii_hint: looks_like_pii_column(&name),
-            name,
-            ty,
-            nullable,
-            non_null_count: rows_sampled,
-        });
-    }
-    if cols.is_empty() {
-        return Err("Parquet file contains no scalar columns".to_string());
-    }
-    Ok(InferredSchema {
-        name: schema_name.to_string(),
-        rows_sampled,
-        cols,
-    })
+    let (schema, _) = read_parquet_bytes_untyped(bytes, schema_name)?;
+    Ok(schema)
 }
 
 /// Infer a Dana [`InferredSchema`] from a Parquet file on disk.
@@ -2513,12 +2498,32 @@ pub fn infer_parquet_schema_from_file(
 ///
 /// # Errors
 /// Returns an error string on I/O, Parquet decode, or unsupported column type errors.
-pub fn read_parquet_file_untyped(
-    path: &Path,
+fn parquet_stats_non_null_counts(fm: &FileMetaData, leaf_count: usize) -> Vec<Option<usize>> {
+    (0..leaf_count)
+        .map(|leaf_idx| {
+            let mut total = 0usize;
+            for rg in &fm.row_groups {
+                let meta = rg
+                    .columns
+                    .get(leaf_idx)
+                    .and_then(|c| c.meta_data.as_ref())?;
+                let nulls = meta.null_count?;
+                if nulls < 0 || meta.num_values < nulls {
+                    return None;
+                }
+                let non_null = usize::try_from(meta.num_values - nulls).ok()?;
+                total = total.checked_add(non_null)?;
+            }
+            Some(total)
+        })
+        .collect()
+}
+
+fn read_parquet_bytes_untyped(
+    bytes: &[u8],
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let fm = read_parquet_footer(&bytes)?;
+    let fm = read_parquet_footer(bytes)?;
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
     }
@@ -2543,34 +2548,92 @@ pub fn read_parquet_file_untyped(
             bucketed: false,
             agg_kind: AggKind::Raw,
         });
-        inferred_cols.push(InferredColumn {
-            pii_hint: looks_like_pii_column(&dana_name),
-            name: dana_name,
-            ty,
-            nullable,
-            non_null_count: rows_sampled,
-        });
+        let mut col = InferredColumn::new(dana_name);
+        col.ty = ty;
+        col.nullable = nullable;
+        col.non_null_count = rows_sampled;
+        inferred_cols.push(col);
     }
     if raw_cols.is_empty() {
         return Err("Parquet file contains no scalar columns".to_string());
     }
+    let stats_non_null = parquet_stats_non_null_counts(&fm, raw_cols.len());
     let raw_schema = TableTy {
         cols: raw_cols,
         ..TableTy::default()
     };
-    let mut tv = read_parquet_bytes_with_schema(&bytes, &raw_schema, |_, _| true)?;
+    let mut trackers: Vec<InferredColumnTracker> = inferred_cols
+        .iter()
+        .map(|c| InferredColumnTracker::new(&c.name, 2048))
+        .collect();
+    let mut tv = read_parquet_bytes_with_schema(bytes, &raw_schema, |_, _| true)?;
+    for col in &mut inferred_cols {
+        col.non_null_count = 0;
+    }
+    for row in &tv.rows {
+        for (ci, cell) in row.cells.iter().enumerate() {
+            let is_null = matches!(cell, Val::OptNone);
+            let classified = if is_null {
+                None
+            } else {
+                inferred_cols[ci].non_null_count += 1;
+                Some(inferred_cols[ci].ty)
+            };
+            let raw = parquet_inference_text(cell);
+            trackers[ci].observe_with_numeric(
+                raw.as_deref(),
+                classified,
+                unwrap_numeric_float(cell),
+            );
+        }
+    }
+    for (col, stats_count) in inferred_cols.iter_mut().zip(stats_non_null) {
+        if let Some(count) = stats_count {
+            col.non_null_count = count;
+        }
+    }
+    let rows_sampled = tv.rows.len();
+    for (tracker, col) in trackers.into_iter().zip(inferred_cols.iter_mut()) {
+        tracker.finish(col, rows_sampled);
+    }
     let inferred = InferredSchema {
         name: schema_name.to_string(),
-        rows_sampled: tv.rows.len(),
+        rows_sampled,
         cols: inferred_cols,
     };
     for (col_spec, inf_col) in tv.cols.iter_mut().zip(&inferred.cols) {
         col_spec.name.clone_from(&inf_col.name);
-        if inf_col.pii_hint {
-            col_spec.tags = TagSet::singleton("pii");
-        }
+        col_spec.tags = TagSet::of_list(inf_col.tags.clone());
     }
     Ok((inferred, tv))
+}
+
+fn parquet_inference_text(v: &Val) -> Option<String> {
+    match v {
+        Val::OptNone => None,
+        Val::OptSome(inner) => parquet_inference_text(inner),
+        Val::Bool(b) => Some(b.to_string()),
+        Val::Int(n) => Some(n.to_string()),
+        Val::Decimal(d) => Some(render_decimal(d)),
+        Val::Float(f) => Some(f.to_f64().to_string()),
+        Val::Text(t) => Some(t.clone()),
+        Val::Bytes(bytes) => Some(bytes.iter().map(|b| format!("{b:02x}")).collect()),
+        Val::Date(days) => Some(days.to_string()),
+        Val::Timestamp(us) => Some(us.to_string()),
+        _ => None,
+    }
+}
+
+/// Read an Apache Parquet file without a pre-declared schema (used by REPL `untyped.read_parquet`).
+///
+/// # Errors
+/// Returns an error string on I/O, Parquet decode, or unsupported column type errors.
+pub fn read_parquet_file_untyped(
+    path: &Path,
+    schema_name: &str,
+) -> Result<(InferredSchema, TableVal), String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_parquet_bytes_untyped(&bytes, schema_name)
 }
 
 fn decode_column_chunk(
@@ -4746,6 +4809,7 @@ pub fn write_parquet_vm_table_bytes_with_options(
                     total_compressed_size: total_comp,
                     data_page_offset,
                     dictionary_page_offset: None,
+                    null_count: None,
                 }),
             });
         }
