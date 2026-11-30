@@ -35,6 +35,8 @@ pub mod kernel;
 #[forbid(unsafe_code)]
 pub mod lower;
 #[forbid(unsafe_code)]
+pub mod mcp;
+#[forbid(unsafe_code)]
 pub mod net;
 #[forbid(unsafe_code)]
 pub mod oracle;

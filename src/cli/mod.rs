@@ -45,6 +45,7 @@ use crate::formats::parquet::infer_parquet_schema_from_file;
 use crate::formats::xlsx::infer_xlsx_schema_from_file;
 use crate::kernel::{KernelConfig, run_kernel_blocking};
 use crate::lower::lower_program;
+use crate::mcp::{McpConfig, run_mcp_stdio};
 use crate::oracle::cli::parse_comma_tags;
 use crate::plan::{
     bind_exec_plan_sources, bind_lty_in_scope, exec_plan_db_names,
@@ -76,6 +77,8 @@ COMMANDS:
       Execute strictly read-only, printing redacted WriteTable diffs and suppressing disk/DB/network writes.
   kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
       Start a reactive, privacy-redacted loopback HTTP/JSON kernel for notebooks and tooling.
+  mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]...
+      Start the zero-crate JSON-RPC 2.0 MCP privacy-firewall server over stdio.
   schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]
       Introspect live SQLite/PostgreSQL databases and update schema.lock while preserving sensitivity tags.
   explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -136,6 +139,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "q" => query::cmd_query(rest),
         "diff" => diff::cmd_diff(rest),
         "kernel" => cmd_kernel(rest),
+        "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
         "infer-schema" => cmd_infer_schema(rest),
         "fake" => cmd_fake(rest),
@@ -2898,6 +2902,111 @@ fn load_policy_for(
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     load_policy_from_dir_or_ancestors(&start_dir, explicit, sm)
+}
+
+fn cmd_mcp(args: &[String]) -> i32 {
+    let mut work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut db_bindings: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--work-dir=") {
+            work_dir = PathBuf::from(v);
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--db=") {
+            match parse_db_binding(v) {
+                Ok(pair) => db_bindings.push(pair),
+                Err(e) => {
+                    eprintln!("dana mcp: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            match arg {
+                "--work-dir" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--work-dir` requires a directory");
+                        return 2;
+                    };
+                    work_dir = PathBuf::from(v);
+                }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--policy` requires a file path");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--schema-lock` requires a file path");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(v));
+                }
+                "--db" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--db` requires `Name=URI`");
+                        return 2;
+                    };
+                    match parse_db_binding(v) {
+                        Ok(pair) => db_bindings.push(pair),
+                        Err(e) => {
+                            eprintln!("dana mcp: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]..."
+                    );
+                    return 0;
+                }
+                other => {
+                    eprintln!("dana mcp: unknown argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let policy = match load_policy_for_dir(&work_dir, policy_path.as_deref()) {
+        Ok(p) => p,
+        Err(d) => {
+            eprintln!("dana mcp: {}", d.message());
+            return 1;
+        }
+    };
+    let schema_lock = match load_schema_lock_for(&work_dir.join("."), lock_path.as_deref()) {
+        Ok(l) => l,
+        Err(d) => {
+            eprintln!("dana mcp: {}", d.message());
+            return 1;
+        }
+    };
+
+    if let Err(e) = run_mcp_stdio(McpConfig {
+        work_dir,
+        policy,
+        schema_lock,
+        db_bindings,
+    }) {
+        eprintln!("dana mcp: {e}");
+        return 1;
+    }
+    0
 }
 
 pub(crate) fn load_policy_for_dir(

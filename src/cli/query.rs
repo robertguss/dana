@@ -350,7 +350,7 @@ fn eval_pipeline_on_source(
         "rows".to_string()
     } else if trimmed.starts_with("|>") {
         format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") {
+    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
         trimmed.to_string()
     } else {
         format!("rows |> {trimmed}")
@@ -619,7 +619,7 @@ pub fn generate_graduated_query_script(
         "rows".to_string()
     } else if trimmed.starts_with("|>") {
         format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") {
+    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
         trimmed.to_string()
     } else {
         format!("rows |> {trimmed}")
