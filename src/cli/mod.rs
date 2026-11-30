@@ -17,6 +17,7 @@
 pub mod diff;
 pub mod peek;
 pub mod query;
+pub mod trace;
 pub mod twin;
 
 use std::collections::HashMap;
@@ -100,6 +101,8 @@ COMMANDS:
       Synthesize a privacy-safe, FK-coherent, Gaussian-copula synthetic twin from aggregates only (zero real sensitive rows copied).
   verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]
       Verify an Ed25519 proof-carrying attestation receipt embedded in Parquet/HTML or sidecar `.dana-receipt.json`.
+  trace [--from SOURCE] [--why-dropped col=val] [--blame-null .col] [--watch] [--json] [--policy FILE] [SOURCE] \"<pipeline>\"
+      Trace pipeline stage waterfall, pinpoint dropped rows & null origins, or hot-reload incrementally with `--watch`.
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -149,6 +152,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "diff" => diff::cmd_diff(rest),
         "twin" => twin::cmd_twin(rest),
         "verify" => cmd_verify(rest),
+        "trace" => trace::cmd_trace(rest),
         "kernel" => cmd_kernel(rest),
         "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),

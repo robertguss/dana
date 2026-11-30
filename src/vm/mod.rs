@@ -20,6 +20,7 @@ pub mod expr;
 pub mod key;
 pub mod ops;
 pub mod parallel;
+pub mod trace;
 
 use crate::runtime::ir::PseudonymizeMode;
 
