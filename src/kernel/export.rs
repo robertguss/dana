@@ -6,6 +6,7 @@ use std::fs;
 
 use crate::base::{SourceMap, render_diagnostic};
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
+use crate::core::check::{is_safe_relative_path, policy_allows_export};
 use crate::core::syntax::{AggKind, ColSpec, LTy, ScalarTy, TagSet, Ty};
 use crate::oracle::value::{ReportVal, TableRow, TableVal, Val, redact_tags, render_public_val};
 use crate::syntax::{format_module, parse_fragment, parse_module};
@@ -73,6 +74,18 @@ pub fn export_notebook(
     };
 
     let written_path = if let Some(raw) = write_path {
+        if !is_safe_relative_path(raw) {
+            return Err(KernelErr::Forbidden(format!(
+                "export path `{raw}` is not a safe relative path"
+            )));
+        }
+        if let Some(pol) = engine.policy()
+            && !policy_allows_export(pol, raw, &TagSet::empty())
+        {
+            return Err(KernelErr::Forbidden(format!(
+                "dana.policy forbids export write path `{raw}`"
+            )));
+        }
         let confined = engine.confine_work_dir_path(raw)?;
         if let Some(parent) = confined.parent() {
             fs::create_dir_all(parent)
@@ -329,9 +342,7 @@ fn build_redacted_report(engine: &KernelEngine, order: &[String], title: &str) -
     let reveal = engine.reveal_tags();
     let mut rep = ReportVal {
         title: title.to_string(),
-        summaries: Vec::new(),
-        charts: Vec::new(),
-        tables: Vec::new(),
+        ..ReportVal::default()
     };
 
     for cid in order {
@@ -339,7 +350,7 @@ fn build_redacted_report(engine: &KernelEngine, order: &[String], title: &str) -
             continue;
         };
         if c.kind == CellKind::Markdown {
-            rep.summaries.push(c.source.clone());
+            rep.push_markdown(c.source.clone());
             continue;
         }
         let Some((lty, val)) = &c.primary_val else {
@@ -360,25 +371,27 @@ fn build_redacted_report(engine: &KernelEngine, order: &[String], title: &str) -
                     .take(200)
                     .map(|r| r.cells)
                     .collect();
-                rep.tables.push((headers, rows));
+                rep.push_table(headers, rows);
             }
             (Val::Chart(cv), _) => {
                 if let Err(marker) = check_chart_export_allowed(lty, &reveal) {
-                    rep.summaries
-                        .push(format!("Cell `{}` chart omitted ({marker})", c.id));
+                    rep.push_summary(format!("Cell `{}` chart omitted ({marker})", c.id));
                 } else {
-                    rep.charts.push((**cv).clone());
+                    rep.push_chart((**cv).clone());
                 }
             }
             (Val::Report(sub), Ty::Report(rtags)) => {
                 let unauth = unallowed_tags(&lty.tags.union(rtags), &reveal);
                 if !unauth.is_empty() {
-                    rep.summaries.push(format!(
+                    rep.push_summary(format!(
                         "Cell `{}` report omitted ({})",
                         c.id,
                         redact_tags(&unauth)
                     ));
                 } else {
+                    for blk in sub.ordered_blocks() {
+                        rep.items.push(blk);
+                    }
                     rep.summaries.extend(sub.summaries.iter().cloned());
                     rep.charts.extend(sub.charts.iter().cloned());
                     rep.tables.extend(sub.tables.iter().cloned());

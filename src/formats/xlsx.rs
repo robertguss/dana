@@ -14,7 +14,7 @@ use crate::core::check::quarantine_bad_row_table_ty;
 use crate::core::syntax::{Float64, ScalarTy, TableTy};
 use crate::formats::crypto::to_hex_lower;
 use crate::formats::infer::{
-    InferredColumn, InferredSchema, InferredTy, classify_text_cell, looks_like_pii_column,
+    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, classify_text_cell,
     sanitize_col_name,
 };
 use crate::formats::time::{
@@ -1373,20 +1373,34 @@ fn decode_xlsx_untyped_bytes(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn {
-                pii_hint: looks_like_pii_column(&name),
-                name,
-                ty: InferredTy::Empty,
-                nullable: false,
-                non_null_count: 0,
-            }
+            InferredColumn::new(name)
         })
+        .collect();
+    let mut trackers: Vec<InferredColumnTracker> = cols
+        .iter()
+        .map(|c| InferredColumnTracker::new(&c.name, 2048))
         .collect();
 
     for row in data_rows {
         for (ci, (xlsx_col, _)) in header_cols.iter().enumerate() {
             let cell = row.cells.get(xlsx_col).unwrap_or(&XlsxCell::Empty);
-            match classify_xlsx_cell(cell) {
+            let classified = classify_xlsx_cell(cell);
+            let raw = cell.raw_text();
+            let numeric = match cell {
+                XlsxCell::Num(n) => n.parse::<f64>().ok(),
+                XlsxCell::DateSerial { serial, .. } => Some(*serial),
+                _ => raw.parse::<f64>().ok(),
+            };
+            trackers[ci].observe_with_numeric(
+                if cell.is_empty() {
+                    None
+                } else {
+                    Some(raw.as_str())
+                },
+                classified,
+                numeric,
+            );
+            match classified {
                 None => cols[ci].nullable = true,
                 Some(t) => {
                     cols[ci].ty = cols[ci].ty.join(t);
@@ -1396,12 +1410,16 @@ fn decode_xlsx_untyped_bytes(
         }
     }
 
+    let rows_sampled = data_rows.len();
+    for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+        tracker.finish(col, rows_sampled);
+    }
     let inferred = InferredSchema {
         name: schema_name.to_string(),
-        rows_sampled: data_rows.len(),
+        rows_sampled,
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
 
     let mut rows = Vec::with_capacity(data_rows.len());
     for row in data_rows {

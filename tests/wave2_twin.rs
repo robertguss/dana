@@ -1,0 +1,234 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use dana::formats::glob::{InstantLoadOpts, load_instant_source};
+use dana::formats::twin::{
+    ColMarginal, FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts,
+    extract_multi_table_profile, synthesize_twin,
+};
+use dana::oracle::value::{Val, render_public_val, unwrap_numeric_float};
+
+type TestResult = Result<(), String>;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dana_w21_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len()) as f64;
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut dx2 = 0.0;
+    let mut dy2 = 0.0;
+    for (&x, &y) in xs.iter().zip(ys) {
+        let dx = x - mx;
+        let dy = y - my;
+        num += dx * dy;
+        dx2 += dx * dx;
+        dy2 += dy * dy;
+    }
+    num / (dx2 * dy2).sqrt()
+}
+
+#[test]
+fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestResult {
+    let dir = temp_dir("copula");
+    let mut cust_csv = String::from("id,email,ssn,tier,income,spend\n");
+    let mut real_secrets = Vec::new();
+    for i in 1..=60 {
+        let email = format!("real_person_{i}@realcorp.org");
+        let ssn = format!("123-{:02}-{:04}", (i % 80) + 10, 1000 + i);
+        real_secrets.push(email.clone());
+        real_secrets.push(ssn.clone());
+        let tier = if i <= 2 {
+            "ultra_rare_vip"
+        } else if i % 2 == 0 {
+            "gold"
+        } else {
+            "silver"
+        };
+        let income = 30_000 + i * 1_500;
+        let spend = (income as f64 * 0.25 + ((i % 5) as f64) * 150.0) as i64;
+        cust_csv.push_str(&format!("{i},{email},{ssn},{tier},{income},{spend}\n"));
+    }
+    let cust_path = dir.join("customers.csv");
+    fs::write(&cust_path, &cust_csv).map_err(|e| e.to_string())?;
+
+    let mut ord_csv = String::from("order_id,customer_id,amount\n");
+    for j in 1..=120 {
+        let cid = ((j - 1) % 60) + 1;
+        let amt = 50 + (j * 7) % 500;
+        ord_csv.push_str(&format!("{j},{cid},{amt}\n"));
+    }
+    let ord_path = dir.join("orders.csv");
+    fs::write(&ord_path, &ord_csv).map_err(|e| e.to_string())?;
+
+    let c_loaded = load_instant_source(
+        &cust_path.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?;
+    let o_loaded = load_instant_source(
+        &ord_path.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?;
+
+    let profile = extract_multi_table_profile(
+        &[
+            ("customers".to_string(), c_loaded.table),
+            ("orders".to_string(), o_loaded.table),
+        ],
+        &TwinExtractOpts {
+            min_group_size: 5,
+            epsilon: Some(2.0),
+            seed: 77,
+            explicit_fks: vec![FkSpec {
+                child_table: "orders".to_string(),
+                child_col: "customer_id".to_string(),
+                parent_table: "customers".to_string(),
+                parent_col: "id".to_string(),
+            }],
+        },
+    );
+
+    // Rare category `ultra_rare_vip` (count 2 < min_group_size 5) must NOT appear in profile
+    let tier_col = profile.tables[0]
+        .cols
+        .iter()
+        .find(|c| c.name == "tier")
+        .ok_or("missing tier col")?;
+    if let ColMarginal::Categorical { categories } = &tier_col.marginal {
+        assert!(
+            categories.iter().all(|(k, _)| k != "ultra_rare_vip"),
+            "rare category below min_group_size leaked into profile: {categories:?}"
+        );
+    } else {
+        return Err("expected Categorical marginal for tier".to_string());
+    }
+
+    let sqlite_out = dir.join("twin.db");
+    let res = synthesize_twin(
+        &profile,
+        &sqlite_out,
+        &TwinSynthOpts {
+            seed: 77,
+            row_override: Some(200),
+            scale: 1.0,
+            format: TwinOutputFormat::Sqlite,
+        },
+    )?;
+
+    assert!(
+        res.manifest_json
+            .contains("\"zero_real_sensitive_records\":true")
+    );
+    assert!(res.manifest_json.contains("\"epsilon\":2"));
+    let sqlite_bytes = fs::read(&sqlite_out).map_err(|e| e.to_string())?;
+    let sqlite_lossy = String::from_utf8_lossy(&sqlite_bytes);
+    for secret in &real_secrets {
+        assert!(
+            !sqlite_lossy.contains(secret),
+            "REAL PII LEAKED into synthetic twin DB: {secret}"
+        );
+        assert!(
+            !res.manifest_json.contains(secret),
+            "REAL PII LEAKED into twin manifest: {secret}"
+        );
+    }
+
+    let (_, syn_cust) = res
+        .tables
+        .iter()
+        .find(|(n, _)| n == "customers")
+        .ok_or("missing customers")?;
+    let (_, syn_ord) = res
+        .tables
+        .iter()
+        .find(|(n, _)| n == "orders")
+        .ok_or("missing orders")?;
+
+    // Check synthesized emails use @example.invalid
+    let email_idx = syn_cust
+        .cols
+        .iter()
+        .position(|c| c.name == "email")
+        .unwrap();
+    for r in &syn_cust.rows {
+        let val = render_public_val(&r.cells[email_idx]);
+        assert!(val.ends_with("@example.invalid"), "unexpected email: {val}");
+    }
+
+    // Check Gaussian copula preserved strong income <-> spend correlation
+    let inc_idx = syn_cust
+        .cols
+        .iter()
+        .position(|c| c.name == "income")
+        .unwrap();
+    let spd_idx = syn_cust
+        .cols
+        .iter()
+        .position(|c| c.name == "spend")
+        .unwrap();
+    let incs: Vec<f64> = syn_cust
+        .rows
+        .iter()
+        .filter_map(|r| unwrap_numeric_float(&r.cells[inc_idx]))
+        .collect();
+    let spds: Vec<f64> = syn_cust
+        .rows
+        .iter()
+        .filter_map(|r| unwrap_numeric_float(&r.cells[spd_idx]))
+        .collect();
+    let r_corr = pearson(&incs, &spds);
+    assert!(
+        r_corr > 0.65,
+        "Gaussian copula should preserve strong income<->spend correlation, got r={r_corr:.3}"
+    );
+
+    // Check FK referential integrity: every orders.customer_id exists in customers.id
+    let pk_idx = syn_cust.cols.iter().position(|c| c.name == "id").unwrap();
+    let fk_idx = syn_ord
+        .cols
+        .iter()
+        .position(|c| c.name == "customer_id")
+        .unwrap();
+    let parent_ids: HashSet<String> = syn_cust
+        .rows
+        .iter()
+        .map(|r| render_public_val(&r.cells[pk_idx]))
+        .collect();
+    for r in &syn_ord.rows {
+        if !matches!(r.cells[fk_idx], Val::OptNone) {
+            let cid = render_public_val(&r.cells[fk_idx]);
+            assert!(
+                parent_ids.contains(&cid),
+                "broken FK order.customer_id={cid} not in customers.id"
+            );
+        }
+    }
+
+    // Also verify Parquet bundle output
+    let pq_dir = dir.join("twin_parquet");
+    let pq_res = synthesize_twin(
+        &profile,
+        &pq_dir,
+        &TwinSynthOpts {
+            seed: 99,
+            row_override: Some(50),
+            scale: 1.0,
+            format: TwinOutputFormat::Parquet,
+        },
+    )?;
+    assert!(pq_dir.join("customers.parquet").is_file());
+    assert!(pq_dir.join("orders.parquet").is_file());
+    assert!(pq_res.manifest_path.is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

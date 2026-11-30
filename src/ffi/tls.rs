@@ -82,6 +82,7 @@ unsafe extern "C" {
 
     fn ERR_get_error() -> c_ulong;
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
+    fn RAND_bytes(buf: *mut u8, num: c_int) -> c_int;
 }
 
 fn clear_openssl_errors() {
@@ -90,6 +91,30 @@ fn clear_openssl_errors() {
         if unsafe { ERR_get_error() } == 0 {
             break;
         }
+    }
+}
+
+/// Fill `buf` with cryptographically secure random bytes from OpenSSL.
+///
+/// # Errors
+/// Returns an error string when `buf` exceeds OpenSSL's `c_int` length limit or `RAND_bytes` fails.
+pub fn fill_csprng_bytes(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let len = c_int::try_from(buf.len())
+        .map_err(|_| "CSPRNG buffer length exceeds OpenSSL c_int limit".to_string())?;
+    clear_openssl_errors();
+    // SAFETY: `buf.as_mut_ptr()` is valid for writes of exactly `buf.len()` bytes, and `len`
+    // equals `buf.len()`. `RAND_bytes` does not retain the pointer after returning.
+    let rc = unsafe { RAND_bytes(buf.as_mut_ptr(), len) };
+    if rc == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "OpenSSL RAND_bytes failed: {}",
+            drain_openssl_errors()
+        ))
     }
 }
 

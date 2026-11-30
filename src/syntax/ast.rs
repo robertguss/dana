@@ -111,11 +111,34 @@ pub struct TagDecl {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaRelKind {
+    HasMany,
+    BelongsTo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaKeyDecl {
+    pub cols: Vec<SpannedName>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaRelation {
+    pub kind: SchemaRelKind,
+    pub name: SpannedName,
+    pub target_schema: SpannedName,
+    pub on_col: SpannedName,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaDecl {
     pub name: SpannedName,
     pub tags: Vec<SpannedName>,
     pub fields: Vec<SchemaField>,
+    pub keys: Vec<SchemaKeyDecl>,
+    pub relations: Vec<SchemaRelation>,
     pub span: Span,
 }
 
@@ -265,6 +288,10 @@ pub enum TypeArg {
     NamedTags {
         name: SpannedName,
         tags: Vec<SpannedName>,
+        span: Span,
+    },
+    RowRest {
+        name: SpannedName,
         span: Span,
     },
 }
@@ -762,7 +789,7 @@ fn push_type_children(t: &mut TypeExpr, stack: &mut Vec<AstDropNode>) {
                     TypeArg::Type(ty) | TypeArg::NamedType { ty, .. } => {
                         stack.push(AstDropNode::Type(ty));
                     }
-                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } => {}
+                    TypeArg::Text { .. } | TypeArg::NamedTags { .. } | TypeArg::RowRest { .. } => {}
                 }
             }
         }

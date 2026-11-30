@@ -1,6 +1,6 @@
-# Dana Architecture Overview (v0.1 Draft)
+# Dana Architecture Overview (v0.7.3)
 
-**Status:** Phase 0 design blueprint. This document defines the planned compiler pipeline,
+**Status:** Current architecture overview for the implemented v0.7.3 toolchain. This document describes the compiler pipeline,
 core contracts, execution engine, Zero-Crate Rust boundaries, and Lean verification split.
 Where the future Language Reference (`docs/reference/README.md`) and this document disagree,
 the Language Reference wins on user-observable semantics.
@@ -59,7 +59,7 @@ Dana ships as one self-contained executable, `dana`, with subcommands:
    - **Lean (`formal/`):** Formalizes Dana Core IR's typing, sensitivity-propagation,
      declassification, and operational semantics, proving **schema/type soundness** and
      **PII/FERPA non-interference**.
-   - **Naive Rust Oracle (`src/oracle/`):** A tiny (~300-line) straightforward row-by-row
+   - **Naive Rust Oracle (`src/oracle/`):** A deliberately straightforward row-by-row
      evaluator over Dana Core IR used for high-volume differential fuzzing against both the
      vectorized VM and SQL pushdown backends.
 4. **Query Planner & Pushdown Splitter (`plan`):**
@@ -96,8 +96,8 @@ silently drifts from another:
 | --- | --- | --- |
 | **Dana Core IR** | `formal/` (Lean) & `src/core/` (Rust) + canonical text form | Front end, Lean proofs, naive oracle, planner |
 | **Relational Plan & Batch ABI** | `src/plan/` & `src/vm/batch.rs` | Query planner, SQL pushdown, vectorized VM |
-| **Built-in Primitives & Declassifiers** | `src/base/prims.rs` (single table of truth) | Checker, Core IR, Lean model, oracle, SQL pushdown, VM |
-| **Capabilities & Host Ops** | `src/base/hostops.rs` | Checker, verifier, VM, host adapters, test fakes |
+| **Built-in Primitives & Declassifiers** | `src/core/syntax.rs` + `src/runtime/ir.rs` (primitive registries) | Checker, Core IR, Lean model, oracle, SQL pushdown, VM |
+| **Capabilities & Host Ops** | `src/core/syntax.rs` + `src/runtime/ir.rs` (host-op registries) | Checker, verifier, VM, host adapters, test fakes |
 
 ## 3. Zero-Crate Rust & Audited C Allowlist
 
@@ -116,7 +116,7 @@ To keep Dana's own supply chain as small and auditable as the user programs it r
   documented SIMD/batch inner loops (if needed after profiling), enforced by `#![forbid(unsafe_code)]`
   in every other module.
 
-## 4. Planned Repository Layout
+## 4. Repository Layout
 
 ```text
 dana/
@@ -131,12 +131,12 @@ dana/
 ├── grammar/                   # Executable reference grammar + parse corpus
 ├── formal/                    # Lean 4 specification & proofs of Dana Core IR
 ├── src/
-│   ├── base/                  # Source spans, diagnostics, prims & hostops contracts
+│   ├── base/                  # Source spans and diagnostics
 │   ├── syntax/                # Lexer, parser, AST, canonical formatter
 │   ├── check/                 # Structural table types, taint/privacy & capability checker
 │   ├── lower/                 # Desugaring to Dana Core IR
 │   ├── core/                  # Core IR definitions, verifier, canonical text codec
-│   ├── oracle/                # Compact naive row-by-row differential reference evaluator
+│   ├── oracle/                # Naive row-by-row differential reference evaluator
 │   ├── plan/                  # Relational optimizer, SQL pushdown splitter, explain, dry-run
 │   ├── vm/                    # Vectorized 2,048-row columnar batch engine & parallel runner
 │   ├── formats/               # CSV, JSON/JSONL, Parquet, XLSX, compression streams
@@ -158,7 +158,7 @@ dana/
 All four Phase 0 design deliverables are complete and verified:
 
 1. ~~**Privacy & Declassification Semantics**~~ — [`docs/design/privacy.md`](privacy.md).
-2. ~~**Sample Programs**~~ — [`examples/`](../../examples/README.md) (10 programs + `dana.policy`).
+2. ~~**Sample Programs**~~ — [`examples/`](../../examples/README.md) (13 programs + `dana.policy`).
 3. ~~**Dana Core IR Specification**~~ — [`docs/design/core-ir.md`](core-ir.md).
 4. ~~**Dana Language Reference v0.1 & Executable Grammar**~~ — [`docs/reference/README.md`](../reference/README.md) & [`grammar/`](../../grammar/README.md) (0-conflict Bison IELR(1), validated via `make grammar`).
 

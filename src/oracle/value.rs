@@ -34,12 +34,12 @@ pub struct ProfileColSummary {
     pub col_name: Ident,
     pub ty_name: String,
     pub row_count: usize,
-    pub null_count: usize,
-    pub distinct_count: usize,
+    pub null_count: Option<usize>,
+    pub distinct_count: Option<usize>,
     pub min_display: Option<String>,
     pub max_display: Option<String>,
     /// Percentage of null cells in `[0.0, 100.0]` (Phase 4B rich metadata; `0.0` in Core IR).
-    pub null_pct: Float64,
+    pub null_pct: Option<Float64>,
     /// Public numeric summary statistics (`None` when redacted or non-numeric).
     pub mean: Option<Float64>,
     pub stddev: Option<Float64>,
@@ -98,12 +98,100 @@ pub struct ChartVal {
     pub trendline: Option<(f64, f64, f64)>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ReportBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Markdown(String),
+    Summary(String),
+    KpiRow(Vec<(String, String, Option<String>)>),
+    Callout {
+        kind: String,
+        text: String,
+    },
+    Chart(ChartVal),
+    Table {
+        headers: Vec<Ident>,
+        rows: Vec<Vec<Val>>,
+    },
+    Profile(ProfileVal),
+    Tabs(Vec<(String, Vec<ReportBlock>)>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ReportVal {
     pub title: String,
     pub summaries: Vec<String>,
     pub charts: Vec<ChartVal>,
     pub tables: Vec<(Vec<Ident>, Vec<Vec<Val>>)>,
+    pub items: Vec<ReportBlock>,
+}
+
+impl ReportVal {
+    pub fn push_summary(&mut self, text: String) {
+        self.summaries.push(text.clone());
+        self.items.push(ReportBlock::Summary(text));
+    }
+
+    pub fn push_chart(&mut self, chart: ChartVal) {
+        self.charts.push(chart.clone());
+        self.items.push(ReportBlock::Chart(chart));
+    }
+
+    pub fn push_table(&mut self, headers: Vec<Ident>, rows: Vec<Vec<Val>>) {
+        self.tables.push((headers.clone(), rows.clone()));
+        self.items.push(ReportBlock::Table { headers, rows });
+    }
+
+    pub fn push_heading(&mut self, level: u8, text: String) {
+        self.items.push(ReportBlock::Heading {
+            level: level.clamp(1, 6),
+            text,
+        });
+    }
+
+    pub fn push_markdown(&mut self, text: String) {
+        self.items.push(ReportBlock::Markdown(text));
+    }
+
+    pub fn push_kpi_row(&mut self, kpis: Vec<(String, String, Option<String>)>) {
+        self.items.push(ReportBlock::KpiRow(kpis));
+    }
+
+    pub fn push_callout(&mut self, kind: String, text: String) {
+        self.items.push(ReportBlock::Callout { kind, text });
+    }
+
+    pub fn push_profile(&mut self, profile: ProfileVal) {
+        self.items.push(ReportBlock::Profile(profile));
+    }
+
+    pub fn push_tabs(&mut self, tabs: Vec<(String, Vec<ReportBlock>)>) {
+        self.items.push(ReportBlock::Tabs(tabs));
+    }
+
+    #[must_use]
+    pub fn ordered_blocks(&self) -> Vec<ReportBlock> {
+        if !self.items.is_empty() {
+            return self.items.clone();
+        }
+        let mut out = Vec::new();
+        for s in &self.summaries {
+            out.push(ReportBlock::Summary(s.clone()));
+        }
+        for c in &self.charts {
+            out.push(ReportBlock::Chart(c.clone()));
+        }
+        for (h, r) in &self.tables {
+            out.push(ReportBlock::Table {
+                headers: h.clone(),
+                rows: r.clone(),
+            });
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1164,8 +1252,8 @@ pub fn repr_profile_val(p: &ProfileVal) -> String {
                 lean_quote_string(&c.col_name),
                 lean_quote_string(&c.ty_name),
                 c.row_count,
-                c.null_count,
-                c.distinct_count,
+                c.null_count.unwrap_or(0),
+                c.distinct_count.unwrap_or(0),
                 min_s,
                 max_s,
             )

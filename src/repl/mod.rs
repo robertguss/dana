@@ -16,10 +16,14 @@
 //!   `resolve_module_in_dir`, `check_resolved_with_lock`, `lower_program`, and
 //!   `eval_exec_entry_vm` (2,048-row vectorized columnar VM + SQL pushdown).
 
+mod cache;
+pub mod editor;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::base::{DiagCode, Diagnostic, FileId, SourceMap, render_diagnostic};
 use crate::check::resolve::STDLIB_MODULES;
@@ -27,6 +31,7 @@ use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::syntax::{BUILT_IN_TAGS, Ident, LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
 use crate::db::SqlDialect;
 use crate::db::schema_lock::{LockedTable, SchemaLockFile};
+use crate::ffi::tty::{RawModeGuard, is_stdin_tty, is_stdout_tty};
 use crate::formats::compress::strip_compression_ext;
 use crate::formats::infer::{
     InferredSchema, default_schema_name_from_path, infer_schema_from_file, read_csv_file_untyped,
@@ -40,6 +45,13 @@ use crate::oracle::value::{TableVal, Val, redact_tags, render_decimal, render_pu
 use crate::plan::{
     bind_exec_plan_sources, bind_lty_in_scope, exec_plan_db_names,
     explain_exec_plan_with_pushdown_scoped,
+};
+use crate::repl::cache::{
+    BindingRecord, CachedVar, GraduatedUntypedSource, build_cached_var, complete_repl_input,
+    render_graduated_script,
+};
+use crate::repl::editor::{
+    LineEditor, ReadLineResult, default_history_path, load_history, save_history,
 };
 use crate::runtime::{EvalProgramResult, ExecExpr, ExecPlan, RunConfig, StructLayout};
 use crate::stats::profile::{format_scalar_ty_name, render_profile_terminal};
@@ -103,10 +115,10 @@ pub enum ReplOutput {
 }
 
 #[derive(Clone, Debug)]
-struct TopDeclEntry {
-    kind: &'static str,
-    name: String,
-    source: String,
+pub(crate) struct TopDeclEntry {
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
+    pub(crate) source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +138,24 @@ struct LockedSchemaDecl {
     custom_tags: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ReplSnapshot {
+    label: String,
+    uses: Vec<String>,
+    top_decls: Vec<TopDeclEntry>,
+    bindings: Vec<String>,
+    binding_records: Vec<BindingRecord>,
+    cached_vars: Vec<CachedVar>,
+    var_types: Vec<(String, LTy)>,
+    untyped_tables: Vec<UntypedBinding>,
+    graduated_untyped: Vec<GraduatedUntypedSource>,
+    locked_table_schemas: Vec<LockedSchemaDecl>,
+    var_inferred_schemas: HashMap<String, InferredSchema>,
+    next_untyped_id: usize,
+    next_locked_id: usize,
+    next_cached_id: usize,
+}
+
 /// Persistent safe interactive Dana REPL session.
 #[derive(Debug)]
 pub struct ReplSession {
@@ -133,12 +163,19 @@ pub struct ReplSession {
     uses: Vec<String>,
     top_decls: Vec<TopDeclEntry>,
     bindings: Vec<String>,
+    binding_records: Vec<BindingRecord>,
+    cached_vars: Vec<CachedVar>,
     var_types: Vec<(String, LTy)>,
     untyped_tables: Vec<UntypedBinding>,
+    graduated_untyped: Vec<GraduatedUntypedSource>,
     locked_table_schemas: Vec<LockedSchemaDecl>,
     var_inferred_schemas: HashMap<String, InferredSchema>,
     next_untyped_id: usize,
     next_locked_id: usize,
+    next_cached_id: usize,
+    undo_stack: Vec<ReplSnapshot>,
+    preview_rows: usize,
+    show_timing: bool,
 }
 
 impl ReplSession {
@@ -168,12 +205,19 @@ impl ReplSession {
             uses: Vec::new(),
             top_decls: Vec::new(),
             bindings: Vec::new(),
+            binding_records: Vec::new(),
+            cached_vars: Vec::new(),
             var_types: Vec::new(),
             untyped_tables: Vec::new(),
+            graduated_untyped: Vec::new(),
             locked_table_schemas: Vec::new(),
             var_inferred_schemas: HashMap::new(),
             next_untyped_id: 1,
             next_locked_id: 1,
+            next_cached_id: 1,
+            undo_stack: Vec::new(),
+            preview_rows: MAX_TABLE_PREVIEW_ROWS,
+            show_timing: false,
         })
     }
 
@@ -183,17 +227,105 @@ impl ReplSession {
         &self.cfg.allowed_show_tags
     }
 
+    /// Return the number of incrementally cached variable bindings currently active.
+    #[must_use]
+    pub fn cached_var_count(&self) -> usize {
+        self.cached_vars.len()
+    }
+
+    /// Return Tab-completion candidates for `line` at character offset `cursor`.
+    #[must_use]
+    pub fn complete(&self, line: &str, cursor: usize) -> Vec<String> {
+        let db_names: Vec<String> = self
+            .cfg
+            .db_bindings
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        complete_repl_input(line, cursor, &self.var_types, &self.top_decls, &db_names)
+    }
+
+    fn push_undo_snapshot(&mut self, label: String) {
+        if self.undo_stack.len() >= 64 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(ReplSnapshot {
+            label,
+            uses: self.uses.clone(),
+            top_decls: self.top_decls.clone(),
+            bindings: self.bindings.clone(),
+            binding_records: self.binding_records.clone(),
+            cached_vars: self.cached_vars.clone(),
+            var_types: self.var_types.clone(),
+            untyped_tables: self.untyped_tables.clone(),
+            graduated_untyped: self.graduated_untyped.clone(),
+            locked_table_schemas: self.locked_table_schemas.clone(),
+            var_inferred_schemas: self.var_inferred_schemas.clone(),
+            next_untyped_id: self.next_untyped_id,
+            next_locked_id: self.next_locked_id,
+            next_cached_id: self.next_cached_id,
+        });
+    }
+
+    fn restore_undo_snapshot(&mut self) -> Option<String> {
+        let snap = self.undo_stack.pop()?;
+        self.uses = snap.uses;
+        self.top_decls = snap.top_decls;
+        self.bindings = snap.bindings;
+        self.binding_records = snap.binding_records;
+        self.cached_vars = snap.cached_vars;
+        self.var_types = snap.var_types;
+        self.untyped_tables = snap.untyped_tables;
+        self.graduated_untyped = snap.graduated_untyped;
+        self.locked_table_schemas = snap.locked_table_schemas;
+        self.var_inferred_schemas = snap.var_inferred_schemas;
+        self.next_untyped_id = snap.next_untyped_id;
+        self.next_locked_id = snap.next_locked_id;
+        self.next_cached_id = snap.next_cached_id;
+        Some(snap.label)
+    }
+
+    fn replay_bindings_for_exec(&self) -> Vec<String> {
+        let cached_names: HashSet<&str> =
+            self.cached_vars.iter().map(|cv| cv.name.as_str()).collect();
+        self.binding_records
+            .iter()
+            .filter(|rec| {
+                !(rec.cacheable
+                    && !rec.bound_names.is_empty()
+                    && rec
+                        .bound_names
+                        .iter()
+                        .all(|n| cached_names.contains(n.as_str())))
+            })
+            .map(|rec| rec.exec_source.clone())
+            .collect()
+    }
+
+    fn upsert_cached_var(&mut self, cv: CachedVar) {
+        if let Some(slot) = self.cached_vars.iter_mut().find(|c| c.name == cv.name) {
+            *slot = cv;
+        } else {
+            self.cached_vars.push(cv);
+        }
+    }
+
     /// Reset all session definitions, variable bindings, and loaded `untyped` datasets.
     pub fn reset(&mut self) {
         self.uses.clear();
         self.top_decls.clear();
         self.bindings.clear();
+        self.binding_records.clear();
+        self.cached_vars.clear();
         self.var_types.clear();
         self.untyped_tables.clear();
+        self.graduated_untyped.clear();
         self.locked_table_schemas.clear();
         self.var_inferred_schemas.clear();
+        self.undo_stack.clear();
         self.next_untyped_id = 1;
         self.next_locked_id = 1;
+        self.next_cached_id = 1;
     }
 
     /// Determine whether `buf` is syntactically incomplete and requires additional input lines
@@ -369,9 +501,160 @@ impl ReplSession {
                     self.cmd_infer_schema(arg)
                 }
             }
+            ":undo" => match self.restore_undo_snapshot() {
+                Some(label) => ReplOutput::Info(format!("undid {label}")),
+                None => ReplOutput::Info("nothing to undo".to_string()),
+            },
+            ":rows" | ":limit" => {
+                if arg.is_empty() {
+                    ReplOutput::Info(format!("preview rows: {}", self.preview_rows))
+                } else {
+                    match arg.parse::<usize>() {
+                        Ok(n) if (1..=10_000).contains(&n) => {
+                            self.preview_rows = n;
+                            ReplOutput::Info(format!("preview rows set to {n}"))
+                        }
+                        _ => ReplOutput::Error("usage: :rows <1..=10000>".to_string()),
+                    }
+                }
+            }
+            ":time" => {
+                if arg.is_empty() {
+                    self.show_timing = !self.show_timing;
+                    let state = if self.show_timing { "on" } else { "off" };
+                    ReplOutput::Info(format!("timing {state}"))
+                } else {
+                    let start = Instant::now();
+                    let res = self.eval_input(arg);
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    match res {
+                        ReplOutput::Value {
+                            mut rendered,
+                            ty_desc,
+                            stdout,
+                            stderr,
+                        } => {
+                            if !rendered.is_empty() {
+                                rendered.push('\n');
+                            }
+                            let _ = write!(rendered, "[{elapsed_ms:.2} ms]");
+                            ReplOutput::Value {
+                                rendered,
+                                ty_desc,
+                                stdout,
+                                stderr,
+                            }
+                        }
+                        ReplOutput::Info(mut msg) => {
+                            if !msg.is_empty() {
+                                msg.push('\n');
+                            }
+                            let _ = write!(msg, "[{elapsed_ms:.2} ms]");
+                            ReplOutput::Info(msg)
+                        }
+                        other => other,
+                    }
+                }
+            }
+            ":save" => {
+                if arg.is_empty() {
+                    ReplOutput::Error("usage: :save <path>".to_string())
+                } else {
+                    self.cmd_save(arg)
+                }
+            }
+            ":load" => {
+                if arg.is_empty() {
+                    ReplOutput::Error("usage: :load <path>".to_string())
+                } else {
+                    self.cmd_load(arg)
+                }
+            }
+            ":graduate" => {
+                if arg.is_empty() {
+                    ReplOutput::Error("usage: :graduate <path.dana>".to_string())
+                } else {
+                    self.cmd_graduate(arg)
+                }
+            }
             other => ReplOutput::Error(format!(
                 "unknown REPL command `{other}` (type `:help` for available commands)"
             )),
+        }
+    }
+
+    fn cmd_save(&self, raw_path: &str) -> ReplOutput {
+        let path = self.resolve_data_path(raw_path.trim_matches('"'));
+        let mut content = String::new();
+        for u in &self.uses {
+            let _ = writeln!(content, "{u}");
+        }
+        for d in &self.top_decls {
+            let _ = writeln!(content, "{}", d.source.trim());
+        }
+        for rec in &self.binding_records {
+            let _ = writeln!(content, "{}", rec.raw_source.trim());
+        }
+        match std::fs::write(&path, content) {
+            Ok(()) => ReplOutput::Info(format!("saved session to {}", path.display())),
+            Err(e) => ReplOutput::Error(format!("failed to save `{}`: {e}", path.display())),
+        }
+    }
+
+    fn cmd_load(&mut self, raw_path: &str) -> ReplOutput {
+        let path = self.resolve_data_path(raw_path.trim_matches('"'));
+        let content = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return ReplOutput::Error(format!("failed to read `{}`: {e}", path.display()));
+            }
+        };
+        let mut buf = String::new();
+        let mut count = 0usize;
+        for line in content.lines() {
+            buf.push_str(line);
+            buf.push('\n');
+            if Self::is_incomplete_input(&buf) {
+                continue;
+            }
+            let chunk = std::mem::take(&mut buf);
+            if chunk.trim().is_empty() || is_comment_only(chunk.trim()) {
+                continue;
+            }
+            match self.eval_input(&chunk) {
+                ReplOutput::Error(e) => return ReplOutput::Error(e),
+                ReplOutput::Exit => break,
+                _ => count += 1,
+            }
+        }
+        if !buf.trim().is_empty() {
+            match self.eval_input(&buf) {
+                ReplOutput::Error(e) => return ReplOutput::Error(e),
+                ReplOutput::Exit => {}
+                _ => count += 1,
+            }
+        }
+        ReplOutput::Info(format!("loaded {count} item(s) from {}", path.display()))
+    }
+
+    fn cmd_graduate(&self, raw_path: &str) -> ReplOutput {
+        let path = self.resolve_data_path(raw_path.trim_matches('"'));
+        let raw_bindings: Vec<String> = self
+            .binding_records
+            .iter()
+            .map(|r| r.raw_source.clone())
+            .collect();
+        let script = render_graduated_script(
+            &path,
+            &self.uses,
+            &self.top_decls,
+            &raw_bindings,
+            &self.graduated_untyped,
+            &self.cfg.db_bindings,
+        );
+        match std::fs::write(&path, &script) {
+            Ok(()) => ReplOutput::Info(format!("graduated session to {}", path.display())),
+            Err(e) => ReplOutput::Error(format!("failed to write `{}`: {e}", path.display())),
         }
     }
 
@@ -392,6 +675,14 @@ impl ReplSession {
         );
         out.push_str(
             "  :vars                       List pre-bound capabilities, definitions & variables\n",
+        );
+        out.push_str("  :rows [N]                   Show or set table preview row limit\n");
+        out.push_str("  :time [expr]                Toggle timing or time a single expression\n");
+        out.push_str("  :undo                       Undo the last definition or binding\n");
+        out.push_str("  :save <path>                Save session transcript to a file\n");
+        out.push_str("  :load <path>                Load and evaluate a saved transcript\n");
+        out.push_str(
+            "  :graduate <path.dana>       Export session as a standalone typed .dana script\n",
         );
         out.push_str("  :reset                      Clear session definitions and variables\n");
         out.push_str("  :quit, :q                   Exit the REPL\n");
@@ -468,6 +759,7 @@ impl ReplSession {
         );
         match self.compile_module(&module_src) {
             Ok(_) => {
+                self.push_undo_snapshot(format!("`{src}`"));
                 self.uses = next_uses;
                 ReplOutput::Info(format!("imported `{src}`"))
             }
@@ -522,7 +814,9 @@ impl ReplSession {
         );
         match self.compile_module(&module_src) {
             Ok(_) => {
+                self.push_undo_snapshot(summary.join(", "));
                 self.top_decls = next_decls;
+                self.cached_vars.clear();
                 ReplOutput::Info(summary.join("\n"))
             }
             Err(err) => ReplOutput::Error(err),
@@ -530,13 +824,19 @@ impl ReplSession {
     }
 
     fn eval_stmt_or_expr(&mut self, src: &str) -> ReplOutput {
+        let eval_start = Instant::now();
         let mut temp_untyped = Vec::new();
+        let mut temp_graduated = Vec::new();
         let mut temp_next_id = self.next_untyped_id;
-        let (rewritten_src, direct_untyped_binding) =
-            match self.rewrite_untyped_calls(src, &mut temp_untyped, &mut temp_next_id) {
-                Ok(pair) => pair,
-                Err(msg) => return ReplOutput::Error(msg),
-            };
+        let (rewritten_src, direct_untyped_binding) = match self.rewrite_untyped_calls(
+            src,
+            &mut temp_untyped,
+            &mut temp_graduated,
+            &mut temp_next_id,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => return ReplOutput::Error(msg),
+        };
         let mut temp_locked = Vec::new();
         let mut temp_next_locked_id = self.next_locked_id;
         let locked_rewritten = match self.rewrite_locked_db_table_calls(
@@ -578,24 +878,26 @@ impl ReplSession {
         let mut all_locked = self.locked_table_schemas.clone();
         all_locked.extend(temp_locked.iter().cloned());
 
+        let base_exec_bindings = self.replay_bindings_for_exec();
         let (tail_code, extra_bindings) = if is_persistent_binding {
             let ret_expr = if bound_names.len() == 1 {
                 bound_names[0].clone()
             } else {
                 format!("({})", bound_names.join(", "))
             };
-            let mut next_b = self.bindings.clone();
+            let mut next_b = base_exec_bindings;
             next_b.push(db_rewritten.clone());
             (ret_expr, next_b)
         } else {
-            (db_rewritten.clone(), self.bindings.clone())
+            (db_rewritten.clone(), base_exec_bindings)
         };
 
-        let module_src = self.build_module_source(
+        let module_src = self.build_module_source_with_cache(
             &self.uses,
             &self.top_decls,
             &all_untyped,
             &all_locked,
+            &self.cached_vars,
             &extra_bindings,
             &tail_code,
         );
@@ -604,10 +906,13 @@ impl ReplSession {
             Err(err) => return ReplOutput::Error(err),
         };
 
-        let prebound: Vec<(Ident, Val)> = all_untyped
+        let mut prebound: Vec<(Ident, Val)> = all_untyped
             .iter()
             .map(|u| (u.param_name.clone(), Val::Table(u.table.clone())))
             .collect();
+        for cv in &self.cached_vars {
+            prebound.push((cv.param_name.clone(), cv.val.clone()));
+        }
         let run_cfg = self.make_run_config();
         match eval_exec_entry_vm(
             &lowered.exec,
@@ -623,11 +928,14 @@ impl ReplSession {
                 stderr,
             } => {
                 if is_persistent_binding {
+                    self.push_undo_snapshot(format!("binding `{}`", bound_names.join(", ")));
                     self.next_untyped_id = temp_next_id;
                     self.untyped_tables.extend(temp_untyped);
+                    self.graduated_untyped.extend(temp_graduated);
                     self.next_locked_id = temp_next_locked_id;
                     self.locked_table_schemas.extend(temp_locked);
-                    self.bindings.push(db_rewritten);
+                    self.bindings.push(db_rewritten.clone());
+                    let mut all_cached = true;
                     if bound_names.len() == 1 {
                         self.record_var_type(bound_names[0].clone(), (*ret_lty).clone());
                         if let Some(inferred) = direct_untyped_binding {
@@ -638,28 +946,63 @@ impl ReplSession {
                         } else {
                             self.var_inferred_schemas.remove(&bound_names[0]);
                         }
-                    } else if let Ty::Tuple(elem_ltys) = &ret_lty.ty {
-                        for (name, elty) in bound_names.iter().zip(elem_ltys) {
-                            let tagged = LTy::new(elty.ty.clone(), elty.tags.union(&ret_lty.tags));
-                            self.record_var_type(name.clone(), tagged);
-                            self.var_inferred_schemas.remove(name);
+                        let cid = self.next_cached_id;
+                        if let Some(cv) = build_cached_var(&bound_names[0], cid, &val, &ret_lty) {
+                            self.next_cached_id += 1;
+                            self.upsert_cached_var(cv);
+                        } else {
+                            all_cached = false;
+                            self.cached_vars.retain(|c| c.name != bound_names[0]);
                         }
+                    } else if let (Val::Tuple(elem_vals), Ty::Tuple(elem_ltys)) =
+                        (val.as_ref(), &ret_lty.ty)
+                    {
+                        for ((name, elty), eval) in bound_names.iter().zip(elem_ltys).zip(elem_vals)
+                        {
+                            let tagged = LTy::new(elty.ty.clone(), elty.tags.union(&ret_lty.tags));
+                            self.record_var_type(name.clone(), tagged.clone());
+                            self.var_inferred_schemas.remove(name);
+                            let cid = self.next_cached_id;
+                            if let Some(cv) = build_cached_var(name, cid, eval, &tagged) {
+                                self.next_cached_id += 1;
+                                self.upsert_cached_var(cv);
+                            } else {
+                                all_cached = false;
+                                self.cached_vars.retain(|c| c.name != *name);
+                            }
+                        }
+                    } else {
+                        all_cached = false;
                     }
+                    self.binding_records.push(BindingRecord {
+                        raw_source: src.to_string(),
+                        exec_source: db_rewritten,
+                        bound_names,
+                        cacheable: all_cached,
+                    });
                 }
                 let ty_desc = format_lty_human(&ret_lty);
-                let rendered = if matches!(val.as_ref(), Val::Unit)
+                let mut rendered = if matches!(val.as_ref(), Val::Unit)
                     && ret_lty.ty == Ty::Unit
                     && ret_lty.tags.is_empty()
                 {
                     String::new()
                 } else {
-                    format_repl_value(
+                    format_repl_value_with_limit(
                         &val,
                         &ret_lty,
                         &self.cfg.allowed_show_tags,
                         &lowered.exec.struct_layouts,
+                        self.preview_rows,
                     )
                 };
+                if self.show_timing {
+                    let elapsed_ms = eval_start.elapsed().as_secs_f64() * 1000.0;
+                    if !rendered.is_empty() {
+                        rendered.push('\n');
+                    }
+                    let _ = write!(rendered, "[{elapsed_ms:.2} ms]");
+                }
                 ReplOutput::Value {
                     rendered,
                     ty_desc,
@@ -681,9 +1024,14 @@ impl ReplSession {
         expr_src: &str,
     ) -> Result<(String, Vec<UntypedBinding>, Vec<LockedSchemaDecl>), String> {
         let mut temp_untyped = Vec::new();
+        let mut temp_graduated = Vec::new();
         let mut temp_next_id = self.next_untyped_id;
-        let (rewritten_src, _) =
-            self.rewrite_untyped_calls(expr_src, &mut temp_untyped, &mut temp_next_id)?;
+        let (rewritten_src, _) = self.rewrite_untyped_calls(
+            expr_src,
+            &mut temp_untyped,
+            &mut temp_graduated,
+            &mut temp_next_id,
+        )?;
         let mut temp_locked = Vec::new();
         let mut temp_next_locked_id = self.next_locked_id;
         let locked_rewritten = self.rewrite_locked_db_table_calls(
@@ -732,22 +1080,27 @@ impl ReplSession {
             };
 
         let prof_tail = format!("({db_rewritten}).profile()");
-        let module_src = self.build_module_source(
+        let exec_bindings = self.replay_bindings_for_exec();
+        let module_src = self.build_module_source_with_cache(
             &self.uses,
             &self.top_decls,
             &all_untyped,
             &all_locked,
-            &self.bindings,
+            &self.cached_vars,
+            &exec_bindings,
             &prof_tail,
         );
         let lowered = match self.compile_module(&module_src) {
             Ok(l) => l,
             Err(err) => return ReplOutput::Error(err),
         };
-        let prebound: Vec<(Ident, Val)> = all_untyped
+        let mut prebound: Vec<(Ident, Val)> = all_untyped
             .iter()
             .map(|u| (u.param_name.clone(), Val::Table(u.table.clone())))
             .collect();
+        for cv in &self.cached_vars {
+            prebound.push((cv.param_name.clone(), cv.val.clone()));
+        }
         let run_cfg = self.make_run_config();
         match eval_exec_entry_vm(
             &lowered.exec,
@@ -756,12 +1109,15 @@ impl ReplSession {
             &run_cfg,
             &self.cfg.vm_cfg,
         ) {
-            EvalProgramResult::Ok { val, ret_lty, .. } => ReplOutput::Info(format_repl_value(
-                &val,
-                &ret_lty,
-                &self.cfg.allowed_show_tags,
-                &lowered.exec.struct_layouts,
-            )),
+            EvalProgramResult::Ok { val, ret_lty, .. } => {
+                ReplOutput::Info(format_repl_value_with_limit(
+                    &val,
+                    &ret_lty,
+                    &self.cfg.allowed_show_tags,
+                    &lowered.exec.struct_layouts,
+                    self.preview_rows,
+                ))
+            }
             EvalProgramResult::Stopped { bug, .. } => {
                 ReplOutput::Error(format!("runtime stop ({:?}): {}", bug.kind, bug.message))
             }
@@ -1072,6 +1428,28 @@ impl ReplSession {
         bindings: &[String],
         tail_code: &str,
     ) -> String {
+        self.build_module_source_with_cache(
+            uses,
+            top_decls,
+            untyped_tables,
+            locked_schemas,
+            &[],
+            bindings,
+            tail_code,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal REPL module assembler")]
+    fn build_module_source_with_cache(
+        &self,
+        uses: &[String],
+        top_decls: &[TopDeclEntry],
+        untyped_tables: &[UntypedBinding],
+        locked_schemas: &[LockedSchemaDecl],
+        cached_vars: &[CachedVar],
+        bindings: &[String],
+        tail_code: &str,
+    ) -> String {
         let auto_locked = self.collect_auto_lock_schemas(top_decls);
         let mut declared_tags: HashSet<String> =
             BUILT_IN_TAGS.iter().map(|t| (*t).to_string()).collect();
@@ -1083,6 +1461,13 @@ impl ReplSession {
         let mut auto_custom_tags: Vec<String> = Vec::new();
         for decl in auto_locked.iter().chain(locked_schemas.iter()) {
             for t in &decl.custom_tags {
+                if declared_tags.insert(t.clone()) {
+                    auto_custom_tags.push(t.clone());
+                }
+            }
+        }
+        for cv in cached_vars {
+            for t in &cv.custom_tags {
                 if declared_tags.insert(t.clone()) {
                     auto_custom_tags.push(t.clone());
                 }
@@ -1112,6 +1497,12 @@ impl ReplSession {
             out.push_str(&u.schema_src);
             out.push('\n');
         }
+        for cv in cached_vars {
+            for hs in &cv.helper_schemas {
+                out.push_str(hs);
+                out.push('\n');
+            }
+        }
         for decl in auto_locked.iter().chain(locked_schemas.iter()) {
             out.push_str(&decl.schema_src);
             out.push('\n');
@@ -1123,7 +1514,7 @@ impl ReplSession {
         }
 
         // Pre-bind strictly read-only capabilities (`ReadFiles`, `Console`, `ReadDB(...)`)
-        // plus pre-loaded `untyped` exploration tables.
+        // plus pre-loaded `untyped` exploration tables and incrementally cached variables.
         let mut params = vec![
             "files: ReadFiles".to_string(),
             "console: Console".to_string(),
@@ -1142,8 +1533,14 @@ impl ReplSession {
         for u in untyped_tables {
             params.push(format!("{}: Table({})", u.param_name, u.schema_name));
         }
+        for cv in cached_vars {
+            params.push(format!("{}: {}", cv.param_name, cv.type_src));
+        }
 
         let _ = writeln!(out, "fn {REPL_ENTRY_FN}({})", params.join(", "));
+        for cv in cached_vars {
+            let _ = writeln!(out, "  var {} = {}", cv.name, cv.param_name);
+        }
         for b in bindings {
             for line in b.lines() {
                 out.push_str("  ");
@@ -1364,6 +1761,7 @@ impl ReplSession {
         &self,
         src: &str,
         out_untyped: &mut Vec<UntypedBinding>,
+        out_graduated: &mut Vec<GraduatedUntypedSource>,
         next_id: &mut usize,
     ) -> Result<(String, Option<InferredSchema>), String> {
         if !src.contains("untyped") {
@@ -1420,6 +1818,17 @@ impl ReplSession {
             if direct_rhs_span == Some((call.start, call.end)) {
                 direct_schema = Some(inferred.clone());
             }
+            let grad_schema = default_schema_name_from_path(&resolved_path);
+            if let Some(raw_frag) = src.get(call.start..call.end) {
+                out_graduated.push(GraduatedUntypedSource {
+                    raw_call_fragment: raw_frag.to_string(),
+                    method: call.method.clone(),
+                    path: call.path.clone(),
+                    sheet: call.sheet.clone(),
+                    schema_name: grad_schema,
+                    inferred,
+                });
+            }
             out_untyped.push(UntypedBinding {
                 param_name: param_name.clone(),
                 schema_name,
@@ -1447,7 +1856,8 @@ pub fn run_repl_reader<R: BufRead, W: Write, E: Write>(
     if interactive {
         let _ = writeln!(
             out,
-            "Dana v0.6 Safe REPL (read-only, sensitive values redacted by default). Type :help or :quit."
+            "Dana v{} Safe REPL (read-only, sensitive values redacted by default). Type :help or :quit.",
+            env!("CARGO_PKG_VERSION")
         );
     }
     let mut buf = String::new();
@@ -1500,8 +1910,67 @@ pub fn run_repl_reader<R: BufRead, W: Write, E: Write>(
     if exit_on_error && had_error { 1 } else { 0 }
 }
 
-/// Run the line-buffered `dana repl` session on process `stdin`/`stdout`/`stderr`.
+/// Run the interactive or line-buffered `dana repl` session on process `stdin`/`stdout`/`stderr`.
 pub fn run_repl_stdio(session: &mut ReplSession, interactive: bool) -> i32 {
+    if interactive
+        && is_stdin_tty()
+        && is_stdout_tty()
+        && let Ok(Some(_raw_guard)) = RawModeGuard::enter_raw_mode()
+    {
+        let hist_path = default_history_path();
+        let mut editor = LineEditor::with_history(load_history(&hist_path));
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let stderr = io::stderr();
+        let mut reader = stdin.lock();
+        let mut out = stdout.lock();
+        let mut err = stderr.lock();
+        let _ = writeln!(
+            out,
+            "Dana v{} Safe REPL (read-only, sensitive values redacted by default). Type :help or :quit.",
+            env!("CARGO_PKG_VERSION")
+        );
+        let mut buf = String::new();
+        loop {
+            let prompt = if buf.is_empty() { "dana> " } else { "....> " };
+            match editor.read_line_events(&mut reader, &mut out, prompt, |line, cursor| {
+                session.complete(line, cursor)
+            }) {
+                Ok(ReadLineResult::Line(line)) => {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                    if ReplSession::is_incomplete_input(&buf) {
+                        continue;
+                    }
+                    let input = std::mem::take(&mut buf);
+                    let res = session.eval_input(&input);
+                    match res {
+                        ReplOutput::Exit => break,
+                        other => {
+                            let _ = emit_repl_output(&other, &mut out, &mut err);
+                        }
+                    }
+                }
+                Ok(ReadLineResult::Interrupted) => {
+                    buf.clear();
+                }
+                Ok(ReadLineResult::Eof) => {
+                    if !buf.trim().is_empty() {
+                        let res = session.eval_input(&buf);
+                        let _ = emit_repl_output(&res, &mut out, &mut err);
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "dana repl: read error: {e}");
+                    let _ = save_history(&hist_path, editor.history());
+                    return 1;
+                }
+            }
+        }
+        let _ = save_history(&hist_path, editor.history());
+        return 0;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -1683,12 +2152,29 @@ pub fn format_repl_value(
     allowed_show_tags: &TagSet,
     struct_layouts: &HashMap<Ident, StructLayout>,
 ) -> String {
+    format_repl_value_with_limit(
+        val,
+        lty,
+        allowed_show_tags,
+        struct_layouts,
+        MAX_TABLE_PREVIEW_ROWS,
+    )
+}
+
+#[must_use]
+pub fn format_repl_value_with_limit(
+    val: &Val,
+    lty: &LTy,
+    allowed_show_tags: &TagSet,
+    struct_layouts: &HashMap<Ident, StructLayout>,
+    max_preview_rows: usize,
+) -> String {
     // Tables handle per-column & row_tags redaction so column headers and row count remain visible.
     if let (Val::Table(tv), Ty::Table(tt)) = (val, &lty.ty) {
-        return format_repl_table(tv, tt, &lty.tags, allowed_show_tags);
+        return format_repl_table(tv, tt, &lty.tags, allowed_show_tags, max_preview_rows);
     }
     if let (Val::Columnar(vm), Ty::Table(tt)) = (val, &lty.ty) {
-        return format_repl_vm_table(vm, tt, &lty.tags, allowed_show_tags);
+        return format_repl_vm_table(vm, tt, &lty.tags, allowed_show_tags, max_preview_rows);
     }
 
     // Profiles redact every tagged column inside `ProfileVal`, AND if `Ty::Profile(ptags)` carries
@@ -1889,10 +2375,11 @@ fn format_repl_table(
     tt: &TableTy,
     outer_tags: &TagSet,
     allowed_show_tags: &TagSet,
+    max_preview_rows: usize,
 ) -> String {
     let col_count = tv.cols.len();
     let total_rows = tv.rows.len();
-    let preview_rows = total_rows.min(MAX_TABLE_PREVIEW_ROWS);
+    let preview_rows = total_rows.min(max_preview_rows);
 
     // Precompute per-column redaction markers combining static `TableTy`, runtime `TableVal`,
     // table `row_tags`, and outer `LTy.tags`.
@@ -1983,10 +2470,11 @@ fn format_repl_vm_table(
     tt: &TableTy,
     outer_tags: &TagSet,
     allowed_show_tags: &TagSet,
+    max_preview_rows: usize,
 ) -> String {
     let col_count = vm.cols.len();
     let total_rows = vm.total_rows();
-    let preview_rows = total_rows.min(MAX_TABLE_PREVIEW_ROWS);
+    let preview_rows = total_rows.min(max_preview_rows);
 
     // Precompute per-column redaction markers combining static `TableTy`, runtime `VmTable`,
     // table `row_tags`, `order_tags`, and outer `LTy.tags`.
@@ -2522,7 +3010,14 @@ pub(crate) fn render_untyped_public_schema(schema_name: &str, inferred: &Inferre
     let _ = writeln!(out, "schema {schema_name}");
     for c in &inferred.cols {
         let opt = if c.nullable { "?" } else { "" };
-        let _ = writeln!(out, "  {}: {}{opt}", c.name, c.ty.dana_name());
+        let tag = if !c.tags.is_empty() {
+            format!(" [{}]", c.tags.join(", "))
+        } else if c.pii_hint {
+            " [pii]".to_string()
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "  {}: {}{opt}{tag}", c.name, c.ty.dana_name());
     }
     out.push_str("end\n");
     out

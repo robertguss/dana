@@ -17,7 +17,7 @@ pub mod sort_win;
 pub use sort_win::op_dedupe_by;
 
 use crate::core::syntax::{AggKind, ColSpec, Literal, ScalarTy, TagSet};
-use crate::formats::crypto::hmac_sha256_pseudonym;
+use crate::formats::crypto::hmac_sha256_pseudonym_versioned;
 use crate::oracle::eval::{eval_literal, pseudonymize_token};
 use crate::oracle::value::{Bug, TableVal, Val, val_lt};
 use crate::runtime::ir::PseudonymizeMode;
@@ -938,6 +938,8 @@ pub fn op_pseudonymize(
     tbl: VmTable,
     col: &str,
     key_material: &str,
+    key_version: Option<&str>,
+    clears: &[String],
     pc: &TagSet,
     cfg: &OpExecConfig,
 ) -> Result<VmTable, OpErr> {
@@ -959,7 +961,9 @@ pub fn op_pseudonymize(
                     tags: if mode == VmMode::CoreV01 {
                         c.tags.remove("pii").union(pc)
                     } else {
-                        c.tags.remove("pii")
+                        clears
+                            .iter()
+                            .fold(c.tags.clone(), |tags, tag| tags.remove(tag))
                     },
                     bucketed: false,
                     agg_kind: if mode == VmMode::CoreV01 {
@@ -1003,7 +1007,7 @@ pub fn op_pseudonymize(
                 let tok = match pmode {
                     PseudonymizeMode::CoreV01Fnv1a => pseudonymize_token(key_material, &v),
                     PseudonymizeMode::HmacSha256 => {
-                        hmac_sha256_pseudonym(key_material.as_bytes(), &v)
+                        hmac_sha256_pseudonym_versioned(key_material.as_bytes(), &v, key_version)
                     }
                 };
                 data.extend_from_slice(tok.as_bytes());

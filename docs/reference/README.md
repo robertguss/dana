@@ -313,7 +313,15 @@ end
   `if cond:\n  a\nelse if cond2:\n  b\nelse:\n  c`.
 - **Block `if` statement/expression** (no `:`, closed by `end`): `if cond \n ... \n else \n ... \n end`.
 - **Pattern matching `case ... end`:** matches constructors (`Ok(v)`, `Error(e)`, `Some(x)`,
-  `None`), literals, lists (`[]`, `[p]`, `[a, b]`), tuples, and wildcard `_`.
+  `None`, and declared enum variants, including nested constructor arguments), literals
+  (including negative numeric literals), exact lists (`[]`, `[p]`, `[a, b]`), tuples, atoms,
+  binders, and wildcard `_`. Patterns may nest (`Some((a, b))`, `[1, x]`). `case` must be
+  exhaustive: `Bool` needs both literals, `Option` needs `Some`/`None`, `Result` needs
+  `Ok`/`Error`, enums need every variant, and open scalar/list types need a catch-all `_` or
+  binder arm.
+- **Type and variant tests:** `x is Some`, `x is None`, `x is Ok`, `x is Error`, or
+  `x is Variant` tests the constructor of an `Option`, `Result`, or enum value. `x is TypeName`
+  performs a static type test for built-in scalar/collection types and declared types.
 - **Loops:** `for x in items ... end` (iterates lists or table rows), `while cond ... end`,
   with `break`, `continue`, and `return` supporting optional trailing guards
   (`break if not more`, `return 2 if bad`).
@@ -607,9 +615,11 @@ There is no unguarded manual `declassify` escape hatch. Use Dana's audited decla
      (or `>= k` distinct non-null `distinct_by` values), dropping rows from smaller classes;
      `min: k` must be a literal integer `>= 2` and `>= policy.min_group_size`.
    - Statically rejects with **`E0202`** if `[pii]` or `[secret]` remains tagged on any column
-     (`.drop`, `.select`, `redact`, or `pseudonymize` direct identifiers first).
-   - **Clears:** `row_tags` and `[ferpa]` on `by:` columns and coarsened (`bucket` / `.round_to`)
-     columns; **keeps `[ferpa]`** on un-coarsened columns. Logs `K_ANON` in `dana explain`.
+     (`.drop`, `.select`, `redact`, or `pseudonymize` direct identifiers first), and rejects
+     tables carrying row-level `[pii]` or `[secret]` tags before row-level publication.
+   - **Clears:** `row_tags` and all non-`[pii]`/non-`[secret]` sensitivity tags on `by:` columns
+     and coarsened (`bucket` / `.round_to`) columns; uncoarsened non-`by:` columns keep their
+     tags. Logs `K_ANON` in `dana explain`.
    - Pair with `|> shuffle(seed: Int)` to deterministically permute row order and clear
      `order_tags`.
 
@@ -657,15 +667,17 @@ explicit tag allowlists:
 | `WriteFiles("prefix/", allows: [...])` | Confined directory writer (`0700` dirs / `0600` atomic temp+rename when `private: true` or non-empty `allows:`; sensitive tags require runtime `--allow-export=...`) |
 | `ReadDB(DbName)` | Typed read-only DB access (`db.table(Schema)`) with automatic SQL pushdown |
 | `WriteTable(DbName, "table_name", allows: [...])` | Typed DB upsert (`try w.upsert(tbl, key: .id)`) with column-by-column `schema.lock` tag verification |
-| `RawReadDB(DbName)` | Capability-gated parameterized raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`) |
+| `RawReadDB(DbName)` | Capability-gated parameterized read-only raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`); SQLite uses `PRAGMA query_only` and PostgreSQL uses read-only transactions |
 | `HttpsAllow("host", allows: [...])` | Exact-host HTTPS JSON client (no redirects to other hosts; sensitive egress requires `--allow-export=...`) |
 | `LocalHttpAllow("host:port" \| Name, allows: [...])` | Capability-gated plaintext HTTP/1.1 client strictly confined to loopback hosts (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`) or CLI/env-bound service names (`--local-http Name=URL\|ready:FILE` / `DANA_LOCAL_HTTP_<NAME>`) |
 | `LocalSocketAllow("/path.sock" \| Name, allows: [...])` | Capability-gated HTTP/1.1 client over a non-symlinked Unix domain socket (`"/path.sock"` or `--local-socket Name=PATH` / `DANA_LOCAL_SOCKET_<NAME>`) |
-| `Secret("env_name")` | Key material from uppercase env var `ENV_NAME` (e.g. `FERPA_SALT=...` for `Secret("ferpa_salt")`; no CLI `--secret` flag; allowed in `pseudonymize`, `HttpsAllow`, `LocalHttpAllow`, and `LocalSocketAllow` `headers:`) |
+| `Secret("env_name")` | Key material from uppercase env var `ENV_NAME` or `--secret-file env_name=PATH` (e.g. `FERPA_SALT=...` for `Secret("ferpa_salt")`); allowed in `pseudonymize`, `HttpsAllow`, `LocalHttpAllow`, and `LocalSocketAllow` `headers:` |
+| `Declassify(allows: [...])` | Explicit manual declassification capability; `dec.approve(value, reason: "...")` clears permitted tags and emits an audited `[AUDIT:declassify ...]` stderr entry |
 
-**Optional `dana.policy` ceiling:** When `dana.policy` sits beside a `.dana` file (or is passed
-via `--policy FILE`), Dana enforces it as a hard upper bound during both `dana check` and
-`dana run`. Exact syntax:
+**Optional `dana.policy` ceiling:** Dana auto-discovers the nearest `dana.policy` beside a `.dana`
+file or in an ancestor directory up to the repository `.git` root (or uses `--policy FILE`). It is
+enforced as a hard upper bound by `dana check`, `run`, `dry-run`, `test`, `explain`, and `fake`.
+Exact syntax:
 
 ```text
 version 1
@@ -675,6 +687,10 @@ forbid manual_declassify
 forbid repl_show_sensitive
 forbid local_http
 forbid local_socket
+forbid raw_sql
+forbid https
+forbid write_files
+forbid secret
 
 allow console tags []
 allow export       "reports/"          tags []
@@ -689,6 +705,11 @@ allow write        Seminary.students   tags [pii, ferpa]
 
 > **Note:** In Dana code, `WriteTable` takes two arguments: `WriteTable(Seminary, "students", allows: [pii, ferpa])`.
 > In `dana.policy`, the matching rule uses dot syntax: `allow write Seminary.students tags [pii, ferpa]`.
+
+A sink capability's `allows:` tags must be a subset of a matching `allow` rule for the same
+prefix/host/database table. `allows: []` is a subset of every tag rule, but it does **not** bypass
+prefix/host/table matching; when a policy section is empty, public-only `allows: []` capabilities
+remain permitted by default.
 
 ### 7.4 Safe-by-Default Runtime Redaction
 
@@ -1183,8 +1204,8 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 
 ```sh
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
-dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
-dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+dana dry-run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
 dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
 dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -1198,12 +1219,17 @@ dana guide [SECTION]
 dana --version | -V
 ```
 
+`dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
+but checking is offline: database shape is verified against `schema.lock` when supplied. Live
+database schema validation during `dana check` is planned for Wave 1.
+
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
   around operators/annotations (`fn f(x: Int) : Int`), and aligned `|>` multi-line pipelines.
   Run `dana format --check` cleanly before CI checks.
-- Fixed-point `Decimal` values preserve canonical scale (`12.50` renders as `"12.50"`, `.round(2)`
-  renders with 2 decimal digits) inside `"#{...}"` string interpolation as well as `Console.print`.
+- Fixed-point `Decimal` values render canonically by stripping trailing fractional zeros
+  (`12.50` renders as `"12.5"`, `.round(2)` on `12.50` likewise renders as `"12.5"`) inside
+  `"#{...}"` string interpolation as well as `Console.print`.
 
 ---
 
@@ -1234,7 +1260,7 @@ dana --version | -V
      tags; `min`, `max`, `median`, and `percentile` remain tagged!
    - `suppress_small_cells(by: [...], min: k, [distinct_by: .id])` preserves individual rows
      (`min:` >= 2 and `>= dana.policy`'s `min_group_size`), rejects any remaining
-     `[pii]`/`[secret]` column with `E0202`, clears `[ferpa]` only on `by:` columns and
+     `[pii]`/`[secret]` column with `E0202`, clears non-`[pii]`/`[secret]` tags on `by:` columns and
      coarsened (`bucket` / `.round_to`) columns, and pairs cleanly with `shuffle(seed:)`,
      `private: true`, and `sanitize_formulas: true`.
 6. **Implicit `row_tags` on `.count()`:** Filtering (`where`) on a tagged column taints
@@ -1256,8 +1282,9 @@ dana --version | -V
     `console.print(...)` takes `Text` (interpolate scalars with `"#{x}"`); use
     `console.print_table(t)`, `console.print_chart(c)`, and `console.print_profile(p)` for
     structured values.
-12. **Sibling `dana.policy` auto-discovery:** `dana check` and `dana run` automatically load a
-    `dana.policy` in the same directory as the `.dana` file unless overridden with `--policy`.
+12. **Ancestor `dana.policy` auto-discovery:** `dana check`, `run`, `dry-run`, `test`, `explain`,
+    and `fake` automatically load the nearest `dana.policy` beside the `.dana` file or in an
+    ancestor directory (stopping at the repository `.git` root) unless overridden with `--policy` where supported.
 13. **`Table` methods/properties vs. `|>` pipeline verbs:** `.count()`, `.empty?`, `.first!`,
     `.profile()`, `.sum(.col)`, `.mean(.col)`, and `.stddev(.col)` are `Table` methods/properties,
     not `|>` pipeline verbs — call `tbl.count()` (or bind the pipeline first, e.g.,

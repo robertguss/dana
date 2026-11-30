@@ -1584,22 +1584,28 @@ pub fn path_matches_export_prefix(policy_root: &str, req_root: &str) -> bool {
             || (!policy_root.ends_with('/') && req_root.starts_with(&format!("{policy_root}/"))))
 }
 
-fn policy_allows_export(p: &Policy, root: &str, allows: &TagSet) -> bool {
-    allows.is_empty()
-        || (is_safe_relative_path(root)
-            && p.allow_export.iter().any(|(r, pol_tags)| {
+pub fn policy_allows_export(p: &Policy, root: &str, allows: &TagSet) -> bool {
+    if p.forbid_write_files {
+        return false;
+    }
+    is_safe_relative_path(root)
+        && ((allows.is_empty() && p.allow_export.is_empty())
+            || p.allow_export.iter().any(|(r, pol_tags)| {
                 path_matches_export_prefix(r, root) && allows.is_subset(pol_tags)
             }))
 }
 
 fn policy_allows_https(p: &Policy, host: &str, allows: &TagSet) -> bool {
-    allows.is_empty()
+    if p.forbid_https {
+        return false;
+    }
+    (allows.is_empty() && p.allow_https.is_empty())
         || p.allow_https
             .iter()
             .any(|(h, pol_tags)| h == host && allows.is_subset(pol_tags))
 }
 
-fn policy_allows_local_http(p: &Policy, target: &LocalHttpTarget, allows: &TagSet) -> bool {
+pub fn policy_allows_local_http(p: &Policy, target: &LocalHttpTarget, allows: &TagSet) -> bool {
     if p.forbid_local_http {
         return false;
     }
@@ -1622,7 +1628,7 @@ fn policy_allows_local_socket(p: &Policy, target: &LocalSocketTarget, allows: &T
 }
 
 fn policy_allows_write(p: &Policy, db: &str, tbl: &str, allows: &TagSet) -> bool {
-    allows.is_empty()
+    (allows.is_empty() && p.allow_write.is_empty())
         || p.allow_write
             .iter()
             .any(|r| r.db == db && r.table == tbl && allows.is_subset(&r.tags))
@@ -1636,6 +1642,20 @@ pub fn check_cap_against_policy(pol: Option<&Policy>, ty: &Ty) -> Result<(), Che
         Ty::Declassify(_) => {
             if p.forbid_manual_declassify {
                 err("dana.policy forbids manual Declassify capabilities")
+            } else {
+                Ok(())
+            }
+        }
+        Ty::RawReadDB(_) => {
+            if p.forbid_raw_sql {
+                err("dana.policy forbids RawReadDB capabilities (`forbid raw_sql`)")
+            } else {
+                Ok(())
+            }
+        }
+        Ty::Secret(_) => {
+            if p.forbid_secret {
+                err("dana.policy forbids Secret capabilities (`forbid secret`)")
             } else {
                 Ok(())
             }

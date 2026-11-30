@@ -204,6 +204,14 @@ schema_fields
 
 schema_field
     : ident COLON type_expr opt_tags opt_where NL opt_nls
+    | ident DOT ident NL opt_nls
+    | ident LPAREN dot_col_list RPAREN NL opt_nls
+    | ident ident COLON CAPNAME ident DOT ident NL opt_nls
+    ;
+
+dot_col_list
+    : DOT ident
+    | dot_col_list COMMA DOT ident
     ;
 
 opt_tags
@@ -342,6 +350,7 @@ type_arg
     | TEXT
     | ident COLON type_expr opt_tags
     | ident COLON LBRACK tag_list RBRACK
+    | DOTDOT CAPNAME
     ;
 
 /* Statements */

@@ -4,8 +4,8 @@
 //!   `distinct_count`, numeric stats (`mean`, `stddev`, `min`, `p25`, `median`, `p75`, `max`),
 //!   an 8-bin Unicode sparkline (`▁▂▃▄▅▆▇█`), and top-3 categorical values.
 //! - Sensitive / tagged columns (non-empty column tags OR non-empty table `row_tags`):
-//!   strictly redacts ALL value-derived statistics to `[REDACTED:<sorted,tags>]`, exposing
-//!   only structural counts (`row_count`, `null_count`, `distinct_count`).
+//!   strictly redacts ALL value-derived statistics to `[REDACTED:<sorted,tags>]` and withholds
+//!   cardinality side channels (`null_count`, `distinct_count`, and `null_pct`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -126,7 +126,7 @@ pub fn build_sparkline(sorted: &[f64]) -> Option<String> {
 /// Compute a privacy-safe [`ProfileVal`] for `tv`.
 ///
 /// Any column whose runtime `ColSpec.tags`, `static_col_tags` entry, OR `table_row_tags`
-/// is non-empty has ALL value-derived statistics strictly redacted to `[REDACTED:...]`.
+/// is non-empty has ALL value-derived statistics and cardinality counts strictly redacted.
 #[must_use]
 pub fn profile_table(
     tv: &TableVal,
@@ -137,6 +137,39 @@ pub fn profile_table(
 
     for (idx, c) in tv.cols.iter().enumerate() {
         let row_count = tv.rows.len();
+        let mut eff_tags = c.tags.union(table_row_tags);
+        if let Some((_, st)) = static_col_tags.iter().find(|(name, _)| name == &c.name) {
+            eff_tags = eff_tags.union(st);
+        }
+
+        if !eff_tags.is_empty() {
+            let mut tags_vec: Vec<String> = eff_tags.elems().to_vec();
+            tags_vec.sort();
+            tags_vec.dedup();
+            let marker = format!("[REDACTED:{}]", tags_vec.join(","));
+            cols.push(ProfileColSummary {
+                col_name: c.name.clone(),
+                ty_name: format_scalar_ty_name(&c.ty),
+                row_count,
+                null_count: None,
+                distinct_count: None,
+                min_display: Some(marker.clone()),
+                max_display: Some(marker),
+                null_pct: None,
+                mean: None,
+                stddev: None,
+                min: None,
+                p25: None,
+                median: None,
+                p75: None,
+                max: None,
+                sparkline: None,
+                top_values: Vec::new(),
+                redacted_tags: tags_vec,
+            });
+            continue;
+        }
+
         let mut null_count = 0usize;
         let mut non_null: Vec<&Val> = Vec::new();
         let mut distinct_set: HashSet<SingleKey> = HashSet::new();
@@ -162,39 +195,6 @@ pub fn profile_table(
         } else {
             (null_count as f64) * 100.0 / (row_count as f64)
         };
-
-        let mut eff_tags = c.tags.union(table_row_tags);
-        if let Some((_, st)) = static_col_tags.iter().find(|(name, _)| name == &c.name) {
-            eff_tags = eff_tags.union(st);
-        }
-
-        if !eff_tags.is_empty() {
-            let mut tags_vec: Vec<String> = eff_tags.elems().to_vec();
-            tags_vec.sort();
-            tags_vec.dedup();
-            let marker = format!("[REDACTED:{}]", tags_vec.join(","));
-            cols.push(ProfileColSummary {
-                col_name: c.name.clone(),
-                ty_name: format_scalar_ty_name(&c.ty),
-                row_count,
-                null_count,
-                distinct_count,
-                min_display: Some(marker.clone()),
-                max_display: Some(marker),
-                null_pct: Float64::from_f64(null_pct),
-                mean: None,
-                stddev: None,
-                min: None,
-                p25: None,
-                median: None,
-                p75: None,
-                max: None,
-                sparkline: None,
-                top_values: Vec::new(),
-                redacted_tags: tags_vec,
-            });
-            continue;
-        }
 
         // Public column: compute full numeric or categorical statistics.
         let mut mean_val = None;
@@ -255,11 +255,11 @@ pub fn profile_table(
             col_name: c.name.clone(),
             ty_name: format_scalar_ty_name(&c.ty),
             row_count,
-            null_count,
-            distinct_count,
+            null_count: Some(null_count),
+            distinct_count: Some(distinct_count),
             min_display,
             max_display,
-            null_pct: Float64::from_f64(null_pct),
+            null_pct: Some(Float64::from_f64(null_pct)),
             mean: mean_val,
             stddev: stddev_val,
             min: min_val,
@@ -335,135 +335,6 @@ fn count_distinct_sorted<T: PartialEq>(sorted: &[T]) -> usize {
     distinct
 }
 
-fn count_nulls_and_distinct_vm_col(
-    batches: &[Batch],
-    col_idx: usize,
-    kind: UniformColKind,
-    total_rows: usize,
-) -> (usize, usize) {
-    let mut null_count = 0usize;
-    match kind {
-        UniformColKind::Bool => {
-            let mut saw_false = false;
-            let mut saw_true = false;
-            for b in batches {
-                let c = &b.cols[col_idx];
-                if let ColumnData::Bool(vs) = &c.data {
-                    for &r_u16 in &b.active_indices() {
-                        let r = usize::from(r_u16);
-                        if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                            null_count += 1;
-                        } else if vs[r] != 0 {
-                            saw_true = true;
-                        } else {
-                            saw_false = true;
-                        }
-                    }
-                }
-            }
-            (null_count, usize::from(saw_false) + usize::from(saw_true))
-        }
-        UniformColKind::Int
-        | UniformColKind::Date
-        | UniformColKind::Timestamp
-        | UniformColKind::Duration => {
-            let mut vals = Vec::with_capacity(total_rows);
-            for b in batches {
-                let c = &b.cols[col_idx];
-                let slice: &[i64] = match &c.data {
-                    ColumnData::Int(v)
-                    | ColumnData::Date(v)
-                    | ColumnData::Timestamp(v)
-                    | ColumnData::Duration(v) => v,
-                    _ => continue,
-                };
-                for &r_u16 in &b.active_indices() {
-                    let r = usize::from(r_u16);
-                    if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                        null_count += 1;
-                    } else {
-                        vals.push(slice[r]);
-                    }
-                }
-            }
-            vals.sort_unstable();
-            (null_count, count_distinct_sorted(&vals))
-        }
-        UniformColKind::Decimal => {
-            let mut vals = Vec::with_capacity(total_rows);
-            for b in batches {
-                let c = &b.cols[col_idx];
-                if let ColumnData::Decimal(vs) = &c.data {
-                    for &r_u16 in &b.active_indices() {
-                        let r = usize::from(r_u16);
-                        if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                            null_count += 1;
-                        } else {
-                            vals.push(vs[r]);
-                        }
-                    }
-                }
-            }
-            vals.sort_unstable();
-            (null_count, count_distinct_sorted(&vals))
-        }
-        UniformColKind::Float => {
-            let mut vals = Vec::with_capacity(total_rows);
-            for b in batches {
-                let c = &b.cols[col_idx];
-                if let ColumnData::Float(vs) = &c.data {
-                    for &r_u16 in &b.active_indices() {
-                        let r = usize::from(r_u16);
-                        if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                            null_count += 1;
-                        } else {
-                            vals.push(vs[r]);
-                        }
-                    }
-                }
-            }
-            vals.sort_unstable();
-            (null_count, count_distinct_sorted(&vals))
-        }
-        UniformColKind::Text => {
-            let mut set: FastSet<&[u8]> = FastSet::default();
-            for b in batches {
-                let c = &b.cols[col_idx];
-                if let ColumnData::Text { offsets, data } = &c.data {
-                    for &r_u16 in &b.active_indices() {
-                        let r = usize::from(r_u16);
-                        if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
-                            null_count += 1;
-                        } else {
-                            set.insert(&data[offsets[r]..offsets[r + 1]]);
-                        }
-                    }
-                }
-            }
-            (null_count, set.len())
-        }
-        UniformColKind::Mixed => {
-            let mut set: FastSet<SingleKey> = FastSet::default();
-            for b in batches {
-                let c = &b.cols[col_idx];
-                for &r_u16 in &b.active_indices() {
-                    let v = c.get_val(usize::from(r_u16));
-                    match &v {
-                        Val::OptNone => null_count += 1,
-                        Val::OptSome(inner) => {
-                            set.insert(SingleKey::new(inner.as_ref().clone()));
-                        }
-                        other => {
-                            set.insert(SingleKey::new(other.clone()));
-                        }
-                    }
-                }
-            }
-            (null_count, set.len())
-        }
-    }
-}
-
 fn profile_single_vm_col(
     batches: &[Batch],
     col_idx: usize,
@@ -480,13 +351,6 @@ fn profile_single_vm_col(
     let kind = detect_uniform_col_kind(batches, col_idx);
 
     if !eff_tags.is_empty() {
-        let (null_count, distinct_count) =
-            count_nulls_and_distinct_vm_col(batches, col_idx, kind, total_rows);
-        let null_pct = if total_rows == 0 {
-            0.0
-        } else {
-            (null_count as f64) * 100.0 / (total_rows as f64)
-        };
         let mut tags_vec: Vec<String> = eff_tags.elems().to_vec();
         tags_vec.sort();
         tags_vec.dedup();
@@ -495,11 +359,11 @@ fn profile_single_vm_col(
             col_name: c.name.clone(),
             ty_name: format_scalar_ty_name(&c.ty),
             row_count: total_rows,
-            null_count,
-            distinct_count,
+            null_count: None,
+            distinct_count: None,
             min_display: Some(marker.clone()),
             max_display: Some(marker),
-            null_pct: Float64::from_f64(null_pct),
+            null_pct: None,
             mean: None,
             stddev: None,
             min: None,
@@ -902,11 +766,11 @@ fn profile_single_vm_col(
         col_name: c.name.clone(),
         ty_name: format_scalar_ty_name(&c.ty),
         row_count: total_rows,
-        null_count,
-        distinct_count,
+        null_count: Some(null_count),
+        distinct_count: Some(distinct_count),
         min_display,
         max_display,
-        null_pct: Float64::from_f64(null_pct),
+        null_pct: Some(Float64::from_f64(null_pct)),
         mean: mean_val,
         stddev: stddev_val,
         min: min_val,
@@ -1055,8 +919,13 @@ pub fn render_profile_terminal(profile: &ProfileVal) -> String {
 
     let total_rows = profile.cols.first().map_or(0, |c| c.row_count);
     for c in &profile.cols {
-        let null_str = format!("{:.1}% ({})", c.null_pct.to_f64(), c.null_count);
-        let dist_str = c.distinct_count.to_string();
+        let null_str = match (c.null_pct, c.null_count) {
+            (Some(pct), Some(cnt)) => format!("{:.1}% ({})", pct.to_f64(), cnt),
+            _ => "[REDACTED]".to_string(),
+        };
+        let dist_str = c
+            .distinct_count
+            .map_or_else(|| "[REDACTED]".to_string(), |n| n.to_string());
         let summary = col_summary_text(c);
         let spark = if !c.redacted_tags.is_empty() {
             "-".to_string()

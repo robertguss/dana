@@ -18,6 +18,8 @@
 //! - `oracle`: naive row-by-row differential reference oracle
 
 #[forbid(unsafe_code)]
+pub mod attest;
+#[forbid(unsafe_code)]
 pub mod base;
 #[forbid(unsafe_code)]
 pub mod check;
@@ -33,7 +35,13 @@ pub mod formats;
 #[forbid(unsafe_code)]
 pub mod kernel;
 #[forbid(unsafe_code)]
+pub mod lineage;
+#[forbid(unsafe_code)]
 pub mod lower;
+#[forbid(unsafe_code)]
+pub mod lsp;
+#[forbid(unsafe_code)]
+pub mod mcp;
 #[forbid(unsafe_code)]
 pub mod net;
 #[forbid(unsafe_code)]

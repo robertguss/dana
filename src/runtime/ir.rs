@@ -67,6 +67,10 @@ pub enum ExecPrimOp {
     SliceText,
     StartsWithText,
     EndsWithText,
+    RegexMatch,
+    RegexExtract,
+    RegexReplace,
+    JsonGet,
     // Safe text parsing (Text -> T?)
     TryParseDate,
     TryParseInt,
@@ -74,6 +78,7 @@ pub enum ExecPrimOp {
     TryParseFloat,
     // Membership predicate
     InList,
+    IsVariant(Ident),
     // Numeric clamping and step rounding
     ClampInt,
     ClampFloat,
@@ -171,6 +176,17 @@ pub enum ExecPrimOp {
     PromiseUnique(Vec<Ident>),
     /// Check `all(pred)` over every row of a table.
     PromiseAll,
+    /// Ordered HTML5 report block builders (`add_heading`, `add_markdown`, `add_kpi_row`, `add_callout`, `add_profile`, `add_tabs`).
+    ReportAddHeading {
+        level: u8,
+    },
+    ReportAddMarkdown,
+    ReportAddKpiRow,
+    ReportAddCallout {
+        kind: String,
+    },
+    ReportAddProfile,
+    ReportAddTabs,
 }
 
 /// Host I/O and spec fake-capability operations.
@@ -223,12 +239,17 @@ pub enum ExecHostOp {
     ConsolePrintProfile,
     /// `files.read_jsonl(path, as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadJsonl(Ident),
-    /// `files.read_csv(path, as: Schema, ...)` with Slice 6.2 `on_bad_rows` / `coerce_integral_floats`.
+    /// `files.open_sqlite(path)` -> read-only `ReadDB` handle backed by a local SQLite file.
+    OpenSqlite,
+    /// `files.read_csv(path, as: Schema, ...)` with Slice 6.2 `on_bad_rows` / `coerce_integral_floats` / `require_verified`.
     ReadCsvEx {
         schema: Ident,
         error_on_bad_rows: bool,
         coerce_integral_floats: bool,
+        require_verified: bool,
     },
+    /// `files.read_parquet(path, as: Schema, require_verified: true)` verifying Ed25519 receipt.
+    ReadParquetVerified(Ident),
     /// `files.read_xlsx(path, sheet: ..., as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadXlsx {
         schema: Ident,
@@ -538,6 +559,8 @@ pub enum ExecPlan {
         input: Box<ExecPlan>,
         col: Ident,
         secret: Box<ExecExpr>,
+        version: Option<String>,
+        clears: Vec<String>,
     },
 }
 
@@ -551,9 +574,11 @@ pub struct ExecCaseArm {
 pub enum ExecPattern {
     Wildcard,
     Bind(Ident),
-    Ctor { ctor: Ident, binders: Vec<Ident> },
     Lit(Literal),
-    ListExact(Vec<Ident>),
+    Atom(String),
+    Tuple(Vec<ExecPattern>),
+    List(Vec<ExecPattern>),
+    Ctor { ctor: Ident, args: Vec<ExecPattern> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -727,7 +752,7 @@ enum CloneBuildPlan<'a> {
     PivotLonger(&'a [Ident], &'a Ident, &'a Ident, &'a ScalarTy, &'a TagSet),
     Crosstab(&'a Ident, &'a Ident, &'a Ident, &'a Literal),
     Redact(&'a Ident, &'a str),
-    Pseudonymize(&'a Ident),
+    Pseudonymize(&'a Ident, &'a Option<String>, &'a [String]),
 }
 
 enum CloneBuildExpr<'a> {
@@ -1034,8 +1059,16 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                     )));
                     tasks.push(ExecCloneTask::Plan(input));
                 }
-                ExecPlan::Pseudonymize { input, col, secret } => {
-                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Pseudonymize(col)));
+                ExecPlan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version,
+                    clears,
+                } => {
+                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Pseudonymize(
+                        col, version, clears,
+                    )));
                     tasks.push(ExecCloneTask::Expr(secret));
                     tasks.push(ExecCloneTask::Plan(input));
                 }
@@ -1324,12 +1357,14 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         });
                     }
                 }
-                CloneBuildPlan::Pseudonymize(col) => {
+                CloneBuildPlan::Pseudonymize(col, version, clears) => {
                     if let (Some(secret), Some(input)) = (exprs.pop(), plans.pop()) {
                         plans.push(ExecPlan::Pseudonymize {
                             input: Box::new(input),
                             col: col.clone(),
                             secret: Box::new(secret),
+                            version: version.clone(),
+                            clears: clears.to_vec(),
                         });
                     }
                 }
@@ -2150,6 +2185,10 @@ impl ExecProgram {
         if let Some(p) = &self.policy
             && (p.forbid_local_http
                 || p.forbid_local_socket
+                || p.forbid_raw_sql
+                || p.forbid_https
+                || p.forbid_write_files
+                || p.forbid_secret
                 || !p.allow_local_http.is_empty()
                 || !p.allow_local_socket.is_empty())
         {
@@ -2554,7 +2593,16 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     tasks.push(ConvTask::BuildPlan(BuildPlanOp::Redact(col, replacement)));
                     tasks.push(ConvTask::Plan(input));
                 }
-                ExecPlan::Pseudonymize { input, col, secret } => {
+                ExecPlan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version,
+                    clears,
+                } => {
+                    if version.is_some() || clears.as_slice() != ["pii"] {
+                        return None;
+                    }
                     tasks.push(ConvTask::BuildPlan(BuildPlanOp::Pseudonymize(col)));
                     tasks.push(ConvTask::Expr(secret));
                     tasks.push(ConvTask::Plan(input));
@@ -2801,7 +2849,19 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     let mut arm_meta = Vec::with_capacity(arms.len());
                     for a in arms {
                         let pair = match &a.pattern {
-                            ExecPattern::Ctor { ctor, binders } => (ctor.clone(), binders.clone()),
+                            ExecPattern::Ctor { ctor, args } => {
+                                let mut binders = Vec::with_capacity(args.len());
+                                for (arg_idx, arg) in args.iter().enumerate() {
+                                    match arg {
+                                        ExecPattern::Bind(id) => binders.push(id.clone()),
+                                        ExecPattern::Wildcard => {
+                                            binders.push(format!("_w{arg_idx}"));
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                                (ctor.clone(), binders)
+                            }
                             ExecPattern::Wildcard => ("_".to_string(), Vec::new()),
                             _ => return None,
                         };
@@ -2897,6 +2957,9 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     let ExecHostOp::Core(cop) = op else {
                         return None;
                     };
+                    if matches!(cop, HostOp::DeclassifyApprove(_)) {
+                        return None;
+                    }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::Host(cop, args.len())));
                     for a in args.iter().rev() {
                         tasks.push(ConvTask::Expr(a));

@@ -78,14 +78,19 @@ where
             }));
         }
         let mut results = Vec::with_capacity(handles.len());
+        let mut panic_payload = None;
         for h in handles {
             match h.join() {
                 Ok(res) => results.push(res),
-                Err(_) => {
-                    // Workers are `#![forbid(unsafe_code)]` and panic-free; if one ever
-                    // panicked unexpectedly, propagate cleanly after collecting.
+                Err(payload) => {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(payload);
+                    }
                 }
             }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
         results
     });
@@ -136,10 +141,19 @@ where
             }));
         }
         let mut results = Vec::with_capacity(handles.len());
+        let mut panic_payload = None;
         for h in handles {
-            if let Ok(res) = h.join() {
-                results.push(res);
+            match h.join() {
+                Ok(res) => results.push(res),
+                Err(payload) => {
+                    if panic_payload.is_none() {
+                        panic_payload = Some(payload);
+                    }
+                }
             }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
         results
     });

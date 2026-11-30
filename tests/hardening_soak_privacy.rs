@@ -306,6 +306,7 @@ fn assert_all_engines_match(
         max_threads: Some(1),
         optimize: false,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
+        memory_limit_bytes: None,
     };
     let vm_seq_opt = VmConfig {
         batch_size: 4,
@@ -313,6 +314,7 @@ fn assert_all_engines_match(
         max_threads: Some(1),
         optimize: true,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
+        memory_limit_bytes: None,
     };
     let vm_par_opt = VmConfig {
         batch_size: 4,
@@ -320,6 +322,7 @@ fn assert_all_engines_match(
         max_threads: Some(4),
         optimize: true,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
+        memory_limit_bytes: None,
     };
 
     let oracle = eval_exec_entry(prog, "soak_entry", &[], run_cfg);
@@ -1111,6 +1114,8 @@ fn soak_extended_differential_exec_and_sqlite_pushdown() -> TestResult {
                                 }),
                                 col: "email".to_string(),
                                 secret: Box::new(ExecExpr::Var("salt".to_string())),
+                                version: None,
+                                clears: vec!["pii".to_string()],
                             }),
                             keys: vec!["email".to_string()],
                         }),
@@ -1145,6 +1150,10 @@ fn soak_extended_differential_exec_and_sqlite_pushdown() -> TestResult {
                 };
                 let cfg = RunConfig {
                     pseudonymize_mode: mode,
+                    secret_bindings: HashMap::from([(
+                        "SOAK_SALT".to_string(),
+                        "soak-test-hmac-key-16+".to_string(),
+                    )]),
                     ..RunConfig::default()
                 };
                 total_rows_verified +=
@@ -2552,6 +2561,7 @@ end"#,
                 vec![xss.to_string()],
                 vec![vec![Val::Text(xss.to_string())]],
             )],
+            items: Vec::new(),
         };
         let html = render_html_report(&report);
         assert!(

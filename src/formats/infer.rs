@@ -13,7 +13,12 @@ use std::path::Path;
 use crate::core::syntax::{AggKind, ColSpec, ScalarTy, TableTy, TagSet};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::csv::{CsvBatchReader, parse_csv_cell};
-use crate::formats::json::{JsonValue, JsonlBatchReader, json_value_to_dana, parse_json};
+use crate::formats::json::{
+    JsonValue, JsonlBatchReader, json_value_to_dana, parse_json, to_json_compact,
+};
+use crate::formats::pii_scan::{
+    ColumnPiiScanner, DEFAULT_PII_CONFIDENCE, PiiFinding, scan_column_name,
+};
 use crate::formats::time::{parse_decimal_bigint_strict, parse_iso_date, parse_iso_timestamp};
 use crate::oracle::value::{TableRow, TableVal, Val};
 
@@ -116,6 +121,135 @@ pub struct InferredColumn {
     pub nullable: bool,
     pub non_null_count: usize,
     pub pii_hint: bool,
+    pub tags: Vec<String>,
+    pub pii_findings: Vec<PiiFinding>,
+    pub distinct_sample: Vec<String>,
+    pub unique_in_sample: bool,
+    pub numeric_min: Option<f64>,
+    pub numeric_max: Option<f64>,
+}
+
+impl InferredColumn {
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            ty: InferredTy::Empty,
+            nullable: false,
+            non_null_count: 0,
+            pii_hint: false,
+            tags: Vec::new(),
+            pii_findings: Vec::new(),
+            distinct_sample: Vec::new(),
+            unique_in_sample: false,
+            numeric_min: None,
+            numeric_max: None,
+        }
+    }
+}
+
+pub(crate) struct InferredColumnTracker {
+    scanner: ColumnPiiScanner,
+    max_samples: usize,
+    observed_non_null: usize,
+    distinct: HashSet<String>,
+    distinct_overflow: bool,
+    duplicate_seen: bool,
+    numeric_min: Option<f64>,
+    numeric_max: Option<f64>,
+}
+
+impl InferredColumnTracker {
+    pub(crate) fn new(name: &str, max_samples: usize) -> Self {
+        Self {
+            scanner: ColumnPiiScanner::new(name, max_samples),
+            max_samples,
+            observed_non_null: 0,
+            distinct: HashSet::new(),
+            distinct_overflow: false,
+            duplicate_seen: false,
+            numeric_min: None,
+            numeric_max: None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, raw: Option<&str>, classified: Option<InferredTy>) {
+        let numeric = raw.and_then(|text| text.trim().parse::<f64>().ok());
+        self.observe_with_numeric(raw, classified, numeric);
+    }
+
+    pub(crate) fn observe_with_numeric(
+        &mut self,
+        raw: Option<&str>,
+        classified: Option<InferredTy>,
+        numeric: Option<f64>,
+    ) {
+        self.scanner.observe(raw.unwrap_or(""));
+        let Some(text) = raw else {
+            return;
+        };
+        if classified.is_none() || text.trim().is_empty() {
+            return;
+        }
+        self.observed_non_null += 1;
+        if self.observed_non_null <= self.max_samples {
+            if !(self.distinct_overflow && self.duplicate_seen) {
+                if !self.distinct.insert(text.to_string()) {
+                    self.duplicate_seen = true;
+                    if self.distinct_overflow {
+                        self.distinct.clear();
+                    }
+                } else if self.distinct.len() > 16 {
+                    self.distinct_overflow = true;
+                }
+            }
+        } else {
+            self.distinct_overflow = true;
+            self.distinct.clear();
+        }
+        if matches!(
+            classified,
+            Some(InferredTy::Int | InferredTy::Decimal | InferredTy::Float)
+        ) && let Some(n) = numeric
+            && n.is_finite()
+        {
+            self.numeric_min = Some(self.numeric_min.map_or(n, |m| m.min(n)));
+            self.numeric_max = Some(self.numeric_max.map_or(n, |m| m.max(n)));
+        }
+    }
+
+    pub(crate) fn finish(self, col: &mut InferredColumn, rows_sampled: usize) {
+        let scan = self.scanner.finish();
+        col.tags = scan
+            .tag_names(DEFAULT_PII_CONFIDENCE)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        col.pii_findings = scan.findings;
+        col.pii_hint = !col.tags.is_empty();
+        col.unique_in_sample = rows_sampled >= 5
+            && !col.nullable
+            && col.non_null_count == rows_sampled
+            && !self.duplicate_seen;
+        if col.tags.is_empty() {
+            if !self.distinct_overflow {
+                col.distinct_sample = self.distinct.iter().cloned().collect();
+                col.distinct_sample.sort();
+            }
+            col.numeric_min = self.numeric_min;
+            col.numeric_max = self.numeric_max;
+        }
+    }
+}
+
+pub(crate) fn json_inference_text(v: &JsonValue) -> Option<String> {
+    match v {
+        JsonValue::Null => None,
+        JsonValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        JsonValue::Number(raw) => Some(raw.clone()),
+        JsonValue::Str(s) => Some(s.clone()),
+        JsonValue::Array(_) | JsonValue::Object(_) => Some(to_json_compact(v)),
+    }
 }
 
 /// Full inferred schema summary.
@@ -130,20 +264,54 @@ impl InferredSchema {
     /// Render canonical formatted Dana `schema <Name> ... end` source code.
     #[must_use]
     pub fn render_dana(&self) -> String {
+        self.render_dana_with_hints(false)
+    }
+
+    /// Render canonical Dana source, optionally including inferred low-risk constraints.
+    #[must_use]
+    pub fn render_dana_with_hints(&self, include_hints: bool) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "schema {}", self.name);
         for c in &self.cols {
             let opt = if c.nullable { "?" } else { "" };
-            let tag = if c.pii_hint { " [pii]" } else { "" };
-            let _ = writeln!(out, "  {}: {}{opt}{tag}", c.name, c.ty.dana_name());
+            let tags = if c.tags.is_empty() {
+                if c.pii_hint {
+                    " [pii]".to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                format!(" [{}]", c.tags.join(", "))
+            };
+            let constraint = if include_hints {
+                inferred_constraint(c)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  {}: {}{opt}{tags}{constraint}",
+                c.name,
+                c.ty.dana_name()
+            );
         }
         out.push_str("end\n");
         out
     }
 
-    /// Build an untagged [`TableTy`] suitable for `untyped` REPL exploration.
+    /// Build an untagged [`TableTy`] suitable for public schema rendering.
     #[must_use]
     pub fn to_public_table_ty(&self) -> TableTy {
+        self.build_table_ty(false)
+    }
+
+    /// Build a [`TableTy`] preserving conservative `[pii]` inference hints.
+    #[must_use]
+    pub fn to_tagged_table_ty(&self) -> TableTy {
+        self.build_table_ty(true)
+    }
+
+    fn build_table_ty(&self, preserve_pii: bool) -> TableTy {
         TableTy {
             cols: self
                 .cols
@@ -151,7 +319,19 @@ impl InferredSchema {
                 .map(|c| ColSpec {
                     name: c.name.clone(),
                     ty: c.ty.to_scalar_ty(c.nullable),
-                    tags: TagSet::empty(),
+                    tags: if preserve_pii {
+                        if c.tags.is_empty() {
+                            if c.pii_hint {
+                                TagSet::singleton("pii")
+                            } else {
+                                TagSet::empty()
+                            }
+                        } else {
+                            TagSet::of_list(c.tags.clone())
+                        }
+                    } else {
+                        TagSet::empty()
+                    },
                     bucketed: false,
                     agg_kind: AggKind::Raw,
                 })
@@ -159,6 +339,57 @@ impl InferredSchema {
             ..TableTy::default()
         }
     }
+}
+
+fn dana_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn inferred_constraint(c: &InferredColumn) -> String {
+    if !c.tags.is_empty() || c.nullable || c.non_null_count < 5 {
+        return String::new();
+    }
+    if matches!(
+        c.ty,
+        InferredTy::Int | InferredTy::Decimal | InferredTy::Float
+    ) && c.numeric_min.is_some_and(|min| min >= 0.0)
+    {
+        let zero = if c.ty == InferredTy::Float {
+            "0.0"
+        } else {
+            "0"
+        };
+        return format!(" where . >= {zero}");
+    }
+    if c.ty == InferredTy::Text
+        && (2..=8).contains(&c.distinct_sample.len())
+        && c.distinct_sample.len() * 3 <= c.non_null_count
+    {
+        let vals = c
+            .distinct_sample
+            .iter()
+            .map(|v| dana_string_literal(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(" where .in?([{vals}])");
+    }
+    String::new()
 }
 
 fn has_leading_zero_int(s: &str) -> bool {
@@ -296,28 +527,7 @@ pub fn sanitize_col_name(raw: &str, idx: usize) -> String {
 /// Heuristic check for column names that typically hold personally identifiable information.
 #[must_use]
 pub fn looks_like_pii_column(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "email",
-        "ssn",
-        "phone",
-        "mobile",
-        "student_id",
-        "patient_id",
-        "donor_id",
-        "user_id",
-        "first_name",
-        "last_name",
-        "full_name",
-        "dob",
-        "birth",
-        "address",
-        "street",
-        "passport",
-        "credit_card",
-        "ip_address",
-    ];
-    lower == "name" || PATTERNS.iter().any(|p| lower.contains(p))
+    !scan_column_name(name).is_empty()
 }
 
 /// Infer a [`InferredSchema`] from a streaming reader up to `sample_rows` rows.
@@ -352,14 +562,12 @@ pub fn infer_schema_from_reader<R: Read>(
                     while !seen_names.insert(name.clone()) {
                         name.push('_');
                     }
-                    InferredColumn {
-                        pii_hint: looks_like_pii_column(&name),
-                        name,
-                        ty: InferredTy::Empty,
-                        nullable: false,
-                        non_null_count: 0,
-                    }
+                    InferredColumn::new(name)
                 })
+                .collect();
+            let mut trackers: Vec<InferredColumnTracker> = cols
+                .iter()
+                .map(|c| InferredColumnTracker::new(&c.name, limit))
                 .collect();
 
             if header.fields.len() == 1 {
@@ -376,7 +584,10 @@ pub fn infer_schema_from_reader<R: Read>(
                 for rec in batch {
                     rows_sampled += 1;
                     for (ci, col) in cols.iter_mut().enumerate() {
-                        match rec.fields.get(ci).and_then(|s| classify_text_cell(s)) {
+                        let raw = rec.fields.get(ci).map(String::as_str);
+                        let classified = raw.and_then(classify_text_cell);
+                        trackers[ci].observe(raw, classified);
+                        match classified {
                             None => col.nullable = true,
                             Some(t) => {
                                 col.ty = col.ty.join(t);
@@ -385,6 +596,9 @@ pub fn infer_schema_from_reader<R: Read>(
                         }
                     }
                 }
+            }
+            for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+                tracker.finish(col, rows_sampled);
             }
             Ok(InferredSchema {
                 name: schema_name.to_string(),
@@ -395,6 +609,7 @@ pub fn infer_schema_from_reader<R: Read>(
         InferFormat::Jsonl => {
             let mut jl_r = JsonlBatchReader::new(BufReader::new(reader));
             let mut cols: Vec<InferredColumn> = Vec::new();
+            let mut trackers: Vec<InferredColumnTracker> = Vec::new();
             let mut rows_sampled = 0usize;
 
             while rows_sampled < limit {
@@ -419,18 +634,18 @@ pub fn infer_schema_from_reader<R: Read>(
                             idx
                         } else {
                             let idx = cols.len();
-                            cols.push(InferredColumn {
-                                pii_hint: looks_like_pii_column(&name),
-                                name,
-                                ty: InferredTy::Empty,
-                                nullable: rows_sampled > 1,
-                                non_null_count: 0,
-                            });
+                            let mut col = InferredColumn::new(name);
+                            col.nullable = rows_sampled > 1;
+                            trackers.push(InferredColumnTracker::new(&col.name, limit));
+                            cols.push(col);
                             present.push(false);
                             idx
                         };
                         present[pos] = true;
-                        match classify_json_value(v) {
+                        let classified = classify_json_value(v);
+                        let raw_text = json_inference_text(v);
+                        trackers[pos].observe(raw_text.as_deref(), classified);
+                        match classified {
                             None => cols[pos].nullable = true,
                             Some(t) => {
                                 cols[pos].ty = cols[pos].ty.join(t);
@@ -447,6 +662,9 @@ pub fn infer_schema_from_reader<R: Read>(
             }
             if cols.is_empty() {
                 return Err("cannot infer schema from empty or invalid JSONL file".to_string());
+            }
+            for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+                tracker.finish(col, rows_sampled);
             }
             Ok(InferredSchema {
                 name: schema_name.to_string(),
@@ -517,9 +735,22 @@ pub fn read_csv_file_untyped(
     };
     let delim = delimiter_override.unwrap_or(if fmt == InferFormat::Tsv { b'\t' } else { b',' });
     let reader = open_auto_decoded_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_csv_reader_untyped(reader, schema_name, delim, &path.display().to_string())
+}
+
+/// Read CSV/TSV bytes from an arbitrary reader without a pre-declared schema.
+///
+/// # Errors
+/// Returns an error string on I/O or empty/malformed CSV errors.
+pub fn read_csv_reader_untyped<R: Read>(
+    reader: R,
+    schema_name: &str,
+    delim: u8,
+    source_label: &str,
+) -> Result<(InferredSchema, TableVal), String> {
     let mut csv_r = CsvBatchReader::new(BufReader::new(reader), delim);
     let Some(header) = csv_r.next_record().map_err(|e| e.to_string())? else {
-        return Err(format!("cannot read empty CSV file `{}`", path.display()));
+        return Err(format!("cannot read empty CSV file `{source_label}`"));
     };
     let mut seen_names = HashSet::new();
     let mut cols: Vec<InferredColumn> = header
@@ -531,14 +762,12 @@ pub fn read_csv_file_untyped(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn {
-                pii_hint: looks_like_pii_column(&name),
-                name,
-                ty: InferredTy::Empty,
-                nullable: false,
-                non_null_count: 0,
-            }
+            InferredColumn::new(name)
         })
+        .collect();
+    let mut trackers: Vec<InferredColumnTracker> = cols
+        .iter()
+        .map(|c| InferredColumnTracker::new(&c.name, 2048))
         .collect();
     if header.fields.len() == 1 {
         csv_r.set_preserve_empty_lines(true);
@@ -552,7 +781,10 @@ pub fn read_csv_file_untyped(
         }
         for rec in batch {
             for (ci, col) in cols.iter_mut().enumerate() {
-                match rec.fields.get(ci).and_then(|s| classify_text_cell(s)) {
+                let raw = rec.fields.get(ci).map(String::as_str);
+                let classified = raw.and_then(classify_text_cell);
+                trackers[ci].observe(raw, classified);
+                match classified {
                     None => col.nullable = true,
                     Some(t) => {
                         col.ty = col.ty.join(t);
@@ -564,12 +796,16 @@ pub fn read_csv_file_untyped(
         }
     }
 
+    let rows_sampled = raw_rows.len();
+    for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+        tracker.finish(col, rows_sampled);
+    }
     let inferred = InferredSchema {
         name: schema_name.to_string(),
-        rows_sampled: raw_rows.len(),
+        rows_sampled,
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
     let mut rows = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
         let mut cells = Vec::with_capacity(table_ty.cols.len());
@@ -611,8 +847,21 @@ pub fn read_jsonl_file_untyped(
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
     let reader = open_auto_decoded_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_jsonl_reader_untyped(reader, schema_name, &path.display().to_string())
+}
+
+/// Read JSONL/NDJSON bytes from an arbitrary reader without a pre-declared schema.
+///
+/// # Errors
+/// Returns an error string on I/O or empty/unparseable JSONL errors.
+pub fn read_jsonl_reader_untyped<R: Read>(
+    reader: R,
+    schema_name: &str,
+    source_label: &str,
+) -> Result<(InferredSchema, TableVal), String> {
     let mut jl_r = JsonlBatchReader::new(BufReader::new(reader));
     let mut cols: Vec<InferredColumn> = Vec::new();
+    let mut trackers: Vec<InferredColumnTracker> = Vec::new();
     let mut parsed_objs: Vec<Vec<(String, JsonValue)>> = Vec::new();
 
     loop {
@@ -636,18 +885,18 @@ pub fn read_jsonl_file_untyped(
                     idx
                 } else {
                     let idx = cols.len();
-                    cols.push(InferredColumn {
-                        pii_hint: looks_like_pii_column(&name),
-                        name: name.clone(),
-                        ty: InferredTy::Empty,
-                        nullable: row_idx > 0,
-                        non_null_count: 0,
-                    });
+                    let mut col = InferredColumn::new(name.clone());
+                    col.nullable = row_idx > 0;
+                    trackers.push(InferredColumnTracker::new(&col.name, 2048));
+                    cols.push(col);
                     present.push(false);
                     idx
                 };
                 present[pos] = true;
-                match classify_json_value(v) {
+                let classified = classify_json_value(v);
+                let raw_text = json_inference_text(v);
+                trackers[pos].observe(raw_text.as_deref(), classified);
+                match classified {
                     None => cols[pos].nullable = true,
                     Some(t) => {
                         cols[pos].ty = cols[pos].ty.join(t);
@@ -667,16 +916,19 @@ pub fn read_jsonl_file_untyped(
 
     if cols.is_empty() {
         return Err(format!(
-            "cannot infer schema from empty or invalid JSONL file `{}`",
-            path.display()
+            "cannot infer schema from empty or invalid JSONL file `{source_label}`"
         ));
+    }
+    let rows_sampled = parsed_objs.len();
+    for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+        tracker.finish(col, rows_sampled);
     }
     let inferred = InferredSchema {
         name: schema_name.to_string(),
-        rows_sampled: parsed_objs.len(),
+        rows_sampled,
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
     let mut rows = Vec::with_capacity(parsed_objs.len());
     for obj in parsed_objs {
         let mut cells = Vec::with_capacity(table_ty.cols.len());

@@ -25,7 +25,10 @@ use crate::formats::compress::{
     open_auto_decoded_file, strip_compression_ext,
 };
 use crate::formats::constraint::FastColConstraint;
-use crate::formats::crypto::hmac_sha256_pseudonym;
+use crate::formats::crypto::{
+    MIN_PSEUDONYM_KEY_BYTES, hmac_sha256_pseudonym_versioned, split_secret_key_version,
+    zeroize_string,
+};
 use crate::formats::csv::{
     CsvReadOptions, format_csv_table_with_options, format_csv_vm_table_with_options,
     read_csv_stream_to_vm_table_with_options, read_csv_stream_with_options,
@@ -61,7 +64,8 @@ use crate::oracle::value::{
     render_public_val, val_cmp, val_eq, val_list_eq, val_list_lt, val_lt,
 };
 use crate::oracle::world::{
-    FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState, StoredTable, World,
+    DeclassifyAuditEntry, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState,
+    StoredTable, World,
 };
 use crate::runtime::ir::*;
 use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
@@ -81,6 +85,8 @@ pub struct RunConfig {
     pub live_io: bool,
     pub fuel: usize,
     pub pseudonymize_mode: PseudonymizeMode,
+    /// Named real `Secret("name")` bindings supplied out-of-band (e.g. `--secret-file`).
+    pub secret_bindings: HashMap<String, String>,
     /// Logical Dana DB name -> connection URI bindings (e.g. `"Seminary" -> "sqlite:///..."`).
     pub db_bindings: HashMap<String, String>,
     /// Named `LocalHttpAllow(Name)` bindings (`"MoShop" -> "http://127.0.0.1:PORT"` or `"ready:..."`).
@@ -95,6 +101,8 @@ pub struct RunConfig {
     pub dry_run: bool,
     /// Optional PEM CA certificate file used by `HttpsAllow` (falls back to `DANA_HTTPS_CA_CERT`).
     pub https_ca_cert: Option<std::path::PathBuf>,
+    /// Optional collector receiving real filesystem paths written during execution (used by `dana run --attest`).
+    pub attest_sink: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
 }
 
 impl Default for RunConfig {
@@ -106,6 +114,7 @@ impl Default for RunConfig {
             live_io: true,
             fuel: DEFAULT_FUEL,
             pseudonymize_mode: PseudonymizeMode::HmacSha256,
+            secret_bindings: HashMap::new(),
             db_bindings: HashMap::new(),
             local_http_bindings: HashMap::new(),
             local_socket_bindings: HashMap::new(),
@@ -113,6 +122,7 @@ impl Default for RunConfig {
             schema_lock: None,
             dry_run: false,
             https_ca_cert: None,
+            attest_sink: None,
         }
     }
 }
@@ -211,6 +221,11 @@ impl ExecWorld {
     fn from_config(cfg: &RunConfig) -> Self {
         let world = World {
             args: cfg.args.clone(),
+            real_secrets: cfg
+                .secret_bindings
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
             runtime_allow_export: cfg.allow_export.clone(),
             ..World::default()
         };
@@ -225,6 +240,9 @@ impl ExecWorld {
             .https_ca_cert
             .clone()
             .or_else(|| std::env::var_os("DANA_HTTPS_CA_CERT").map(std::path::PathBuf::from));
+        ATTEST_WRITTEN_PATHS.with(|slot| {
+            *slot.borrow_mut() = cfg.attest_sink.clone();
+        });
         Self {
             world,
             fake_args: Vec::new(),
@@ -703,31 +721,44 @@ impl crate::vm::exec::ExecPlanBridge for Evaluator<'_> {
         }
     }
 
-    fn resolve_secret_material(&self, sec_val: &Val) -> String {
+    fn resolve_secret_material(&self, sec_val: &Val) -> Result<String, crate::vm::OpErr> {
         match sec_val {
             Val::CapSecret {
                 handle: CapHandle::Fake(idx),
                 ..
-            } => self
+            } => Ok(self
                 .ew
                 .world
                 .fake_secrets
                 .get(*idx)
                 .cloned()
-                .unwrap_or_default(),
+                .unwrap_or_default()),
             Val::CapSecret {
                 handle: CapHandle::Real,
                 name,
-            } => self
-                .ew
-                .world
-                .real_secrets
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var(name.to_ascii_uppercase()).ok())
-                .unwrap_or_else(|| format!("env:{name}")),
-            _ => String::new(),
+            } => {
+                let value = self
+                    .ew
+                    .world
+                    .real_secrets
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var(name.to_ascii_uppercase()).ok());
+                let Some(value) = value else {
+                    return Err(crate::vm::OpErr::Failed(format!(
+                        "missing required Secret(\"{name}\"): set environment variable `{}` or pass `--secret-file {name}=PATH`",
+                        name.to_ascii_uppercase()
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(crate::vm::OpErr::Failed(format!(
+                        "Secret(\"{name}\") must not be empty"
+                    )));
+                }
+                Ok(value)
+            }
+            _ => Ok(String::new()),
         }
     }
 
@@ -1757,9 +1788,79 @@ impl<'a> Evaluator<'a> {
                         raw_rows.push(b.cols.iter().map(|c| c.get_val(ri)).collect());
                     }
                 }
-                out.tables.push((headers, raw_rows));
+                out.push_table(headers, raw_rows);
                 EvalOut::Ok(Val::Report(Box::new(out)))
             }
+            ExecPrimOp::ReportAddHeading { level } => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_heading(*level, text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_heading` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddMarkdown => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_markdown(text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_markdown` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddCallout { kind } => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_callout(kind.clone(), text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_callout` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddProfile => match args {
+                [Val::Report(rv), Val::Profile(pv)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_profile(pv.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_profile` expects (Report, Profile)".to_string()),
+            },
+            ExecPrimOp::ReportAddKpiRow => match args {
+                [Val::Report(rv), Val::List(items)] => {
+                    let mut out = rv.as_ref().clone();
+                    let mut kpis = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Val::Tuple(elems) = item {
+                            let label = elems.first().map_or_else(String::new, render_public_val);
+                            let val = elems.get(1).map_or_else(String::new, render_public_val);
+                            let delta = elems.get(2).map(render_public_val);
+                            kpis.push((label, val, delta));
+                        }
+                    }
+                    out.push_kpi_row(kpis);
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed(
+                    "`add_kpi_row` expects (Report, List((Text, Text[, Text])))".to_string(),
+                ),
+            },
+            ExecPrimOp::ReportAddTabs => match args {
+                [Val::Report(rv), Val::List(items)] => {
+                    let mut out = rv.as_ref().clone();
+                    let mut tabs = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Val::Tuple(elems) = item
+                            && let (Some(Val::Text(title)), Some(Val::Report(sub))) =
+                                (elems.first(), elems.get(1))
+                        {
+                            tabs.push((title.clone(), sub.ordered_blocks()));
+                        }
+                    }
+                    out.push_tabs(tabs);
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed(
+                    "`add_tabs` expects (Report, List((Text, Report)))".to_string(),
+                ),
+            },
             ExecPrimOp::Core(cop) => match eval_prim_op(cop, args) {
                 PrimResult::Ok(v) => EvalOut::Ok(v),
                 PrimResult::Stopped(b) => EvalOut::Stopped(b),
@@ -1909,9 +2010,18 @@ impl<'a> Evaluator<'a> {
                 _ => EvalOut::Failed("DecToFloat requires Decimal".to_string()),
             },
             ExecPrimOp::ValToText => match args {
-                [v @ Val::CapSecret { .. }] => EvalOut::Ok(Val::Text(
-                    <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(self, v),
-                )),
+                [v @ Val::CapSecret { .. }] => {
+                    match <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(
+                        self, v,
+                    ) {
+                        Ok(material) => EvalOut::Ok(Val::Text(material)),
+                        Err(crate::vm::OpErr::Stopped(bug)) => EvalOut::Stopped(bug),
+                        Err(crate::vm::OpErr::Failed(message)) => EvalOut::Failed(message),
+                        Err(crate::vm::OpErr::Wrong) => {
+                            EvalOut::Failed("secret resolution type mismatch".to_string())
+                        }
+                    }
+                }
                 [v] => EvalOut::Ok(Val::Text(format_display_val(v))),
                 _ => EvalOut::Failed("ValToText requires 1 arg".to_string()),
             },
@@ -1940,8 +2050,48 @@ impl<'a> Evaluator<'a> {
                 _ => EvalOut::Failed("StartsWithText requires (Text, Text)".to_string()),
             },
             ExecPrimOp::EndsWithText => match args {
-                [Val::Text(s), Val::Text(suffix)] => EvalOut::Ok(Val::Bool(s.ends_with(suffix.as_str()))),
+                [Val::Text(s), Val::Text(suffix)] => {
+                    EvalOut::Ok(Val::Bool(s.ends_with(suffix.as_str())))
+                }
                 _ => EvalOut::Failed("EndsWithText requires (Text, Text)".to_string()),
+            },
+            ExecPrimOp::RegexMatch => match args {
+                [Val::Text(s), Val::Text(pat)] => match crate::formats::regex::Regex::compile(pat) {
+                    Ok(re) => EvalOut::Ok(Val::Bool(re.is_match(s))),
+                    Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                },
+                _ => EvalOut::Failed("RegexMatch requires (Text, Text)".to_string()),
+            },
+            ExecPrimOp::RegexExtract => match args {
+                [Val::Text(s), Val::Text(pat), Val::Int(g)] => {
+                    let grp = g.to_i64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                    match crate::formats::regex::Regex::compile(pat) {
+                        Ok(re) => match re.extract_group(s, grp) {
+                            Some(m) => EvalOut::Ok(Val::OptSome(Box::new(Val::Text(m)))),
+                            None => EvalOut::Ok(Val::OptNone),
+                        },
+                        Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                    }
+                }
+                _ => EvalOut::Failed("RegexExtract requires (Text, Text, Int)".to_string()),
+            },
+            ExecPrimOp::RegexReplace => match args {
+                [Val::Text(s), Val::Text(pat), Val::Text(repl)] => {
+                    match crate::formats::regex::Regex::compile(pat) {
+                        Ok(re) => EvalOut::Ok(Val::Text(re.replace_all(s, repl))),
+                        Err(e) => EvalOut::Failed(format!("invalid regex `{pat}`: {e}")),
+                    }
+                }
+                _ => EvalOut::Failed("RegexReplace requires (Text, Text, Text)".to_string()),
+            },
+            ExecPrimOp::JsonGet => match args {
+                [Val::Text(s), Val::Text(path)] => {
+                    match crate::formats::regex::json_get_path(s, path) {
+                        Some(v) => EvalOut::Ok(Val::OptSome(Box::new(Val::Text(v)))),
+                        None => EvalOut::Ok(Val::OptNone),
+                    }
+                }
+                _ => EvalOut::Failed("JsonGet requires (Text, Text)".to_string()),
             },
             ExecPrimOp::TryParseDate => match args {
                 [Val::Text(s)] => EvalOut::Ok(try_parse_date_text(s)),
@@ -1958,6 +2108,20 @@ impl<'a> Evaluator<'a> {
             ExecPrimOp::TryParseFloat => match args {
                 [Val::Text(s)] => EvalOut::Ok(try_parse_float_text(s)),
                 _ => EvalOut::Failed("TryParseFloat requires Text".to_string()),
+            },
+            ExecPrimOp::IsVariant(variant) => match args {
+                [v] => {
+                    let actual = match v {
+                        Val::OptNone => "None",
+                        Val::OptSome(_) => "Some",
+                        Val::ResOk(_) => "Ok",
+                        Val::ResErr(_) => "Error",
+                        Val::Ctor { ctor_name, .. } => ctor_name.as_str(),
+                        _ => "",
+                    };
+                    EvalOut::Ok(Val::Bool(actual == variant))
+                }
+                _ => EvalOut::Failed("IsVariant requires one argument".to_string()),
             },
             ExecPrimOp::InList => match args {
                 [v, Val::List(xs)] => EvalOut::Ok(Val::Bool(eval_in_list(v, xs))),
@@ -2967,6 +3131,31 @@ impl<'a> Evaluator<'a> {
                     EvalOut::Failed("console.print_profile expects (Console, Profile)".to_string())
                 }
             }
+            ExecHostOp::OpenSqlite => {
+                if let [Val::CapReadFiles(CapHandle::Real), Val::Text(raw_path)] = args {
+                    if !self.ew.live_io {
+                        return EvalOut::Failed(format!(
+                            "file I/O disabled in spec mode: {raw_path}"
+                        ));
+                    }
+                    let resolved = match &self.ew.work_dir {
+                        Some(base) if !Path::new(raw_path).is_absolute() => base.join(raw_path),
+                        _ => PathBuf::from(raw_path),
+                    };
+                    let db_key = format!("__sqlite_file_{}", resolved.display());
+                    let uri = format!("sqlite://{}?mode=ro", resolved.display());
+                    self.ew.db_registry.register(db_key.clone(), uri);
+                    EvalOut::Ok(Val::CapReadDB {
+                        handle: CapHandle::Real,
+                        db: db_key,
+                    })
+                } else {
+                    EvalOut::Failed(
+                        "files.open_sqlite requires a real ReadFiles capability and Text path"
+                            .to_string(),
+                    )
+                }
+            }
             ExecHostOp::ReadJsonl(schema_name) => {
                 if let [Val::CapReadFiles(handle), Val::Text(path)] = args {
                     self.eval_read_jsonl(schema_name, *handle, path)
@@ -3411,8 +3600,21 @@ impl<'a> Evaluator<'a> {
                             return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string()))));
                         }
                     };
-                    match conn.query_rows(sql, &sql_params, out_schema) {
-                        Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
+                    match conn.query_batches_readonly(
+                        sql,
+                        &sql_params,
+                        out_schema,
+                        crate::vm::batch::DEFAULT_BATCH_SIZE,
+                    ) {
+                        Ok(vt) => {
+                            if self.ew.dry_run {
+                                self.ew.world.stdout.push(format!(
+                                    "[DRY-RUN] RawReadDB({target_db}).raw_sql: read-only query ({} rows)",
+                                    vt.total_rows()
+                                ));
+                            }
+                            EvalOut::Ok(Val::ResOk(Box::new(Val::Columnar(Arc::new(vt)))))
+                        }
                         Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string())))),
                     }
                 } else {
@@ -3423,15 +3625,49 @@ impl<'a> Evaluator<'a> {
                 schema,
                 error_on_bad_rows,
                 coerce_integral_floats,
+                require_verified,
             } => match args {
-                [Val::CapReadFiles(handle), Val::Text(path)] => self.eval_read_csv_with_opts(
-                    schema,
-                    *handle,
-                    path,
-                    *error_on_bad_rows,
-                    *coerce_integral_floats,
-                ),
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    if *require_verified && *handle == CapHandle::Real {
+                        let resolved = match &self.ew.work_dir {
+                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+                            _ => PathBuf::from(path),
+                        };
+                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "attestation verification failed: {e}"
+                            )))));
+                        }
+                    }
+                    self.eval_read_csv_with_opts(
+                        schema,
+                        *handle,
+                        path,
+                        *error_on_bad_rows,
+                        *coerce_integral_floats,
+                    )
+                }
                 _ => EvalOut::Failed("read_csv expects (ReadFiles, path)".to_string()),
+            },
+            ExecHostOp::ReadParquetVerified(schema_name) => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    if *handle == CapHandle::Real {
+                        let resolved = match &self.ew.work_dir {
+                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+                            _ => PathBuf::from(path),
+                        };
+                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "attestation verification failed: {e}"
+                            )))));
+                        }
+                    }
+                    let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
+                        return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
+                    };
+                    self.eval_read_parquet(&cs.decl.schema, *handle, path)
+                }
+                _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
             },
             ExecHostOp::ReadXlsx { schema, sheet } => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
@@ -3893,6 +4129,18 @@ impl<'a> Evaluator<'a> {
                     hdr_val,
                 ],
             ) => self.eval_https_get_json(*handle, host, allows, url, hdr_val),
+            (HostOp::DeclassifyApprove(allows), [Val::CapDeclassify(_), v, Val::Text(reason)]) => {
+                self.ew.world.declassify_audit.push(DeclassifyAuditEntry {
+                    tags: allows.clone(),
+                    reason: reason.clone(),
+                });
+                self.ew.world.stderr.push(format!(
+                    "[AUDIT:declassify tags=[{}] reason={:?}]",
+                    allows.elems().join(","),
+                    reason
+                ));
+                EvalOut::Ok(strip_declassify_tags(v, allows))
+            }
             (HostOp::WriteTable | HostOp::RawSqlQuery { .. }, _) => EvalOut::Stopped(Bug {
                 kind: BugKind::OutsideBoundary,
                 message: format!("host operation `{op:?}` requires Phase 3/4 runtime drivers"),
@@ -6411,53 +6659,66 @@ impl<'a> Evaluator<'a> {
                 }
                 EvalOut::Ok(Val::Table(tv))
             }
-            ExecPlan::Pseudonymize { col, secret, .. } => {
+            ExecPlan::Pseudonymize {
+                col,
+                secret,
+                version,
+                clears,
+                ..
+            } => {
                 let mut tv = tv;
                 let sec_val = match self.eval_expr(secret, env) {
                     EvalOut::Ok(v) => v,
                     other => return other,
                 };
-                let sec_material = match &sec_val {
-                    Val::CapSecret {
-                        handle: CapHandle::Fake(idx),
-                        ..
-                    } => self
-                        .ew
-                        .world
-                        .fake_secrets
-                        .get(*idx)
-                        .cloned()
-                        .unwrap_or_default(),
+                let mut sec_material =
+                    match <Self as crate::vm::exec::ExecPlanBridge>::resolve_secret_material(
+                        self, &sec_val,
+                    ) {
+                        Ok(material) => material,
+                        Err(crate::vm::OpErr::Stopped(bug)) => return EvalOut::Stopped(bug),
+                        Err(crate::vm::OpErr::Failed(message)) => return EvalOut::Failed(message),
+                        Err(crate::vm::OpErr::Wrong) => {
+                            return EvalOut::Failed("secret resolution type mismatch".to_string());
+                        }
+                    };
+                if matches!(
+                    sec_val,
                     Val::CapSecret {
                         handle: CapHandle::Real,
-                        name,
-                    } => self
-                        .ew
-                        .world
-                        .real_secrets
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, v)| v.clone())
-                        .or_else(|| std::env::var(name.to_ascii_uppercase()).ok())
-                        .unwrap_or_else(|| format!("env:{name}")),
-                    _ => String::new(),
-                };
+                        ..
+                    }
+                ) && self.ew.pseudonymize_mode == PseudonymizeMode::HmacSha256
+                {
+                    let (_, effective_key) = split_secret_key_version(sec_material.as_bytes());
+                    if effective_key.len() < MIN_PSEUDONYM_KEY_BYTES {
+                        zeroize_string(&mut sec_material);
+                        return EvalOut::Failed(format!(
+                            "pseudonymize HMAC key material is below the {MIN_PSEUDONYM_KEY_BYTES}-byte minimum after any key-version prefix"
+                        ));
+                    }
+                }
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    tv.cols[idx].tags = tv.cols[idx].tags.remove("pii");
+                    for tag in clears {
+                        tv.cols[idx].tags = tv.cols[idx].tags.remove(tag);
+                    }
                     let mode = self.ew.pseudonymize_mode;
                     for r in &mut tv.rows {
                         let tok = match mode {
                             PseudonymizeMode::CoreV01Fnv1a => {
                                 pseudonymize_token(&sec_material, &r.cells[idx])
                             }
-                            PseudonymizeMode::HmacSha256 => {
-                                hmac_sha256_pseudonym(sec_material.as_bytes(), &r.cells[idx])
-                            }
+                            PseudonymizeMode::HmacSha256 => hmac_sha256_pseudonym_versioned(
+                                sec_material.as_bytes(),
+                                &r.cells[idx],
+                                version.as_deref(),
+                            ),
                         };
                         r.cells[idx] = Val::Text(tok);
                     }
                 }
+                zeroize_string(&mut sec_material);
                 EvalOut::Ok(Val::Table(tv))
             }
             _ => EvalOut::Failed("unexpected leaf in eval_plan_unary_stage".to_string()),
@@ -6517,7 +6778,7 @@ impl<'a> Evaluator<'a> {
         for agg in aggs {
             out_cols.push(ColSpec {
                 name: agg.name.clone(),
-                ty: ScalarTy::Unit,
+                ty: infer_exec_agg_output_ty(agg.op, agg.arg.as_ref(), &tv.cols),
                 tags: TagSet::empty(),
                 bucketed: false,
                 agg_kind: if agg.op.is_blending() {
@@ -6578,6 +6839,47 @@ fn extract_group_keys(plan: &ExecPlan) -> Vec<Ident> {
     match plan {
         ExecPlan::GroupBy { keys, .. } => keys.clone(),
         _ => Vec::new(),
+    }
+}
+
+pub(crate) fn infer_exec_agg_output_ty(
+    op: ExecAggOp,
+    arg: Option<&ExecRowExpr>,
+    input_cols: &[ColSpec],
+) -> ScalarTy {
+    let arg_ty = arg.and_then(|e| match e {
+        ExecRowExpr::Col(name) => input_cols
+            .iter()
+            .find(|c| c.name == *name)
+            .map(|c| c.ty.clone()),
+        _ => None,
+    });
+    let base_ty = arg_ty.as_ref().map(|ty| match ty {
+        ScalarTy::Option(inner) => inner.as_ref().clone(),
+        other => other.clone(),
+    });
+    let core = match op {
+        ExecAggOp::CountIf => return ScalarTy::Int,
+        ExecAggOp::Core(op) => op,
+    };
+    match core {
+        AggOp::Count | AggOp::CountDistinct => ScalarTy::Int,
+        AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
+        AggOp::Mean => {
+            if matches!(base_ty, Some(ScalarTy::Decimal)) {
+                ScalarTy::Option(Box::new(ScalarTy::Decimal))
+            } else {
+                ScalarTy::Option(Box::new(ScalarTy::Float))
+            }
+        }
+        AggOp::Stddev | AggOp::Variance | AggOp::Percentile(_) => {
+            ScalarTy::Option(Box::new(ScalarTy::Float))
+        }
+        AggOp::Median => ScalarTy::Option(Box::new(ScalarTy::Float)),
+        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => base_ty.map_or_else(
+            || ScalarTy::Option(Box::new(ScalarTy::Unit)),
+            |ty| ScalarTy::Option(Box::new(ty)),
+        ),
     }
 }
 
@@ -6645,13 +6947,10 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
                     }
                 }
                 Val::Float(_) => {
-                    let s: f64 = non_null
-                        .iter()
-                        .filter_map(|v| match v {
-                            Val::Float(f) => Some(f.to_f64()),
-                            _ => None,
-                        })
-                        .sum();
+                    let s = kbn_sum(non_null.iter().filter_map(|v| match v {
+                        Val::Float(f) => Some(f.to_f64()),
+                        _ => None,
+                    }));
                     EvalOut::Ok(Val::Float(Float64::from_f64(s)))
                 }
                 _ => EvalOut::Failed("sum on non-numeric column".to_string()),
@@ -6682,7 +6981,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
                 }
                 _ => {
                     let fs = to_f64_vec(&non_null);
-                    let m = fs.iter().sum::<f64>() / (fs.len() as f64);
+                    let m = kbn_sum(fs) / (non_null.len() as f64);
                     EvalOut::Ok(Val::OptSome(Box::new(Val::Float(Float64::from_f64(m)))))
                 }
             }
@@ -6904,6 +7203,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
         (AggOp::Sum, NumLayout::Float) => {
             let mut sum = 0.0_f64;
+            let mut err = 0.0_f64;
             let mut seen_any = false;
             for b in &vm.batches {
                 let c = &b.cols[idx];
@@ -6914,14 +7214,26 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             continue;
                         }
                         seen_any = true;
-                        sum += f64::from_bits(vs[r]);
+                        let x = f64::from_bits(vs[r]);
+                        let s = sum;
+                        let t = s + x;
+                        if s.abs() > x.abs() {
+                            err += (s - t) + x;
+                        } else {
+                            err += (x - t) + s;
+                        }
+                        sum = t;
                     }
                 }
             }
             if !seen_any {
                 EvalOut::Ok(Val::Int(BigInt::ZERO))
             } else {
-                EvalOut::Ok(Val::Float(Float64::from_f64(sum)))
+                EvalOut::Ok(Val::Float(Float64::from_f64(if err.is_nan() {
+                    sum
+                } else {
+                    sum + err
+                })))
             }
         }
         (AggOp::Mean, NumLayout::Decimal) => {
@@ -6965,6 +7277,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
         (AggOp::Mean, NumLayout::Float | NumLayout::Int) => {
             let mut sum = 0.0_f64;
+            let mut err = 0.0_f64;
             let mut count = 0usize;
             for b in &vm.batches {
                 let c = &b.cols[idx];
@@ -6975,7 +7288,15 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
                                 continue;
                             }
-                            sum += f64::from_bits(vs[r]);
+                            let x = f64::from_bits(vs[r]);
+                            let s = sum;
+                            let t = s + x;
+                            if s.abs() > x.abs() {
+                                err += (s - t) + x;
+                            } else {
+                                err += (x - t) + s;
+                            }
+                            sum = t;
                             count += 1;
                         }
                     }
@@ -6985,7 +7306,15 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                             if c.validity.as_ref().is_some_and(|bm| !bm.is_valid(r)) {
                                 continue;
                             }
-                            sum += vs[r] as f64;
+                            let x = vs[r] as f64;
+                            let s = sum;
+                            let t = s + x;
+                            if s.abs() > x.abs() {
+                                err += (s - t) + x;
+                            } else {
+                                err += (x - t) + s;
+                            }
+                            sum = t;
                             count += 1;
                         }
                     }
@@ -6996,7 +7325,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                 EvalOut::Ok(Val::OptNone)
             } else {
                 EvalOut::Ok(Val::OptSome(Box::new(Val::Float(Float64::from_f64(
-                    sum / (count as f64),
+                    (if err.is_nan() { sum } else { sum + err }) / (count as f64),
                 )))))
             }
         }
@@ -7631,7 +7960,42 @@ fn eval_crosstab(
     })
 }
 
+fn pattern_matches(pat: &ExecPattern, val: &Val) -> bool {
+    match (pat, val) {
+        (ExecPattern::Wildcard | ExecPattern::Bind(_), _) => true,
+        (ExecPattern::Lit(l), v) => val_eq(&eval_literal(l), v),
+        (ExecPattern::Atom(a), Val::Text(s)) => s == &format!(":{a}"),
+        (ExecPattern::Tuple(ps), Val::Tuple(xs)) | (ExecPattern::List(ps), Val::List(xs)) => {
+            ps.len() == xs.len() && ps.iter().zip(xs).all(|(p, x)| pattern_matches(p, x))
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::OptNone) => ctor == "None" && args.is_empty(),
+        (ExecPattern::Ctor { ctor, args }, Val::OptSome(x)) => {
+            ctor == "Some" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::ResOk(x)) => {
+            ctor == "Ok" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::ResErr(x)) => {
+            ctor == "Error" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (
+            ExecPattern::Ctor { ctor, args },
+            Val::Ctor {
+                ctor_name, fields, ..
+            },
+        ) => {
+            ctor == ctor_name
+                && args.len() == fields.len()
+                && args.iter().zip(fields).all(|(p, x)| pattern_matches(p, x))
+        }
+        _ => false,
+    }
+}
+
 fn match_pattern_take(pat: &ExecPattern, val: &mut Val) -> Option<Vec<(Ident, Val)>> {
+    if !pattern_matches(pat, val) {
+        return None;
+    }
     match pat {
         ExecPattern::Wildcard => Some(Vec::new()),
         ExecPattern::Bind(name) => Some(vec![(name.clone(), std::mem::take(val))]),
@@ -7642,32 +8006,56 @@ fn match_pattern_take(pat: &ExecPattern, val: &mut Val) -> Option<Vec<(Ident, Va
                 None
             }
         }
-        ExecPattern::ListExact(binders) => match val {
-            Val::List(xs) if xs.len() == binders.len() => {
-                let moved = std::mem::take(xs);
-                Some(binders.iter().cloned().zip(moved).collect())
+        ExecPattern::Atom(a) => {
+            if matches!(val, Val::Text(s) if s == &format!(":{a}")) {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        ExecPattern::Tuple(pats) => match val {
+            Val::Tuple(xs) if xs.len() == pats.len() => {
+                let mut moved = std::mem::take(xs);
+                let mut out = Vec::new();
+                for (p, v) in pats.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
             _ => None,
         },
-        ExecPattern::Ctor { ctor, binders } => match (ctor.as_str(), val) {
-            ("Ok", Val::ResOk(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+        ExecPattern::List(pats) => match val {
+            Val::List(xs) if xs.len() == pats.len() => {
+                let mut moved = std::mem::take(xs);
+                let mut out = Vec::new();
+                for (p, v) in pats.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
-            ("Error", Val::ResErr(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+            _ => None,
+        },
+        ExecPattern::Ctor { ctor, args } => match (ctor.as_str(), val) {
+            ("Ok", Val::ResOk(v)) if args.len() == 1 => match_pattern_take(&args[0], v.as_mut()),
+            ("Error", Val::ResErr(v)) if args.len() == 1 => {
+                match_pattern_take(&args[0], v.as_mut())
             }
-            ("Some", Val::OptSome(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+            ("Some", Val::OptSome(v)) if args.len() == 1 => {
+                match_pattern_take(&args[0], v.as_mut())
             }
-            ("None", Val::OptNone) if binders.is_empty() => Some(Vec::new()),
+            ("None", Val::OptNone) if args.is_empty() => Some(Vec::new()),
             (
                 c,
                 Val::Ctor {
                     ctor_name, fields, ..
                 },
-            ) if c == ctor_name && fields.len() == binders.len() => {
-                let moved = std::mem::take(fields);
-                Some(binders.iter().cloned().zip(moved).collect())
+            ) if c == ctor_name && fields.len() == args.len() => {
+                let mut moved = std::mem::take(fields);
+                let mut out = Vec::new();
+                for (p, v) in args.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
             _ => None,
         },
@@ -7696,6 +8084,22 @@ fn val_to_f64(v: &Val) -> Option<f64> {
         Val::Decimal(d) => render_decimal(d).parse::<f64>().ok(),
         _ => None,
     }
+}
+
+fn kbn_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut err = 0.0_f64;
+    for x in values {
+        let s = sum;
+        let t = s + x;
+        if s.abs() > x.abs() {
+            err += (s - t) + x;
+        } else {
+            err += (x - t) + s;
+        }
+        sum = t;
+    }
+    if err.is_nan() { sum } else { sum + err }
 }
 
 fn to_f64_vec(vals: &[&Val]) -> Vec<f64> {
@@ -8286,6 +8690,26 @@ fn ensure_private_dir_chain(work_dir: Option<&Path>, full_rel: &str) -> io::Resu
     Ok(())
 }
 
+fn strip_declassify_tags(val: &Val, allows: &TagSet) -> Val {
+    match val {
+        Val::Table(tv) => {
+            let mut out = tv.clone();
+            for col in &mut out.cols {
+                col.tags = col.tags.diff(allows);
+            }
+            Val::Table(out)
+        }
+        Val::Columnar(vm) => {
+            let mut out = (**vm).clone();
+            for col in &mut out.cols {
+                col.tags = col.tags.diff(allows);
+            }
+            Val::Columnar(Arc::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
 fn write_file_maybe_private(
     work_dir: Option<&Path>,
     full_rel: &str,
@@ -8296,13 +8720,43 @@ fn write_file_maybe_private(
         Some(base) => base.join(full_rel),
         None => PathBuf::from(full_rel),
     };
+    let result = write_file_maybe_private_inner(&out_path, work_dir, full_rel, private, writer);
+    if result.is_ok() {
+        record_thread_written_path(out_path);
+    }
+    result
+}
+
+std::thread_local! {
+    static ATTEST_WRITTEN_PATHS: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_thread_written_path(path: PathBuf) {
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut guard) = sink.lock()
+            && !guard.contains(&path)
+        {
+            guard.push(path);
+        }
+    });
+}
+
+fn write_file_maybe_private_inner(
+    out_path: &Path,
+    work_dir: Option<&Path>,
+    full_rel: &str,
+    private: bool,
+    writer: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     if !private {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut f = File::create(&out_path)?;
+        let mut f = File::create(out_path)?;
         writer(&mut f)?;
         f.flush()?;
         return Ok(());
@@ -8311,10 +8765,11 @@ fn write_file_maybe_private(
     #[cfg(unix)]
     ensure_private_dir_chain(work_dir, full_rel)?;
     #[cfg(not(unix))]
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private: true owner-only permissions (0700/0600) are not enforced on this platform",
+        ));
     }
 
     let parent_dir = match out_path.parent() {
@@ -8376,7 +8831,7 @@ fn write_file_maybe_private(
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp_path, &out_path) {
+    if let Err(e) = fs::rename(&tmp_path, out_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -8430,12 +8885,19 @@ fn eval_suppress_small_cells_table(
         .cols
         .iter()
         .map(|c| {
-            let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+            let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
             ColSpec {
                 name: c.name.clone(),
                 ty: c.ty.clone(),
-                tags: if clear_ferpa {
-                    c.tags.remove("ferpa")
+                tags: if clear_declassified {
+                    TagSet::of_list(
+                        c.tags
+                            .elems()
+                            .iter()
+                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                            .cloned()
+                            .collect(),
+                    )
                 } else {
                     c.tags.clone()
                 },

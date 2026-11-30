@@ -134,14 +134,16 @@ enum AggAcc {
         overflow: Option<BigInt>,
         seen_any: bool,
     },
-    /// `ExecSurface` O(1) unboxed Float sum preserving exact left-to-right row order.
+    /// `ExecSurface` O(1) unboxed compensated Float sum in left-to-right row order.
     ExecSumFloat {
         sum: f64,
+        err: f64,
         seen_any: bool,
     },
-    /// `ExecSurface` O(1) unboxed Float/Int mean preserving exact left-to-right row order.
+    /// `ExecSurface` O(1) unboxed compensated Float/Int mean in left-to-right row order.
     ExecMeanFloat {
         sum: f64,
+        err: f64,
         count: usize,
     },
     /// `ExecSurface` O(1) unboxed Decimal mean with exact truncating division.
@@ -162,6 +164,23 @@ enum AggAcc {
         val: Option<Val>,
     },
     LastExec(Option<Val>),
+}
+
+#[inline]
+fn kbn_step(sum: &mut f64, err: &mut f64, x: f64) {
+    let s = *sum;
+    let t = s + x;
+    if s.abs() > x.abs() {
+        *err += (s - t) + x;
+    } else {
+        *err += (x - t) + s;
+    }
+    *sum = t;
+}
+
+#[inline]
+fn kbn_total(sum: f64, err: f64) -> f64 {
+    if err.is_nan() { sum } else { sum + err }
 }
 
 impl AggAcc {
@@ -205,12 +224,17 @@ impl AggAcc {
                 },
                 AggColKind::Float => Self::ExecSumFloat {
                     sum: 0.0,
+                    err: 0.0,
                     seen_any: false,
                 },
                 AggColKind::Other => Self::CollectVals(Vec::new()),
             },
             AggOp::Mean if mode == VmMode::ExecSurface => match col_kind {
-                AggColKind::Float | AggColKind::Int => Self::ExecMeanFloat { sum: 0.0, count: 0 },
+                AggColKind::Float | AggColKind::Int => Self::ExecMeanFloat {
+                    sum: 0.0,
+                    err: 0.0,
+                    count: 0,
+                },
                 AggColKind::Decimal => Self::ExecMeanDec {
                     sum: 0,
                     overflow: None,
@@ -277,8 +301,8 @@ impl AggAcc {
                     *overflow = Some(&BigInt::from(*sum) + &BigInt::from(v));
                 }
             }
-            Self::ExecMeanFloat { sum, count } => {
-                *sum += v as f64;
+            Self::ExecMeanFloat { sum, err, count } => {
+                kbn_step(sum, err, v as f64);
                 *count += 1;
             }
             Self::CountDistinctInt(set) => {
@@ -341,12 +365,12 @@ impl AggAcc {
     #[inline]
     fn push_float_fast(&mut self, v: f64) {
         match self {
-            Self::ExecSumFloat { sum, seen_any } => {
+            Self::ExecSumFloat { sum, err, seen_any } => {
                 *seen_any = true;
-                *sum += v;
+                kbn_step(sum, err, v);
             }
-            Self::ExecMeanFloat { sum, count } => {
-                *sum += v;
+            Self::ExecMeanFloat { sum, err, count } => {
+                kbn_step(sum, err, v);
                 *count += 1;
             }
             _ => {}
@@ -584,19 +608,19 @@ impl AggAcc {
                     }))
                 }
             }
-            Self::ExecSumFloat { sum, seen_any } => {
+            Self::ExecSumFloat { sum, err, seen_any } => {
                 if !seen_any {
                     Ok(Val::Int(BigInt::ZERO))
                 } else {
-                    Ok(Val::Float(Float64::from_f64(sum)))
+                    Ok(Val::Float(Float64::from_f64(kbn_total(sum, err))))
                 }
             }
-            Self::ExecMeanFloat { sum, count } => {
+            Self::ExecMeanFloat { sum, err, count } => {
                 if count == 0 {
                     Ok(Val::OptNone)
                 } else {
                     Ok(Val::OptSome(Box::new(Val::Float(Float64::from_f64(
-                        sum / (count as f64),
+                        kbn_total(sum, err) / (count as f64),
                     )))))
                 }
             }
@@ -1923,12 +1947,19 @@ pub fn op_suppress_small_cells(
         .cols
         .iter()
         .map(|c| {
-            let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+            let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
             ColSpec {
                 name: c.name.clone(),
                 ty: c.ty.clone(),
-                tags: if clear_ferpa {
-                    c.tags.remove("ferpa")
+                tags: if clear_declassified {
+                    TagSet::of_list(
+                        c.tags
+                            .elems()
+                            .iter()
+                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                            .cloned()
+                            .collect(),
+                    )
                 } else {
                     c.tags.clone()
                 },

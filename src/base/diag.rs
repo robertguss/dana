@@ -331,6 +331,34 @@ pub fn render_diagnostics_json(diags: &[Diagnostic], sm: &SourceMap) -> String {
                 e.line,
                 e.col
             );
+            if !p.message.is_empty() {
+                let _ = write!(out, ",\"primary_message\":{}", json_escape(&p.message));
+            }
+        }
+        if !d.secondary().is_empty() {
+            out.push_str(",\"secondary\":[");
+            let mut emitted = 0usize;
+            for sec in d.secondary() {
+                if let Some(file) = sm.file(sec.span.file) {
+                    if emitted > 0 {
+                        out.push(',');
+                    }
+                    emitted += 1;
+                    let s = file.line_col(sec.span.start);
+                    let e = file.line_col(sec.span.end);
+                    let _ = write!(
+                        out,
+                        "{{\"file\":{},\"start_line\":{},\"start_col\":{},\"end_line\":{},\"end_col\":{},\"message\":{}}}",
+                        json_escape(&file.name),
+                        s.line,
+                        s.col,
+                        e.line,
+                        e.col,
+                        json_escape(&sec.message)
+                    );
+                }
+            }
+            out.push(']');
         }
         if !d.notes().is_empty() {
             out.push_str(",\"notes\":[");

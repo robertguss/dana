@@ -1,9 +1,10 @@
 //! Zero-crate HTTP/1.1 loopback listener implementing all `dana kernel` endpoints.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::db::SqlDialect;
@@ -21,6 +22,91 @@ use super::protocol::{
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SOCKET_TIMEOUT_SECS: u64 = 30;
+const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_BUFFERED_EVENTS: usize = 256;
+
+struct KernelEventHub {
+    seq: AtomicU64,
+    queue: Mutex<VecDeque<(u64, String, String)>>,
+    cv: Condvar,
+}
+
+impl KernelEventHub {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            queue: Mutex::new(VecDeque::with_capacity(64)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn emit(&self, event: &str, payload: &JsonValue) {
+        let id = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let data = to_json_compact(payload);
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len() >= MAX_BUFFERED_EVENTS {
+            q.pop_front();
+        }
+        q.push_back((id, event.to_string(), data));
+        self.cv.notify_all();
+    }
+
+    fn snapshot_after(&self, after_id: u64) -> Vec<(u64, String, String)> {
+        let q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.iter()
+            .filter(|(id, _, _)| *id > after_id)
+            .cloned()
+            .collect()
+    }
+
+    fn wait_after(&self, after_id: u64, timeout: Duration) -> Vec<(u64, String, String)> {
+        let q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let avail: Vec<_> = q
+            .iter()
+            .filter(|(id, _, _)| *id > after_id)
+            .cloned()
+            .collect();
+        if !avail.is_empty() {
+            return avail;
+        }
+        let Ok((q2, _)) = self.cv.wait_timeout(q, timeout) else {
+            return Vec::new();
+        };
+        q2.iter()
+            .filter(|(id, _, _)| *id > after_id)
+            .cloned()
+            .collect()
+    }
+}
+
+struct KernelRuntime {
+    engine: Arc<Mutex<KernelEngine>>,
+    work_dir: String,
+    token: String,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    cell_count: Arc<AtomicUsize>,
+    source_count: Arc<AtomicUsize>,
+    active_conns: Arc<AtomicUsize>,
+    events: Arc<KernelEventHub>,
+}
+
+impl KernelRuntime {
+    fn sync_counts(&self, eng: &KernelEngine) {
+        self.cell_count.store(eng.cells.len(), Ordering::SeqCst);
+        self.source_count.store(eng.sources.len(), Ordering::SeqCst);
+    }
+}
 
 /// Bind a loopback-only [`TcpListener`] and return it with its actual bound port.
 ///
@@ -43,25 +129,61 @@ pub fn run_http_server(
     token: String,
     stop_flag: Arc<AtomicBool>,
 ) {
+    let (work_dir, init_cells, init_sources) = {
+        let g = engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            g.canon_work_dir.display().to_string(),
+            g.cells.len(),
+            g.sources.len(),
+        )
+    };
+    let rt = Arc::new(KernelRuntime {
+        engine,
+        work_dir,
+        token,
+        stop_flag: Arc::clone(&stop_flag),
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+        running: Arc::new(AtomicBool::new(false)),
+        cell_count: Arc::new(AtomicUsize::new(init_cells)),
+        source_count: Arc::new(AtomicUsize::new(init_sources)),
+        active_conns: Arc::new(AtomicUsize::new(0)),
+        events: Arc::new(KernelEventHub::new()),
+    });
+
     while !stop_flag.load(Ordering::SeqCst) {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((mut stream, _)) = listener.accept() else {
             break;
         };
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        let eng = Arc::clone(&engine);
-        let tok = token.clone();
-        let stop = Arc::clone(&stop_flag);
+        let cur = rt.active_conns.fetch_add(1, Ordering::SeqCst) + 1;
+        if cur > MAX_CONCURRENT_CONNS {
+            rt.active_conns.fetch_sub(1, Ordering::SeqCst);
+            let resp = HttpResponse::json_err(
+                503,
+                "Service Unavailable",
+                "kernel concurrency limit reached",
+            );
+            write_http_response(&mut stream, &resp);
+            continue;
+        }
+        let rt_clone = Arc::clone(&rt);
         std::thread::spawn(move || {
-            handle_client(stream, &eng, &tok, &stop);
+            handle_client(stream, &rt_clone);
+            rt_clone.active_conns.fetch_sub(1, Ordering::SeqCst);
         });
     }
+    rt.events
+        .emit("shutdown", &json_obj(vec![("ok", json_bool(true))]));
 }
 
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     auth_header: Option<String>,
     body: Vec<u8>,
 }
@@ -101,6 +223,15 @@ impl HttpResponse {
         }
     }
 
+    fn no_content() -> Self {
+        Self {
+            status: 204,
+            reason: "No Content",
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+        }
+    }
+
     fn from_kernel_err(err: KernelErr) -> Self {
         match err {
             KernelErr::BadRequest(m) => Self::json_err(400, "Bad Request", &m),
@@ -111,12 +242,20 @@ impl HttpResponse {
     }
 }
 
-fn handle_client(
-    stream: TcpStream,
-    engine: &Arc<Mutex<KernelEngine>>,
-    token: &str,
-    stop_flag: &Arc<AtomicBool>,
-) {
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&resp.body);
+    let _ = stream.flush();
+}
+
+fn handle_client(stream: TcpStream, rt: &Arc<KernelRuntime>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(SOCKET_TIMEOUT_SECS)));
     let mut write_stream = match stream.try_clone() {
@@ -124,21 +263,143 @@ fn handle_client(
         Err(_) => return,
     };
 
-    let resp = match parse_http_request(stream) {
-        Ok(req) => dispatch_request(req, engine, token, stop_flag),
-        Err(resp) => resp,
+    let req = match parse_http_request(stream) {
+        Ok(r) => r,
+        Err(resp) => {
+            write_http_response(&mut write_stream, &resp);
+            return;
+        }
     };
 
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len()
-    );
-    let _ = write_stream.write_all(header.as_bytes());
-    let _ = write_stream.write_all(&resp.body);
-    let _ = write_stream.flush();
+    if req.method == "OPTIONS" {
+        write_http_response(&mut write_stream, &HttpResponse::no_content());
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/v1/events" {
+        handle_sse_events(&req, rt, &mut write_stream);
+        return;
+    }
+
+    let resp = dispatch_request(req, rt);
+    write_http_response(&mut write_stream, &resp);
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+fn handle_sse_events(req: &HttpRequest, rt: &Arc<KernelRuntime>, stream: &mut TcpStream) {
+    let authed = check_bearer_auth(req.auth_header.as_deref(), &rt.token)
+        || query_param(&req.query, "token")
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), rt.token.as_bytes()));
+    if !authed {
+        write_http_response(
+            stream,
+            &HttpResponse::json_err(401, "Unauthorized", "missing or invalid bearer token"),
+        );
+        return;
+    }
+
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    if stream
+        .write_all(b"event: ready\ndata: {\"ok\":true}\n\n")
+        .is_err()
+        || stream.flush().is_err()
+    {
+        return;
+    }
+
+    let mut last_id = query_param(&req.query, "after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let once = query_param(&req.query, "once").is_some_and(|v| v == "1" || v == "true");
+
+    let initial = rt.events.snapshot_after(last_id);
+    for (id, ev, data) in initial {
+        last_id = id;
+        let frame = format!("id: {id}\nevent: {ev}\ndata: {data}\n\n");
+        if stream.write_all(frame.as_bytes()).is_err() {
+            return;
+        }
+    }
+    let _ = stream.flush();
+    if once {
+        return;
+    }
+
+    while !rt.stop_flag.load(Ordering::SeqCst) {
+        let batch = rt.events.wait_after(last_id, Duration::from_millis(250));
+        if batch.is_empty() {
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+            continue;
+        }
+        for (id, ev, data) in batch {
+            last_id = id;
+            let frame = format!("id: {id}\nevent: {ev}\ndata: {data}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() {
+                return;
+            }
+        }
+        if stream.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).map_err(|e| {
+            HttpResponse::json_err(400, "Bad Request", &format!("chunked read error: {e}"))
+        })?;
+        if n == 0 {
+            return Err(HttpResponse::json_err(
+                400,
+                "Bad Request",
+                "unexpected EOF in chunked body",
+            ));
+        }
+        let hex_part = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| HttpResponse::json_err(400, "Bad Request", "invalid chunk size"))?;
+        if chunk_size == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > MAX_REQUEST_BODY_BYTES {
+            return Err(HttpResponse::json_err(
+                413,
+                "Payload Too Large",
+                "chunked request body exceeds 16 MiB limit",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..]).map_err(|e| {
+            HttpResponse::json_err(400, "Bad Request", &format!("incomplete chunk data: {e}"))
+        })?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|e| {
+            HttpResponse::json_err(400, "Bad Request", &format!("missing chunk CRLF: {e}"))
+        })?;
+    }
+    Ok(out)
 }
 
 fn parse_http_request(stream: TcpStream) -> Result<HttpRequest, HttpResponse> {
@@ -158,10 +419,14 @@ fn parse_http_request(stream: TcpStream) -> Result<HttpRequest, HttpResponse> {
     let target = parts
         .next()
         .ok_or_else(|| HttpResponse::json_err(400, "Bad Request", "missing HTTP target"))?;
-    let path = target.split('?').next().unwrap_or(target).to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
 
     let mut head_bytes = req_line.len();
     let mut content_length = 0usize;
+    let mut is_chunked = false;
     let mut auth_header = None;
 
     loop {
@@ -201,27 +466,29 @@ fn parse_http_request(stream: TcpStream) -> Result<HttpRequest, HttpResponse> {
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
-                return Err(HttpResponse::json_err(
-                    411,
-                    "Length Required",
-                    "chunked transfer encoding is not supported",
-                ));
+                is_chunked = true;
             } else if key.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.to_string());
             }
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).map_err(|e| {
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).map_err(|e| {
             HttpResponse::json_err(400, "Bad Request", &format!("incomplete request body: {e}"))
         })?;
-    }
+        buf
+    } else {
+        Vec::new()
+    };
 
     Ok(HttpRequest {
         method,
         path,
+        query,
         auth_header,
         body,
     })
@@ -262,42 +529,55 @@ fn parse_body_json(body: &[u8]) -> Result<JsonValue, HttpResponse> {
         .map_err(|e| HttpResponse::json_err(400, "Bad Request", &format!("invalid JSON: {e}")))
 }
 
-fn dispatch_request(
-    req: HttpRequest,
-    engine: &Arc<Mutex<KernelEngine>>,
-    token: &str,
-    stop_flag: &Arc<AtomicBool>,
-) -> HttpResponse {
+fn dispatch_request(req: HttpRequest, rt: &Arc<KernelRuntime>) -> HttpResponse {
     if req.method == "GET" && req.path == "/v1/health" {
-        let Ok(guard) = engine.lock() else {
-            return HttpResponse::json_err(500, "Internal Server Error", "kernel lock poisoned");
-        };
         return HttpResponse::json(
             200,
             "OK",
             &json_obj(vec![
                 ("ok", json_bool(true)),
                 ("version", json_str(env!("CARGO_PKG_VERSION"))),
+                ("work_dir", json_str(rt.work_dir.clone())),
                 (
-                    "work_dir",
-                    json_str(guard.canon_work_dir.display().to_string()),
+                    "cell_count",
+                    json_usize(rt.cell_count.load(Ordering::SeqCst)),
                 ),
-                ("cell_count", json_usize(guard.cells.len())),
-                ("source_count", json_usize(guard.sources.len())),
+                (
+                    "source_count",
+                    json_usize(rt.source_count.load(Ordering::SeqCst)),
+                ),
+                ("running", json_bool(rt.running.load(Ordering::SeqCst))),
             ]),
         );
     }
 
-    if !check_bearer_auth(req.auth_header.as_deref(), token) {
+    if !check_bearer_auth(req.auth_header.as_deref(), &rt.token) {
         return HttpResponse::json_err(401, "Unauthorized", "missing or invalid bearer token");
     }
 
+    if req.method == "POST" && req.path == "/v1/interrupt" {
+        rt.cancel_flag.store(true, Ordering::SeqCst);
+        rt.events.emit(
+            "interrupt_requested",
+            &json_obj(vec![("ok", json_bool(true))]),
+        );
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json_obj(vec![
+                ("ok", json_bool(true)),
+                ("interrupted", json_bool(true)),
+            ]),
+        );
+    }
+
     if req.method == "POST" && req.path == "/v1/shutdown" {
-        stop_flag.store(true, Ordering::SeqCst);
+        rt.cancel_flag.store(true, Ordering::SeqCst);
+        rt.stop_flag.store(true, Ordering::SeqCst);
         return HttpResponse::json(200, "OK", &json_obj(vec![("ok", json_bool(true))]));
     }
 
-    let Ok(mut guard) = engine.lock() else {
+    let Ok(mut guard) = rt.engine.lock() else {
         return HttpResponse::json_err(500, "Internal Server Error", "kernel lock poisoned");
     };
 
@@ -334,10 +614,10 @@ fn dispatch_request(
         Err(resp) => return resp,
     };
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v1/cells/upsert") => handle_cells_upsert(&mut guard, &json),
+    let resp = match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/cells/upsert") => handle_cells_upsert(&mut guard, rt, &json),
         ("POST", "/v1/cells/delete") => handle_cells_delete(&mut guard, &json),
-        ("POST", "/v1/cells/run") => handle_cells_run(&mut guard, &json),
+        ("POST", "/v1/cells/run") => handle_cells_run(&mut guard, rt, &json),
         ("POST", "/v1/cells/rows") => handle_cells_rows(&guard, &json),
         ("POST", "/v1/cells/profile") => handle_cells_profile(&guard, &json),
         ("POST", "/v1/explain") => handle_explain(&guard, &json),
@@ -349,10 +629,16 @@ fn dispatch_request(
             "Not Found",
             &format!("unknown route {} {}", req.method, req.path),
         ),
-    }
+    };
+    rt.sync_counts(&guard);
+    resp
 }
 
-fn handle_cells_upsert(engine: &mut KernelEngine, json: &JsonValue) -> HttpResponse {
+fn handle_cells_upsert(
+    engine: &mut KernelEngine,
+    rt: &Arc<KernelRuntime>,
+    json: &JsonValue,
+) -> HttpResponse {
     let mut specs = Vec::new();
     if let Some(JsonValue::Array(arr)) = json.get("cells") {
         for item in arr {
@@ -375,30 +661,34 @@ fn handle_cells_upsert(engine: &mut KernelEngine, json: &JsonValue) -> HttpRespo
     }
 
     let should_run = matches!(json.get("run"), Some(JsonValue::Bool(true)));
+    let force = matches!(json.get("force"), Some(JsonValue::Bool(true)));
+    let dry_run = matches!(json.get("dry_run"), Some(JsonValue::Bool(true)));
     let ids = match engine.upsert_cells(specs) {
         Ok(ids) => ids,
         Err(e) => return HttpResponse::from_kernel_err(e),
     };
 
     if should_run {
-        let mut ran = Vec::new();
-        for cid in &ids {
-            match engine.run_cells(Some(cid)) {
-                Ok(wave) => {
-                    for w in wave {
-                        if !ran.contains(&w) {
-                            ran.push(w);
-                        }
-                    }
-                }
-                Err(e) => return HttpResponse::from_kernel_err(e),
-            }
-        }
+        rt.cancel_flag.store(false, Ordering::SeqCst);
+        rt.running.store(true, Ordering::SeqCst);
+        let run_res = engine.run_cells_with_opts(
+            Some(&ids),
+            force,
+            dry_run,
+            Some(&rt.cancel_flag),
+            |ev, payload| rt.events.emit(ev, payload),
+        );
+        rt.running.store(false, Ordering::SeqCst);
+        let (ran, interrupted) = match run_res {
+            Ok(pair) => pair,
+            Err(e) => return HttpResponse::from_kernel_err(e),
+        };
         return HttpResponse::json(
             200,
             "OK",
             &json_obj(vec![
                 ("ok", json_bool(true)),
+                ("interrupted", json_bool(interrupted)),
                 (
                     "upserted",
                     json_arr(ids.into_iter().map(JsonValue::Str).collect()),
@@ -450,12 +740,17 @@ fn parse_cell_spec(item: &JsonValue) -> Result<CellSpec, String> {
         .get("db")
         .and_then(JsonValue::as_str)
         .map(str::to_string);
+    let result_var = item
+        .get("result_var")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
     Ok(CellSpec {
         id,
         kind,
         source,
         order,
         db,
+        result_var,
     })
 }
 
@@ -480,8 +775,14 @@ fn handle_cells_delete(engine: &mut KernelEngine, json: &JsonValue) -> HttpRespo
     }
 }
 
-fn handle_cells_run(engine: &mut KernelEngine, json: &JsonValue) -> HttpResponse {
+fn handle_cells_run(
+    engine: &mut KernelEngine,
+    rt: &Arc<KernelRuntime>,
+    json: &JsonValue,
+) -> HttpResponse {
     let run_all = matches!(json.get("all"), Some(JsonValue::Bool(true)));
+    let force = !matches!(json.get("dirty_only"), Some(JsonValue::Bool(true)));
+    let dry_run = matches!(json.get("dry_run"), Some(JsonValue::Bool(true)));
     let target = if run_all {
         None
     } else {
@@ -493,8 +794,19 @@ fn handle_cells_run(engine: &mut KernelEngine, json: &JsonValue) -> HttpResponse
         return HttpResponse::json_err(400, "Bad Request", "provide `cell_id` or `all: true`");
     }
 
-    let wave = match engine.run_cells(target) {
-        Ok(w) => w,
+    let targets = target.map(|t| vec![t.to_string()]);
+    rt.cancel_flag.store(false, Ordering::SeqCst);
+    rt.running.store(true, Ordering::SeqCst);
+    let run_res = engine.run_cells_with_opts(
+        targets.as_deref(),
+        force,
+        dry_run,
+        Some(&rt.cancel_flag),
+        |ev, payload| rt.events.emit(ev, payload),
+    );
+    rt.running.store(false, Ordering::SeqCst);
+    let (wave, interrupted) = match run_res {
+        Ok(pair) => pair,
         Err(e) => return HttpResponse::from_kernel_err(e),
     };
     let reveal = engine.reveal_tags();
@@ -526,6 +838,8 @@ fn handle_cells_run(engine: &mut KernelEngine, json: &JsonValue) -> HttpResponse
         "OK",
         &json_obj(vec![
             ("ok", json_bool(true)),
+            ("interrupted", json_bool(interrupted)),
+            ("dry_run", json_bool(dry_run)),
             (
                 "executed_ids",
                 json_arr(wave.into_iter().map(JsonValue::Str).collect()),

@@ -2,8 +2,8 @@
 //!
 //! Subcommands:
 //! - `dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>`
-//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]`
-//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]`
+//! - `dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]`
+//! - `dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]`
 //! - `dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]`
 //! - `dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]`
 //! - `dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>`
@@ -14,12 +14,22 @@
 //! - `dana guide [SECTION]`
 //! - `dana infer-schema` / `dana fake`
 
+pub mod diff;
+pub mod peek;
+pub mod query;
+pub mod trace;
+pub mod twin;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, IsTerminal};
 use std::path::{Path, PathBuf};
 
+use crate::attest::{
+    AttestationPayload, attest_artifact_file, load_or_generate_keypair, sha256_file_hex,
+    unix_timestamp_now, verify_artifact,
+};
 use crate::base::{
     DiagCode, Diagnostic, Severity, SourceMap, render_diagnostic, render_diagnostics_json,
 };
@@ -27,7 +37,7 @@ use crate::check::{
     check_resolved, check_resolved_with_lock, expected_vendor_module_rel_path, parse_policy,
     pin_vendor_dir, resolve_path, verify_vendor_dir,
 };
-use crate::core::syntax::{Ident, Policy, TableTy, TagSet};
+use crate::core::syntax::{Ident, Policy, TableTy, TagSet, Ty};
 use crate::core::text::print_program;
 use crate::db::schema_lock::{
     SchemaLock, SchemaLockFile, format_schema_lock, merge_schema_lock, parse_schema_lock,
@@ -41,6 +51,7 @@ use crate::formats::parquet::infer_parquet_schema_from_file;
 use crate::formats::xlsx::infer_xlsx_schema_from_file;
 use crate::kernel::{KernelConfig, run_kernel_blocking};
 use crate::lower::lower_program;
+use crate::mcp::{McpConfig, run_mcp_stdio};
 use crate::oracle::cli::parse_comma_tags;
 use crate::plan::{
     bind_exec_plan_sources, bind_lty_in_scope, exec_plan_db_names,
@@ -63,21 +74,43 @@ USAGE:
 COMMANDS:
   check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
       Parse, type-check, privacy-check, and verify Dana source file(s) (with offline schema.lock).
-  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
       Compile and execute a Dana program's `main` function (vectorized columnar VM + SQL pushdown
       by default; pass `--oracle` for the reference row-by-row engine or `--json` for structured
       JSON output). `Secret(\"name\")` resolves from uppercase environment variable `NAME` (e.g.
       `FERPA_SALT=...` for `Secret(\"ferpa_salt\")`).
-  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
       Execute strictly read-only, printing redacted WriteTable diffs and suppressing disk/DB/network writes.
   kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
       Start a reactive, privacy-redacted loopback HTTP/JSON kernel for notebooks and tooling.
+  mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]...
+      Start the zero-crate JSON-RPC 2.0 MCP privacy-firewall server over stdio.
   schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]
       Introspect live SQLite/PostgreSQL databases and update schema.lock while preserving sensitivity tags.
   explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
       Show logical/optimized plans, parameterized SQL pushdown, boundary reasons, and sensitivity provenance.
   repl [--policy FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--show-sensitive TAGS] [--eval EXPR]
       Start a safe read-only, privacy-redacted interactive REPL (or run a one-liner via `--eval`).
+  peek <SOURCE> [--policy FILE] [--show-sensitive TAGS] [--sheet NAME] [--hive|--no-hive] [--union-by-name] [--eject-out FILE.dana]
+      Launch the zero-boilerplate interactive TUI data explorer with auto-PII masking and `e` Eject Button.
+  q [--from SOURCE] [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\"
+      Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
+  diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
+      Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
+  twin [--from SOURCE]... [--db URI] [--fk child.col=parent.col]... [--rows N] [--scale F] [--seed S] [--min-group-size K] [--epsilon E] [--format sqlite|parquet|csv] --out PATH
+      Synthesize a privacy-safe, FK-coherent, Gaussian-copula synthetic twin from aggregates only (zero real sensitive rows copied).
+  verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]
+      Verify an Ed25519 proof-carrying attestation receipt embedded in Parquet/HTML or sidecar `.dana-receipt.json`.
+  trace [--from SOURCE] [--why-dropped col=val] [--blame-null .col] [--watch] [--json] [--policy FILE] [SOURCE] \"<pipeline>\"
+      Trace pipeline stage waterfall, pinpoint dropped rows & null origins, or hot-reload incrementally with `--watch`.
+  lsp [--work-dir DIR] [--policy FILE] [--schema-lock FILE]
+      Start the zero-crate JSON-RPC 2.0 LSP server over stdio (diagnostics, hover, inlay hints, completions, quick-fixes, CodeLens).
+  lineage [--format mermaid|html|json|openlineage] [--out FILE] <PATH...>
+      Export multi-file column-level lineage and sensitivity-flow graphs.
+  index [--json] [PATH...]
+      Emit a zero-LLM symbol, schema, key, relation, and sink index for the codebase.
+  replay <QUARANTINE.jsonl> --schema-file <FILE.dana> --schema <SchemaName> [--fix col=val]... [--fix-row N:col=val]... [--out PATH] [--json]
+      Apply targeted fixes to quarantined rows and re-validate incrementally without re-scanning good rows.
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -86,7 +119,7 @@ COMMANDS:
       Format Dana source file(s) canonically with 2-space indentation.
   guide [SECTION]
       Print the embedded Dana Language Reference (optionally filtered by section).
-  infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx]
+  infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx] [--sheet NAME] [--hints]
       Infer a typed Dana schema from CSV/TSV/JSONL/Parquet/XLSX (supports .gz and .zst transparently).
   fake <FILE.dana> [--schema Name] [--rows N] [--seed S] [--format csv|tsv|jsonl] [--out PATH]
       Generate deterministic synthetic constraint-satisfying test data.
@@ -122,7 +155,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         "schema-sync" => cmd_schema_sync(rest),
         "explain" => cmd_explain(rest),
         "repl" => cmd_repl(rest),
+        "peek" => peek::cmd_peek(rest),
+        "q" => query::cmd_query(rest),
+        "diff" => diff::cmd_diff(rest),
+        "twin" => twin::cmd_twin(rest),
+        "verify" => cmd_verify(rest),
+        "trace" => trace::cmd_trace(rest),
+        "lsp" => cmd_lsp(rest),
+        "lineage" => cmd_lineage(rest),
+        "index" => cmd_index(rest),
+        "replay" => cmd_replay(rest),
         "kernel" => cmd_kernel(rest),
+        "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
         "infer-schema" => cmd_infer_schema(rest),
         "fake" => cmd_fake(rest),
@@ -143,38 +187,70 @@ fn cmd_guide(args: &[String]) -> i32 {
         return 0;
     }
     let query = args.join(" ").to_ascii_lowercase();
-    let mut printing = false;
-    let mut found = false;
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut cur_heading = String::new();
+    let mut cur_body = String::new();
     for line in EMBEDDED_GUIDE.lines() {
         if line.starts_with("## ") {
-            if printing {
-                break;
+            if !cur_heading.is_empty() {
+                sections.push((cur_heading, cur_body));
             }
-            if line.to_ascii_lowercase().contains(&query) {
-                printing = true;
-                found = true;
-            }
-        }
-        if printing {
-            println!("{line}");
+            cur_heading = line.to_string();
+            cur_body = format!("{line}\n");
+        } else if !cur_heading.is_empty() {
+            cur_body.push_str(line);
+            cur_body.push('\n');
         }
     }
-    if !found {
+    if !cur_heading.is_empty() {
+        sections.push((cur_heading, cur_body));
+    }
+
+    let mut matched: Vec<&str> = sections
+        .iter()
+        .filter(|(h, _)| h.to_ascii_lowercase().contains(&query))
+        .map(|(_, body)| body.as_str())
+        .collect();
+    if matched.is_empty() {
+        matched = sections
+            .iter()
+            .filter(|(_, body)| body.to_ascii_lowercase().contains(&query))
+            .map(|(_, body)| body.as_str())
+            .collect();
+    }
+    if matched.is_empty() {
         eprintln!("dana guide: no section matching `{query}`");
         return 1;
+    }
+    for (idx, body) in matched.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        print!("{body}");
     }
     0
 }
 
 fn cmd_format(args: &[String]) -> i32 {
+    use std::io::Read as _;
+
     let mut check_only = false;
+    let mut from_stdin = false;
+    let mut to_stdout = false;
+    let mut json_out = false;
     let mut paths = Vec::new();
     for a in args {
         if matches!(a.as_str(), "--help" | "-h") {
-            println!("usage: dana format [--check] <PATH...>");
+            println!("usage: dana format [--check] [--stdin] [--stdout] [--json] [PATH...]");
             return 0;
         } else if a == "--check" {
             check_only = true;
+        } else if a == "--stdin" {
+            from_stdin = true;
+        } else if a == "--stdout" {
+            to_stdout = true;
+        } else if a == "--json" {
+            json_out = true;
         } else if a.starts_with('-') {
             eprintln!("dana format: unknown flag `{a}`");
             return 2;
@@ -182,8 +258,48 @@ fn cmd_format(args: &[String]) -> i32 {
             paths.push(PathBuf::from(a));
         }
     }
+    if from_stdin {
+        let mut src = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut src) {
+            eprintln!("dana format: cannot read stdin: {e}");
+            return 2;
+        }
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("<stdin>".to_string(), src.clone());
+        let module = match parse_module(fid, &src) {
+            Ok(m) => m,
+            Err(d) => {
+                if json_out {
+                    println!("{}", render_diagnostics_json(&[d], &sm));
+                } else {
+                    eprint!("{}", render_diagnostic(&d, &sm));
+                }
+                return 1;
+            }
+        };
+        let formatted = format_module(&module);
+        let changed = formatted != src;
+        if check_only {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(!changed)),
+                        ("changed".to_string(), JsonValue::Bool(changed)),
+                    ]))
+                );
+            } else if changed {
+                eprintln!("would reformat <stdin>");
+                eprint!("{}", render_format_diff(&src, &formatted));
+            }
+            return if changed { 1 } else { 0 };
+        }
+        print!("{formatted}");
+        return 0;
+    }
+
     if paths.is_empty() {
-        eprintln!("dana format: provide at least one `.dana` file or directory");
+        eprintln!("dana format: provide at least one `.dana` file or directory (or `--stdin`)");
         return 2;
     }
     let files = match expand_dana_paths(&paths) {
@@ -195,7 +311,7 @@ fn cmd_format(args: &[String]) -> i32 {
     };
 
     let mut sm = SourceMap::new();
-    let mut any_diff = false;
+    let mut changed_files: Vec<String> = Vec::new();
     for path in files {
         let src = match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -208,23 +324,50 @@ fn cmd_format(args: &[String]) -> i32 {
         let module = match parse_module(fid, &src) {
             Ok(m) => m,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
+                if json_out {
+                    println!("{}", render_diagnostics_json(&[d], &sm));
+                } else {
+                    eprint!("{}", render_diagnostic(&d, &sm));
+                }
                 return 1;
             }
         };
         let formatted = format_module(&module);
+        if to_stdout {
+            print!("{formatted}");
+            continue;
+        }
         if formatted != src {
-            any_diff = true;
+            changed_files.push(path.display().to_string());
             if check_only {
-                eprintln!("would reformat {}", path.display());
-                eprint!("{}", render_format_diff(&src, &formatted));
+                if !json_out {
+                    eprintln!("would reformat {}", path.display());
+                    eprint!("{}", render_format_diff(&src, &formatted));
+                }
             } else if let Err(e) = fs::write(&path, formatted) {
                 eprintln!("dana format: cannot write `{}`: {e}", path.display());
                 return 2;
             }
         }
     }
-    if check_only && any_diff { 1 } else { 0 }
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(changed_files.is_empty())),
+                ("check".to_string(), JsonValue::Bool(check_only)),
+                (
+                    "changed_files".to_string(),
+                    JsonValue::Array(changed_files.iter().cloned().map(JsonValue::Str).collect()),
+                ),
+            ]))
+        );
+    }
+    if check_only && !changed_files.is_empty() {
+        1
+    } else {
+        0
+    }
 }
 
 const MAX_FORMAT_DIFF_LINES: usize = 40;
@@ -412,6 +555,8 @@ fn compute_format_diff_ops(a_mid: &[&str], b_mid: &[&str], prefix: usize) -> Vec
 fn cmd_check(args: &[String]) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut db_specs: Vec<(String, String)> = Vec::new();
+    let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut json_out = false;
     let mut files = Vec::new();
     let mut i = 0;
@@ -422,14 +567,20 @@ fn cmd_check(args: &[String]) -> i32 {
         } else if let Some(val) = arg.strip_prefix("--schema-lock=") {
             lock_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--db=") {
-            if let Err(e) = parse_db_binding(val) {
-                eprintln!("dana check: {e}");
-                return 2;
+            match parse_db_binding(val) {
+                Ok(pair) => db_specs.push(pair),
+                Err(e) => {
+                    eprintln!("dana check: {e}");
+                    return 2;
+                }
             }
         } else if let Some(val) = arg.strip_prefix("--attach=") {
-            if let Err(e) = crate::db::parse_attach_spec(val) {
-                eprintln!("dana check: {e}");
-                return 2;
+            match crate::db::parse_attach_spec(val) {
+                Ok(spec) => sqlite_attachments.push(spec),
+                Err(e) => {
+                    eprintln!("dana check: {e}");
+                    return 2;
+                }
             }
         } else {
             match arg {
@@ -455,9 +606,12 @@ fn cmd_check(args: &[String]) -> i32 {
                         eprintln!("dana check: `--db` requires `Name=URI`");
                         return 2;
                     };
-                    if let Err(e) = parse_db_binding(raw) {
-                        eprintln!("dana check: {e}");
-                        return 2;
+                    match parse_db_binding(raw) {
+                        Ok(pair) => db_specs.push(pair),
+                        Err(e) => {
+                            eprintln!("dana check: {e}");
+                            return 2;
+                        }
                     }
                 }
                 "--attach" => {
@@ -466,9 +620,12 @@ fn cmd_check(args: &[String]) -> i32 {
                         eprintln!("dana check: `--attach` requires `[DB:]schema=PATH`");
                         return 2;
                     };
-                    if let Err(e) = crate::db::parse_attach_spec(raw) {
-                        eprintln!("dana check: {e}");
-                        return 2;
+                    match crate::db::parse_attach_spec(raw) {
+                        Ok(spec) => sqlite_attachments.push(spec),
+                        Err(e) => {
+                            eprintln!("dana check: {e}");
+                            return 2;
+                        }
                     }
                 }
                 "--json" => json_out = true,
@@ -499,6 +656,42 @@ fn cmd_check(args: &[String]) -> i32 {
         }
     };
 
+    let live_dbs: Result<Vec<crate::db::schema_lock::LockedDb>, Diagnostic> = if db_specs.is_empty()
+    {
+        Ok(Vec::new())
+    } else {
+        let mut dbs = Vec::with_capacity(db_specs.len());
+        for (db_name, uri) in &db_specs {
+            let introspected = open_connection(uri).and_then(|mut c| {
+                if c.dialect() == SqlDialect::Sqlite {
+                    for (filter, schema, path) in &sqlite_attachments {
+                        if filter.is_none() || filter.as_deref() == Some(db_name.as_str()) {
+                            c.attach_database(schema, path)?;
+                        }
+                    }
+                }
+                c.introspect_schema(db_name)
+            });
+            match introspected {
+                Ok(locked_db) => dbs.push(locked_db),
+                Err(e) => {
+                    let diag = Diagnostic::error(
+                        DiagCode::IoError,
+                        format!("live DB introspection failed for `{db_name}`: {e}"),
+                    );
+                    if json_out {
+                        println!("{}", render_diagnostics_json(&[diag], &SourceMap::new()));
+                    } else {
+                        eprint!("{}", render_diagnostic(&diag, &SourceMap::new()));
+                    }
+                    return 1;
+                }
+            }
+        }
+        Ok(dbs)
+    };
+    let live_dbs = live_dbs.unwrap_or_default();
+
     let mut sm = SourceMap::new();
     let mut all_diags = Vec::new();
     for path in expanded {
@@ -509,23 +702,57 @@ fn cmd_check(args: &[String]) -> i32 {
                 continue;
             }
         };
-        let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
+        let base_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
             Ok(l) => l,
             Err(d) => {
                 all_diags.push(d);
                 continue;
             }
         };
+        let effective_lock = if live_dbs.is_empty() {
+            base_lock
+        } else {
+            let mut merged = base_lock.unwrap_or_default();
+            for ldb in &live_dbs {
+                let live_schemas: std::collections::HashSet<&str> = ldb
+                    .tables
+                    .iter()
+                    .filter_map(|t| t.name.split_once('.').map(|(s, _)| s))
+                    .collect();
+                let preserved_unattached: Vec<crate::db::schema_lock::LockedTable> = merged
+                    .find_db(&ldb.name)
+                    .map(|existing_db| {
+                        existing_db
+                            .tables
+                            .iter()
+                            .filter(|t| {
+                                t.name
+                                    .split_once('.')
+                                    .is_some_and(|(s, _)| !live_schemas.contains(s))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut combined = ldb.clone();
+                combined.tables.extend(preserved_unattached);
+                let (next_lock, _) = merge_schema_lock(&merged, &combined);
+                merged = next_lock;
+            }
+            Some(merged)
+        };
         match resolve_path(&path, policy, &mut sm) {
-            Ok(resolved) => match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
-                Ok(checked) => {
-                    all_diags.extend(checked.warnings.iter().cloned());
-                    if let Err(d) = lower_program(checked) {
-                        all_diags.push(d);
+            Ok(resolved) => {
+                match check_resolved_with_lock(&resolved, &sm, effective_lock.as_ref()) {
+                    Ok(checked) => {
+                        all_diags.extend(checked.warnings.iter().cloned());
+                        if let Err(d) = lower_program(checked) {
+                            all_diags.push(d);
+                        }
                     }
+                    Err(ds) => all_diags.extend(ds),
                 }
-                Err(ds) => all_diags.extend(ds),
-            },
+            }
             Err(ds) => all_diags.extend(ds),
         }
     }
@@ -563,7 +790,10 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut use_oracle = false;
     let mut oracle_steps: Option<usize> = None;
     let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
+    let mut json_out = false;
+    let mut junit_out = false;
     let mut paths = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -580,9 +810,17 @@ fn cmd_test(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--filter=") {
+            filter = Some(val.to_string());
         } else {
             match arg {
                 "--oracle" => use_oracle = true,
+                "--json" => json_out = true,
+                "--junit" => junit_out = true,
                 "--oracle-steps" => {
                     if oracle_steps.is_some() {
                         eprintln!("dana test: duplicate `--oracle-steps` flag");
@@ -609,6 +847,14 @@ fn cmd_test(args: &[String]) -> i32 {
                     };
                     policy_path = Some(PathBuf::from(p));
                 }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(p) = args.get(i) else {
+                        eprintln!("dana test: `--schema-lock` requires a file path");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(p));
+                }
                 "--filter" => {
                     i += 1;
                     let Some(f) = args.get(i) else {
@@ -619,7 +865,7 @@ fn cmd_test(args: &[String]) -> i32 {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]"
+                        "usage: dana test [--oracle] [--oracle-steps N] [--policy FILE] [--schema-lock FILE] [--filter SUBSTR] [--json] [--junit] [PATH...]"
                     );
                     return 0;
                 }
@@ -646,6 +892,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut sm = SourceMap::new();
     let mut total = 0usize;
     let mut failed = 0usize;
+    let mut records: Vec<(String, String, bool, Option<String>)> = Vec::new();
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         fuel: oracle_steps.unwrap_or(def_cfg.fuel),
@@ -654,39 +901,75 @@ fn cmd_test(args: &[String]) -> i32 {
     let vm_cfg = VmConfig::default();
 
     for path in files {
+        let p_str = path.display().to_string();
         let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
             Ok(p) => p,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
-                return 1;
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<policy>".to_string(), false, Some(msg)));
+                continue;
+            }
+        };
+        let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
+            Ok(l) => l,
+            Err(d) => {
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<schema.lock>".to_string(), false, Some(msg)));
+                continue;
             }
         };
         let resolved = match resolve_path(&path, policy, &mut sm) {
             Ok(r) => r,
             Err(ds) => {
-                for d in &ds {
-                    eprint!("{}", render_diagnostic(d, &sm));
+                let msg: String = ds.iter().map(|d| render_diagnostic(d, &sm)).collect();
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
                 }
-                return 1;
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<resolve>".to_string(), false, Some(msg)));
+                continue;
             }
         };
-        let checked = match check_resolved(&resolved, &sm) {
+        let checked = match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
             Ok(c) => c,
             Err(ds) => {
-                for d in &ds {
-                    eprint!("{}", render_diagnostic(d, &sm));
+                let msg: String = ds.iter().map(|d| render_diagnostic(d, &sm)).collect();
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
                 }
-                return 1;
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<check>".to_string(), false, Some(msg)));
+                continue;
             }
         };
-        for w in &checked.warnings {
-            eprint!("{}", render_diagnostic(w, &sm));
+        if !json_out && !junit_out {
+            for w in &checked.warnings {
+                eprint!("{}", render_diagnostic(w, &sm));
+            }
         }
         let lowered = match lower_program(checked) {
             Ok(l) => l,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
-                return 1;
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<lower>".to_string(), false, Some(msg)));
+                continue;
             }
         };
         let outcomes = if use_oracle {
@@ -697,26 +980,87 @@ fn cmd_test(args: &[String]) -> i32 {
         for o in outcomes {
             total += 1;
             if o.passed {
-                println!("ok   {} :: {}", path.display(), o.name);
+                if !json_out && !junit_out {
+                    println!("ok   {} :: {}", path.display(), o.name);
+                }
+                records.push((p_str.clone(), o.name, true, None));
             } else {
                 failed += 1;
-                eprintln!(
-                    "FAIL {} :: {}: {}",
-                    path.display(),
-                    o.name,
-                    o.message.as_deref().unwrap_or("failed")
-                );
+                if !json_out && !junit_out {
+                    eprintln!(
+                        "FAIL {} :: {}: {}",
+                        path.display(),
+                        o.name,
+                        o.message.as_deref().unwrap_or("failed")
+                    );
+                }
+                records.push((p_str.clone(), o.name, false, o.message));
             }
         }
     }
 
-    println!(
-        "\ntest result: {}. {} passed; {} failed",
-        if failed == 0 { "ok" } else { "FAILED" },
-        total - failed,
-        failed
-    );
+    if json_out {
+        let cases: Vec<JsonValue> = records
+            .iter()
+            .map(|(file, name, passed, msg)| {
+                let mut fields = vec![
+                    ("file".to_string(), JsonValue::Str(file.clone())),
+                    ("name".to_string(), JsonValue::Str(name.clone())),
+                    ("passed".to_string(), JsonValue::Bool(*passed)),
+                ];
+                if let Some(m) = msg {
+                    fields.push(("message".to_string(), JsonValue::Str(m.clone())));
+                }
+                JsonValue::Object(fields)
+            })
+            .collect();
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(failed == 0)),
+                ("total".to_string(), JsonValue::Number(total.to_string())),
+                (
+                    "passed".to_string(),
+                    JsonValue::Number((total - failed).to_string())
+                ),
+                ("failed".to_string(), JsonValue::Number(failed.to_string())),
+                ("tests".to_string(), JsonValue::Array(cases)),
+            ]))
+        );
+    } else if junit_out {
+        println!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"dana\" tests=\"{total}\" failures=\"{failed}\">"
+        );
+        for (file, name, passed, msg) in &records {
+            let cf = xml_attr_esc(file);
+            let cn = xml_attr_esc(name);
+            if *passed {
+                println!("  <testcase classname=\"{cf}\" name=\"{cn}\" />");
+            } else {
+                let m = xml_attr_esc(msg.as_deref().unwrap_or("failed"));
+                println!(
+                    "  <testcase classname=\"{cf}\" name=\"{cn}\"><failure message=\"{m}\" /></testcase>"
+                );
+            }
+        }
+        println!("</testsuite>");
+    } else {
+        println!(
+            "\ntest result: {}. {} passed; {} failed",
+            if failed == 0 { "ok" } else { "FAILED" },
+            total - failed,
+            failed
+        );
+    }
     if failed == 0 { 0 } else { 1 }
+}
+
+fn xml_attr_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
@@ -724,10 +1068,14 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut use_oracle = false;
     let mut oracle_steps: Option<usize> = None;
     let mut policy_path: Option<PathBuf> = None;
+    let mut attest = false;
+    let mut attest_key_path: Option<PathBuf> = None;
+    let mut memory_limit_bytes: Option<usize> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut db_bindings: HashMap<String, String> = HashMap::new();
     let mut local_http_bindings: HashMap<String, String> = HashMap::new();
     let mut local_socket_bindings: HashMap<String, String> = HashMap::new();
+    let mut secret_bindings: HashMap<String, String> = HashMap::new();
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut allow_export = TagSet::empty();
     let mut emit_core = false;
@@ -785,6 +1133,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--secret-file=") {
+            match read_secret_file_binding(val) {
+                Ok((name, secret)) => {
+                    secret_bindings.insert(name, secret);
+                }
+                Err(e) => {
+                    eprintln!("{cmd_name}: {e}");
+                    return 2;
+                }
+            }
         } else if let Some(val) = arg.strip_prefix("--attach=") {
             match crate::db::parse_attach_spec(val) {
                 Ok(spec) => sqlite_attachments.push(spec),
@@ -793,6 +1151,17 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--memory-limit=") {
+            match crate::vm::spill::parse_memory_limit(val) {
+                Ok(n) => memory_limit_bytes = Some(n),
+                Err(e) => {
+                    eprintln!("{cmd_name}: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--attest-key=") {
+            attest = true;
+            attest_key_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--allow-export=") {
             match parse_comma_tags(val) {
                 Ok(tags) => allow_export = allow_export.union(&tags),
@@ -914,6 +1283,48 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                         }
                     }
                 }
+                "--secret-file" => {
+                    i += 1;
+                    let Some(raw) = args.get(i) else {
+                        eprintln!("{cmd_name}: `--secret-file` requires `Name=PATH`");
+                        return 2;
+                    };
+                    match read_secret_file_binding(raw) {
+                        Ok((name, secret)) => {
+                            secret_bindings.insert(name, secret);
+                        }
+                        Err(e) => {
+                            eprintln!("{cmd_name}: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--memory-limit" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!(
+                            "{cmd_name}: `--memory-limit` requires a byte size (e.g. `512MB`)"
+                        );
+                        return 2;
+                    };
+                    match crate::vm::spill::parse_memory_limit(v) {
+                        Ok(n) => memory_limit_bytes = Some(n),
+                        Err(e) => {
+                            eprintln!("{cmd_name}: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--attest" => attest = true,
+                "--attest-key" => {
+                    i += 1;
+                    let Some(p) = args.get(i) else {
+                        eprintln!("{cmd_name}: `--attest-key` requires a key file path");
+                        return 2;
+                    };
+                    attest = true;
+                    attest_key_path = Some(PathBuf::from(p));
+                }
                 "--allow-export" => {
                     i += 1;
                     let Some(ts) = args.get(i) else {
@@ -931,11 +1342,11 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 "--help" | "-h" if script_path.is_none() => {
                     if dry_run {
                         println!(
-                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
                         );
                     } else {
                         println!(
-                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]"
                         );
                     }
                     return 0;
@@ -975,6 +1386,18 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         Ok(p) => p,
         Err(d) => return emit_diag_err(&[d], &sm),
     };
+    let require_attest = policy.as_ref().is_some_and(|p| p.require_attestation);
+    if require_attest && !dry_run && !attest {
+        let diag = Diagnostic::error(
+            DiagCode::PolicyError,
+            "`dana.policy` sets `require attestation`: pass `--attest` (and optional `--attest-key FILE`) to `dana run`",
+        );
+        return emit_diag_err(&[diag], &sm);
+    }
+    let policy_min_k = policy
+        .as_ref()
+        .and_then(|p| p.min_group_size.to_i64())
+        .and_then(|v| usize::try_from(v).ok());
     let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
         Ok(l) => l,
         Err(d) => return emit_diag_err(&[d], &sm),
@@ -1012,6 +1435,13 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         }
     }
 
+    let attest_sink = if attest && !dry_run {
+        Some(std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<PathBuf>::new(),
+        )))
+    } else {
+        None
+    };
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         args: prog_args,
@@ -1019,19 +1449,85 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         work_dir: None,
         live_io: true,
         fuel: oracle_steps.unwrap_or(def_cfg.fuel),
+        secret_bindings,
         db_bindings,
         local_http_bindings,
         local_socket_bindings,
         sqlite_attachments,
         schema_lock,
         dry_run,
+        attest_sink: attest_sink.clone(),
         ..def_cfg
     };
+    if let Err(message) = validate_required_entry_secrets(&lowered.exec, &cfg) {
+        if json_out {
+            let res = RunResult::Failed {
+                message,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            return emit_run_result_json(&res);
+        }
+        eprintln!("{cmd_name}: {message}");
+        return 1;
+    }
     let res = if use_oracle {
         run_exec_program(&lowered.exec, &cfg)
     } else {
-        run_exec_program_vm(&lowered.exec, &cfg, &VmConfig::default())
+        let vm_cfg = VmConfig {
+            memory_limit_bytes,
+            ..VmConfig::default()
+        };
+        run_exec_program_vm(&lowered.exec, &cfg, &vm_cfg)
     };
+    if let (Some(sink), RunResult::Ok { exit_code: 0, .. }) = (&attest_sink, &res) {
+        let written: Vec<PathBuf> = sink.lock().map(|g| g.clone()).unwrap_or_default();
+        if !written.is_empty() {
+            let keypair = match load_or_generate_keypair(attest_key_path.as_deref()) {
+                Ok(kp) => kp,
+                Err(e) => {
+                    eprintln!("{cmd_name} --attest: {e}");
+                    return 1;
+                }
+            };
+            let formal_tier = if lowered.verified_core.is_some() {
+                "core-v0.1-lean-verified"
+            } else {
+                "surface-checked"
+            };
+            let src_hash = sha256_file_hex(&path);
+            let pol_hash = policy_path.as_deref().and_then(sha256_file_hex);
+            let lock_hash = lock_path.as_deref().and_then(sha256_file_hex);
+            let vendor_hash = path
+                .parent()
+                .map(|d| d.join("vendor/vendor.lock"))
+                .as_deref()
+                .and_then(sha256_file_hex);
+            for artifact in written {
+                let payload = AttestationPayload {
+                    schema_version: "dana.attestation.v1".to_string(),
+                    artifact_path: artifact.display().to_string(),
+                    artifact_sha256: String::new(),
+                    source_sha256: src_hash.clone(),
+                    vendor_lock_sha256: vendor_hash.clone(),
+                    schema_lock_sha256: lock_hash.clone(),
+                    policy_sha256: pol_hash.clone(),
+                    formal_tier: formal_tier.to_string(),
+                    min_group_size: policy_min_k,
+                    suppressed_rows: 0,
+                    inputs: Vec::new(),
+                    created_at_unix: unix_timestamp_now(),
+                };
+                if let Err(e) = attest_artifact_file(&artifact, payload, &keypair) {
+                    eprintln!(
+                        "{cmd_name} --attest: failed to attest `{}`: {e}",
+                        artifact.display()
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
     if json_out {
         return emit_run_result_json(&res);
     }
@@ -1166,9 +1662,11 @@ fn parse_schema_list(raw: &str) -> Result<Vec<String>, String> {
 
 fn cmd_schema_sync(args: &[String]) -> i32 {
     let mut db_specs: Vec<(String, String)> = Vec::new();
+    let mut modb_specs: Vec<(String, String)> = Vec::new();
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut schemas: Vec<String> = Vec::new();
     let mut out_path = PathBuf::from("schema.lock");
+    let mut json_out = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -1181,6 +1679,12 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--modb=") {
+            let (name, url) = match val.split_once('=') {
+                Some((n, u)) if !n.contains("://") => (n.to_string(), u.to_string()),
+                _ => ("MoDB".to_string(), val.to_string()),
+            };
+            modb_specs.push((name, url));
         } else if let Some(val) = arg.strip_prefix("--attach=") {
             match parse_attach_spec(val) {
                 Ok(spec) => sqlite_attachments.push(spec),
@@ -1265,9 +1769,22 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
                     };
                     out_path = PathBuf::from(p);
                 }
+                "--modb" => {
+                    i += 1;
+                    let Some(val) = args.get(i) else {
+                        eprintln!("dana schema-sync: `--modb` requires `[Name=]URL`");
+                        return 2;
+                    };
+                    let (name, url) = match val.split_once('=') {
+                        Some((n, u)) if !n.contains("://") => (n.to_string(), u.to_string()),
+                        _ => ("MoDB".to_string(), val.clone()),
+                    };
+                    modb_specs.push((name, url));
+                }
+                "--json" => json_out = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]"
+                        "usage: dana schema-sync --db Name=URI [--modb [Name=]URL]... [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock] [--json]"
                     );
                     return 0;
                 }
@@ -1284,8 +1801,8 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         i += 1;
     }
 
-    if db_specs.is_empty() {
-        eprintln!("dana schema-sync: provide at least one `--db Name=URI`");
+    if db_specs.is_empty() && modb_specs.is_empty() {
+        eprintln!("dana schema-sync: provide at least one `--db Name=URI` or `--modb [Name=]URL`");
         return 2;
     }
 
@@ -1346,7 +1863,23 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         };
         let (merged, report) = merge_schema_lock(&lock, &fresh);
         lock = merged;
-        print!("{report}");
+        if !json_out {
+            print!("{report}");
+        }
+    }
+    for (db_name, url) in &modb_specs {
+        let fresh = match crate::lineage::fetch_modb_locked_db(db_name, url) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("dana schema-sync --modb: {e}");
+                return 1;
+            }
+        };
+        let (merged, report) = merge_schema_lock(&lock, &fresh);
+        lock = merged;
+        if !json_out {
+            print!("{report}");
+        }
     }
 
     if let Some(parent) = out_path.parent()
@@ -1367,7 +1900,24 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         );
         return 1;
     }
-    println!("wrote {}", out_path.display());
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(true)),
+                (
+                    "out".to_string(),
+                    JsonValue::Str(out_path.display().to_string())
+                ),
+                (
+                    "db_count".to_string(),
+                    JsonValue::Number(lock.dbs.len().to_string())
+                ),
+            ]))
+        );
+    } else {
+        println!("wrote {}", out_path.display());
+    }
     0
 }
 
@@ -1739,6 +2289,7 @@ fn cmd_explain(args: &[String]) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut explicit_dialect: Option<SqlDialect> = None;
+    let mut json_out = false;
     let mut script_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1757,6 +2308,7 @@ fn cmd_explain(args: &[String]) -> i32 {
             }
         } else {
             match arg {
+                "--json" => json_out = true,
                 "--policy" => {
                     i += 1;
                     let Some(p) = args.get(i) else {
@@ -1789,7 +2341,7 @@ fn cmd_explain(args: &[String]) -> i32 {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>"
+                        "usage: dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] [--json] <FILE>"
                     );
                     return 0;
                 }
@@ -1814,22 +2366,34 @@ fn cmd_explain(args: &[String]) -> i32 {
     let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
         Ok(p) => p,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
     let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
         Ok(l) => l,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
     let resolved = match resolve_path(&path, policy, &mut sm) {
         Ok(r) => r,
         Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&ds, &sm));
+            } else {
+                for d in &ds {
+                    eprint!("{}", render_diagnostic(d, &sm));
+                }
             }
             return 1;
         }
@@ -1837,8 +2401,12 @@ fn cmd_explain(args: &[String]) -> i32 {
     let checked = match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
         Ok(c) => c,
         Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&ds, &sm));
+            } else {
+                for d in &ds {
+                    eprint!("{}", render_diagnostic(d, &sm));
+                }
             }
             return 1;
         }
@@ -1846,34 +2414,61 @@ fn cmd_explain(args: &[String]) -> i32 {
     let lowered = match lower_program(checked) {
         Ok(l) => l,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
 
     let report =
         render_explain_report(&lowered.exec, explicit_dialect, schema_lock.as_ref(), &path);
-    print!("{report}");
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(true)),
+                (
+                    "file".to_string(),
+                    JsonValue::Str(path.display().to_string())
+                ),
+                ("explain".to_string(), JsonValue::Str(report)),
+            ]))
+        );
+    } else {
+        print!("{report}");
+    }
     0
 }
 
 fn cmd_vendor(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "dana vendor: expected subcommand `pin` or `verify` (`dana vendor pin|verify [--dir PATH]`)"
+            "dana vendor: expected subcommand `pin`, `verify`, `add`, `update`, `list`, `audit`, or `status`"
         );
         return 2;
     };
     if matches!(sub, "--help" | "-h" | "help") {
-        println!("usage: dana vendor pin|verify [--dir PATH]");
+        println!(
+            "usage: dana vendor pin|verify|add|update|list|audit|status [--dir PATH] [--json] [SRC_FILE]"
+        );
         return 0;
     }
-    if !matches!(sub, "pin" | "verify") {
-        eprintln!("dana vendor: unknown subcommand `{sub}` (expected `pin` or `verify`)");
+    if !matches!(
+        sub,
+        "pin" | "verify" | "add" | "update" | "list" | "audit" | "status"
+    ) {
+        eprintln!(
+            "dana vendor: unknown subcommand `{sub}` (expected `pin`, `verify`, `add`, `update`, `list`, `audit`, or `status`)"
+        );
         return 2;
     }
 
     let mut vendor_dir = PathBuf::from("vendor");
+    let mut json_out = false;
+    let mut src_file: Option<PathBuf> = None;
     let mut i = 1usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1886,9 +2481,13 @@ fn cmd_vendor(args: &[String]) -> i32 {
                 return 2;
             };
             vendor_dir = PathBuf::from(p);
+        } else if arg == "--json" {
+            json_out = true;
         } else if arg.starts_with('-') {
             eprintln!("dana vendor {sub}: unknown flag `{arg}`");
             return 2;
+        } else if sub == "add" && src_file.is_none() {
+            src_file = Some(PathBuf::from(arg));
         } else {
             eprintln!("dana vendor {sub}: unexpected argument `{arg}`");
             return 2;
@@ -1897,48 +2496,201 @@ fn cmd_vendor(args: &[String]) -> i32 {
     }
 
     match sub {
-        "pin" => match pin_vendor_dir(&vendor_dir) {
-            Ok((lock, paths)) => {
-                for entry in &lock.entries {
-                    let expected = expected_vendor_module_rel_path(&entry.module);
-                    if entry.path != expected {
-                        eprintln!(
-                            "warning: vendored module `{}` is at `{}`, but `use {}` expects `{expected}`",
-                            entry.module, entry.path, entry.module
+        "add" => {
+            let Some(src) = src_file else {
+                eprintln!("dana vendor add: missing `.dana` source file path");
+                return 2;
+            };
+            let Some(fname) = src.file_name() else {
+                eprintln!("dana vendor add: invalid source path `{}`", src.display());
+                return 2;
+            };
+            if let Err(e) = fs::create_dir_all(&vendor_dir) {
+                eprintln!(
+                    "dana vendor add: cannot create `{}`: {e}",
+                    vendor_dir.display()
+                );
+                return 1;
+            }
+            let dest = vendor_dir.join(fname);
+            if let Err(e) = fs::copy(&src, &dest) {
+                eprintln!("dana vendor add: cannot copy `{}`: {e}", src.display());
+                return 1;
+            }
+            match pin_vendor_dir(&vendor_dir) {
+                Ok((lock, paths)) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            to_json_compact(&JsonValue::Object(vec![
+                                ("ok".to_string(), JsonValue::Bool(true)),
+                                (
+                                    "added".to_string(),
+                                    JsonValue::Str(dest.display().to_string())
+                                ),
+                                (
+                                    "pinned_count".to_string(),
+                                    JsonValue::Number(lock.entries.len().to_string())
+                                ),
+                            ]))
+                        );
+                    } else {
+                        println!(
+                            "added {} and pinned {} module(s)",
+                            dest.display(),
+                            paths.len()
                         );
                     }
+                    0
                 }
-                for p in &paths {
-                    println!("pinned {p}");
+                Err(msg) => {
+                    eprintln!("dana vendor add: {msg}");
+                    1
                 }
-                println!(
-                    "wrote {} ({} module(s))",
-                    vendor_dir.join("vendor.lock").display(),
-                    lock.entries.len()
-                );
+            }
+        }
+        "pin" | "update" => match pin_vendor_dir(&vendor_dir) {
+            Ok((lock, paths)) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(true)),
+                            ("action".to_string(), JsonValue::Str(sub.to_string())),
+                            (
+                                "lock_file".to_string(),
+                                JsonValue::Str(
+                                    vendor_dir.join("vendor.lock").display().to_string()
+                                )
+                            ),
+                            (
+                                "modules".to_string(),
+                                JsonValue::Array(paths.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    for entry in &lock.entries {
+                        let expected = expected_vendor_module_rel_path(&entry.module);
+                        if entry.path != expected {
+                            eprintln!(
+                                "warning: vendored module `{}` is at `{}`, but `use {}` expects `{expected}`",
+                                entry.module, entry.path, entry.module
+                            );
+                        }
+                    }
+                    for p in &paths {
+                        println!("pinned {p}");
+                    }
+                    println!(
+                        "wrote {} ({} module(s))",
+                        vendor_dir.join("vendor.lock").display(),
+                        lock.entries.len()
+                    );
+                }
                 0
             }
             Err(msg) => {
-                eprintln!("dana vendor pin: {msg}");
-                1
-            }
-        },
-        "verify" => match verify_vendor_dir(&vendor_dir) {
-            Ok(paths) => {
-                println!(
-                    "ok: verified {} vendored module(s) in {}",
-                    paths.len(),
-                    vendor_dir.join("vendor.lock").display()
-                );
-                0
-            }
-            Err(errs) => {
-                for err in errs {
-                    eprintln!("dana vendor verify: {err}");
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(false)),
+                            ("error".to_string(), JsonValue::Str(msg)),
+                        ]))
+                    );
+                } else {
+                    eprintln!("dana vendor {sub}: {msg}");
                 }
                 1
             }
         },
+        "verify" | "audit" | "status" => match verify_vendor_dir(&vendor_dir) {
+            Ok(paths) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(true)),
+                            ("action".to_string(), JsonValue::Str(sub.to_string())),
+                            (
+                                "verified_count".to_string(),
+                                JsonValue::Number(paths.len().to_string())
+                            ),
+                            (
+                                "modules".to_string(),
+                                JsonValue::Array(paths.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    println!(
+                        "ok: verified {} vendored module(s) in {}",
+                        paths.len(),
+                        vendor_dir.join("vendor.lock").display()
+                    );
+                }
+                0
+            }
+            Err(errs) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(false)),
+                            (
+                                "errors".to_string(),
+                                JsonValue::Array(errs.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    for err in errs {
+                        eprintln!("dana vendor {sub}: {err}");
+                    }
+                }
+                1
+            }
+        },
+        "list" => {
+            let mut mods = Vec::new();
+            if vendor_dir.is_dir() {
+                let _ = collect_dana_files_rec(&vendor_dir, &mut mods);
+                mods.sort();
+            }
+            let rels: Vec<String> = mods
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&vendor_dir)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        (
+                            "dir".to_string(),
+                            JsonValue::Str(vendor_dir.display().to_string())
+                        ),
+                        (
+                            "modules".to_string(),
+                            JsonValue::Array(rels.into_iter().map(JsonValue::Str).collect())
+                        ),
+                    ]))
+                );
+            } else if rels.is_empty() {
+                println!("(no vendored modules in {})", vendor_dir.display());
+            } else {
+                for r in rels {
+                    println!("{r}");
+                }
+            }
+            0
+        }
         _ => 2,
     }
 }
@@ -2329,10 +3081,50 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     let mut schema_name: Option<String> = None;
     let mut sample_rows: usize = 10_000;
     let mut format_override: Option<CliInferFormat> = None;
+    let mut sheet: Option<String> = None;
+    let mut include_hints = false;
+    let mut json_out = false;
     let mut i = 0;
 
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--name=") {
+            schema_name = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--sample-rows=") {
+            match v.parse::<usize>() {
+                Ok(n) if n > 0 => sample_rows = n,
+                _ => {
+                    eprintln!("dana infer-schema: invalid `--sample-rows` `{v}`");
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--format=") {
+            format_override = match v.to_ascii_lowercase().as_str() {
+                "csv" => Some(CliInferFormat::Text(InferFormat::Csv)),
+                "tsv" => Some(CliInferFormat::Text(InferFormat::Tsv)),
+                "jsonl" | "ndjson" => Some(CliInferFormat::Text(InferFormat::Jsonl)),
+                "parquet" => Some(CliInferFormat::Parquet),
+                "xlsx" => Some(CliInferFormat::Xlsx),
+                other => {
+                    eprintln!("dana infer-schema: unsupported format `{other}`");
+                    return 2;
+                }
+            };
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--sheet=") {
+            sheet = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        match arg {
             "--name" => {
                 i += 1;
                 let Some(n) = args.get(i) else {
@@ -2355,6 +3147,16 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--sheet" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("dana infer-schema: `--sheet` requires a worksheet name");
+                    return 2;
+                };
+                sheet = Some(v.clone());
+            }
+            "--hints" => include_hints = true,
+            "--json" => json_out = true,
             "--format" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -2377,7 +3179,7 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: dana infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx]"
+                    "usage: dana infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx] [--sheet NAME] [--hints]"
                 );
                 return 0;
             }
@@ -2413,21 +3215,76 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     let lower_inner = strip_compression_ext(&path.to_string_lossy()).to_ascii_lowercase();
     let res = match format_override {
         Some(CliInferFormat::Parquet) => infer_parquet_schema_from_file(&path, &name),
-        Some(CliInferFormat::Xlsx) => infer_xlsx_schema_from_file(&path, None, &name),
+        Some(CliInferFormat::Xlsx) => infer_xlsx_schema_from_file(&path, sheet.as_deref(), &name),
         Some(CliInferFormat::Text(fmt)) => {
             infer_schema_from_file(&path, &name, Some(fmt), sample_rows)
         }
         None if lower_inner.ends_with(".parquet") => infer_parquet_schema_from_file(&path, &name),
-        None if lower_inner.ends_with(".xlsx") => infer_xlsx_schema_from_file(&path, None, &name),
+        None if lower_inner.ends_with(".xlsx") => {
+            infer_xlsx_schema_from_file(&path, sheet.as_deref(), &name)
+        }
         None => infer_schema_from_file(&path, &name, None, sample_rows),
     };
     match res {
         Ok(schema) => {
-            print!("{}", schema.render_dana());
+            if json_out {
+                let cols: Vec<JsonValue> = schema
+                    .cols
+                    .iter()
+                    .map(|c| {
+                        JsonValue::Object(vec![
+                            ("name".to_string(), JsonValue::Str(c.name.clone())),
+                            (
+                                "type".to_string(),
+                                JsonValue::Str(c.ty.dana_name().to_string()),
+                            ),
+                            ("nullable".to_string(), JsonValue::Bool(c.nullable)),
+                            (
+                                "non_null_count".to_string(),
+                                JsonValue::Number(c.non_null_count.to_string()),
+                            ),
+                            (
+                                "tags".to_string(),
+                                JsonValue::Array(
+                                    c.tags.iter().cloned().map(JsonValue::Str).collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("name".to_string(), JsonValue::Str(schema.name.clone())),
+                        (
+                            "rows_sampled".to_string(),
+                            JsonValue::Number(schema.rows_sampled.to_string()),
+                        ),
+                        ("columns".to_string(), JsonValue::Array(cols)),
+                        (
+                            "dana_schema".to_string(),
+                            JsonValue::Str(schema.render_dana_with_hints(include_hints)),
+                        ),
+                    ]))
+                );
+            } else {
+                print!("{}", schema.render_dana_with_hints(include_hints));
+            }
             0
         }
         Err(msg) => {
-            eprintln!("dana infer-schema: {msg}");
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(false)),
+                        ("error".to_string(), JsonValue::Str(msg)),
+                    ]))
+                );
+            } else {
+                eprintln!("dana infer-schema: {msg}");
+            }
             1
         }
     }
@@ -2634,6 +3491,56 @@ fn cmd_fake(args: &[String]) -> i32 {
     }
 }
 
+fn read_secret_file_binding(raw: &str) -> Result<(String, String), String> {
+    let (name, path) = parse_named_kv_binding(
+        raw,
+        "--secret-file",
+        "Name=PATH",
+        "both secret name and file path must be non-empty",
+    )?;
+    let mut secret = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read `--secret-file` for `{name}`: {e}"))?;
+    while secret.ends_with('\n') || secret.ends_with('\r') {
+        secret.pop();
+    }
+    Ok((name, secret))
+}
+
+fn validate_required_entry_secrets(
+    prog: &crate::runtime::ExecProgram,
+    cfg: &RunConfig,
+) -> Result<(), String> {
+    let Some(entry_name) = &prog.entry else {
+        return Ok(());
+    };
+    let Some(entry_fn) = prog.find_fun(entry_name) else {
+        return Ok(());
+    };
+    for (_, plty) in &entry_fn.params {
+        let Ty::Secret(name) = &plty.ty else {
+            continue;
+        };
+        let value = cfg
+            .secret_bindings
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name.to_ascii_uppercase()).ok());
+        match value {
+            None => {
+                return Err(format!(
+                    "missing required Secret(\"{name}\"): set environment variable `{}` or pass `--secret-file {name}=PATH`",
+                    name.to_ascii_uppercase()
+                ));
+            }
+            Some(v) if v.is_empty() => {
+                return Err(format!("Secret(\"{name}\") must not be empty"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_db_binding(raw: &str) -> Result<(String, String), String> {
     parse_named_kv_binding(
         raw,
@@ -2734,30 +3641,659 @@ fn load_schema_lock_for(
     })
 }
 
-/// Load explicit `--policy` file, or auto-discover a sibling `dana.policy` beside `script_path`.
+/// Load explicit `--policy` file, or auto-discover `dana.policy` beside `script_path` or in an ancestor.
 fn load_policy_for(
     script_path: &Path,
     explicit: Option<&Path>,
     sm: &mut SourceMap,
 ) -> Result<Option<Policy>, Diagnostic> {
-    let chosen = match explicit {
-        Some(p) => Some(p.to_path_buf()),
-        None => script_path
-            .parent()
-            .map(|dir| dir.join("dana.policy"))
-            .filter(|p| p.is_file()),
+    let start_dir = match script_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let Some(p) = chosen else {
-        return Ok(None);
+    load_policy_from_dir_or_ancestors(&start_dir, explicit, sm)
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let mut artifact: Option<PathBuf> = None;
+    let mut pubkey_spec: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--pubkey=") {
+            pubkey_spec = Some(v.to_string());
+        } else {
+            match arg {
+                "--pubkey" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana verify: `--pubkey` requires a hex public key or file path");
+                        return 2;
+                    };
+                    pubkey_spec = Some(v.clone());
+                }
+                "--json" => json_out = true,
+                "--help" | "-h" => {
+                    println!("usage: dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]");
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana verify: unknown flag `{flag}`");
+                    return 2;
+                }
+                p if artifact.is_none() => artifact = Some(PathBuf::from(p)),
+                other => {
+                    eprintln!("dana verify: unexpected argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = artifact else {
+        eprintln!("dana verify: missing artifact path");
+        return 2;
     };
-    let src = fs::read_to_string(&p).map_err(|e| {
-        Diagnostic::error(
-            DiagCode::IoError,
-            format!("cannot read policy `{}`: {e}", p.display()),
-        )
-    })?;
-    let fid = sm.add_file(p.display().to_string(), src.clone());
-    parse_policy(fid, &src).map(Some)
+
+    let expected_pubkey = match pubkey_spec {
+        Some(raw) => {
+            let p = Path::new(&raw);
+            if p.is_file() {
+                match fs::read_to_string(p) {
+                    Ok(s) => Some(s.trim().to_string()),
+                    Err(e) => {
+                        eprintln!("dana verify: cannot read pubkey `{}`: {e}", p.display());
+                        return 2;
+                    }
+                }
+            } else {
+                Some(raw)
+            }
+        }
+        None => None,
+    };
+
+    match verify_artifact(&path, expected_pubkey.as_deref()) {
+        Ok(rep) => {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("artifact".to_string(), JsonValue::Str(rep.artifact_path)),
+                        (
+                            "source".to_string(),
+                            JsonValue::Str(rep.source_kind.to_string())
+                        ),
+                        ("public_key".to_string(), JsonValue::Str(rep.public_key_hex)),
+                        (
+                            "artifact_sha256".to_string(),
+                            JsonValue::Str(rep.artifact_sha256)
+                        ),
+                        ("formal_tier".to_string(), JsonValue::Str(rep.formal_tier)),
+                    ]))
+                );
+            } else {
+                println!(
+                    "VERIFIED {} (source={}, tier={}, pubkey={}, sha256={})",
+                    rep.artifact_path,
+                    rep.source_kind,
+                    rep.formal_tier,
+                    rep.public_key_hex,
+                    rep.artifact_sha256
+                );
+            }
+            0
+        }
+        Err(msg) => {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(false)),
+                        ("error".to_string(), JsonValue::Str(msg)),
+                    ]))
+                );
+            } else {
+                eprintln!("dana verify: FAILED: {msg}");
+            }
+            1
+        }
+    }
+}
+
+fn cmd_lsp(args: &[String]) -> i32 {
+    let mut work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--work-dir=") {
+            work_dir = PathBuf::from(v);
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(v));
+        } else {
+            match arg {
+                "--work-dir" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--work-dir` requires a directory");
+                        return 2;
+                    };
+                    work_dir = PathBuf::from(v);
+                }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--policy` requires a file");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lsp: `--schema-lock` requires a file");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(v));
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana lsp [--work-dir DIR] [--policy FILE] [--schema-lock FILE]"
+                    );
+                    return 0;
+                }
+                other => {
+                    eprintln!("dana lsp: unknown argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    let policy = load_policy_for_dir(&work_dir, policy_path.as_deref())
+        .ok()
+        .flatten();
+    let schema_lock = load_schema_lock_for(&work_dir.join("main.dana"), lock_path.as_deref())
+        .ok()
+        .flatten();
+    let cfg = crate::lsp::LspConfig {
+        work_dir,
+        policy,
+        schema_lock,
+    };
+    if let Err(e) = crate::lsp::run_lsp_stdio(cfg) {
+        eprintln!("dana lsp: {e}");
+        return 1;
+    }
+    0
+}
+
+fn cmd_lineage(args: &[String]) -> i32 {
+    let mut fmt = crate::lineage::LineageFormat::Mermaid;
+    let mut out_path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--format=") {
+            match crate::lineage::LineageFormat::parse(v) {
+                Ok(f) => fmt = f,
+                Err(e) => {
+                    eprintln!("dana lineage: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else {
+            match arg {
+                "--format" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!(
+                            "dana lineage: `--format` requires mermaid|html|json|openlineage"
+                        );
+                        return 2;
+                    };
+                    match crate::lineage::LineageFormat::parse(v) {
+                        Ok(f) => fmt = f,
+                        Err(e) => {
+                            eprintln!("dana lineage: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--out" | "-o" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana lineage: `--out` requires a file path");
+                        return 2;
+                    };
+                    out_path = Some(PathBuf::from(v));
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana lineage [--format mermaid|html|json|openlineage] [--out FILE] [PATH...]"
+                    );
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana lineage: unknown flag `{flag}`");
+                    return 2;
+                }
+                p => paths.push(PathBuf::from(p)),
+            }
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let files = match expand_dana_paths(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dana lineage: {e}");
+            return 2;
+        }
+    };
+    let index = match crate::lineage::build_codebase_index(&files) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("dana lineage: {e}");
+            return 1;
+        }
+    };
+    let rendered = crate::lineage::render_lineage(&index, fmt);
+    if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, rendered) {
+            eprintln!("dana lineage: cannot write `{}`: {e}", p.display());
+            return 1;
+        }
+    } else {
+        print!("{rendered}");
+    }
+    0
+}
+
+fn cmd_index(args: &[String]) -> i32 {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for a in args {
+        if matches!(a.as_str(), "--help" | "-h") {
+            println!("usage: dana index [--json] [PATH...]");
+            return 0;
+        } else if a == "--json" {
+            continue;
+        } else if a.starts_with('-') {
+            eprintln!("dana index: unknown flag `{a}`");
+            return 2;
+        } else {
+            paths.push(PathBuf::from(a));
+        }
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let files = match expand_dana_paths(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dana index: {e}");
+            return 2;
+        }
+    };
+    let index = match crate::lineage::build_codebase_index(&files) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("dana index: {e}");
+            return 1;
+        }
+    };
+    print!("{}", crate::lineage::render_index_json(&index));
+    0
+}
+
+fn cmd_replay(args: &[String]) -> i32 {
+    let mut quarantine_path: Option<PathBuf> = None;
+    let mut schema_file: Option<PathBuf> = None;
+    let mut schema_name: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut fixes: Vec<crate::formats::quarantine::ReplayFix> = Vec::new();
+    let mut json_out = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--schema-file=") {
+            schema_file = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema=") {
+            schema_name = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--fix=") {
+            match parse_replay_fix(v, false) {
+                Ok(f) => fixes.push(f),
+                Err(e) => {
+                    eprintln!("dana replay: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--fix-row=") {
+            match parse_replay_fix(v, true) {
+                Ok(f) => fixes.push(f),
+                Err(e) => {
+                    eprintln!("dana replay: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            match arg {
+                "--schema-file" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--schema-file` requires a `.dana` file");
+                        return 2;
+                    };
+                    schema_file = Some(PathBuf::from(v));
+                }
+                "--schema" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--schema` requires a schema name");
+                        return 2;
+                    };
+                    schema_name = Some(v.clone());
+                }
+                "--out" | "-o" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--out` requires a file path");
+                        return 2;
+                    };
+                    out_path = Some(PathBuf::from(v));
+                }
+                "--fix" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--fix` requires `col=val`");
+                        return 2;
+                    };
+                    match parse_replay_fix(v, false) {
+                        Ok(f) => fixes.push(f),
+                        Err(e) => {
+                            eprintln!("dana replay: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--fix-row" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--fix-row` requires `N:col=val`");
+                        return 2;
+                    };
+                    match parse_replay_fix(v, true) {
+                        Ok(f) => fixes.push(f),
+                        Err(e) => {
+                            eprintln!("dana replay: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--json" => json_out = true,
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana replay <QUARANTINE.jsonl> --schema-file <FILE.dana> --schema <Name> [--fix col=val]... [--fix-row N:col=val]... [--out PATH] [--json]"
+                    );
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana replay: unknown flag `{flag}`");
+                    return 2;
+                }
+                p if quarantine_path.is_none() => quarantine_path = Some(PathBuf::from(p)),
+                other => {
+                    eprintln!("dana replay: unexpected argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(q_path), Some(s_file), Some(s_name)) = (quarantine_path, schema_file, schema_name)
+    else {
+        eprintln!("dana replay: requires <QUARANTINE.jsonl>, `--schema-file`, and `--schema`");
+        return 2;
+    };
+
+    let mut sm = SourceMap::new();
+    let resolved = match resolve_path(&s_file, None, &mut sm) {
+        Ok(r) => r,
+        Err(ds) => {
+            for d in &ds {
+                eprint!("{}", render_diagnostic(d, &sm));
+            }
+            return 1;
+        }
+    };
+    let checked = match check_resolved_with_lock(&resolved, &sm, None) {
+        Ok(c) => c,
+        Err(ds) => {
+            for d in &ds {
+                eprint!("{}", render_diagnostic(d, &sm));
+            }
+            return 1;
+        }
+    };
+    let Some(cs) = checked.exec.schemas.iter().find(|s| s.decl.name == s_name) else {
+        eprintln!(
+            "dana replay: schema `{s_name}` not found in `{}`",
+            s_file.display()
+        );
+        return 1;
+    };
+    let records = match crate::formats::quarantine::read_quarantine_jsonl(&q_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dana replay: {e}");
+            return 1;
+        }
+    };
+    let outcome = crate::formats::quarantine::replay_quarantine_records(
+        &records,
+        &cs.decl.schema.cols,
+        &fixes,
+    );
+    if let Some(ref out_p) = out_path {
+        let csv = crate::formats::quarantine::render_healed_csv(&outcome.healed);
+        if let Err(e) = fs::write(out_p, csv) {
+            eprintln!("dana replay: cannot write `{}`: {e}", out_p.display());
+            return 1;
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                (
+                    "ok".to_string(),
+                    JsonValue::Bool(outcome.remaining.is_empty())
+                ),
+                (
+                    "healed_rows".to_string(),
+                    JsonValue::Number(outcome.healed.rows.len().to_string())
+                ),
+                (
+                    "remaining_bad_rows".to_string(),
+                    JsonValue::Number(outcome.remaining.len().to_string())
+                ),
+            ]))
+        );
+    } else {
+        println!(
+            "replayed {} quarantined row(s): {} healed, {} still invalid",
+            records.len(),
+            outcome.healed.rows.len(),
+            outcome.remaining.len()
+        );
+    }
+    if outcome.remaining.is_empty() { 0 } else { 1 }
+}
+
+fn parse_replay_fix(
+    raw: &str,
+    with_row: bool,
+) -> Result<crate::formats::quarantine::ReplayFix, String> {
+    if with_row {
+        let Some((row_s, kv)) = raw.split_once(':') else {
+            return Err(format!(
+                "invalid `--fix-row` `{raw}` (expected `N:col=val`)"
+            ));
+        };
+        let row_n = row_s
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid row number `{row_s}`"))?;
+        let Some((c, v)) = kv.split_once('=') else {
+            return Err(format!(
+                "invalid `--fix-row` `{raw}` (expected `N:col=val`)"
+            ));
+        };
+        Ok(crate::formats::quarantine::ReplayFix {
+            row_number: Some(row_n),
+            column: c.trim().trim_start_matches('.').to_string(),
+            value: v.to_string(),
+        })
+    } else {
+        let Some((c, v)) = raw.split_once('=') else {
+            return Err(format!("invalid `--fix` `{raw}` (expected `col=val`)"));
+        };
+        Ok(crate::formats::quarantine::ReplayFix {
+            row_number: None,
+            column: c.trim().trim_start_matches('.').to_string(),
+            value: v.to_string(),
+        })
+    }
+}
+
+fn cmd_mcp(args: &[String]) -> i32 {
+    let mut work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut db_bindings: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--work-dir=") {
+            work_dir = PathBuf::from(v);
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--db=") {
+            match parse_db_binding(v) {
+                Ok(pair) => db_bindings.push(pair),
+                Err(e) => {
+                    eprintln!("dana mcp: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            match arg {
+                "--work-dir" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--work-dir` requires a directory");
+                        return 2;
+                    };
+                    work_dir = PathBuf::from(v);
+                }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--policy` requires a file path");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--schema-lock` requires a file path");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(v));
+                }
+                "--db" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana mcp: `--db` requires `Name=URI`");
+                        return 2;
+                    };
+                    match parse_db_binding(v) {
+                        Ok(pair) => db_bindings.push(pair),
+                        Err(e) => {
+                            eprintln!("dana mcp: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]..."
+                    );
+                    return 0;
+                }
+                other => {
+                    eprintln!("dana mcp: unknown argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let policy = match load_policy_for_dir(&work_dir, policy_path.as_deref()) {
+        Ok(p) => p,
+        Err(d) => {
+            eprintln!("dana mcp: {}", d.message());
+            return 1;
+        }
+    };
+    let schema_lock = match load_schema_lock_for(&work_dir.join("."), lock_path.as_deref()) {
+        Ok(l) => l,
+        Err(d) => {
+            eprintln!("dana mcp: {}", d.message());
+            return 1;
+        }
+    };
+
+    if let Err(e) = run_mcp_stdio(McpConfig {
+        work_dir,
+        policy,
+        schema_lock,
+        db_bindings,
+    }) {
+        eprintln!("dana mcp: {e}");
+        return 1;
+    }
+    0
+}
+
+pub(crate) fn load_policy_for_dir(
+    start_dir: &Path,
+    explicit: Option<&Path>,
+) -> Result<Option<Policy>, Diagnostic> {
+    let mut sm = SourceMap::new();
+    load_policy_from_dir_or_ancestors(start_dir, explicit, &mut sm)
 }
 
 /// Load explicit `--policy` file, or auto-discover `dana.policy` in `start_dir` or an ancestor
@@ -2770,6 +4306,7 @@ fn load_policy_from_dir_or_ancestors(
     let chosen = match explicit {
         Some(p) => Some(p.to_path_buf()),
         None => {
+            let start_dir = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
             let mut found = None;
             for anc in start_dir.ancestors() {
                 let candidate = anc.join("dana.policy");
@@ -2801,15 +4338,8 @@ fn expand_dana_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for p in inputs {
         if p.is_dir() {
-            let entries =
-                fs::read_dir(p).map_err(|e| format!("cannot read dir `{}`: {e}", p.display()))?;
             let mut sub = Vec::new();
-            for entry in entries.flatten() {
-                let ep = entry.path();
-                if ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("dana") {
-                    sub.push(ep);
-                }
-            }
+            collect_dana_files_rec(p, &mut sub)?;
             sub.sort();
             out.extend(sub);
         } else {
@@ -2817,4 +4347,28 @@ fn expand_dana_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(out)
+}
+
+fn collect_dana_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("cannot read dir `{}`: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if ep.is_dir() {
+            if matches!(
+                name_s.as_ref(),
+                ".git" | "target" | "vendor" | "node_modules"
+            ) || name_s.starts_with('.')
+                || ep.join("dana.policy").is_file()
+            {
+                continue;
+            }
+            collect_dana_files_rec(&ep, out)?;
+        } else if ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("dana") {
+            out.push(ep);
+        }
+    }
+    Ok(())
 }

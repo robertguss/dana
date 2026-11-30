@@ -9,6 +9,9 @@ use crate::oracle::value::{GroupMeta, TableRow, TableVal, Val};
 /// Default vectorized batch size (2,048 rows — L1/L2 cache-resident per column).
 pub const BATCH_SIZE: usize = 2_048;
 
+/// Alias for the default vectorized batch size used by host-facing database readers.
+pub const DEFAULT_BATCH_SIZE: usize = BATCH_SIZE;
+
 /// Bit-packed validity bitmap (`1` = present / `Some`, `0` = null / `None`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NullBitmap {

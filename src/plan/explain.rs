@@ -1852,10 +1852,17 @@ fn trace_exec_provenance(
                 .cols
                 .into_iter()
                 .map(|c| {
-                    let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+                    let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
                     ColSpec {
-                        tags: if clear_ferpa {
-                            c.tags.remove("ferpa")
+                        tags: if clear_declassified {
+                            TagSet::of_list(
+                                c.tags
+                                    .elems()
+                                    .iter()
+                                    .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                                    .cloned()
+                                    .collect(),
+                            )
                         } else {
                             c.tags
                         },
@@ -1866,7 +1873,14 @@ fn trace_exec_provenance(
                 .collect();
             let out_tt = TableTy {
                 cols: out_cols,
-                row_tags: TagSet::empty(),
+                row_tags: TagSet::of_list(
+                    tt.row_tags
+                        .elems()
+                        .iter()
+                        .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                        .cloned()
+                        .collect(),
+                ),
                 order_tags: tt.order_tags,
                 grouped_by: None,
                 summarized: false,
@@ -1918,12 +1932,17 @@ fn trace_exec_provenance(
                 ..TableTy::default()
             })
         }
-        ExecPlan::Pseudonymize { input, col, .. } => {
+        ExecPlan::Pseudonymize {
+            input, col, clears, ..
+        } => {
             let tt = trace_exec_provenance(input, prog, var_tags, table_vars, lines)?;
-            let had_pii = tt.find_col(col).is_some_and(|c| c.tags.contains("pii"));
-            if had_pii {
+            let cleared = tt
+                .find_col(col)
+                .is_some_and(|c| clears.iter().any(|tag| c.tags.contains(tag)));
+            if cleared {
                 lines.push(format!(
-                    "CLEAR Pseudonymize({col}): cleared [pii] from column `{col}`"
+                    "CLEAR Pseudonymize({col}): cleared [{}] from column `{col}`",
+                    clears.join(", ")
                 ));
             }
             let out_cols = tt
@@ -1933,7 +1952,9 @@ fn trace_exec_provenance(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: c.tags.remove("pii"),
+                            tags: clears
+                                .iter()
+                                .fold(c.tags.clone(), |tags, tag| tags.remove(tag)),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c

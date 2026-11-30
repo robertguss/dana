@@ -27,6 +27,7 @@ use crate::formats::time::{
     format_iso_timestamp, parse_decimal_bigint_strict, parse_iso_date,
 };
 use crate::oracle::value::{TableVal, Val};
+use crate::vm::key::SingleKey;
 use crate::vm::ops::VmTable;
 
 use super::schema_lock::{LockedCol, LockedDb, LockedTable};
@@ -130,6 +131,9 @@ pub struct PostgresDriver {
     in_tls: bool,
 }
 
+/// Column names and text-encoded optional cell values returned by [`PostgresDriver::query_readonly_dynamic`].
+pub type DynamicQueryRows = (Vec<String>, Vec<Vec<Option<String>>>);
+
 impl PostgresDriver {
     /// Connect to a PostgreSQL server specified by `uri`, negotiating TLS and authentication.
     ///
@@ -163,6 +167,31 @@ impl PostgresDriver {
     #[must_use]
     pub fn server_param(&self, key: &str) -> Option<&str> {
         self.server_params.get(key).map(String::as_str)
+    }
+
+    /// Execute an ad-hoc read-only SQL query inside `BEGIN TRANSACTION READ ONLY` and return
+    /// column names and text-encoded cell rows (for `dana kernel` PostgreSQL SQL cells).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the read-only transaction or query fails.
+    pub fn query_readonly_dynamic(&mut self, sql: &str) -> Result<DynamicQueryRows, DbError> {
+        self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
+        let mut col_names: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let res = self.run_extended_query(sql, &[], |fields, cells| {
+            if col_names.is_empty() {
+                col_names = fields.iter().map(|f| f.name.clone()).collect();
+            }
+            let row = cells
+                .iter()
+                .map(|c| c.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
+                .collect();
+            rows.push(row);
+            Ok(())
+        });
+        let _ = self.execute("ROLLBACK", &[]);
+        res?;
+        Ok((col_names, rows))
     }
 
     /// Introspect tables across one or more PostgreSQL schemas using parameterized
@@ -665,6 +694,110 @@ impl PostgresDriver {
     }
 }
 
+impl PostgresDriver {
+    fn copy_in_text(&mut self, copy_sql: &str, payload: &[u8]) -> Result<u64, DbError> {
+        let mut q = copy_sql.as_bytes().to_vec();
+        q.push(0);
+        self.send_tagged(b'Q', &q)?;
+        loop {
+            let (tag, body) = self.read_message()?;
+            match tag {
+                b'G' => break,
+                b'E' => {
+                    let msg = parse_error_response(&body);
+                    loop {
+                        let (t, _) = self.read_message()?;
+                        if t == b'Z' {
+                            return Err(DbError::Query(msg));
+                        }
+                    }
+                }
+                b'Z' => {
+                    return Err(DbError::Protocol(
+                        "PostgreSQL COPY query completed without CopyInResponse".to_string(),
+                    ));
+                }
+                b'A' | b'N' | b'S' => {}
+                other => {
+                    return Err(DbError::Protocol(format!(
+                        "unexpected PostgreSQL message tag `{}` ({other}) before COPY",
+                        other as char
+                    )));
+                }
+            }
+        }
+
+        const COPY_CHUNK: usize = 64 * 1024;
+        for chunk in payload.chunks(COPY_CHUNK) {
+            self.send_tagged(b'd', chunk)?;
+        }
+        self.send_tagged(b'c', &[])?;
+
+        let mut rows = 0u64;
+        let mut deferred_err = None;
+        loop {
+            let (tag, body) = self.read_message()?;
+            match tag {
+                b'C' => rows = parse_command_complete_rows(&parse_single_cstr(&body)),
+                b'E' => {
+                    if deferred_err.is_none() {
+                        deferred_err = Some(DbError::Query(parse_error_response(&body)));
+                    }
+                }
+                b'Z' => {
+                    if let Some(e) = deferred_err {
+                        return Err(e);
+                    }
+                    return Ok(rows);
+                }
+                b'A' | b'N' | b'S' | b'I' => {}
+                other => {
+                    return Err(DbError::Protocol(format!(
+                        "unexpected PostgreSQL message tag `{}` ({other}) during COPY",
+                        other as char
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Encode one row in PostgreSQL `COPY ... FROM STDIN` text format.
+///
+/// # Errors
+/// Returns [`DbError::TypeConversion`] for non-scalar or out-of-range values.
+pub fn encode_pg_copy_text_row(cells: &[Val]) -> Result<Vec<u8>, DbError> {
+    fn escape_into(out: &mut Vec<u8>, raw: &[u8]) {
+        for &b in raw {
+            match b {
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                _ => out.push(b),
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'\t');
+        }
+        if let Val::Bytes(bs) = cell {
+            escape_into(&mut out, format!("\\x{}", to_hex_lower(bs)).as_bytes());
+            continue;
+        }
+        let param = SqlParam::from_val(cell)?;
+        match encode_pg_param(&param) {
+            None => out.extend_from_slice(b"\\N"),
+            Some(raw) => escape_into(&mut out, &raw),
+        }
+    }
+    out.push(b'\n');
+    Ok(out)
+}
+
 impl Drop for PostgresDriver {
     fn drop(&mut self) {
         // Best-effort Terminate ('X') frame; ignore all I/O errors so Drop never panics.
@@ -734,6 +867,29 @@ impl DbConnection for PostgresDriver {
         Ok(builder.finish())
     }
 
+    fn query_batches_readonly(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+        expected_schema: &TableTy,
+        batch_size: usize,
+    ) -> Result<VmTable, DbError> {
+        self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
+        match self.query_batches(sql, params, expected_schema, batch_size) {
+            Ok(vt) => match self.execute("COMMIT", &[]) {
+                Ok(_) => Ok(vt),
+                Err(e) => {
+                    let _ = self.execute("ROLLBACK", &[]);
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                let _ = self.execute("ROLLBACK", &[]);
+                Err(e)
+            }
+        }
+    }
+
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
         self.introspect_schema_with_schemas(db_name, &[String::from("public")])
     }
@@ -776,22 +932,42 @@ impl DbConnection for PostgresDriver {
             cols: data.cols.clone(),
             ..TableTy::default()
         };
-        let select_sql = format!(
-            "SELECT {} FROM {quoted_table} WHERE {quoted_key} = $1",
-            quoted_cols.join(", ")
-        );
-
+        let mut unique_keys = Vec::with_capacity(data.rows.len());
+        let mut seen_keys = HashSet::with_capacity(data.rows.len());
+        for row in &data.rows {
+            if let Some(key_val) = row.cells.get(key_idx)
+                && seen_keys.insert(SingleKey::new(key_val.clone()))
+            {
+                unique_keys.push(key_val.clone());
+            }
+        }
+        let mut existing_rows: HashMap<SingleKey, Vec<Val>> = HashMap::new();
+        for chunk in unique_keys.chunks(1000) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
+            let select_sql = format!(
+                "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({})",
+                quoted_cols.join(", "),
+                placeholders.join(", ")
+            );
+            let mut params = Vec::with_capacity(chunk.len());
+            for key_val in chunk {
+                params.push(SqlParam::from_val(key_val)?);
+            }
+            let tv = self.query_rows(&select_sql, &params, &expected_schema)?;
+            for row in tv.rows {
+                if let Some(key_val) = row.cells.get(key_idx) {
+                    existing_rows.insert(SingleKey::new(key_val.clone()), row.cells);
+                }
+            }
+        }
         let diff = compute_upsert_diff(table, key_idx, data, |key_val| {
-            let key_param = SqlParam::from_val(key_val)?;
-            let tv = self.query_rows(&select_sql, &[key_param], &expected_schema)?;
-            Ok(tv.rows.into_iter().next().map(|r| r.cells))
+            Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
         })?;
 
         if dry_run || data.rows.is_empty() {
             return Ok(diff);
         }
 
-        let placeholders: Vec<String> = (1..=data.cols.len()).map(|i| format!("${i}")).collect();
         let update_assignments: Vec<String> = data
             .cols
             .iter()
@@ -803,29 +979,55 @@ impl DbConnection for PostgresDriver {
             .collect();
         let upsert_sql = if update_assignments.is_empty() {
             format!(
-                "INSERT INTO {quoted_table} ({}) VALUES ({}) ON CONFLICT ({quoted_key}) DO NOTHING",
+                "INSERT INTO {quoted_table} ({}) SELECT {} FROM __dana_upsert_stage \
+                 ON CONFLICT ({quoted_key}) DO NOTHING",
                 quoted_cols.join(", "),
-                placeholders.join(", ")
+                quoted_cols.join(", ")
             )
         } else {
             format!(
-                "INSERT INTO {quoted_table} ({}) VALUES ({}) \
+                "INSERT INTO {quoted_table} ({}) SELECT {} FROM __dana_upsert_stage \
                  ON CONFLICT ({quoted_key}) DO UPDATE SET {}",
                 quoted_cols.join(", "),
-                placeholders.join(", "),
+                quoted_cols.join(", "),
                 update_assignments.join(", ")
             )
         };
 
+        let mut last_row_by_key: HashMap<SingleKey, usize> = HashMap::new();
+        let mut write_order = Vec::new();
+        for (idx, row) in data.rows.iter().enumerate() {
+            if let Some(key_val) = row.cells.get(key_idx) {
+                let key = SingleKey::new(key_val.clone());
+                if !last_row_by_key.contains_key(&key) {
+                    write_order.push(key.clone());
+                }
+                last_row_by_key.insert(key, idx);
+            }
+        }
+        let mut copy_payload = Vec::new();
+        for key in write_order {
+            if let Some(&row_idx) = last_row_by_key.get(&key) {
+                copy_payload
+                    .extend_from_slice(&encode_pg_copy_text_row(&data.rows[row_idx].cells)?);
+            }
+        }
+
         self.execute("BEGIN", &[])?;
         let tx_res: Result<(), DbError> = (|| {
-            for row in &data.rows {
-                let mut params = Vec::with_capacity(row.cells.len());
-                for cell in &row.cells {
-                    params.push(SqlParam::from_val(cell)?);
-                }
-                self.execute(&upsert_sql, &params)?;
-            }
+            self.execute("DROP TABLE IF EXISTS __dana_upsert_stage", &[])?;
+            let create_stage_sql = format!(
+                "CREATE TEMP TABLE __dana_upsert_stage AS \
+                 SELECT {} FROM {quoted_table} WHERE FALSE",
+                quoted_cols.join(", ")
+            );
+            self.execute(&create_stage_sql, &[])?;
+            let copy_sql = format!(
+                "COPY __dana_upsert_stage ({}) FROM STDIN",
+                quoted_cols.join(", ")
+            );
+            self.copy_in_text(&copy_sql, &copy_payload)?;
+            self.execute(&upsert_sql, &[])?;
             Ok(())
         })();
 

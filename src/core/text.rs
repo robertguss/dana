@@ -3252,6 +3252,8 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
     }
     Ok(Policy {
         min_group_size: decode_big_nat(mg)?,
+        min_l_diversity: None,
+        dp_epsilon_ceiling_micros: None,
         forbid_manual_declassify: decode_bool(fmd)?,
         forbid_repl_sensitive: decode_bool(frs)?,
         allow_console: decode_tag_set(ac)?,
@@ -3269,8 +3271,14 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
         })?,
         forbid_local_http: false,
         forbid_local_socket: false,
+        forbid_raw_sql: false,
+        forbid_https: false,
+        forbid_write_files: false,
+        forbid_secret: false,
+        require_attestation: false,
         allow_local_http: Vec::new(),
         allow_local_socket: Vec::new(),
+        allow_s3: Vec::new(),
         allow_write: map_decode(as_list(aw)?, |rule| {
             let [db, tbl, ts] = as_list(rule)? else {
                 return err("invalid allow-write rule");

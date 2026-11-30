@@ -75,17 +75,22 @@ fn render_legend(out: &mut String, labels: &[String], x_start: f64, y_start: f64
         let color = PALETTE[idx % PALETTE.len()];
         let _ = writeln!(
             out,
-            "  <rect x=\"{}\" y=\"{}\" width=\"11\" height=\"11\" rx=\"2\" fill=\"{color}\" />",
+            "  <g class=\"legend-item\" data-series-toggle=\"{idx}\" style=\"cursor:pointer\">"
+        );
+        let _ = writeln!(
+            out,
+            "    <rect x=\"{}\" y=\"{}\" width=\"11\" height=\"11\" rx=\"2\" fill=\"{color}\" />",
             fmt_coord(x_start),
             fmt_coord(y - 9.0)
         );
         let _ = writeln!(
             out,
-            "  <text x=\"{}\" y=\"{}\" class=\"legend-label\">{}</text>",
+            "    <text x=\"{}\" y=\"{}\" class=\"legend-label\">{}</text>",
             fmt_coord(x_start + 16.0),
             fmt_coord(y),
             xml_escape(&truncate_label(lbl, 16))
         );
+        out.push_str("  </g>\n");
         y += 18.0;
         if y > HEIGHT - 40.0 {
             break;
@@ -426,33 +431,40 @@ fn render_line_svg(chart: &ChartVal) -> String {
         }
     }
     x_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let tick_step = x_pairs.len().div_ceil(6).max(1);
+    let mut last_tick_px = f64::NEG_INFINITY;
+    let min_tick_gap = 68.0;
     for (idx, (xv, lbl)) in x_pairs.iter().enumerate() {
-        if idx % tick_step == 0 || idx + 1 == x_pairs.len() {
-            let px = map_linear(*xv, x_min, x_max, plot_l + 12.0, plot_r - 12.0);
-            let _ = writeln!(
-                out,
-                "  <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" class=\"grid\" />",
-                fmt_coord(px),
-                fmt_coord(plot_t),
-                fmt_coord(px),
-                fmt_coord(plot_b)
-            );
-            let _ = writeln!(
-                out,
-                "  <text x=\"{}\" y=\"{}\" text-anchor=\"middle\" class=\"tick-label\">{}</text>",
-                fmt_coord(px),
-                fmt_coord(plot_b + 18.0),
-                xml_escape(&truncate_label(lbl, 14))
-            );
+        let px = map_linear(*xv, x_min, x_max, plot_l + 12.0, plot_r - 12.0);
+        let is_last = idx + 1 == x_pairs.len();
+        if px - last_tick_px < min_tick_gap && (!is_last || px - last_tick_px < min_tick_gap * 0.65)
+        {
+            continue;
         }
+        last_tick_px = px;
+        let _ = writeln!(
+            out,
+            "  <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" class=\"grid\" />",
+            fmt_coord(px),
+            fmt_coord(plot_t),
+            fmt_coord(px),
+            fmt_coord(plot_b)
+        );
+        let _ = writeln!(
+            out,
+            "  <text x=\"{}\" y=\"{}\" text-anchor=\"middle\" class=\"tick-label\">{}</text>",
+            fmt_coord(px),
+            fmt_coord(plot_b + 18.0),
+            xml_escape(&truncate_label(lbl, 14))
+        );
     }
 
-    for (si, pts) in series_pts.iter().enumerate() {
+    for (si, pts) in series_pts.iter_mut().enumerate() {
         if pts.is_empty() {
             continue;
         }
+        pts.sort_by(|a, b| a.x_num.total_cmp(&b.x_num));
         let color = PALETTE[si % PALETTE.len()];
+        let _ = writeln!(out, "  <g class=\"series-group\" data-series=\"{si}\">");
         let mut poly = String::new();
         for (pi, pt) in pts.iter().enumerate() {
             let px = map_linear(pt.x_num, x_min, x_max, plot_l + 12.0, plot_r - 12.0);
@@ -465,22 +477,26 @@ fn render_line_svg(chart: &ChartVal) -> String {
         if pts.len() >= 2 {
             let _ = writeln!(
                 out,
-                "  <polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2.2\" points=\"{poly}\" />"
+                "    <polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2.2\" points=\"{poly}\" />"
             );
         }
-        for pt in pts {
+        for pt in pts.iter() {
             let px = map_linear(pt.x_num, x_min, x_max, plot_l + 12.0, plot_r - 12.0);
             let py = map_linear(pt.y_num, y_dom_min, y_dom_max, plot_b, plot_t);
             let _ = writeln!(
                 out,
-                "  <circle cx=\"{}\" cy=\"{}\" r=\"3.5\" fill=\"{color}\"><title>{}: ({}, {})</title></circle>",
+                "    <circle class=\"chart-pt\" cx=\"{}\" cy=\"{}\" r=\"3.5\" fill=\"{color}\" data-series=\"{si}\" data-series-name=\"{}\" data-x=\"{}\" data-y=\"{}\"><title>{}: ({}, {})</title></circle>",
                 fmt_coord(px),
                 fmt_coord(py),
+                xml_escape(&series_names[si]),
+                xml_escape(&pt.x_label),
+                xml_escape(&format_tick_num(pt.y_num)),
                 xml_escape(&series_names[si]),
                 xml_escape(&pt.x_label),
                 xml_escape(&format_tick_num(pt.y_num))
             );
         }
+        out.push_str("  </g>\n");
     }
 
     draw_x_axis_label(&mut out, plot_l, plot_r, x_name);

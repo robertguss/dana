@@ -23,8 +23,9 @@ Dana is a dedicated, self-contained programming language and runtime for everyda
   - Heavy R/SciPy statistical modeling suites (GLMs, ARIMA, full probability distribution
     libraries, dense/sparse linear algebra)—added later only as real workloads require them.
   - A central third-party package registry or transitive package manager.
-  - Web-based `.ipynb` notebook files (replaced by plain-text executable report scripts and
-    a safe terminal REPL).
+  - Web-based `.ipynb` notebook files as the primary artifact (replaced by plain-text executable
+    report scripts, a safe terminal REPL, and reactive DanaBook notebooks backed by `dana kernel`
+    that export cleanly to plain-text `.dana` modules).
 
 ## 2. Signature Pillar: Native PII & FERPA Privacy (Level 3)
 

@@ -1,0 +1,379 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use dana::base::SourceMap;
+use dana::check::{check_resolved_with_lock, resolve_module_in_dir};
+use dana::cli::diff::{
+    DiffFormat, compute_psi, diff_datasets, diff_script_sources, render_dataset_diff, two_sample_ks,
+};
+use dana::cli::peek::run_peek_with_io;
+use dana::cli::query::{QueryOutputFormat, QueryRequest, execute_query};
+use dana::core::syntax::TagSet;
+use dana::ffi::sqlite::{SqliteConn, SqliteOpenMode};
+use dana::formats::glob::{
+    InstantLoadOpts, expand_glob, extract_hive_partitions, glob_match, load_instant_source,
+};
+use dana::formats::parquet::{
+    ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
+};
+use dana::lower::lower_program;
+use dana::runtime::{RunConfig, RunResult};
+use dana::syntax::{format_module, parse_module};
+use dana::vm::{VmConfig, run_exec_program_vm, run_program_tests_vm};
+
+type TestResult = Result<(), String>;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dana_w13_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn check_and_test_graduated_script(path: &Path, dir: &Path) -> TestResult {
+    let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(path.display().to_string(), src.clone());
+    let parsed = parse_module(fid, &src).map_err(|d| format!("parse failed: {d:?}\n{src}"))?;
+    assert_eq!(
+        format_module(&parsed),
+        src,
+        "ejected/graduated script must be canonically formatted:\n{src}"
+    );
+    let resolved = resolve_module_in_dir(fid, parsed, Some(dir), None, &mut sm)
+        .map_err(|d| format!("resolve failed: {d:?}\n{src}"))?;
+    let checked = check_resolved_with_lock(&resolved, &sm, None)
+        .map_err(|d| format!("check failed: {d:?}\n{src}"))?;
+    let lowered = lower_program(checked).map_err(|d| format!("lower failed: {d:?}"))?;
+    let outcomes = run_program_tests_vm(
+        &lowered.exec,
+        None,
+        &RunConfig::default(),
+        &VmConfig::default(),
+    );
+    assert!(
+        !outcomes.is_empty() && outcomes.iter().all(|o| o.passed),
+        "graduated script tests must pass: {outcomes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
+    let dir = temp_dir("glob");
+    let p1 = dir.join("events/year=2026/month=01");
+    let p2 = dir.join("events/year=2026/month=02");
+    fs::create_dir_all(&p1).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&p2).map_err(|e| e.to_string())?;
+    fs::write(
+        p1.join("part1.csv"),
+        "id,email,amount\n1,alice@example.com,10\n2,bob@example.com,20\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        p2.join("part2.csv"),
+        "id,email,amount,region\n3,carol@example.com,30.50,west\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    assert!(glob_match(
+        "events/**/*.csv",
+        "events/year=2026/month=01/part1.csv"
+    ));
+    let expanded = expand_glob("events/**/*.csv", &dir)?;
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(
+        extract_hive_partitions(&expanded[0]),
+        vec![
+            ("year".to_string(), "2026".to_string()),
+            ("month".to_string(), "01".to_string())
+        ]
+    );
+
+    let err = load_instant_source("events/**/*.csv", &dir, &InstantLoadOpts::default());
+    assert!(
+        err.is_err(),
+        "mismatched schemas without union_by_name should error"
+    );
+
+    let loaded = load_instant_source(
+        "events/**/*.csv",
+        &dir,
+        &InstantLoadOpts {
+            union_by_name: true,
+            ..InstantLoadOpts::default()
+        },
+    )?;
+    assert_eq!(loaded.table.rows.len(), 3);
+    let col_names: Vec<&str> = loaded.table.cols.iter().map(|c| c.name.as_str()).collect();
+    assert!(col_names.contains(&"year"));
+    assert!(col_names.contains(&"month"));
+    assert!(col_names.contains(&"region"));
+    let email_col = loaded
+        .table
+        .cols
+        .iter()
+        .find(|c| c.name == "email")
+        .ok_or("missing email col")?;
+    assert!(email_col.tags.contains("pii"));
+
+    let pq_path = dir.join("merged.parquet");
+    let pq_bytes = write_parquet_bytes_with_options(
+        &loaded.table,
+        ParquetWriteOptions {
+            compression: ParquetCompression::Uncompressed,
+            ..ParquetWriteOptions::default()
+        },
+    )?;
+    fs::write(&pq_path, pq_bytes).map_err(|e| e.to_string())?;
+    let loaded_pq = load_instant_source("merged.parquet", &dir, &InstantLoadOpts::default())?;
+    assert_eq!(loaded_pq.table.rows.len(), 3);
+
+    let stdin_loaded = load_instant_source(
+        "-",
+        &dir,
+        &InstantLoadOpts {
+            stdin_bytes: Some(
+                b"{\"id\":1,\"c1\":\"alice@example.com\"}\n{\"id\":2,\"c1\":\"bob@example.com\"}\n"
+                    .to_vec(),
+            ),
+            ..InstantLoadOpts::default()
+        },
+    )?;
+    assert_eq!(stdin_loaded.table.rows.len(), 2);
+    assert!(
+        stdin_loaded
+            .table
+            .cols
+            .iter()
+            .find(|c| c.name == "c1")
+            .is_some_and(|c| c.tags.contains("pii"))
+    );
+
+    let db_path = dir.join("local.db");
+    let conn = SqliteConn::open(&db_path.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "CREATE TABLE customers (id INTEGER NOT NULL, note TEXT NOT NULL, spend INTEGER NOT NULL);
+         INSERT INTO customers VALUES (1, 'alice@example.com', 100), (2, 'bob@example.com', 250);",
+    )
+    .map_err(|e| e.to_string())?;
+    drop(conn);
+
+    let db_loaded = load_instant_source("local.db::customers", &dir, &InstantLoadOpts::default())?;
+    assert_eq!(db_loaded.table.rows.len(), 2);
+    assert!(
+        db_loaded
+            .table
+            .cols
+            .iter()
+            .find(|c| c.name == "note")
+            .is_some_and(|c| c.tags.contains("pii")),
+        "SQLite direct load must content-scan and tag PII"
+    );
+
+    let open_sqlite_src = format!(
+        "module OpenSqliteDemo\n\nschema Customer\n  id: Int\n  note: Text [pii]\n  spend: Int\nend\n\nfn main(files: ReadFiles, console: Console) : Unit\n  db = files.open_sqlite({:?})\n  rows = db.table(Customer, from: \"customers\") |> where(.spend >= 200) |> select(.id, .spend)\n  console.print(\"count=#{{rows.count()}}\")\nend\n",
+        db_path.display().to_string()
+    );
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("open_sqlite.dana".to_string(), open_sqlite_src.clone());
+    let parsed = parse_module(fid, &open_sqlite_src).map_err(|d| format!("{d:?}"))?;
+    let resolved = resolve_module_in_dir(fid, parsed, Some(&dir), None, &mut sm)
+        .map_err(|d| format!("{d:?}"))?;
+    let checked = check_resolved_with_lock(&resolved, &sm, None).map_err(|d| format!("{d:?}"))?;
+    let lowered = lower_program(checked).map_err(|d| format!("{d:?}"))?;
+    let res = run_exec_program_vm(
+        &lowered.exec,
+        &RunConfig {
+            work_dir: Some(dir.clone()),
+            ..RunConfig::default()
+        },
+        &VmConfig::default(),
+    );
+    match res {
+        RunResult::Ok { stdout, .. } => assert_eq!(stdout, vec!["count=1".to_string()]),
+        other => return Err(format!("files.open_sqlite run failed: {other:?}")),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn peek_headless_redacts_blocks_pii_sort_and_ejects_compilable_script() -> TestResult {
+    let dir = temp_dir("peek");
+    let csv = dir.join("sales.csv");
+    fs::write(
+        &csv,
+        "id,email,region,amount\n1,alice@example.com,west,100\n2,bob@example.com,east,250\n3,carol@example.com,west,150\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let loaded = load_instant_source(
+        &csv.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?;
+    let eject_path = dir.join("sales_ejected.dana");
+
+    // Move right to `email` (col 1), try `s` (must be blocked!), move right twice to `amount` (col 3),
+    // press `s` (sort asc), press `e` (eject), press `q` (quit).
+    let mut keys = Cursor::new(b"lsllseq".to_vec());
+    let mut screen = Vec::new();
+    let ejected = run_peek_with_io(
+        &loaded,
+        &TagSet::empty(),
+        Some(&eject_path),
+        100,
+        30,
+        &mut keys,
+        &mut screen,
+    )?;
+    assert_eq!(ejected, Some(eject_path.clone()));
+    let rendered = String::from_utf8_lossy(&screen);
+    assert!(rendered.contains("[REDACTED:pii]"));
+    assert!(!rendered.contains("alice@example.com"));
+    assert!(!rendered.contains("bob@example.com"));
+    assert!(rendered.contains("blocked: cannot sort on redacted sensitive column"));
+
+    check_and_test_graduated_script(&eject_path, &dir)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn dana_q_runs_pipelines_redacts_all_formats_and_graduates() -> TestResult {
+    let dir = temp_dir("query");
+    let csv = dir.join("orders.csv");
+    fs::write(
+        &csv,
+        "id,email,region,amount\n1,alice@example.com,west,100\n2,bob@example.com,east,250\n3,carol@example.com,west,150\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let grad_path = dir.join("orders_query.dana");
+
+    for fmt in [
+        QueryOutputFormat::Table,
+        QueryOutputFormat::Csv,
+        QueryOutputFormat::Jsonl,
+        QueryOutputFormat::Json,
+    ] {
+        let outcome = execute_query(
+            &QueryRequest {
+                source_spec: csv.display().to_string(),
+                pipeline: "where(.amount >= 150) |> sort_desc(.amount)".to_string(),
+                format: fmt,
+                out_file: None,
+                graduate_path: (fmt == QueryOutputFormat::Json).then(|| grad_path.clone()),
+                allowed_show: TagSet::empty(),
+                load_opts: InstantLoadOpts::default(),
+            },
+            &dir,
+            None,
+        )?;
+        assert!(outcome.stdout.contains("[REDACTED:pii]"));
+        assert!(!outcome.stdout.contains("bob@example.com"));
+        assert!(!outcome.stdout.contains("carol@example.com"));
+        assert!(outcome.stdout.contains("250"));
+    }
+
+    check_and_test_graduated_script(&grad_path, &dir)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
+    let dir = temp_dir("diff");
+    let left_csv = dir.join("left.csv");
+    let right_csv = dir.join("right.csv");
+    fs::write(
+        &left_csv,
+        "id,email,score\n1,alice@example.com,10\n2,bob@example.com,12\n3,carol@example.com,11\n4,dave@example.com,13\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &right_csv,
+        "id,email,score,ssn\n1,alice_new@example.com,90,123-45-6789\n2,bob@example.com,95,234-56-7890\n3,carol@example.com,92,345-67-8901\n5,eve@example.com,98,456-78-9012\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let left = load_instant_source(
+        &left_csv.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?;
+    let right = load_instant_source(
+        &right_csv.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?;
+    let report = diff_datasets(&left, &right, Some("id"), &TagSet::empty());
+
+    let kd = report.key_diff.as_ref().ok_or("missing key diff")?;
+    assert_eq!(kd.inserted, 1);
+    assert_eq!(kd.deleted, 1);
+    assert_eq!(kd.updated, 3);
+    assert!(
+        kd.sample_changes
+            .iter()
+            .all(|line| !line.contains("alice_new@example.com")
+                && !line.contains("alice@example.com"))
+    );
+    assert!(
+        kd.sample_changes
+            .iter()
+            .any(|line| line.contains("[REDACTED:pii]"))
+    );
+
+    assert!(two_sample_ks(&[10.0, 11.0, 12.0, 13.0], &[90.0, 92.0, 95.0, 98.0]) > 0.9);
+    assert!(compute_psi(&[10.0, 11.0, 12.0, 13.0], &[90.0, 92.0, 95.0, 98.0], 5) > 1.0);
+    assert!(
+        report
+            .drift
+            .iter()
+            .any(|d| d.column == "score" && d.ks_stat > 0.9)
+    );
+    assert!(
+        report
+            .privacy_regressions
+            .iter()
+            .any(|r| r.contains("ssn") && r.contains("pii"))
+    );
+
+    let md = render_dataset_diff(&report, DiffFormat::Markdown);
+    assert!(md.contains("| Column | KS | PSI |"));
+    assert!(md.contains("Privacy Regressions"));
+    let html = render_dataset_diff(&report, DiffFormat::Html);
+    assert!(html.contains("<!DOCTYPE html>"));
+    let json = render_dataset_diff(&report, DiffFormat::Json);
+    assert!(json.contains("\"privacy_regressions\""));
+
+    let v1 = "module M\nschema S\n  id: Int\n  email: Text [pii]\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\"), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 10)\nend\n";
+    let v2 = "module M\nschema S\n  id: Int\n  email: Text\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\", allows: [pii]), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 3)\nend\n";
+    let sdiff = diff_script_sources("report.dana", "HEAD~1", v1, "HEAD", v2, &dir)?;
+    assert!(
+        sdiff
+            .regressions
+            .iter()
+            .any(|r| r.contains("lost sensitivity tags [pii]"))
+    );
+    assert!(
+        sdiff
+            .regressions
+            .iter()
+            .any(|r| r.contains("lowered `min:` threshold from 10 to 3"))
+    );
+    assert!(
+        sdiff
+            .regressions
+            .iter()
+            .any(|r| r.contains("newly allows sensitive tags [pii]"))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

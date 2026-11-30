@@ -210,6 +210,7 @@ fn bench_1m_rows_filter_inlined_udf_agg_seq_vs_parallel() -> Result<(), String> 
         max_threads: Some(1),
         optimize: true,
         pseudonymize_mode: PseudonymizeMode::CoreV01Fnv1a,
+        memory_limit_bytes: None,
     };
     let par_cfg = VmConfig {
         batch_size: BATCH_SIZE,
@@ -217,6 +218,7 @@ fn bench_1m_rows_filter_inlined_udf_agg_seq_vs_parallel() -> Result<(), String> 
         max_threads: None,
         optimize: true,
         pseudonymize_mode: PseudonymizeMode::CoreV01Fnv1a,
+        memory_limit_bytes: None,
     };
 
     let t0 = Instant::now();

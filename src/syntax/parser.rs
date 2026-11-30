@@ -458,8 +458,98 @@ impl Parser {
         let tags = self.parse_opt_tags()?;
         self.expect_nl()?;
         let mut fields = Vec::new();
+        let mut keys = Vec::new();
+        let mut relations = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            fields.push(self.parse_schema_field()?);
+            let head = self.parse_ident()?;
+            match self.peek_kind() {
+                TokenKind::Colon => {
+                    self.advance();
+                    let ty = self.parse_type_expr()?;
+                    let ftags = self.parse_opt_tags()?;
+                    let constraint = if matches!(self.peek_kind(), TokenKind::KwWhere) {
+                        self.advance();
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    let end = self.expect_nl()?;
+                    fields.push(SchemaField {
+                        name: head.clone(),
+                        ty,
+                        tags: ftags,
+                        constraint,
+                        span: head.span.merge(end),
+                    });
+                }
+                TokenKind::Dot if head.name == "key" => {
+                    self.advance();
+                    let col = self.parse_ident()?;
+                    self.expect_nl()?;
+                    keys.push(SchemaKeyDecl {
+                        span: head.span.merge(col.span),
+                        cols: vec![col],
+                    });
+                }
+                TokenKind::LParen if head.name == "key" => {
+                    self.advance();
+                    let mut cols = Vec::new();
+                    self.expect(&TokenKind::Dot)?;
+                    cols.push(self.parse_ident()?);
+                    while matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                        self.expect(&TokenKind::Dot)?;
+                        cols.push(self.parse_ident()?);
+                    }
+                    let rp = self.expect(&TokenKind::RParen)?;
+                    self.expect_nl()?;
+                    keys.push(SchemaKeyDecl {
+                        span: head.span.merge(rp),
+                        cols,
+                    });
+                }
+                _ if matches!(head.name.as_str(), "has_many" | "belongs_to") => {
+                    let kind = if head.name == "has_many" {
+                        SchemaRelKind::HasMany
+                    } else {
+                        SchemaRelKind::BelongsTo
+                    };
+                    let rel_name = self.parse_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let target_schema = self.parse_cap_name()?;
+                    let on_kw = self.parse_ident()?;
+                    if on_kw.name != "on" {
+                        return Err(Diagnostic::error(
+                            DiagCode::ParseError,
+                            format!(
+                                "expected `on` in `{}` clause, found `{}`",
+                                head.name, on_kw.name
+                            ),
+                        )
+                        .with_span(on_kw.span));
+                    }
+                    self.expect(&TokenKind::Dot)?;
+                    let on_col = self.parse_ident()?;
+                    self.expect_nl()?;
+                    relations.push(SchemaRelation {
+                        kind,
+                        name: rel_name,
+                        target_schema,
+                        span: head.span.merge(on_col.span),
+                        on_col,
+                    });
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        DiagCode::ParseError,
+                        format!(
+                            "expected `:` after schema field `{}` (or `key .col` / `has_many` / `belongs_to` clause)",
+                            head.name
+                        ),
+                    )
+                    .with_span(self.peek().span));
+                }
+            }
         }
         let end_kw = self.expect(&TokenKind::KwEnd)?;
         self.expect_nl()?;
@@ -467,28 +557,9 @@ impl Parser {
             name,
             tags,
             fields,
+            keys,
+            relations,
             span: start.merge(end_kw),
-        })
-    }
-
-    fn parse_schema_field(&mut self) -> Result<SchemaField, Diagnostic> {
-        let name = self.parse_ident()?;
-        self.expect(&TokenKind::Colon)?;
-        let ty = self.parse_type_expr()?;
-        let tags = self.parse_opt_tags()?;
-        let constraint = if matches!(self.peek_kind(), TokenKind::KwWhere) {
-            self.advance();
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let end = self.expect_nl()?;
-        Ok(SchemaField {
-            span: name.span.merge(end),
-            name,
-            ty,
-            tags,
-            constraint,
         })
     }
 
@@ -759,6 +830,14 @@ impl Parser {
     }
 
     fn parse_type_arg(&mut self) -> Result<TypeArg, Diagnostic> {
+        if matches!(self.peek_kind(), TokenKind::DotDot) {
+            let dd = self.advance().span;
+            let name = self.parse_cap_name()?;
+            return Ok(TypeArg::RowRest {
+                span: dd.merge(name.span),
+                name,
+            });
+        }
         if let TokenKind::Text { value, raw, .. } = self.peek_kind().clone() {
             let span = self.advance().span;
             return Ok(TypeArg::Text { value, raw, span });

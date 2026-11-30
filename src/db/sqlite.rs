@@ -18,6 +18,7 @@ use crate::formats::time::{
     format_iso_date, format_iso_timestamp, parse_decimal_bigint_strict, parse_iso_date,
 };
 use crate::oracle::value::{TableVal, Val};
+use crate::vm::key::SingleKey;
 use crate::vm::ops::VmTable;
 
 use super::schema_lock::{LockedCol, LockedDb, LockedTable};
@@ -433,6 +434,23 @@ impl DbConnection for SqliteDriver {
         Ok(builder.finish())
     }
 
+    fn query_batches_readonly(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+        expected_schema: &TableTy,
+        batch_size: usize,
+    ) -> Result<VmTable, DbError> {
+        self.execute("PRAGMA query_only = ON", &[])?;
+        let query_res = self.query_batches(sql, params, expected_schema, batch_size);
+        let restore_res = self.execute("PRAGMA query_only = OFF", &[]);
+        match (query_res, restore_res) {
+            (Ok(vt), Ok(_)) => Ok(vt),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
         let mut tables = self.introspect_namespace(None)?;
         let attached = self.attached_schemas.clone();
@@ -500,32 +518,51 @@ impl DbConnection for SqliteDriver {
         let quoted_cols: Vec<String> = data.cols.iter().map(|c| quote_sql_ident(&c.name)).collect();
         let quoted_key = quote_sql_ident(key_col);
 
-        // Read existing rows matching incoming keys (strictly read-only query).
-        let select_sql = format!(
-            "SELECT {} FROM {quoted_table} WHERE {quoted_key} = ?",
-            quoted_cols.join(", ")
-        );
-        let diff = match self.conn.prepare(&select_sql) {
-            Ok(mut select_stmt) => compute_upsert_diff(table, key_idx, data, |key_val| {
-                select_stmt.reset().map_err(map_query_err)?;
-                select_stmt.clear_bindings().map_err(map_query_err)?;
-                let key_param = SqlParam::from_val(key_val)?;
-                bind_params(&mut select_stmt, &[key_param])?;
-                if select_stmt.step().map_err(map_query_err)? == StepResult::Row {
-                    let mut cells = Vec::with_capacity(data.cols.len());
-                    for (ci, spec) in data.cols.iter().enumerate() {
-                        cells.push(decode_sqlite_cell(&select_stmt, ci, &spec.name, &spec.ty)?);
-                    }
-                    Ok(Some(cells))
-                } else {
-                    Ok(None)
-                }
-            })?,
-            Err(err) if dry_run && err.message.to_ascii_lowercase().contains("no such table") => {
-                compute_upsert_diff(table, key_idx, data, |_| Ok(None))?
+        let mut unique_keys = Vec::with_capacity(data.rows.len());
+        let mut seen_keys = std::collections::HashSet::with_capacity(data.rows.len());
+        for row in &data.rows {
+            if let Some(key_val) = row.cells.get(key_idx)
+                && seen_keys.insert(SingleKey::new(key_val.clone()))
+            {
+                unique_keys.push(key_val.clone());
             }
-            Err(err) => return Err(map_query_err(err)),
-        };
+        }
+        let mut existing_rows: std::collections::HashMap<SingleKey, Vec<Val>> =
+            std::collections::HashMap::new();
+        for chunk in unique_keys.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let select_sql = format!(
+                "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({placeholders})",
+                quoted_cols.join(", ")
+            );
+            match self.conn.prepare(&select_sql) {
+                Ok(mut select_stmt) => {
+                    let mut params = Vec::with_capacity(chunk.len());
+                    for key_val in chunk {
+                        params.push(SqlParam::from_val(key_val)?);
+                    }
+                    bind_params(&mut select_stmt, &params)?;
+                    while select_stmt.step().map_err(map_query_err)? == StepResult::Row {
+                        let mut cells = Vec::with_capacity(data.cols.len());
+                        for (ci, spec) in data.cols.iter().enumerate() {
+                            cells.push(decode_sqlite_cell(&select_stmt, ci, &spec.name, &spec.ty)?);
+                        }
+                        if let Some(key_val) = cells.get(key_idx) {
+                            existing_rows.insert(SingleKey::new(key_val.clone()), cells);
+                        }
+                    }
+                }
+                Err(err)
+                    if dry_run && err.message.to_ascii_lowercase().contains("no such table") =>
+                {
+                    break;
+                }
+                Err(err) => return Err(map_query_err(err)),
+            }
+        }
+        let diff = compute_upsert_diff(table, key_idx, data, |key_val| {
+            Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
+        })?;
 
         if dry_run || data.rows.is_empty() {
             return Ok(diff);

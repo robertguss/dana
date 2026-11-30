@@ -414,6 +414,160 @@ fn known_core_plan_cols(plan: &Plan) -> Option<Vec<Ident>> {
     }
 }
 
+fn known_exec_plan_cols(plan: &ExecPlan) -> Option<Vec<Ident>> {
+    match plan {
+        ExecPlan::SourceExpr(e) => match e.as_ref() {
+            ExecExpr::TableLit { schema, .. } => {
+                Some(schema.cols.iter().map(|c| c.name.clone()).collect())
+            }
+            _ => None,
+        },
+        ExecPlan::SourceDB { schema, .. } => {
+            Some(schema.cols.iter().map(|c| c.name.clone()).collect())
+        }
+        ExecPlan::Select { cols, .. } => Some(cols.clone()),
+        ExecPlan::Drop { input, cols } => {
+            let mut in_c = known_exec_plan_cols(input)?;
+            in_c.retain(|c| !cols.contains(c));
+            Some(in_c)
+        }
+        ExecPlan::Rename { input, pairs } => {
+            let in_c = known_exec_plan_cols(input)?;
+            Some(
+                in_c.into_iter()
+                    .map(|c| {
+                        pairs
+                            .iter()
+                            .find(|(old_n, _)| *old_n == c)
+                            .map_or(c, |(_, new_n)| new_n.clone())
+                    })
+                    .collect(),
+            )
+        }
+        ExecPlan::Derive { input, items } => {
+            let mut cols = known_exec_plan_cols(input)?;
+            for it in items {
+                let name = it.target_name();
+                if !cols.contains(name) {
+                    cols.push(name.clone());
+                }
+            }
+            Some(cols)
+        }
+        ExecPlan::Filter { input, .. }
+        | ExecPlan::Distinct { input, .. }
+        | ExecPlan::DedupeBy { input, .. }
+        | ExecPlan::Sort { input, .. }
+        | ExecPlan::Limit { input, .. }
+        | ExecPlan::GroupBy { input, .. }
+        | ExecPlan::SuppressSmallGroups { input, .. }
+        | ExecPlan::Shuffle { input, .. }
+        | ExecPlan::SuppressSmallCells { input, .. }
+        | ExecPlan::FillGaps { input, .. }
+        | ExecPlan::Redact { input, .. }
+        | ExecPlan::Pseudonymize { input, .. } => known_exec_plan_cols(input),
+        ExecPlan::Union { left, .. } => known_exec_plan_cols(left),
+        ExecPlan::Window { input, items } => {
+            let mut cols = known_exec_plan_cols(input)?;
+            for it in items {
+                if !cols.contains(&it.name) {
+                    cols.push(it.name.clone());
+                }
+            }
+            Some(cols)
+        }
+        ExecPlan::Join {
+            kind,
+            left,
+            right,
+            on,
+            suffixes,
+        } => {
+            let l_cols = known_exec_plan_cols(left)?;
+            if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                return Some(l_cols);
+            }
+            let r_cols = known_exec_plan_cols(right)?;
+            let same_keys: &[Ident] = match on {
+                JoinOn::SameKeys(ks) => ks,
+                JoinOn::Pairs(_) => &[],
+            };
+            let r_kept: Vec<Ident> = r_cols
+                .into_iter()
+                .filter(|rc| !same_keys.contains(rc))
+                .collect();
+            let has_collision = l_cols.iter().any(|lc| r_kept.contains(lc));
+            if !has_collision {
+                let mut out = l_cols;
+                out.extend(r_kept);
+                Some(out)
+            } else {
+                let Some((sl, sr)) = suffixes else {
+                    return None;
+                };
+                let mut out: Vec<Ident> = l_cols
+                    .iter()
+                    .map(|c| {
+                        if r_kept.contains(c) {
+                            format!("{c}{sl}")
+                        } else {
+                            c.clone()
+                        }
+                    })
+                    .collect();
+                for c in &r_kept {
+                    if l_cols.contains(c) {
+                        out.push(format!("{c}{sr}"));
+                    } else {
+                        out.push(c.clone());
+                    }
+                }
+                Some(out)
+            }
+        }
+        ExecPlan::Summarize { .. }
+        | ExecPlan::PivotWider { .. }
+        | ExecPlan::PivotLonger { .. }
+        | ExecPlan::Crosstab { .. } => None,
+    }
+}
+
+fn split_exec_conjuncts(re: &ExecRowExpr) -> Vec<ExecRowExpr> {
+    match re {
+        ExecRowExpr::Prim {
+            op: ExecPrimOp::Core(crate::core::syntax::PrimOp::AndBool),
+            args,
+        } if args.len() == 2 => {
+            let mut out = split_exec_conjuncts(&args[0]);
+            out.extend(split_exec_conjuncts(&args[1]));
+            out
+        }
+        ExecRowExpr::IfE {
+            cond,
+            then_br,
+            else_br,
+        } if matches!(else_br.as_ref(), ExecRowExpr::Lit(Literal::Bool(false))) => {
+            let mut out = split_exec_conjuncts(cond);
+            out.extend(split_exec_conjuncts(then_br));
+            out
+        }
+        _ => vec![re.clone()],
+    }
+}
+
+fn build_exec_conjunction(parts: &[ExecRowExpr]) -> Option<ExecRowExpr> {
+    let mut iter = parts.iter();
+    let mut acc = iter.next()?.clone();
+    for part in iter {
+        acc = ExecRowExpr::IfE {
+            cond: Box::new(acc),
+            then_br: Box::new(part.clone()),
+            else_br: Box::new(ExecRowExpr::Lit(Literal::Bool(false))),
+        };
+    }
+    Some(acc)
+}
+
 fn optimize_core_plan_inner(plan: &Plan, prog: &Program, stats: &mut OptStats) -> Plan {
     let rewritten = rewrite_core_plan(plan, prog, stats);
     prune_core_plan_derives(&rewritten, None, stats)
@@ -1299,13 +1453,13 @@ fn exec_plan_is_leftmost_input(plan: &ExecPlan, target: &str) -> bool {
 
 fn push_exec_pattern_binders(pat: &ExecPattern, bound: &mut HashSet<Ident>) {
     match pat {
-        ExecPattern::Wildcard | ExecPattern::Lit(_) => {}
+        ExecPattern::Wildcard | ExecPattern::Lit(_) | ExecPattern::Atom(_) => {}
         ExecPattern::Bind(id) => {
             bound.insert(id.clone());
         }
-        ExecPattern::Ctor { binders, .. } | ExecPattern::ListExact(binders) => {
-            for b in binders {
-                bound.insert(b.clone());
+        ExecPattern::Ctor { args, .. } | ExecPattern::Tuple(args) | ExecPattern::List(args) => {
+            for b in args {
+                push_exec_pattern_binders(b, bound);
             }
         }
     }
@@ -3092,10 +3246,18 @@ fn rewrite_exec_plan(plan: &ExecPlan, prog: &ExecProgram, stats: &mut OptStats) 
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { input, col, secret } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => ExecPlan::Pseudonymize {
             input: Box::new(rewrite_exec_plan(input, prog, stats)),
             col: col.clone(),
             secret: Box::new(optimize_exec_expr(secret, prog, stats)),
+            version: version.clone(),
+            clears: clears.clone(),
         },
     }
 }
@@ -3249,6 +3411,121 @@ fn push_or_fuse_exec_filter(input: &ExecPlan, pred: ExecRowExpr, stats: &mut Opt
             ExecPlan::Union {
                 left: Box::new(p_left),
                 right: Box::new(p_right),
+            }
+        }
+        ExecPlan::Join {
+            kind,
+            left,
+            right,
+            on,
+            suffixes,
+        } if pred_total && !pred_cols.is_empty() => {
+            let can_push_left = matches!(
+                kind,
+                JoinKind::InnerMany
+                    | JoinKind::InnerManyToOne
+                    | JoinKind::LeftManyToOne
+                    | JoinKind::Semi
+                    | JoinKind::Anti
+            );
+            let can_push_right = matches!(kind, JoinKind::InnerMany);
+            if let (Some(l_cols), Some(r_cols)) =
+                (known_exec_plan_cols(left), known_exec_plan_cols(right))
+            {
+                let same_keys: &[Ident] = match on {
+                    JoinOn::SameKeys(ks) => ks,
+                    JoinOn::Pairs(_) => &[],
+                };
+                let r_kept: Vec<&Ident> =
+                    r_cols.iter().filter(|rc| !same_keys.contains(rc)).collect();
+                let has_collision = l_cols.iter().any(|lc| r_kept.contains(&lc));
+                if !has_collision {
+                    let l_set: HashSet<&str> = l_cols.iter().map(String::as_str).collect();
+                    let r_only_set: HashSet<&str> = r_kept.iter().map(|s| s.as_str()).collect();
+                    let left_ok = can_push_left
+                        && !matches!(
+                            left.as_ref(),
+                            ExecPlan::GroupBy { .. } | ExecPlan::Summarize { .. }
+                        );
+                    let right_ok = can_push_right
+                        && !matches!(
+                            right.as_ref(),
+                            ExecPlan::GroupBy { .. } | ExecPlan::Summarize { .. }
+                        );
+                    if left_ok && pred_cols.iter().all(|c| l_set.contains(c.as_str())) {
+                        stats.predicates_pushed += 1;
+                        let pushed_l = push_or_fuse_exec_filter(left, pred, stats);
+                        return ExecPlan::Join {
+                            kind: *kind,
+                            left: Box::new(pushed_l),
+                            right: Box::new((**right).clone()),
+                            on: on.clone(),
+                            suffixes: suffixes.clone(),
+                        };
+                    }
+                    if right_ok && pred_cols.iter().all(|c| r_only_set.contains(c.as_str())) {
+                        stats.predicates_pushed += 1;
+                        let pushed_r = push_or_fuse_exec_filter(right, pred, stats);
+                        return ExecPlan::Join {
+                            kind: *kind,
+                            left: Box::new((**left).clone()),
+                            right: Box::new(pushed_r),
+                            on: on.clone(),
+                            suffixes: suffixes.clone(),
+                        };
+                    }
+
+                    let parts = split_exec_conjuncts(&pred);
+                    if parts.len() > 1 {
+                        let mut left_parts = Vec::new();
+                        let mut right_parts = Vec::new();
+                        let mut rest_parts = Vec::new();
+                        for part in parts {
+                            let mut cols = HashSet::new();
+                            exec_row_expr_cols(&part, &mut cols);
+                            if left_ok && cols.iter().all(|c| l_set.contains(c.as_str())) {
+                                left_parts.push(part);
+                            } else if right_ok
+                                && cols.iter().all(|c| r_only_set.contains(c.as_str()))
+                            {
+                                right_parts.push(part);
+                            } else {
+                                rest_parts.push(part);
+                            }
+                        }
+                        if !left_parts.is_empty() || !right_parts.is_empty() {
+                            let mut new_left = (**left).clone();
+                            if let Some(lp) = build_exec_conjunction(&left_parts) {
+                                stats.predicates_pushed += 1;
+                                new_left = push_or_fuse_exec_filter(left, lp, stats);
+                            }
+                            let mut new_right = (**right).clone();
+                            if let Some(rp) = build_exec_conjunction(&right_parts) {
+                                stats.predicates_pushed += 1;
+                                new_right = push_or_fuse_exec_filter(right, rp, stats);
+                            }
+                            let joined = ExecPlan::Join {
+                                kind: *kind,
+                                left: Box::new(new_left),
+                                right: Box::new(new_right),
+                                on: on.clone(),
+                                suffixes: suffixes.clone(),
+                            };
+                            return if let Some(rest) = build_exec_conjunction(&rest_parts) {
+                                ExecPlan::Filter {
+                                    input: Box::new(joined),
+                                    pred: rest,
+                                }
+                            } else {
+                                joined
+                            };
+                        }
+                    }
+                }
+            }
+            ExecPlan::Filter {
+                input: Box::new(input.clone()),
+                pred,
             }
         }
         other => ExecPlan::Filter {
@@ -3566,10 +3843,18 @@ fn prune_exec_plan_derives(
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        ExecPlan::Pseudonymize { input, col, secret } => ExecPlan::Pseudonymize {
+        ExecPlan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => ExecPlan::Pseudonymize {
             input: Box::new(prune_exec_plan_derives(input, None, stats)),
             col: col.clone(),
             secret: Box::new((**secret).clone()),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other @ (ExecPlan::SourceExpr(_) | ExecPlan::SourceDB { .. }) => other.clone(),
     }

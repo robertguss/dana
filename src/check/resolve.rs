@@ -53,6 +53,9 @@ pub struct ResolvedModule {
     pub module: Module,
     pub exposed_all: bool,
     pub exposed_names: HashSet<String>,
+    pub exposed_values: HashSet<String>,
+    pub exposed_types: HashSet<String>,
+    pub exposed_type_all: HashSet<String>,
 }
 
 /// Complete resolved program (root module + transitively imported local/vendor modules + policy).
@@ -500,20 +503,39 @@ fn load_recursive(
         }
     }
 
-    let (exposed_all, exposed_names) = match &module.header.expose {
-        None => (true, HashSet::new()),
-        Some(ex) => {
-            let mut set = HashSet::new();
-            for item in &ex.items {
-                match item {
-                    ExposeItem::Value(n) | ExposeItem::Type(n) | ExposeItem::TypeAll(n) => {
-                        set.insert(n.name.clone());
+    let (exposed_all, exposed_names, exposed_values, exposed_types, exposed_type_all) =
+        match &module.header.expose {
+            None => (
+                true,
+                HashSet::new(),
+                HashSet::new(),
+                HashSet::new(),
+                HashSet::new(),
+            ),
+            Some(ex) => {
+                let mut all = HashSet::new();
+                let mut values = HashSet::new();
+                let mut types = HashSet::new();
+                let mut type_all = HashSet::new();
+                for item in &ex.items {
+                    match item {
+                        ExposeItem::Value(n) => {
+                            all.insert(n.name.clone());
+                            values.insert(n.name.clone());
+                        }
+                        ExposeItem::Type(n) => {
+                            all.insert(n.name.clone());
+                            types.insert(n.name.clone());
+                        }
+                        ExposeItem::TypeAll(n) => {
+                            all.insert(n.name.clone());
+                            type_all.insert(n.name.clone());
+                        }
                     }
                 }
+                (false, all, values, types, type_all)
             }
-            (false, set)
-        }
-    };
+        };
 
     visiting.remove(&full_name);
     let idx = modules.len();
@@ -525,6 +547,9 @@ fn load_recursive(
         module,
         exposed_all,
         exposed_names,
+        exposed_values,
+        exposed_types,
+        exposed_type_all,
     });
 }
 
@@ -548,4 +573,22 @@ pub fn check_tag_declared(resolved: &ResolvedProgram, tag: &str, span: Span) -> 
             .with_primary(span, "declare custom tags at module level with `tag name`"),
         )
     }
+}
+
+/// Helper to check whether a module exposes a given value symbol name.
+#[must_use]
+pub fn is_value_exposed(m: &ResolvedModule, name: &str) -> bool {
+    m.exposed_all || m.exposed_values.contains(name)
+}
+
+/// Helper to check whether a module exposes a given type name.
+#[must_use]
+pub fn is_type_exposed(m: &ResolvedModule, name: &str) -> bool {
+    m.exposed_all || m.exposed_types.contains(name) || m.exposed_type_all.contains(name)
+}
+
+/// Helper to check whether a module exposes enum constructors for a type.
+#[must_use]
+pub fn is_type_ctors_exposed(m: &ResolvedModule, name: &str) -> bool {
+    m.exposed_all || m.exposed_type_all.contains(name)
 }
