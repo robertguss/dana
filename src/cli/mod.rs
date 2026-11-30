@@ -160,38 +160,70 @@ fn cmd_guide(args: &[String]) -> i32 {
         return 0;
     }
     let query = args.join(" ").to_ascii_lowercase();
-    let mut printing = false;
-    let mut found = false;
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut cur_heading = String::new();
+    let mut cur_body = String::new();
     for line in EMBEDDED_GUIDE.lines() {
         if line.starts_with("## ") {
-            if printing {
-                break;
+            if !cur_heading.is_empty() {
+                sections.push((cur_heading, cur_body));
             }
-            if line.to_ascii_lowercase().contains(&query) {
-                printing = true;
-                found = true;
-            }
-        }
-        if printing {
-            println!("{line}");
+            cur_heading = line.to_string();
+            cur_body = format!("{line}\n");
+        } else if !cur_heading.is_empty() {
+            cur_body.push_str(line);
+            cur_body.push('\n');
         }
     }
-    if !found {
+    if !cur_heading.is_empty() {
+        sections.push((cur_heading, cur_body));
+    }
+
+    let mut matched: Vec<&str> = sections
+        .iter()
+        .filter(|(h, _)| h.to_ascii_lowercase().contains(&query))
+        .map(|(_, body)| body.as_str())
+        .collect();
+    if matched.is_empty() {
+        matched = sections
+            .iter()
+            .filter(|(_, body)| body.to_ascii_lowercase().contains(&query))
+            .map(|(_, body)| body.as_str())
+            .collect();
+    }
+    if matched.is_empty() {
         eprintln!("dana guide: no section matching `{query}`");
         return 1;
+    }
+    for (idx, body) in matched.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        print!("{body}");
     }
     0
 }
 
 fn cmd_format(args: &[String]) -> i32 {
+    use std::io::Read as _;
+
     let mut check_only = false;
+    let mut from_stdin = false;
+    let mut to_stdout = false;
+    let mut json_out = false;
     let mut paths = Vec::new();
     for a in args {
         if matches!(a.as_str(), "--help" | "-h") {
-            println!("usage: dana format [--check] <PATH...>");
+            println!("usage: dana format [--check] [--stdin] [--stdout] [--json] [PATH...]");
             return 0;
         } else if a == "--check" {
             check_only = true;
+        } else if a == "--stdin" {
+            from_stdin = true;
+        } else if a == "--stdout" {
+            to_stdout = true;
+        } else if a == "--json" {
+            json_out = true;
         } else if a.starts_with('-') {
             eprintln!("dana format: unknown flag `{a}`");
             return 2;
@@ -199,8 +231,48 @@ fn cmd_format(args: &[String]) -> i32 {
             paths.push(PathBuf::from(a));
         }
     }
+    if from_stdin {
+        let mut src = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut src) {
+            eprintln!("dana format: cannot read stdin: {e}");
+            return 2;
+        }
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("<stdin>".to_string(), src.clone());
+        let module = match parse_module(fid, &src) {
+            Ok(m) => m,
+            Err(d) => {
+                if json_out {
+                    println!("{}", render_diagnostics_json(&[d], &sm));
+                } else {
+                    eprint!("{}", render_diagnostic(&d, &sm));
+                }
+                return 1;
+            }
+        };
+        let formatted = format_module(&module);
+        let changed = formatted != src;
+        if check_only {
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(!changed)),
+                        ("changed".to_string(), JsonValue::Bool(changed)),
+                    ]))
+                );
+            } else if changed {
+                eprintln!("would reformat <stdin>");
+                eprint!("{}", render_format_diff(&src, &formatted));
+            }
+            return if changed { 1 } else { 0 };
+        }
+        print!("{formatted}");
+        return 0;
+    }
+
     if paths.is_empty() {
-        eprintln!("dana format: provide at least one `.dana` file or directory");
+        eprintln!("dana format: provide at least one `.dana` file or directory (or `--stdin`)");
         return 2;
     }
     let files = match expand_dana_paths(&paths) {
@@ -212,7 +284,7 @@ fn cmd_format(args: &[String]) -> i32 {
     };
 
     let mut sm = SourceMap::new();
-    let mut any_diff = false;
+    let mut changed_files: Vec<String> = Vec::new();
     for path in files {
         let src = match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -225,23 +297,50 @@ fn cmd_format(args: &[String]) -> i32 {
         let module = match parse_module(fid, &src) {
             Ok(m) => m,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
+                if json_out {
+                    println!("{}", render_diagnostics_json(&[d], &sm));
+                } else {
+                    eprint!("{}", render_diagnostic(&d, &sm));
+                }
                 return 1;
             }
         };
         let formatted = format_module(&module);
+        if to_stdout {
+            print!("{formatted}");
+            continue;
+        }
         if formatted != src {
-            any_diff = true;
+            changed_files.push(path.display().to_string());
             if check_only {
-                eprintln!("would reformat {}", path.display());
-                eprint!("{}", render_format_diff(&src, &formatted));
+                if !json_out {
+                    eprintln!("would reformat {}", path.display());
+                    eprint!("{}", render_format_diff(&src, &formatted));
+                }
             } else if let Err(e) = fs::write(&path, formatted) {
                 eprintln!("dana format: cannot write `{}`: {e}", path.display());
                 return 2;
             }
         }
     }
-    if check_only && any_diff { 1 } else { 0 }
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(changed_files.is_empty())),
+                ("check".to_string(), JsonValue::Bool(check_only)),
+                (
+                    "changed_files".to_string(),
+                    JsonValue::Array(changed_files.iter().cloned().map(JsonValue::Str).collect()),
+                ),
+            ]))
+        );
+    }
+    if check_only && !changed_files.is_empty() {
+        1
+    } else {
+        0
+    }
 }
 
 const MAX_FORMAT_DIFF_LINES: usize = 40;
@@ -429,6 +528,8 @@ fn compute_format_diff_ops(a_mid: &[&str], b_mid: &[&str], prefix: usize) -> Vec
 fn cmd_check(args: &[String]) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut db_specs: Vec<(String, String)> = Vec::new();
+    let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut json_out = false;
     let mut files = Vec::new();
     let mut i = 0;
@@ -439,14 +540,20 @@ fn cmd_check(args: &[String]) -> i32 {
         } else if let Some(val) = arg.strip_prefix("--schema-lock=") {
             lock_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--db=") {
-            if let Err(e) = parse_db_binding(val) {
-                eprintln!("dana check: {e}");
-                return 2;
+            match parse_db_binding(val) {
+                Ok(pair) => db_specs.push(pair),
+                Err(e) => {
+                    eprintln!("dana check: {e}");
+                    return 2;
+                }
             }
         } else if let Some(val) = arg.strip_prefix("--attach=") {
-            if let Err(e) = crate::db::parse_attach_spec(val) {
-                eprintln!("dana check: {e}");
-                return 2;
+            match crate::db::parse_attach_spec(val) {
+                Ok(spec) => sqlite_attachments.push(spec),
+                Err(e) => {
+                    eprintln!("dana check: {e}");
+                    return 2;
+                }
             }
         } else {
             match arg {
@@ -472,9 +579,12 @@ fn cmd_check(args: &[String]) -> i32 {
                         eprintln!("dana check: `--db` requires `Name=URI`");
                         return 2;
                     };
-                    if let Err(e) = parse_db_binding(raw) {
-                        eprintln!("dana check: {e}");
-                        return 2;
+                    match parse_db_binding(raw) {
+                        Ok(pair) => db_specs.push(pair),
+                        Err(e) => {
+                            eprintln!("dana check: {e}");
+                            return 2;
+                        }
                     }
                 }
                 "--attach" => {
@@ -483,9 +593,12 @@ fn cmd_check(args: &[String]) -> i32 {
                         eprintln!("dana check: `--attach` requires `[DB:]schema=PATH`");
                         return 2;
                     };
-                    if let Err(e) = crate::db::parse_attach_spec(raw) {
-                        eprintln!("dana check: {e}");
-                        return 2;
+                    match crate::db::parse_attach_spec(raw) {
+                        Ok(spec) => sqlite_attachments.push(spec),
+                        Err(e) => {
+                            eprintln!("dana check: {e}");
+                            return 2;
+                        }
                     }
                 }
                 "--json" => json_out = true,
@@ -516,6 +629,42 @@ fn cmd_check(args: &[String]) -> i32 {
         }
     };
 
+    let live_dbs: Result<Vec<crate::db::schema_lock::LockedDb>, Diagnostic> = if db_specs.is_empty()
+    {
+        Ok(Vec::new())
+    } else {
+        let mut dbs = Vec::with_capacity(db_specs.len());
+        for (db_name, uri) in &db_specs {
+            let introspected = open_connection(uri).and_then(|mut c| {
+                if c.dialect() == SqlDialect::Sqlite {
+                    for (filter, schema, path) in &sqlite_attachments {
+                        if filter.is_none() || filter.as_deref() == Some(db_name.as_str()) {
+                            c.attach_database(schema, path)?;
+                        }
+                    }
+                }
+                c.introspect_schema(db_name)
+            });
+            match introspected {
+                Ok(locked_db) => dbs.push(locked_db),
+                Err(e) => {
+                    let diag = Diagnostic::error(
+                        DiagCode::IoError,
+                        format!("live DB introspection failed for `{db_name}`: {e}"),
+                    );
+                    if json_out {
+                        println!("{}", render_diagnostics_json(&[diag], &SourceMap::new()));
+                    } else {
+                        eprint!("{}", render_diagnostic(&diag, &SourceMap::new()));
+                    }
+                    return 1;
+                }
+            }
+        }
+        Ok(dbs)
+    };
+    let live_dbs = live_dbs.unwrap_or_default();
+
     let mut sm = SourceMap::new();
     let mut all_diags = Vec::new();
     for path in expanded {
@@ -526,23 +675,57 @@ fn cmd_check(args: &[String]) -> i32 {
                 continue;
             }
         };
-        let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
+        let base_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
             Ok(l) => l,
             Err(d) => {
                 all_diags.push(d);
                 continue;
             }
         };
+        let effective_lock = if live_dbs.is_empty() {
+            base_lock
+        } else {
+            let mut merged = base_lock.unwrap_or_default();
+            for ldb in &live_dbs {
+                let live_schemas: std::collections::HashSet<&str> = ldb
+                    .tables
+                    .iter()
+                    .filter_map(|t| t.name.split_once('.').map(|(s, _)| s))
+                    .collect();
+                let preserved_unattached: Vec<crate::db::schema_lock::LockedTable> = merged
+                    .find_db(&ldb.name)
+                    .map(|existing_db| {
+                        existing_db
+                            .tables
+                            .iter()
+                            .filter(|t| {
+                                t.name
+                                    .split_once('.')
+                                    .is_some_and(|(s, _)| !live_schemas.contains(s))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut combined = ldb.clone();
+                combined.tables.extend(preserved_unattached);
+                let (next_lock, _) = merge_schema_lock(&merged, &combined);
+                merged = next_lock;
+            }
+            Some(merged)
+        };
         match resolve_path(&path, policy, &mut sm) {
-            Ok(resolved) => match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
-                Ok(checked) => {
-                    all_diags.extend(checked.warnings.iter().cloned());
-                    if let Err(d) = lower_program(checked) {
-                        all_diags.push(d);
+            Ok(resolved) => {
+                match check_resolved_with_lock(&resolved, &sm, effective_lock.as_ref()) {
+                    Ok(checked) => {
+                        all_diags.extend(checked.warnings.iter().cloned());
+                        if let Err(d) = lower_program(checked) {
+                            all_diags.push(d);
+                        }
                     }
+                    Err(ds) => all_diags.extend(ds),
                 }
-                Err(ds) => all_diags.extend(ds),
-            },
+            }
             Err(ds) => all_diags.extend(ds),
         }
     }
@@ -580,7 +763,10 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut use_oracle = false;
     let mut oracle_steps: Option<usize> = None;
     let mut policy_path: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
+    let mut json_out = false;
+    let mut junit_out = false;
     let mut paths = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -597,9 +783,17 @@ fn cmd_test(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--schema-lock=") {
+            lock_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--filter=") {
+            filter = Some(val.to_string());
         } else {
             match arg {
                 "--oracle" => use_oracle = true,
+                "--json" => json_out = true,
+                "--junit" => junit_out = true,
                 "--oracle-steps" => {
                     if oracle_steps.is_some() {
                         eprintln!("dana test: duplicate `--oracle-steps` flag");
@@ -626,6 +820,14 @@ fn cmd_test(args: &[String]) -> i32 {
                     };
                     policy_path = Some(PathBuf::from(p));
                 }
+                "--schema-lock" => {
+                    i += 1;
+                    let Some(p) = args.get(i) else {
+                        eprintln!("dana test: `--schema-lock` requires a file path");
+                        return 2;
+                    };
+                    lock_path = Some(PathBuf::from(p));
+                }
                 "--filter" => {
                     i += 1;
                     let Some(f) = args.get(i) else {
@@ -636,7 +838,7 @@ fn cmd_test(args: &[String]) -> i32 {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]"
+                        "usage: dana test [--oracle] [--oracle-steps N] [--policy FILE] [--schema-lock FILE] [--filter SUBSTR] [--json] [--junit] [PATH...]"
                     );
                     return 0;
                 }
@@ -663,6 +865,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut sm = SourceMap::new();
     let mut total = 0usize;
     let mut failed = 0usize;
+    let mut records: Vec<(String, String, bool, Option<String>)> = Vec::new();
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         fuel: oracle_steps.unwrap_or(def_cfg.fuel),
@@ -671,39 +874,75 @@ fn cmd_test(args: &[String]) -> i32 {
     let vm_cfg = VmConfig::default();
 
     for path in files {
+        let p_str = path.display().to_string();
         let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
             Ok(p) => p,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
-                return 1;
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<policy>".to_string(), false, Some(msg)));
+                continue;
+            }
+        };
+        let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
+            Ok(l) => l,
+            Err(d) => {
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<schema.lock>".to_string(), false, Some(msg)));
+                continue;
             }
         };
         let resolved = match resolve_path(&path, policy, &mut sm) {
             Ok(r) => r,
             Err(ds) => {
-                for d in &ds {
-                    eprint!("{}", render_diagnostic(d, &sm));
+                let msg: String = ds.iter().map(|d| render_diagnostic(d, &sm)).collect();
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
                 }
-                return 1;
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<resolve>".to_string(), false, Some(msg)));
+                continue;
             }
         };
-        let checked = match check_resolved(&resolved, &sm) {
+        let checked = match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
             Ok(c) => c,
             Err(ds) => {
-                for d in &ds {
-                    eprint!("{}", render_diagnostic(d, &sm));
+                let msg: String = ds.iter().map(|d| render_diagnostic(d, &sm)).collect();
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
                 }
-                return 1;
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<check>".to_string(), false, Some(msg)));
+                continue;
             }
         };
-        for w in &checked.warnings {
-            eprint!("{}", render_diagnostic(w, &sm));
+        if !json_out && !junit_out {
+            for w in &checked.warnings {
+                eprint!("{}", render_diagnostic(w, &sm));
+            }
         }
         let lowered = match lower_program(checked) {
             Ok(l) => l,
             Err(d) => {
-                eprint!("{}", render_diagnostic(&d, &sm));
-                return 1;
+                let msg = render_diagnostic(&d, &sm);
+                if !json_out && !junit_out {
+                    eprint!("{msg}");
+                }
+                total += 1;
+                failed += 1;
+                records.push((p_str, "<lower>".to_string(), false, Some(msg)));
+                continue;
             }
         };
         let outcomes = if use_oracle {
@@ -714,26 +953,87 @@ fn cmd_test(args: &[String]) -> i32 {
         for o in outcomes {
             total += 1;
             if o.passed {
-                println!("ok   {} :: {}", path.display(), o.name);
+                if !json_out && !junit_out {
+                    println!("ok   {} :: {}", path.display(), o.name);
+                }
+                records.push((p_str.clone(), o.name, true, None));
             } else {
                 failed += 1;
-                eprintln!(
-                    "FAIL {} :: {}: {}",
-                    path.display(),
-                    o.name,
-                    o.message.as_deref().unwrap_or("failed")
-                );
+                if !json_out && !junit_out {
+                    eprintln!(
+                        "FAIL {} :: {}: {}",
+                        path.display(),
+                        o.name,
+                        o.message.as_deref().unwrap_or("failed")
+                    );
+                }
+                records.push((p_str.clone(), o.name, false, o.message));
             }
         }
     }
 
-    println!(
-        "\ntest result: {}. {} passed; {} failed",
-        if failed == 0 { "ok" } else { "FAILED" },
-        total - failed,
-        failed
-    );
+    if json_out {
+        let cases: Vec<JsonValue> = records
+            .iter()
+            .map(|(file, name, passed, msg)| {
+                let mut fields = vec![
+                    ("file".to_string(), JsonValue::Str(file.clone())),
+                    ("name".to_string(), JsonValue::Str(name.clone())),
+                    ("passed".to_string(), JsonValue::Bool(*passed)),
+                ];
+                if let Some(m) = msg {
+                    fields.push(("message".to_string(), JsonValue::Str(m.clone())));
+                }
+                JsonValue::Object(fields)
+            })
+            .collect();
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(failed == 0)),
+                ("total".to_string(), JsonValue::Number(total.to_string())),
+                (
+                    "passed".to_string(),
+                    JsonValue::Number((total - failed).to_string())
+                ),
+                ("failed".to_string(), JsonValue::Number(failed.to_string())),
+                ("tests".to_string(), JsonValue::Array(cases)),
+            ]))
+        );
+    } else if junit_out {
+        println!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"dana\" tests=\"{total}\" failures=\"{failed}\">"
+        );
+        for (file, name, passed, msg) in &records {
+            let cf = xml_attr_esc(file);
+            let cn = xml_attr_esc(name);
+            if *passed {
+                println!("  <testcase classname=\"{cf}\" name=\"{cn}\" />");
+            } else {
+                let m = xml_attr_esc(msg.as_deref().unwrap_or("failed"));
+                println!(
+                    "  <testcase classname=\"{cf}\" name=\"{cn}\"><failure message=\"{m}\" /></testcase>"
+                );
+            }
+        }
+        println!("</testsuite>");
+    } else {
+        println!(
+            "\ntest result: {}. {} passed; {} failed",
+            if failed == 0 { "ok" } else { "FAILED" },
+            total - failed,
+            failed
+        );
+    }
     if failed == 0 { 0 } else { 1 }
+}
+
+fn xml_attr_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
@@ -1226,6 +1526,7 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
     let mut sqlite_attachments: Vec<(Option<String>, String, String)> = Vec::new();
     let mut schemas: Vec<String> = Vec::new();
     let mut out_path = PathBuf::from("schema.lock");
+    let mut json_out = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -1322,9 +1623,10 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
                     };
                     out_path = PathBuf::from(p);
                 }
+                "--json" => json_out = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock]"
+                        "usage: dana schema-sync --db Name=URI [--db Name2=URI2 ...] [--attach [DB:]schema=PATH]... [--schemas s1,s2,...] [--out schema.lock] [--json]"
                     );
                     return 0;
                 }
@@ -1403,7 +1705,9 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         };
         let (merged, report) = merge_schema_lock(&lock, &fresh);
         lock = merged;
-        print!("{report}");
+        if !json_out {
+            print!("{report}");
+        }
     }
 
     if let Some(parent) = out_path.parent()
@@ -1424,7 +1728,24 @@ fn cmd_schema_sync(args: &[String]) -> i32 {
         );
         return 1;
     }
-    println!("wrote {}", out_path.display());
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(true)),
+                (
+                    "out".to_string(),
+                    JsonValue::Str(out_path.display().to_string())
+                ),
+                (
+                    "db_count".to_string(),
+                    JsonValue::Number(lock.dbs.len().to_string())
+                ),
+            ]))
+        );
+    } else {
+        println!("wrote {}", out_path.display());
+    }
     0
 }
 
@@ -1796,6 +2117,7 @@ fn cmd_explain(args: &[String]) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut explicit_dialect: Option<SqlDialect> = None;
+    let mut json_out = false;
     let mut script_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1814,6 +2136,7 @@ fn cmd_explain(args: &[String]) -> i32 {
             }
         } else {
             match arg {
+                "--json" => json_out = true,
                 "--policy" => {
                     i += 1;
                     let Some(p) = args.get(i) else {
@@ -1846,7 +2169,7 @@ fn cmd_explain(args: &[String]) -> i32 {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>"
+                        "usage: dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] [--json] <FILE>"
                     );
                     return 0;
                 }
@@ -1871,22 +2194,34 @@ fn cmd_explain(args: &[String]) -> i32 {
     let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
         Ok(p) => p,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
     let schema_lock = match load_schema_lock_for(&path, lock_path.as_deref()) {
         Ok(l) => l,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
     let resolved = match resolve_path(&path, policy, &mut sm) {
         Ok(r) => r,
         Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&ds, &sm));
+            } else {
+                for d in &ds {
+                    eprint!("{}", render_diagnostic(d, &sm));
+                }
             }
             return 1;
         }
@@ -1894,8 +2229,12 @@ fn cmd_explain(args: &[String]) -> i32 {
     let checked = match check_resolved_with_lock(&resolved, &sm, schema_lock.as_ref()) {
         Ok(c) => c,
         Err(ds) => {
-            for d in &ds {
-                eprint!("{}", render_diagnostic(d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&ds, &sm));
+            } else {
+                for d in &ds {
+                    eprint!("{}", render_diagnostic(d, &sm));
+                }
             }
             return 1;
         }
@@ -1903,34 +2242,61 @@ fn cmd_explain(args: &[String]) -> i32 {
     let lowered = match lower_program(checked) {
         Ok(l) => l,
         Err(d) => {
-            eprint!("{}", render_diagnostic(&d, &sm));
+            if json_out {
+                println!("{}", render_diagnostics_json(&[d], &sm));
+            } else {
+                eprint!("{}", render_diagnostic(&d, &sm));
+            }
             return 1;
         }
     };
 
     let report =
         render_explain_report(&lowered.exec, explicit_dialect, schema_lock.as_ref(), &path);
-    print!("{report}");
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                ("ok".to_string(), JsonValue::Bool(true)),
+                (
+                    "file".to_string(),
+                    JsonValue::Str(path.display().to_string())
+                ),
+                ("explain".to_string(), JsonValue::Str(report)),
+            ]))
+        );
+    } else {
+        print!("{report}");
+    }
     0
 }
 
 fn cmd_vendor(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "dana vendor: expected subcommand `pin` or `verify` (`dana vendor pin|verify [--dir PATH]`)"
+            "dana vendor: expected subcommand `pin`, `verify`, `add`, `update`, `list`, `audit`, or `status`"
         );
         return 2;
     };
     if matches!(sub, "--help" | "-h" | "help") {
-        println!("usage: dana vendor pin|verify [--dir PATH]");
+        println!(
+            "usage: dana vendor pin|verify|add|update|list|audit|status [--dir PATH] [--json] [SRC_FILE]"
+        );
         return 0;
     }
-    if !matches!(sub, "pin" | "verify") {
-        eprintln!("dana vendor: unknown subcommand `{sub}` (expected `pin` or `verify`)");
+    if !matches!(
+        sub,
+        "pin" | "verify" | "add" | "update" | "list" | "audit" | "status"
+    ) {
+        eprintln!(
+            "dana vendor: unknown subcommand `{sub}` (expected `pin`, `verify`, `add`, `update`, `list`, `audit`, or `status`)"
+        );
         return 2;
     }
 
     let mut vendor_dir = PathBuf::from("vendor");
+    let mut json_out = false;
+    let mut src_file: Option<PathBuf> = None;
     let mut i = 1usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1943,9 +2309,13 @@ fn cmd_vendor(args: &[String]) -> i32 {
                 return 2;
             };
             vendor_dir = PathBuf::from(p);
+        } else if arg == "--json" {
+            json_out = true;
         } else if arg.starts_with('-') {
             eprintln!("dana vendor {sub}: unknown flag `{arg}`");
             return 2;
+        } else if sub == "add" && src_file.is_none() {
+            src_file = Some(PathBuf::from(arg));
         } else {
             eprintln!("dana vendor {sub}: unexpected argument `{arg}`");
             return 2;
@@ -1954,48 +2324,201 @@ fn cmd_vendor(args: &[String]) -> i32 {
     }
 
     match sub {
-        "pin" => match pin_vendor_dir(&vendor_dir) {
-            Ok((lock, paths)) => {
-                for entry in &lock.entries {
-                    let expected = expected_vendor_module_rel_path(&entry.module);
-                    if entry.path != expected {
-                        eprintln!(
-                            "warning: vendored module `{}` is at `{}`, but `use {}` expects `{expected}`",
-                            entry.module, entry.path, entry.module
+        "add" => {
+            let Some(src) = src_file else {
+                eprintln!("dana vendor add: missing `.dana` source file path");
+                return 2;
+            };
+            let Some(fname) = src.file_name() else {
+                eprintln!("dana vendor add: invalid source path `{}`", src.display());
+                return 2;
+            };
+            if let Err(e) = fs::create_dir_all(&vendor_dir) {
+                eprintln!(
+                    "dana vendor add: cannot create `{}`: {e}",
+                    vendor_dir.display()
+                );
+                return 1;
+            }
+            let dest = vendor_dir.join(fname);
+            if let Err(e) = fs::copy(&src, &dest) {
+                eprintln!("dana vendor add: cannot copy `{}`: {e}", src.display());
+                return 1;
+            }
+            match pin_vendor_dir(&vendor_dir) {
+                Ok((lock, paths)) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            to_json_compact(&JsonValue::Object(vec![
+                                ("ok".to_string(), JsonValue::Bool(true)),
+                                (
+                                    "added".to_string(),
+                                    JsonValue::Str(dest.display().to_string())
+                                ),
+                                (
+                                    "pinned_count".to_string(),
+                                    JsonValue::Number(lock.entries.len().to_string())
+                                ),
+                            ]))
+                        );
+                    } else {
+                        println!(
+                            "added {} and pinned {} module(s)",
+                            dest.display(),
+                            paths.len()
                         );
                     }
+                    0
                 }
-                for p in &paths {
-                    println!("pinned {p}");
+                Err(msg) => {
+                    eprintln!("dana vendor add: {msg}");
+                    1
                 }
-                println!(
-                    "wrote {} ({} module(s))",
-                    vendor_dir.join("vendor.lock").display(),
-                    lock.entries.len()
-                );
+            }
+        }
+        "pin" | "update" => match pin_vendor_dir(&vendor_dir) {
+            Ok((lock, paths)) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(true)),
+                            ("action".to_string(), JsonValue::Str(sub.to_string())),
+                            (
+                                "lock_file".to_string(),
+                                JsonValue::Str(
+                                    vendor_dir.join("vendor.lock").display().to_string()
+                                )
+                            ),
+                            (
+                                "modules".to_string(),
+                                JsonValue::Array(paths.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    for entry in &lock.entries {
+                        let expected = expected_vendor_module_rel_path(&entry.module);
+                        if entry.path != expected {
+                            eprintln!(
+                                "warning: vendored module `{}` is at `{}`, but `use {}` expects `{expected}`",
+                                entry.module, entry.path, entry.module
+                            );
+                        }
+                    }
+                    for p in &paths {
+                        println!("pinned {p}");
+                    }
+                    println!(
+                        "wrote {} ({} module(s))",
+                        vendor_dir.join("vendor.lock").display(),
+                        lock.entries.len()
+                    );
+                }
                 0
             }
             Err(msg) => {
-                eprintln!("dana vendor pin: {msg}");
-                1
-            }
-        },
-        "verify" => match verify_vendor_dir(&vendor_dir) {
-            Ok(paths) => {
-                println!(
-                    "ok: verified {} vendored module(s) in {}",
-                    paths.len(),
-                    vendor_dir.join("vendor.lock").display()
-                );
-                0
-            }
-            Err(errs) => {
-                for err in errs {
-                    eprintln!("dana vendor verify: {err}");
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(false)),
+                            ("error".to_string(), JsonValue::Str(msg)),
+                        ]))
+                    );
+                } else {
+                    eprintln!("dana vendor {sub}: {msg}");
                 }
                 1
             }
         },
+        "verify" | "audit" | "status" => match verify_vendor_dir(&vendor_dir) {
+            Ok(paths) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(true)),
+                            ("action".to_string(), JsonValue::Str(sub.to_string())),
+                            (
+                                "verified_count".to_string(),
+                                JsonValue::Number(paths.len().to_string())
+                            ),
+                            (
+                                "modules".to_string(),
+                                JsonValue::Array(paths.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    println!(
+                        "ok: verified {} vendored module(s) in {}",
+                        paths.len(),
+                        vendor_dir.join("vendor.lock").display()
+                    );
+                }
+                0
+            }
+            Err(errs) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        to_json_compact(&JsonValue::Object(vec![
+                            ("ok".to_string(), JsonValue::Bool(false)),
+                            (
+                                "errors".to_string(),
+                                JsonValue::Array(errs.into_iter().map(JsonValue::Str).collect())
+                            ),
+                        ]))
+                    );
+                } else {
+                    for err in errs {
+                        eprintln!("dana vendor {sub}: {err}");
+                    }
+                }
+                1
+            }
+        },
+        "list" => {
+            let mut mods = Vec::new();
+            if vendor_dir.is_dir() {
+                let _ = collect_dana_files_rec(&vendor_dir, &mut mods);
+                mods.sort();
+            }
+            let rels: Vec<String> = mods
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&vendor_dir)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        (
+                            "dir".to_string(),
+                            JsonValue::Str(vendor_dir.display().to_string())
+                        ),
+                        (
+                            "modules".to_string(),
+                            JsonValue::Array(rels.into_iter().map(JsonValue::Str).collect())
+                        ),
+                    ]))
+                );
+            } else if rels.is_empty() {
+                println!("(no vendored modules in {})", vendor_dir.display());
+            } else {
+                for r in rels {
+                    println!("{r}");
+                }
+            }
+            0
+        }
         _ => 2,
     }
 }
@@ -2388,6 +2911,7 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     let mut format_override: Option<CliInferFormat> = None;
     let mut sheet: Option<String> = None;
     let mut include_hints = false;
+    let mut json_out = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -2460,6 +2984,7 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
                 sheet = Some(v.clone());
             }
             "--hints" => include_hints = true,
+            "--json" => json_out = true,
             "--format" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -2530,11 +3055,64 @@ fn cmd_infer_schema(args: &[String]) -> i32 {
     };
     match res {
         Ok(schema) => {
-            print!("{}", schema.render_dana_with_hints(include_hints));
+            if json_out {
+                let cols: Vec<JsonValue> = schema
+                    .cols
+                    .iter()
+                    .map(|c| {
+                        JsonValue::Object(vec![
+                            ("name".to_string(), JsonValue::Str(c.name.clone())),
+                            (
+                                "type".to_string(),
+                                JsonValue::Str(c.ty.dana_name().to_string()),
+                            ),
+                            ("nullable".to_string(), JsonValue::Bool(c.nullable)),
+                            (
+                                "non_null_count".to_string(),
+                                JsonValue::Number(c.non_null_count.to_string()),
+                            ),
+                            (
+                                "tags".to_string(),
+                                JsonValue::Array(
+                                    c.tags.iter().cloned().map(JsonValue::Str).collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(true)),
+                        ("name".to_string(), JsonValue::Str(schema.name.clone())),
+                        (
+                            "rows_sampled".to_string(),
+                            JsonValue::Number(schema.rows_sampled.to_string()),
+                        ),
+                        ("columns".to_string(), JsonValue::Array(cols)),
+                        (
+                            "dana_schema".to_string(),
+                            JsonValue::Str(schema.render_dana_with_hints(include_hints)),
+                        ),
+                    ]))
+                );
+            } else {
+                print!("{}", schema.render_dana_with_hints(include_hints));
+            }
             0
         }
         Err(msg) => {
-            eprintln!("dana infer-schema: {msg}");
+            if json_out {
+                println!(
+                    "{}",
+                    to_json_compact(&JsonValue::Object(vec![
+                        ("ok".to_string(), JsonValue::Bool(false)),
+                        ("error".to_string(), JsonValue::Str(msg)),
+                    ]))
+                );
+            } else {
+                eprintln!("dana infer-schema: {msg}");
+            }
             1
         }
     }
@@ -3059,15 +3637,8 @@ fn expand_dana_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for p in inputs {
         if p.is_dir() {
-            let entries =
-                fs::read_dir(p).map_err(|e| format!("cannot read dir `{}`: {e}", p.display()))?;
             let mut sub = Vec::new();
-            for entry in entries.flatten() {
-                let ep = entry.path();
-                if ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("dana") {
-                    sub.push(ep);
-                }
-            }
+            collect_dana_files_rec(p, &mut sub)?;
             sub.sort();
             out.extend(sub);
         } else {
@@ -3075,4 +3646,28 @@ fn expand_dana_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(out)
+}
+
+fn collect_dana_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("cannot read dir `{}`: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if ep.is_dir() {
+            if matches!(
+                name_s.as_ref(),
+                ".git" | "target" | "vendor" | "node_modules"
+            ) || name_s.starts_with('.')
+                || ep.join("dana.policy").is_file()
+            {
+                continue;
+            }
+            collect_dana_files_rec(&ep, out)?;
+        } else if ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("dana") {
+            out.push(ep);
+        }
+    }
+    Ok(())
 }
