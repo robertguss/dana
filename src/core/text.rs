@@ -3276,6 +3276,7 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
         require_attestation: false,
         allow_local_http: Vec::new(),
         allow_local_socket: Vec::new(),
+        allow_s3: Vec::new(),
         allow_write: map_decode(as_list(aw)?, |rule| {
             let [db, tbl, ts] = as_list(rule)? else {
                 return err("invalid allow-write rule");

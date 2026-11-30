@@ -109,6 +109,8 @@ COMMANDS:
       Export multi-file column-level lineage and sensitivity-flow graphs.
   index [--json] [PATH...]
       Emit a zero-LLM symbol, schema, key, relation, and sink index for the codebase.
+  replay <QUARANTINE.jsonl> --schema-file <FILE.dana> --schema <SchemaName> [--fix col=val]... [--fix-row N:col=val]... [--out PATH] [--json]
+      Apply targeted fixes to quarantined rows and re-validate incrementally without re-scanning good rows.
   vendor pin|verify [--dir PATH]
       Pin or verify SHA-256 hashes of pure-by-default vendored modules in `vendor/vendor.lock`.
   test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -162,6 +164,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "lsp" => cmd_lsp(rest),
         "lineage" => cmd_lineage(rest),
         "index" => cmd_index(rest),
+        "replay" => cmd_replay(rest),
         "kernel" => cmd_kernel(rest),
         "mcp" => cmd_mcp(rest),
         "vendor" => cmd_vendor(rest),
@@ -3925,6 +3928,230 @@ fn cmd_index(args: &[String]) -> i32 {
     };
     print!("{}", crate::lineage::render_index_json(&index));
     0
+}
+
+fn cmd_replay(args: &[String]) -> i32 {
+    let mut quarantine_path: Option<PathBuf> = None;
+    let mut schema_file: Option<PathBuf> = None;
+    let mut schema_name: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut fixes: Vec<crate::formats::quarantine::ReplayFix> = Vec::new();
+    let mut json_out = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(v) = arg.strip_prefix("--schema-file=") {
+            schema_file = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--schema=") {
+            schema_name = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--fix=") {
+            match parse_replay_fix(v, false) {
+                Ok(f) => fixes.push(f),
+                Err(e) => {
+                    eprintln!("dana replay: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--fix-row=") {
+            match parse_replay_fix(v, true) {
+                Ok(f) => fixes.push(f),
+                Err(e) => {
+                    eprintln!("dana replay: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            match arg {
+                "--schema-file" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--schema-file` requires a `.dana` file");
+                        return 2;
+                    };
+                    schema_file = Some(PathBuf::from(v));
+                }
+                "--schema" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--schema` requires a schema name");
+                        return 2;
+                    };
+                    schema_name = Some(v.clone());
+                }
+                "--out" | "-o" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--out` requires a file path");
+                        return 2;
+                    };
+                    out_path = Some(PathBuf::from(v));
+                }
+                "--fix" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--fix` requires `col=val`");
+                        return 2;
+                    };
+                    match parse_replay_fix(v, false) {
+                        Ok(f) => fixes.push(f),
+                        Err(e) => {
+                            eprintln!("dana replay: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--fix-row" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana replay: `--fix-row` requires `N:col=val`");
+                        return 2;
+                    };
+                    match parse_replay_fix(v, true) {
+                        Ok(f) => fixes.push(f),
+                        Err(e) => {
+                            eprintln!("dana replay: {e}");
+                            return 2;
+                        }
+                    }
+                }
+                "--json" => json_out = true,
+                "--help" | "-h" => {
+                    println!(
+                        "usage: dana replay <QUARANTINE.jsonl> --schema-file <FILE.dana> --schema <Name> [--fix col=val]... [--fix-row N:col=val]... [--out PATH] [--json]"
+                    );
+                    return 0;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("dana replay: unknown flag `{flag}`");
+                    return 2;
+                }
+                p if quarantine_path.is_none() => quarantine_path = Some(PathBuf::from(p)),
+                other => {
+                    eprintln!("dana replay: unexpected argument `{other}`");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(q_path), Some(s_file), Some(s_name)) = (quarantine_path, schema_file, schema_name)
+    else {
+        eprintln!("dana replay: requires <QUARANTINE.jsonl>, `--schema-file`, and `--schema`");
+        return 2;
+    };
+
+    let mut sm = SourceMap::new();
+    let resolved = match resolve_path(&s_file, None, &mut sm) {
+        Ok(r) => r,
+        Err(ds) => {
+            for d in &ds {
+                eprint!("{}", render_diagnostic(d, &sm));
+            }
+            return 1;
+        }
+    };
+    let checked = match check_resolved_with_lock(&resolved, &sm, None) {
+        Ok(c) => c,
+        Err(ds) => {
+            for d in &ds {
+                eprint!("{}", render_diagnostic(d, &sm));
+            }
+            return 1;
+        }
+    };
+    let Some(cs) = checked.exec.schemas.iter().find(|s| s.decl.name == s_name) else {
+        eprintln!(
+            "dana replay: schema `{s_name}` not found in `{}`",
+            s_file.display()
+        );
+        return 1;
+    };
+    let records = match crate::formats::quarantine::read_quarantine_jsonl(&q_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dana replay: {e}");
+            return 1;
+        }
+    };
+    let outcome = crate::formats::quarantine::replay_quarantine_records(
+        &records,
+        &cs.decl.schema.cols,
+        &fixes,
+    );
+    if let Some(ref out_p) = out_path {
+        let csv = crate::formats::quarantine::render_healed_csv(&outcome.healed);
+        if let Err(e) = fs::write(out_p, csv) {
+            eprintln!("dana replay: cannot write `{}`: {e}", out_p.display());
+            return 1;
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            to_json_compact(&JsonValue::Object(vec![
+                (
+                    "ok".to_string(),
+                    JsonValue::Bool(outcome.remaining.is_empty())
+                ),
+                (
+                    "healed_rows".to_string(),
+                    JsonValue::Number(outcome.healed.rows.len().to_string())
+                ),
+                (
+                    "remaining_bad_rows".to_string(),
+                    JsonValue::Number(outcome.remaining.len().to_string())
+                ),
+            ]))
+        );
+    } else {
+        println!(
+            "replayed {} quarantined row(s): {} healed, {} still invalid",
+            records.len(),
+            outcome.healed.rows.len(),
+            outcome.remaining.len()
+        );
+    }
+    if outcome.remaining.is_empty() { 0 } else { 1 }
+}
+
+fn parse_replay_fix(
+    raw: &str,
+    with_row: bool,
+) -> Result<crate::formats::quarantine::ReplayFix, String> {
+    if with_row {
+        let Some((row_s, kv)) = raw.split_once(':') else {
+            return Err(format!(
+                "invalid `--fix-row` `{raw}` (expected `N:col=val`)"
+            ));
+        };
+        let row_n = row_s
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid row number `{row_s}`"))?;
+        let Some((c, v)) = kv.split_once('=') else {
+            return Err(format!(
+                "invalid `--fix-row` `{raw}` (expected `N:col=val`)"
+            ));
+        };
+        Ok(crate::formats::quarantine::ReplayFix {
+            row_number: Some(row_n),
+            column: c.trim().trim_start_matches('.').to_string(),
+            value: v.to_string(),
+        })
+    } else {
+        let Some((c, v)) = raw.split_once('=') else {
+            return Err(format!("invalid `--fix` `{raw}` (expected `col=val`)"));
+        };
+        Ok(crate::formats::quarantine::ReplayFix {
+            row_number: None,
+            column: c.trim().trim_start_matches('.').to_string(),
+            value: v.to_string(),
+        })
+    }
 }
 
 fn cmd_mcp(args: &[String]) -> i32 {

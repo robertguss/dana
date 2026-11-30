@@ -1615,6 +1615,7 @@ pub struct Policy {
     pub allow_https: Vec<(String, TagSet)>,
     pub allow_local_http: Vec<(String, TagSet)>,
     pub allow_local_socket: Vec<(String, TagSet)>,
+    pub allow_s3: Vec<(String, TagSet)>,
     pub allow_write: Vec<PolicyWriteRule>,
 }
 
@@ -1636,6 +1637,7 @@ impl Default for Policy {
             allow_https: Vec::new(),
             allow_local_http: Vec::new(),
             allow_local_socket: Vec::new(),
+            allow_s3: Vec::new(),
             allow_write: Vec::new(),
         }
     }

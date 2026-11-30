@@ -145,6 +145,14 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
                 policy.allow_export.push((prefix, tags));
                 continue;
             }
+            if let Some(after) = rest.strip_prefix("s3")
+                && after.starts_with(char::is_whitespace)
+            {
+                let (prefix, tail) = parse_quoted_string(after.trim(), span)?;
+                let tags = parse_tags_clause(tail.trim(), span)?;
+                policy.allow_s3.push((prefix, tags));
+                continue;
+            }
             if let Some(after) = rest.strip_prefix("https")
                 && after.starts_with(char::is_whitespace)
             {
