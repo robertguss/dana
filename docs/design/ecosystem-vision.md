@@ -1,6 +1,7 @@
 # Dana + Mo Ecosystem Vision & Brainstorm
 
 > **Status:** Living Brainstorm & Architecture Capture (Post-`v0.7.2`, pre-1.0)
+> **Master Audit & GOAT Roadmap:** [goat-audit-and-vision.md](goat-audit-and-vision.md) (Ground-truth `v0.7.3` audit, 8 category-defining breakthroughs, 4-wave Dana roadmap, & cross-ecosystem elevation plan)
 > **Scope:** Uniting **Dana** with **Mo**, **MoDB**, **Arvo**, **MoBrowse**, **Mosh**, and **Keel Data Stack** to power interactive data apps, dashboards, and an end-to-end two-language ecosystem.
 
 ---
@@ -91,3 +92,4 @@ Directly closes the 4 paper cuts surfaced by all four frontier/compact AI models
 | **Q2** | Top 1–2 Dana ecosystem projects to build alongside Mo's stack | **`arvo-dana`** (reusable Mo bridge package) + **DanaBook** (`/home/exedev/code/danabook`) with Streamable HTTP `POST /mcp`, live SSE UI sync, MoDB Speculative `World` AI branches, & thin `danabook mcp` stdio bridge | **Approved** |
 | **Q3** | Arvo ↔ Dana execution model (subprocess vs. warm UDS worker vs. hybrid) | Warm **`dana kernel`** (loopback HTTP/JSON with in-memory `Arc<VmTable>` cell cache + reactive DAG) inside `/home/exedev/code/dana` + optional standalone `dana run --json` | **Approved** |
 | **Q4** | Execution order (`v0.7.3` polish first vs. bridge/app prototype first) | Bundle `v0.7.3` DX & testability fixes (assert line/diffs, `Console.fake` `crosstab`, `Files.fake_writer`/`DB.fake_write_table`, guide docs) right into Phase 1 alongside `dana kernel` (see [danabook-plan.md](danabook-plan.md)) | **Approved** |
+| **Q5** | Full `v0.7.3` GOAT gap audit, breakthroughs & cross-ecosystem "rising tide" plan | Capture full audit + 8 breakthroughs + 4-wave roadmap in [goat-audit-and-vision.md](goat-audit-and-vision.md), plan all Dana waves via `/plan`, then expand shared contracts & upgrades across Keel Stack, DanaBook, and Mo/MoDB/Arvo/Mosh/MoBrowse | **Captured (Ready for `/plan`)** |
