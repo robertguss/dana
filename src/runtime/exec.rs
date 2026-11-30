@@ -1993,6 +1993,20 @@ impl<'a> Evaluator<'a> {
                 [Val::Text(s)] => EvalOut::Ok(try_parse_float_text(s)),
                 _ => EvalOut::Failed("TryParseFloat requires Text".to_string()),
             },
+            ExecPrimOp::IsVariant(variant) => match args {
+                [v] => {
+                    let actual = match v {
+                        Val::OptNone => "None",
+                        Val::OptSome(_) => "Some",
+                        Val::ResOk(_) => "Ok",
+                        Val::ResErr(_) => "Error",
+                        Val::Ctor { ctor_name, .. } => ctor_name.as_str(),
+                        _ => "",
+                    };
+                    EvalOut::Ok(Val::Bool(actual == variant))
+                }
+                _ => EvalOut::Failed("IsVariant requires one argument".to_string()),
+            },
             ExecPrimOp::InList => match args {
                 [v, Val::List(xs)] => EvalOut::Ok(Val::Bool(eval_in_list(v, xs))),
                 _ => EvalOut::Failed("InList requires (Val, List)".to_string()),
@@ -7703,7 +7717,42 @@ fn eval_crosstab(
     })
 }
 
+fn pattern_matches(pat: &ExecPattern, val: &Val) -> bool {
+    match (pat, val) {
+        (ExecPattern::Wildcard | ExecPattern::Bind(_), _) => true,
+        (ExecPattern::Lit(l), v) => val_eq(&eval_literal(l), v),
+        (ExecPattern::Atom(a), Val::Text(s)) => s == &format!(":{a}"),
+        (ExecPattern::Tuple(ps), Val::Tuple(xs)) | (ExecPattern::List(ps), Val::List(xs)) => {
+            ps.len() == xs.len() && ps.iter().zip(xs).all(|(p, x)| pattern_matches(p, x))
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::OptNone) => ctor == "None" && args.is_empty(),
+        (ExecPattern::Ctor { ctor, args }, Val::OptSome(x)) => {
+            ctor == "Some" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::ResOk(x)) => {
+            ctor == "Ok" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (ExecPattern::Ctor { ctor, args }, Val::ResErr(x)) => {
+            ctor == "Error" && args.len() == 1 && pattern_matches(&args[0], x)
+        }
+        (
+            ExecPattern::Ctor { ctor, args },
+            Val::Ctor {
+                ctor_name, fields, ..
+            },
+        ) => {
+            ctor == ctor_name
+                && args.len() == fields.len()
+                && args.iter().zip(fields).all(|(p, x)| pattern_matches(p, x))
+        }
+        _ => false,
+    }
+}
+
 fn match_pattern_take(pat: &ExecPattern, val: &mut Val) -> Option<Vec<(Ident, Val)>> {
+    if !pattern_matches(pat, val) {
+        return None;
+    }
     match pat {
         ExecPattern::Wildcard => Some(Vec::new()),
         ExecPattern::Bind(name) => Some(vec![(name.clone(), std::mem::take(val))]),
@@ -7714,32 +7763,56 @@ fn match_pattern_take(pat: &ExecPattern, val: &mut Val) -> Option<Vec<(Ident, Va
                 None
             }
         }
-        ExecPattern::ListExact(binders) => match val {
-            Val::List(xs) if xs.len() == binders.len() => {
-                let moved = std::mem::take(xs);
-                Some(binders.iter().cloned().zip(moved).collect())
+        ExecPattern::Atom(a) => {
+            if matches!(val, Val::Text(s) if s == &format!(":{a}")) {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+        ExecPattern::Tuple(pats) => match val {
+            Val::Tuple(xs) if xs.len() == pats.len() => {
+                let mut moved = std::mem::take(xs);
+                let mut out = Vec::new();
+                for (p, v) in pats.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
             _ => None,
         },
-        ExecPattern::Ctor { ctor, binders } => match (ctor.as_str(), val) {
-            ("Ok", Val::ResOk(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+        ExecPattern::List(pats) => match val {
+            Val::List(xs) if xs.len() == pats.len() => {
+                let mut moved = std::mem::take(xs);
+                let mut out = Vec::new();
+                for (p, v) in pats.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
-            ("Error", Val::ResErr(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+            _ => None,
+        },
+        ExecPattern::Ctor { ctor, args } => match (ctor.as_str(), val) {
+            ("Ok", Val::ResOk(v)) if args.len() == 1 => match_pattern_take(&args[0], v.as_mut()),
+            ("Error", Val::ResErr(v)) if args.len() == 1 => {
+                match_pattern_take(&args[0], v.as_mut())
             }
-            ("Some", Val::OptSome(v)) if binders.len() == 1 => {
-                Some(vec![(binders[0].clone(), std::mem::take(v.as_mut()))])
+            ("Some", Val::OptSome(v)) if args.len() == 1 => {
+                match_pattern_take(&args[0], v.as_mut())
             }
-            ("None", Val::OptNone) if binders.is_empty() => Some(Vec::new()),
+            ("None", Val::OptNone) if args.is_empty() => Some(Vec::new()),
             (
                 c,
                 Val::Ctor {
                     ctor_name, fields, ..
                 },
-            ) if c == ctor_name && fields.len() == binders.len() => {
-                let moved = std::mem::take(fields);
-                Some(binders.iter().cloned().zip(moved).collect())
+            ) if c == ctor_name && fields.len() == args.len() => {
+                let mut moved = std::mem::take(fields);
+                let mut out = Vec::new();
+                for (p, v) in args.iter().zip(moved.iter_mut()) {
+                    out.extend(match_pattern_take(p, v)?);
+                }
+                Some(out)
             }
             _ => None,
         },

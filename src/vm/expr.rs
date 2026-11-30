@@ -3169,6 +3169,22 @@ pub fn eval_scalar_exec_prim(
                 "TryParseFloat requires Text".to_string(),
             )),
         },
+        ExecPrimOp::IsVariant(variant) => match args {
+            [v] => {
+                let actual = match v {
+                    Val::OptNone => "None",
+                    Val::OptSome(_) => "Some",
+                    Val::ResOk(_) => "Ok",
+                    Val::ResErr(_) => "Error",
+                    Val::Ctor { ctor_name, .. } => ctor_name.as_str(),
+                    _ => "",
+                };
+                Ok(Val::Bool(actual == variant))
+            }
+            _ => Err(RowEvalErr::Failed(
+                "IsVariant requires one argument".to_string(),
+            )),
+        },
         ExecPrimOp::InList => match args {
             [v, Val::List(xs)] => Ok(Val::Bool(eval_in_list(v, xs))),
             _ => Err(RowEvalErr::Failed(

@@ -74,6 +74,7 @@ pub enum ExecPrimOp {
     TryParseFloat,
     // Membership predicate
     InList,
+    IsVariant(Ident),
     // Numeric clamping and step rounding
     ClampInt,
     ClampFloat,
@@ -553,9 +554,11 @@ pub struct ExecCaseArm {
 pub enum ExecPattern {
     Wildcard,
     Bind(Ident),
-    Ctor { ctor: Ident, binders: Vec<Ident> },
     Lit(Literal),
-    ListExact(Vec<Ident>),
+    Atom(String),
+    Tuple(Vec<ExecPattern>),
+    List(Vec<ExecPattern>),
+    Ctor { ctor: Ident, args: Vec<ExecPattern> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2826,7 +2829,19 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     let mut arm_meta = Vec::with_capacity(arms.len());
                     for a in arms {
                         let pair = match &a.pattern {
-                            ExecPattern::Ctor { ctor, binders } => (ctor.clone(), binders.clone()),
+                            ExecPattern::Ctor { ctor, args } => {
+                                let mut binders = Vec::with_capacity(args.len());
+                                for (arg_idx, arg) in args.iter().enumerate() {
+                                    match arg {
+                                        ExecPattern::Bind(id) => binders.push(id.clone()),
+                                        ExecPattern::Wildcard => {
+                                            binders.push(format!("_w{arg_idx}"));
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                                (ctor.clone(), binders)
+                            }
                             ExecPattern::Wildcard => ("_".to_string(), Vec::new()),
                             _ => return None,
                         };

@@ -160,11 +160,13 @@ struct Checker<'a> {
     checked_funs: HashMap<Ident, ExecFun>,
     in_progress_fns: HashSet<Ident>,
     table_row_schemas: HashMap<Ident, TableTy>,
+    type_owners: HashMap<Ident, usize>,
     temp_counter: usize,
     spans: Vec<(Ident, String, Span)>,
     flow_stack: Vec<FlowState>,
     loop_state_stack: Vec<Vec<Ident>>,
     current_fn_declared_ret: Option<LTy>,
+    current_mod_idx: usize,
     warnings: Vec<Diagnostic>,
 }
 
@@ -209,12 +211,210 @@ impl<'a> Checker<'a> {
             checked_funs: HashMap::new(),
             in_progress_fns: HashSet::new(),
             table_row_schemas: HashMap::new(),
+            type_owners: HashMap::new(),
             temp_counter: 0,
             spans: Vec::new(),
             flow_stack: Vec::new(),
             loop_state_stack: Vec::new(),
             current_fn_declared_ret: None,
+            current_mod_idx: 0,
             warnings: Vec::new(),
+        }
+    }
+
+    fn lowered_symbol_name(&self, mod_idx: usize, name: &str) -> Ident {
+        if mod_idx == 0 {
+            name.to_string()
+        } else {
+            format!(
+                "{}__{name}",
+                self.resolved.modules[mod_idx].full_name.replace('.', "__")
+            )
+        }
+    }
+
+    fn module_idx_for_use(&self, u: &ast::UseDecl) -> Option<usize> {
+        let full = crate::check::resolve::join_module_path(&u.path);
+        self.resolved
+            .modules
+            .iter()
+            .enumerate()
+            .find_map(|(idx, m)| {
+                (m.full_name == full || m.full_name.rsplit('.').next() == Some(full.as_str()))
+                    .then_some(idx)
+            })
+    }
+
+    fn resolve_scoped_fn_name(&self, name: &str) -> Option<Ident> {
+        let local = self.lowered_symbol_name(self.current_mod_idx, name);
+        if self.fn_sigs.contains_key(&local) {
+            return Some(local);
+        }
+        for u in &self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+        {
+            let Some(target_idx) = self.module_idx_for_use(u) else {
+                continue;
+            };
+            if let Some(items) = &u.items
+                && !items.iter().any(|i| i.name == name)
+            {
+                continue;
+            }
+            let target = &self.resolved.modules[target_idx];
+            if !crate::check::resolve::is_value_exposed(target, name) {
+                continue;
+            }
+            let key = self.lowered_symbol_name(target_idx, name);
+            if self.fn_sigs.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn resolve_scoped_const_name(&self, name: &str) -> Option<Ident> {
+        let local = self.lowered_symbol_name(self.current_mod_idx, name);
+        if self.consts.contains_key(&local) {
+            return Some(local);
+        }
+        for u in &self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+        {
+            let Some(target_idx) = self.module_idx_for_use(u) else {
+                continue;
+            };
+            if let Some(items) = &u.items
+                && !items.iter().any(|i| i.name == name)
+            {
+                continue;
+            }
+            let target = &self.resolved.modules[target_idx];
+            if !crate::check::resolve::is_value_exposed(target, name) {
+                continue;
+            }
+            let key = self.lowered_symbol_name(target_idx, name);
+            if self.consts.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn type_visible_from_module(&self, name: &str, owner_idx: usize) -> bool {
+        if owner_idx == self.current_mod_idx {
+            return true;
+        }
+        self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+            .iter()
+            .any(|u| {
+                self.module_idx_for_use(u) == Some(owner_idx)
+                    && u.items
+                        .as_ref()
+                        .is_none_or(|items| items.iter().any(|i| i.name == name))
+                    && crate::check::resolve::is_type_exposed(
+                        &self.resolved.modules[owner_idx],
+                        name,
+                    )
+            })
+    }
+
+    fn check_type_visible(&mut self, name: &str, span: Span) -> bool {
+        let Some(owner_idx) = self.type_owners.get(name).copied() else {
+            return false;
+        };
+        if self.type_visible_from_module(name, owner_idx) {
+            return true;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                DiagCode::ResolveError,
+                format!(
+                    "type `{name}` is not exposed by module `{}`",
+                    self.resolved.modules[owner_idx].full_name
+                ),
+            )
+            .with_span(span),
+        );
+        false
+    }
+
+    fn enum_ctor_visible(&self, ctor: &str) -> bool {
+        let Some((enum_name, _)) = self.ctor_to_enum.get(ctor) else {
+            return true;
+        };
+        let Some(owner_idx) = self.type_owners.get(enum_name).copied() else {
+            return true;
+        };
+        if owner_idx == self.current_mod_idx {
+            return true;
+        }
+        self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+            .iter()
+            .any(|u| {
+                self.module_idx_for_use(u) == Some(owner_idx)
+                    && u.items.as_ref().is_none_or(|items| {
+                        items.iter().any(|i| i.name == *enum_name || i.name == ctor)
+                    })
+                    && crate::check::resolve::is_type_ctors_exposed(
+                        &self.resolved.modules[owner_idx],
+                        enum_name,
+                    )
+            })
+    }
+
+    fn validate_use_items(&mut self) {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            let _ = mod_idx;
+            for u in &rm.module.header.uses {
+                let Some(items) = &u.items else {
+                    continue;
+                };
+                let Some(target_idx) = self.module_idx_for_use(u) else {
+                    continue;
+                };
+                let target = &self.resolved.modules[target_idx];
+                for item in items {
+                    let name = &item.name;
+                    let is_value = target.module.items.iter().any(|top| match top {
+                        TopItem::Fn(f) => f.name.name == *name,
+                        TopItem::Const(c) => c.name.name == *name,
+                        _ => false,
+                    });
+                    let is_type = target.module.items.iter().any(|top| match top {
+                        TopItem::Schema(sc) => sc.name.name == *name,
+                        TopItem::Struct(st) => st.name.name == *name,
+                        TopItem::Enum(en) => en.name.name == *name,
+                        _ => false,
+                    });
+                    let exposed = (is_value
+                        && crate::check::resolve::is_value_exposed(target, name))
+                        || (is_type && crate::check::resolve::is_type_exposed(target, name));
+                    if !exposed {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::ResolveError,
+                                format!(
+                                    "`use {}` item `{name}` does not exist or is not exposed by module `{}`",
+                                    crate::check::resolve::join_module_path(&u.path),
+                                    target.full_name
+                                ),
+                            )
+                            .with_span(item.span),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -244,29 +444,36 @@ impl<'a> Checker<'a> {
 
     fn check_all(&mut self) -> Result<(), Vec<Diagnostic>> {
         // 1. Collect enums, structs, schemas across all resolved modules.
-        for rm in &self.resolved.modules {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Enum(e) = item {
+                    self.type_owners.insert(e.name.name.clone(), mod_idx);
                     self.register_enum(e);
                 }
             }
         }
-        for rm in &self.resolved.modules {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Schema(s) = item {
+                    self.type_owners.insert(s.name.name.clone(), mod_idx);
                     self.register_schema_header(s);
                 }
             }
         }
-        for rm in &self.resolved.modules {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Struct(s) = item {
+                    self.type_owners.insert(s.name.name.clone(), mod_idx);
                     self.register_struct(s);
                 }
             }
         }
         // Compile schema `where` constraints now that all schemas/types are known.
-        for rm in &self.resolved.modules {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Schema(s) = item {
                     self.compile_schema_constraints(s);
@@ -274,21 +481,25 @@ impl<'a> Checker<'a> {
             }
         }
         // 2. Register constants.
-        for rm in &self.resolved.modules {
+        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Const(c) = item {
-                    self.register_const(c);
+                    self.register_const(mod_idx, c);
                 }
             }
         }
         // 3. Register function signatures (checking parameter policy ceilings).
         for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
+            self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Fn(f) = item {
                     self.register_fn_sig(mod_idx, rm.origin, f);
                 }
             }
         }
+        self.current_mod_idx = 0;
+        self.validate_use_items();
         if !self.diags.is_empty() {
             return Err(std::mem::take(&mut self.diags));
         }
@@ -713,10 +924,18 @@ impl<'a> Checker<'a> {
             }
             other => {
                 if self.structs.contains_key(other) || self.enums.contains_key(other) {
-                    Ty::Data(other.to_string())
+                    if self.check_type_visible(other, span) {
+                        Ty::Data(other.to_string())
+                    } else {
+                        Ty::Unit
+                    }
                 } else if self.schemas.contains_key(other) {
                     // Schema name used directly inside `Table(Schema)` is handled by `resolve_table_type`.
-                    Ty::Data(other.to_string())
+                    if self.check_type_visible(other, span) {
+                        Ty::Data(other.to_string())
+                    } else {
+                        Ty::Unit
+                    }
                 } else {
                     self.diags.push(
                         Diagnostic::error(DiagCode::TypeError, format!("unknown type `{other}`"))
@@ -737,8 +956,15 @@ impl<'a> Checker<'a> {
             if name.name == "BadRow" {
                 return self.resolve_named_type(name, iargs, inner.span);
             }
-            if let Some(cs) = self.schemas.get(&name.name) {
-                return Ty::Table(cs.decl.schema.clone());
+            if let Some(schema) = self
+                .schemas
+                .get(&name.name)
+                .map(|cs| cs.decl.schema.clone())
+            {
+                if self.check_type_visible(&name.name, name.span) {
+                    return Ty::Table(schema);
+                }
+                return Ty::Table(TableTy::default());
             }
             self.diags.push(
                 Diagnostic::error(
@@ -1388,7 +1614,7 @@ impl<'a> Checker<'a> {
         );
     }
 
-    fn register_const(&mut self, c: &ast::ConstDecl) {
+    fn register_const(&mut self, mod_idx: usize, c: &ast::ConstDecl) {
         let expected = c.ty.as_ref().map(|t| self.resolve_type(t));
         let empty_env = HashMap::new();
         let (expr, lty) = self.check_expr(
@@ -1411,11 +1637,12 @@ impl<'a> Checker<'a> {
             );
             Literal::Unit
         };
-        self.const_order.push(c.name.name.clone());
+        let lowered_name = self.lowered_symbol_name(mod_idx, &c.name.name);
+        self.const_order.push(lowered_name.clone());
         self.consts.insert(
-            c.name.name.clone(),
+            lowered_name.clone(),
             ConstDecl {
-                name: c.name.name.clone(),
+                name: lowered_name,
                 lty,
                 value: lit,
             },
@@ -1448,13 +1675,14 @@ impl<'a> Checker<'a> {
             let rtags = self.resolve_tags(&r.tags);
             LTy::new(rty, rtags)
         });
+        let lowered_name = self.lowered_symbol_name(mod_idx, &f.name.name);
         self.spans
-            .push((f.name.name.clone(), f.name.name.clone(), f.span));
-        self.fn_order.push(f.name.name.clone());
+            .push((lowered_name.clone(), f.name.name.clone(), f.span));
+        self.fn_order.push(lowered_name.clone());
         self.fn_sigs.insert(
-            f.name.name.clone(),
+            lowered_name.clone(),
             FnSig {
-                name: f.name.name.clone(),
+                name: lowered_name,
                 params,
                 ret,
                 is_pure,
@@ -1484,6 +1712,7 @@ impl<'a> Checker<'a> {
         let outer_flow = std::mem::take(&mut self.flow_stack);
         let outer_loops = std::mem::take(&mut self.loop_state_stack);
         let outer_decl_ret = std::mem::replace(&mut self.current_fn_declared_ret, sig.ret.clone());
+        let outer_mod_idx = std::mem::replace(&mut self.current_mod_idx, sig.module_idx);
 
         let mut env: HashMap<Ident, VarBinding> = HashMap::new();
         for (pname, plty) in &sig.params {
@@ -1649,7 +1878,7 @@ impl<'a> Checker<'a> {
             self.check_spec_block(&ex_name, FunKind::ExampleDecl, ex_stmts, true);
         }
 
-        let _ = sig.module_idx;
+        self.current_mod_idx = outer_mod_idx;
         Some(final_ret)
     }
 
@@ -3062,8 +3291,10 @@ impl<'a> Checker<'a> {
             ExprKind::Ident(name) => {
                 if let Some(b) = env.get(name) {
                     (ExecExpr::Var(name.clone()), b.lty.clone())
-                } else if let Some(c) = self.consts.get(name) {
-                    (ExecExpr::ConstRef(name.clone()), c.lty.clone())
+                } else if let Some(const_name) = self.resolve_scoped_const_name(name)
+                    && let Some(c) = self.consts.get(&const_name)
+                {
+                    (ExecExpr::ConstRef(const_name.clone()), c.lty.clone())
                 } else {
                     self.diags.push(
                         Diagnostic::error(
@@ -3089,7 +3320,9 @@ impl<'a> Checker<'a> {
                         LTy::public(Ty::Option(Box::new(inner))),
                     );
                 }
-                if let Some((enum_name, idx)) = self.ctor_to_enum.get(name).cloned() {
+                if let Some((enum_name, idx)) = self.ctor_to_enum.get(name).cloned()
+                    && self.enum_ctor_visible(name)
+                {
                     let fields_len = self
                         .enums
                         .get(&enum_name)
@@ -3105,6 +3338,18 @@ impl<'a> Checker<'a> {
                             LTy::public(Ty::Data(enum_name)),
                         );
                     }
+                }
+                if self.ctor_to_enum.contains_key(name) && !self.enum_ctor_visible(name) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::ResolveError,
+                            format!(
+                                "constructor `{name}` is not exposed outside its defining module"
+                            ),
+                        )
+                        .with_span(expr.span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 }
                 // CapNames can also be passed as schema/db/namespace names in specific calls
                 // (handled at Call/Field sites); as a standalone expression, treat as label.
@@ -3568,14 +3813,14 @@ impl<'a> Checker<'a> {
                         ExecCaseArm {
                             pattern: ExecPattern::Ctor {
                                 ctor: "Ok".to_string(),
-                                binders: vec![ok_var.clone()],
+                                args: vec![ExecPattern::Bind(ok_var.clone())],
                             },
                             body: ExecExpr::Var(ok_var),
                         },
                         ExecCaseArm {
                             pattern: ExecPattern::Ctor {
                                 ctor: "Error".to_string(),
-                                binders: vec![err_var],
+                                args: vec![ExecPattern::Bind(err_var)],
                             },
                             body: err_arm_body,
                         },
@@ -3632,14 +3877,14 @@ impl<'a> Checker<'a> {
                     ExecCaseArm {
                         pattern: ExecPattern::Ctor {
                             ctor: "Some".to_string(),
-                            binders: vec![some_v.clone()],
+                            args: vec![ExecPattern::Bind(some_v.clone())],
                         },
                         body: ExecExpr::Var(some_v),
                     },
                     ExecCaseArm {
                         pattern: ExecPattern::Ctor {
                             ctor: "None".to_string(),
-                            binders: Vec::new(),
+                            args: Vec::new(),
                         },
                         body: rex,
                     },
@@ -3707,6 +3952,98 @@ impl<'a> Checker<'a> {
         scope: LocalScopeKind,
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
+        if op == BinOp::Is {
+            let rhs_name = match &rhs.kind {
+                ExprKind::None => Some("None".to_string()),
+                ExprKind::CapName(n) | ExprKind::Ident(n) => Some(n.clone()),
+                _ => None,
+            };
+            let tags = llty.effective_tags();
+            let Some(name) = rhs_name else {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "right side of `is` must be a type or variant name",
+                    )
+                    .with_span(rhs.span),
+                );
+                return (
+                    ExecExpr::Lit(Literal::Bool(false)),
+                    LTy::new(Ty::Bool, tags),
+                );
+            };
+            let variant = match (name.as_str(), &llty.ty) {
+                ("None" | "Some", Ty::Option(_)) => Some(name.clone()),
+                ("Ok" | "Error", Ty::Result { .. }) => Some(name.clone()),
+                (_, Ty::Data(dname))
+                    if self
+                        .enums
+                        .get(dname)
+                        .is_some_and(|d| d.ctors.iter().any(|c| c.name == name)) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
+            if let Some(variant) = variant {
+                return (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::IsVariant(variant),
+                        args: vec![lex],
+                    },
+                    LTy::new(Ty::Bool, tags),
+                );
+            }
+            let type_matches = match name.as_str() {
+                "Int" => matches!(llty.ty, Ty::Int),
+                "Decimal" => matches!(llty.ty, Ty::Decimal),
+                "Float" => matches!(llty.ty, Ty::Float),
+                "Text" => matches!(llty.ty, Ty::Text),
+                "Bool" => matches!(llty.ty, Ty::Bool),
+                "Date" => matches!(llty.ty, Ty::Date),
+                "Timestamp" => matches!(llty.ty, Ty::Timestamp),
+                "Duration" => matches!(llty.ty, Ty::Duration),
+                "Bytes" => matches!(llty.ty, Ty::Bytes),
+                "List" => matches!(llty.ty, Ty::List(_)),
+                "Map" => matches!(llty.ty, Ty::Map { .. }),
+                "Table" => matches!(llty.ty, Ty::Table(_)),
+                "Option" => matches!(llty.ty, Ty::Option(_)),
+                "Result" => matches!(llty.ty, Ty::Result { .. }),
+                other => matches!(&llty.ty, Ty::Data(dname) if dname == other),
+            };
+            let known_type = matches!(
+                name.as_str(),
+                "Int"
+                    | "Decimal"
+                    | "Float"
+                    | "Text"
+                    | "Bool"
+                    | "Date"
+                    | "Timestamp"
+                    | "Duration"
+                    | "Bytes"
+                    | "List"
+                    | "Map"
+                    | "Table"
+                    | "Option"
+                    | "Result"
+            ) || self.enums.contains_key(&name)
+                || self.structs.contains_key(&name)
+                || self.schemas.contains_key(&name);
+            if !known_type {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("unknown type or variant `{name}` on right side of `is`"),
+                    )
+                    .with_span(rhs.span),
+                );
+            }
+            return (
+                ExecExpr::Lit(Literal::Bool(type_matches)),
+                LTy::new(Ty::Bool, tags),
+            );
+        }
         let rhs_hint = match &llty.ty {
             Ty::Option(inner)
                 if matches!(op, BinOp::Eq | BinOp::Ne) && !matches!(rhs.kind, ExprKind::None) =>
@@ -3894,6 +4231,40 @@ impl<'a> Checker<'a> {
                 )
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                fn ordered_base(ty: &Ty) -> Option<&Ty> {
+                    match ty {
+                        Ty::Option(inner) => Some(inner.as_ref()),
+                        other => Some(other),
+                    }
+                }
+                let ordered = matches!(
+                    (ordered_base(&llty.ty), ordered_base(&rlty.ty)),
+                    (Some(a), Some(b))
+                        if a == b
+                            && matches!(
+                                a,
+                                Ty::Int
+                                    | Ty::Decimal
+                                    | Ty::Float
+                                    | Ty::Text
+                                    | Ty::Date
+                                    | Ty::Timestamp
+                                    | Ty::Duration
+                                    | Ty::Bool
+                            )
+                );
+                if !ordered {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "incompatible operand types for comparison: {:?} and {:?}",
+                                llty.ty, rlty.ty
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                }
                 let pop = match op {
                     BinOp::Lt => PrimOp::Lt,
                     BinOp::Le => PrimOp::Le,
@@ -4011,20 +4382,28 @@ impl<'a> Checker<'a> {
                     LTy::new(rty, tags),
                 )
             }
-            BinOp::Mod => (
-                ExecExpr::Prim {
-                    op: ExecPrimOp::Core(PrimOp::ModInt),
-                    args: vec![lex, rex],
-                },
-                LTy::new(Ty::Int, tags),
-            ),
-            BinOp::Is => (
-                ExecExpr::Prim {
-                    op: ExecPrimOp::Core(PrimOp::Eq),
-                    args: vec![lex, rex],
-                },
-                LTy::new(Ty::Bool, tags),
-            ),
+            BinOp::Mod => {
+                if llty.ty != Ty::Int || rlty.ty != Ty::Int {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "`%` requires Int operands, found {:?} and {:?}",
+                                llty.ty, rlty.ty
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                }
+                (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::ModInt),
+                        args: vec![lex, rex],
+                    },
+                    LTy::new(Ty::Int, tags),
+                )
+            }
+            BinOp::Is => unreachable!("handled before RHS expression checking"),
             BinOp::Pipe | BinOp::Coalesce => unreachable!("handled above"),
         }
     }
@@ -4366,7 +4745,9 @@ impl<'a> Checker<'a> {
             );
         }
 
-        if let Some(sig) = self.fn_sigs.get(fname).cloned() {
+        if let Some(resolved_fname) = self.resolve_scoped_fn_name(fname)
+            && let Some(sig) = self.fn_sigs.get(&resolved_fname).cloned()
+        {
             if !sig.is_pure && !pc.is_empty() {
                 self.diags.push(
                     Diagnostic::error(
@@ -4380,7 +4761,7 @@ impl<'a> Checker<'a> {
                 );
             }
             let ret_lty = self
-                .ensure_fn_checked(fname)
+                .ensure_fn_checked(&resolved_fname)
                 .or(sig.ret)
                 .unwrap_or_else(|| LTy::public(Ty::Unit));
             let total_args = 1 + rest_args.len();
@@ -8245,7 +8626,71 @@ impl<'a> Checker<'a> {
         while let Some(step) = steps.pop() {
             let (next_ex, next_lty) = match step {
                 PostfixStep::Field(member, sp) => {
-                    self.check_field_access_on_val(cur_ex, cur_lty, member, sp, scope)
+                    if let ExecExpr::Lit(Literal::Text(ns)) = &cur_ex
+                        && let Some((target_idx, target)) =
+                            self.resolved.modules.iter().enumerate().find(|(_, m)| {
+                                m.full_name == *ns || m.full_name.rsplit('.').next() == Some(ns)
+                            })
+                    {
+                        let key = self.lowered_symbol_name(target_idx, &member.name);
+                        if let Some(c) = self.consts.get(&key).cloned() {
+                            if crate::check::resolve::is_value_exposed(target, &member.name) {
+                                (ExecExpr::ConstRef(key), c.lty.clone())
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::ResolveError,
+                                        format!(
+                                            "const `{}` is not exposed by module `{}`",
+                                            member.name, target.full_name
+                                        ),
+                                    )
+                                    .with_span(member.span),
+                                );
+                                (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
+                            }
+                        } else if let Some((enum_name, _)) =
+                            self.ctor_to_enum.get(&member.name).cloned()
+                            && self.type_owners.get(&enum_name) == Some(&target_idx)
+                        {
+                            if self.enum_ctor_visible(&member.name) {
+                                (
+                                    ExecExpr::Ctor {
+                                        type_name: enum_name.clone(),
+                                        ctor_name: member.name.clone(),
+                                        args: Vec::new(),
+                                    },
+                                    LTy::public(Ty::Data(enum_name)),
+                                )
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::ResolveError,
+                                        format!(
+                                            "constructor `{}` is not exposed by module `{}`",
+                                            member.name, target.full_name
+                                        ),
+                                    )
+                                    .with_span(member.span),
+                                );
+                                (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
+                            }
+                        } else {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::ResolveError,
+                                    format!(
+                                        "module `{}` has no exposed const or constructor `{}`",
+                                        target.full_name, member.name
+                                    ),
+                                )
+                                .with_span(member.span),
+                            );
+                            (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
+                        }
+                    } else {
+                        self.check_field_access_on_val(cur_ex, cur_lty, member, sp, scope)
+                    }
                 }
                 PostfixStep::MethodCall(member, args, sp) => self.check_method_call_on_val(
                     cur_ex, cur_lty, member, args, sp, env, pc, scope, ret_ctx,
@@ -8864,7 +9309,9 @@ impl<'a> Checker<'a> {
                     LTy::new(out_ty, la.tags.union(&lz.tags)),
                 );
             }
-            if let Some(sig) = self.fn_sigs.get(fname).cloned() {
+            if let Some(resolved_fname) = self.resolve_scoped_fn_name(fname)
+                && let Some(sig) = self.fn_sigs.get(&resolved_fname).cloned()
+            {
                 if !sig.is_pure && !pc.is_empty() {
                     self.diags.push(
                         Diagnostic::error(
@@ -8878,7 +9325,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let ret_lty = self
-                    .ensure_fn_checked(fname)
+                    .ensure_fn_checked(&resolved_fname)
                     .or(sig.ret)
                     .unwrap_or_else(|| LTy::public(Ty::Unit));
                 if args.len() != sig.params.len() {
@@ -8924,7 +9371,7 @@ impl<'a> Checker<'a> {
                 let out_ret = taint_return_with_pc(ret_lty, &arg_tags, pc);
                 return (
                     ExecExpr::Call {
-                        fn_name: fname.clone(),
+                        fn_name: resolved_fname.clone(),
                         args: lowered_args,
                     },
                     out_ret,
@@ -9901,7 +10348,46 @@ impl<'a> Checker<'a> {
                         m.full_name == ns || m.full_name.rsplit('.').next() == Some(ns)
                     })
                 {
-                    if !crate::check::resolve::is_symbol_exposed(rm, method) {
+                    if let Some((enum_name, vidx)) = self.ctor_to_enum.get(method).cloned()
+                        && self.type_owners.get(&enum_name) == Some(&mod_idx)
+                    {
+                        if !self.enum_ctor_visible(method) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::ResolveError,
+                                    format!(
+                                        "constructor `{method}` is not exposed by module `{}`",
+                                        rm.full_name
+                                    ),
+                                )
+                                .with_span(span),
+                            );
+                            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                        }
+                        let cdecl = self
+                            .enums
+                            .get(&enum_name)
+                            .and_then(|d| d.ctors.get(vidx))
+                            .cloned();
+                        let mut cargs = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let e = match arg {
+                                CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
+                            };
+                            let hint = cdecl.as_ref().and_then(|c| c.fields.get(i)).map(|l| &l.ty);
+                            let (ae, _) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
+                            cargs.push(ae);
+                        }
+                        return (
+                            ExecExpr::Ctor {
+                                type_name: enum_name.clone(),
+                                ctor_name: method.to_string(),
+                                args: cargs,
+                            },
+                            LTy::public(Ty::Data(enum_name)),
+                        );
+                    }
+                    if !crate::check::resolve::is_value_exposed(rm, method) {
                         self.diags.push(
                             Diagnostic::error(
                                 DiagCode::ResolveError,
@@ -9914,7 +10400,8 @@ impl<'a> Checker<'a> {
                         );
                         return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                     }
-                    if let Some(sig) = self.fn_sigs.get(method).cloned()
+                    let method_key = self.lowered_symbol_name(mod_idx, method);
+                    if let Some(sig) = self.fn_sigs.get(&method_key).cloned()
                         && sig.module_idx == mod_idx
                     {
                         if !sig.is_pure && !pc.is_empty() {
@@ -9930,7 +10417,7 @@ impl<'a> Checker<'a> {
                             );
                         }
                         let ret_lty = self
-                            .ensure_fn_checked(method)
+                            .ensure_fn_checked(&method_key)
                             .or(sig.ret)
                             .unwrap_or_else(|| LTy::public(Ty::Unit));
                         if args.len() != sig.params.len() {
@@ -9976,7 +10463,7 @@ impl<'a> Checker<'a> {
                         let out_ret = taint_return_with_pc(ret_lty, &arg_tags, pc);
                         return (
                             ExecExpr::Call {
-                                fn_name: method.to_string(),
+                                fn_name: method_key.clone(),
                                 args: lowered_args,
                             },
                             out_ret,
@@ -11461,14 +11948,14 @@ impl<'a> Checker<'a> {
                             ExecCaseArm {
                                 pattern: ExecPattern::Ctor {
                                     ctor: "Some".to_string(),
-                                    binders: vec![ok_v.clone()],
+                                    args: vec![ExecPattern::Bind(ok_v.clone())],
                                 },
                                 body: ExecExpr::Var(ok_v),
                             },
                             ExecCaseArm {
                                 pattern: ExecPattern::Ctor {
                                     ctor: "None".to_string(),
-                                    binders: Vec::new(),
+                                    args: Vec::new(),
                                 },
                                 body: none_arm,
                             },
@@ -12167,7 +12654,21 @@ impl<'a> Checker<'a> {
                 }
 
                 // Enum variant constructor.
-                if let Some((enum_name, vidx)) = self.ctor_to_enum.get(cname).cloned() {
+                if self.ctor_to_enum.contains_key(cname) && !self.enum_ctor_visible(cname) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::ResolveError,
+                            format!(
+                                "constructor `{cname}` is not exposed outside its defining module"
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                }
+                if let Some((enum_name, vidx)) = self.ctor_to_enum.get(cname).cloned()
+                    && self.enum_ctor_visible(cname)
+                {
                     let cdecl = self
                         .enums
                         .get(&enum_name)
@@ -12880,13 +13381,33 @@ impl<'a> Checker<'a> {
             let env_idx = arm_envs.len();
             arm_envs.push(arm_env);
             // If an arm jumps away via `return`, its static type is Unit; don't overwrite a real arm type!
-            if out_ty.is_none() && !arm_diverges {
-                out_ty = Some(body_lty.ty.clone());
+            if !arm_diverges {
+                if let Some(want) = &out_ty {
+                    if !Self::case_arm_types_compatible(want, &body_lty.ty) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "`case` arms have incompatible types: expected {:?}, found {:?}",
+                                    want, body_lty.ty
+                                ),
+                            )
+                            .with_span(pat_expr.span),
+                        );
+                    } else {
+                        out_ty = Some(Self::case_unified_arm_type(want, &body_lty.ty));
+                    }
+                } else {
+                    out_ty = Some(body_lty.ty.clone());
+                }
             }
             out_tags = out_tags.union(&body_lty.tags);
             raw_arms.push((pat, body_ex, body_lty, arm_diverges, env_idx));
         }
 
+        let case_patterns: Vec<ExecPattern> =
+            raw_arms.iter().map(|(p, _, _, _, _)| p.clone()).collect();
+        self.check_case_exhaustiveness(&case_patterns, &slty.ty, span);
         let resolved_ty = out_ty.unwrap_or(Ty::Unit);
         let arms: Vec<ExecCaseArm> = if !state_vars.is_empty() {
             let merged_val_lty = LTy::new(resolved_ty.clone(), out_tags.clone());
@@ -12955,108 +13476,395 @@ impl<'a> Checker<'a> {
                 );
                 ExecPattern::Bind(n.clone())
             }
-            ExprKind::None => ExecPattern::Ctor {
-                ctor: "None".to_string(),
-                binders: Vec::new(),
-            },
-            ExprKind::CapName(cname) => ExecPattern::Ctor {
-                ctor: cname.clone(),
-                binders: Vec::new(),
-            },
+            ExprKind::None => {
+                if !matches!(scrut_lty.ty, Ty::Option(_)) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`none` pattern requires an `Option` scrutinee",
+                        )
+                        .with_span(pat.span),
+                    );
+                }
+                ExecPattern::Ctor {
+                    ctor: "None".to_string(),
+                    args: Vec::new(),
+                }
+            }
+            ExprKind::CapName(cname) => {
+                let fields = self.case_ctor_field_ltys(cname, scrut_lty, pat.span);
+                if let Some(fields) = fields
+                    && !fields.is_empty()
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "constructor `{cname}` expects {} field(s), found 0",
+                                fields.len()
+                            ),
+                        )
+                        .with_span(pat.span),
+                    );
+                }
+                ExecPattern::Ctor {
+                    ctor: cname.clone(),
+                    args: Vec::new(),
+                }
+            }
             ExprKind::Call { callee, args } => {
-                let cname = match &callee.kind {
-                    ExprKind::CapName(s) => s.clone(),
-                    _ => "_".to_string(),
+                let ExprKind::CapName(cname) = &callee.kind else {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::TypeError, "unsupported pattern in `case`")
+                            .with_span(pat.span),
+                    );
+                    return ExecPattern::Wildcard;
                 };
-                let mut binders = Vec::with_capacity(args.len());
-                let field_ltys: Vec<LTy> = match (cname.as_str(), &scrut_lty.ty) {
-                    ("Ok", Ty::Result { ok_ty, .. }) => {
-                        vec![LTy::new(ok_ty.as_ref().clone(), scrut_lty.tags.clone())]
-                    }
-                    ("Error", Ty::Result { err_ty, .. }) => {
-                        vec![LTy::new(err_ty.as_ref().clone(), scrut_lty.tags.clone())]
-                    }
-                    ("Err", Ty::Result { .. }) => {
+                let field_ltys = self
+                    .case_ctor_field_ltys(cname, scrut_lty, pat.span)
+                    .unwrap_or_default();
+                if args.len() != field_ltys.len() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "constructor `{cname}` expects {} field(s), found {}",
+                                field_ltys.len(),
+                                args.len()
+                            ),
+                        )
+                        .with_span(pat.span),
+                    );
+                }
+                let mut pats = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let CallArg::Positional(sub) = a else {
                         self.diags.push(
                             Diagnostic::error(
                                 DiagCode::TypeError,
-                                "`Result` error variant is `Error(...)`, not `Err(...)`",
+                                "constructor patterns do not accept named arguments",
+                            )
+                            .with_span(a.span()),
+                        );
+                        continue;
+                    };
+                    let flty = field_ltys
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| LTy::new(Ty::Unit, scrut_lty.tags.clone()));
+                    pats.push(self.check_case_pattern(sub, &flty, arm_env));
+                }
+                ExecPattern::Ctor {
+                    ctor: cname.clone(),
+                    args: pats,
+                }
+            }
+            ExprKind::Tuple(items) => {
+                let elem_ltys: Vec<LTy> = match &scrut_lty.ty {
+                    Ty::Tuple(xs) if xs.len() == items.len() => xs.clone(),
+                    Ty::Tuple(xs) => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "tuple pattern has {} element(s), but scrutinee tuple has {}",
+                                    items.len(),
+                                    xs.len()
+                                ),
+                            )
+                            .with_span(pat.span),
+                        );
+                        xs.clone()
+                    }
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "tuple pattern requires a tuple scrutinee",
                             )
                             .with_span(pat.span),
                         );
                         Vec::new()
                     }
-                    ("Some", Ty::Option(inner)) => {
-                        vec![LTy::new(inner.as_ref().clone(), scrut_lty.tags.clone())]
-                    }
-                    (_, Ty::Data(dname)) => self
-                        .enums
-                        .get(dname)
-                        .and_then(|d| d.ctors.iter().find(|c| c.name == cname))
-                        .map(|c| {
-                            c.fields
-                                .iter()
-                                .map(|f| LTy::new(f.ty.clone(), f.tags.union(&scrut_lty.tags)))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
                 };
-                for (i, a) in args.iter().enumerate() {
-                    let bname = match a {
-                        CallArg::Positional(Expr {
-                            kind: ExprKind::Ident(s),
-                            ..
-                        }) => s.clone(),
-                        _ => self.fresh("wild"),
-                    };
-                    let blty = field_ltys
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| LTy::new(Ty::Unit, scrut_lty.tags.clone()));
-                    arm_env.insert(
-                        bname.clone(),
-                        VarBinding {
-                            lty: blty,
-                            mutable: false,
-                        },
-                    );
-                    binders.push(bname);
-                }
-                ExecPattern::Ctor {
-                    ctor: cname,
-                    binders,
-                }
+                ExecPattern::Tuple(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, sub)| {
+                            let lty = elem_ltys
+                                .get(i)
+                                .map(|l| LTy::new(l.ty.clone(), l.tags.union(&scrut_lty.tags)))
+                                .unwrap_or_else(|| LTy::new(Ty::Unit, scrut_lty.tags.clone()));
+                            self.check_case_pattern(sub, &lty, arm_env)
+                        })
+                        .collect(),
+                )
             }
             ExprKind::List(items) => {
                 let elem_lty = match &scrut_lty.ty {
                     Ty::List(el) => LTy::new(el.ty.clone(), el.tags.union(&scrut_lty.tags)),
-                    _ => LTy::new(Ty::Unit, scrut_lty.tags.clone()),
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "list pattern requires a list scrutinee",
+                            )
+                            .with_span(pat.span),
+                        );
+                        LTy::new(Ty::Unit, scrut_lty.tags.clone())
+                    }
                 };
-                let mut names = Vec::with_capacity(items.len());
-                for it in items {
-                    let bname = match &it.kind {
-                        ExprKind::Ident(s) => s.clone(),
-                        _ => self.fresh("wild"),
-                    };
-                    arm_env.insert(
-                        bname.clone(),
-                        VarBinding {
-                            lty: elem_lty.clone(),
-                            mutable: false,
-                        },
-                    );
-                    names.push(bname);
-                }
-                ExecPattern::ListExact(names)
+                ExecPattern::List(
+                    items
+                        .iter()
+                        .map(|sub| self.check_case_pattern(sub, &elem_lty, arm_env))
+                        .collect(),
+                )
             }
             ExprKind::Int(raw) => {
                 let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
                 ExecPattern::Lit(Literal::int(v))
             }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => match &inner.kind {
+                ExprKind::Int(raw) => {
+                    let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
+                    ExecPattern::Lit(Literal::int(-v))
+                }
+                ExprKind::Decimal(raw) => {
+                    let v = parse_decimal_bigint(raw).unwrap_or(BigInt::ZERO);
+                    ExecPattern::Lit(Literal::Decimal(-v))
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::TypeError, "unsupported pattern in `case`")
+                            .with_span(pat.span),
+                    );
+                    ExecPattern::Wildcard
+                }
+            },
+            ExprKind::Decimal(raw) => {
+                let v = parse_decimal_bigint(raw).unwrap_or(BigInt::ZERO);
+                ExecPattern::Lit(Literal::Decimal(v))
+            }
             ExprKind::Text { value, .. } => ExecPattern::Lit(Literal::Text(value.clone())),
             ExprKind::Bool(b) => ExecPattern::Lit(Literal::Bool(*b)),
-            _ => ExecPattern::Wildcard,
+            ExprKind::Atom(a) => ExecPattern::Atom(a.clone()),
+            ExprKind::Date(raw) => {
+                ExecPattern::Lit(Literal::date(parse_iso_date(raw).unwrap_or(0)))
+            }
+            ExprKind::Timestamp(raw) => {
+                ExecPattern::Lit(Literal::timestamp(parse_iso_timestamp(raw).unwrap_or(0)))
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::TypeError, "unsupported pattern in `case`")
+                        .with_span(pat.span),
+                );
+                ExecPattern::Wildcard
+            }
+        }
+    }
+
+    fn case_ctor_field_ltys(
+        &mut self,
+        cname: &str,
+        scrut_lty: &LTy,
+        span: Span,
+    ) -> Option<Vec<LTy>> {
+        match (cname, &scrut_lty.ty) {
+            ("None", Ty::Option(_)) => Some(Vec::new()),
+            ("Some", Ty::Option(inner)) => Some(vec![LTy::new(
+                inner.as_ref().clone(),
+                scrut_lty.tags.clone(),
+            )]),
+            ("Ok", Ty::Result { ok_ty, .. }) => Some(vec![LTy::new(
+                ok_ty.as_ref().clone(),
+                scrut_lty.tags.clone(),
+            )]),
+            ("Error", Ty::Result { err_ty, .. }) => Some(vec![LTy::new(
+                err_ty.as_ref().clone(),
+                scrut_lty.tags.clone(),
+            )]),
+            ("Err", Ty::Result { .. }) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "`Result` error variant is `Error(...)`, not `Err(...)`",
+                    )
+                    .with_span(span),
+                );
+                None
+            }
+            (_, Ty::Data(dname)) => {
+                let found = self
+                    .enums
+                    .get(dname)
+                    .and_then(|d| d.ctors.iter().find(|c| c.name == cname));
+                if let Some(c) = found {
+                    if !self.enum_ctor_visible(cname) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::ResolveError,
+                                format!("constructor `{cname}` is not exposed outside its defining module"),
+                            )
+                            .with_span(span),
+                        );
+                        return None;
+                    }
+                    Some(
+                        c.fields
+                            .iter()
+                            .map(|f| LTy::new(f.ty.clone(), f.tags.union(&scrut_lty.tags)))
+                            .collect(),
+                    )
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("unknown constructor `{cname}` for scrutinee type `{dname}`"),
+                        )
+                        .with_span(span),
+                    );
+                    None
+                }
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("constructor `{cname}` does not match scrutinee type"),
+                    )
+                    .with_span(span),
+                );
+                None
+            }
+        }
+    }
+
+    fn case_pattern_is_catchall(pat: &ExecPattern) -> bool {
+        match pat {
+            ExecPattern::Wildcard | ExecPattern::Bind(_) => true,
+            ExecPattern::Tuple(xs) => xs.iter().all(Self::case_pattern_is_catchall),
+            _ => false,
+        }
+    }
+
+    fn case_ctor_is_exhaustive(pat: &ExecPattern, ctor: &str) -> bool {
+        match pat {
+            ExecPattern::Ctor { ctor: c, args } if c == ctor => {
+                args.iter().all(Self::case_pattern_is_catchall)
+            }
+            _ => false,
+        }
+    }
+
+    fn check_case_exhaustiveness(&mut self, patterns: &[ExecPattern], scrut_ty: &Ty, span: Span) {
+        if patterns.iter().any(Self::case_pattern_is_catchall) {
+            return;
+        }
+        let mut missing: Vec<String> = Vec::new();
+        match scrut_ty {
+            Ty::Bool => {
+                if !patterns
+                    .iter()
+                    .any(|p| matches!(p, ExecPattern::Lit(Literal::Bool(true))))
+                {
+                    missing.push("true".to_string());
+                }
+                if !patterns
+                    .iter()
+                    .any(|p| matches!(p, ExecPattern::Lit(Literal::Bool(false))))
+                {
+                    missing.push("false".to_string());
+                }
+            }
+            Ty::Option(_) => {
+                if !patterns
+                    .iter()
+                    .any(|p| Self::case_ctor_is_exhaustive(p, "None"))
+                {
+                    missing.push("None".to_string());
+                }
+                if !patterns
+                    .iter()
+                    .any(|p| Self::case_ctor_is_exhaustive(p, "Some"))
+                {
+                    missing.push("Some(_)".to_string());
+                }
+            }
+            Ty::Result { .. } => {
+                if !patterns
+                    .iter()
+                    .any(|p| Self::case_ctor_is_exhaustive(p, "Ok"))
+                {
+                    missing.push("Ok(_)".to_string());
+                }
+                if !patterns
+                    .iter()
+                    .any(|p| Self::case_ctor_is_exhaustive(p, "Error"))
+                {
+                    missing.push("Error(_)".to_string());
+                }
+            }
+            Ty::Data(dname) => {
+                if let Some(decl) = self.enums.get(dname) {
+                    missing.extend(
+                        decl.ctors
+                            .iter()
+                            .filter(|c| {
+                                !patterns
+                                    .iter()
+                                    .any(|p| Self::case_ctor_is_exhaustive(p, &c.name))
+                            })
+                            .map(|c| {
+                                if c.fields.is_empty() {
+                                    c.name.clone()
+                                } else {
+                                    format!("{}(..)", c.name)
+                                }
+                            }),
+                    );
+                }
+            }
+            _ => {
+                missing.push("_ wildcard".to_string());
+            }
+        }
+        if !missing.is_empty() {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::ExhaustivenessError,
+                    format!("non-exhaustive `case`: missing {}", missing.join(", ")),
+                )
+                .with_span(span),
+            );
+        }
+    }
+
+    fn case_arm_types_compatible(want: &Ty, got: &Ty) -> bool {
+        want == got
+            || matches!((want, got), (Ty::Option(inner), other) if inner.as_ref() == other)
+            || matches!((want, got), (other, Ty::Option(inner)) if inner.as_ref() == other)
+            || matches!((want, got), (Ty::Option(w), Ty::Option(g)) if w.as_ref() == g.as_ref())
+            || matches!(want, Ty::Option(inner) if matches!(inner.as_ref(), Ty::Unit))
+            || matches!(got, Ty::Option(inner) if matches!(inner.as_ref(), Ty::Unit))
+    }
+
+    fn case_unified_arm_type(want: &Ty, got: &Ty) -> Ty {
+        match (want, got) {
+            (Ty::Option(inner), other) if inner.as_ref() == other => want.clone(),
+            (other, Ty::Option(inner)) if inner.as_ref() == other => got.clone(),
+            (Ty::Option(inner), other) if matches!(inner.as_ref(), Ty::Unit) => {
+                Ty::Option(Box::new(other.clone()))
+            }
+            (other, Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Unit) => {
+                Ty::Option(Box::new(other.clone()))
+            }
+            _ => want.clone(),
         }
     }
 
@@ -13868,9 +14676,11 @@ impl<'a> Checker<'a> {
                         b.lty.ty.clone(),
                         b.lty.effective_tags(),
                     )
-                } else if let Some(c) = self.consts.get(name) {
+                } else if let Some(const_name) = self.resolve_scoped_const_name(name)
+                    && let Some(c) = self.consts.get(&const_name)
+                {
                     (
-                        ExecRowExpr::ConstRef(name.clone()),
+                        ExecRowExpr::ConstRef(const_name.clone()),
                         c.lty.ty.clone(),
                         c.lty.effective_tags(),
                     )
@@ -13919,6 +14729,98 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Is {
+                    let (lre, lty, ltags) =
+                        self.check_row_expr(lhs, cols, outer_env, None, allow_dot_self);
+                    let rhs_name = match &rhs.kind {
+                        ExprKind::None => Some("None".to_string()),
+                        ExprKind::CapName(n) | ExprKind::Ident(n) => Some(n.clone()),
+                        _ => None,
+                    };
+                    let Some(name) = rhs_name else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "right side of `is` must be a type or variant name",
+                            )
+                            .with_span(rhs.span),
+                        );
+                        return (ExecRowExpr::Lit(Literal::Bool(false)), Ty::Bool, ltags);
+                    };
+                    let variant = match (name.as_str(), &lty) {
+                        ("None" | "Some", Ty::Option(_)) => Some(name.clone()),
+                        ("Ok" | "Error", Ty::Result { .. }) => Some(name.clone()),
+                        (_, Ty::Data(dname))
+                            if self
+                                .enums
+                                .get(dname)
+                                .is_some_and(|d| d.ctors.iter().any(|c| c.name == name)) =>
+                        {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(variant) = variant {
+                        return (
+                            ExecRowExpr::Prim {
+                                op: ExecPrimOp::IsVariant(variant),
+                                args: vec![lre],
+                            },
+                            Ty::Bool,
+                            ltags,
+                        );
+                    }
+                    let type_matches = match name.as_str() {
+                        "Int" => matches!(lty, Ty::Int),
+                        "Decimal" => matches!(lty, Ty::Decimal),
+                        "Float" => matches!(lty, Ty::Float),
+                        "Text" => matches!(lty, Ty::Text),
+                        "Bool" => matches!(lty, Ty::Bool),
+                        "Date" => matches!(lty, Ty::Date),
+                        "Timestamp" => matches!(lty, Ty::Timestamp),
+                        "Duration" => matches!(lty, Ty::Duration),
+                        "Bytes" => matches!(lty, Ty::Bytes),
+                        "List" => matches!(lty, Ty::List(_)),
+                        "Map" => matches!(lty, Ty::Map { .. }),
+                        "Table" => matches!(lty, Ty::Table(_)),
+                        "Option" => matches!(lty, Ty::Option(_)),
+                        "Result" => matches!(lty, Ty::Result { .. }),
+                        other => matches!(&lty, Ty::Data(dname) if dname == other),
+                    };
+                    let known_type = matches!(
+                        name.as_str(),
+                        "Int"
+                            | "Decimal"
+                            | "Float"
+                            | "Text"
+                            | "Bool"
+                            | "Date"
+                            | "Timestamp"
+                            | "Duration"
+                            | "Bytes"
+                            | "List"
+                            | "Map"
+                            | "Table"
+                            | "Option"
+                            | "Result"
+                    ) || self.enums.contains_key(&name)
+                        || self.structs.contains_key(&name)
+                        || self.schemas.contains_key(&name);
+                    if !known_type {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!("unknown type or variant `{name}` on right side of `is`"),
+                            )
+                            .with_span(rhs.span),
+                        );
+                    }
+                    return (
+                        ExecRowExpr::Lit(Literal::Bool(type_matches)),
+                        Ty::Bool,
+                        ltags,
+                    );
+                }
                 if *op == BinOp::Coalesce {
                     let (lre, lty, ltags) =
                         self.check_row_expr(lhs, cols, outer_env, None, allow_dot_self);
@@ -14060,6 +14962,45 @@ impl<'a> Checker<'a> {
                         }
                     }
                     let tags = ltags.union(&rtags);
+                    let arithmetic_valid = match cur_op {
+                        BinOp::Add => matches!(
+                            (&lty, &rty),
+                            (Ty::Int, Ty::Int)
+                                | (Ty::Decimal, Ty::Decimal)
+                                | (Ty::Float, Ty::Float)
+                                | (Ty::Text, Ty::Text)
+                                | (Ty::Option(_), Ty::Text)
+                                | (Ty::Text, Ty::Option(_))
+                                | (Ty::Timestamp, Ty::Duration)
+                        ),
+                        BinOp::Sub => matches!(
+                            (&lty, &rty),
+                            (Ty::Int, Ty::Int)
+                                | (Ty::Decimal, Ty::Decimal)
+                                | (Ty::Float, Ty::Float)
+                                | (Ty::Timestamp, Ty::Timestamp)
+                        ),
+                        BinOp::Mul | BinOp::Div => matches!(
+                            (&lty, &rty),
+                            (Ty::Int, Ty::Int)
+                                | (Ty::Decimal, Ty::Decimal)
+                                | (Ty::Float, Ty::Float)
+                        ),
+                        BinOp::Mod => matches!((&lty, &rty), (Ty::Int, Ty::Int)),
+                        _ => true,
+                    };
+                    if !arithmetic_valid {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "invalid operand types for `{}` in row expression: {:?} and {:?}",
+                                    cur_op.as_str(), lty, rty
+                                ),
+                            )
+                            .with_span(cur_rhs.span),
+                        );
+                    }
                     let (pop, out_ty) = match cur_op {
                         BinOp::And => (ExecPrimOp::Core(PrimOp::AndBool), Ty::Bool),
                         BinOp::Or => (ExecPrimOp::Core(PrimOp::OrBool), Ty::Bool),
@@ -14075,6 +15016,12 @@ impl<'a> Checker<'a> {
                             }
                             (Ty::Float, Ty::Float) => (ExecPrimOp::AddFloat, Ty::Float),
                             (Ty::Text, Ty::Text) => {
+                                (ExecPrimOp::Core(PrimOp::ConcatText), Ty::Text)
+                            }
+                            (Ty::Option(inner), Ty::Text) if matches!(inner.as_ref(), Ty::Text) => {
+                                (ExecPrimOp::Core(PrimOp::ConcatText), Ty::Text)
+                            }
+                            (Ty::Text, Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Text) => {
                                 (ExecPrimOp::Core(PrimOp::ConcatText), Ty::Text)
                             }
                             (Ty::Timestamp, Ty::Duration) => {
@@ -14359,7 +15306,9 @@ impl<'a> Checker<'a> {
                             tga.union(&tgz),
                         );
                     }
-                    if let Some(sig) = self.fn_sigs.get(fname).cloned() {
+                    if let Some(resolved_fname) = self.resolve_scoped_fn_name(fname)
+                        && let Some(sig) = self.fn_sigs.get(&resolved_fname).cloned()
+                    {
                         if !sig.is_pure {
                             self.diags.push(
                                 Diagnostic::error(
@@ -14370,9 +15319,22 @@ impl<'a> Checker<'a> {
                             );
                         }
                         let ret_lty = self
-                            .ensure_fn_checked(fname)
+                            .ensure_fn_checked(&resolved_fname)
                             .or(sig.ret)
                             .unwrap_or_else(|| LTy::public(Ty::Unit));
+                        if args.len() != sig.params.len() {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!(
+                                        "pure function `{fname}` expects {} argument(s), found {}",
+                                        sig.params.len(),
+                                        args.len()
+                                    ),
+                                )
+                                .with_span(expr.span),
+                            );
+                        }
                         let mut rargs = Vec::with_capacity(args.len());
                         let mut tags = ret_lty.tags;
                         for (i, arg) in args.iter().enumerate() {
@@ -14380,14 +15342,31 @@ impl<'a> Checker<'a> {
                                 CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
                             };
                             let hint = sig.params.get(i).map(|(_, l)| &l.ty);
-                            let (are, _, atags) =
+                            let (are, aty, atags) =
                                 self.check_row_expr(e, cols, outer_env, hint, allow_dot_self);
+                            if let Some((pn, pl)) = sig.params.get(i) {
+                                let compatible = pl.ty == aty
+                                    || matches!(&pl.ty, Ty::Option(inner) if inner.as_ref() == &aty)
+                                    || matches!((&pl.ty, &aty), (Ty::Option(w), Ty::Option(g)) if w.as_ref() == g.as_ref());
+                                if !compatible {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            format!(
+                                                "pure function `{fname}` argument `{pn}` expects {:?}, found {:?}",
+                                                pl.ty, aty
+                                            ),
+                                        )
+                                        .with_span(e.span),
+                                    );
+                                }
+                            }
                             tags = tags.union(&atags);
                             rargs.push(are);
                         }
                         return (
                             ExecRowExpr::CallPure {
-                                fn_name: fname.clone(),
+                                fn_name: resolved_fname.clone(),
                                 args: rargs,
                             },
                             ret_lty.ty,
@@ -16453,7 +17432,14 @@ fn in_list_base_ty(ty: &Ty) -> Option<&Ty> {
     };
     matches!(
         base,
-        Ty::Text | Ty::Int | Ty::Decimal | Ty::Float | Ty::Date | Ty::Bool
+        Ty::Text
+            | Ty::Int
+            | Ty::Decimal
+            | Ty::Float
+            | Ty::Date
+            | Ty::Timestamp
+            | Ty::Duration
+            | Ty::Bool
     )
     .then_some(base)
 }

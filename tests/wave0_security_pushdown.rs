@@ -10,7 +10,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dana::base::{DiagCode, SourceMap};
-use dana::check::{check_module, check_module_with_lock, parse_policy};
+use dana::check::{
+    check_module, check_module_with_lock, check_resolved, parse_policy, resolve_path,
+};
 use dana::core::syntax::{AggKind, ColSpec, ScalarTy, TableTy, TagSet, Ty};
 use dana::db::open_connection;
 use dana::db::schema_lock::parse_schema_lock;
@@ -908,5 +910,547 @@ end
             DiagCode::PolicyError,
         )
     })?;
+    Ok(())
+}
+
+#[test]
+fn wave03_case_exhaustiveness_and_cross_arm_type_errors() -> TestResult {
+    let missing_error = r#"
+module Wave03CaseMissingError
+
+fn pick(r: Result(Int, Text)) : Int
+  case r
+    Ok(x): x
+  end
+end
+
+fn main() : Int
+  0
+end
+"#;
+    expect_diag(
+        check_src_with_policy(missing_error, None),
+        DiagCode::ExhaustivenessError,
+    )?;
+
+    let mismatch = r#"
+module Wave03CaseMismatch
+
+fn pick(r: Result(Int, Text)) : Int
+  case r
+    Ok(x): x
+    Error(e): "bad"
+  end
+end
+
+fn main() : Int
+  0
+end
+"#;
+    expect_diag(check_src_with_policy(mismatch, None), DiagCode::TypeError)?;
+
+    let missing_wildcard = r#"
+module Wave03CaseMissingWildcard
+
+fn pick(x: Int) : Int
+  case x
+    1: 10
+    2: 20
+  end
+end
+
+fn main() : Int
+  0
+end
+"#;
+    expect_diag(
+        check_src_with_policy(missing_wildcard, None),
+        DiagCode::ExhaustivenessError,
+    )?;
+
+    let symmetric_option = r#"
+module Wave03CaseOptionUnify
+
+fn pick(flag: Bool) : Int?
+  case flag
+    true: 1
+    false: none
+  end
+end
+
+fn main() : Int
+  0
+end
+"#;
+    check_src(symmetric_option)?;
+    Ok(())
+}
+
+#[test]
+fn wave03_nested_case_patterns_match_in_oracle_and_vm() -> TestResult {
+    let src = r##"
+module Wave03NestedCase
+
+fn main(console: Console) : Int
+  v = case (1, "x")
+    (a, b): a
+  end
+  console.print("#{v}")
+  w = case [1, 2]
+    [2, x]: 99
+    [1, x]: x
+    _: 0
+  end
+  console.print("#{w}")
+  z = case Some((3, 4))
+    Some((9, y)): 99
+    Some((a, b)): a + b
+    None: 0
+  end
+  console.print("#{z}")
+  n = case -5
+    -5: 50
+    _: 0
+  end
+  console.print("#{n}")
+  a = case :ready
+    :ready: 60
+    _: 0
+  end
+  console.print("#{a}")
+  0
+end
+"##;
+    let checked = check_src(src)?;
+    let (oracle, vm) = run_both(&checked.exec, &RunConfig::default());
+    let RunResult::Ok {
+        stdout: oracle_out, ..
+    } = oracle
+    else {
+        return Err(format!("oracle nested case failed: {oracle:?}").into());
+    };
+    let RunResult::Ok { stdout: vm_out, .. } = vm else {
+        return Err(format!("vm nested case failed: {vm:?}").into());
+    };
+    assert_eq!(oracle_out, vec!["1", "2", "7", "50", "60"]);
+    assert_eq!(vm_out, oracle_out);
+    Ok(())
+}
+
+#[test]
+fn wave03_binop_is_variants_and_types_in_oracle_and_vm() -> TestResult {
+    let src = r#"
+module Wave03Is
+
+fn main(console: Console) : Int
+  x = Some(3)
+  if x is Some
+    console.print("some")
+  end
+  if x is None
+    console.print("bad-none")
+  end
+  r = Ok(2)
+  if r is Ok
+    console.print("ok")
+  end
+  if r is Error
+    console.print("bad-error")
+  end
+  if 3 is Int
+    console.print("int")
+  end
+  if (3 is Text) == false
+    console.print("not-text")
+  end
+  0
+end
+"#;
+    let checked = check_src(src)?;
+    let (oracle, vm) = run_both(&checked.exec, &RunConfig::default());
+    let RunResult::Ok {
+        stdout: oracle_out, ..
+    } = oracle
+    else {
+        return Err(format!("oracle is test failed: {oracle:?}").into());
+    };
+    let RunResult::Ok { stdout: vm_out, .. } = vm else {
+        return Err(format!("vm is test failed: {vm:?}").into());
+    };
+    assert_eq!(oracle_out, vec!["some", "ok", "int", "not-text"]);
+    assert_eq!(vm_out, oracle_out);
+
+    let bad = r#"
+module Wave03BadIs
+
+fn main() : Int
+  if 1 is Whatever
+    1
+  else
+    0
+  end
+end
+"#;
+    expect_diag(check_src_with_policy(bad, None), DiagCode::TypeError)?;
+    Ok(())
+}
+
+#[test]
+fn wave03_operator_and_row_expression_type_validation() -> TestResult {
+    for (name, expr) in [
+        ("mod_text", "_ = \"a\" % 2"),
+        ("bad_compare", "_ = true < \"x\""),
+    ] {
+        let src = format!("module Wave03{name}\n\nfn main() : Int\n  {expr}\n  0\nend\n");
+        expect_diag(check_src_with_policy(&src, None), DiagCode::TypeError)?;
+    }
+
+    let bad_row_arith = r#"
+module Wave03BadRowArith
+
+fn main() : Int
+  rows = table
+    | name  |
+    | "ann" |
+  end
+  _ = rows |> derive(out: .name + 1)
+  0
+end
+"#;
+    expect_diag(
+        check_src_with_policy(bad_row_arith, None),
+        DiagCode::TypeError,
+    )?;
+
+    let bad_udf = r#"
+module Wave03BadRowUdf
+
+fn bump(x: Int) : Int
+  x + 1
+end
+
+fn main() : Int
+  rows = table
+    | name  |
+    | "ann" |
+  end
+  _ = rows |> derive(out: bump(.name))
+  0
+end
+"#;
+    expect_diag(check_src_with_policy(bad_udf, None), DiagCode::TypeError)?;
+    Ok(())
+}
+
+#[test]
+fn wave03_timestamp_duration_in_list_oracle_and_vm() -> TestResult {
+    let src = r##"
+module Wave03InList
+
+fn main(console: Console) : Int
+  rows = table
+    | ts                   | dur       |
+    | 2024-01-01T00:00:00Z | 5.seconds |
+    | 2024-01-02T00:00:00Z | 6.seconds |
+  end
+  out = rows |> derive(hit: .ts.in?([2024-01-01T00:00:00Z]), dhit: .dur.in?([5.seconds]))
+  console.print("#{out.count()}")
+  console.print("#{out.first!.hit}")
+  console.print("#{out.first!.dhit}")
+  0
+end
+"##;
+    let checked = check_src(src)?;
+    let (oracle, vm) = run_both(&checked.exec, &RunConfig::default());
+    let RunResult::Ok {
+        stdout: oracle_out, ..
+    } = oracle
+    else {
+        return Err(format!("oracle timestamp/duration in test failed: {oracle:?}").into());
+    };
+    let RunResult::Ok { stdout: vm_out, .. } = vm else {
+        return Err(format!("vm timestamp/duration in test failed: {vm:?}").into());
+    };
+    assert_eq!(oracle_out, vec!["2", "true", "true"]);
+    assert_eq!(vm_out, oracle_out);
+    Ok(())
+}
+
+fn write_module(dir: &std::path::Path, file: &str, src: &str) -> TestResult {
+    fs::write(dir.join(file), src)?;
+    Ok(())
+}
+
+fn check_path(
+    path: &std::path::Path,
+) -> Result<dana::check::CheckedProgram, Vec<dana::base::Diagnostic>> {
+    let mut sm = SourceMap::new();
+    let resolved = resolve_path(path, None, &mut sm)?;
+    check_resolved(&resolved, &sm)
+}
+
+#[test]
+fn wave03_duplicate_private_helpers_are_module_scoped() -> TestResult {
+    let tmp = TempDir::new("module_scope")?;
+    write_module(
+        &tmp.path,
+        "mod-a.dana",
+        r#"module ModA
+expose run
+
+fn helper() : Int
+  1
+end
+
+fn run() : Int
+  helper()
+end
+"#,
+    )?;
+    write_module(
+        &tmp.path,
+        "mod-b.dana",
+        r#"module ModB
+expose run
+
+fn helper() : Int
+  2
+end
+
+fn run() : Int
+  helper()
+end
+"#,
+    )?;
+    write_module(
+        &tmp.path,
+        "main.dana",
+        r##"module Main
+use ModA
+use ModB
+
+fn main(console: Console) : Int
+  console.print("#{ModA.run()}")
+  console.print("#{ModB.run()}")
+  0
+end
+"##,
+    )?;
+    let checked = check_path(&tmp.path.join("main.dana")).map_err(|ds| format!("{ds:?}"))?;
+    let (oracle, vm) = run_both(&checked.exec, &RunConfig::default());
+    let RunResult::Ok {
+        stdout: oracle_out, ..
+    } = oracle
+    else {
+        return Err(format!("oracle module scope run failed: {oracle:?}").into());
+    };
+    let RunResult::Ok { stdout: vm_out, .. } = vm else {
+        return Err(format!("vm module scope run failed: {vm:?}").into());
+    };
+    assert_eq!(oracle_out, vec!["1", "2"]);
+    assert_eq!(vm_out, oracle_out);
+    Ok(())
+}
+
+#[test]
+fn wave03_unexposed_values_are_rejected_qualified_and_unqualified() -> TestResult {
+    let tmp = TempDir::new("module_private")?;
+    write_module(
+        &tmp.path,
+        "mod-a.dana",
+        r#"module ModA
+expose pub_a, pub_c
+
+fn pub_a() : Int
+  1
+end
+
+fn private_fn() : Int
+  2
+end
+
+const pub_c = 10
+const priv_c = 20
+"#,
+    )?;
+    for (name, body) in [
+        ("qualified_fn", "  _ = ModA.private_fn()"),
+        ("unqualified_fn", "  _ = private_fn()"),
+        ("qualified_const", "  _ = ModA.priv_c"),
+        ("unqualified_const", "  _ = priv_c"),
+    ] {
+        write_module(
+            &tmp.path,
+            "main.dana",
+            &format!("module Main\nuse ModA\n\nfn main() : Int\n{body}\n  0\nend\n"),
+        )?;
+        expect_diag(
+            check_path(&tmp.path.join("main.dana")),
+            DiagCode::ResolveError,
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wave03_selective_use_items_are_enforced() -> TestResult {
+    let tmp = TempDir::new("module_selective")?;
+    write_module(
+        &tmp.path,
+        "mod-a.dana",
+        r#"module ModA
+expose pub_a, pub_b
+
+fn pub_a() : Int
+  1
+end
+
+fn pub_b() : Int
+  2
+end
+
+fn private_fn() : Int
+  3
+end
+"#,
+    )?;
+    write_module(
+        &tmp.path,
+        "main.dana",
+        r##"module Main
+use ModA { pub_a }
+
+fn main(console: Console) : Int
+  console.print("#{pub_a()}")
+  0
+end
+"##,
+    )?;
+    let checked = check_path(&tmp.path.join("main.dana")).map_err(|ds| format!("{ds:?}"))?;
+    let (oracle, vm) = run_both(&checked.exec, &RunConfig::default());
+    for res in [&oracle, &vm] {
+        let RunResult::Ok { stdout, .. } = res else {
+            return Err(format!("selective use run failed: {res:?}").into());
+        };
+        assert_eq!(stdout, &vec!["1".to_string()]);
+    }
+
+    write_module(
+        &tmp.path,
+        "main.dana",
+        r##"module Main
+use ModA { pub_a }
+
+fn main() : Int
+  _ = pub_b()
+  0
+end
+"##,
+    )?;
+    expect_diag(
+        check_path(&tmp.path.join("main.dana")),
+        DiagCode::ResolveError,
+    )?;
+
+    write_module(
+        &tmp.path,
+        "main.dana",
+        r#"module Main
+use ModA { private_fn }
+
+fn main() : Int
+  0
+end
+"#,
+    )?;
+    expect_diag(
+        check_path(&tmp.path.join("main.dana")),
+        DiagCode::ResolveError,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn wave03_expose_type_vs_typeall_controls_enum_constructors() -> TestResult {
+    let tmp = TempDir::new("module_enum_expose")?;
+    let root = r#"module Main
+use ModC
+
+fn takes(c: Color) : Int
+  0
+end
+
+fn main() : Int
+  takes(Red)
+end
+"#;
+    write_module(
+        &tmp.path,
+        "mod-c.dana",
+        r#"module ModC
+expose Color
+
+enum Color
+  Red
+  Blue
+end
+"#,
+    )?;
+    write_module(&tmp.path, "main.dana", root)?;
+    expect_diag(
+        check_path(&tmp.path.join("main.dana")),
+        DiagCode::ResolveError,
+    )?;
+
+    write_module(
+        &tmp.path,
+        "mod-c.dana",
+        r#"module ModC
+expose Color(..)
+
+enum Color
+  Red
+  Blue
+end
+"#,
+    )?;
+    check_path(&tmp.path.join("main.dana"))
+        .map_err(|ds| format!("TypeAll expose failed: {ds:?}"))?;
+
+    write_module(
+        &tmp.path,
+        "mod-c.dana",
+        r#"module ModC
+expose make
+
+enum Hidden
+  Red
+end
+
+fn make() : Int
+  0
+end
+"#,
+    )?;
+    write_module(
+        &tmp.path,
+        "main.dana",
+        r#"module Main
+use ModC
+
+fn takes(c: Hidden) : Int
+  0
+end
+
+fn main() : Int
+  0
+end
+"#,
+    )?;
+    expect_diag(
+        check_path(&tmp.path.join("main.dana")),
+        DiagCode::ResolveError,
+    )?;
     Ok(())
 }

@@ -1299,13 +1299,13 @@ fn exec_plan_is_leftmost_input(plan: &ExecPlan, target: &str) -> bool {
 
 fn push_exec_pattern_binders(pat: &ExecPattern, bound: &mut HashSet<Ident>) {
     match pat {
-        ExecPattern::Wildcard | ExecPattern::Lit(_) => {}
+        ExecPattern::Wildcard | ExecPattern::Lit(_) | ExecPattern::Atom(_) => {}
         ExecPattern::Bind(id) => {
             bound.insert(id.clone());
         }
-        ExecPattern::Ctor { binders, .. } | ExecPattern::ListExact(binders) => {
-            for b in binders {
-                bound.insert(b.clone());
+        ExecPattern::Ctor { args, .. } | ExecPattern::Tuple(args) | ExecPattern::List(args) => {
+            for b in args {
+                push_exec_pattern_binders(b, bound);
             }
         }
     }
