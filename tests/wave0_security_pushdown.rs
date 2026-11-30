@@ -13,22 +13,33 @@ use dana::base::{DiagCode, SourceMap};
 use dana::check::{
     check_module, check_module_with_lock, check_resolved, parse_policy, resolve_path,
 };
-use dana::core::syntax::{AggKind, ColSpec, ScalarTy, TableTy, TagSet, Ty};
-use dana::db::open_connection;
+use dana::core::bigint::BigInt;
+use dana::core::syntax::{
+    AggKind, AggOp, ColSpec, Expr, FunDecl, FunKind, HostOp, JoinKind, JoinOn, LTy, Literal,
+    PrimOp, Program, RowLit, ScalarTy, SortDir, TableTy, TagSet, Ty, WindowFn, WindowItem,
+};
 use dana::db::schema_lock::parse_schema_lock;
+use dana::db::{SqlDialect, SqlParam, open_connection};
 use dana::formats::crypto::hmac_sha256_pseudonym_versioned;
 use dana::formats::infer::read_csv_file_untyped;
 use dana::kernel::KernelConfig;
 use dana::kernel::dag::KernelEngine;
 use dana::kernel::dag::KernelErr;
 use dana::kernel::export::{ExportFormat, export_notebook};
-use dana::oracle::value::Val;
+use dana::oracle::value::{TableRow, TableVal, Val};
+use dana::oracle::{World, run_program};
+use dana::plan::{explain_exec_plan_with_pushdown, optimize_exec_plan};
+use dana::runtime::ir::{
+    ExecAggItem, ExecAggOp, ExecExpr, ExecPlan, ExecPrimOp, ExecProgram, ExecRowExpr,
+};
 use dana::runtime::{
     EvalProgramResult, RunConfig, RunResult, eval_exec_entry, run_exec_program, run_program_tests,
 };
 use dana::stats::profile::{profile_table, render_profile_terminal};
 use dana::syntax::parse_module;
-use dana::vm::{VmConfig, eval_exec_entry_vm, run_exec_program_vm, run_program_tests_vm};
+use dana::vm::{
+    VmConfig, eval_exec_entry_vm, run_core_program_vm, run_exec_program_vm, run_program_tests_vm,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1452,5 +1463,629 @@ end
         check_path(&tmp.path.join("main.dana")),
         DiagCode::ResolveError,
     )?;
+    Ok(())
+}
+
+fn wave04_col(name: &str, ty: ScalarTy) -> ColSpec {
+    ColSpec {
+        name: name.to_string(),
+        ty,
+        tags: TagSet::empty(),
+        bucketed: false,
+        agg_kind: AggKind::Raw,
+    }
+}
+
+#[test]
+#[expect(
+    clippy::panic,
+    reason = "test intentionally verifies worker panic propagation"
+)]
+fn wave04_parallel_map_propagates_worker_panics() {
+    let items = vec![1usize, 2, 3, 4, 5, 6, 7, 8];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<Vec<usize>, String> =
+            dana::vm::parallel::parallel_map_ref(&items, 10_000, 1, Some(2), |x| {
+                if *x == 4 {
+                    panic!("intentional wave04 worker panic");
+                }
+                Ok(*x)
+            });
+    }));
+    let payload = result.expect_err("worker panic should propagate");
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(msg.contains("intentional wave04 worker panic"));
+}
+
+#[test]
+fn wave04_pg_copy_text_row_escaping() -> TestResult {
+    let row = vec![
+        Val::OptNone,
+        Val::Text("a\tb\nc\\d".to_string()),
+        Val::Text("\\N".to_string()),
+        Val::Decimal(BigInt::from(12_345)),
+        Val::Timestamp(BigInt::ZERO),
+    ];
+    let encoded = dana::db::postgres::encode_pg_copy_text_row(&row)?;
+    let text = String::from_utf8(encoded)?;
+    let fields: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
+    assert_eq!(fields[0], "\\N");
+    assert_eq!(fields[1], "a\\tb\\nc\\\\d");
+    assert_eq!(fields[2], "\\\\N");
+    assert!(fields[3].contains("12345") || fields[3].contains("0.000000000000012345"));
+    assert!(fields[4].starts_with("1970-01-01T00:00:00"));
+    Ok(())
+}
+
+#[test]
+fn wave04_sqlite_bulk_upsert_chunked_diff_and_duplicates() -> TestResult {
+    let tmp = TempDir::new("sqlite_bulk_upsert")?;
+    let db_path = tmp.path.join("bulk.db");
+    let uri = format!("sqlite://{}", db_path.display());
+    let mut conn = open_connection(&uri)?;
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)",
+        &[],
+    )?;
+
+    let cols = vec![
+        wave04_col("id", ScalarTy::Int),
+        wave04_col("val", ScalarTy::Text),
+    ];
+    let make_rows = |start: usize, end: usize, val_prefix: &str| {
+        (start..end)
+            .map(|i| TableRow {
+                cells: vec![
+                    Val::Int(BigInt::from(i as i64)),
+                    Val::Text(format!("{val_prefix}{i}")),
+                ],
+                group_meta: None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let initial = TableVal {
+        cols: cols.clone(),
+        rows: make_rows(0, 2_500, "a"),
+    };
+    let first_diff = conn.upsert_table("items", "id", &initial, false)?;
+    assert_eq!(first_diff.inserted, 2_500);
+    assert_eq!(first_diff.updated, 0);
+    assert_eq!(first_diff.unchanged, 0);
+
+    let mut rows = make_rows(0, 5_000, "a");
+    rows[10].cells[1] = Val::Text("changed".to_string());
+    rows.push(rows[20].clone());
+    rows.push(TableRow {
+        cells: vec![
+            Val::Int(BigInt::from(20)),
+            Val::Text("duplicate-last".to_string()),
+        ],
+        group_meta: None,
+    });
+    let incoming = TableVal { cols, rows };
+    let dry = conn.upsert_table("items", "id", &incoming, true)?;
+    assert_eq!(dry.inserted, 2_500);
+    assert_eq!(dry.updated, 2);
+    assert_eq!(dry.unchanged, 2_500);
+
+    let live = conn.upsert_table("items", "id", &incoming, false)?;
+    assert_eq!(live.inserted, 2_500);
+    assert_eq!(live.updated, 2);
+    assert_eq!(live.unchanged, 2_500);
+    Ok(())
+}
+
+fn run_wave04_dana(args: &[String]) -> TestResult<(i32, String, String)> {
+    let out = Command::new(env!("CARGO_BIN_EXE_dana"))
+        .args(args)
+        .output()?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
+fn run_wave04_vm_oracle(script: &std::path::Path, db_arg: &str) -> TestResult<(String, String)> {
+    let script_s = script.to_string_lossy().into_owned();
+    let vm_args = vec![
+        "run".to_string(),
+        "--db".to_string(),
+        db_arg.to_string(),
+        script_s.clone(),
+    ];
+    let oracle_args = vec![
+        "run".to_string(),
+        "--oracle".to_string(),
+        "--db".to_string(),
+        db_arg.to_string(),
+        script_s,
+    ];
+    let (vm_code, vm_out, vm_err) = run_wave04_dana(&vm_args)?;
+    let (oracle_code, oracle_out, oracle_err) = run_wave04_dana(&oracle_args)?;
+    if vm_code != 0 {
+        return Err(format!("VM run failed: {vm_err}\n{vm_out}").into());
+    }
+    if oracle_code != 0 {
+        return Err(format!("oracle run failed: {oracle_err}\n{oracle_out}").into());
+    }
+    Ok((vm_out, oracle_out))
+}
+
+fn wave04_db_source(table: &str, cols: Vec<ColSpec>) -> ExecPlan {
+    ExecPlan::SourceDB {
+        cap: Box::new(ExecExpr::Var("db".to_string())),
+        table_name: table.to_string(),
+        schema: TableTy {
+            cols,
+            ..TableTy::default()
+        },
+    }
+}
+
+fn wave04_cmp(op: PrimOp, col: &str, n: i64) -> ExecRowExpr {
+    ExecRowExpr::Prim {
+        op: ExecPrimOp::Core(op),
+        args: vec![
+            ExecRowExpr::Col(col.to_string()),
+            ExecRowExpr::Lit(Literal::int(n)),
+        ],
+    }
+}
+
+#[test]
+fn wave04_join_filter_pushdown_and_sqlite_parity() -> TestResult {
+    let left = wave04_db_source(
+        "left_t",
+        vec![
+            wave04_col("id", ScalarTy::Int),
+            wave04_col("a", ScalarTy::Int),
+        ],
+    );
+    let right = wave04_db_source(
+        "right_t",
+        vec![
+            wave04_col("id", ScalarTy::Int),
+            wave04_col("b", ScalarTy::Int),
+        ],
+    );
+    let join = ExecPlan::Join {
+        kind: JoinKind::InnerMany,
+        left: Box::new(left),
+        right: Box::new(right),
+        on: JoinOn::SameKeys(vec!["id".to_string()]),
+        suffixes: None,
+    };
+    let prog = ExecProgram::default();
+
+    let left_pred = wave04_cmp(PrimOp::Gt, "a", 0);
+    let (optimized, stats) = optimize_exec_plan(
+        &ExecPlan::Filter {
+            input: Box::new(join.clone()),
+            pred: left_pred,
+        },
+        &prog,
+    );
+    assert!(stats.predicates_pushed > 0);
+    let ExecPlan::Join { left, right, .. } = &optimized else {
+        return Err(format!("expected join after left pushdown, got {optimized:?}").into());
+    };
+    assert!(matches!(left.as_ref(), ExecPlan::Filter { .. }));
+    assert!(!matches!(right.as_ref(), ExecPlan::Filter { .. }));
+
+    let right_pred = wave04_cmp(PrimOp::Lt, "b", 100);
+    let (optimized, stats) = optimize_exec_plan(
+        &ExecPlan::Filter {
+            input: Box::new(join.clone()),
+            pred: right_pred,
+        },
+        &prog,
+    );
+    assert!(stats.predicates_pushed > 0);
+    let ExecPlan::Join { left, right, .. } = &optimized else {
+        return Err(format!("expected join after right pushdown, got {optimized:?}").into());
+    };
+    assert!(!matches!(left.as_ref(), ExecPlan::Filter { .. }));
+    assert!(matches!(right.as_ref(), ExecPlan::Filter { .. }));
+
+    let cross_pred = ExecRowExpr::Prim {
+        op: ExecPrimOp::Core(PrimOp::Lt),
+        args: vec![
+            ExecRowExpr::Col("a".to_string()),
+            ExecRowExpr::Col("b".to_string()),
+        ],
+    };
+    let split_pred = ExecRowExpr::IfE {
+        cond: Box::new(wave04_cmp(PrimOp::Gt, "a", 0)),
+        then_br: Box::new(ExecRowExpr::IfE {
+            cond: Box::new(wave04_cmp(PrimOp::Lt, "b", 100)),
+            then_br: Box::new(cross_pred),
+            else_br: Box::new(ExecRowExpr::Lit(Literal::Bool(false))),
+        }),
+        else_br: Box::new(ExecRowExpr::Lit(Literal::Bool(false))),
+    };
+    let (optimized, stats) = optimize_exec_plan(
+        &ExecPlan::Filter {
+            input: Box::new(join),
+            pred: split_pred,
+        },
+        &prog,
+    );
+    assert!(stats.predicates_pushed >= 2);
+    let ExecPlan::Filter { input, .. } = &optimized else {
+        return Err(format!("expected residual cross filter, got {optimized:?}").into());
+    };
+    let ExecPlan::Join { left, right, .. } = input.as_ref() else {
+        return Err(format!("expected join below residual filter, got {input:?}").into());
+    };
+    assert!(matches!(left.as_ref(), ExecPlan::Filter { .. }));
+    assert!(matches!(right.as_ref(), ExecPlan::Filter { .. }));
+
+    let explained_plan = ExecPlan::Sort {
+        input: Box::new(optimized),
+        keys: vec![
+            ("id".to_string(), SortDir::Asc),
+            ("a".to_string(), SortDir::Asc),
+            ("b".to_string(), SortDir::Asc),
+        ],
+    };
+    let explained =
+        explain_exec_plan_with_pushdown(&explained_plan, &prog, "Db", SqlDialect::Sqlite, None);
+    assert!(explained.contains("[SQL PUSHDOWN -> sqlite]"));
+    assert!(explained.contains("INNER JOIN"));
+    assert!(explained.contains("WHERE"));
+
+    let tmp = TempDir::new("join_sqlite_parity")?;
+    let db_path = tmp.path.join("join.db");
+    let uri = format!("sqlite://{}", db_path.display());
+    let mut conn = open_connection(&uri)?;
+    conn.execute(
+        "CREATE TABLE LeftT (id INTEGER NOT NULL, a INTEGER NOT NULL)",
+        &[],
+    )?;
+    conn.execute(
+        "CREATE TABLE RightT (id INTEGER NOT NULL, b INTEGER NOT NULL)",
+        &[],
+    )?;
+    for (id, a) in [(1, 2), (2, 0), (3, 5), (4, 8)] {
+        conn.execute(
+            "INSERT INTO LeftT (id, a) VALUES (?, ?)",
+            &[SqlParam::Int(id), SqlParam::Int(a)],
+        )?;
+    }
+    for (id, b) in [(1, 3), (2, 4), (3, 7), (4, 6)] {
+        conn.execute(
+            "INSERT INTO RightT (id, b) VALUES (?, ?)",
+            &[SqlParam::Int(id), SqlParam::Int(b)],
+        )?;
+    }
+    drop(conn);
+    let script = tmp.path.join("join_parity.dana");
+    fs::write(
+        &script,
+        r#"module Wave04JoinParity
+
+schema LeftT
+  id: Int
+  a: Int
+end
+
+schema RightT
+  id: Int
+  b: Int
+end
+
+fn main(db: ReadDB(Db), console: Console) : Int
+  joined = db.table(LeftT)
+    |> join_many(db.table(RightT), on: .id)
+    |> where(.a > 0 and .b < 100 and .a < .b)
+    |> sort_by(.id, .a, .b)
+  console.print_table(joined)
+  0
+end
+"#,
+    )?;
+    let db_arg = format!("Db={uri}");
+    let (vm_out, oracle_out) = run_wave04_vm_oracle(&script, &db_arg)?;
+    assert_eq!(
+        vm_out, oracle_out,
+        "join VM+SQLite pushdown diverged from oracle\nVM:\n{vm_out}\nORACLE:\n{oracle_out}"
+    );
+    assert!(vm_out.contains('2') && vm_out.contains('5'));
+    Ok(())
+}
+
+#[test]
+fn wave04_sum_mean_stddev_variance_sql_pushdown() -> TestResult {
+    let source = wave04_db_source(
+        "metrics",
+        vec![
+            wave04_col("grp", ScalarTy::Text),
+            wave04_col("v", ScalarTy::Int),
+            wave04_col("f", ScalarTy::Float),
+            wave04_col("d", ScalarTy::Decimal),
+        ],
+    );
+    let grouped = ExecPlan::GroupBy {
+        input: Box::new(source),
+        keys: vec!["grp".to_string()],
+    };
+    let agg = |name: &str, op: AggOp, col: &str| ExecAggItem {
+        name: name.to_string(),
+        op: ExecAggOp::Core(op),
+        arg: Some(ExecRowExpr::Col(col.to_string())),
+    };
+    let prog = ExecProgram::default();
+    let sum_mean = ExecPlan::Summarize {
+        input: Box::new(grouped.clone()),
+        aggs: vec![
+            agg("sum_v", AggOp::Sum, "v"),
+            agg("mean_v", AggOp::Mean, "v"),
+            agg("sum_d", AggOp::Sum, "d"),
+            agg("mean_d", AggOp::Mean, "d"),
+        ],
+        distinct_key: None,
+    };
+    let sqlite_sum_mean = ExecPlan::Summarize {
+        input: Box::new(grouped.clone()),
+        aggs: vec![
+            agg("sum_v", AggOp::Sum, "v"),
+            agg("mean_v", AggOp::Mean, "v"),
+            agg("sum_f", AggOp::Sum, "f"),
+            agg("mean_f", AggOp::Mean, "f"),
+        ],
+        distinct_key: None,
+    };
+    let sqlite_sum_mean_sorted = ExecPlan::Sort {
+        input: Box::new(sqlite_sum_mean),
+        keys: vec![("grp".to_string(), SortDir::Asc)],
+    };
+    let sqlite_explain = explain_exec_plan_with_pushdown(
+        &sqlite_sum_mean_sorted,
+        &prog,
+        "Db",
+        SqlDialect::Sqlite,
+        None,
+    );
+    assert!(sqlite_explain.contains("SUM"));
+    assert!(sqlite_explain.contains("AVG"));
+
+    let sum_mean_sorted = ExecPlan::Sort {
+        input: Box::new(sum_mean),
+        keys: vec![("grp".to_string(), SortDir::Asc)],
+    };
+    let pg_explain =
+        explain_exec_plan_with_pushdown(&sum_mean_sorted, &prog, "Db", SqlDialect::Postgres, None);
+    assert!(pg_explain.contains("SUM"));
+    assert!(pg_explain.contains("AVG"));
+    assert!(pg_explain.contains("TRUNC"));
+    assert!(pg_explain.contains("18"));
+
+    let spread = ExecPlan::Summarize {
+        input: Box::new(grouped),
+        aggs: vec![
+            agg("sd", AggOp::Stddev, "v"),
+            agg("var", AggOp::Variance, "f"),
+        ],
+        distinct_key: None,
+    };
+    let spread_sorted = ExecPlan::Sort {
+        input: Box::new(spread.clone()),
+        keys: vec![("grp".to_string(), SortDir::Asc)],
+    };
+    let pg_spread =
+        explain_exec_plan_with_pushdown(&spread_sorted, &prog, "Db", SqlDialect::Postgres, None);
+    assert!(pg_spread.contains("STDDEV_SAMP"));
+    assert!(pg_spread.contains("VAR_SAMP"));
+    let sqlite_spread =
+        explain_exec_plan_with_pushdown(&spread, &prog, "Db", SqlDialect::Sqlite, None);
+    assert!(sqlite_spread.contains("[LOCAL VM SUFFIX]"));
+    assert!(sqlite_spread.contains("Stddev") || sqlite_spread.contains("stddev"));
+
+    let tmp = TempDir::new("agg_sqlite_parity")?;
+    let db_path = tmp.path.join("metrics.db");
+    let uri = format!("sqlite://{}", db_path.display());
+    let mut conn = open_connection(&uri)?;
+    conn.execute(
+        "CREATE TABLE Metrics (grp TEXT NOT NULL, v INTEGER, f REAL)",
+        &[],
+    )?;
+    drop(conn);
+    let script = tmp.path.join("agg_parity.dana");
+    fs::write(
+        &script,
+        r#"module Wave04AggParity
+
+schema Metrics
+  grp: Text
+  v: Int?
+  f: Float?
+end
+
+fn main(db: ReadDB(Db), console: Console) : Int
+  metrics = db.table(Metrics)
+    |> group_by(.grp)
+    |> summarize(
+         sum_v: sum(.v),
+         mean_v: mean(.v),
+         sum_f: sum(.f),
+         mean_f: mean(.f)
+       )
+    |> sort_by(.grp)
+  console.print_table(metrics)
+  0
+end
+"#,
+    )?;
+    let db_arg = format!("Db={uri}");
+    let (vm_empty, oracle_empty) = run_wave04_vm_oracle(&script, &db_arg)?;
+    assert_eq!(
+        vm_empty, oracle_empty,
+        "empty aggregate VM+SQLite pushdown diverged from oracle\nVM:\n{vm_empty}\nORACLE:\n{oracle_empty}"
+    );
+
+    let mut conn = open_connection(&uri)?;
+    for (grp, v, f) in [
+        ("A", Some(1), Some(1.5)),
+        ("A", Some(2), Some(2.5)),
+        ("A", None, None),
+        ("B", None, None),
+        ("C", Some(-2), Some(-1.0)),
+        ("C", Some(4), Some(3.0)),
+    ] {
+        conn.execute(
+            "INSERT INTO Metrics (grp, v, f) VALUES (?, ?, ?)",
+            &[
+                SqlParam::Text(grp.to_string()),
+                v.map_or(SqlParam::Null, SqlParam::Int),
+                f.map_or(SqlParam::Null, |x| {
+                    SqlParam::Float(dana::core::syntax::Float64::from_f64(x))
+                }),
+            ],
+        )?;
+    }
+    drop(conn);
+    let (vm_out, oracle_out) = run_wave04_vm_oracle(&script, &db_arg)?;
+    assert_eq!(
+        vm_out, oracle_out,
+        "aggregate VM+SQLite pushdown diverged from oracle\nVM:\n{vm_out}\nORACLE:\n{oracle_out}"
+    );
+    assert!(vm_out.contains('A') && vm_out.contains('B') && vm_out.contains('C'));
+    Ok(())
+}
+
+#[test]
+fn wave04_rank_large_and_unsorted_order_parity() -> TestResult {
+    use dana::runtime::PseudonymizeMode;
+    use dana::vm::ops::sort_win::op_window;
+    use dana::vm::ops::{OpExecConfig, VmMode, VmTable};
+
+    let rows = (0..10_000)
+        .map(|i| TableRow {
+            cells: vec![
+                Val::Text(if i % 2 == 0 { "A" } else { "B" }.to_string()),
+                Val::Int(BigInt::from((10_000 - i) / 3)),
+            ],
+            group_meta: None,
+        })
+        .collect();
+    let tv = TableVal {
+        cols: vec![
+            wave04_col("p", ScalarTy::Text),
+            wave04_col("v", ScalarTy::Int),
+        ],
+        rows,
+    };
+    let cfg = OpExecConfig {
+        batch_size: 2_048,
+        parallel_threshold_rows: usize::MAX,
+        max_threads: Some(1),
+        mode: VmMode::ExecSurface,
+        pseudonymize_mode: PseudonymizeMode::HmacSha256,
+    };
+    for dir in [SortDir::Asc, SortDir::Desc] {
+        let item = WindowItem {
+            name: "rk".to_string(),
+            win_fn: WindowFn::Rank {
+                col: "v".to_string(),
+            },
+            over: vec!["p".to_string()],
+            order: vec![("v".to_string(), dir)],
+        };
+        let out = op_window(VmTable::from_table_val(&tv, 2_048), &[item], None, &cfg)
+            .map_err(|e| format!("window failed: {e:?}"))?;
+        let out_tv = out.into_table_val();
+        assert_eq!(out_tv.rows.len(), 10_000);
+        assert!(
+            out_tv
+                .rows
+                .iter()
+                .all(|r| matches!(r.cells.last(), Some(Val::Int(_))))
+        );
+    }
+
+    let schema = TableTy {
+        cols: vec![
+            wave04_col("p", ScalarTy::Text),
+            wave04_col("v", ScalarTy::Int),
+            wave04_col("o", ScalarTy::Int),
+        ],
+        ..TableTy::default()
+    };
+    let core_rows = [
+        ("A", 2, 4),
+        ("A", 1, 3),
+        ("A", 2, 2),
+        ("A", 1, 1),
+        ("A", 2, 0),
+        ("B", 5, 5),
+        ("B", 5, 4),
+        ("B", 4, 3),
+        ("B", 5, 2),
+        ("B", 4, 1),
+    ]
+    .into_iter()
+    .map(|(part, value, ord)| RowLit {
+        cells: vec![
+            Literal::Text(part.to_string()),
+            Literal::int(value),
+            Literal::int(ord),
+        ],
+    })
+    .collect::<Vec<_>>();
+    for (label, order_col, dir) in [
+        ("ascending rank column fast path", "v", SortDir::Asc),
+        ("descending rank column fenwick path", "v", SortDir::Desc),
+        ("different order column fenwick path", "o", SortDir::Asc),
+    ] {
+        let plan = dana::core::Plan::Window {
+            input: Box::new(dana::core::Plan::SourceExpr(Box::new(Expr::TableLit {
+                schema: schema.clone(),
+                rows: core_rows.clone(),
+            }))),
+            items: vec![WindowItem {
+                name: "rk".to_string(),
+                win_fn: WindowFn::Rank {
+                    col: "v".to_string(),
+                },
+                over: vec!["p".to_string()],
+                order: vec![(order_col.to_string(), dir)],
+            }],
+        };
+        let body = Expr::Host {
+            op: HostOp::ConsolePrintTable,
+            args: vec![Expr::Var("c".to_string()), Expr::Rel(Box::new(plan))],
+        };
+        let prog = Program {
+            funs: vec![FunDecl {
+                name: "main".to_string(),
+                kind: FunKind::Function,
+                is_pure: false,
+                params: vec![("c".to_string(), LTy::public(Ty::Console(TagSet::empty())))],
+                pc: TagSet::empty(),
+                ret: LTy::public(Ty::Unit),
+                body,
+            }],
+            entry: Some("main".to_string()),
+            ..Program::default()
+        };
+        dana::core::check_program(&prog)
+            .map_err(|e| format!("{label}: core check failed: {}", e.message))?;
+        let world = World::default();
+        let oracle = run_program(20_000, &prog, world.clone())
+            .map_err(|e| format!("{label}: oracle failed: {e:?}"))?;
+        let vm = run_core_program_vm(20_000, &prog, world, &VmConfig::sequential_unoptimized())
+            .map_err(|e| format!("{label}: vm failed: {e:?}"))?;
+        assert_eq!(
+            dana::core::print_report(&oracle),
+            dana::core::print_report(&vm),
+            "{label}: oracle/vm rank mismatch"
+        );
+    }
     Ok(())
 }

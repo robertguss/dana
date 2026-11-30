@@ -3061,6 +3061,135 @@ impl PushedNode {
                         arg_ts.clone(),
                     )
                 }
+                (ExecAggOp::Core(AggOp::Sum), Some((arg_e, arg_ty, arg_ts))) => {
+                    let b_ty = base_of_scalar(arg_ty);
+                    let sum_e = SqlExpr::Agg {
+                        func: "SUM",
+                        distinct: false,
+                        arg: Box::new(arg_e.clone()),
+                    };
+                    match b_ty {
+                        ScalarTy::Int => {
+                            let co =
+                                SqlExpr::Coalesce(Box::new(sum_e), Box::new(SqlExpr::IntLit(0)));
+                            let out_e = if dialect == SqlDialect::Postgres {
+                                SqlExpr::Cast {
+                                    expr: Box::new(co),
+                                    ty: "BIGINT",
+                                }
+                            } else {
+                                co
+                            };
+                            (out_e, ScalarTy::Int, arg_ts.clone())
+                        }
+                        ScalarTy::Decimal if dialect == SqlDialect::Postgres => (
+                            SqlExpr::Coalesce(Box::new(sum_e), Box::new(SqlExpr::IntLit(0))),
+                            ScalarTy::Decimal,
+                            arg_ts.clone(),
+                        ),
+                        ScalarTy::Float => {
+                            let cast_ty = if dialect == SqlDialect::Postgres {
+                                "DOUBLE PRECISION"
+                            } else {
+                                "REAL"
+                            };
+                            (
+                                SqlExpr::Coalesce(
+                                    Box::new(SqlExpr::Cast {
+                                        expr: Box::new(sum_e),
+                                        ty: cast_ty,
+                                    }),
+                                    Box::new(SqlExpr::Cast {
+                                        expr: Box::new(SqlExpr::IntLit(0)),
+                                        ty: cast_ty,
+                                    }),
+                                ),
+                                ScalarTy::Float,
+                                arg_ts.clone(),
+                            )
+                        }
+                        _ => {
+                            return Err(format!("aggregate `sum` on `{b_ty:?}` requires local VM"));
+                        }
+                    }
+                }
+                (ExecAggOp::Core(AggOp::Mean), Some((arg_e, arg_ty, arg_ts))) => {
+                    let b_ty = base_of_scalar(arg_ty);
+                    match b_ty {
+                        ScalarTy::Int | ScalarTy::Float => {
+                            let cast_ty = if dialect == SqlDialect::Postgres {
+                                "DOUBLE PRECISION"
+                            } else {
+                                "REAL"
+                            };
+                            (
+                                SqlExpr::Agg {
+                                    func: "AVG",
+                                    distinct: false,
+                                    arg: Box::new(SqlExpr::Cast {
+                                        expr: Box::new(arg_e.clone()),
+                                        ty: cast_ty,
+                                    }),
+                                },
+                                ScalarTy::Option(Box::new(ScalarTy::Float)),
+                                arg_ts.clone(),
+                            )
+                        }
+                        ScalarTy::Decimal if dialect == SqlDialect::Postgres => (
+                            SqlExpr::Func {
+                                name: "TRUNC",
+                                args: vec![
+                                    SqlExpr::Agg {
+                                        func: "AVG",
+                                        distinct: false,
+                                        arg: Box::new(arg_e.clone()),
+                                    },
+                                    SqlExpr::IntLit(18),
+                                ],
+                            },
+                            ScalarTy::Option(Box::new(ScalarTy::Decimal)),
+                            arg_ts.clone(),
+                        ),
+                        _ => {
+                            return Err(format!(
+                                "aggregate `mean` on `{b_ty:?}` requires local VM"
+                            ));
+                        }
+                    }
+                }
+                (
+                    ExecAggOp::Core(cop @ (AggOp::Stddev | AggOp::Variance)),
+                    Some((arg_e, arg_ty, arg_ts)),
+                ) => {
+                    let b_ty = base_of_scalar(arg_ty);
+                    if dialect != SqlDialect::Postgres {
+                        return Err(
+                            "aggregate stddev/variance requires local VM on SQLite".to_string()
+                        );
+                    }
+                    if !matches!(b_ty, ScalarTy::Int | ScalarTy::Float | ScalarTy::Decimal) {
+                        return Err(format!(
+                            "aggregate `{cop:?}` on `{b_ty:?}` requires local VM"
+                        ));
+                    }
+                    let func = if matches!(cop, AggOp::Stddev) {
+                        "STDDEV_SAMP"
+                    } else {
+                        "VAR_SAMP"
+                    };
+                    (
+                        SqlExpr::Agg {
+                            func,
+                            distinct: false,
+                            arg: Box::new(SqlExpr::Cast {
+                                expr: Box::new(arg_e.clone()),
+                                ty: "DOUBLE PRECISION",
+                            }),
+                        },
+                        ScalarTy::Option(Box::new(ScalarTy::Float)),
+                        arg_ts.clone(),
+                    )
+                }
                 (
                     ExecAggOp::Core(cop @ (AggOp::Min | AggOp::Max)),
                     Some((arg_e, arg_ty, arg_ts)),
@@ -3108,7 +3237,8 @@ impl PushedNode {
             });
             if matches!(
                 op,
-                ExecAggOp::Core(AggOp::Count | AggOp::CountDistinct) | ExecAggOp::CountIf
+                ExecAggOp::Core(AggOp::Count | AggOp::CountDistinct | AggOp::Sum)
+                    | ExecAggOp::CountIf
             ) {
                 out_known_not_null.insert(name.clone());
             }

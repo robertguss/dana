@@ -445,13 +445,49 @@ pub fn op_window(
                             OpErr::Failed(format!("rank: missing col `{col}`"))
                         });
                     };
-                    for (pos, &ridx) in ridxs.iter().enumerate() {
-                        let cur = &tv.rows[ridx].cells[cidx];
-                        let strictly_less = ridxs[..pos]
+                    let sorted_input = ridxs
+                        .windows(2)
+                        .all(|w| !val_lt(&tv.rows[w[1]].cells[cidx], &tv.rows[w[0]].cells[cidx]));
+                    if sorted_input {
+                        let mut cur_rank = 1usize;
+                        for (pos, &ridx) in ridxs.iter().enumerate() {
+                            if pos > 0 {
+                                let prev_idx = ridxs[pos - 1];
+                                if val_lt(
+                                    &tv.rows[prev_idx].cells[cidx],
+                                    &tv.rows[ridx].cells[cidx],
+                                ) {
+                                    cur_rank = pos + 1;
+                                }
+                            }
+                            results[ridx] = Val::Int(clamp_int64_usize(cur_rank));
+                        }
+                    } else {
+                        let mut values: Vec<Val> = ridxs
                             .iter()
-                            .filter(|&&prev| val_lt(&tv.rows[prev].cells[cidx], cur))
-                            .count();
-                        results[ridx] = Val::Int(clamp_int64_usize(strictly_less + 1));
+                            .map(|&ridx| tv.rows[ridx].cells[cidx].clone())
+                            .collect();
+                        values.sort_by(val_cmp);
+                        values.dedup_by(|a, b| val_cmp(a, b) == Ordering::Equal);
+                        let mut bit = vec![0usize; values.len() + 1];
+                        for &ridx in &ridxs {
+                            let cur = &tv.rows[ridx].cells[cidx];
+                            let idx = values
+                                .binary_search_by(|probe| val_cmp(probe, cur))
+                                .unwrap_or(0);
+                            let mut strictly_less = 0usize;
+                            let mut bit_idx = idx;
+                            while bit_idx > 0 {
+                                strictly_less += bit[bit_idx];
+                                bit_idx -= bit_idx.isolate_lowest_one();
+                            }
+                            results[ridx] = Val::Int(clamp_int64_usize(strictly_less + 1));
+                            let mut update_idx = idx + 1;
+                            while update_idx < bit.len() {
+                                bit[update_idx] += 1;
+                                update_idx += update_idx.isolate_lowest_one();
+                            }
+                        }
                     }
                 }
                 WindowFn::Lag { col, offset } => {

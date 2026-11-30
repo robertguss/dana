@@ -25,6 +25,7 @@ use crate::vm::ops::VmTable;
 use self::postgres::PostgresDriver;
 use self::schema_lock::LockedDb;
 use self::sqlite::SqliteDriver;
+use crate::vm::key::SingleKey;
 
 /// Maximum number of sample row diffs retained in an [`UpsertDiff`].
 pub const MAX_SAMPLE_DIFFS: usize = 20;
@@ -1045,8 +1046,7 @@ where
     F: FnMut(&Val) -> Result<Option<Vec<Val>>, DbError>,
 {
     let key_tags = data.cols[key_idx].tags.clone();
-    // Track state of keys already seen in this batch so repeated keys in `data` diff accurately.
-    let mut seen: Vec<(Val, Vec<Val>)> = Vec::new();
+    let mut seen: std::collections::HashMap<SingleKey, Vec<Val>> = std::collections::HashMap::new();
 
     let mut inserted = 0usize;
     let mut updated = 0usize;
@@ -1059,9 +1059,9 @@ where
             .get(key_idx)
             .ok_or_else(|| DbError::Query("row missing key column".to_string()))?;
 
-        let existing_pos = seen.iter().position(|(k, _)| val_eq(k, key_val));
-        let existing_cells = match existing_pos {
-            Some(pos) => Some(seen[pos].1.clone()),
+        let key = SingleKey::new(key_val.clone());
+        let existing_cells = match seen.get(&key) {
+            Some(cells) => Some(cells.clone()),
             None => fetch_existing(key_val)?,
         };
 
@@ -1087,7 +1087,7 @@ where
                         changes,
                     });
                 }
-                seen.push((key_val.clone(), row.cells.clone()));
+                seen.insert(key, row.cells.clone());
             }
             Some(old_cells) => {
                 let mut changes = Vec::new();
@@ -1114,11 +1114,7 @@ where
                         });
                     }
                 }
-                if let Some(pos) = existing_pos {
-                    seen[pos].1 = row.cells.clone();
-                } else {
-                    seen.push((key_val.clone(), row.cells.clone()));
-                }
+                seen.insert(key, row.cells.clone());
             }
         }
     }
