@@ -591,26 +591,24 @@ pub fn eval_prim_op(op: &PrimOp, args: &[Val]) -> PrimResult {
         (PrimOp::ReportNew, [Val::Text(title)]) => {
             PrimResult::Ok(Val::Report(Box::new(ReportVal {
                 title: title.clone(),
-                summaries: Vec::new(),
-                charts: Vec::new(),
-                tables: Vec::new(),
+                ..ReportVal::default()
             })))
         }
         (PrimOp::ReportAddSummary, [Val::Report(rv), Val::Text(s)]) => {
             let mut out = rv.as_ref().clone();
-            out.summaries.push(s.clone());
+            out.push_summary(s.clone());
             PrimResult::Ok(Val::Report(Box::new(out)))
         }
         (PrimOp::ReportAddChart, [Val::Report(rv), Val::Chart(cv)]) => {
             let mut out = rv.as_ref().clone();
-            out.charts.push(cv.as_ref().clone());
+            out.push_chart(cv.as_ref().clone());
             PrimResult::Ok(Val::Report(Box::new(out)))
         }
         (PrimOp::ReportAddTable, [Val::Report(rv), Val::Table(tv)]) => {
             let mut out = rv.as_ref().clone();
             let headers = tv.cols.iter().map(|c| c.name.clone()).collect();
             let raw_rows = tv.rows.iter().map(|r| r.cells.clone()).collect();
-            out.tables.push((headers, raw_rows));
+            out.push_table(headers, raw_rows);
             PrimResult::Ok(Val::Report(Box::new(out)))
         }
         _ => PrimResult::Wrong,

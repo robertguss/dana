@@ -4861,10 +4861,42 @@ impl<'a> Checker<'a> {
         };
         let (aex, alty) = self.check_expr(arg0, env, None, pc, scope, ret_ctx);
         let merged = rep_tags.union(&alty.effective_tags());
-        let op = match verb {
-            "add_summary" => PrimOp::ReportAddSummary,
-            "add_chart" => PrimOp::ReportAddChart,
-            "add_table" => PrimOp::ReportAddTable,
+        let exec_op = match verb {
+            "add_summary" => ExecPrimOp::Core(PrimOp::ReportAddSummary),
+            "add_chart" => ExecPrimOp::Core(PrimOp::ReportAddChart),
+            "add_table" => ExecPrimOp::Core(PrimOp::ReportAddTable),
+            "add_heading" => {
+                let mut level = 2u8;
+                for extra in args.iter().skip(1) {
+                    if let CallArg::Named { name, value, .. } = extra
+                        && name.name == "level"
+                        && let ExprKind::Int(raw) = &value.kind
+                        && let Ok(n) = raw.parse::<u8>()
+                    {
+                        level = n.clamp(1, 6);
+                    }
+                }
+                ExecPrimOp::ReportAddHeading { level }
+            }
+            "add_markdown" => ExecPrimOp::ReportAddMarkdown,
+            "add_kpi_row" => ExecPrimOp::ReportAddKpiRow,
+            "add_callout" => {
+                let mut kind = "info".to_string();
+                for extra in args.iter().skip(1) {
+                    if let CallArg::Named { name, value, .. } = extra
+                        && name.name == "kind"
+                    {
+                        match &value.kind {
+                            ExprKind::Atom(a) => kind.clone_from(a),
+                            ExprKind::Text { value: s, .. } => kind.clone_from(s),
+                            _ => {}
+                        }
+                    }
+                }
+                ExecPrimOp::ReportAddCallout { kind }
+            }
+            "add_profile" => ExecPrimOp::ReportAddProfile,
+            "add_tabs" => ExecPrimOp::ReportAddTabs,
             _ => {
                 self.diags.push(
                     Diagnostic::error(
@@ -4878,7 +4910,7 @@ impl<'a> Checker<'a> {
         };
         (
             ExecExpr::Prim {
-                op: ExecPrimOp::Core(op),
+                op: exec_op,
                 args: vec![rep_ex, aex],
             },
             LTy::new(Ty::Report(merged), outer_tags),

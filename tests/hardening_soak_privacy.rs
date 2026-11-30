@@ -2558,6 +2558,7 @@ end"#,
                 vec![xss.to_string()],
                 vec![vec![Val::Text(xss.to_string())]],
             )],
+            items: Vec::new(),
         };
         let html = render_html_report(&report);
         assert!(

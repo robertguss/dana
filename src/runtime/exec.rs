@@ -1782,9 +1782,79 @@ impl<'a> Evaluator<'a> {
                         raw_rows.push(b.cols.iter().map(|c| c.get_val(ri)).collect());
                     }
                 }
-                out.tables.push((headers, raw_rows));
+                out.push_table(headers, raw_rows);
                 EvalOut::Ok(Val::Report(Box::new(out)))
             }
+            ExecPrimOp::ReportAddHeading { level } => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_heading(*level, text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_heading` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddMarkdown => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_markdown(text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_markdown` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddCallout { kind } => match args {
+                [Val::Report(rv), Val::Text(text)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_callout(kind.clone(), text.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_callout` expects (Report, Text)".to_string()),
+            },
+            ExecPrimOp::ReportAddProfile => match args {
+                [Val::Report(rv), Val::Profile(pv)] => {
+                    let mut out = rv.as_ref().clone();
+                    out.push_profile(pv.clone());
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed("`add_profile` expects (Report, Profile)".to_string()),
+            },
+            ExecPrimOp::ReportAddKpiRow => match args {
+                [Val::Report(rv), Val::List(items)] => {
+                    let mut out = rv.as_ref().clone();
+                    let mut kpis = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Val::Tuple(elems) = item {
+                            let label = elems.first().map_or_else(String::new, render_public_val);
+                            let val = elems.get(1).map_or_else(String::new, render_public_val);
+                            let delta = elems.get(2).map(render_public_val);
+                            kpis.push((label, val, delta));
+                        }
+                    }
+                    out.push_kpi_row(kpis);
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed(
+                    "`add_kpi_row` expects (Report, List((Text, Text[, Text])))".to_string(),
+                ),
+            },
+            ExecPrimOp::ReportAddTabs => match args {
+                [Val::Report(rv), Val::List(items)] => {
+                    let mut out = rv.as_ref().clone();
+                    let mut tabs = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Val::Tuple(elems) = item
+                            && let (Some(Val::Text(title)), Some(Val::Report(sub))) =
+                                (elems.first(), elems.get(1))
+                        {
+                            tabs.push((title.clone(), sub.ordered_blocks()));
+                        }
+                    }
+                    out.push_tabs(tabs);
+                    EvalOut::Ok(Val::Report(Box::new(out)))
+                }
+                _ => EvalOut::Failed(
+                    "`add_tabs` expects (Report, List((Text, Report)))".to_string(),
+                ),
+            },
             ExecPrimOp::Core(cop) => match eval_prim_op(cop, args) {
                 PrimResult::Ok(v) => EvalOut::Ok(v),
                 PrimResult::Stopped(b) => EvalOut::Stopped(b),

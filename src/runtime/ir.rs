@@ -172,6 +172,17 @@ pub enum ExecPrimOp {
     PromiseUnique(Vec<Ident>),
     /// Check `all(pred)` over every row of a table.
     PromiseAll,
+    /// Ordered HTML5 report block builders (`add_heading`, `add_markdown`, `add_kpi_row`, `add_callout`, `add_profile`, `add_tabs`).
+    ReportAddHeading {
+        level: u8,
+    },
+    ReportAddMarkdown,
+    ReportAddKpiRow,
+    ReportAddCallout {
+        kind: String,
+    },
+    ReportAddProfile,
+    ReportAddTabs,
 }
 
 /// Host I/O and spec fake-capability operations.

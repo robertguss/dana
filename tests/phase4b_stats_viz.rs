@@ -1149,6 +1149,7 @@ fn viz_all_five_chart_kinds_svg_terminal_xss_and_degenerate_inputs() -> TestResu
             vec!["col|a".into(), "val".into()],
             vec![vec![Val::Text("<img src=x>".into()), Val::Int(42.into())]],
         )],
+        items: Vec::new(),
     };
     let html = render_html_report(&rep);
     assert!(html.contains("<!doctype html>"));
