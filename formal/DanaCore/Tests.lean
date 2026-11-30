@@ -855,7 +855,7 @@ private def policyTraversalWriteFilesProg : Program := {
   entry := some "main"
 }
 
-#guard checkProgram policyPublicWriteFilesProg == .ok ()
+#guard hasErrSubstr (checkProgram policyPublicWriteFilesProg) "exceeds dana.policy"
 #guard checkProgram policySubpathWriteFilesProg == .ok ()
 #guard hasErrSubstr (checkProgram policyTraversalWriteFilesProg) "exceeds dana.policy"
 

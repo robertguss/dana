@@ -799,9 +799,9 @@ fn profile_public_stats_sparklines_and_strict_redaction() -> TestResult {
     let c_score = &prof.cols[0];
     assert!(!c_score.is_redacted());
     assert_eq!(c_score.row_count, 4);
-    assert_eq!(c_score.null_count, 1);
-    assert!((c_score.null_pct.to_f64() - 25.0).abs() < 1e-9);
-    assert_eq!(c_score.distinct_count, 3);
+    assert_eq!(c_score.null_count, Some(1));
+    assert!((c_score.null_pct.ok_or("missing public null_pct")?.to_f64() - 25.0).abs() < 1e-9);
+    assert_eq!(c_score.distinct_count, Some(3));
     assert!((c_score.mean.ok_or("mean")?.to_f64() - 20.0).abs() < 1e-9);
     assert!((c_score.stddev.ok_or("stddev")?.to_f64() - 10.0).abs() < 1e-9);
     assert!((c_score.min.ok_or("min")?.to_f64() - 10.0).abs() < 1e-9);

@@ -24,8 +24,8 @@ use crate::oracle::value::{
     format_diag_detail, render_public_val, repr_bug_kind,
 };
 use crate::oracle::world::{
-    ExecReport, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState, Outcome,
-    StoredTable, World, extract_report,
+    DeclassifyAuditEntry, ExecReport, FakeConsoleState, FakeDBState, FakeFilesState,
+    FakeHttpsState, Outcome, StoredTable, World, extract_report,
 };
 use crate::plan::{
     HIDDEN_GROUP_DISTINCT_COUNT_COL, HIDDEN_GROUP_ROW_COUNT_COL, SplitPlan, optimize_exec_plan,
@@ -2825,7 +2825,11 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
             }
             VmStep::Ok(Val::ResOk(Box::new(Val::Int(cnt))))
         }
-        (HostOp::DeclassifyApprove(_), [Val::CapDeclassify(_), v, Val::Text(_)]) => {
+        (HostOp::DeclassifyApprove(allows), [Val::CapDeclassify(_), v, Val::Text(reason)]) => {
+            w.declassify_audit.push(DeclassifyAuditEntry {
+                tags: allows.clone(),
+                reason: reason.clone(),
+            });
             VmStep::Ok(v.clone())
         }
         (HostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), Val::Text(_)]) => {

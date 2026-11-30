@@ -31,8 +31,8 @@ use crate::oracle::value::{
     unwrap_numeric_float, val_eq, val_list_eq, val_list_lt, val_lt, val_to_float,
 };
 use crate::oracle::world::{
-    ExecReport, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState, Outcome,
-    StoredTable, World, extract_report,
+    DeclassifyAuditEntry, ExecReport, FakeConsoleState, FakeDBState, FakeFilesState,
+    FakeHttpsState, Outcome, StoredTable, World, extract_report,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,8 +192,8 @@ fn build_profile_col(tv: &TableVal, idx: usize, c: &ColSpec) -> Option<ProfileCo
         col_name: c.name.clone(),
         ty_name: repr_scalar_ty(&c.ty),
         row_count: cells.len(),
-        null_count,
-        distinct_count: distinct_vals.len(),
+        null_count: Some(null_count),
+        distinct_count: Some(distinct_vals.len()),
         min_display,
         max_display,
         ..ProfileColSummary::default()
@@ -884,7 +884,11 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 PrimResult::OutOfFuel | PrimResult::Wrong => Outcome::Wrong,
             }
         }
-        (HostOp::DeclassifyApprove(_), [Val::CapDeclassify(_), v, Val::Text(_)]) => {
+        (HostOp::DeclassifyApprove(allows), [Val::CapDeclassify(_), v, Val::Text(reason)]) => {
+            w.declassify_audit.push(DeclassifyAuditEntry {
+                tags: allows.clone(),
+                reason: reason.clone(),
+            });
             Outcome::Ok(v.clone(), w)
         }
         (HostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), Val::Text(_)]) => Outcome::Stopped(

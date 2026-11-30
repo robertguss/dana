@@ -2522,7 +2522,8 @@ pub(crate) fn render_untyped_public_schema(schema_name: &str, inferred: &Inferre
     let _ = writeln!(out, "schema {schema_name}");
     for c in &inferred.cols {
         let opt = if c.nullable { "?" } else { "" };
-        let _ = writeln!(out, "  {}: {}{opt}", c.name, c.ty.dana_name());
+        let tag = if c.pii_hint { " [pii]" } else { "" };
+        let _ = writeln!(out, "  {}: {}{opt}{tag}", c.name, c.ty.dana_name());
     }
     out.push_str("end\n");
     out

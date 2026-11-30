@@ -691,6 +691,19 @@ pub trait DbConnection {
         batch_size: usize,
     ) -> Result<VmTable, DbError>;
 
+    /// Execute a parameterized query under the driver's strongest read-only transaction mode.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query attempts writes, schema decoding fails, or the read-only
+    /// transaction/connection guard cannot be established or restored.
+    fn query_batches_readonly(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+        expected_schema: &TableTy,
+        batch_size: usize,
+    ) -> Result<VmTable, DbError>;
+
     /// Introspect tables, column types, nullability, and primary keys into a [`LockedDb`] snapshot.
     ///
     /// # Errors

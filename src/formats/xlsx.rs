@@ -1401,7 +1401,7 @@ fn decode_xlsx_untyped_bytes(
         rows_sampled: data_rows.len(),
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
 
     let mut rows = Vec::with_capacity(data_rows.len());
     for row in data_rows {

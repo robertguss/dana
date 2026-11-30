@@ -698,7 +698,7 @@ pub fn profile_val_to_json(pv: &ProfileVal, lty: &LTy, reveal: &TagSet) -> JsonV
                         if whole_table_redacted {
                             JsonValue::Null
                         } else {
-                            json_usize(c.null_count)
+                            c.null_count.map_or(JsonValue::Null, json_usize)
                         },
                     ),
                     (
@@ -706,7 +706,7 @@ pub fn profile_val_to_json(pv: &ProfileVal, lty: &LTy, reveal: &TagSet) -> JsonV
                         if whole_table_redacted {
                             JsonValue::Null
                         } else {
-                            json_usize(c.distinct_count)
+                            c.distinct_count.map_or(JsonValue::Null, json_usize)
                         },
                     ),
                     (
@@ -714,7 +714,7 @@ pub fn profile_val_to_json(pv: &ProfileVal, lty: &LTy, reveal: &TagSet) -> JsonV
                         if whole_table_redacted {
                             JsonValue::Null
                         } else {
-                            json_f64(c.null_pct.to_f64())
+                            c.null_pct.map_or(JsonValue::Null, |f| json_f64(f.to_f64()))
                         },
                     ),
                     ("min_display", json_str(&marker)),
@@ -746,9 +746,18 @@ pub fn profile_val_to_json(pv: &ProfileVal, lty: &LTy, reveal: &TagSet) -> JsonV
                     ("col_name", json_str(&c.col_name)),
                     ("ty_name", json_str(&c.ty_name)),
                     ("row_count", json_usize(c.row_count)),
-                    ("null_count", json_usize(c.null_count)),
-                    ("distinct_count", json_usize(c.distinct_count)),
-                    ("null_pct", json_f64(c.null_pct.to_f64())),
+                    (
+                        "null_count",
+                        c.null_count.map_or(JsonValue::Null, json_usize),
+                    ),
+                    (
+                        "distinct_count",
+                        c.distinct_count.map_or(JsonValue::Null, json_usize),
+                    ),
+                    (
+                        "null_pct",
+                        c.null_pct.map_or(JsonValue::Null, |f| json_f64(f.to_f64())),
+                    ),
                     (
                         "min_display",
                         c.min_display.as_ref().map_or(JsonValue::Null, json_str),

@@ -2824,30 +2824,17 @@ fn load_schema_lock_for(
     })
 }
 
-/// Load explicit `--policy` file, or auto-discover a sibling `dana.policy` beside `script_path`.
+/// Load explicit `--policy` file, or auto-discover `dana.policy` beside `script_path` or in an ancestor.
 fn load_policy_for(
     script_path: &Path,
     explicit: Option<&Path>,
     sm: &mut SourceMap,
 ) -> Result<Option<Policy>, Diagnostic> {
-    let chosen = match explicit {
-        Some(p) => Some(p.to_path_buf()),
-        None => script_path
-            .parent()
-            .map(|dir| dir.join("dana.policy"))
-            .filter(|p| p.is_file()),
+    let start_dir = match script_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let Some(p) = chosen else {
-        return Ok(None);
-    };
-    let src = fs::read_to_string(&p).map_err(|e| {
-        Diagnostic::error(
-            DiagCode::IoError,
-            format!("cannot read policy `{}`: {e}", p.display()),
-        )
-    })?;
-    let fid = sm.add_file(p.display().to_string(), src.clone());
-    parse_policy(fid, &src).map(Some)
+    load_policy_from_dir_or_ancestors(&start_dir, explicit, sm)
 }
 
 /// Load explicit `--policy` file, or auto-discover `dana.policy` in `start_dir` or an ancestor
@@ -2860,6 +2847,7 @@ fn load_policy_from_dir_or_ancestors(
     let chosen = match explicit {
         Some(p) => Some(p.to_path_buf()),
         None => {
+            let start_dir = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
             let mut found = None;
             for anc in start_dir.ancestors() {
                 let candidate = anc.join("dana.policy");

@@ -34,12 +34,12 @@ pub struct ProfileColSummary {
     pub col_name: Ident,
     pub ty_name: String,
     pub row_count: usize,
-    pub null_count: usize,
-    pub distinct_count: usize,
+    pub null_count: Option<usize>,
+    pub distinct_count: Option<usize>,
     pub min_display: Option<String>,
     pub max_display: Option<String>,
     /// Percentage of null cells in `[0.0, 100.0]` (Phase 4B rich metadata; `0.0` in Core IR).
-    pub null_pct: Float64,
+    pub null_pct: Option<Float64>,
     /// Public numeric summary statistics (`None` when redacted or non-numeric).
     pub mean: Option<Float64>,
     pub stddev: Option<Float64>,
@@ -1164,8 +1164,8 @@ pub fn repr_profile_val(p: &ProfileVal) -> String {
                 lean_quote_string(&c.col_name),
                 lean_quote_string(&c.ty_name),
                 c.row_count,
-                c.null_count,
-                c.distinct_count,
+                c.null_count.unwrap_or(0),
+                c.distinct_count.unwrap_or(0),
                 min_s,
                 max_s,
             )

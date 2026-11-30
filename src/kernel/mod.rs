@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::syntax::{Policy, TagSet};
 use crate::db::schema_lock::SchemaLockFile;
@@ -162,7 +161,7 @@ pub fn validate_loopback_host(host: &str) -> Result<String, String> {
     ))
 }
 
-fn generate_random_hex_token() -> String {
+fn generate_random_hex_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     let mut read_ok = false;
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
@@ -172,28 +171,13 @@ fn generate_random_hex_token() -> String {
         }
     }
     if !read_ok {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let pid = u128::from(std::process::id());
-        let seq = u128::from(TOKEN_SEQ.fetch_add(1, Ordering::Relaxed));
-        let mut state: u64 = (nanos as u64)
-            ^ ((nanos >> 64) as u64)
-            ^ (pid as u64).rotate_left(17)
-            ^ (seq as u64).rotate_left(41)
-            ^ 0x9E37_79B9_7F4A_7C15;
-        for b in &mut bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *b = (state & 0xFF) as u8;
-        }
+        crate::ffi::tls::fill_csprng_bytes(&mut bytes)?;
     }
     let mut out = String::with_capacity(64);
     for b in bytes {
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
 fn write_ready_file(path: &PathBuf, payload: &str) -> Result<(), String> {
@@ -257,7 +241,7 @@ pub fn start_kernel_server(cfg: KernelConfig) -> Result<KernelHandle, String> {
     }
 
     let token = if cfg.token.trim().is_empty() {
-        generate_random_hex_token()
+        generate_random_hex_token()?
     } else {
         cfg.token.trim().to_string()
     };

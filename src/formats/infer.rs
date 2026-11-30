@@ -141,9 +141,19 @@ impl InferredSchema {
         out
     }
 
-    /// Build an untagged [`TableTy`] suitable for `untyped` REPL exploration.
+    /// Build an untagged [`TableTy`] suitable for public schema rendering.
     #[must_use]
     pub fn to_public_table_ty(&self) -> TableTy {
+        self.build_table_ty(false)
+    }
+
+    /// Build a [`TableTy`] preserving conservative `[pii]` inference hints.
+    #[must_use]
+    pub fn to_tagged_table_ty(&self) -> TableTy {
+        self.build_table_ty(true)
+    }
+
+    fn build_table_ty(&self, preserve_pii: bool) -> TableTy {
         TableTy {
             cols: self
                 .cols
@@ -151,7 +161,11 @@ impl InferredSchema {
                 .map(|c| ColSpec {
                     name: c.name.clone(),
                     ty: c.ty.to_scalar_ty(c.nullable),
-                    tags: TagSet::empty(),
+                    tags: if preserve_pii && c.pii_hint {
+                        TagSet::singleton("pii")
+                    } else {
+                        TagSet::empty()
+                    },
                     bucketed: false,
                     agg_kind: AggKind::Raw,
                 })
@@ -569,7 +583,7 @@ pub fn read_csv_file_untyped(
         rows_sampled: raw_rows.len(),
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
     let mut rows = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
         let mut cells = Vec::with_capacity(table_ty.cols.len());
@@ -676,7 +690,7 @@ pub fn read_jsonl_file_untyped(
         rows_sampled: parsed_objs.len(),
         cols,
     };
-    let table_ty = inferred.to_public_table_ty();
+    let table_ty = inferred.to_tagged_table_ty();
     let mut rows = Vec::with_capacity(parsed_objs.len());
     for obj in parsed_objs {
         let mut cells = Vec::with_capacity(table_ty.cols.len());

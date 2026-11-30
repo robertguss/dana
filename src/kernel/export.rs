@@ -6,6 +6,7 @@ use std::fs;
 
 use crate::base::{SourceMap, render_diagnostic};
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
+use crate::core::check::{is_safe_relative_path, policy_allows_export};
 use crate::core::syntax::{AggKind, ColSpec, LTy, ScalarTy, TagSet, Ty};
 use crate::oracle::value::{ReportVal, TableRow, TableVal, Val, redact_tags, render_public_val};
 use crate::syntax::{format_module, parse_fragment, parse_module};
@@ -73,6 +74,18 @@ pub fn export_notebook(
     };
 
     let written_path = if let Some(raw) = write_path {
+        if !is_safe_relative_path(raw) {
+            return Err(KernelErr::Forbidden(format!(
+                "export path `{raw}` is not a safe relative path"
+            )));
+        }
+        if let Some(pol) = engine.policy()
+            && !policy_allows_export(pol, raw, &TagSet::empty())
+        {
+            return Err(KernelErr::Forbidden(format!(
+                "dana.policy forbids export write path `{raw}`"
+            )));
+        }
         let confined = engine.confine_work_dir_path(raw)?;
         if let Some(parent) = confined.parent() {
             fs::create_dir_all(parent)

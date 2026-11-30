@@ -8,6 +8,10 @@
 //! forbid repl_show_sensitive
 //! forbid local_http
 //! forbid local_socket
+//! forbid raw_sql
+//! forbid https
+//! forbid write_files
+//! forbid secret
 //! allow console tags [...]
 //! allow export "prefix/" tags [...]
 //! allow https  "host"    tags [...]
@@ -91,6 +95,10 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
                 "repl_show_sensitive" => policy.forbid_repl_sensitive = true,
                 "local_http" => policy.forbid_local_http = true,
                 "local_socket" => policy.forbid_local_socket = true,
+                "raw_sql" => policy.forbid_raw_sql = true,
+                "https" => policy.forbid_https = true,
+                "write_files" => policy.forbid_write_files = true,
+                "secret" => policy.forbid_secret = true,
                 other => {
                     return Err(Diagnostic::error(
                         DiagCode::PolicyError,

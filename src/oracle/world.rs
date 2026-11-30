@@ -42,6 +42,12 @@ pub struct FakeHttpsState {
 pub type WrittenTableRecord = (Ident, Ident, Vec<Ident>, Vec<Vec<Val>>);
 pub type RenderedWrittenTable = (Ident, Ident, Vec<Ident>, Vec<Vec<String>>);
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeclassifyAuditEntry {
+    pub tags: TagSet,
+    pub reason: String,
+}
+
 /// Execution world holding real host state and isolated per-handle fake states.
 #[derive(Clone, Debug, Default)]
 pub struct World {
@@ -55,6 +61,7 @@ pub struct World {
     pub written_tables: Vec<WrittenTableRecord>,
     pub real_secrets: Vec<(String, String)>,
     pub runtime_allow_export: TagSet,
+    pub declassify_audit: Vec<DeclassifyAuditEntry>,
     // Independent fake capability heaps for `spec` (`test` / `example` / `promise`)
     pub fake_consoles: Vec<FakeConsoleState>,
     pub fake_files: Vec<FakeFilesState>,

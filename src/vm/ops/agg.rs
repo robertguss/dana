@@ -1923,12 +1923,19 @@ pub fn op_suppress_small_cells(
         .cols
         .iter()
         .map(|c| {
-            let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+            let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
             ColSpec {
                 name: c.name.clone(),
                 ty: c.ty.clone(),
-                tags: if clear_ferpa {
-                    c.tags.remove("ferpa")
+                tags: if clear_declassified {
+                    TagSet::of_list(
+                        c.tags
+                            .elems()
+                            .iter()
+                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                            .cloned()
+                            .collect(),
+                    )
                 } else {
                     c.tags.clone()
                 },

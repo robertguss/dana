@@ -533,16 +533,16 @@ def pathMatchesExportPrefix (policyRoot reqRoot : String) : Bool :=
     (!policyRoot.endsWith "/" && reqRoot.startsWith (policyRoot ++ "/")))
 
 def policyAllowsExport (p : Policy) (root : String) (allows : TagSet) : Bool :=
-  allows.isEmpty ||
-  (isSafeRelativePath root &&
+  isSafeRelativePath root &&
+  ((allows.isEmpty && p.allowExport.isEmpty) ||
     p.allowExport.any (fun (r, polTags) => pathMatchesExportPrefix r root && allows.subset polTags))
 
 def policyAllowsHttps (p : Policy) (host : String) (allows : TagSet) : Bool :=
-  allows.isEmpty ||
+  (allows.isEmpty && p.allowHttps.isEmpty) ||
   p.allowHttps.any (fun (h, polTags) => h == host && allows.subset polTags)
 
 def policyAllowsWrite (p : Policy) (db : Ident) (tbl : Ident) (allows : TagSet) : Bool :=
-  allows.isEmpty ||
+  (allows.isEmpty && p.allowWrite.isEmpty) ||
   p.allowWrite.any (fun r => r.db == db && r.table == tbl && allows.subset r.tags)
 
 /-- Verify a capability type against optional repository `dana.policy` upper bound. -/

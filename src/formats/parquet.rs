@@ -2566,6 +2566,9 @@ pub fn read_parquet_file_untyped(
     };
     for (col_spec, inf_col) in tv.cols.iter_mut().zip(&inferred.cols) {
         col_spec.name.clone_from(&inf_col.name);
+        if inf_col.pii_hint {
+            col_spec.tags = TagSet::singleton("pii");
+        }
     }
     Ok((inferred, tv))
 }

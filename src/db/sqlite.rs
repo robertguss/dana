@@ -433,6 +433,23 @@ impl DbConnection for SqliteDriver {
         Ok(builder.finish())
     }
 
+    fn query_batches_readonly(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+        expected_schema: &TableTy,
+        batch_size: usize,
+    ) -> Result<VmTable, DbError> {
+        self.execute("PRAGMA query_only = ON", &[])?;
+        let query_res = self.query_batches(sql, params, expected_schema, batch_size);
+        let restore_res = self.execute("PRAGMA query_only = OFF", &[]);
+        match (query_res, restore_res) {
+            (Ok(vt), Ok(_)) => Ok(vt),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
         let mut tables = self.introspect_namespace(None)?;
         let attached = self.attached_schemas.clone();

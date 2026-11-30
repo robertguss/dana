@@ -2162,6 +2162,10 @@ impl ExecProgram {
         if let Some(p) = &self.policy
             && (p.forbid_local_http
                 || p.forbid_local_socket
+                || p.forbid_raw_sql
+                || p.forbid_https
+                || p.forbid_write_files
+                || p.forbid_secret
                 || !p.allow_local_http.is_empty()
                 || !p.allow_local_socket.is_empty())
         {
@@ -2918,6 +2922,9 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     let ExecHostOp::Core(cop) = op else {
                         return None;
                     };
+                    if matches!(cop, HostOp::DeclassifyApprove(_)) {
+                        return None;
+                    }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::Host(cop, args.len())));
                     for a in args.iter().rev() {
                         tasks.push(ConvTask::Expr(a));

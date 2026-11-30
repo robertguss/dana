@@ -12,8 +12,10 @@ use crate::base::{FileId, SourceMap, render_diagnostic};
 use crate::check::resolve::STDLIB_MODULES;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::bigint::BigInt;
+use crate::core::check::policy_allows_local_http;
 use crate::core::syntax::{
-    AggKind, BUILT_IN_TAGS, ColSpec, Float64, Ident, LTy, Policy, ScalarTy, TableTy, TagSet, Ty,
+    AggKind, BUILT_IN_TAGS, ColSpec, Float64, Ident, LTy, LocalHttpTarget, Policy, ScalarTy,
+    TableTy, TagSet, Ty,
 };
 use crate::db::schema_lock::{
     LockedCol, LockedTable, SCHEMA_LOCK_VERSION, SchemaLock, SchemaLockFile, merge_schema_lock,
@@ -1865,6 +1867,18 @@ impl KernelEngine {
                 let authority_str = raw_target.strip_prefix("http://").unwrap_or(raw_target);
                 let auth = parse_loopback_authority(authority_str)
                     .map_err(|e| KernelErr::Forbidden(e.message))?;
+                if let Some(pol) = self.policy()
+                    && !policy_allows_local_http(
+                        pol,
+                        &LocalHttpTarget::Pinned(auth.canonical_authority()),
+                        &TagSet::empty(),
+                    )
+                {
+                    return Err(KernelErr::Forbidden(format!(
+                        "dana.policy forbids modb source `{}`",
+                        auth.canonical_authority()
+                    )));
+                }
                 let cfg = HttpsClientConfig {
                     timeout_secs: 10,
                     ..HttpsClientConfig::default()
@@ -2783,7 +2797,7 @@ fn source_table_from_inferred(
         .cols
         .iter()
         .map(|c| {
-            let pii = looks_like_pii_column(&c.name);
+            let pii = c.pii_hint || looks_like_pii_column(&c.name);
             SourceColMeta {
                 name: c.name.clone(),
                 ty: if c.nullable {
@@ -2793,7 +2807,11 @@ fn source_table_from_inferred(
                 },
                 nullable: c.nullable,
                 pii_hint: pii,
-                tags: Vec::new(),
+                tags: if pii {
+                    vec!["pii".to_string()]
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();

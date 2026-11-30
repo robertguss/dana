@@ -64,7 +64,8 @@ use crate::oracle::value::{
     render_public_val, val_cmp, val_eq, val_list_eq, val_list_lt, val_lt,
 };
 use crate::oracle::world::{
-    FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState, StoredTable, World,
+    DeclassifyAuditEntry, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState,
+    StoredTable, World,
 };
 use crate::runtime::ir::*;
 use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
@@ -3444,8 +3445,21 @@ impl<'a> Evaluator<'a> {
                             return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string()))));
                         }
                     };
-                    match conn.query_rows(sql, &sql_params, out_schema) {
-                        Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
+                    match conn.query_batches_readonly(
+                        sql,
+                        &sql_params,
+                        out_schema,
+                        crate::vm::batch::DEFAULT_BATCH_SIZE,
+                    ) {
+                        Ok(vt) => {
+                            if self.ew.dry_run {
+                                self.ew.world.stdout.push(format!(
+                                    "[DRY-RUN] RawReadDB({target_db}).raw_sql: read-only query ({} rows)",
+                                    vt.total_rows()
+                                ));
+                            }
+                            EvalOut::Ok(Val::ResOk(Box::new(Val::Columnar(Arc::new(vt)))))
+                        }
                         Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string())))),
                     }
                 } else {
@@ -3926,6 +3940,18 @@ impl<'a> Evaluator<'a> {
                     hdr_val,
                 ],
             ) => self.eval_https_get_json(*handle, host, allows, url, hdr_val),
+            (HostOp::DeclassifyApprove(allows), [Val::CapDeclassify(_), v, Val::Text(reason)]) => {
+                self.ew.world.declassify_audit.push(DeclassifyAuditEntry {
+                    tags: allows.clone(),
+                    reason: reason.clone(),
+                });
+                self.ew.world.stderr.push(format!(
+                    "[AUDIT:declassify tags=[{}] reason={:?}]",
+                    allows.elems().join(","),
+                    reason
+                ));
+                EvalOut::Ok(strip_declassify_tags(v, allows))
+            }
             (HostOp::WriteTable | HostOp::RawSqlQuery { .. }, _) => EvalOut::Stopped(Bug {
                 kind: BugKind::OutsideBoundary,
                 message: format!("host operation `{op:?}` requires Phase 3/4 runtime drivers"),
@@ -8332,6 +8358,26 @@ fn ensure_private_dir_chain(work_dir: Option<&Path>, full_rel: &str) -> io::Resu
     Ok(())
 }
 
+fn strip_declassify_tags(val: &Val, allows: &TagSet) -> Val {
+    match val {
+        Val::Table(tv) => {
+            let mut out = tv.clone();
+            for col in &mut out.cols {
+                col.tags = col.tags.diff(allows);
+            }
+            Val::Table(out)
+        }
+        Val::Columnar(vm) => {
+            let mut out = (**vm).clone();
+            for col in &mut out.cols {
+                col.tags = col.tags.diff(allows);
+            }
+            Val::Columnar(Arc::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
 fn write_file_maybe_private(
     work_dir: Option<&Path>,
     full_rel: &str,
@@ -8357,10 +8403,11 @@ fn write_file_maybe_private(
     #[cfg(unix)]
     ensure_private_dir_chain(work_dir, full_rel)?;
     #[cfg(not(unix))]
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private: true owner-only permissions (0700/0600) are not enforced on this platform",
+        ));
     }
 
     let parent_dir = match out_path.parent() {
@@ -8476,12 +8523,19 @@ fn eval_suppress_small_cells_table(
         .cols
         .iter()
         .map(|c| {
-            let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+            let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
             ColSpec {
                 name: c.name.clone(),
                 ty: c.ty.clone(),
-                tags: if clear_ferpa {
-                    c.tags.remove("ferpa")
+                tags: if clear_declassified {
+                    TagSet::of_list(
+                        c.tags
+                            .elems()
+                            .iter()
+                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                            .cloned()
+                            .collect(),
+                    )
                 } else {
                     c.tags.clone()
                 },

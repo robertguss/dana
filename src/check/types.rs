@@ -6549,43 +6549,104 @@ impl<'a> Checker<'a> {
         let mut min_k: u64 = 5;
         let mut distinct_by: Option<Ident> = None;
         let mut mode = SuppressMode::Drop;
+        let mut seen_min = false;
+        let mut seen_distinct_by = false;
+        let mut seen_mode = false;
         for arg in args {
-            if let CallArg::Named { name, value, .. } = arg {
-                match name.name.as_str() {
-                    "min" => {
-                        if let ExprKind::Int(raw) = &value.kind {
-                            min_k = raw.replace('_', "").parse().unwrap_or(0);
-                        } else {
+            match arg {
+                CallArg::Named { name, value, .. } => {
+                    let seen = match name.name.as_str() {
+                        "min" => &mut seen_min,
+                        "distinct_by" => &mut seen_distinct_by,
+                        "mode" => &mut seen_mode,
+                        other => {
                             self.diags.push(
                                 Diagnostic::error(
-                                    DiagCode::PrivacyError,
-                                    "`min:` must be a constant integer",
+                                    DiagCode::TypeError,
+                                    format!(
+                                        "unknown argument `{other}:` in `suppress_small_groups`"
+                                    ),
                                 )
-                                .with_span(value.span),
+                                .with_span(name.span),
                             );
+                            continue;
                         }
+                    };
+                    if *seen {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "duplicate `{}:` argument in `suppress_small_groups`",
+                                    name.name
+                                ),
+                            )
+                            .with_span(name.span),
+                        );
+                        continue;
                     }
-                    "distinct_by" => {
-                        if let ExprKind::DotField(m) = &value.kind {
-                            distinct_by = Some(m.name.clone());
-                        }
-                    }
-                    "mode" => {
-                        if let ExprKind::Atom(a) = &value.kind {
-                            match a.as_str() {
-                                "drop" => mode = SuppressMode::Drop,
-                                "mask" => mode = SuppressMode::MaskComplementary,
-                                other => self.diags.push(
+                    *seen = true;
+                    match name.name.as_str() {
+                        "min" => {
+                            if let ExprKind::Int(raw) = &value.kind {
+                                min_k = raw.replace('_', "").parse().unwrap_or(0);
+                            } else {
+                                self.diags.push(
                                     Diagnostic::error(
                                         DiagCode::PrivacyError,
-                                        format!("unknown `suppress_small_groups` mode `:{other}` (expected `:drop` or `:mask`)"),
+                                        "`min:` must be a constant integer",
                                     )
                                     .with_span(value.span),
-                                ),
+                                );
                             }
                         }
+                        "distinct_by" => {
+                            if let ExprKind::DotField(m) = &value.kind {
+                                distinct_by = Some(m.name.clone());
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`suppress_small_groups(distinct_by: ...)` expects a `.column` reference",
+                                    )
+                                    .with_span(value.span),
+                                );
+                            }
+                        }
+                        "mode" => {
+                            if let ExprKind::Atom(a) = &value.kind {
+                                match a.as_str() {
+                                    "drop" => mode = SuppressMode::Drop,
+                                    "mask" => mode = SuppressMode::MaskComplementary,
+                                    other => self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::PrivacyError,
+                                            format!("unknown `suppress_small_groups` mode `:{other}` (expected `:drop` or `:mask`)"),
+                                        )
+                                        .with_span(value.span),
+                                    ),
+                                }
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`suppress_small_groups(mode: ...)` expects `:drop` or `:mask`",
+                                    )
+                                    .with_span(value.span),
+                                );
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                CallArg::Positional(e) => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`suppress_small_groups` expects only named arguments",
+                        )
+                        .with_span(e.span),
+                    );
                 }
             }
         }
@@ -6952,6 +7013,18 @@ impl<'a> Checker<'a> {
             );
         }
 
+        if in_tt.row_tags.contains("pii") || in_tt.row_tags.contains("secret") {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    "`suppress_small_cells` cannot run while row-level `[pii]` or `[secret]` tags remain",
+                )
+                .with_span(span)
+                .with_hint(
+                    "drop, select away, redact, or pseudonymize `[pii]`/`[secret]` columns before calling `suppress_small_cells`",
+                ),
+            );
+        }
         for c in &in_tt.cols {
             if c.tags.contains("pii") || c.tags.contains("secret") {
                 self.diags.push(
@@ -6974,12 +7047,19 @@ impl<'a> Checker<'a> {
             .cols
             .iter()
             .map(|c| {
-                let clear_ferpa = by_cols.contains(&c.name) || c.bucketed;
+                let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
                 ColSpec {
                     name: c.name.clone(),
                     ty: c.ty.clone(),
-                    tags: if clear_ferpa {
-                        c.tags.remove("ferpa")
+                    tags: if clear_declassified {
+                        TagSet::of_list(
+                            c.tags
+                                .elems()
+                                .iter()
+                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                                .cloned()
+                                .collect(),
+                        )
                     } else {
                         c.tags.clone()
                     },
@@ -6990,7 +7070,15 @@ impl<'a> Checker<'a> {
             .collect();
         let out_tt = TableTy {
             cols: out_cols,
-            row_tags: TagSet::empty(),
+            row_tags: TagSet::of_list(
+                in_tt
+                    .row_tags
+                    .elems()
+                    .iter()
+                    .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                    .cloned()
+                    .collect(),
+            ),
             order_tags: in_tt.order_tags,
             grouped_by: None,
             summarized: false,
@@ -9925,6 +10013,126 @@ impl<'a> Checker<'a> {
     ) -> (ExecExpr, LTy) {
         // Capability methods: Console, ReadFiles, WriteFiles, ReadDB, WriteTable, HttpsAllow.
         match (&rlty.ty, member.name.as_str()) {
+            (Ty::Declassify(allows), "approve") => {
+                let mut value_expr: Option<&Expr> = None;
+                let mut reason_expr: Option<&Expr> = None;
+                for arg in args {
+                    match arg {
+                        CallArg::Positional(e) => {
+                            if value_expr.is_some() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`declassify.approve` accepts exactly one positional value argument",
+                                    )
+                                    .with_span(e.span),
+                                );
+                            } else {
+                                value_expr = Some(e);
+                            }
+                        }
+                        CallArg::Named { name, value, .. } if name.name == "reason" => {
+                            if reason_expr.is_some() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate `reason:` argument in `declassify.approve`",
+                                    )
+                                    .with_span(name.span),
+                                );
+                            } else {
+                                reason_expr = Some(value);
+                            }
+                        }
+                        CallArg::Named { name, .. } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!(
+                                        "unknown argument `{}:` in `declassify.approve` (expected `reason:`)",
+                                        name.name
+                                    ),
+                                )
+                                .with_span(name.span),
+                            );
+                        }
+                    }
+                }
+                let Some(value_e) = value_expr else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`declassify.approve` requires a positional value argument",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                let Some(reason_e) = reason_expr else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`declassify.approve` requires a `reason:` text argument",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                let (val_ex, val_lty) = self.check_expr(value_e, env, None, pc, scope, ret_ctx);
+                let (reason_ex, reason_lty) =
+                    self.check_expr(reason_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                if reason_lty.ty != Ty::Text {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "`declassify.approve(reason: ...)` requires `Text`, found `{:?}`",
+                                reason_lty.ty
+                            ),
+                        )
+                        .with_span(reason_e.span),
+                    );
+                }
+                if let ExprKind::Text { value, .. } = &reason_e.kind
+                    && value.trim().is_empty()
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`declassify.approve` requires a non-empty reason string",
+                        )
+                        .with_span(reason_e.span),
+                    );
+                }
+                if !reason_lty.effective_tags().is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "`declassify.approve` audit reason must be public",
+                        )
+                        .with_span(reason_e.span),
+                    );
+                }
+
+                let mut out_lty = val_lty.clone();
+                out_lty.tags = out_lty.tags.diff(allows);
+                if let Ty::Table(tt) = &out_lty.ty {
+                    let mut cleared_tt = tt.clone();
+                    for col in &mut cleared_tt.cols {
+                        col.tags = col.tags.diff(allows);
+                    }
+                    cleared_tt.row_tags = cleared_tt.row_tags.diff(allows);
+                    cleared_tt.order_tags = cleared_tt.order_tags.diff(allows);
+                    out_lty.ty = Ty::Table(cleared_tt);
+                }
+                return (
+                    ExecExpr::Host {
+                        op: ExecHostOp::Core(HostOp::DeclassifyApprove(allows.clone())),
+                        args: vec![rex, val_ex, reason_ex],
+                    },
+                    out_lty,
+                );
+            }
             (
                 Ty::Console(allows),
                 "print" | "error" | "print_table" | "print_chart" | "print_profile",
@@ -10773,6 +10981,23 @@ impl<'a> Checker<'a> {
                                                 .with_span(span),
                                             );
                                         }
+                                        if !src_tt.row_tags.is_subset(&dest_col.tags) {
+                                            let unauth = src_tt.row_tags.diff(&dest_col.tags);
+                                            self.diags.push(
+                                                Diagnostic::error(
+                                                    DiagCode::PrivacyError,
+                                                    format!(
+                                                        "cannot upsert row-level tags {:?} into destination column `{}.{}` tagged {:?} in schema.lock (unauthorized tags: {:?})",
+                                                        src_tt.row_tags.elems(),
+                                                        locked_tbl.name,
+                                                        dest_col.name,
+                                                        dest_col.tags.elems(),
+                                                        unauth.elems()
+                                                    ),
+                                                )
+                                                .with_span(span),
+                                            );
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -10906,6 +11131,44 @@ impl<'a> Checker<'a> {
                     ExecExpr::Tuple(Vec::new())
                 };
 
+                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
+                    for locked_tbl in &locked_db.tables {
+                        if !sql_mentions_locked_table(&sql, &locked_tbl.name) {
+                            continue;
+                        }
+                        for locked_col in &locked_tbl.cols {
+                            if locked_col.tags.is_empty() {
+                                continue;
+                            }
+                            let Some(out_col) = cs
+                                .decl
+                                .schema
+                                .cols
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(&locked_col.name))
+                            else {
+                                continue;
+                            };
+                            if !locked_col.tags.is_subset(&out_col.tags) {
+                                let missing = locked_col.tags.diff(&out_col.tags);
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::PrivacyError,
+                                        format!(
+                                            "`RawReadDB.raw_sql` column `{}` from locked table `{}` requires sensitivity tags {:?}, but output schema `{schema_name}` provides {:?} (missing {:?})",
+                                            locked_col.name,
+                                            locked_tbl.name,
+                                            locked_col.tags.elems(),
+                                            out_col.tags.elems(),
+                                            missing.elems()
+                                        ),
+                                    )
+                                    .with_span(span),
+                                );
+                            }
+                        }
+                    }
+                }
                 let taint = param_tags.union(pc);
                 let mut out_schema = cs.decl.schema;
                 out_schema.row_tags = out_schema.row_tags.union(&taint);
@@ -15315,6 +15578,32 @@ fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::Secret(_)
             | Ty::Declassify(_)
     )
+}
+
+fn sql_mentions_locked_table(sql: &str, table: &str) -> bool {
+    let table_ci = table.to_ascii_lowercase();
+    let bare = table
+        .rsplit('.')
+        .next()
+        .unwrap_or(table)
+        .to_ascii_lowercase();
+    let sql_ci = sql.to_ascii_lowercase();
+    if [table_ci.as_str(), bare.as_str()].iter().any(|name| {
+        sql_ci.contains(&format!("\"{name}\""))
+            || sql_ci.contains(&format!("`{name}`"))
+            || sql_ci.contains(&format!("[{name}]"))
+    }) {
+        return true;
+    }
+    sql.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_ascii_lowercase)
+        .any(|tok| {
+            tok == table_ci
+                || tok == bare
+                || tok.ends_with(&format!(".{table_ci}"))
+                || tok.ends_with(&format!(".{bare}"))
+        })
 }
 
 fn is_unresolved_list(ty: &Ty) -> bool {

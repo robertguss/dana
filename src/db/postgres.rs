@@ -734,6 +734,29 @@ impl DbConnection for PostgresDriver {
         Ok(builder.finish())
     }
 
+    fn query_batches_readonly(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+        expected_schema: &TableTy,
+        batch_size: usize,
+    ) -> Result<VmTable, DbError> {
+        self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
+        match self.query_batches(sql, params, expected_schema, batch_size) {
+            Ok(vt) => match self.execute("COMMIT", &[]) {
+                Ok(_) => Ok(vt),
+                Err(e) => {
+                    let _ = self.execute("ROLLBACK", &[]);
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                let _ = self.execute("ROLLBACK", &[]);
+                Err(e)
+            }
+        }
+    }
+
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
         self.introspect_schema_with_schemas(db_name, &[String::from("public")])
     }
