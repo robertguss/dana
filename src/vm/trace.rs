@@ -1,5 +1,5 @@
 //! Pipeline X-Ray execution waterfall, row-level `--why-dropped` / `--blame-null` tracing,
-//! and content-hashed `Arc<TableVal>` stage caching for sub-50ms `--watch` hot-reload.
+//! and content-hashed `Arc<VmTable>` stage caching for sub-50ms `--watch` hot-reload.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -12,11 +12,11 @@ use crate::core::syntax::{LTy, Policy, TableTy, TagSet, Ty};
 use crate::formats::crypto::{sha256, to_hex_lower};
 use crate::formats::glob::LoadedSource;
 use crate::formats::json::{JsonValue, to_json_compact};
-use crate::oracle::value::{TableVal, Val, render_public_val};
+use crate::oracle::value::{Val, render_public_val};
 use crate::repl::format_public_cell;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::vm::VmTable;
-use crate::vm::batch::BATCH_SIZE;
+use crate::vm::batch::{BATCH_SIZE, Column, ColumnData};
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
 #[derive(Clone, Debug)]
@@ -71,7 +71,7 @@ pub struct TraceOpts {
 
 #[derive(Clone, Debug)]
 struct CachedStage {
-    table: Arc<TableVal>,
+    table: Arc<VmTable>,
     lty: LTy,
     privacy_state: String,
 }
@@ -156,7 +156,7 @@ pub fn split_pipeline_stages(pipeline: &str) -> Vec<Range<usize>> {
     stages
 }
 
-/// Execute and trace a Dana pipeline stage-by-stage over `loaded`, reusing cached `Arc<TableVal>`
+/// Execute and trace a Dana pipeline stage-by-stage over `loaded`, reusing cached `Arc<VmTable>`
 /// prefix stages from `cache` for sub-50ms incremental hot-reload.
 ///
 /// # Errors
@@ -178,15 +178,16 @@ pub fn trace_pipeline_with_cache(
         ..TableTy::default()
     };
     let init_privacy = describe_table_privacy(&init_tt);
-    let mut cur_table = Arc::new(loaded.table.to_table_val());
+    let mut cur_table = Arc::clone(&loaded.table);
+    let mut cur_rows = cur_table.total_rows();
     let mut cur_lty = LTy::public(Ty::Table(init_tt));
     let mut cur_hash = source_fp;
 
     let mut stages = vec![StageTrace {
         stage: 0,
         operator: format!("Source({})", loaded.spec),
-        rows_in: cur_table.rows.len(),
-        rows_out: cur_table.rows.len(),
+        rows_in: cur_rows,
+        rows_out: cur_rows,
         delta_rows: 0,
         elapsed_us: 0,
         cache_hit: cache.entries.contains_key(&cur_hash),
@@ -209,7 +210,7 @@ pub fn trace_pipeline_with_cache(
 
     let mut why_dropped = Vec::new();
     let mut null_blame = Vec::new();
-    let mut group_run: Option<(Arc<TableVal>, LTy, usize)> = None;
+    let mut group_run: Option<(Arc<VmTable>, LTy, usize)> = None;
 
     for (idx, stage) in stage_ranges.iter().enumerate() {
         let stage_num = idx + 1;
@@ -218,7 +219,7 @@ pub fn trace_pipeline_with_cache(
             .take()
             .unwrap_or_else(|| (Arc::clone(&cur_table), cur_lty.clone(), stage.start));
         let prev_table = Arc::clone(&cur_table);
-        let prev_rows = prev_table.rows.len();
+        let prev_rows = cur_rows;
         let next_hash = to_hex_lower(&sha256(
             format!("{cur_hash}|{}", expr_src.trim()).as_bytes(),
         ));
@@ -233,7 +234,7 @@ pub fn trace_pipeline_with_cache(
                     true,
                 )
             } else {
-                let (tv, lty) = eval_single_stage(
+                let (val, lty) = eval_single_stage(
                     &input,
                     &input_lty,
                     pipeline,
@@ -242,6 +243,12 @@ pub fn trace_pipeline_with_cache(
                     base_dir,
                     policy,
                 )?;
+                let table = val.into_vm_table(BATCH_SIZE).ok_or_else(|| {
+                    format!(
+                        "stage {stage_num}: `{expr_src}` returns a value, not a table, so it has \
+                         no rows to trace; run the pipeline with `dana q` to get the value"
+                    )
+                })?;
                 let priv_state = match &lty.ty {
                     Ty::Table(tt) => describe_table_privacy(tt),
                     _ => {
@@ -252,19 +259,19 @@ pub fn trace_pipeline_with_cache(
                         }
                     }
                 };
-                let arc_tv = Arc::new(tv);
+                let table = Arc::new(table);
                 cache.entries.insert(
                     next_hash.clone(),
                     CachedStage {
-                        table: Arc::clone(&arc_tv),
+                        table: Arc::clone(&table),
                         lty: lty.clone(),
                         privacy_state: priv_state.clone(),
                     },
                 );
-                (arc_tv, lty, priv_state, false)
+                (table, lty, priv_state, false)
             };
         let elapsed_us = u64::try_from(stage_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let rows_out = next_table.rows.len();
+        let rows_out = next_table.total_rows();
 
         if let Some((ref target_col, ref target_val)) = opts.why_dropped {
             let before = count_matching_rows(&prev_table, target_col, target_val);
@@ -332,6 +339,7 @@ pub fn trace_pipeline_with_cache(
             group_run = Some((input, input_lty, from));
         }
         cur_table = next_table;
+        cur_rows = rows_out;
         cur_lty = next_lty;
         cur_hash = next_hash;
     }
@@ -343,7 +351,7 @@ pub fn trace_pipeline_with_cache(
         total_elapsed_us,
         why_dropped,
         null_blame,
-        final_rows: cur_table.rows.len(),
+        final_rows: cur_rows,
         final_cols: cur_table.cols.len(),
     })
 }
@@ -364,18 +372,18 @@ fn fingerprint_source(loaded: &LoadedSource) -> String {
 }
 
 fn eval_single_stage(
-    prev_tv: &TableVal,
+    prev: &Arc<VmTable>,
     prev_lty: &LTy,
     pipeline: &str,
     stage: &Range<usize>,
     stage_num: usize,
     base_dir: &Path,
     policy: Option<&Policy>,
-) -> Result<(TableVal, LTy), String> {
+) -> Result<(Val, LTy), String> {
     let ty = match &prev_lty.ty {
         Ty::Table(tt) => tt.clone(),
         _ => TableTy {
-            cols: prev_tv.cols.clone(),
+            cols: prev.cols.clone(),
             ..TableTy::default()
         },
     };
@@ -384,7 +392,7 @@ fn eval_single_stage(
         name: "rows",
         schema_name: &schema_name,
         ty,
-        table: Arc::new(VmTable::from_table_val(prev_tv, BATCH_SIZE)),
+        table: Arc::clone(prev),
     }];
     let lowered = compile_instant(&sources, pipeline, stage.clone(), base_dir, policy, None)
         .map_err(|e| format!("stage {stage_num}: {e}"))?;
@@ -394,12 +402,7 @@ fn eval_single_stage(
         ..RunConfig::default()
     };
     match eval_instant(&lowered, &sources, &run_cfg) {
-        EvalProgramResult::Ok { val, ret_lty, .. } => {
-            let tv = val
-                .to_table_val()
-                .ok_or_else(|| format!("stage {stage_num} did not evaluate to a Table"))?;
-            Ok((tv, *ret_lty))
-        }
+        EvalProgramResult::Ok { val, ret_lty, .. } => Ok((*val, *ret_lty)),
         EvalProgramResult::Stopped { bug, .. } => Err(format!(
             "stage {stage_num} stopped ({:?}): {}",
             bug.kind, bug.message
@@ -432,28 +435,36 @@ fn describe_table_privacy(tt: &TableTy) -> String {
     }
 }
 
-fn count_matching_rows(tv: &TableVal, col_name: &str, needle: &str) -> usize {
-    let Some(ci) = tv.cols.iter().position(|c| c.name == col_name) else {
-        return 0;
-    };
-    tv.rows
-        .iter()
-        .filter(|r| {
-            r.cells
-                .get(ci)
-                .is_some_and(|v| format_public_cell(v) == needle)
+fn count_cells(
+    table: &VmTable,
+    col_name: &str,
+    hit: impl Fn(&Column, usize) -> bool,
+) -> Option<usize> {
+    let ci = table.find_col_idx(col_name)?;
+    let per_batch = table.batches.iter().map(|b| {
+        b.cols.get(ci).map_or(0, |col| {
+            b.active_indices()
+                .into_iter()
+                .filter(|&r| hit(col, usize::from(r)))
+                .count()
         })
-        .count()
+    });
+    Some(per_batch.sum())
 }
 
-fn count_col_nulls(tv: &TableVal, col_name: &str) -> Option<usize> {
-    let ci = tv.cols.iter().position(|c| c.name == col_name)?;
-    let cnt = tv
-        .rows
-        .iter()
-        .filter(|r| matches!(r.cells.get(ci), None | Some(Val::OptNone)))
-        .count();
-    Some(cnt)
+fn count_matching_rows(table: &VmTable, col_name: &str, needle: &str) -> usize {
+    count_cells(table, col_name, |col, r| {
+        format_public_cell(&col.get_val(r)) == needle
+    })
+    .unwrap_or(0)
+}
+
+fn count_col_nulls(table: &VmTable, col_name: &str) -> Option<usize> {
+    count_cells(table, col_name, |col, r| match (&col.validity, &col.data) {
+        (Some(valid), _) => !valid.is_valid(r),
+        (None, ColumnData::Generic(vals)) => matches!(vals.get(r), Some(Val::OptNone)),
+        (None, _) => false,
+    })
 }
 
 /// Render a [`TraceReport`] as an aligned terminal execution waterfall (with optional `--watch`

@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
-use dana::formats::glob::{InstantLoadOpts, load_instant_source};
+use dana::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source};
 use dana::vm::trace::{
-    StageCache, TraceOpts, render_trace_json, render_trace_terminal, trace_pipeline_with_cache,
+    StageCache, TraceOpts, render_trace_json, render_trace_terminal, split_pipeline_stages,
+    trace_pipeline_with_cache,
 };
 
 type TestResult = Result<(), String>;
@@ -162,5 +164,127 @@ fn failing_stage_names_its_stage_number() -> TestResult {
     };
     assert!(err.starts_with("stage 2: error[E0201]"), "{err}");
     assert!(err.contains("unknown column `.nope`"), "{err}");
+    Ok(())
+}
+
+fn tagged_events(tag: &str) -> Result<(PathBuf, LoadedSource), String> {
+    let dir = temp_dir(tag);
+    let mut csv = String::from("id,email,ssn,amount\n");
+    for i in 1..=5000 {
+        csv.push_str(&format!(
+            "{i},user{i}@example.com,{},{}\n",
+            100_000_000 + i,
+            i * 5
+        ));
+    }
+    fs::write(dir.join("events.csv"), csv).map_err(|e| e.to_string())?;
+    let loaded = load_instant_source("events.csv", &dir, &InstantLoadOpts::default())?;
+    Ok((dir, loaded))
+}
+
+#[test]
+fn stage_rows_equal_dana_q_on_the_same_prefix_and_survive_the_cache() -> TestResult {
+    let (dir, loaded) = tagged_events("prefix_rows")?;
+    let pipeline = "where(.amount > 5000) |> derive(double: .amount * 2) |> summarize(n: count(), total: sum(.double))";
+    let mut cache = StageCache::new();
+    let mut trace = || {
+        trace_pipeline_with_cache(
+            &loaded,
+            pipeline,
+            &dir,
+            None,
+            &mut cache,
+            &TraceOpts::default(),
+        )
+    };
+
+    let first = trace()?;
+    let rows: Vec<usize> = first.stages.iter().map(|s| s.rows_out).collect();
+    assert_eq!(rows, [5000, 4000, 4000, 1]);
+    for (stage, range) in first.stages[1..]
+        .iter()
+        .zip(split_pipeline_stages(pipeline))
+    {
+        let prefix = format!("{} |> count()", &pipeline[..range.end]);
+        let out = Command::new(env!("CARGO_BIN_EXE_dana"))
+            .current_dir(&dir)
+            .args(["q", "events.csv", &prefix])
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            stage.rows_out.to_string(),
+            "{prefix}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let second = trace()?;
+    assert!(second.stages.iter().all(|s| s.cache_hit));
+    assert_eq!(
+        second.stages.iter().map(|s| s.rows_out).collect::<Vec<_>>(),
+        rows
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn why_dropped_and_null_blame_on_a_tagged_column_show_no_tagged_value() -> TestResult {
+    let (dir, loaded) = tagged_events("tagged_blame")?;
+    let report = trace_pipeline_with_cache(
+        &loaded,
+        "where(.id > 10) |> derive(parsed: .email.try_parse_int())",
+        &dir,
+        None,
+        &mut StageCache::new(),
+        &TraceOpts {
+            why_dropped: Some(("email".to_string(), "user7@example.com".to_string())),
+            blame_null: Some("parsed".to_string()),
+        },
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let report = report?;
+
+    let [dropped] = report.why_dropped.as_slice() else {
+        return Err(format!("expected one drop: {:?}", report.why_dropped));
+    };
+    assert_eq!(
+        (dropped.stage, dropped.matched_before, dropped.matched_after),
+        (1, 1, 0)
+    );
+    let [blame] = report.null_blame.as_slice() else {
+        return Err(format!("expected one blame: {:?}", report.null_blame));
+    };
+    assert_eq!((blame.stage, blame.newly_null), (2, 4990));
+
+    let shown = render_trace_terminal(&report, None) + &render_trace_json(&report);
+    assert!(shown.contains("matching `email=[REDACTED]`"), "{shown}");
+    assert!(!shown.contains("user7@example.com"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn table_method_stage_fails_with_a_pointer_to_dana_q() -> TestResult {
+    let (dir, loaded) = tagged_events("table_method")?;
+    let result = trace_pipeline_with_cache(
+        &loaded,
+        "where(.id > 10) |> sum(.ssn)",
+        &dir,
+        None,
+        &mut StageCache::new(),
+        &TraceOpts::default(),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let Err(err) = result else {
+        return Err("expected the `sum` stage to fail".to_string());
+    };
+    assert!(err.starts_with("stage 2: `sum(.ssn)`"), "{err}");
+    assert!(err.contains("`dana q`"), "{err}");
+    assert!(
+        !err.contains("E0301") && !err.contains("499012502445"),
+        "{err}"
+    );
     Ok(())
 }
