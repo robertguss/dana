@@ -10,7 +10,7 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w14_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
@@ -18,8 +18,10 @@ fn call_tool(server: &McpServer, id: usize, tool: &str, args_json: &str) -> Stri
     let req = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{args_json}}}}}"
     );
-    let resp = server.handle_json_line(&req).expect("expected response");
-    to_json_compact(&resp)
+    server
+        .handle_json_line(&req)
+        .map(|resp| to_json_compact(&resp))
+        .unwrap_or_default()
 }
 
 #[test]

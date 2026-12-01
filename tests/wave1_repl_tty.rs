@@ -14,12 +14,12 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w12_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
-fn key(bytes: &[u8]) -> KeyEvent {
-    read_key_event(&mut Cursor::new(bytes)).unwrap()
+fn key(bytes: &[u8]) -> Option<KeyEvent> {
+    read_key_event(&mut Cursor::new(bytes)).ok()
 }
 
 fn expect_info(res: ReplOutput) -> Result<String, String> {
@@ -40,19 +40,19 @@ fn expect_value(res: ReplOutput) -> Result<(String, Vec<String>), String> {
 
 #[test]
 fn ansi_and_utf8_key_decoding() {
-    assert_eq!(key(b"a"), KeyEvent::Char('a'));
-    assert_eq!(key("é".as_bytes()), KeyEvent::Char('é'));
-    assert_eq!(key(b"\r"), KeyEvent::Enter);
-    assert_eq!(key(b"\x7f"), KeyEvent::Backspace);
-    assert_eq!(key(b"\x1b[A"), KeyEvent::Up);
-    assert_eq!(key(b"\x1b[B"), KeyEvent::Down);
-    assert_eq!(key(b"\x1b[C"), KeyEvent::Right);
-    assert_eq!(key(b"\x1b[D"), KeyEvent::Left);
-    assert_eq!(key(b"\x1b[3~"), KeyEvent::Delete);
-    assert_eq!(key(b"\x1b[Z"), KeyEvent::BackTab);
-    assert_eq!(key(b"\x1bOH"), KeyEvent::Home);
-    assert_eq!(key(b"\x01"), KeyEvent::CtrlA);
-    assert_eq!(key(b"\x03"), KeyEvent::CtrlC);
+    assert_eq!(key(b"a"), Some(KeyEvent::Char('a')));
+    assert_eq!(key("é".as_bytes()), Some(KeyEvent::Char('é')));
+    assert_eq!(key(b"\r"), Some(KeyEvent::Enter));
+    assert_eq!(key(b"\x7f"), Some(KeyEvent::Backspace));
+    assert_eq!(key(b"\x1b[A"), Some(KeyEvent::Up));
+    assert_eq!(key(b"\x1b[B"), Some(KeyEvent::Down));
+    assert_eq!(key(b"\x1b[C"), Some(KeyEvent::Right));
+    assert_eq!(key(b"\x1b[D"), Some(KeyEvent::Left));
+    assert_eq!(key(b"\x1b[3~"), Some(KeyEvent::Delete));
+    assert_eq!(key(b"\x1b[Z"), Some(KeyEvent::BackTab));
+    assert_eq!(key(b"\x1bOH"), Some(KeyEvent::Home));
+    assert_eq!(key(b"\x01"), Some(KeyEvent::CtrlA));
+    assert_eq!(key(b"\x03"), Some(KeyEvent::CtrlC));
 }
 
 #[test]

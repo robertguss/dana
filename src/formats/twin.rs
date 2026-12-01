@@ -606,10 +606,10 @@ fn compute_gaussian_copula_corr(series: &[Vec<Option<f64>>], n: usize) -> Vec<Ve
         for j in (i + 1)..k {
             let mut xs = Vec::new();
             let mut ys = Vec::new();
-            for r in 0..n {
-                if let (Some(x), Some(y)) = (normal_scores[i][r], normal_scores[j][r]) {
-                    xs.push(x);
-                    ys.push(y);
+            for pair in normal_scores[i].iter().zip(&normal_scores[j]) {
+                if let (Some(x), Some(y)) = pair {
+                    xs.push(*x);
+                    ys.push(*y);
                 }
             }
             let r_ij = pearson_corr(&xs, &ys).clamp(-0.98, 0.98);
@@ -660,8 +660,8 @@ pub fn cholesky_lower(corr: &[Vec<f64>]) -> Vec<Vec<f64>> {
                     corr[i][j] * (1.0 - shrink)
                 };
                 let mut sum = 0.0;
-                for k in 0..j {
-                    sum += l[i][k] * l[j][k];
+                for (a, b) in l[i][..j].iter().zip(&l[j][..j]) {
+                    sum += a * b;
                 }
                 if i == j {
                     let diag = a_ij - sum;
