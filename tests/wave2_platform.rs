@@ -180,8 +180,14 @@ fn lineage_index_and_modb_schema_sync() -> TestResult {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let srv = thread::spawn(move || {
         if let Ok((mut s, _)) = listener.accept() {
-            let mut req_buf = [0u8; 512];
-            let _ = s.read(&mut req_buf);
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
             let body = r#"{"tables":[{"name":"students","columns":[{"name":"id","type":"int","primary_key":true},{"name":"email","type":"text","tags":["pii","ferpa"]}]}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
