@@ -768,10 +768,21 @@ dana twin customers.csv orders.csv --fk orders.customer_id=customers.customer_id
   correlation with every other untagged numeric column of the table;
 - for an untagged `Bool` column: the share of `true`;
 - for an untagged `Date` or `Timestamp` column: the earliest and the latest value;
-- for a foreign key: the share of child values that match a parent key.
+- for a foreign key: the share of child values that match a parent key, and the name of each
+  child column that mirrors a parent column.
 
 A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
 `Int` column whose values are all distinct becomes `1, 2, 3, …`.
+
+**Mirrored columns.** A child column mirrors a column of another table, its parent, when the
+two have the same name, tags and type (nullability aside), every child key occurs with one value
+of the column, and that value is the parent row's value on at least 99% of the child rows whose
+key has a parent. The test compares the first 128 bits of a SHA-256 hash of each value, a
+missing value counts as a value, and only the column's name enters the profile. A twin child row
+takes its key and its mirrored columns from one generated parent row, so `orders.email` equals
+`customers.email` across the join and a parent row with a missing value gives a missing value in
+its children. A child row whose key was not drawn from a parent row keeps values of its own. So
+does a column that is not nullable when the parent row's value is missing.
 
 **Thresholded by `min_group_size`.** `--min-group-size K` defaults to 5 and cannot go below 2. A
 `min_group_size` in `dana.policy` raises it. It governs untagged text columns:
@@ -797,7 +808,9 @@ not read back under its declared types.
 
 **The manifest claim.** While rows are generated, each value bound for a tagged column is
 compared with every source value of that column, by the first 64 bits of a SHA-256 hash. A match
-is regenerated, up to 16 times. `zero_real_sensitive_records` is `true` when no match was left.
+is regenerated, up to 16 times. A value that a child row takes from its parent row is compared
+with the child column's source values in the same way, and a match is replaced by a value
+generated for that row alone. `zero_real_sensitive_records` is `true` when no match was left.
 It is `false` when a value still matched after the last try and was written, which happens when
 the source already holds the values the pattern produces (a large twin used as a source, for
 example). The claim covers tagged columns only. An untagged column can hold real values: a

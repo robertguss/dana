@@ -148,6 +148,7 @@ pub struct FkProfile {
     pub overlap_rate: f64,
     pub fanout_mean: f64,
     pub fanout_stddev: f64,
+    pub dependent_cols: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -675,7 +676,72 @@ fn extract_fk_profile(spec: &FkSpec, child_tv: &VmTable, parent_tv: &VmTable) ->
         overlap_rate,
         fanout_mean,
         fanout_stddev: fanout_var.sqrt(),
+        dependent_cols: dependent_cols(spec, child_tv, cci, parent_tv, pci),
     })
+}
+
+fn dependent_cols(
+    spec: &FkSpec,
+    child_tv: &VmTable,
+    child_key: usize,
+    parent_tv: &VmTable,
+    parent_key: usize,
+) -> Vec<String> {
+    if spec.child_table == spec.parent_table {
+        return Vec::new();
+    }
+    let mirrored = |(ci, col): (usize, &ColSpec)| {
+        let pi = parent_tv.find_col_idx(&col.name)?;
+        let parent_col = &parent_tv.cols[pi];
+        (ci != child_key
+            && pi != parent_key
+            && unwrap_opt_ty(&col.ty) == unwrap_opt_ty(&parent_col.ty)
+            && col.tags == parent_col.tags
+            && mirrors_parent(child_tv, child_key, ci, parent_tv, parent_key, pi))
+        .then(|| col.name.clone())
+    };
+    child_tv
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(mirrored)
+        .collect()
+}
+
+fn key_and_value_hashes(
+    tv: &VmTable,
+    key_ci: usize,
+    value_ci: usize,
+) -> impl Iterator<Item = (u128, Option<u128>)> + '_ {
+    column_vals(tv, key_ci)
+        .zip(column_vals(tv, value_ci))
+        .filter_map(|(key, value)| {
+            Some((value_hash(present(&key)?), present(&value).map(value_hash)))
+        })
+}
+
+fn mirrors_parent(
+    child_tv: &VmTable,
+    child_key: usize,
+    child_col: usize,
+    parent_tv: &VmTable,
+    parent_key: usize,
+    parent_col: usize,
+) -> bool {
+    let parent: HashMap<u128, Option<u128>> =
+        key_and_value_hashes(parent_tv, parent_key, parent_col).collect();
+    let mut child: HashMap<u128, Option<u128>> = HashMap::new();
+    let (mut joined, mut equal) = (0usize, 0usize);
+    for (key, value) in key_and_value_hashes(child_tv, child_key, child_col) {
+        if *child.entry(key).or_insert(value) != value {
+            return false;
+        }
+        if let Some(parent_value) = parent.get(&key) {
+            joined += 1;
+            equal += usize::from(*parent_value == value);
+        }
+    }
+    joined > 0 && equal * 100 >= joined * 99
 }
 
 fn compute_gaussian_copula_corr(series: &[Vec<Option<f64>>], n: usize) -> Vec<Vec<f64>> {
@@ -914,11 +980,23 @@ fn stage_twin(
     })
 }
 
+#[derive(Default)]
+struct ParentPool {
+    keys: Vec<Val>,
+    dependents: BTreeMap<String, (usize, Vec<Val>)>,
+}
+
+struct ParentLink<'a> {
+    overlap_rate: f64,
+    keys: &'a [Val],
+    dependents: Vec<(usize, &'a [Val])>,
+}
+
 struct TwinGenerator<'a> {
     profile: &'a TwinProfile,
     opts: &'a TwinSynthOpts,
     rng: DeterministicRng,
-    pk_pools: HashMap<(String, String), Vec<Val>>,
+    pk_pools: HashMap<(String, String), ParentPool>,
     zero_real_sensitive_records: bool,
 }
 
@@ -934,27 +1012,39 @@ impl TwinGenerator<'_> {
                 .max(1.0) as usize
         });
         let fks = &self.profile.foreign_keys;
-        let parent_cols: Vec<usize> = (0..tprof.cols.len())
-            .filter(|&ci| {
-                fks.iter().any(|fk| {
-                    fk.spec.parent_table == tprof.name && fk.spec.parent_col == tprof.cols[ci].name
-                })
-            })
-            .collect();
-        let mut pools: Vec<Vec<Val>> = vec![Vec::new(); parent_cols.len()];
+        let col_idx = |name: &String| tprof.cols.iter().position(|c| c.name == *name);
+        let mut pools: BTreeMap<usize, ParentPool> = BTreeMap::new();
+        for fk in fks.iter().filter(|fk| fk.spec.parent_table == tprof.name) {
+            if let Some(key_ci) = col_idx(&fk.spec.parent_col) {
+                let pool = pools.entry(key_ci).or_default();
+                for (name, ci) in fk
+                    .dependent_cols
+                    .iter()
+                    .filter_map(|name| Some((name, col_idx(name)?)))
+                {
+                    pool.dependents
+                        .entry(name.clone())
+                        .or_insert((ci, Vec::new()));
+                }
+            }
+        }
         self.zero_real_sensitive_records &=
             synthesize_single_table(tprof, n_rows, fks, &self.pk_pools, &mut self.rng, |rows| {
-                for (pool, &ci) in pools.iter_mut().zip(&parent_cols) {
-                    pool.extend(
-                        rows.iter()
-                            .filter_map(|r| present(r.cells.get(ci)?).cloned()),
-                    );
+                for (&key_ci, pool) in &mut pools {
+                    for row in rows {
+                        if let Some(key) = present(&row.cells[key_ci]) {
+                            pool.keys.push(key.clone());
+                            for (ci, vals) in pool.dependents.values_mut() {
+                                vals.push(row.cells[*ci].clone());
+                            }
+                        }
+                    }
                 }
                 write_rows(rows)
             })?;
-        for (pool, ci) in pools.into_iter().zip(parent_cols) {
+        for (key_ci, pool) in pools {
             self.pk_pools
-                .insert((tprof.name.clone(), tprof.cols[ci].name.clone()), pool);
+                .insert((tprof.name.clone(), tprof.cols[key_ci].name.clone()), pool);
         }
         Ok(n_rows)
     }
@@ -987,11 +1077,37 @@ fn topo_order_twin_tables(profile: &TwinProfile) -> Vec<&TableTwinProfile> {
     out
 }
 
+fn parent_link<'a>(
+    tprof: &TableTwinProfile,
+    col: &ColTwinProfile,
+    fks: &[FkProfile],
+    pk_pools: &'a HashMap<(String, String), ParentPool>,
+) -> Option<ParentLink<'a>> {
+    let fk = fks
+        .iter()
+        .find(|fk| fk.spec.child_table == tprof.name && fk.spec.child_col == col.name)?;
+    let pool = pk_pools
+        .get(&(fk.spec.parent_table.clone(), fk.spec.parent_col.clone()))
+        .filter(|pool| !pool.keys.is_empty())?;
+    Some(ParentLink {
+        overlap_rate: fk.overlap_rate,
+        keys: &pool.keys,
+        dependents: fk
+            .dependent_cols
+            .iter()
+            .filter_map(|name| {
+                let ci = tprof.cols.iter().position(|c| c.name == *name)?;
+                Some((ci, pool.dependents.get(name)?.1.as_slice()))
+            })
+            .collect(),
+    })
+}
+
 fn synthesize_single_table(
     tprof: &TableTwinProfile,
     n_rows: usize,
     fks: &[FkProfile],
-    pk_pools: &HashMap<(String, String), Vec<Val>>,
+    pk_pools: &HashMap<(String, String), ParentPool>,
     rng: &mut DeterministicRng,
     mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
 ) -> Result<bool, String> {
@@ -1019,6 +1135,13 @@ fn synthesize_single_table(
         })
         .collect();
 
+    let links: Vec<Option<ParentLink<'_>>> = tprof
+        .cols
+        .iter()
+        .map(|col| parent_link(tprof, col, fks, pk_pools))
+        .collect();
+    let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
+
     let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
     for row_idx in 0..n_rows {
         let mut indep = Vec::with_capacity(k);
@@ -1041,17 +1164,12 @@ fn synthesize_single_table(
                 continue;
             }
 
-            if let Some(fk) = fks
-                .iter()
-                .find(|fk| fk.spec.child_table == tprof.name && fk.spec.child_col == col.name)
-                && let Some(pool) =
-                    pk_pools.get(&(fk.spec.parent_table.clone(), fk.spec.parent_col.clone()))
-                && !pool.is_empty()
-                && next_unit_f64(rng) <= fk.overlap_rate
+            if let Some(link) = &links[ci]
+                && next_unit_f64(rng) <= link.overlap_rate
             {
-                let idx = (rng.next_u64() as usize) % pool.len();
-                let base_v = pool[idx].clone();
-                cells.push(wrap_opt(base_v, col.nullable));
+                let idx = (rng.next_u64() as usize) % link.keys.len();
+                cells.push(wrap_opt(link.keys[idx].clone(), col.nullable));
+                parent_rows.push((link, idx));
                 continue;
             }
 
@@ -1107,6 +1225,16 @@ fn synthesize_single_table(
                 ColMarginal::Boolean { true_rate } => Val::Bool(next_unit_f64(rng) < *true_rate),
             };
             cells.push(wrap_opt(base_v, col.nullable));
+        }
+        for (link, idx) in parent_rows.drain(..) {
+            for &(ci, vals) in &link.dependents {
+                let nullable = tprof.cols[ci].nullable;
+                match present(&vals[idx]) {
+                    Some(v) => cells[ci] = wrap_opt(v.clone(), nullable),
+                    None if nullable => cells[ci] = Val::OptNone,
+                    None => {}
+                }
+            }
         }
         for (cell, col) in cells.iter_mut().zip(&tprof.cols) {
             let ColMarginal::SyntheticSensitive {

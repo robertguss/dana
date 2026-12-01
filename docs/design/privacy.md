@@ -307,10 +307,19 @@ fixed in the generator, and `docs/reference/README.md` §7.5 lists every statist
   the source hashes before its chunk is written or reused as a foreign-key parent. A match is
   regenerated up to 16 times. `zero_real_sensitive_records` is `false` when a match was left. A
   hash-prefix collision only regenerates a value.
+- **Which columns mirror a parent is released, for tagged columns too.** For a foreign key the
+  profile lists each child column that has a parent column's name, type and tags, holds one
+  value for each child key, and equals the parent row's value on at least 99% of the child rows
+  whose key has a parent. The test compares 128-bit SHA-256 prefixes of the values and keeps
+  the column's name alone. A twin child row takes the generated value of the parent row its key
+  came from. The tags are equal, so a tagged child column receives only a value generated from
+  a pattern, and that value is still compared with the child column's own source hashes. A
+  match is replaced by a value generated for that row.
 - **Not thresholded.** Numeric minimum, deciles and maximum, temporal bounds, `Bool` shares,
   correlations, row counts and foreign-key match shares are released from untagged columns at
-  any group size. `--epsilon` adds Laplace noise to missing-value shares, numeric quantiles,
-  temporal bounds and text frequencies. It is not an end-to-end differential-privacy guarantee.
+  any group size, and so is the list of mirrored columns. `--epsilon` adds Laplace noise to
+  missing-value shares, numeric quantiles, temporal bounds and text frequencies. It is not an
+  end-to-end differential-privacy guarantee.
 
 ---
 

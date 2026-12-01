@@ -964,3 +964,253 @@ fn same_seed_gives_identical_csv_twin_bytes_and_another_seed_does_not() -> TestR
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+const CUSTOMER_KEY: [&str; 2] = ["--fk", "orders.customer_id=customers.customer_id"];
+
+fn cells(spec: &str, dir: &Path, name: &str) -> Result<Vec<Option<String>>, String> {
+    let table = load_instant_source(spec, dir, &InstantLoadOpts::default())?
+        .table
+        .to_table_val();
+    let col = table
+        .cols
+        .iter()
+        .position(|c| c.name == name)
+        .ok_or_else(|| format!("`{spec}` has no `{name}` column"))?;
+    Ok(table
+        .rows
+        .iter()
+        .map(|row| match &row.cells[col] {
+            Val::OptNone => None,
+            Val::OptSome(inner) => Some(render_public_val(inner)),
+            other => Some(render_public_val(other)),
+        })
+        .collect())
+}
+
+fn parent_row_of_each_order(
+    customers: &str,
+    orders: &str,
+    dir: &Path,
+) -> Result<Vec<Option<usize>>, String> {
+    let ids = cells(customers, dir, "customer_id")?;
+    let row_of: std::collections::HashMap<&Option<String>, usize> =
+        ids.iter().enumerate().map(|(row, id)| (id, row)).collect();
+    Ok(cells(orders, dir, "customer_id")?
+        .iter()
+        .map(|key| row_of.get(key).copied())
+        .collect())
+}
+
+fn mirrored_customers_and_orders(tag: &str) -> Result<(PathBuf, String, String), String> {
+    const REGIONS: [&str; 4] = ["East", "West", "North", "South"];
+    const TIERS: [&str; 2] = ["gold", "silver"];
+    let dir = fresh_dir(tag)?;
+    let email = |c: usize| {
+        if c.is_multiple_of(10) {
+            String::new()
+        } else {
+            format!("real_person_{c}@realcorp.org")
+        }
+    };
+    let mut customers = String::from("customer_id,full_name,email,region,tier\n");
+    for c in 1..=300 {
+        customers.push_str(&format!(
+            "{c},Real Name {c},{},{},{}\n",
+            email(c),
+            REGIONS[c % 4],
+            TIERS[c % 2]
+        ));
+    }
+    let mut orders = String::from("order_id,customer_id,full_name,email,region,tier\n");
+    for j in 0..1200 {
+        let c = j % 300 + 1;
+        let full_name = if c == 150 {
+            "Synthetic Person 7".to_string()
+        } else {
+            format!("Real Name {c}")
+        };
+        let region = REGIONS[(c + usize::from(j % 200 == 7)) % 4];
+        let tier = TIERS[(c + usize::from(c.is_multiple_of(20))) % 2];
+        orders.push_str(&format!(
+            "{},{c},{full_name},{},{region},{tier}\n",
+            j + 1,
+            email(c)
+        ));
+    }
+    let customers_path = dir.join("customers.csv");
+    let orders_path = dir.join("orders.csv");
+    fs::write(&customers_path, customers).map_err(|e| e.to_string())?;
+    fs::write(&orders_path, orders).map_err(|e| e.to_string())?;
+    Ok((
+        dir,
+        customers_path.display().to_string(),
+        orders_path.display().to_string(),
+    ))
+}
+
+#[test]
+fn child_column_its_key_determines_carries_the_value_of_the_parent_row_and_others_do_not()
+-> TestResult {
+    let (dir, customers, orders) = mirrored_customers_and_orders("mirror")?;
+    let twin = dir.join("twin.sqlite").display().to_string();
+    run_twin_ok(&[
+        &customers,
+        &orders,
+        CUSTOMER_KEY[0],
+        CUSTOMER_KEY[1],
+        "-o",
+        &twin,
+    ])?;
+    let (twin_customers, twin_orders) = (format!("{twin}::customers"), format!("{twin}::orders"));
+    let parents = parent_row_of_each_order(&twin_customers, &twin_orders, &dir)?;
+    let differing = |name: &str| {
+        let parent = cells(&twin_customers, &dir, name)?;
+        let child = cells(&twin_orders, &dir, name)?;
+        Ok::<_, String>(
+            child
+                .iter()
+                .zip(&parents)
+                .filter(|(value, row)| row.map(|row| &parent[row]) != Some(*value))
+                .count(),
+        )
+    };
+    assert_eq!(parents.len(), 1200);
+    assert_eq!(
+        differing("email")?,
+        0,
+        "orders whose email is not the email of the customer their key points at"
+    );
+    let null_emails = cells(&twin_orders, &dir, "email")?
+        .iter()
+        .filter(|email| email.is_none())
+        .count();
+    assert!(
+        null_emails > 0,
+        "no order points at a customer with a null email"
+    );
+    assert!(
+        differing("region")? > 0,
+        "one customer has two regions in `orders`, so the key does not determine `region`"
+    );
+    assert!(
+        differing("tier")? > 0,
+        "`tier` matches the parent on 95% of joined rows, below 99%"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn order_with_a_dangling_key_gets_an_email_of_its_own() -> TestResult {
+    let dir = fresh_dir("dangling")?;
+    let mut customers = String::from("customer_id,email\n");
+    for key in 1001..=1100 {
+        customers.push_str(&format!("{key},real_person_{key}@realcorp.org\n"));
+    }
+    let mut orders = String::from("order_id,customer_id,email\n");
+    for j in 0..500 {
+        let (key, who) = if j % 5 == 4 {
+            (2001 + j % 50, "orphan")
+        } else {
+            (1001 + j % 100, "person")
+        };
+        orders.push_str(&format!("{},{key},real_{who}_{key}@realcorp.org\n", j + 1));
+    }
+    let customers_path = dir.join("customers.csv").display().to_string();
+    let orders_path = dir.join("orders.csv").display().to_string();
+    fs::write(&customers_path, customers).map_err(|e| e.to_string())?;
+    fs::write(&orders_path, orders).map_err(|e| e.to_string())?;
+    let twin = dir.join("twin.sqlite").display().to_string();
+    run_twin_ok(&[
+        &customers_path,
+        &orders_path,
+        CUSTOMER_KEY[0],
+        CUSTOMER_KEY[1],
+        "-o",
+        &twin,
+    ])?;
+    let (twin_customers, twin_orders) = (format!("{twin}::customers"), format!("{twin}::orders"));
+    let parent_emails = cells(&twin_customers, &dir, "email")?;
+    let order_emails = cells(&twin_orders, &dir, "email")?;
+    let parents = parent_row_of_each_order(&twin_customers, &twin_orders, &dir)?;
+    let (mut joined, mut dangling) = (0, 0);
+    for (email, parent) in order_emails.iter().zip(parents) {
+        if let Some(row) = parent {
+            joined += 1;
+            assert_eq!(
+                email, &parent_emails[row],
+                "order joined to customer row {row}"
+            );
+        } else {
+            dangling += 1;
+            assert!(
+                !parent_emails.contains(email),
+                "an order with no customer holds a customer's email {email:?}"
+            );
+        }
+    }
+    assert!(
+        joined > 300 && dangling > 50,
+        "one order in five has a dangling key in the source: {joined} joined, {dangling} dangling"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn twin_with_an_inherited_column_holds_no_real_tagged_value_and_a_seed_fixes_its_bytes()
+-> TestResult {
+    let (dir, customers, orders) = mirrored_customers_and_orders("mirror_bytes")?;
+    let synth = |out: &str| {
+        let out_dir = dir.join(out);
+        run_twin_ok(&[
+            &customers,
+            &orders,
+            CUSTOMER_KEY[0],
+            CUSTOMER_KEY[1],
+            "--format",
+            "csv",
+            "-o",
+            &out_dir.display().to_string(),
+        ])?;
+        let read = |file: &str| fs::read(out_dir.join(file)).map_err(|e| format!("{file}: {e}"));
+        Ok::<_, String>([
+            read("customers.csv")?,
+            read("orders.csv")?,
+            read("twin-manifest.json")?,
+        ])
+    };
+    let first = synth("first")?;
+    let again = synth("again")?;
+    assert!(
+        first[..2] == again[..2],
+        "the same seed gave different bytes"
+    );
+    for bytes in &first {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("realcorp") && !text.contains("Real Name"),
+            "a real email or name is in the twin"
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&first[2]).contains("\"zero_real_sensitive_records\":true"),
+        "{}",
+        String::from_utf8_lossy(&first[2])
+    );
+
+    let twin_orders = dir.join("first/orders.csv").display().to_string();
+    let keys = cells(&twin_orders, &dir, "customer_id")?;
+    let names = cells(&twin_orders, &dir, "full_name")?;
+    let taken = Some("Synthetic Person 7".to_string());
+    assert!(
+        keys.contains(&Some("7".to_string())),
+        "no order points at the customer whose generated name is a `full_name` of `orders`"
+    );
+    assert!(
+        !names.contains(&taken),
+        "an inherited name equal to a source `full_name` of `orders` was not regenerated"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
