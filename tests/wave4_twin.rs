@@ -8,7 +8,7 @@ use dana::core::syntax::{ScalarTy, TagSet};
 use dana::ffi::sqlite::{SqliteConn, SqliteOpenMode, StepResult};
 use dana::formats::crypto::{sha256, to_hex_lower};
 use dana::formats::glob::{InstantLoadOpts, load_instant_source};
-use dana::formats::time::parse_iso_date;
+use dana::formats::time::{format_iso_date, format_iso_timestamp, parse_iso_date};
 use dana::formats::twin::{
     ColMarginal, TwinExtractOpts, TwinOutputFormat, TwinProfile, TwinSynthOpts,
     extract_multi_table_profile, synthesize_twin,
@@ -622,6 +622,345 @@ fn refused_or_failed_twin_leaves_nothing_at_the_output_path() -> TestResult {
         ["blocked", "customers.csv", "orders.csv"]
     );
     assert_eq!(dir_entries(&blocked)?, Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn text_column(spec: &str, dir: &Path, name: &str) -> Result<Vec<String>, String> {
+    let table = load_instant_source(spec, dir, &InstantLoadOpts::default())?
+        .table
+        .to_table_val();
+    let col = table
+        .cols
+        .iter()
+        .position(|c| c.name == name)
+        .ok_or_else(|| format!("`{spec}` has no `{name}` column"))?;
+    table
+        .rows
+        .iter()
+        .map(|row| match &row.cells[col] {
+            Val::Text(s) => Ok(s.clone()),
+            other => Err(format!("`{name}` holds {other:?}")),
+        })
+        .collect()
+}
+
+fn run_twin_ok(args: &[&str]) -> TestResult {
+    let out = run_twin(args)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "dana twin {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+fn coded_customers_and_orders(tag: &str) -> Result<(PathBuf, String, String), String> {
+    let dir = fresh_dir(tag)?;
+    let mut customers = String::from("code,zip,full_name\n");
+    for i in 1..=800 {
+        let zip = (i % 769) * 127 + 211;
+        customers.push_str(&format!("C-{i:04},{zip:05},Synthetic Person {i}\n"));
+    }
+    let mut orders = String::from("order_id,code\n");
+    for j in 1..=2400 {
+        orders.push_str(&format!("{j},C-{:04}\n", j % 800 + 1));
+    }
+    let customers_path = dir.join("customers.csv");
+    let orders_path = dir.join("orders.csv");
+    fs::write(&customers_path, customers).map_err(|e| e.to_string())?;
+    fs::write(&orders_path, orders).map_err(|e| e.to_string())?;
+    Ok((
+        dir,
+        customers_path.display().to_string(),
+        orders_path.display().to_string(),
+    ))
+}
+
+fn is_code_key(value: &str) -> bool {
+    value.len() == 6 && value.starts_with("C-") && value.bytes().skip(2).all(|b| b.is_ascii_digit())
+}
+
+#[test]
+fn zip_like_column_keeps_five_digits_and_reads_back_as_text_from_a_csv_twin() -> TestResult {
+    let (dir, customers, _) = coded_customers_and_orders("zip")?;
+    let twin = dir.join("twin.csv").display().to_string();
+    run_twin_ok(&[&customers, "-o", &twin])?;
+    let zips = text_column(&twin, &dir, "zip")?;
+    assert_eq!(zips.len(), 800);
+    assert!(
+        zips.iter()
+            .all(|zip| zip.len() == 5 && zip.bytes().all(|b| b.is_ascii_digit())),
+        "{:?}",
+        &zips[..4]
+    );
+    let distinct: HashSet<&String> = zips.iter().collect();
+    assert!(distinct.len() > 700, "{} distinct zips", distinct.len());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn text_key_keeps_its_shape_stays_distinct_and_every_child_row_points_at_a_parent() -> TestResult {
+    let (dir, customers, orders) = coded_customers_and_orders("text_key")?;
+    let twin = dir.join("twin.sqlite").display().to_string();
+    run_twin_ok(&[
+        &customers,
+        &orders,
+        "--fk",
+        "orders.code=customers.code",
+        "-o",
+        &twin,
+    ])?;
+    let parents = text_column(&format!("{twin}::customers"), &dir, "code")?;
+    let parent_set: HashSet<&String> = parents.iter().collect();
+    assert!(
+        parents.iter().all(|code| is_code_key(code)),
+        "{:?}",
+        &parents[..4]
+    );
+    assert_eq!(parent_set.len(), 800);
+    let children = text_column(&format!("{twin}::orders"), &dir, "code")?;
+    assert_eq!(children.len(), 2400);
+    assert!(children.iter().all(|code| parent_set.contains(code)));
+    let referenced: HashSet<&String> = children.iter().collect();
+    assert!(
+        referenced.len() > 400,
+        "{} parents referenced",
+        referenced.len()
+    );
+
+    let past_capacity = dir.join("past_capacity.sqlite").display().to_string();
+    run_twin_ok(&[&customers, "--rows", "3000", "-o", &past_capacity])?;
+    let codes = text_column(&format!("{past_capacity}::customers"), &dir, "code")?;
+    let distinct: HashSet<&String> = codes.iter().collect();
+    assert_eq!(
+        (codes.len(), distinct.len()),
+        (3000, 3000),
+        "`C-0` and three digits hold 999 keys"
+    );
+    assert!(codes[..999].iter().all(|code| is_code_key(code)));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn rare_shape_source(tag: &str) -> Result<(PathBuf, TwinProfile), String> {
+    let dir = fresh_dir(tag)?;
+    let mut csv = String::from("ref,email,note\n");
+    for i in 1..=63 {
+        let reference = if i <= 60 {
+            format!("AB-{i:03}")
+        } else {
+            format!("q#{}", i - 60)
+        };
+        csv.push_str(&format!(
+            "{reference},u{i:03}@corp.example,{}{i}\n",
+            "ab".repeat(i)
+        ));
+    }
+    let source = dir.join("orders.csv");
+    fs::write(&source, csv).map_err(|e| e.to_string())?;
+    let profile = profile_of(&source.display().to_string(), &dir)?;
+    Ok((dir, profile))
+}
+
+#[test]
+fn shape_shared_by_three_rows_is_withheld_and_a_literal_needs_every_value() -> TestResult {
+    let (dir, profile) = rare_shape_source("rare_shape")?;
+    assert_eq!(
+        format!("{:?}", profile.tables[0].cols[0].marginal),
+        "TextFormat { templates: [[Literal('A'), Literal('B'), Literal('-'), Literal('0'), \
+         Digit, Digit]], cumulative_shares: [1.0] }"
+    );
+    let twin = dir.join("twin.sqlite");
+    synthesize_twin(&profile, &twin, &TwinSynthOpts::default())?;
+    let refs = text_column(&format!("{}::orders", twin.display()), &dir, "ref")?;
+    assert_eq!(refs.len(), 63);
+    for value in &refs {
+        assert!(
+            value.len() == 6
+                && value.starts_with("AB-0")
+                && value.bytes().skip(4).all(|b| b.is_ascii_digit()),
+            "`{value}` is not shaped like the 60 rows that share a shape"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn tagged_text_and_free_text_of_many_shapes_take_no_shape() -> TestResult {
+    let (dir, profile) = rare_shape_source("no_shape")?;
+    let cols = &profile.tables[0].cols;
+    assert!(!cols[1].tags.is_empty(), "email must be a tagged column");
+    assert!(
+        matches!(cols[1].marginal, ColMarginal::SyntheticSensitive { .. }),
+        "{:?}",
+        cols[1].marginal
+    );
+    let printed = format!("{profile:?}");
+    assert!(
+        !printed.contains("corp") && !printed.contains('@'),
+        "profile holds text of the tagged column"
+    );
+    assert_eq!(
+        format!("{:?}", cols[2].marginal),
+        "Categorical { categories: [(\"synthetic_note_value\", 1.0)] }"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn epsilon_moves_the_date_and_timestamp_bounds_off_the_true_ones() -> TestResult {
+    let dir = fresh_dir("temporal_noise")?;
+    let (first_day, first_instant) = (18_000_i64, 1_700_000_000_000_000_i64);
+    let mut csv = String::from("event_id,happened_on,logged_at\n");
+    for i in 0..40 {
+        csv.push_str(&format!(
+            "{i},{},{}\n",
+            format_iso_date(first_day + i * 50),
+            format_iso_timestamp(first_instant + i * 86_400_000_000)
+        ));
+    }
+    let source = dir.join("events.csv");
+    fs::write(&source, csv).map_err(|e| e.to_string())?;
+    let table = load_instant_source(
+        &source.display().to_string(),
+        &dir,
+        &InstantLoadOpts::default(),
+    )?
+    .table;
+    let bounds = |epsilon| {
+        let profile = extract_multi_table_profile(
+            &[("events".to_string(), table.clone())],
+            &TwinExtractOpts {
+                epsilon,
+                ..TwinExtractOpts::default()
+            },
+        );
+        let of = |col: usize| match profile.tables[0].cols[col].marginal {
+            ColMarginal::Temporal {
+                min_val, max_val, ..
+            } => Ok((min_val, max_val)),
+            ref other => Err(format!("column {col}: {other:?}")),
+        };
+        Ok::<_, String>([of(1)?, of(2)?])
+    };
+    let exact = [
+        (first_day, first_day + 39 * 50),
+        (first_instant, first_instant + 39 * 86_400_000_000),
+    ];
+    assert_eq!(bounds(None)?, exact);
+    for ((min_val, max_val), (true_min, true_max)) in bounds(Some(1.0))?.into_iter().zip(exact) {
+        assert!(
+            min_val != true_min && max_val != true_max && min_val <= max_val,
+            "noisy ({min_val}, {max_val}) against true ({true_min}, {true_max})"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn tagged_value_equal_to_a_source_value_is_regenerated_and_the_manifest_reports_the_check()
+-> TestResult {
+    let (dir, customers, _) = coded_customers_and_orders("collision")?;
+    let twin = dir.join("twin.csv");
+    let twin_spec = twin.display().to_string();
+    run_twin_ok(&[&customers, "-o", &twin_spec])?;
+    let source_names: HashSet<String> =
+        (1..=800).map(|i| format!("Synthetic Person {i}")).collect();
+    let names = text_column(&twin_spec, &dir, "full_name")?;
+    assert_eq!(names.len(), 800);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| source_names.contains(*name))
+            .count(),
+        0,
+        "twin rows that hold a `full_name` of the source"
+    );
+    let manifest =
+        fs::read_to_string(twin.with_extension("twin-manifest.json")).map_err(|e| e.to_string())?;
+    assert!(
+        manifest.contains("\"zero_real_sensitive_records\":true"),
+        "{manifest}"
+    );
+
+    let mut phones = String::from("phone\n");
+    for line in 1000..=9999 {
+        phones.push_str(&format!("+1-555-010-{line}\n"));
+    }
+    let every_phone = dir.join("phones.csv");
+    fs::write(&every_phone, phones).map_err(|e| e.to_string())?;
+    let saturated = dir.join("saturated.csv");
+    let saturated_spec = saturated.display().to_string();
+    run_twin_ok(&[
+        &every_phone.display().to_string(),
+        "--rows",
+        "20",
+        "-o",
+        &saturated_spec,
+    ])?;
+    let manifest = fs::read_to_string(saturated.with_extension("twin-manifest.json"))
+        .map_err(|e| e.to_string())?;
+    assert!(
+        manifest.contains("\"zero_real_sensitive_records\":false"),
+        "the source holds every phone value the generator can produce: {manifest}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn released_value_with_a_comma_or_a_leading_equals_sign_is_safe_in_a_csv_twin() -> TestResult {
+    let dir = fresh_dir("csv_safety")?;
+    let mut csv = String::from("id,label\n");
+    for i in 1..=18 {
+        let label = ["\"red, large\"", "=1+1", "plain"][i % 3];
+        csv.push_str(&format!("{i},{label}\n"));
+    }
+    let source = dir.join("orders.csv");
+    fs::write(&source, csv).map_err(|e| e.to_string())?;
+    let twin = dir.join("twin.csv").display().to_string();
+    run_twin_ok(&[&source.display().to_string(), "-o", &twin])?;
+    let labels = text_column(&twin, &dir, "label")?;
+    assert_eq!(labels.len(), 18);
+    let distinct: HashSet<&str> = labels.iter().map(String::as_str).collect();
+    assert_eq!(distinct, HashSet::from(["red, large", "'=1+1", "plain"]));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn same_seed_gives_identical_csv_twin_bytes_and_another_seed_does_not() -> TestResult {
+    let (dir, customers, orders) = coded_customers_and_orders("determinism")?;
+    let synth = |out: &str, seed: &str| {
+        let out_dir = dir.join(out);
+        run_twin_ok(&[
+            &customers,
+            &orders,
+            "--fk",
+            "orders.code=customers.code",
+            "--format",
+            "csv",
+            "--seed",
+            seed,
+            "-o",
+            &out_dir.display().to_string(),
+        ])?;
+        let read = |file: &str| fs::read(out_dir.join(file)).map_err(|e| format!("{file}: {e}"));
+        Ok::<_, String>([read("customers.csv")?, read("orders.csv")?])
+    };
+    let first = synth("first", "7")?;
+    assert!(first == synth("again", "7")?, "seed 7 gave different bytes");
+    assert!(
+        first != synth("other", "8")?,
+        "seeds 7 and 8 gave equal bytes"
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

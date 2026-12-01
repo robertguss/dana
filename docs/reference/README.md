@@ -749,6 +749,79 @@ remain permitted by default.
   requires **both** compile-time `allows: [...]` (permitted by `dana.policy`) **and** runtime
   `--allow-export=tag1,tag2`.
 
+### 7.5 Synthetic Twins (`dana twin`)
+
+`dana twin` profiles one or more source tables and writes generated rows plus a
+`twin-manifest.json`. The profile holds aggregates only. It stays in memory and is never
+written, and no source row is copied.
+
+```sh
+dana twin customers.csv orders.csv --fk orders.customer_id=customers.customer_id --out twin.sqlite
+```
+
+**Released exactly.** These reach the twin with no threshold:
+
+- table names, column names, types and nullability, and each table's row count (`--rows` and
+  `--scale` change the count);
+- each column's share of missing values, and whether all of its values are distinct;
+- for an untagged numeric column: the minimum, the nine deciles and the maximum, and its rank
+  correlation with every other untagged numeric column of the table;
+- for an untagged `Bool` column: the share of `true`;
+- for an untagged `Date` or `Timestamp` column: the earliest and the latest value;
+- for a foreign key: the share of child values that match a parent key.
+
+A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
+`Int` column whose values are all distinct becomes `1, 2, 3, …`.
+
+**Thresholded by `min_group_size`.** `--min-group-size K` defaults to 5 and cannot go below 2. A
+`min_group_size` in `dana.policy` raises it. It governs untagged text columns:
+
+- A value is released as itself, with its frequency, only when at least `K` rows hold it. When
+  some value is released and at least `K` rows hold rarer ones, those rows become `_other`.
+- When no value reaches `K` rows, the column keeps its shapes. A shape replaces each ASCII
+  digit, uppercase letter and lowercase letter of a value with its class and keeps every other
+  character. A shape is released only when at least `K` rows share it. In a released shape, a
+  digit or letter appears as itself only at a position where every value of that shape has it.
+  The other positions get random characters of their class, so a `zip` column of five-digit
+  codes yields five-digit values. A column whose values are all distinct counts up by row in its
+  most common shape (`C-0001`, `C-0002`, …) and appends the row number once the shape is full.
+- When no shape reaches `K` rows either, every row holds `synthetic_<column>_value`.
+
+**Tagged columns.** No value of a tagged column is released, at any count, and none of its text
+enters the profile. Each cell is generated from a fixed pattern picked from the column's name
+and tags, such as `synth_user_<n>_<r>@example.invalid`, `900-00-<r>` or `Synthetic Person <n>`,
+where `<n>` is the row number and `<r>` a random four-digit number. A tagged `Int` column gets
+`900000 + <n>`, or `1, 2, 3, …` when all of its source values are distinct. Every other tagged
+column gets pattern text whatever its type, so a SQLite twin with a tagged `Date` column does
+not read back under its declared types.
+
+**The manifest claim.** While rows are generated, each value bound for a tagged column is
+compared with every source value of that column, by the first 64 bits of a SHA-256 hash. A match
+is regenerated, up to 16 times. `zero_real_sensitive_records` is `true` when no match was left.
+It is `false` when a value still matched after the last try and was written, which happens when
+the source already holds the values the pattern produces (a large twin used as a source, for
+example). The claim covers tagged columns only. An untagged column can hold real values: a
+frequent text value, an integer key, or a shape that random characters filled with a real code.
+
+**Covered by `--epsilon E`.** Laplace noise goes into these statistics and no others:
+
+| Statistic | Noise scale |
+| --- | --- |
+| share of missing values | `1 / (E × rows)` |
+| numeric minimum, deciles and maximum | `span / (2 × E × n)`, clamped to the true minimum and maximum |
+| `Date` and `Timestamp` bounds | `span / (2 × E × n)`, rounded to a whole day or microsecond |
+| frequency of a released text value or shape | `1 / E` rows |
+
+`span` is the column's maximum minus its minimum, and `n` its number of present values. The
+threshold test uses true counts. Row counts, distinctness, `Bool` shares, correlations and
+foreign-key match shares take no noise. `--epsilon` is therefore not a differential-privacy
+guarantee for the whole twin, and on a column with many rows the temporal noise can round to
+zero.
+
+**CSV twins** quote fields as `write_csv` does and, as `sanitize_formulas: true` does, put `'`
+before a column name or text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage
+return.
+
 ---
 
 ## 8. Databases, Files, HTTPS & SQL Pushdown

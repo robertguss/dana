@@ -5,6 +5,7 @@
 //! synthesized output — and preserves cross-column correlations via pure-Rust Cholesky Gaussian
 //! copulas and multi-table foreign-key referential integrity.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs::{self, File};
@@ -17,7 +18,7 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
 use crate::ffi::sqlite::{SqliteConn, SqliteOpenMode};
 use crate::formats::crypto::{Sha256, sha256 as sha256_bytes, to_hex_lower};
-use crate::formats::csv::render_csv_cell;
+use crate::formats::csv::{push_csv_escaped, render_csv_cell, sanitize_csv_formula_cell};
 use crate::formats::fake::DeterministicRng;
 use crate::formats::glob::{InstantLoadOpts, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
@@ -67,6 +68,29 @@ pub enum SensitiveSynthKind {
     GenericText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TemplateChar {
+    Digit,
+    Upper,
+    Lower,
+    Literal(char),
+}
+
+#[derive(Clone)]
+pub struct SourceHashes(Vec<u64>);
+
+impl std::fmt::Debug for SourceHashes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourceHashes(..)")
+    }
+}
+
+impl SourceHashes {
+    fn holds(&self, v: &Val) -> bool {
+        self.0.binary_search(&(value_hash(v) as u64)).is_ok()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ColMarginal {
     Numeric {
@@ -79,9 +103,14 @@ pub enum ColMarginal {
     Categorical {
         categories: Vec<(String, f64)>,
     },
+    TextFormat {
+        templates: Vec<Vec<TemplateChar>>,
+        cumulative_shares: Vec<f64>,
+    },
     SyntheticSensitive {
         kind: SensitiveSynthKind,
         avg_len: usize,
+        source_hashes: SourceHashes,
     },
     Temporal {
         min_val: i64,
@@ -329,15 +358,19 @@ fn extract_table_profile(
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
+            let mut hashes = Vec::new();
             for v in column_vals(tv, ci) {
-                if !matches!(v, Val::OptNone) {
+                if let Some(inner) = present(&v) {
                     total_len += render_public_val(&v).len();
                     cnt += 1;
+                    hashes.push(value_hash(inner) as u64);
                 }
             }
+            hashes.sort_unstable();
             ColMarginal::SyntheticSensitive {
                 kind: infer_sensitive_synth_kind(&col.name, &tags),
                 avg_len: total_len.checked_div(cnt).unwrap_or(12).clamp(4, 40),
+                source_hashes: SourceHashes(hashes),
             }
         } else {
             match base_ty {
@@ -396,6 +429,18 @@ fn extract_table_profile(
                     }
                     let min_val = vals.iter().copied().min().unwrap_or(20_000);
                     let max_val = vals.iter().copied().max().unwrap_or(min_val + 30);
+                    let (min_val, max_val) = match epsilon {
+                        Some(eps) if !vals.is_empty() => {
+                            let span = (max_val.saturating_sub(min_val) as f64).max(1e-9);
+                            let scale = span / (eps * (vals.len() as f64) * 2.0);
+                            let mut noisy = |bound: i64| {
+                                bound.saturating_add(sample_laplace(rng, scale).round() as i64)
+                            };
+                            let (lo, hi) = (noisy(min_val), noisy(max_val));
+                            (lo.min(hi), lo.max(hi))
+                        }
+                        _ => (min_val, max_val),
+                    };
                     ColMarginal::Temporal {
                         min_val,
                         max_val,
@@ -403,42 +448,7 @@ fn extract_table_profile(
                         weekday_weights: wk,
                     }
                 }
-                _ => {
-                    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                    for v in column_vals(tv, ci) {
-                        if let Some(inner) = present(&v) {
-                            let s = match inner {
-                                Val::Text(t) => t.clone(),
-                                other => render_public_val(other),
-                            };
-                            *counts.entry(s).or_insert(0) += 1;
-                        }
-                    }
-                    let mut kept: Vec<(String, f64)> = Vec::new();
-                    let mut suppressed = 0usize;
-                    for (k, cnt) in counts {
-                        if cnt >= min_k {
-                            let noisy = if let Some(eps) = epsilon {
-                                (cnt as f64 + sample_laplace(rng, 1.0 / eps)).max(1.0)
-                            } else {
-                                cnt as f64
-                            };
-                            kept.push((k, noisy));
-                        } else {
-                            suppressed += cnt;
-                        }
-                    }
-                    if suppressed > 0 && kept.is_empty() {
-                        kept.push((format!("synthetic_{}_value", col.name), suppressed as f64));
-                    } else if suppressed >= min_k {
-                        kept.push(("_other".to_string(), suppressed as f64));
-                    }
-                    let total_w: f64 = kept.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
-                    for (_, w) in &mut kept {
-                        *w /= total_w;
-                    }
-                    ColMarginal::Categorical { categories: kept }
-                }
+                _ => text_marginal(tv, ci, &col.name, min_k, epsilon, rng),
             }
         };
 
@@ -462,6 +472,116 @@ fn extract_table_profile(
         numeric_col_indices,
         corr_matrix,
     }
+}
+
+fn noisy_count(cnt: usize, epsilon: Option<f64>, rng: &mut DeterministicRng) -> f64 {
+    if let Some(eps) = epsilon {
+        (cnt as f64 + sample_laplace(rng, 1.0 / eps)).max(1.0)
+    } else {
+        cnt as f64
+    }
+}
+
+fn normalize_weights<T>(weighted: &mut [(T, f64)]) {
+    let total_w: f64 = weighted.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
+    for (_, w) in weighted {
+        *w /= total_w;
+    }
+}
+
+fn text_marginal(
+    tv: &VmTable,
+    ci: usize,
+    col_name: &str,
+    min_k: usize,
+    epsilon: Option<f64>,
+    rng: &mut DeterministicRng,
+) -> ColMarginal {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for v in column_vals(tv, ci) {
+        if let Some(inner) = present(&v) {
+            let s = match inner {
+                Val::Text(t) => t.clone(),
+                other => render_public_val(other),
+            };
+            *counts.entry(s).or_insert(0) += 1;
+        }
+    }
+    let mut kept: Vec<(String, f64)> = Vec::new();
+    let mut suppressed = 0usize;
+    for (k, &cnt) in &counts {
+        if cnt >= min_k {
+            kept.push((k.clone(), noisy_count(cnt, epsilon, rng)));
+        } else {
+            suppressed += cnt;
+        }
+    }
+    if kept.is_empty()
+        && let Some(format) = text_format(&counts, min_k, epsilon, rng)
+    {
+        return format;
+    }
+    if suppressed > 0 && kept.is_empty() {
+        kept.push((format!("synthetic_{col_name}_value"), suppressed as f64));
+    } else if suppressed >= min_k {
+        kept.push(("_other".to_string(), suppressed as f64));
+    }
+    normalize_weights(&mut kept);
+    ColMarginal::Categorical { categories: kept }
+}
+
+fn char_class(ch: char) -> TemplateChar {
+    if ch.is_ascii_digit() {
+        TemplateChar::Digit
+    } else if ch.is_ascii_uppercase() {
+        TemplateChar::Upper
+    } else if ch.is_ascii_lowercase() {
+        TemplateChar::Lower
+    } else {
+        TemplateChar::Literal(ch)
+    }
+}
+
+fn text_format(
+    counts: &BTreeMap<String, usize>,
+    min_k: usize,
+    epsilon: Option<f64>,
+    rng: &mut DeterministicRng,
+) -> Option<ColMarginal> {
+    let mut shapes: BTreeMap<Vec<TemplateChar>, (usize, Vec<TemplateChar>)> = BTreeMap::new();
+    for (value, &cnt) in counts {
+        let (rows, template) = shapes
+            .entry(value.chars().map(char_class).collect())
+            .or_insert_with(|| (0, value.chars().map(TemplateChar::Literal).collect()));
+        *rows += cnt;
+        for (slot, ch) in template.iter_mut().zip(value.chars()) {
+            if *slot != TemplateChar::Literal(ch) {
+                *slot = char_class(ch);
+            }
+        }
+    }
+    let mut weighted: Vec<(Vec<TemplateChar>, f64)> = shapes
+        .into_values()
+        .filter(|(rows, _)| *rows >= min_k)
+        .map(|(rows, template)| (template, noisy_count(rows, epsilon, rng)))
+        .collect();
+    if weighted.is_empty() {
+        return None;
+    }
+    weighted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    normalize_weights(&mut weighted);
+    let mut share = 0.0;
+    let (templates, cumulative_shares) = weighted
+        .into_iter()
+        .map(|(template, weight)| {
+            share += weight;
+            (template, share)
+        })
+        .unzip();
+    Some(ColMarginal::TextFormat {
+        templates,
+        cumulative_shares,
+    })
 }
 
 fn build_numeric_marginal(
@@ -742,6 +862,7 @@ fn stage_twin(
         opts,
         rng: DeterministicRng::seed_from_u64(opts.seed),
         pk_pools: HashMap::new(),
+        zero_real_sensitive_records: true,
     };
     let mut tables = Vec::with_capacity(ordered.len());
     let mut artifacts = Vec::new();
@@ -771,7 +892,13 @@ fn stage_twin(
         }
     }
 
-    let manifest_json = build_twin_manifest_json(profile, &tables, &artifacts, opts);
+    let manifest_json = build_twin_manifest_json(
+        profile,
+        &tables,
+        &artifacts,
+        opts,
+        generator.zero_real_sensitive_records,
+    );
     let manifest_partial = stage(staged, &manifest_path);
     fs::write(&manifest_partial, &manifest_json)
         .map_err(|e| format!("{}: {e}", manifest_partial.display()))?;
@@ -792,6 +919,7 @@ struct TwinGenerator<'a> {
     opts: &'a TwinSynthOpts,
     rng: DeterministicRng,
     pk_pools: HashMap<(String, String), Vec<Val>>,
+    zero_real_sensitive_records: bool,
 }
 
 impl TwinGenerator<'_> {
@@ -814,15 +942,16 @@ impl TwinGenerator<'_> {
             })
             .collect();
         let mut pools: Vec<Vec<Val>> = vec![Vec::new(); parent_cols.len()];
-        synthesize_single_table(tprof, n_rows, fks, &self.pk_pools, &mut self.rng, |rows| {
-            for (pool, &ci) in pools.iter_mut().zip(&parent_cols) {
-                pool.extend(
-                    rows.iter()
-                        .filter_map(|r| present(r.cells.get(ci)?).cloned()),
-                );
-            }
-            write_rows(rows)
-        })?;
+        self.zero_real_sensitive_records &=
+            synthesize_single_table(tprof, n_rows, fks, &self.pk_pools, &mut self.rng, |rows| {
+                for (pool, &ci) in pools.iter_mut().zip(&parent_cols) {
+                    pool.extend(
+                        rows.iter()
+                            .filter_map(|r| present(r.cells.get(ci)?).cloned()),
+                    );
+                }
+                write_rows(rows)
+            })?;
         for (pool, ci) in pools.into_iter().zip(parent_cols) {
             self.pk_pools
                 .insert((tprof.name.clone(), tprof.cols[ci].name.clone()), pool);
@@ -865,7 +994,9 @@ fn synthesize_single_table(
     pk_pools: &HashMap<(String, String), Vec<Val>>,
     rng: &mut DeterministicRng,
     mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut zero_real_sensitive_records = true;
+    let regeneration_step = n_rows.max(tprof.row_count);
     let k = tprof.numeric_col_indices.len();
     let chol = cholesky_lower(&tprof.corr_matrix);
     let mut num_pos_map: HashMap<usize, usize> = HashMap::new();
@@ -945,6 +1076,16 @@ fn synthesize_single_table(
                         pick_weighted_category(categories, &cum_weights[ci], next_unit_f64(rng));
                     Val::Text(picked)
                 }
+                ColMarginal::TextFormat {
+                    templates,
+                    cumulative_shares,
+                } => Val::Text(template_text(
+                    templates,
+                    cumulative_shares,
+                    col.unique,
+                    row_idx + 1,
+                    rng,
+                )),
                 ColMarginal::SyntheticSensitive { kind, .. } => {
                     synthesize_sensitive_val(*kind, row_idx + 1, rng, unwrap_opt_ty(&col.ty))
                 }
@@ -967,6 +1108,33 @@ fn synthesize_single_table(
             };
             cells.push(wrap_opt(base_v, col.nullable));
         }
+        for (cell, col) in cells.iter_mut().zip(&tprof.cols) {
+            let ColMarginal::SyntheticSensitive {
+                kind,
+                source_hashes,
+                ..
+            } = &col.marginal
+            else {
+                continue;
+            };
+            let mut attempt = 0;
+            while present(cell).is_some_and(|v| source_hashes.holds(v)) {
+                if attempt == REGENERATION_ATTEMPTS {
+                    zero_real_sensitive_records = false;
+                    break;
+                }
+                attempt += 1;
+                *cell = wrap_opt(
+                    synthesize_sensitive_val(
+                        *kind,
+                        row_idx + 1 + attempt * regeneration_step,
+                        rng,
+                        unwrap_opt_ty(&col.ty),
+                    ),
+                    col.nullable,
+                );
+            }
+        }
         rows.push(TableRow {
             cells,
             group_meta: None,
@@ -976,11 +1144,10 @@ fn synthesize_single_table(
             rows.clear();
         }
     }
-    if rows.is_empty() {
-        Ok(())
-    } else {
-        write_rows(&rows)
+    if !rows.is_empty() {
+        write_rows(&rows)?;
     }
+    Ok(zero_real_sensitive_records)
 }
 
 fn wrap_opt(v: Val, nullable: bool) -> Val {
@@ -1031,6 +1198,53 @@ fn pick_weighted_category(cats: &[(String, f64)], cum_weights: &[f64], u: f64) -
     cats.get(idx)
         .map_or_else(|| "synthetic".to_string(), |(l, _)| l.clone())
 }
+
+fn template_text(
+    templates: &[Vec<TemplateChar>],
+    cumulative_shares: &[f64],
+    unique: bool,
+    row_number: usize,
+    rng: &mut DeterministicRng,
+) -> String {
+    let template = |i: usize| templates.get(i).map_or(&[][..], Vec::as_slice);
+    if !unique {
+        let u = next_unit_f64(rng);
+        let picked = cumulative_shares
+            .partition_point(|&share| share < u)
+            .min(templates.len().saturating_sub(1));
+        return fill_template(template(picked), |radix| rng.next_u64() % radix);
+    }
+    let mut rest = row_number as u64;
+    let mut text = fill_template(template(0), |radix| {
+        let digit = rest % radix;
+        rest /= radix;
+        digit
+    });
+    if rest > 0 {
+        text.push_str(&row_number.to_string());
+    }
+    text
+}
+
+fn fill_template(template: &[TemplateChar], mut pick: impl FnMut(u64) -> u64) -> String {
+    let mut chars: Vec<char> = template
+        .iter()
+        .rev()
+        .map(|&slot| {
+            let (first, radix) = match slot {
+                TemplateChar::Digit => (b'0', 10),
+                TemplateChar::Upper => (b'A', 26),
+                TemplateChar::Lower => (b'a', 26),
+                TemplateChar::Literal(ch) => return ch,
+            };
+            char::from(first + pick(radix) as u8)
+        })
+        .collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+const REGENERATION_ATTEMPTS: usize = 16;
 
 fn infer_sensitive_synth_kind(col_name: &str, tags: &[String]) -> SensitiveSynthKind {
     let lower = col_name.to_ascii_lowercase();
@@ -1266,19 +1480,40 @@ fn write_twin_csv(
         hasher.update(text.as_bytes());
         file.write_all(text.as_bytes()).map_err(io_err)
     };
-    let header: Vec<&str> = tprof.cols.iter().map(|c| c.name.as_str()).collect();
-    write(format!("{}\n", header.join(",")))?;
+    let mut header = String::new();
+    push_csv_line(
+        &mut header,
+        tprof
+            .cols
+            .iter()
+            .map(|c| sanitize_csv_formula_cell(&c.name)),
+    );
+    write(header)?;
     let rows = generator.table(tprof, |rows| {
         let mut text = String::new();
         for row in rows {
-            let cells: Vec<String> = row.cells.iter().map(render_csv_cell).collect();
-            text.push_str(&cells.join(","));
-            text.push('\n');
+            push_csv_line(
+                &mut text,
+                row.cells.iter().map(|cell| match present(cell) {
+                    Some(Val::Text(s)) => sanitize_csv_formula_cell(s),
+                    _ => Cow::Owned(render_csv_cell(cell)),
+                }),
+            );
         }
         write(text)
     })?;
     file.flush().map_err(io_err)?;
     Ok((rows, to_hex_lower(&hasher.finalize())))
+}
+
+fn push_csv_line<'a>(out: &mut String, fields: impl Iterator<Item = Cow<'a, str>>) {
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_csv_escaped(out, &field, b',');
+    }
+    out.push('\n');
 }
 
 fn write_twin_parquet(
@@ -1327,6 +1562,7 @@ fn build_twin_manifest_json(
     tables: &[(&TableTwinProfile, usize)],
     artifacts: &[(String, String)],
     opts: &TwinSynthOpts,
+    zero_real_sensitive_records: bool,
 ) -> String {
     let tables_json: Vec<JsonValue> = tables
         .iter()
@@ -1367,7 +1603,7 @@ fn build_twin_manifest_json(
         ),
         (
             "zero_real_sensitive_records".to_string(),
-            JsonValue::Bool(true),
+            JsonValue::Bool(zero_real_sensitive_records),
         ),
         (
             "min_group_size".to_string(),

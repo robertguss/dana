@@ -286,6 +286,31 @@ logs or an AI agent's context window. Dana enforces **safe-by-default runtime re
 | **`dana repl`** | Prints tables directly. | Auto-redacts tagged columns (`[REDACTED:pii]`) by default. Local interactive display requires explicit `--show-sensitive=pii,ferpa` (blocked if `dana.policy` sets `forbid repl_show_sensitive`). |
 | **`dana explain`** | Prints query plan & SQL pushdown split. | Also prints the exact **sensitivity provenance trace**: every line where tags enter, propagate into `row_tags`, get cleared by an audited declassifier, or exit an authorized sink. |
 | **`dana fake`** | Generates deterministic typed fixture tables. | Generates deterministic, realistic synthetic fixtures matching types, `where` constraints, and format hints (e.g., `user_001@example.invalid`) so AI agents can develop and test with **zero real records**. |
+| **`dana twin`** | Releases aggregates of the source and values generated from them (see 5.1). | A tagged column's values never enter the profile, the manifest or the twin; each cell comes from a fixed pattern, and every generated value is checked against the source. |
+
+### 5.1 Synthetic Twins (`dana twin`)
+
+`dana twin` is a release path outside the type system: it reads tables through the instant
+loader and writes a twin and a manifest with no `allows:` capability. Its rules are therefore
+fixed in the generator, and `docs/reference/README.md` §7.5 lists every statistic it releases.
+
+- **Tagged values are never released.** For a tagged column the in-memory profile keeps the
+  share of missing values, whether the values are distinct, the average value length, the
+  pattern to generate from, and a sorted list of 64-bit SHA-256 prefixes of the source values.
+  The list exists only for the check below. It is never written, and printing a profile shows
+  `SourceHashes(..)` in its place.
+- **Text is thresholded.** An untagged text value is released only when at least
+  `min_group_size` rows hold it. Otherwise only a character-class shape shared by at least
+  `min_group_size` rows is released, and a literal digit or letter only at a position where
+  every value of that shape has it.
+- **The manifest claim is a check.** Each generated value of a tagged column is compared with
+  the source hashes before its chunk is written or reused as a foreign-key parent. A match is
+  regenerated up to 16 times. `zero_real_sensitive_records` is `false` when a match was left. A
+  hash-prefix collision only regenerates a value.
+- **Not thresholded.** Numeric minimum, deciles and maximum, temporal bounds, `Bool` shares,
+  correlations, row counts and foreign-key match shares are released from untagged columns at
+  any group size. `--epsilon` adds Laplace noise to missing-value shares, numeric quantiles,
+  temporal bounds and text frequencies. It is not an end-to-end differential-privacy guarantee.
 
 ---
 
