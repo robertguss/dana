@@ -1,11 +1,11 @@
-//! Safe RAII wrapper around the allowlisted system `libsqlite3` C library.
+//! Safe RAII wrapper around the vendored static SQLite 3.47.2 C amalgamation (`third_party/sqlite`).
 //!
 //! All raw `sqlite3*` and `sqlite3_stmt*` pointers are strictly confined to this module,
 //! documented with explicit `// SAFETY:` invariants, and released deterministically via `Drop`.
 
 #![expect(
     unsafe_code,
-    reason = "isolated FFI bindings to allowlisted system sqlite3 (libsqlite3)"
+    reason = "isolated FFI bindings to vendored static sqlite3 amalgamation"
 )]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -169,7 +169,7 @@ impl fmt::Debug for SqliteConn {
 }
 
 impl SqliteConn {
-    /// Return the linked `libsqlite3` version string (e.g. `"3.45.1"`).
+    /// Return the linked vendored `sqlite3` version string (e.g. `"3.47.2"`).
     #[must_use]
     pub fn libversion() -> String {
         // SAFETY: `sqlite3_libversion` returns a static NUL-terminated ASCII version string.

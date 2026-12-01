@@ -253,8 +253,27 @@ fn cli_run_attest_verify_policy_and_require_verified_read() -> TestResult {
          end\n",
     )
     .map_err(|e| e.to_string())?;
-    // Clear require attestation policy for reader test dir run
+    // Without a pinned key in `dana.policy`, `require_verified: true` MUST fail closed!
     let _ = fs::remove_file(&policy_file);
+    let r_unpinned = Command::new(dana_bin())
+        .current_dir(&dir)
+        .args(["run", "read_verified.dana"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        !r_unpinned.status.success(),
+        "unpinned require_verified read must fail without `trust pubkey`"
+    );
+    assert!(
+        String::from_utf8_lossy(&r_unpinned.stderr).contains("attestation verification failed")
+    );
+
+    // Pin the signer's public key via `trust pubkey` in `dana.policy`, then read_verified succeeds.
+    fs::write(
+        &policy_file,
+        format!("version 1\ntrust pubkey \"{pub_hex}\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
     let r_ok = Command::new(dana_bin())
         .current_dir(&dir)
         .args(["run", "read_verified.dana"])

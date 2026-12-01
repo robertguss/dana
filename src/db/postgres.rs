@@ -15,8 +15,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::core::bigint::BigInt;
 use crate::core::syntax::{Float64, ScalarTy, TableTy, TagSet};
@@ -454,7 +453,7 @@ impl PostgresDriver {
                                     "server offered unsupported SASL mechanisms: {mechs:?}"
                                 )));
                             }
-                            let nonce = generate_scram_nonce();
+                            let nonce = generate_scram_nonce()?;
                             let client_first_bare = format!("n=,r={nonce}");
                             let client_first_msg = format!("n,,{client_first_bare}");
 
@@ -784,7 +783,11 @@ pub fn encode_pg_copy_text_row(cells: &[Val]) -> Result<Vec<u8>, DbError> {
         if idx > 0 {
             out.push(b'\t');
         }
-        if let Val::Bytes(bs) = cell {
+        let mut unwrapped = cell;
+        while let Val::OptSome(inner) = unwrapped {
+            unwrapped = inner;
+        }
+        if let Val::Bytes(bs) = unwrapped {
             escape_into(&mut out, format!("\\x{}", to_hex_lower(bs)).as_bytes());
             continue;
         }
@@ -932,6 +935,10 @@ impl DbConnection for PostgresDriver {
             cols: data.cols.clone(),
             ..TableTy::default()
         };
+        if data.rows.is_empty() {
+            return compute_upsert_diff(table, key_idx, data, |_| Ok(None));
+        }
+
         let mut unique_keys = Vec::with_capacity(data.rows.len());
         let mut seen_keys = HashSet::with_capacity(data.rows.len());
         for row in &data.rows {
@@ -941,31 +948,34 @@ impl DbConnection for PostgresDriver {
                 unique_keys.push(key_val.clone());
             }
         }
-        let mut existing_rows: HashMap<SingleKey, Vec<Val>> = HashMap::new();
-        for chunk in unique_keys.chunks(1000) {
-            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
-            let select_sql = format!(
-                "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({})",
-                quoted_cols.join(", "),
-                placeholders.join(", ")
-            );
-            let mut params = Vec::with_capacity(chunk.len());
-            for key_val in chunk {
-                params.push(SqlParam::from_val(key_val)?);
-            }
-            let tv = self.query_rows(&select_sql, &params, &expected_schema)?;
-            for row in tv.rows {
-                if let Some(key_val) = row.cells.get(key_idx) {
-                    existing_rows.insert(SingleKey::new(key_val.clone()), row.cells);
+        let compute_pg_diff = |conn: &mut Self| -> Result<UpsertDiff, DbError> {
+            let mut existing_rows: HashMap<SingleKey, Vec<Val>> = HashMap::new();
+            for chunk in unique_keys.chunks(1000) {
+                let placeholders: Vec<String> =
+                    (1..=chunk.len()).map(|i| format!("${i}")).collect();
+                let select_sql = format!(
+                    "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({})",
+                    quoted_cols.join(", "),
+                    placeholders.join(", ")
+                );
+                let mut params = Vec::with_capacity(chunk.len());
+                for key_val in chunk {
+                    params.push(SqlParam::from_val(key_val)?);
+                }
+                let tv = conn.query_rows(&select_sql, &params, &expected_schema)?;
+                for row in tv.rows {
+                    if let Some(key_val) = row.cells.get(key_idx) {
+                        existing_rows.insert(SingleKey::new(key_val.clone()), row.cells);
+                    }
                 }
             }
-        }
-        let diff = compute_upsert_diff(table, key_idx, data, |key_val| {
-            Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
-        })?;
+            compute_upsert_diff(table, key_idx, data, |key_val| {
+                Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
+            })
+        };
 
-        if dry_run || data.rows.is_empty() {
-            return Ok(diff);
+        if dry_run {
+            return compute_pg_diff(self);
         }
 
         let update_assignments: Vec<String> = data
@@ -1014,7 +1024,8 @@ impl DbConnection for PostgresDriver {
         }
 
         self.execute("BEGIN", &[])?;
-        let tx_res: Result<(), DbError> = (|| {
+        let tx_res: Result<UpsertDiff, DbError> = (|| {
+            let diff = compute_pg_diff(self)?;
             self.execute("DROP TABLE IF EXISTS __dana_upsert_stage", &[])?;
             let create_stage_sql = format!(
                 "CREATE TEMP TABLE __dana_upsert_stage AS \
@@ -1028,11 +1039,11 @@ impl DbConnection for PostgresDriver {
             );
             self.copy_in_text(&copy_sql, &copy_payload)?;
             self.execute(&upsert_sql, &[])?;
-            Ok(())
+            Ok(diff)
         })();
 
         match tx_res {
-            Ok(()) => {
+            Ok(diff) => {
                 self.execute("COMMIT", &[])?;
                 Ok(diff)
             }
@@ -2223,26 +2234,20 @@ pub fn scram_pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -
     acc
 }
 
-fn generate_scram_nonce() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_SCRAM_ITERATIONS: u32 = 600_000;
+
+fn generate_scram_nonce() -> Result<String, DbError> {
     let mut raw = [0u8; 18];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .is_ok();
-    if !filled {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let mut seed = Vec::with_capacity(28);
-        seed.extend_from_slice(&nanos.to_le_bytes());
-        seed.extend_from_slice(&seq.to_le_bytes());
-        seed.extend_from_slice(&pid.to_le_bytes());
-        let h = sha256(&seed);
-        raw.copy_from_slice(&h[..18]);
+    if crate::ffi::crypto::os_random_bytes(&mut raw).is_err() {
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut raw))
+            .map_err(|e| {
+                DbError::Auth(format!(
+                    "failed to obtain CSPRNG bytes for SCRAM nonce: {e}"
+                ))
+            })?;
     }
-    base64_encode(&raw)
+    Ok(base64_encode(&raw))
 }
 
 fn parse_scram_server_first(
@@ -2280,10 +2285,10 @@ fn parse_scram_server_first(
     let iterations = iter.ok_or_else(|| {
         DbError::Auth("SCRAM server-first-message missing `i=` iteration count".to_string())
     })?;
-    if iterations == 0 {
-        return Err(DbError::Auth(
-            "SCRAM iteration count must be positive".to_string(),
-        ));
+    if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+        return Err(DbError::Auth(format!(
+            "SCRAM iteration count {iterations} outside allowed range 1..={MAX_SCRAM_ITERATIONS}"
+        )));
     }
     Ok((r, salt, iterations))
 }
@@ -2402,4 +2407,30 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, DbError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_copy_text_encodes_optional_bytes_as_bytea_hex() -> Result<(), DbError> {
+        let cells = vec![
+            Val::OptSome(Box::new(Val::Bytes(vec![0xDE, 0xAD, 0x00, 0xFF]))),
+            Val::OptNone,
+        ];
+        let encoded = encode_pg_copy_text_row(&cells)?;
+        assert_eq!(encoded, b"\\\\xdead00ff\t\\N\n");
+        Ok(())
+    }
+
+    #[test]
+    fn scram_iteration_cap_rejects_zero_and_excessive_counts() {
+        let zero = parse_scram_server_first("r=abcxyz,s=AAAA,i=0", "abc");
+        assert!(matches!(zero, Err(DbError::Auth(_))));
+        let excessive = parse_scram_server_first("r=abcxyz,s=AAAA,i=1000000", "abc");
+        assert!(matches!(excessive, Err(DbError::Auth(_))));
+        assert!(parse_scram_server_first("r=abcxyz,s=AAAA,i=4096", "abc").is_ok());
+        assert!(parse_scram_server_first("r=abcxyz,s=AAAA,i=600000", "abc").is_ok());
+    }
 }

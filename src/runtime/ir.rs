@@ -2210,6 +2210,8 @@ impl ExecProgram {
                 || p.forbid_https
                 || p.forbid_write_files
                 || p.forbid_secret
+                || p.require_attestation
+                || !p.trusted_pubkeys.is_empty()
                 || !p.allow_local_http.is_empty()
                 || !p.allow_local_socket.is_empty())
         {

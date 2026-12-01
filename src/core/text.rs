@@ -3318,6 +3318,7 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
         forbid_write_files: false,
         forbid_secret: false,
         require_attestation: false,
+        trusted_pubkeys: Vec::new(),
         allow_local_http: Vec::new(),
         allow_local_socket: Vec::new(),
         allow_write: map_decode(as_list(aw)?, |rule| {

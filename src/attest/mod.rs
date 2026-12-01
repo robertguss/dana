@@ -4,8 +4,12 @@
 //! `key_value_metadata` (`dana.attestation.v1`), HTML5 report clickable **"Verified by Dana"**
 //! padlock drawers, and sidecar `<artifact>.dana-receipt.json` files.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ffi::crypto::{Ed25519Keypair, ed25519_verify};
@@ -286,26 +290,60 @@ pub fn parse_receipt_json(raw: &str) -> Result<SignedReceipt, String> {
     })
 }
 
-/// Verify the Ed25519 cryptographic signature on a [`SignedReceipt`], optionally pinning
-/// `expected_pubkey_hex`.
+/// Verify the Ed25519 cryptographic signature on a [`SignedReceipt`], requiring `expected_pubkey_hex`
+/// to pin the signer's public key.
 ///
 /// # Errors
-/// Returns an error string on key mismatch, malformed hex, or invalid signature.
+/// Returns an error string when no expected key is provided, on key mismatch, malformed hex, or invalid signature.
 pub fn verify_receipt_signature(
     receipt: &SignedReceipt,
     expected_pubkey_hex: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(expected) = expected_pubkey_hex {
-        let norm_exp = expected.trim().to_ascii_lowercase();
-        let norm_got = receipt.public_key_hex.trim().to_ascii_lowercase();
-        if norm_exp != norm_got {
-            return Err(format!(
-                "attestation public key mismatch: expected `{norm_exp}`, found `{norm_got}`"
-            ));
-        }
+    let Some(expected) = expected_pubkey_hex else {
+        return Err(
+            "attestation verification requires a pinned public key (`--pubkey` or `trust pubkey` in `dana.policy`)"
+                .to_string(),
+        );
+    };
+    verify_receipt_signature_trusted(receipt, &[expected.to_string()])
+}
+
+/// Verify the Ed25519 cryptographic signature on a [`SignedReceipt`] against a non-empty list
+/// of pinned hex-encoded Ed25519 public keys.
+///
+/// # Errors
+/// Returns an error string when `trusted_pubkeys` is empty, no key matches, hex is malformed, or
+/// signature verification fails.
+pub fn verify_receipt_signature_trusted(
+    receipt: &SignedReceipt,
+    trusted_pubkeys: &[String],
+) -> Result<(), String> {
+    if trusted_pubkeys.is_empty() {
+        return Err(
+            "attestation verification requires a pinned public key (`--pubkey` or `trust pubkey` in `dana.policy`)"
+                .to_string(),
+        );
     }
     let pk_bytes = decode_hex_fixed::<32>(&receipt.public_key_hex)?;
     let sig_bytes = decode_hex_fixed::<64>(&receipt.signature_hex)?;
+    let mut matched = false;
+    for exp_hex in trusted_pubkeys {
+        let exp_bytes = decode_hex_fixed::<32>(exp_hex)?;
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= pk_bytes[i] ^ exp_bytes[i];
+        }
+        if diff == 0 {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return Err(format!(
+            "attestation public key `{}` is not trusted by pinned keys",
+            receipt.public_key_hex
+        ));
+    }
     let ok = ed25519_verify(
         &pk_bytes,
         receipt.canonical_payload_json.as_bytes(),
@@ -377,6 +415,90 @@ fn strip_html_receipt(html: &str) -> String {
     html.to_string()
 }
 
+static ATTEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn artifact_is_private(artifact: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::metadata(artifact)
+            .map(|m| (m.permissions().mode() & 0o077) == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = artifact;
+        false
+    }
+}
+
+fn write_attested_bytes(path: &Path, data: &[u8], is_private: bool) -> Result<(), String> {
+    if !is_private {
+        return fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, data);
+        return Err(
+            "private 0600 attestation writes are not enforced on this platform".to_string(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("artifact");
+        let pid = std::process::id();
+        let mut tmp_opt = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let seq = ATTEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.dana-attest-tmp.{pid}.{seq}"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    tmp_opt = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        let Some((tmp_path, mut file)) = tmp_opt else {
+            return Err(last_err.map_or_else(
+                || format!("{}: failed to allocate temporary file", path.display()),
+                |e| format!("{}: {e}", path.display()),
+            ));
+        };
+        if let Err(e) = (|| -> std::io::Result<()> {
+            file.write_all(data)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })() {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        drop(file);
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        Ok(())
+    }
+}
+
 /// Attest an artifact on disk: embeds the Ed25519 receipt in Parquet footer metadata or HTML5
 /// padlock drawer (when applicable) AND writes the sidecar `.dana-receipt.json`.
 ///
@@ -384,10 +506,26 @@ fn strip_html_receipt(html: &str) -> String {
 /// Returns an error string on I/O, Parquet/HTML formatting, or signing errors.
 pub fn attest_artifact_file(
     artifact: &Path,
-    mut payload: AttestationPayload,
+    payload: AttestationPayload,
     keypair: &Ed25519Keypair,
 ) -> Result<SignedReceipt, String> {
+    attest_artifact_file_with_privacy(artifact, payload, keypair, false)
+}
+
+/// Like [`attest_artifact_file`], additionally enforcing atomic `0600` writes for both the
+/// artifact and its `.dana-receipt.json` sidecar when `force_private` is `true` or the artifact
+/// already restricts group/other permissions on Unix.
+///
+/// # Errors
+/// Returns an error string on I/O, Parquet/HTML formatting, or signing errors.
+pub fn attest_artifact_file_with_privacy(
+    artifact: &Path,
+    mut payload: AttestationPayload,
+    keypair: &Ed25519Keypair,
+    force_private: bool,
+) -> Result<SignedReceipt, String> {
     let lower = artifact.to_string_lossy().to_ascii_lowercase();
+    let is_private = force_private || artifact_is_private(artifact);
     let raw_bytes = fs::read(artifact).map_err(|e| format!("{}: {e}", artifact.display()))?;
     payload.artifact_path = artifact.display().to_string();
 
@@ -396,9 +534,12 @@ pub fn attest_artifact_file(
         let receipt = sign_receipt(payload, keypair)?;
         let rjson = receipt_to_json(&receipt);
         let embedded = embed_parquet_kv_metadata(&raw_bytes, PARQUET_ATTEST_KEY, &rjson)?;
-        fs::write(artifact, embedded).map_err(|e| format!("{}: {e}", artifact.display()))?;
-        fs::write(sidecar_path_for(artifact), format!("{rjson}\n"))
-            .map_err(|e| format!("sidecar write failed: {e}"))?;
+        write_attested_bytes(artifact, &embedded, is_private)?;
+        write_attested_bytes(
+            &sidecar_path_for(artifact),
+            format!("{rjson}\n").as_bytes(),
+            is_private,
+        )?;
         Ok(receipt)
     } else if lower.ends_with(".html") || lower.ends_with(".htm") {
         let html = String::from_utf8(raw_bytes)
@@ -407,35 +548,60 @@ pub fn attest_artifact_file(
         payload.artifact_sha256 = to_hex_lower(&sha256(canonical_html.as_bytes()));
         let receipt = sign_receipt(payload, keypair)?;
         let embedded = embed_receipt_in_html(&canonical_html, &receipt);
-        fs::write(artifact, embedded).map_err(|e| format!("{}: {e}", artifact.display()))?;
-        fs::write(
-            sidecar_path_for(artifact),
-            format!("{}\n", receipt_to_json(&receipt)),
-        )
-        .map_err(|e| format!("sidecar write failed: {e}"))?;
+        write_attested_bytes(artifact, embedded.as_bytes(), is_private)?;
+        write_attested_bytes(
+            &sidecar_path_for(artifact),
+            format!("{}\n", receipt_to_json(&receipt)).as_bytes(),
+            is_private,
+        )?;
         Ok(receipt)
     } else {
         payload.artifact_sha256 = to_hex_lower(&sha256(&raw_bytes));
         let receipt = sign_receipt(payload, keypair)?;
-        fs::write(
-            sidecar_path_for(artifact),
-            format!("{}\n", receipt_to_json(&receipt)),
-        )
-        .map_err(|e| format!("sidecar write failed: {e}"))?;
+        write_attested_bytes(
+            &sidecar_path_for(artifact),
+            format!("{}\n", receipt_to_json(&receipt)).as_bytes(),
+            is_private,
+        )?;
         Ok(receipt)
     }
 }
 
-/// Verify an artifact's embedded Parquet/HTML receipt or sidecar `.dana-receipt.json`, checking
-/// BOTH the Ed25519 signature and the tamper-evident SHA-256 content digest.
+/// Verify an artifact's embedded Parquet/HTML receipt or sidecar `.dana-receipt.json`, requiring
+/// `expected_pubkey_hex` to pin the signer key and verifying the SHA-256 content digest.
 ///
 /// # Errors
-/// Returns an error string if no receipt exists, the signature is invalid, the public key does
-/// not match `expected_pubkey_hex`, or the artifact bytes have been tampered with.
+/// Returns an error string if no key is provided, no receipt exists, the signature is invalid, the
+/// public key does not match `expected_pubkey_hex`, or the artifact bytes have been tampered with.
 pub fn verify_artifact(
     artifact: &Path,
     expected_pubkey_hex: Option<&str>,
 ) -> Result<VerifyReport, String> {
+    let Some(expected) = expected_pubkey_hex else {
+        return Err(
+            "attestation verification requires a pinned public key (`--pubkey` or `trust pubkey` in `dana.policy`)"
+                .to_string(),
+        );
+    };
+    verify_artifact_trusted(artifact, &[expected.to_string()])
+}
+
+/// Verify an artifact's embedded Parquet/HTML receipt or sidecar `.dana-receipt.json` against a
+/// non-empty list of pinned Ed25519 hex public keys.
+///
+/// # Errors
+/// Returns an error string if `trusted_pubkeys` is empty, no receipt exists, the key is untrusted,
+/// the signature is invalid, or the artifact bytes have been tampered with.
+pub fn verify_artifact_trusted(
+    artifact: &Path,
+    trusted_pubkeys: &[String],
+) -> Result<VerifyReport, String> {
+    if trusted_pubkeys.is_empty() {
+        return Err(
+            "attestation verification requires a pinned public key (`--pubkey` or `trust pubkey` in `dana.policy`)"
+                .to_string(),
+        );
+    }
     let raw_bytes = fs::read(artifact).map_err(|e| format!("{}: {e}", artifact.display()))?;
     let lower = artifact.to_string_lossy().to_ascii_lowercase();
 
@@ -484,7 +650,7 @@ pub fn verify_artifact(
     };
 
     let receipt = parse_receipt_json(&receipt_json)?;
-    verify_receipt_signature(&receipt, expected_pubkey_hex)?;
+    verify_receipt_signature_trusted(&receipt, trusted_pubkeys)?;
     if receipt.payload.artifact_sha256 != actual_digest {
         return Err(format!(
             "artifact content tamper detected for `{}`: receipt sha256 `{}`, actual `{}`",
