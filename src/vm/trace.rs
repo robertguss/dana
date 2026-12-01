@@ -209,10 +209,14 @@ pub fn trace_pipeline_with_cache(
 
     let mut why_dropped = Vec::new();
     let mut null_blame = Vec::new();
+    let mut group_run: Option<(Arc<TableVal>, LTy, usize)> = None;
 
     for (idx, stage) in stage_ranges.iter().enumerate() {
         let stage_num = idx + 1;
         let expr_src = &pipeline[stage.start..stage.end];
+        let (input, input_lty, from) = group_run
+            .take()
+            .unwrap_or_else(|| (Arc::clone(&cur_table), cur_lty.clone(), stage.start));
         let prev_table = Arc::clone(&cur_table);
         let prev_rows = prev_table.rows.len();
         let next_hash = to_hex_lower(&sha256(
@@ -230,10 +234,10 @@ pub fn trace_pipeline_with_cache(
                 )
             } else {
                 let (tv, lty) = eval_single_stage(
-                    &prev_table,
-                    &cur_lty,
+                    &input,
+                    &input_lty,
                     pipeline,
-                    stage,
+                    &(from..stage.end),
                     stage_num,
                     base_dir,
                     policy,
@@ -324,6 +328,9 @@ pub fn trace_pipeline_with_cache(
             stage_hash: next_hash.clone(),
         });
 
+        if matches!(&next_lty.ty, Ty::Table(tt) if tt.grouped_by.is_some() && !tt.summarized) {
+            group_run = Some((input, input_lty, from));
+        }
         cur_table = next_table;
         cur_lty = next_lty;
         cur_hash = next_hash;
@@ -379,7 +386,8 @@ fn eval_single_stage(
         ty,
         table: Arc::new(VmTable::from_table_val(prev_tv, BATCH_SIZE)),
     }];
-    let lowered = compile_instant(&sources, pipeline, stage.clone(), base_dir, policy, None)?;
+    let lowered = compile_instant(&sources, pipeline, stage.clone(), base_dir, policy, None)
+        .map_err(|e| format!("stage {stage_num}: {e}"))?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
         dry_run: true,
@@ -387,12 +395,9 @@ fn eval_single_stage(
     };
     match eval_instant(&lowered, &sources, &run_cfg) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
-            let tv = val.to_table_val().ok_or_else(|| {
-                format!(
-                    "stage `{}` did not evaluate to a Table",
-                    &pipeline[stage.start..stage.end]
-                )
-            })?;
+            let tv = val
+                .to_table_val()
+                .ok_or_else(|| format!("stage {stage_num} did not evaluate to a Table"))?;
             Ok((tv, *ret_lty))
         }
         EvalProgramResult::Stopped { bug, .. } => Err(format!(

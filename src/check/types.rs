@@ -5747,6 +5747,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let mut out_tt = in_tt;
+                for c in &mut out_tt.cols {
+                    c.agg_kind = if keys.contains(&c.name) {
+                        AggKind::GroupKey
+                    } else {
+                        AggKind::Raw
+                    };
+                }
                 out_tt.row_tags = out_tt.row_tags.union(&key_tags);
                 out_tt.grouped_by = Some(keys.clone());
                 out_tt.summarized = false;

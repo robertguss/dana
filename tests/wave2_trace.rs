@@ -99,3 +99,68 @@ fn trace_waterfall_why_dropped_blame_null_and_sub_50ms_hot_reload() -> TestResul
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+const ORDERS_MIN_CSV: &str = "order_id,email,region,amount_cents\n\
+1,a@example.com,East,100\n\
+2,b@example.com,West,250\n\
+3,c@example.com,East,50\n";
+
+fn orders_min_stage_rows(
+    tag: &str,
+    pipeline: &str,
+    cache: &mut StageCache,
+) -> Result<Vec<usize>, String> {
+    let dir = temp_dir(tag);
+    fs::write(dir.join("orders_min.csv"), ORDERS_MIN_CSV).map_err(|e| e.to_string())?;
+    let loaded = load_instant_source("orders_min.csv", &dir, &InstantLoadOpts::default())?;
+    let report =
+        trace_pipeline_with_cache(&loaded, pipeline, &dir, None, cache, &TraceOpts::default());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(report?.stages.iter().map(|s| s.rows_out).collect())
+}
+
+#[test]
+fn group_by_stage_keeps_its_rows_and_groups_the_stage_after_it() -> TestResult {
+    let mut cache = StageCache::new();
+    assert_eq!(
+        orders_min_stage_rows(
+            "group_summarize",
+            "group_by(.region) |> summarize(rev: sum(.amount_cents)) |> where(.rev == 150 or .rev == 250)",
+            &mut cache,
+        )?,
+        [3, 3, 2, 2]
+    );
+    let cached = cache.len();
+    assert_eq!(
+        orders_min_stage_rows(
+            "group_cached",
+            "group_by(.region) |> summarize(n: count())",
+            &mut cache,
+        )?,
+        [3, 3, 2]
+    );
+    assert_eq!(cache.len(), cached + 1);
+    assert_eq!(
+        orders_min_stage_rows(
+            "group_last",
+            "where(.amount_cents > 60) |> group_by(.region)",
+            &mut StageCache::new(),
+        )?,
+        [3, 2, 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn failing_stage_names_its_stage_number() -> TestResult {
+    let Err(err) = orders_min_stage_rows(
+        "stage_number",
+        "where(.amount_cents > 60) |> where(.nope > 1)",
+        &mut StageCache::new(),
+    ) else {
+        return Err("expected stage 2 to fail".to_string());
+    };
+    assert!(err.starts_with("stage 2: error[E0201]"), "{err}");
+    assert!(err.contains("unknown column `.nope`"), "{err}");
+    Ok(())
+}

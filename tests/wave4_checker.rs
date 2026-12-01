@@ -699,3 +699,80 @@ fn core_rejections_outside_the_tagged_branch_rule_stay_e0301() -> TestResult {
     );
     Ok(())
 }
+
+const GROUPED_RESULT_SRC: &str = r#"module GroupedResult
+
+schema Order
+  region: Text
+  amount_cents: Int
+end
+
+fn by_region(orders: Table(Order))
+  orders |> group_by(.region)
+end
+
+fn main(console: Console) : Int
+  orders = table
+    | region | amount_cents |
+    | "East" | 100          |
+    | "West" | 250          |
+    | "East" | 50           |
+  end
+  console.print_table(by_region(orders) |> summarize(rev: sum(.amount_cents)))
+  0
+end
+"#;
+
+#[test]
+fn grouped_table_returned_by_a_function_is_summarised_by_its_caller_on_both_engines() -> TestResult
+{
+    let dir = tier_dir("grouped_result")?;
+    fs::write(dir.join("grouped.dana"), GROUPED_RESULT_SRC)?;
+    for args in [
+        &["run", "grouped.dana"][..],
+        &["run", "--oracle", "grouped.dana"],
+    ] {
+        let out = dana(&dir, args)?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "| region | rev |\n| ------ | --- |\n| East   | 150 |\n| West   | 250 |\n",
+            "{args:?}"
+        );
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn instant_query_and_trace_run_the_filed_group_by_pipeline() -> TestResult {
+    let dir = tier_dir("grouped_instant")?;
+    fs::write(dir.join("orders_min.csv"), ORDERS_MIN_CSV)?;
+
+    let grouped = dana(&dir, &["q", "orders_min.csv", "|> group_by(.region)"])?;
+    assert!(grouped.status.success(), "{grouped:?}");
+    assert!(
+        String::from_utf8_lossy(&grouped.stdout).contains("(3 rows, 4 cols)"),
+        "{grouped:?}"
+    );
+
+    let pipeline = "|> group_by(.region) |> summarize(rev: sum(.amount_cents))";
+    let query = dana(&dir, &["q", "orders_min.csv", pipeline, "--format", "csv"])?;
+    assert_eq!(
+        String::from_utf8_lossy(&query.stdout),
+        "region,rev\nEast,150\nWest,250\n"
+    );
+    let trace = dana(&dir, &["trace", "orders_min.csv", pipeline])?;
+    assert!(trace.status.success(), "{trace:?}");
+    let waterfall = String::from_utf8_lossy(&trace.stdout);
+    assert!(
+        waterfall.contains("| 1 | group_by(.region) | 3 | +0 |"),
+        "{waterfall}"
+    );
+    assert!(
+        waterfall.contains("| 2 | summarize(rev: sum(.amount_cents)) | 2 | -1 |"),
+        "{waterfall}"
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
