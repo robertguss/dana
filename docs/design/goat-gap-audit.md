@@ -175,7 +175,7 @@ Regression tests, by issue. The tests are named for the behaviour they pin, not 
 | [#17](https://github.com/robertguss/dana/issues/17) | `wave4_twin.rs` | `unique_integer_key_has_no_duplicates_in_the_twin_at_any_row_count`, `text_key_keeps_its_shape_stays_distinct_and_every_child_row_points_at_a_parent`, `tagged_value_equal_to_a_source_value_is_regenerated_and_the_manifest_reports_the_check` |
 | [#18](https://github.com/robertguss/dana/issues/18) | `wave4_twin.rs` | `output_path_ending_in_csv_or_parquet_writes_that_one_file`, `refused_or_failed_twin_leaves_nothing_at_the_output_path` |
 
-Two filed cases moved to follow-up issues: a typed read of a header that is not a name, such as `Order ID` (from [#16](https://github.com/robertguss/dana/issues/16); `--graduate` now refuses such a source and names the header), and unique integer measures becoming `1..N` in a twin (from [#17](https://github.com/robertguss/dana/issues/17)).
+Two filed cases moved to follow-up issues: a typed read of a header that is not a name, such as `Order ID` ([#19](https://github.com/robertguss/dana/issues/19), from [#16](https://github.com/robertguss/dana/issues/16); `--graduate` now refuses such a source and names the header), and unique integer measures becoming `1..N` in a twin ([#20](https://github.com/robertguss/dana/issues/20), from [#17](https://github.com/robertguss/dana/issues/17)).
 
 Two tag leaks that predate the wave were found and fixed on the way. Both reproduce on `v0.7.1`. A printed table row showed its tagged fields. A struct, enum or row used as a whole value, for example in string interpolation, did not carry the tags of its fields. The second is now rule 5 of §7.1 in the Language Reference.
 

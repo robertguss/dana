@@ -80,7 +80,7 @@ Phases 0, 1, 2, 3, 4, 5, 6A/6B, 7 (Slices 5.1 & 5.2), 8 (Slices 6.1, 6.2 & 6.3 +
   - **First touch:** `dana q FILE` previews, `dana FILE` opens `peek`, a trailing table method such as `|> count()` runs, `--with name=FILE` adds a second source, an unknown column gets a nearest-name hint, and `--graduate` writes a script that runs and tests itself.
   - **Privacy fixes found on the way:** a row, struct or enum used as a whole value carries the tags of its fields (Reference §7.1 rule 5), and a printed row redacts its tagged fields. Both leaks were present in `v0.7.1`.
   - **Exit gate:** `make gate-wave4` runs a new user's first commands on a generated 1 GB CSV (10,770,000 rows) with the release binary. Measured numbers are in the gap audit.
-  - **Deferred to follow-up issues:** a typed read of a header that is not a name, such as `Order ID` (from [#16](https://github.com/robertguss/dana/issues/16)); unique integer measures becoming `1..N` in a twin (from [#17](https://github.com/robertguss/dana/issues/17)).
+  - **Deferred to follow-up issues:** a typed read of a header that is not a name, such as `Order ID` ([#19](https://github.com/robertguss/dana/issues/19), from [#16](https://github.com/robertguss/dana/issues/16)); unique integer measures becoming `1..N` in a twin ([#20](https://github.com/robertguss/dana/issues/20), from [#17](https://github.com/robertguss/dana/issues/17)).
   - **Still open:** an internal `E0301` remains reachable from `window`, `redact` or `pivot_wider` after `summarize`, from a table verb after `group_by` with no `summarize`, from `redact` on a column that is not text, and from a function inside the verified subset that compares two structs with tagged fields.
 
 ## Upcoming Phases
