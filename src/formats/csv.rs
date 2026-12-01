@@ -787,7 +787,7 @@ impl CsvColBuf {
 }
 
 /// Reusable unboxed row cell slot (zero heap allocation per cell on all primitive/Text columns).
-enum CsvRowSlot {
+pub(crate) enum CsvRowSlot {
     Null,
     Unit,
     Bool(bool),
@@ -910,6 +910,63 @@ fn slot_as_unboxed<'a>(slot: &'a CsvRowSlot, raw_str: &'a str) -> Option<Unboxed
         CsvRowSlot::Timestamp(t) => Some(UnboxedCell::Timestamp(*t)),
         CsvRowSlot::Duration(d) => Some(UnboxedCell::Duration(*d)),
         CsvRowSlot::Generic(_) => None,
+    }
+}
+
+#[inline]
+fn csv_field<'a>(
+    fallback: &'a Option<CsvRecord>,
+    line: &'a str,
+    ranges: &[(usize, usize)],
+    idx: usize,
+) -> Option<&'a str> {
+    match fallback {
+        Some(rec) => rec.fields.get(idx).map(String::as_str),
+        None => ranges.get(idx).map(|&(s, e)| &line[s..e]),
+    }
+}
+
+#[inline]
+fn commit_csv_row<'a>(
+    col_bufs: &mut [(CsvColBuf, Option<NullBitmap>)],
+    row_slots: &mut Vec<CsvRowSlot>,
+    field: impl Fn(usize) -> &'a str,
+) {
+    for ((buf, validity), slot) in col_bufs.iter_mut().zip(row_slots.drain(..)) {
+        if matches!(slot, CsvRowSlot::Null) {
+            if let Some(bm) = validity {
+                bm.push(false);
+            }
+            buf.push_null();
+            continue;
+        }
+        if let Some(bm) = validity {
+            bm.push(true);
+        }
+        match (buf, slot) {
+            (CsvColBuf::Unit(n), CsvRowSlot::Unit) => *n += 1,
+            (CsvColBuf::Bool(v), CsvRowSlot::Bool(b)) => v.push(u8::from(b)),
+            (CsvColBuf::Int(v), CsvRowSlot::Int(n)) => v.push(n),
+            (CsvColBuf::Decimal(v), CsvRowSlot::Decimal(d)) => v.push(d),
+            (CsvColBuf::Float(v), CsvRowSlot::Float(bits)) => v.push(bits),
+            (CsvColBuf::Date(v), CsvRowSlot::Date(d)) => v.push(d),
+            (CsvColBuf::Timestamp(v), CsvRowSlot::Timestamp(t)) => v.push(t),
+            (CsvColBuf::Duration(v), CsvRowSlot::Duration(d)) => v.push(d),
+            (CsvColBuf::Text { offsets, data }, CsvRowSlot::TextField(fidx))
+            | (CsvColBuf::Bytes { offsets, data }, CsvRowSlot::BytesField(fidx)) => {
+                data.extend_from_slice(field(fidx).as_bytes());
+                offsets.push(data.len());
+            }
+            (CsvColBuf::Generic(v), CsvRowSlot::Generic(val)) => v.push(val),
+            (CsvColBuf::Generic(v), other) => {
+                let raw_s: &str = match other {
+                    CsvRowSlot::TextField(fidx) | CsvRowSlot::BytesField(fidx) => field(fidx),
+                    _ => "",
+                };
+                v.push(slot_as_unboxed(&other, raw_s).map_or(Val::Unit, UnboxedCell::to_val));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1058,13 +1115,9 @@ where
 
         for (ci, col) in schema.cols.iter().enumerate() {
             let field_idx = col_indices[ci];
-            let raw_opt: Option<&str> = match &scratch_fallback {
-                Some(rec) => rec.fields.get(field_idx).map(String::as_str),
-                None => scratch_ranges
-                    .get(field_idx)
-                    .map(|&(s, e)| &scratch_line[s..e]),
-            };
-            let Some(raw_val) = raw_opt else {
+            let Some(raw_val) =
+                csv_field(&scratch_fallback, &scratch_line, &scratch_ranges, field_idx)
+            else {
                 bad_hit = Some((col.name.as_str(), "MissingColumn", String::new()));
                 break;
             };
@@ -1127,64 +1180,9 @@ where
         }
 
         // Row passed every parse & `where` check: commit unboxed cells straight into column buffers!
-        for ((buf, validity), slot) in col_bufs.iter_mut().zip(row_slots.drain(..)) {
-            if matches!(slot, CsvRowSlot::Null) {
-                if let Some(bm) = validity {
-                    bm.push(false);
-                }
-                buf.push_null();
-                continue;
-            }
-            if let Some(bm) = validity {
-                bm.push(true);
-            }
-            match (buf, slot) {
-                (CsvColBuf::Unit(n), CsvRowSlot::Unit) => *n += 1,
-                (CsvColBuf::Bool(v), CsvRowSlot::Bool(b)) => v.push(u8::from(b)),
-                (CsvColBuf::Int(v), CsvRowSlot::Int(n)) => v.push(n),
-                (CsvColBuf::Decimal(v), CsvRowSlot::Decimal(d)) => v.push(d),
-                (CsvColBuf::Float(v), CsvRowSlot::Float(bits)) => v.push(bits),
-                (CsvColBuf::Date(v), CsvRowSlot::Date(d)) => v.push(d),
-                (CsvColBuf::Timestamp(v), CsvRowSlot::Timestamp(t)) => v.push(t),
-                (CsvColBuf::Duration(v), CsvRowSlot::Duration(d)) => v.push(d),
-                (CsvColBuf::Text { offsets, data }, CsvRowSlot::TextField(fidx)) => {
-                    let s: &str = match &scratch_fallback {
-                        Some(rec) => rec.fields.get(fidx).map_or("", String::as_str),
-                        None => scratch_ranges
-                            .get(fidx)
-                            .map_or("", |&(s, e)| &scratch_line[s..e]),
-                    };
-                    data.extend_from_slice(s.as_bytes());
-                    offsets.push(data.len());
-                }
-                (CsvColBuf::Bytes { offsets, data }, CsvRowSlot::BytesField(fidx)) => {
-                    let s: &str = match &scratch_fallback {
-                        Some(rec) => rec.fields.get(fidx).map_or("", String::as_str),
-                        None => scratch_ranges
-                            .get(fidx)
-                            .map_or("", |&(s, e)| &scratch_line[s..e]),
-                    };
-                    data.extend_from_slice(s.as_bytes());
-                    offsets.push(data.len());
-                }
-                (CsvColBuf::Generic(v), CsvRowSlot::Generic(val)) => v.push(val),
-                (CsvColBuf::Generic(v), other) => {
-                    let raw_s: &str = match other {
-                        CsvRowSlot::TextField(fidx) | CsvRowSlot::BytesField(fidx) => {
-                            match &scratch_fallback {
-                                Some(rec) => rec.fields.get(fidx).map_or("", String::as_str),
-                                None => scratch_ranges
-                                    .get(fidx)
-                                    .map_or("", |&(s, e)| &scratch_line[s..e]),
-                            }
-                        }
-                        _ => "",
-                    };
-                    v.push(slot_as_unboxed(&other, raw_s).map_or(Val::Unit, UnboxedCell::to_val));
-                }
-                _ => {}
-            }
-        }
+        commit_csv_row(&mut col_bufs, &mut row_slots, |idx| {
+            csv_field(&scratch_fallback, &scratch_line, &scratch_ranges, idx).unwrap_or("")
+        });
         cur_len += 1;
         if cur_len >= chunk {
             flush_csv_batch(
@@ -1215,6 +1213,74 @@ where
             rows: bad_rows,
         },
     ))
+}
+
+pub(crate) fn read_csv_positional_to_vm_table<R, F>(
+    reader: R,
+    specs: &[ColSpec],
+    delimiter: u8,
+    batch_size: usize,
+    mut cell_slot: F,
+) -> Result<Option<VmTable>, String>
+where
+    R: Read,
+    F: FnMut(usize, &str) -> Option<CsvRowSlot>,
+{
+    let mut batch_reader =
+        CsvBatchReader::new(BufReader::with_capacity(64 * 1024, reader), delimiter);
+    let header = batch_reader.next_record().map_err(|e| e.to_string())?;
+    if header.is_some_and(|h| h.fields.len() == 1) {
+        batch_reader.set_preserve_empty_lines(true);
+    }
+
+    let chunk = batch_size.clamp(1, usize::from(u16::MAX));
+    let col_bufs: Vec<(CsvColBuf, Option<NullBitmap>)> = specs
+        .iter()
+        .map(|s| CsvColBuf::new_for_scalar(&s.ty, chunk))
+        .collect();
+    let mut building = Some((col_bufs, Vec::new()));
+    let mut cur_len = 0usize;
+
+    let mut scratch_line = String::with_capacity(256);
+    let mut scratch_ranges: Vec<(usize, usize)> = Vec::with_capacity(specs.len().max(8));
+    let mut scratch_fallback: Option<CsvRecord> = None;
+    let mut row_slots: Vec<CsvRowSlot> = Vec::with_capacity(specs.len());
+
+    while batch_reader
+        .next_record_fast(
+            &mut scratch_line,
+            &mut scratch_ranges,
+            &mut scratch_fallback,
+        )
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        let field = |idx: usize| {
+            csv_field(&scratch_fallback, &scratch_line, &scratch_ranges, idx).unwrap_or("")
+        };
+        row_slots.clear();
+        for ci in 0..specs.len() {
+            match cell_slot(ci, field(ci)) {
+                Some(slot) => row_slots.push(slot),
+                None => building = None,
+            }
+        }
+        if let Some((col_bufs, batches)) = &mut building {
+            commit_csv_row(col_bufs, &mut row_slots, field);
+            cur_len += 1;
+            if cur_len >= chunk {
+                flush_csv_batch(specs, col_bufs, &mut cur_len, chunk, batches);
+            }
+        }
+    }
+
+    Ok(building.map(|(mut col_bufs, mut batches)| {
+        flush_csv_batch(specs, &mut col_bufs, &mut cur_len, chunk, &mut batches);
+        VmTable {
+            cols: specs.to_vec(),
+            batches,
+        }
+    }))
 }
 
 fn is_pure_negative_decimal(s: &str) -> bool {

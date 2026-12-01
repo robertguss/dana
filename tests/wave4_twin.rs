@@ -43,7 +43,7 @@ fn typed_source_and_sqlite_twin(tag: &str) -> Result<TypedTwin, String> {
 
     let loaded = load_instant_source(&source_spec, &dir, &InstantLoadOpts::default())?;
     let profile = extract_multi_table_profile(
-        &[("orders".to_string(), loaded.table)],
+        &[("orders".to_string(), loaded.table.to_table_val())],
         &TwinExtractOpts::default(),
     );
     let twin = dir.join("twin.sqlite");
@@ -68,8 +68,8 @@ fn column_types(spec: &str, dir: &Path) -> Result<Vec<(String, ScalarTy)>, Strin
     Ok(loaded
         .table
         .cols
-        .into_iter()
-        .map(|c| (c.name, c.ty))
+        .iter()
+        .map(|c| (c.name.clone(), c.ty.clone()))
         .collect())
 }
 
@@ -130,7 +130,9 @@ fn pipelines_that_check_on_the_source_run_on_the_sqlite_twin() -> TestResult {
 fn pushed_down_date_filter_on_the_sqlite_twin_matches_an_instant_read() -> TestResult {
     let t = typed_source_and_sqlite_twin("pushdown")?;
     let cutoff = parse_iso_date("2025-01-10").map_err(|e| e.to_string())?;
-    let twin = load_instant_source(&t.twin_spec, &t.dir, &InstantLoadOpts::default())?.table;
+    let twin = load_instant_source(&t.twin_spec, &t.dir, &InstantLoadOpts::default())?
+        .table
+        .to_table_val();
     let date_col = twin
         .cols
         .iter()

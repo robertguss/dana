@@ -1282,13 +1282,13 @@ pub fn load_twin_sources(
         for tbl in locked.tables {
             let spec = format!("{uri}::{}", tbl.name);
             let loaded = load_instant_source(&spec, base_dir, &InstantLoadOpts::default())?;
-            out.push((tbl.name, loaded.table));
+            out.push((tbl.name, loaded.table.to_table_val()));
         }
     }
     for spec in source_specs {
         let loaded = load_instant_source(spec, base_dir, &InstantLoadOpts::default())?;
         let tname = loaded.schema_name.to_ascii_lowercase();
-        out.push((tname, loaded.table));
+        out.push((tname, loaded.table.to_table_val()));
     }
     if out.is_empty() {
         return Err("no source tables provided (pass `--db URI` or `--from PATH`)".to_string());

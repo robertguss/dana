@@ -406,7 +406,7 @@ impl McpServer {
             ),
             (
                 "row_count".to_string(),
-                JsonValue::Number(loaded.table.rows.len().to_string()),
+                JsonValue::Number(loaded.table.total_rows().to_string()),
             ),
             ("columns".to_string(), JsonValue::Array(cols)),
             (
@@ -425,13 +425,13 @@ impl McpServer {
             .iter()
             .map(|c| (c.name.clone(), c.tags.clone()))
             .collect();
-        let prof = profile_table(&loaded.table, &TagSet::empty(), &col_tags);
+        let prof = profile_table(&loaded.table.to_table_val(), &TagSet::empty(), &col_tags);
         let rendered = render_profile_terminal(&prof);
         Ok(JsonValue::Object(vec![
             ("source".to_string(), JsonValue::Str(spec.to_string())),
             (
                 "row_count".to_string(),
-                JsonValue::Number(loaded.table.rows.len().to_string()),
+                JsonValue::Number(loaded.table.total_rows().to_string()),
             ),
             ("profile".to_string(), JsonValue::Str(rendered)),
         ]))

@@ -105,7 +105,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
             ..InstantLoadOpts::default()
         },
     )?;
-    assert_eq!(loaded.table.rows.len(), 3);
+    assert_eq!(loaded.table.total_rows(), 3);
     let col_names: Vec<&str> = loaded.table.cols.iter().map(|c| c.name.as_str()).collect();
     assert!(col_names.contains(&"year"));
     assert!(col_names.contains(&"month"));
@@ -120,7 +120,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
 
     let pq_path = dir.join("merged.parquet");
     let pq_bytes = write_parquet_bytes_with_options(
-        &loaded.table,
+        &loaded.table.to_table_val(),
         ParquetWriteOptions {
             compression: ParquetCompression::Uncompressed,
             ..ParquetWriteOptions::default()
@@ -128,7 +128,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
     )?;
     fs::write(&pq_path, pq_bytes).map_err(|e| e.to_string())?;
     let loaded_pq = load_instant_source("merged.parquet", &dir, &InstantLoadOpts::default())?;
-    assert_eq!(loaded_pq.table.rows.len(), 3);
+    assert_eq!(loaded_pq.table.total_rows(), 3);
 
     let stdin_loaded = load_instant_source(
         "-",
@@ -141,7 +141,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
             ..InstantLoadOpts::default()
         },
     )?;
-    assert_eq!(stdin_loaded.table.rows.len(), 2);
+    assert_eq!(stdin_loaded.table.total_rows(), 2);
     assert!(
         stdin_loaded
             .table
@@ -162,7 +162,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
     drop(conn);
 
     let db_loaded = load_instant_source("local.db::customers", &dir, &InstantLoadOpts::default())?;
-    assert_eq!(db_loaded.table.rows.len(), 2);
+    assert_eq!(db_loaded.table.total_rows(), 2);
     assert!(
         db_loaded
             .table

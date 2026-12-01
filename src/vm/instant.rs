@@ -9,7 +9,7 @@ use crate::core::syntax::{BUILT_IN_TAGS, Policy, TableTy};
 use crate::db::schema_lock::SchemaLockFile;
 use crate::formats::glob::LoadedSource;
 use crate::lower::{LoweredProgram, lower_program};
-use crate::oracle::value::{TableVal, Val};
+use crate::oracle::value::Val;
 use crate::repl::render_table_ty_as_schema;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::parse_module;
@@ -21,7 +21,7 @@ pub(crate) struct InstantSource<'a> {
     pub(crate) name: &'a str,
     pub(crate) schema_name: &'a str,
     pub(crate) ty: TableTy,
-    pub(crate) table: &'a TableVal,
+    pub(crate) table: Arc<VmTable>,
 }
 
 impl<'a> InstantSource<'a> {
@@ -33,7 +33,7 @@ impl<'a> InstantSource<'a> {
                 cols: loaded.table.cols.clone(),
                 ..TableTy::default()
             },
-            table: &loaded.table,
+            table: Arc::clone(&loaded.table),
         }
     }
 }
@@ -185,13 +185,15 @@ pub(crate) fn eval_instant(
     sources: &[InstantSource<'_>],
     run_cfg: &RunConfig,
 ) -> EvalProgramResult {
-    let vm_cfg = VmConfig::default();
     let prebound: Vec<(String, Val)> = sources
         .iter()
-        .map(|s| {
-            let columns = VmTable::from_table_val(s.table, vm_cfg.batch_size);
-            (s.name.to_string(), Val::Columnar(Arc::new(columns)))
-        })
+        .map(|s| (s.name.to_string(), Val::Columnar(Arc::clone(&s.table))))
         .collect();
-    eval_exec_entry_vm(&lowered.exec, INSTANT_ENTRY, &prebound, run_cfg, &vm_cfg)
+    eval_exec_entry_vm(
+        &lowered.exec,
+        INSTANT_ENTRY,
+        &prebound,
+        run_cfg,
+        &VmConfig::default(),
+    )
 }

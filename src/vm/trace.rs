@@ -15,6 +15,8 @@ use crate::formats::json::{JsonValue, to_json_compact};
 use crate::oracle::value::{TableVal, Val, render_public_val};
 use crate::repl::format_public_cell;
 use crate::runtime::{EvalProgramResult, RunConfig};
+use crate::vm::VmTable;
+use crate::vm::batch::BATCH_SIZE;
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
 #[derive(Clone, Debug)]
@@ -176,7 +178,7 @@ pub fn trace_pipeline_with_cache(
         ..TableTy::default()
     };
     let init_privacy = describe_table_privacy(&init_tt);
-    let mut cur_table = Arc::new(loaded.table.clone());
+    let mut cur_table = Arc::new(loaded.table.to_table_val());
     let mut cur_lty = LTy::public(Ty::Table(init_tt));
     let mut cur_hash = source_fp;
 
@@ -340,12 +342,12 @@ pub fn trace_pipeline_with_cache(
 }
 
 fn fingerprint_source(loaded: &LoadedSource) -> String {
-    let mut acc = format!("{}|{}|", loaded.spec, loaded.table.rows.len());
+    let mut acc = format!("{}|{}|", loaded.spec, loaded.table.total_rows());
     for c in &loaded.table.cols {
         let _ = write!(acc, "{}:{:?}:[{}];", c.name, c.ty, c.tags.elems().join(","));
     }
-    for row in loaded.table.rows.iter().take(64) {
-        for cell in &row.cells {
+    for cells in loaded.table.collect_rows_limited(64) {
+        for cell in &cells {
             acc.push_str(&render_public_val(cell));
             acc.push(',');
         }
@@ -375,7 +377,7 @@ fn eval_single_stage(
         name: "rows",
         schema_name: &schema_name,
         ty,
-        table: prev_tv,
+        table: Arc::new(VmTable::from_table_val(prev_tv, BATCH_SIZE)),
     }];
     let lowered = compile_instant(&sources, pipeline, stage.clone(), base_dir, policy, None)?;
     let run_cfg = RunConfig {

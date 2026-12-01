@@ -291,8 +291,8 @@ pub fn diff_datasets(
     key_col: Option<&str>,
     allowed_show: &TagSet,
 ) -> DatasetDiffReport {
-    let ltv = &left.table;
-    let rtv = &right.table;
+    let ltv = &left.table.to_table_val();
+    let rtv = &right.table.to_table_val();
 
     let mut schema_changes = Vec::new();
     let mut privacy_regressions = Vec::new();

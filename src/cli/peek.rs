@@ -185,7 +185,14 @@ pub(crate) fn cmd_peek(args: &[String]) -> i32 {
         }
     }
 
-    let summary = render_peek_snapshot(&loaded, &PeekViewState::default(), &allowed_show, 100, 25);
+    let summary = render_peek_snapshot(
+        &loaded,
+        &loaded.table.to_table_val(),
+        &PeekViewState::default(),
+        &allowed_show,
+        100,
+        25,
+    );
     print!("{summary}");
     0
 }
@@ -220,12 +227,14 @@ pub fn run_peek_with_io<R: Read, W: Write>(
 ) -> Result<Option<PathBuf>, String> {
     let mut state = PeekViewState::default();
     let mut ejected_path: Option<PathBuf> = None;
-    let col_count = source.table.cols.len().max(1);
+    let tv = source.table.to_table_val();
+    let col_count = tv.cols.len().max(1);
     let page_rows = usize::from(term_rows.saturating_sub(10)).max(5);
 
     loop {
         let frame = render_peek_snapshot(
             source,
+            &tv,
             &state,
             allowed_show,
             usize::from(term_cols.max(40)),
@@ -250,7 +259,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('g') => state.row_offset = 0,
             KeyEvent::Char('G') => {
-                state.row_offset = source.table.rows.len().saturating_sub(page_rows);
+                state.row_offset = tv.rows.len().saturating_sub(page_rows);
             }
             KeyEvent::Right | KeyEvent::Char('l') => {
                 state.active_col = (state.active_col + 1) % col_count;
@@ -271,7 +280,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('s') => {
                 let ci = state.active_col;
-                if is_col_redacted(&source.table, ci, allowed_show) {
+                if is_col_redacted(&tv, ci, allowed_show) {
                     state.status_msg =
                         "blocked: cannot sort on redacted sensitive column".to_string();
                 } else {
@@ -286,7 +295,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('c') => {
                 let ci = state.active_col;
-                if is_col_redacted(&source.table, ci, allowed_show) {
+                if is_col_redacted(&tv, ci, allowed_show) {
                     state.status_msg =
                         "blocked: cannot group on redacted sensitive column".to_string();
                 } else if state.group_col == Some(ci) {
@@ -346,12 +355,12 @@ fn is_col_redacted(tv: &TableVal, col_idx: usize, allowed_show: &TagSet) -> bool
 
 fn render_peek_snapshot(
     source: &LoadedSource,
+    tv: &TableVal,
     state: &PeekViewState,
     allowed_show: &TagSet,
     _width: usize,
     max_rows: usize,
 ) -> String {
-    let tv = &source.table;
     let mut out = String::new();
     let sens = table_sensitivity_summary(tv);
     let sens_label = if sens.is_empty() {

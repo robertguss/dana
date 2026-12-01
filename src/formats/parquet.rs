@@ -20,10 +20,11 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::ffi::{GzipReader, GzipWriter, ZstdReader, zstd_compress_block, zstd_decompress_block};
 use crate::formats::constraint::FastColConstraint;
 use crate::formats::infer::{
-    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, sanitize_col_name,
+    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, TAG_SCAN_VALUES,
+    sanitize_col_name,
 };
 use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, unwrap_numeric_float};
-use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData, NullBitmap};
 use crate::vm::ops::VmTable;
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
@@ -2550,15 +2551,10 @@ fn parquet_stats_non_null_counts(fm: &FileMetaData, leaf_count: usize) -> Vec<Op
         .collect()
 }
 
-fn read_parquet_bytes_untyped(
-    bytes: &[u8],
-    schema_name: &str,
-) -> Result<(InferredSchema, TableVal), String> {
-    let fm = read_parquet_footer(bytes)?;
+fn parquet_untyped_schema(fm: &FileMetaData) -> Result<(Vec<InferredColumn>, TableTy), String> {
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
     }
-    let rows_sampled = usize::try_from(fm.num_rows).unwrap_or(0);
     let mut seen_names = HashSet::new();
     let mut inferred_cols = Vec::new();
     let mut raw_cols = Vec::new();
@@ -2582,41 +2578,50 @@ fn read_parquet_bytes_untyped(
         let mut col = InferredColumn::new(dana_name);
         col.ty = ty;
         col.nullable = nullable;
-        col.non_null_count = rows_sampled;
         inferred_cols.push(col);
     }
     if raw_cols.is_empty() {
         return Err("Parquet file contains no scalar columns".to_string());
     }
-    let stats_non_null = parquet_stats_non_null_counts(&fm, raw_cols.len());
     let raw_schema = TableTy {
         cols: raw_cols,
         ..TableTy::default()
     };
+    Ok((inferred_cols, raw_schema))
+}
+
+fn observe_parquet_row(
+    cols: &mut [InferredColumn],
+    trackers: &mut [InferredColumnTracker],
+    cells: &[Val],
+) {
+    for (ci, cell) in cells.iter().enumerate() {
+        let is_null = matches!(cell, Val::OptNone);
+        let classified = if is_null {
+            None
+        } else {
+            cols[ci].non_null_count += 1;
+            Some(cols[ci].ty)
+        };
+        let raw = parquet_inference_text(cell);
+        trackers[ci].observe_with_numeric(raw.as_deref(), classified, unwrap_numeric_float(cell));
+    }
+}
+
+fn read_parquet_bytes_untyped(
+    bytes: &[u8],
+    schema_name: &str,
+) -> Result<(InferredSchema, TableVal), String> {
+    let fm = read_parquet_footer(bytes)?;
+    let (mut inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
+    let stats_non_null = parquet_stats_non_null_counts(&fm, raw_schema.cols.len());
     let mut trackers: Vec<InferredColumnTracker> = inferred_cols
         .iter()
-        .map(|c| InferredColumnTracker::new(&c.name, 2048))
+        .map(|c| InferredColumnTracker::new(&c.name, TAG_SCAN_VALUES))
         .collect();
     let mut tv = read_parquet_bytes_with_schema(bytes, &raw_schema, |_, _| true)?;
-    for col in &mut inferred_cols {
-        col.non_null_count = 0;
-    }
     for row in &tv.rows {
-        for (ci, cell) in row.cells.iter().enumerate() {
-            let is_null = matches!(cell, Val::OptNone);
-            let classified = if is_null {
-                None
-            } else {
-                inferred_cols[ci].non_null_count += 1;
-                Some(inferred_cols[ci].ty)
-            };
-            let raw = parquet_inference_text(cell);
-            trackers[ci].observe_with_numeric(
-                raw.as_deref(),
-                classified,
-                unwrap_numeric_float(cell),
-            );
-        }
+        observe_parquet_row(&mut inferred_cols, &mut trackers, &row.cells);
     }
     for (col, stats_count) in inferred_cols.iter_mut().zip(stats_non_null) {
         if let Some(count) = stats_count {
@@ -2637,6 +2642,42 @@ fn read_parquet_bytes_untyped(
         col_spec.tags = TagSet::of_list(inf_col.tags.clone());
     }
     Ok((inferred, tv))
+}
+
+pub(crate) fn read_parquet_file_columnar_untyped(
+    path: &Path,
+    schema_name: &str,
+) -> Result<(InferredSchema, VmTable), String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let fm = read_parquet_footer(&bytes)?;
+    let (mut inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
+    let mut table =
+        read_parquet_bytes_to_vm_table(&bytes, &raw_schema, BATCH_SIZE, &[], |_, _| true)?;
+    let mut trackers: Vec<InferredColumnTracker> = inferred_cols
+        .iter()
+        .map(|c| InferredColumnTracker::new(&c.name, TAG_SCAN_VALUES))
+        .collect();
+    let scanned = table.collect_rows_limited(TAG_SCAN_VALUES);
+    for cells in &scanned {
+        observe_parquet_row(&mut inferred_cols, &mut trackers, cells);
+    }
+    for (tracker, col) in trackers.into_iter().zip(inferred_cols.iter_mut()) {
+        tracker.finish(col, scanned.len());
+    }
+    let inferred = InferredSchema {
+        name: schema_name.to_string(),
+        rows_sampled: scanned.len(),
+        cols: inferred_cols,
+    };
+    for (ci, inf_col) in inferred.cols.iter().enumerate() {
+        let spec = &mut table.cols[ci];
+        spec.name.clone_from(&inf_col.name);
+        spec.tags = TagSet::of_list(inf_col.tags.clone());
+        for batch in &mut table.batches {
+            batch.cols[ci].spec.clone_from(spec);
+        }
+    }
+    Ok((inferred, table))
 }
 
 fn parquet_inference_text(v: &Val) -> Option<String> {
