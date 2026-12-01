@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::base::suggest::nearest;
 use crate::base::{DiagCode, Diagnostic, SourceMap, Span};
 use crate::check::resolve::{ModuleOrigin, ResolvedProgram, check_tag_declared};
 use crate::core::bigint::BigInt;
@@ -141,6 +142,40 @@ const TY_JSON_RESPONSE: &str = "__JsonResponse";
 const TY_IN_MEMORY_FILES: &str = "__InMemoryFiles";
 const TY_TABLE_ROW_PREFIX: &str = "__TableRow$";
 const TY_UNRESOLVED_LIST_ELEM: &str = "__UnresolvedElem";
+
+const TABLE_VERBS: &[&str] = &[
+    "where",
+    "select",
+    "drop",
+    "rename",
+    "derive",
+    "sort_by",
+    "sort_desc",
+    "distinct",
+    "dedupe_by",
+    "limit",
+    "group_by",
+    "summarize",
+    "suppress_small_groups",
+    "shuffle",
+    "suppress_small_cells",
+    "format_csv",
+    "window",
+    "fill_gaps",
+    "pivot_wider",
+    "pivot_longer",
+    "crosstab",
+    "union",
+    "redact",
+    "pseudonymize",
+    "join_one",
+    "join_many_to_one",
+    "join_many",
+    "left_join_one",
+    "left_join_many_to_one",
+    "semi_join",
+    "anti_join",
+];
 
 struct Checker<'a> {
     resolved: &'a ResolvedProgram,
@@ -4664,6 +4699,7 @@ impl<'a> Checker<'a> {
                         in_tt,
                         cur_lty.tags,
                         verb,
+                        callee.span,
                         args,
                         stage_span,
                         env,
@@ -5077,12 +5113,11 @@ impl<'a> Checker<'a> {
                                     _ => {}
                                 }
                             } else {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        DiagCode::TypeError,
-                                        format!("unknown column `.{}` in `{verb}`", m.name),
-                                    )
-                                    .with_span(m.span),
+                                self.unknown_column(
+                                    format!("unknown column `.{}` in `{verb}`", m.name),
+                                    &m.name,
+                                    &in_tt.cols,
+                                    m.span,
                                 );
                             }
                         } else {
@@ -5155,12 +5190,11 @@ impl<'a> Checker<'a> {
                                 y_col = Some(m.name.clone());
                             }
                         } else {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::TypeError,
-                                    format!("unknown column `.{}` in `{verb}`", m.name),
-                                )
-                                .with_span(m.span),
+                            self.unknown_column(
+                                format!("unknown column `.{}` in `{verb}`", m.name),
+                                &m.name,
+                                &in_tt.cols,
+                                m.span,
                             );
                         }
                     }
@@ -5209,6 +5243,14 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn unknown_column(&mut self, message: String, name: &str, cols: &[ColSpec], span: Span) {
+        let mut diag = Diagnostic::error(DiagCode::TypeError, message).with_span(span);
+        if let Some(best) = nearest(name, cols.iter().map(|c| c.name.as_str())) {
+            diag = diag.with_hint(format!("did you mean `.{best}`?"));
+        }
+        self.diags.push(diag);
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "relational verb checker updates structural TableTy and privacy metadata"
@@ -5219,6 +5261,7 @@ impl<'a> Checker<'a> {
         in_tt: TableTy,
         outer_tags: TagSet,
         verb: &str,
+        verb_span: Span,
         args: &[CallArg],
         span: Span,
         env: &HashMap<Ident, VarBinding>,
@@ -5274,12 +5317,11 @@ impl<'a> Checker<'a> {
                                     keep_cols.push(m.name.clone());
                                     out_cols.push(cs.clone());
                                 } else {
-                                    self.diags.push(
-                                        Diagnostic::error(
-                                            DiagCode::TypeError,
-                                            format!("unknown column `.{}` in `select`", m.name),
-                                        )
-                                        .with_span(m.span),
+                                    self.unknown_column(
+                                        format!("unknown column `.{}` in `select`", m.name),
+                                        &m.name,
+                                        &in_tt.cols,
+                                        m.span,
                                     );
                                 }
                             } else {
@@ -5301,12 +5343,11 @@ impl<'a> Checker<'a> {
                                     renamed.name = name.name.clone();
                                     out_cols.push(renamed);
                                 } else {
-                                    self.diags.push(
-                                        Diagnostic::error(
-                                            DiagCode::TypeError,
-                                            format!("unknown column `.{}` in `select`", m.name),
-                                        )
-                                        .with_span(m.span),
+                                    self.unknown_column(
+                                        format!("unknown column `.{}` in `select`", m.name),
+                                        &m.name,
+                                        &in_tt.cols,
+                                        m.span,
                                     );
                                 }
                             } else {
@@ -5354,12 +5395,11 @@ impl<'a> Checker<'a> {
                         && let ExprKind::DotField(m) = &e.kind
                     {
                         if in_tt.find_col(&m.name).is_none() {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::TypeError,
-                                    format!("unknown column `.{}` in `drop`", m.name),
-                                )
-                                .with_span(m.span),
+                            self.unknown_column(
+                                format!("unknown column `.{}` in `drop`", m.name),
+                                &m.name,
+                                &in_tt.cols,
+                                m.span,
                             );
                         }
                         drop_cols.push(m.name.clone());
@@ -5395,12 +5435,11 @@ impl<'a> Checker<'a> {
                             c.name = name.name.clone();
                             pairs.push((m.name.clone(), name.name.clone()));
                         } else {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::TypeError,
-                                    format!("unknown column `.{}` in `rename`", m.name),
-                                )
-                                .with_span(m.span),
+                            self.unknown_column(
+                                format!("unknown column `.{}` in `rename`", m.name),
+                                &m.name,
+                                &out_tt.cols,
+                                m.span,
                             );
                         }
                     } else {
@@ -5610,12 +5649,11 @@ impl<'a> Checker<'a> {
                                 key_tags = key_tags.union(&c.tags);
                                 cols.push(m.name.clone());
                             } else {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        DiagCode::TypeError,
-                                        format!("unknown column `.{}` in `distinct`", m.name),
-                                    )
-                                    .with_span(m.span),
+                                self.unknown_column(
+                                    format!("unknown column `.{}` in `distinct`", m.name),
+                                    &m.name,
+                                    &in_tt.cols,
+                                    m.span,
                                 );
                             }
                         }
@@ -5676,12 +5714,11 @@ impl<'a> Checker<'a> {
                             key_tags = key_tags.union(&c.tags);
                             keys.push(m.name.clone());
                         } else {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::TypeError,
-                                    format!("unknown grouping column `.{}`", m.name),
-                                )
-                                .with_span(m.span),
+                            self.unknown_column(
+                                format!("unknown grouping column `.{}`", m.name),
+                                &m.name,
+                                &in_tt.cols,
+                                m.span,
                             );
                         }
                     }
@@ -5802,12 +5839,11 @@ impl<'a> Checker<'a> {
                     c.tags = TagSet::empty();
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("unknown column `.{col_name}` in `redact`"),
-                        )
-                        .with_span(span),
+                    self.unknown_column(
+                        format!("unknown column `.{col_name}` in `redact`"),
+                        &col_name,
+                        &out_tt.cols,
+                        span,
                     );
                 }
                 (
@@ -6001,12 +6037,11 @@ impl<'a> Checker<'a> {
                     }
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("unknown column `.{col_name}` in `pseudonymize`"),
-                        )
-                        .with_span(span),
+                    self.unknown_column(
+                        format!("unknown column `.{col_name}` in `pseudonymize`"),
+                        &col_name,
+                        &out_tt.cols,
+                        span,
                     );
                 }
                 (
@@ -6045,7 +6080,7 @@ impl<'a> Checker<'a> {
                     DiagCode::TypeError,
                     format!("unknown table pipeline verb `{verb}`"),
                 )
-                .with_span(span);
+                .with_span(verb_span);
                 match verb {
                     "count" => {
                         diag = diag.with_hint(
@@ -6077,7 +6112,26 @@ impl<'a> Checker<'a> {
                             "`.{verb}(.col)` is a `Table` method, not a `|>` pipeline verb; call `tbl.{verb}(.col)` or use `|> summarize(...)` instead"
                         ));
                     }
-                    _ => {}
+                    "filter" => {
+                        diag = diag.with_hint("did you mean `where`?");
+                    }
+                    "mutate" => {
+                        diag = diag.with_hint("did you mean `derive`?");
+                    }
+                    "sort" | "order_by" | "arrange" => {
+                        diag = diag.with_hint("did you mean `sort_by` or `sort_desc`?");
+                    }
+                    "head" | "take" => {
+                        diag = diag.with_hint("did you mean `limit`?");
+                    }
+                    "agg" | "aggregate" => {
+                        diag = diag.with_hint("did you mean `summarize`?");
+                    }
+                    _ => {
+                        if let Some(best) = nearest(verb, TABLE_VERBS.iter().copied()) {
+                            diag = diag.with_hint(format!("did you mean `{best}`?"));
+                        }
+                    }
                 }
                 self.diags.push(diag);
                 (
@@ -6112,12 +6166,11 @@ impl<'a> Checker<'a> {
             }
         };
         let Some(src_col) = in_tt.find_col(&source) else {
-            self.diags.push(
-                Diagnostic::error(
-                    DiagCode::TypeError,
-                    format!("unknown column `.{source}` in `bucket`"),
-                )
-                .with_span(span),
+            self.unknown_column(
+                format!("unknown column `.{source}` in `bucket`"),
+                &source,
+                &in_tt.cols,
+                span,
             );
             return None;
         };
@@ -6250,12 +6303,11 @@ impl<'a> Checker<'a> {
             }
         };
         let Some(src_col) = in_tt.find_col(&source) else {
-            self.diags.push(
-                Diagnostic::error(
-                    DiagCode::TypeError,
-                    format!("unknown column `.{source}` in `coarsen`"),
-                )
-                .with_span(span),
+            self.unknown_column(
+                format!("unknown column `.{source}` in `coarsen`"),
+                &source,
+                &in_tt.cols,
+                span,
             );
             return None;
         };
@@ -6444,12 +6496,11 @@ impl<'a> Checker<'a> {
                 if in_tt.find_col(&m.name).is_some() {
                     Some((m.name.clone(), default_dir))
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("unknown {entry_label} column `.{}` in {ctx_name}", m.name),
-                        )
-                        .with_span(m.span),
+                    self.unknown_column(
+                        format!("unknown {entry_label} column `.{}` in {ctx_name}", m.name),
+                        &m.name,
+                        &in_tt.cols,
+                        m.span,
                     );
                     None
                 }
@@ -6491,12 +6542,11 @@ impl<'a> Checker<'a> {
                 if in_tt.find_col(&m.name).is_some() {
                     Some((m.name.clone(), dir))
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("unknown {entry_label} column `.{}` in {ctx_name}", m.name),
-                        )
-                        .with_span(m.span),
+                    self.unknown_column(
+                        format!("unknown {entry_label} column `.{}` in {ctx_name}", m.name),
+                        &m.name,
+                        &in_tt.cols,
+                        m.span,
                     );
                     None
                 }
@@ -6566,12 +6616,11 @@ impl<'a> Checker<'a> {
                         }
                     } else {
                         saw_pos_err = true;
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                format!("unknown key column `.{}` in `dedupe_by`", m.name),
-                            )
-                            .with_span(m.span),
+                        self.unknown_column(
+                            format!("unknown key column `.{}` in `dedupe_by`", m.name),
+                            &m.name,
+                            &in_tt.cols,
+                            m.span,
                         );
                     }
                 }
@@ -7377,15 +7426,14 @@ impl<'a> Checker<'a> {
                                 for it in items {
                                     if let ExprKind::DotField(m) = &it.kind {
                                         if in_tt.find_col(&m.name).is_none() {
-                                            self.diags.push(
-                                                Diagnostic::error(
-                                                    DiagCode::TypeError,
-                                                    format!(
-                                                        "unknown column `.{}` in `suppress_small_cells(by: ...)`",
-                                                        m.name
-                                                    ),
-                                                )
-                                                .with_span(m.span),
+                                            self.unknown_column(
+                                                format!(
+                                                    "unknown column `.{}` in `suppress_small_cells(by: ...)`",
+                                                    m.name
+                                                ),
+                                                &m.name,
+                                                &in_tt.cols,
+                                                m.span,
                                             );
                                         } else if !by_cols.contains(&m.name) {
                                             by_cols.push(m.name.clone());
@@ -7439,15 +7487,14 @@ impl<'a> Checker<'a> {
                     "distinct_by" => {
                         if let ExprKind::DotField(m) = &value.kind {
                             if in_tt.find_col(&m.name).is_none() {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        DiagCode::TypeError,
-                                        format!(
-                                            "unknown column `.{}` in `suppress_small_cells(distinct_by: ...)`",
-                                            m.name
-                                        ),
-                                    )
-                                    .with_span(m.span),
+                                self.unknown_column(
+                                    format!(
+                                        "unknown column `.{}` in `suppress_small_cells(distinct_by: ...)`",
+                                        m.name
+                                    ),
+                                    &m.name,
+                                    &in_tt.cols,
+                                    m.span,
                                 );
                             }
                             distinct_by = Some(m.name.clone());
@@ -8291,12 +8338,11 @@ impl<'a> Checker<'a> {
         let mut val_tags = TagSet::empty();
         for cname in &melt_cols {
             let Some(cs) = in_tt.find_col(cname) else {
-                self.diags.push(
-                    Diagnostic::error(
-                        DiagCode::TypeError,
-                        format!("unknown column `.{cname}` in `pivot_longer`"),
-                    )
-                    .with_span(span),
+                self.unknown_column(
+                    format!("unknown column `.{cname}` in `pivot_longer`"),
+                    cname,
+                    &in_tt.cols,
+                    span,
                 );
                 continue;
             };
@@ -8540,19 +8586,17 @@ impl<'a> Checker<'a> {
                     }
                     key_tags = key_tags.union(&lc.tags).union(&rc.tags);
                 }
-                (None, _) => self.diags.push(
-                    Diagnostic::error(
-                        DiagCode::TypeError,
-                        format!("unknown left join key `.{lk}`"),
-                    )
-                    .with_span(span),
+                (None, _) => self.unknown_column(
+                    format!("unknown left join key `.{lk}`"),
+                    lk,
+                    &left_tt.cols,
+                    span,
                 ),
-                (_, None) => self.diags.push(
-                    Diagnostic::error(
-                        DiagCode::TypeError,
-                        format!("unknown right join key `.{rk}`"),
-                    )
-                    .with_span(span),
+                (_, None) => self.unknown_column(
+                    format!("unknown right join key `.{rk}`"),
+                    rk,
+                    &right_tt.cols,
+                    span,
                 ),
             }
         }
@@ -8580,16 +8624,36 @@ impl<'a> Checker<'a> {
                 if !collisions.is_empty() && suffixes.is_none() {
                     let mut names: Vec<String> = collisions.into_iter().collect();
                     names.sort();
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!(
-                                "overlapping non-key join column(s): {}; pass `suffixes: (\"_left\", \"_right\")` or `select`/`drop` first",
-                                names.join(", ")
-                            ),
-                        )
-                        .with_span(span),
-                    );
+                    if let Some((key, _)) = key_pairs
+                        .iter()
+                        .find(|(lk, rk)| lk == rk && names.contains(lk))
+                    {
+                        names.retain(|n| n != key);
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "join key `.{key}` is on both sides: `left.{key} == right.{key}` keeps both `{key}` columns, which collide"
+                                ),
+                            )
+                            .with_span(span)
+                            .with_hint(format!(
+                                "write `on: .{key}` to keep one `{key}` column, or pass `suffixes: (\"_left\", \"_right\")` to keep both"
+                            )),
+                        );
+                    }
+                    if !names.is_empty() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "overlapping non-key join column(s): {}; pass `suffixes: (\"_left\", \"_right\")` or `select`/`drop` first",
+                                    names.join(", ")
+                                ),
+                            )
+                            .with_span(span),
+                        );
+                    }
                     left_tt.cols.clone()
                 } else {
                     let mut cols = Vec::new();
@@ -12765,6 +12829,7 @@ impl<'a> Checker<'a> {
                     tt.clone(),
                     rlty.tags,
                     verb,
+                    member.span,
                     args,
                     span,
                     env,
@@ -15072,12 +15137,11 @@ impl<'a> Checker<'a> {
                         c.tags.clone(),
                     )
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("unknown column `.{}` in row expression", m.name),
-                        )
-                        .with_span(m.span),
+                    self.unknown_column(
+                        format!("unknown column `.{}` in row expression", m.name),
+                        &m.name,
+                        cols,
+                        m.span,
                     );
                     (ExecRowExpr::Lit(Literal::Unit), Ty::Unit, TagSet::empty())
                 }

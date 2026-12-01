@@ -420,3 +420,170 @@ fn print_table_rejects_a_tuple_argument() -> TestResult {
     assert_eq!(errors[0].0, "(a, b)");
     Ok(())
 }
+
+fn sales_module(body: &str) -> String {
+    format!(
+        "module Sales\n\n\
+         schema Sale\n  region: Text\n  amount: Int\n  email: Text [pii]\nend\n\n\
+         schema Rate\n  region: Text\n  pct: Int\nend\n\n\
+         fn pick(sales: Table(Sale), rates: Table(Rate))\n  {body}\nend\n"
+    )
+}
+
+fn checker_errors(src: &str) -> TestResult<Vec<(String, String, String)>> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("suggest.dana", src.to_string());
+    let module = parse_module(fid, src).map_err(|d| format!("parse error: {d:?}"))?;
+    let Err(diags) = check_module(fid, module, None, &sm) else {
+        return Err("expected a checker error, but checking succeeded".into());
+    };
+    let mut found = Vec::new();
+    for d in &diags {
+        let span = d.primary().ok_or("checker error without a span")?.span;
+        let spanned = src
+            .get(span.start as usize..span.end as usize)
+            .ok_or("span outside the source")?;
+        found.push((
+            d.message().to_string(),
+            spanned.to_string(),
+            d.hints().join("\n"),
+        ));
+    }
+    Ok(found)
+}
+
+#[test]
+fn unknown_column_suggests_the_nearest_column_name() -> TestResult {
+    for (body, hint) in [
+        ("sales |> where(.amout > 5)", "did you mean `.amount`?"),
+        ("sales |> select(.amuont)", "did you mean `.amount`?"),
+        ("sales |> sort_by(.amout)", "did you mean `.amount`?"),
+        (
+            "sales |> group_by(.regon) |> summarize(n: count())",
+            "did you mean `.region`?",
+        ),
+        (
+            "sales |> join_many_to_one(rates, on: .regon)",
+            "did you mean `.region`?",
+        ),
+        ("sales |> where(.zzz > 5)", ""),
+    ] {
+        let errors = checker_errors(&sales_module(body))?;
+        let first = errors.first().ok_or("no checker error")?;
+        assert_eq!(first.2, hint, "{body}: {errors:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_verb_points_at_the_verb_and_suggests_a_dana_verb() -> TestResult {
+    for (verb, hint) in [
+        ("sumarize", "did you mean `summarize`?"),
+        ("filter", "did you mean `where`?"),
+        ("mutate", "did you mean `derive`?"),
+        ("order_by", "did you mean `sort_by` or `sort_desc`?"),
+        ("arrange", "did you mean `sort_by` or `sort_desc`?"),
+        ("sort", "did you mean `sort_by` or `sort_desc`?"),
+        ("head", "did you mean `limit`?"),
+        ("take", "did you mean `limit`?"),
+        ("agg", "did you mean `summarize`?"),
+        ("aggregate", "did you mean `summarize`?"),
+        ("frobnicate", ""),
+    ] {
+        let errors = checker_errors(&sales_module(&format!("sales |> {verb}(.amount > 1)")))?;
+        assert_eq!(errors.len(), 1, "{verb}: {errors:?}");
+        assert_eq!(
+            errors[0],
+            (
+                format!("unknown table pipeline verb `{verb}`"),
+                verb.to_string(),
+                hint.to_string()
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn single_quoted_text_gets_the_double_quote_hint() -> TestResult {
+    let src = sales_module("sales |> where(.region == 'East')");
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("quote.dana", src.clone());
+    let Err(diag) = parse_module(fid, &src) else {
+        return Err("a single-quoted string parsed".into());
+    };
+    assert_eq!(diag.code(), DiagCode::LexError);
+    assert_eq!(diag.message(), "unexpected character `'`");
+    assert_eq!(diag.hints(), ["text literals use double quotes"]);
+    Ok(())
+}
+
+#[test]
+fn join_on_a_key_named_alike_on_both_sides_names_the_key_and_the_fix() -> TestResult {
+    let join_module = |right_col: &str, join: &str| {
+        format!(
+            "module JoinMsg\n\n\
+             schema A\n  id: Int\n  v: Text\nend\n\n\
+             schema B\n  id: Int\n  {right_col}: Text\nend\n\n\
+             fn pair(a: Table(A), b: Table(B))\n  a |> {join}\nend\n"
+        )
+    };
+    let key_message = "join key `.id` is on both sides: `left.id == right.id` keeps both `id` columns, which collide";
+    let key_hint = "write `on: .id` to keep one `id` column, or pass `suffixes: (\"_left\", \"_right\")` to keep both";
+
+    let errors = checker_errors(&join_module("y", "join_many(b, on: left.id == right.id)"))?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, key_message);
+    assert_eq!(errors[0].2, key_hint);
+
+    let errors = checker_errors(&join_module("v", "join_many(b, on: left.id == right.id)"))?;
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[0].0, key_message);
+    assert!(
+        errors[1]
+            .0
+            .starts_with("overlapping non-key join column(s): v;"),
+        "{errors:?}"
+    );
+
+    for fix in [
+        "join_many(b, on: .id)",
+        "join_many(b, on: left.id == right.id, suffixes: (\"_left\", \"_right\"))",
+    ] {
+        let src = join_module("y", fix);
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("join_fix.dana", src.clone());
+        let module = parse_module(fid, &src).map_err(|d| format!("parse error: {d:?}"))?;
+        check_module(fid, module, None, &sm).map_err(|ds| format!("{fix}: {ds:?}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn suggestion_for_a_tagged_column_names_the_column_and_no_cell_value() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("dana_wave4_suggest_{}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("people.csv"),
+        "region,email\nEast,ada@example.com\nWest,bob@example.com\n",
+    )?;
+    let shown = dana(&dir, &["q", "people.csv", "|> limit(1)"])?;
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("[REDACTED:pii]"),
+        "{shown:?}"
+    );
+    let out = dana(&dir, &["q", "people.csv", "|> where(.emial == \"x\")"])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.contains("= hint: did you mean `.email`?"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("example.com"), "{stderr}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
