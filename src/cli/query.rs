@@ -13,15 +13,14 @@ use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
-use crate::lower::lower_program;
 use crate::oracle::cli::parse_comma_tags;
 use crate::oracle::value::{
     TableRow, TableVal, Val, redact_tags, render_decimal, render_public_val,
 };
-use crate::repl::{format_repl_value, render_table_ty_as_schema};
+use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{format_module, parse_module};
-use crate::vm::{VmConfig, eval_exec_entry_vm};
+use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryOutputFormat {
@@ -340,78 +339,20 @@ fn eval_pipeline_on_source(
     ),
     String,
 > {
-    let tt = TableTy {
-        cols: loaded.table.cols.clone(),
-        ..TableTy::default()
-    };
-    let schema_src = render_table_ty_as_schema(&loaded.schema_name, &tt);
-    let trimmed = pipeline.trim();
-    let body_expr = if trimmed.is_empty() {
-        "rows".to_string()
-    } else if trimmed.starts_with("|>") {
-        format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        trimmed.to_string()
-    } else {
-        format!("rows |> {trimmed}")
-    };
-
-    let mut module_src = String::new();
-    module_src.push_str("module DanaQuery\nuse Stats\n\n");
-    let mut custom_tags = Vec::new();
-    for c in &tt.cols {
-        for t in c.tags.elems() {
-            if !crate::core::syntax::BUILT_IN_TAGS.contains(&t.as_str()) && !custom_tags.contains(t)
-            {
-                custom_tags.push(t.clone());
-            }
-        }
-    }
-    for t in &custom_tags {
-        let _ = writeln!(module_src, "tag {t}");
-    }
-    module_src.push_str(&schema_src);
-    module_src.push('\n');
-    let _ = writeln!(
-        module_src,
-        "fn __query_entry(rows: Table({}))\n  {body_expr}\nend",
-        loaded.schema_name
-    );
-
-    let mut sm = crate::base::SourceMap::new();
-    let fid = sm.add_file("<dana-q>".to_string(), module_src.clone());
-    let parsed =
-        parse_module(fid, &module_src).map_err(|d| crate::base::render_diagnostic(&d, &sm))?;
-    let resolved =
-        crate::check::resolve_module_in_dir(fid, parsed, Some(base_dir), policy.cloned(), &mut sm)
-            .map_err(|diags| {
-                diags
-                    .iter()
-                    .map(|d| crate::base::render_diagnostic(d, &sm))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })?;
-    let checked =
-        crate::check::check_resolved_with_lock(&resolved, &sm, None).map_err(|diags| {
-            diags
-                .iter()
-                .map(|d| crate::base::render_diagnostic(d, &sm))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-    let lowered = lower_program(checked).map_err(|d| crate::base::render_diagnostic(&d, &sm))?;
-    let prebound = vec![("rows".to_string(), Val::Table(loaded.table.clone()))];
+    let sources = [InstantSource::rows(loaded)];
+    let lowered = compile_instant(
+        &sources,
+        pipeline,
+        0..pipeline.len(),
+        base_dir,
+        policy,
+        None,
+    )?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
         ..RunConfig::default()
     };
-    match eval_exec_entry_vm(
-        &lowered.exec,
-        "__query_entry",
-        &prebound,
-        &run_cfg,
-        &VmConfig::default(),
-    ) {
+    match eval_instant(&lowered, &sources, &run_cfg) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
             Ok((*val, *ret_lty, lowered.exec.struct_layouts))
         }

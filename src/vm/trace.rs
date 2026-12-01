@@ -3,22 +3,18 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::base::{SourceMap, render_diagnostic};
-use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
-use crate::core::syntax::{BUILT_IN_TAGS, LTy, Policy, TableTy, TagSet, Ty};
+use crate::core::syntax::{LTy, Policy, TableTy, TagSet, Ty};
 use crate::formats::crypto::{sha256, to_hex_lower};
 use crate::formats::glob::LoadedSource;
 use crate::formats::json::{JsonValue, to_json_compact};
-use crate::lower::lower_program;
 use crate::oracle::value::{TableVal, Val, render_decimal, render_public_val};
-use crate::repl::render_table_ty_as_schema;
 use crate::runtime::{EvalProgramResult, RunConfig};
-use crate::syntax::parse_module;
-use crate::vm::{VmConfig, eval_exec_entry_vm};
+use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
 #[derive(Clone, Debug)]
 pub struct StageTrace {
@@ -100,11 +96,19 @@ impl StageCache {
     }
 }
 
-/// Split a Dana pipeline string into top-level `|>` stage expressions, respecting nested
-/// parentheses, brackets, braces, and string literals.
+/// Split a Dana pipeline string into the byte ranges of its top-level `|>` stage expressions,
+/// respecting nested parentheses, brackets, braces, and string literals.
 #[must_use]
-pub fn split_pipeline_stages(pipeline: &str) -> Vec<String> {
+pub fn split_pipeline_stages(pipeline: &str) -> Vec<Range<usize>> {
     let mut stages = Vec::new();
+    let mut push_stage = |from: usize, to: usize| {
+        let seg = &pipeline[from..to];
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() && trimmed != "rows" {
+            let start = from + seg.len() - seg.trim_start().len();
+            stages.push(start..start + trimmed.len());
+        }
+    };
     let bytes = pipeline.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -136,10 +140,7 @@ pub fn split_pipeline_stages(pipeline: &str) -> Vec<String> {
             b'{' => brace += 1,
             b'}' => brace -= 1,
             b'|' if paren == 0 && brack == 0 && brace == 0 && bytes.get(i + 1) == Some(&b'>') => {
-                let seg = pipeline[start..i].trim();
-                if !seg.is_empty() && seg != "rows" {
-                    stages.push(seg.to_string());
-                }
+                push_stage(start, i);
                 i += 2;
                 start = i;
                 continue;
@@ -148,10 +149,7 @@ pub fn split_pipeline_stages(pipeline: &str) -> Vec<String> {
         }
         i += 1;
     }
-    let tail = pipeline[start..].trim();
-    if !tail.is_empty() && tail != "rows" {
-        stages.push(tail.to_string());
-    }
+    push_stage(start, pipeline.len());
     stages
 }
 
@@ -169,7 +167,7 @@ pub fn trace_pipeline_with_cache(
     opts: &TraceOpts,
 ) -> Result<TraceReport, String> {
     let total_start = Instant::now();
-    let stage_exprs = split_pipeline_stages(pipeline);
+    let stage_ranges = split_pipeline_stages(pipeline);
     let source_fp = fingerprint_source(loaded);
 
     let init_tt = TableTy {
@@ -209,8 +207,9 @@ pub fn trace_pipeline_with_cache(
     let mut why_dropped = Vec::new();
     let mut null_blame = Vec::new();
 
-    for (idx, expr_src) in stage_exprs.iter().enumerate() {
+    for (idx, stage) in stage_ranges.iter().enumerate() {
         let stage_num = idx + 1;
+        let expr_src = &pipeline[stage.start..stage.end];
         let prev_table = Arc::clone(&cur_table);
         let prev_rows = prev_table.rows.len();
         let next_hash = to_hex_lower(&sha256(
@@ -218,39 +217,45 @@ pub fn trace_pipeline_with_cache(
         ));
 
         let stage_start = Instant::now();
-        let (next_table, next_lty, privacy_state, cache_hit) = if let Some(hit) =
-            cache.entries.get(&next_hash)
-        {
-            (
-                Arc::clone(&hit.table),
-                hit.lty.clone(),
-                hit.privacy_state.clone(),
-                true,
-            )
-        } else {
-            let (tv, lty) =
-                eval_single_stage(&prev_table, &cur_lty, expr_src, stage_num, base_dir, policy)?;
-            let priv_state = match &lty.ty {
-                Ty::Table(tt) => describe_table_privacy(tt),
-                _ => {
-                    if lty.tags.is_empty() {
-                        "public".to_string()
-                    } else {
-                        format!("tags:[{}]", lty.tags.elems().join(","))
+        let (next_table, next_lty, privacy_state, cache_hit) =
+            if let Some(hit) = cache.entries.get(&next_hash) {
+                (
+                    Arc::clone(&hit.table),
+                    hit.lty.clone(),
+                    hit.privacy_state.clone(),
+                    true,
+                )
+            } else {
+                let (tv, lty) = eval_single_stage(
+                    &prev_table,
+                    &cur_lty,
+                    pipeline,
+                    stage,
+                    stage_num,
+                    base_dir,
+                    policy,
+                )?;
+                let priv_state = match &lty.ty {
+                    Ty::Table(tt) => describe_table_privacy(tt),
+                    _ => {
+                        if lty.tags.is_empty() {
+                            "public".to_string()
+                        } else {
+                            format!("tags:[{}]", lty.tags.elems().join(","))
+                        }
                     }
-                }
+                };
+                let arc_tv = Arc::new(tv);
+                cache.entries.insert(
+                    next_hash.clone(),
+                    CachedStage {
+                        table: Arc::clone(&arc_tv),
+                        lty: lty.clone(),
+                        privacy_state: priv_state.clone(),
+                    },
+                );
+                (arc_tv, lty, priv_state, false)
             };
-            let arc_tv = Arc::new(tv);
-            cache.entries.insert(
-                next_hash.clone(),
-                CachedStage {
-                    table: Arc::clone(&arc_tv),
-                    lty: lty.clone(),
-                    privacy_state: priv_state.clone(),
-                },
-            );
-            (arc_tv, lty, priv_state, false)
-        };
         let elapsed_us = u64::try_from(stage_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         let rows_out = next_table.rows.len();
 
@@ -270,7 +275,7 @@ pub fn trace_pipeline_with_cache(
                 };
                 why_dropped.push(DropReason {
                     stage: stage_num,
-                    operator: expr_src.clone(),
+                    operator: expr_src.to_string(),
                     matched_before: before,
                     matched_after: after,
                     detail: format!(
@@ -289,7 +294,7 @@ pub fn trace_pipeline_with_cache(
                 if an > bn {
                     null_blame.push(NullBlame {
                         stage: stage_num,
-                        operator: expr_src.clone(),
+                        operator: expr_src.to_string(),
                         column: blame_col.clone(),
                         nulls_before: bn,
                         nulls_after: an,
@@ -301,7 +306,7 @@ pub fn trace_pipeline_with_cache(
 
         stages.push(StageTrace {
             stage: stage_num,
-            operator: expr_src.clone(),
+            operator: expr_src.to_string(),
             rows_in: prev_rows,
             rows_out,
             delta_rows: rows_out as isize - prev_rows as isize,
@@ -351,12 +356,13 @@ fn fingerprint_source(loaded: &LoadedSource) -> String {
 fn eval_single_stage(
     prev_tv: &TableVal,
     prev_lty: &LTy,
-    stage_expr: &str,
+    pipeline: &str,
+    stage: &Range<usize>,
     stage_num: usize,
     base_dir: &Path,
     policy: Option<&Policy>,
 ) -> Result<(TableVal, LTy), String> {
-    let tt = match &prev_lty.ty {
+    let ty = match &prev_lty.ty {
         Ty::Table(tt) => tt.clone(),
         _ => TableTy {
             cols: prev_tv.cols.clone(),
@@ -364,65 +370,26 @@ fn eval_single_stage(
         },
     };
     let schema_name = format!("TraceStage_{stage_num}");
-    let schema_src = render_table_ty_as_schema(&schema_name, &tt);
-
-    let mut module_src = String::new();
-    module_src.push_str("module DanaTrace\nuse Stats\n\n");
-    let mut custom_tags = Vec::new();
-    for t in tt.row_tags.elems() {
-        if !BUILT_IN_TAGS.contains(&t.as_str()) && !custom_tags.contains(t) {
-            custom_tags.push(t.clone());
-        }
-    }
-    for c in &tt.cols {
-        for t in c.tags.elems() {
-            if !BUILT_IN_TAGS.contains(&t.as_str()) && !custom_tags.contains(t) {
-                custom_tags.push(t.clone());
-            }
-        }
-    }
-    for t in &custom_tags {
-        let _ = writeln!(module_src, "tag {t}");
-    }
-    module_src.push_str(&schema_src);
-    module_src.push('\n');
-    let _ = writeln!(
-        module_src,
-        "fn __trace_stage(rows: Table({schema_name}))\n  rows |> {stage_expr}\nend"
-    );
-
-    let mut sm = SourceMap::new();
-    let fid = sm.add_file(format!("<trace-stage-{stage_num}>"), module_src.clone());
-    let parsed = parse_module(fid, &module_src).map_err(|d| render_diagnostic(&d, &sm))?;
-    let resolved = resolve_module_in_dir(fid, parsed, Some(base_dir), policy.cloned(), &mut sm)
-        .map_err(|ds| {
-            ds.iter()
-                .map(|d| render_diagnostic(d, &sm))
-                .collect::<String>()
-        })?;
-    let checked = check_resolved_with_lock(&resolved, &sm, None).map_err(|ds| {
-        ds.iter()
-            .map(|d| render_diagnostic(d, &sm))
-            .collect::<String>()
-    })?;
-    let lowered = lower_program(checked).map_err(|d| render_diagnostic(&d, &sm))?;
-    let prebound = vec![("rows".to_string(), Val::Table(prev_tv.clone()))];
+    let sources = [InstantSource {
+        name: "rows",
+        schema_name: &schema_name,
+        ty,
+        table: prev_tv,
+    }];
+    let lowered = compile_instant(&sources, pipeline, stage.clone(), base_dir, policy, None)?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
         dry_run: true,
         ..RunConfig::default()
     };
-    match eval_exec_entry_vm(
-        &lowered.exec,
-        "__trace_stage",
-        &prebound,
-        &run_cfg,
-        &VmConfig::default(),
-    ) {
+    match eval_instant(&lowered, &sources, &run_cfg) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
-            let tv = val
-                .to_table_val()
-                .ok_or_else(|| format!("stage `{stage_expr}` did not evaluate to a Table"))?;
+            let tv = val.to_table_val().ok_or_else(|| {
+                format!(
+                    "stage `{}` did not evaluate to a Table",
+                    &pipeline[stage.start..stage.end]
+                )
+            })?;
             Ok((tv, *ret_lty))
         }
         EvalProgramResult::Stopped { bug, .. } => Err(format!(

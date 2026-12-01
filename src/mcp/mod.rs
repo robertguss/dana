@@ -6,29 +6,28 @@
 //! filter/sort/group side-channels leak to AI agents.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::base::{SourceMap, render_diagnostic};
-use crate::check::{check_resolved_with_lock, resolve_module_in_dir, resolve_path};
+use crate::check::{check_resolved_with_lock, resolve_path};
 use crate::cli::query::{generate_graduated_query_script, redact_table_for_output};
-use crate::core::syntax::{BUILT_IN_TAGS, LTy, Policy, TableTy, TagSet, Ty};
+use crate::core::syntax::{LTy, Policy, TagSet, Ty};
 use crate::db::SqlDialect;
 use crate::db::schema_lock::SchemaLockFile;
 use crate::formats::glob::{
     InstantLoadOpts, LoadedSource, load_instant_source, split_db_table_spec,
 };
 use crate::formats::json::{JsonValue, parse_json, to_json_compact};
-use crate::lower::lower_program;
+use crate::lower::{LoweredProgram, lower_program};
 use crate::oracle::value::{TableVal, Val, redact_tags, render_decimal, render_public_val};
 use crate::plan::explain_exec_plan_with_pushdown_scoped;
-use crate::repl::{format_lty_human, format_repl_value, render_table_ty_as_schema};
+use crate::repl::{format_lty_human, format_repl_value};
 use crate::runtime::{EvalProgramResult, RunConfig, RunResult};
 use crate::stats::profile::{format_scalar_ty_name, profile_table, render_profile_terminal};
-use crate::syntax::parse_module;
-use crate::vm::{VmConfig, eval_exec_entry_vm, run_exec_program_vm};
+use crate::vm::instant::{INSTANT_ENTRY, InstantSource, compile_instant, eval_instant};
+use crate::vm::{VmConfig, run_exec_program_vm};
 
 const MAX_PAGE_LIMIT: usize = 100;
 const DEFAULT_PAGE_LIMIT: usize = 25;
@@ -552,25 +551,11 @@ impl McpServer {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
         let loaded = self.load_confined(spec)?;
-        let (module_src, _) = build_query_module(&loaded, pipeline);
-        let mut sm = SourceMap::new();
-        let fid = sm.add_file("<dana-mcp-explain>".to_string(), module_src.clone());
-        let parsed = parse_module(fid, &module_src).map_err(|d| render_diagnostic(&d, &sm))?;
-        let resolved = resolve_module_in_dir(
-            fid,
-            parsed,
-            Some(&self.cfg.work_dir),
-            self.cfg.policy.clone(),
-            &mut sm,
-        )
-        .map_err(|diags| join_diags(&diags, &sm))?;
-        let checked = check_resolved_with_lock(&resolved, &sm, self.cfg.schema_lock.as_ref())
-            .map_err(|diags| join_diags(&diags, &sm))?;
-        let lowered = lower_program(checked).map_err(|d| render_diagnostic(&d, &sm))?;
+        let lowered = self.compile_pipeline(&[InstantSource::rows(&loaded)], pipeline)?;
         let entry = lowered
             .exec
-            .find_fun("__mcp_entry")
-            .ok_or_else(|| "internal error: missing __mcp_entry".to_string())?;
+            .find_fun(INSTANT_ENTRY)
+            .ok_or_else(|| format!("internal error: missing {INSTANT_ENTRY}"))?;
         let plan_text = match &entry.body {
             crate::runtime::ExecExpr::Rel(plan) => explain_exec_plan_with_pushdown_scoped(
                 plan,
@@ -659,39 +644,34 @@ impl McpServer {
         ]))
     }
 
+    fn compile_pipeline(
+        &self,
+        sources: &[InstantSource<'_>],
+        pipeline: &str,
+    ) -> Result<LoweredProgram, String> {
+        compile_instant(
+            sources,
+            pipeline,
+            0..pipeline.len(),
+            &self.cfg.work_dir,
+            self.cfg.policy.as_ref(),
+            self.cfg.schema_lock.as_ref(),
+        )
+    }
+
     fn eval_checked_pipeline(
         &self,
         loaded: &LoadedSource,
         pipeline: &str,
     ) -> Result<(Val, LTy, HashMap<String, crate::runtime::StructLayout>), String> {
-        let (module_src, _) = build_query_module(loaded, pipeline);
-        let mut sm = SourceMap::new();
-        let fid = sm.add_file("<dana-mcp>".to_string(), module_src.clone());
-        let parsed = parse_module(fid, &module_src).map_err(|d| render_diagnostic(&d, &sm))?;
-        let resolved = resolve_module_in_dir(
-            fid,
-            parsed,
-            Some(&self.cfg.work_dir),
-            self.cfg.policy.clone(),
-            &mut sm,
-        )
-        .map_err(|diags| join_diags(&diags, &sm))?;
-        let checked = check_resolved_with_lock(&resolved, &sm, self.cfg.schema_lock.as_ref())
-            .map_err(|diags| join_diags(&diags, &sm))?;
-        let lowered = lower_program(checked).map_err(|d| render_diagnostic(&d, &sm))?;
-        let prebound = vec![("rows".to_string(), Val::Table(loaded.table.clone()))];
+        let sources = [InstantSource::rows(loaded)];
+        let lowered = self.compile_pipeline(&sources, pipeline)?;
         let run_cfg = RunConfig {
             work_dir: Some(self.cfg.work_dir.clone()),
             dry_run: true,
             ..RunConfig::default()
         };
-        match eval_exec_entry_vm(
-            &lowered.exec,
-            "__mcp_entry",
-            &prebound,
-            &run_cfg,
-            &VmConfig::default(),
-        ) {
+        match eval_instant(&lowered, &sources, &run_cfg) {
             EvalProgramResult::Ok { val, ret_lty, .. } => {
                 Ok((*val, *ret_lty, lowered.exec.struct_layouts))
             }
@@ -705,46 +685,6 @@ impl McpServer {
             }
         }
     }
-}
-
-fn build_query_module(loaded: &LoadedSource, pipeline: &str) -> (String, String) {
-    let tt = TableTy {
-        cols: loaded.table.cols.clone(),
-        ..TableTy::default()
-    };
-    let schema_src = render_table_ty_as_schema(&loaded.schema_name, &tt);
-    let trimmed = pipeline.trim();
-    let body_expr = if trimmed.is_empty() {
-        "rows".to_string()
-    } else if trimmed.starts_with("|>") {
-        format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        trimmed.to_string()
-    } else {
-        format!("rows |> {trimmed}")
-    };
-
-    let mut module_src = String::new();
-    module_src.push_str("module DanaMcp\nuse Stats\n\n");
-    let mut custom_tags = Vec::new();
-    for c in &tt.cols {
-        for t in c.tags.elems() {
-            if !BUILT_IN_TAGS.contains(&t.as_str()) && !custom_tags.contains(t) {
-                custom_tags.push(t.clone());
-            }
-        }
-    }
-    for t in &custom_tags {
-        let _ = writeln!(module_src, "tag {t}");
-    }
-    module_src.push_str(&schema_src);
-    module_src.push('\n');
-    let _ = writeln!(
-        module_src,
-        "fn __mcp_entry(rows: Table({}))\n  {body_expr}\nend",
-        loaded.schema_name
-    );
-    (module_src, body_expr)
 }
 
 fn sanitize_err_msg(msg: &str) -> String {

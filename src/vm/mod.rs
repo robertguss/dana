@@ -17,6 +17,7 @@ pub mod batch;
 pub mod decimal;
 pub mod exec;
 pub mod expr;
+pub(crate) mod instant;
 pub mod key;
 pub mod ops;
 pub mod parallel;
