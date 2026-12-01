@@ -18,9 +18,8 @@ use crate::formats::glob::{
 };
 use crate::formats::infer::default_schema_name_from_path;
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{
-    TableVal, Val, redact_tags, render_decimal, render_public_val, unwrap_numeric_float,
-};
+use crate::oracle::value::{TableVal, Val, redact_tags, unwrap_numeric_float};
+use crate::repl::format_public_cell;
 use crate::stats::profile::{format_scalar_ty_name, profile_table, render_profile_terminal};
 use crate::syntax::{format_module, parse_module};
 
@@ -439,7 +438,7 @@ fn render_peek_snapshot(
             let key = row
                 .cells
                 .get(gci)
-                .map_or_else(|| "none".to_string(), format_cell_short);
+                .map_or_else(|| "none".to_string(), format_public_cell);
             *counts.entry(key).or_insert(0) += 1;
         }
         let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
@@ -459,7 +458,7 @@ fn render_peek_snapshot(
             tv.cols.iter().enumerate().any(|(ci, _)| {
                 !is_col_redacted(tv, ci, allowed_show)
                     && tv.rows[ri].cells.get(ci).is_some_and(|v| {
-                        format_cell_short(v).to_ascii_lowercase().contains(&needle)
+                        format_public_cell(v).to_ascii_lowercase().contains(&needle)
                     })
             })
         });
@@ -499,7 +498,7 @@ fn render_peek_snapshot(
                 tv.rows[ri]
                     .cells
                     .get(ci)
-                    .map_or_else(|| "none".to_string(), format_cell_short)
+                    .map_or_else(|| "none".to_string(), format_public_cell)
             };
             let trunc = truncate_cell(&cell, 28);
             widths[ci] = widths[ci].max(trunc.chars().count());
@@ -590,16 +589,6 @@ fn render_sparkline(tv: &TableVal, col_idx: usize) -> String {
         .collect()
 }
 
-fn format_cell_short(v: &Val) -> String {
-    match v {
-        Val::OptNone => "none".to_string(),
-        Val::OptSome(inner) => format_cell_short(inner),
-        Val::Decimal(d) => render_decimal(d),
-        Val::Text(s) => s.clone(),
-        other => render_public_val(other),
-    }
-}
-
 fn truncate_cell(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -617,8 +606,8 @@ fn cmp_vals(a: Option<&Val>, b: Option<&Val>) -> Ordering {
     if let (Some(x), Some(y)) = (a_num, b_num) {
         return x.total_cmp(&y);
     }
-    let sa = a.map_or_else(String::new, format_cell_short);
-    let sb = b.map_or_else(String::new, format_cell_short);
+    let sa = a.map_or_else(String::new, format_public_cell);
+    let sb = b.map_or_else(String::new, format_public_cell);
     sa.cmp(&sb)
 }
 

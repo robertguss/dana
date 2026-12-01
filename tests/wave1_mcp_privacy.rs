@@ -114,6 +114,34 @@ fn mcp_protocol_lifecycle_and_all_seven_tools() -> TestResult {
 }
 
 #[test]
+fn query_dana_returns_iso_dates_and_numeric_floats() -> TestResult {
+    let dir = temp_dir("cells");
+    fs::write(
+        dir.join("fl.csv"),
+        "id,p,d\n1,1.5e3,2025-01-02\n2,2.5e-1,2025-01-03\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+
+    let resp = call_tool(
+        &server,
+        1,
+        "query_dana",
+        "{\"source\":\"fl.csv\",\"pipeline\":\"limit(1)\"}",
+    );
+    assert!(
+        resp.contains(r#"\"rows\":[{\"id\":1,\"p\":1500.0,\"d\":\"2025-01-02\"}]"#),
+        "{resp}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn blind_adversarial_mcp_privacy_firewall_zero_leaks() -> TestResult {
     let dir = temp_dir("redteam");
     let secrets = [

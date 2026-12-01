@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 
 use crate::base::FileId;
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
+use crate::formats::csv::format_csv_table;
 use crate::formats::glob::{InstantLoadOpts, LoadedSource, SourceKind, load_instant_source};
 use crate::formats::infer::{InferFormat, default_schema_name_from_path};
-use crate::formats::json::{JsonValue, to_json_compact};
+use crate::formats::json::{
+    JsonValue, format_json_array_table, format_jsonl_table, to_json_compact,
+};
 use crate::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{
-    TableRow, TableVal, Val, redact_tags, render_decimal, render_public_val,
-};
+use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{format_module, parse_module};
@@ -401,39 +402,9 @@ fn format_query_output(
     let safe_tv = redact_table_for_output(&raw_tv, &tt, &lty.tags, allowed_show);
 
     match fmt {
-        QueryOutputFormat::Csv => {
-            let mut out = String::new();
-            let header: Vec<String> = safe_tv.cols.iter().map(|c| csv_escape(&c.name)).collect();
-            out.push_str(&header.join(","));
-            out.push('\n');
-            for row in &safe_tv.rows {
-                let cells: Vec<String> = row
-                    .cells
-                    .iter()
-                    .map(|v| csv_escape(&cell_to_plain_str(v)))
-                    .collect();
-                out.push_str(&cells.join(","));
-                out.push('\n');
-            }
-            Ok((out, None))
-        }
-        QueryOutputFormat::Jsonl => {
-            let mut out = String::new();
-            for row in &safe_tv.rows {
-                let obj = row_to_json(&safe_tv, row);
-                out.push_str(&to_json_compact(&obj));
-                out.push('\n');
-            }
-            Ok((out, None))
-        }
-        QueryOutputFormat::Json => {
-            let arr: Vec<JsonValue> = safe_tv
-                .rows
-                .iter()
-                .map(|r| row_to_json(&safe_tv, r))
-                .collect();
-            Ok((to_json_compact(&JsonValue::Array(arr)), None))
-        }
+        QueryOutputFormat::Csv => Ok((format_csv_table(&safe_tv, b','), None)),
+        QueryOutputFormat::Jsonl => Ok((format_jsonl_table(&safe_tv), None)),
+        QueryOutputFormat::Json => Ok((format_json_array_table(&safe_tv), None)),
         QueryOutputFormat::Parquet => {
             let bytes = write_parquet_bytes_with_options(
                 &safe_tv,
@@ -495,54 +466,11 @@ pub(crate) fn redact_table_for_output(
     TableVal { cols, rows }
 }
 
-fn cell_to_plain_str(v: &Val) -> String {
-    match v {
-        Val::OptNone => String::new(),
-        Val::OptSome(inner) => cell_to_plain_str(inner),
-        Val::Decimal(d) => render_decimal(d),
-        Val::Text(s) => s.clone(),
-        other => render_public_val(other),
-    }
-}
-
 fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
-    }
-}
-
-fn row_to_json(tv: &TableVal, row: &TableRow) -> JsonValue {
-    let pairs = tv
-        .cols
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| {
-            let jv = row.cells.get(ci).map_or(JsonValue::Null, val_to_json);
-            (c.name.clone(), jv)
-        })
-        .collect();
-    JsonValue::Object(pairs)
-}
-
-fn val_to_json(v: &Val) -> JsonValue {
-    match v {
-        Val::OptNone | Val::Unit => JsonValue::Null,
-        Val::OptSome(inner) => val_to_json(inner),
-        Val::Bool(b) => JsonValue::Bool(*b),
-        Val::Int(n) => JsonValue::Number(n.to_string()),
-        Val::Decimal(d) => JsonValue::Number(render_decimal(d)),
-        Val::Float(f) => {
-            let x = f.to_f64();
-            if x.is_finite() {
-                JsonValue::Number(x.to_string())
-            } else {
-                JsonValue::Null
-            }
-        }
-        Val::Text(s) => JsonValue::Str(s.clone()),
-        other => JsonValue::Str(render_public_val(other)),
     }
 }
 

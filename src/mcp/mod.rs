@@ -19,9 +19,9 @@ use crate::db::schema_lock::SchemaLockFile;
 use crate::formats::glob::{
     InstantLoadOpts, LoadedSource, load_instant_source, split_db_table_spec,
 };
-use crate::formats::json::{JsonValue, parse_json, to_json_compact};
+use crate::formats::json::{JsonValue, format_json_array_table, parse_json, to_json_compact};
 use crate::lower::{LoweredProgram, lower_program};
-use crate::oracle::value::{TableVal, Val, redact_tags, render_decimal, render_public_val};
+use crate::oracle::value::{TableVal, Val, redact_tags};
 use crate::plan::explain_exec_plan_with_pushdown_scoped;
 use crate::repl::{format_lty_human, format_repl_value};
 use crate::runtime::{EvalProgramResult, RunConfig, RunResult};
@@ -476,13 +476,13 @@ impl McpServer {
                 .ok_or_else(|| "internal error: expected table result".to_string())?;
             let safe_tv = redact_table_for_output(&tv, tt, &ret_lty.tags, &TagSet::empty());
             let total_rows = safe_tv.rows.len();
-            let page_rows: Vec<JsonValue> = safe_tv
-                .rows
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .map(|r| table_row_to_json(&safe_tv, r))
-                .collect();
+            let page = TableVal {
+                cols: safe_tv.cols,
+                rows: safe_tv.rows.into_iter().skip(offset).take(limit).collect(),
+            };
+            let page_len = page.rows.len();
+            let page_rows =
+                parse_json(&format_json_array_table(&page)).map_err(|e| e.to_string())?;
             let cols: Vec<JsonValue> = tt
                 .cols
                 .iter()
@@ -513,10 +513,10 @@ impl McpServer {
                 ("limit".to_string(), JsonValue::Number(limit.to_string())),
                 (
                     "has_more".to_string(),
-                    JsonValue::Bool(offset.saturating_add(page_rows.len()) < total_rows),
+                    JsonValue::Bool(offset.saturating_add(page_len) < total_rows),
                 ),
                 ("columns".to_string(), JsonValue::Array(cols)),
-                ("rows".to_string(), JsonValue::Array(page_rows)),
+                ("rows".to_string(), page_rows),
             ]));
         }
 
@@ -747,39 +747,6 @@ fn collect_data_files_rec(root: &Path, dir: &Path, out: &mut Vec<String>, depth:
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
-    }
-}
-
-fn table_row_to_json(tv: &TableVal, row: &crate::oracle::value::TableRow) -> JsonValue {
-    let pairs = tv
-        .cols
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| {
-            let v = row.cells.get(ci).map_or(JsonValue::Null, val_to_json);
-            (c.name.clone(), v)
-        })
-        .collect();
-    JsonValue::Object(pairs)
-}
-
-fn val_to_json(v: &Val) -> JsonValue {
-    match v {
-        Val::OptNone | Val::Unit => JsonValue::Null,
-        Val::OptSome(inner) => val_to_json(inner),
-        Val::Bool(b) => JsonValue::Bool(*b),
-        Val::Int(n) => JsonValue::Number(n.to_string()),
-        Val::Decimal(d) => JsonValue::Number(render_decimal(d)),
-        Val::Float(f) => {
-            let x = f.to_f64();
-            if x.is_finite() {
-                JsonValue::Number(x.to_string())
-            } else {
-                JsonValue::Null
-            }
-        }
-        Val::Text(s) => JsonValue::Str(s.clone()),
-        other => JsonValue::Str(render_public_val(other)),
     }
 }
 

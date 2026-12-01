@@ -15,9 +15,8 @@ use crate::core::syntax::{Policy, TagSet};
 use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{
-    TableVal, Val, redact_tags, render_decimal, render_public_val, unwrap_numeric_float,
-};
+use crate::oracle::value::{TableVal, Val, redact_tags, unwrap_numeric_float};
+use crate::repl::format_public_cell;
 use crate::stats::profile::format_scalar_ty_name;
 use crate::syntax::{
     CallArg, Expr, ExprKind, FnStmt, Module, Stmt, StmtKind, TopItem, TypeArg, TypeKind,
@@ -628,13 +627,7 @@ fn unicode_hist(vals: &[f64], min: f64, max: f64) -> String {
 }
 
 fn cell_plain(v: Option<&Val>) -> String {
-    match v {
-        None | Some(Val::OptNone) => "none".to_string(),
-        Some(Val::OptSome(inner)) => cell_plain(Some(inner)),
-        Some(Val::Decimal(d)) => render_decimal(d),
-        Some(Val::Text(s)) => s.clone(),
-        Some(other) => render_public_val(other),
-    }
+    v.map_or_else(|| "none".to_string(), format_public_cell)
 }
 
 #[derive(Default)]

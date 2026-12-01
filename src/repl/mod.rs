@@ -2355,7 +2355,7 @@ fn format_public_scalar(v: &Val) -> String {
     }
 }
 
-fn format_public_cell(v: &Val) -> String {
+pub(crate) fn format_public_cell(v: &Val) -> String {
     match v {
         Val::Text(s) => s.clone(),
         Val::Date(d) => d.to_i64().map_or_else(|| d.to_string(), format_iso_date),

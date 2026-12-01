@@ -12,7 +12,8 @@ use crate::core::syntax::{LTy, Policy, TableTy, TagSet, Ty};
 use crate::formats::crypto::{sha256, to_hex_lower};
 use crate::formats::glob::LoadedSource;
 use crate::formats::json::{JsonValue, to_json_compact};
-use crate::oracle::value::{TableVal, Val, render_decimal, render_public_val};
+use crate::oracle::value::{TableVal, Val, render_public_val};
+use crate::repl::format_public_cell;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
@@ -431,20 +432,9 @@ fn count_matching_rows(tv: &TableVal, col_name: &str, needle: &str) -> usize {
     tv.rows
         .iter()
         .filter(|r| {
-            r.cells.get(ci).is_some_and(|v| {
-                let s = match v {
-                    Val::OptNone => "none".to_string(),
-                    Val::OptSome(inner) => match inner.as_ref() {
-                        Val::Text(t) => t.clone(),
-                        Val::Decimal(d) => render_decimal(d),
-                        other => render_public_val(other),
-                    },
-                    Val::Text(t) => t.clone(),
-                    Val::Decimal(d) => render_decimal(d),
-                    other => render_public_val(other),
-                };
-                s == needle
-            })
+            r.cells
+                .get(ci)
+                .is_some_and(|v| format_public_cell(v) == needle)
         })
         .count()
 }
