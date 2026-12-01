@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,9 +8,10 @@ use dana::core::syntax::{ScalarTy, TagSet};
 use dana::formats::glob::{InstantLoadOpts, load_instant_source};
 use dana::formats::time::parse_iso_date;
 use dana::formats::twin::{
-    TwinExtractOpts, TwinOutputFormat, TwinSynthOpts, extract_multi_table_profile, synthesize_twin,
+    ColMarginal, TwinExtractOpts, TwinOutputFormat, TwinProfile, TwinSynthOpts,
+    extract_multi_table_profile, synthesize_twin,
 };
-use dana::oracle::value::Val;
+use dana::oracle::value::{Val, render_public_val};
 
 type TestResult = Result<(), String>;
 
@@ -19,10 +21,23 @@ struct TypedTwin {
     twin_spec: String,
 }
 
-fn typed_source_and_sqlite_twin(tag: &str) -> Result<TypedTwin, String> {
+fn fresh_dir(tag: &str) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("dana_w4_twin_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn profile_of(spec: &str, dir: &Path) -> Result<TwinProfile, String> {
+    let loaded = load_instant_source(spec, dir, &InstantLoadOpts::default())?;
+    Ok(extract_multi_table_profile(
+        &[("orders".to_string(), loaded.table)],
+        &TwinExtractOpts::default(),
+    ))
+}
+
+fn typed_source_and_sqlite_twin(tag: &str) -> Result<TypedTwin, String> {
+    let dir = fresh_dir(tag)?;
 
     let mut csv = String::from(
         "order_id,signup_date,placed_at,active,unit_price,score,region,note,amount_cents\n",
@@ -41,11 +56,7 @@ fn typed_source_and_sqlite_twin(tag: &str) -> Result<TypedTwin, String> {
     fs::write(&source, csv).map_err(|e| e.to_string())?;
     let source_spec = source.display().to_string();
 
-    let loaded = load_instant_source(&source_spec, &dir, &InstantLoadOpts::default())?;
-    let profile = extract_multi_table_profile(
-        &[("orders".to_string(), loaded.table.to_table_val())],
-        &TwinExtractOpts::default(),
-    );
+    let profile = profile_of(&source_spec, &dir)?;
     let twin = dir.join("twin.sqlite");
     synthesize_twin(
         &profile,
@@ -181,6 +192,128 @@ fn pushed_down_date_filter_on_the_sqlite_twin_matches_an_instant_read() -> TestR
             "{engine:?}"
         );
     }
+    let _ = fs::remove_dir_all(&t.dir);
+    Ok(())
+}
+
+fn keyed_source(tag: &str) -> Result<(PathBuf, String), String> {
+    let dir = fresh_dir(tag)?;
+    let mut csv = String::from("order_id,email,bucket\n");
+    for i in 1..=6000 {
+        csv.push_str(&format!("{i},real_person_{i}@realcorp.org,{}\n", i % 5000));
+    }
+    let source = dir.join("orders.csv");
+    fs::write(&source, csv).map_err(|e| e.to_string())?;
+    Ok((dir, source.display().to_string()))
+}
+
+#[test]
+fn unique_integer_key_has_no_duplicates_in_the_twin_at_any_row_count() -> TestResult {
+    let (dir, source) = keyed_source("unique_key")?;
+    for rows in [1000, 6000] {
+        let twin = dir.join(format!("twin_{rows}.sqlite"));
+        let out = Command::new(env!("CARGO_BIN_EXE_dana"))
+            .args(["twin", &source, "--rows", &rows.to_string(), "-o"])
+            .arg(&twin)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let table = load_instant_source(
+            &format!("{}::orders", twin.display()),
+            &dir,
+            &InstantLoadOpts::default(),
+        )?
+        .table
+        .to_table_val();
+        let keys: HashSet<String> = table
+            .rows
+            .iter()
+            .map(|row| render_public_val(&row.cells[0]))
+            .collect();
+        assert_eq!(table.cols[0].name, "order_id");
+        assert_eq!(
+            keys.len(),
+            rows,
+            "distinct order_id values at --rows {rows}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn uniqueness_is_exact_past_4096_rows_and_a_tagged_column_releases_no_value() -> TestResult {
+    let (dir, source) = keyed_source("unique_profile")?;
+    let profile = profile_of(&source, &dir)?;
+    let cols = &profile.tables[0].cols;
+    let unique: Vec<(&str, bool)> = cols.iter().map(|c| (c.name.as_str(), c.unique)).collect();
+    assert_eq!(
+        unique,
+        [("order_id", true), ("email", true), ("bucket", false)]
+    );
+    assert!(!cols[1].tags.is_empty(), "email must be a tagged column");
+
+    let res = synthesize_twin(
+        &profile,
+        &dir.join("twin.sqlite"),
+        &TwinSynthOpts {
+            row_override: Some(10),
+            ..TwinSynthOpts::default()
+        },
+    )?;
+    for (holder, text) in [
+        ("profile", format!("{profile:?}")),
+        ("manifest", res.manifest_json),
+    ] {
+        assert!(
+            !text.contains("real_person_"),
+            "{holder} holds a real value of the tagged column"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn typed_fixture_profile_keeps_its_null_rates_quantiles_and_category_weights() -> TestResult {
+    let t = typed_source_and_sqlite_twin("baseline")?;
+    let profile = profile_of(&t.source_spec, &t.dir)?;
+    let cols = &profile.tables[0].cols;
+    let null_rates: Vec<f64> = cols.iter().map(|c| c.null_rate).collect();
+    assert_eq!(null_rates, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0]);
+
+    let ColMarginal::Numeric { quantiles, .. } = &cols[8].marginal else {
+        return Err(format!("amount_cents: {:?}", cols[8].marginal));
+    };
+    assert_eq!(
+        quantiles,
+        &[
+            150.0,
+            345.0,
+            540.0,
+            735.0,
+            930.0000000000001,
+            1125.0,
+            1320.0,
+            1515.0,
+            1710.0000000000002,
+            1905.0,
+            2100.0
+        ]
+    );
+    let weights = |i: usize| match &cols[i].marginal {
+        ColMarginal::Categorical { categories } => categories.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(
+        weights(6),
+        [("East".to_string(), 0.5), ("West".to_string(), 0.5)]
+    );
+    assert_eq!(weights(7), [("ok".to_string(), 1.0)]);
     let _ = fs::remove_dir_all(&t.dir);
     Ok(())
 }

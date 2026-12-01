@@ -81,8 +81,8 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
 
     let profile = extract_multi_table_profile(
         &[
-            ("customers".to_string(), c_loaded.table.to_table_val()),
-            ("orders".to_string(), o_loaded.table.to_table_val()),
+            ("customers".to_string(), c_loaded.table),
+            ("orders".to_string(), o_loaded.table),
         ],
         &TwinExtractOpts {
             min_group_size: 5,

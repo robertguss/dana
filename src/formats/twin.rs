@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::core::bigint::{BigInt, DEC_SCALE};
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TagSet};
@@ -26,6 +27,7 @@ use crate::formats::time::{format_iso_date, format_iso_timestamp};
 use crate::oracle::value::{
     TableRow, TableVal, Val, render_decimal, render_public_val, unwrap_numeric_float,
 };
+use crate::vm::ops::VmTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwinOutputFormat {
@@ -180,11 +182,11 @@ pub struct TwinArtifactResult {
     pub manifest_json: String,
 }
 
-/// Extract an aggregate-only [`TwinProfile`] from one or more in-memory `(table_name, TableVal)`
+/// Extract an aggregate-only [`TwinProfile`] from one or more in-memory `(table_name, VmTable)`
 /// sources without copying any raw sensitive records.
 #[must_use]
 pub fn extract_multi_table_profile(
-    sources: &[(String, TableVal)],
+    sources: &[(String, Arc<VmTable>)],
     opts: &TwinExtractOpts,
 ) -> TwinProfile {
     let min_k = opts.min_group_size.max(2);
@@ -251,14 +253,53 @@ pub fn extract_multi_table_profile(
     }
 }
 
+fn column_vals(tv: &VmTable, ci: usize) -> impl Iterator<Item = Val> + '_ {
+    tv.batches.iter().flat_map(move |b| {
+        b.active_indices()
+            .into_iter()
+            .filter_map(move |r| b.cols.get(ci).map(|c| c.get_val(usize::from(r))))
+    })
+}
+
+fn present(v: &Val) -> Option<&Val> {
+    match v {
+        Val::OptNone => None,
+        Val::OptSome(inner) => Some(inner),
+        other => Some(other),
+    }
+}
+
+fn value_hash(v: &Val) -> u128 {
+    let digest = sha256_bytes(render_public_val(v).as_bytes());
+    let mut half = [0u8; 16];
+    half.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(half)
+}
+
+fn null_count_and_distinctness(tv: &VmTable, ci: usize) -> (usize, bool) {
+    let mut null_count = 0usize;
+    let mut seen = Some(HashSet::new());
+    for v in column_vals(tv, ci) {
+        if matches!(v, Val::OptNone) {
+            null_count += 1;
+            seen = None;
+        } else if let Some(hashes) = &mut seen
+            && !hashes.insert(value_hash(&v))
+        {
+            seen = None;
+        }
+    }
+    (null_count, seen.is_some())
+}
+
 fn extract_table_profile(
     name: &str,
-    tv: &TableVal,
+    tv: &VmTable,
     min_k: usize,
     epsilon: Option<f64>,
     rng: &mut DeterministicRng,
 ) -> TableTwinProfile {
-    let n = tv.rows.len();
+    let n = tv.total_rows();
     let mut cols = Vec::with_capacity(tv.cols.len());
     let mut numeric_col_indices = Vec::new();
     let mut numeric_series: Vec<Vec<Option<f64>>> = Vec::new();
@@ -267,26 +308,7 @@ fn extract_table_profile(
         let tags = col.tags.elems().to_vec();
         let is_sensitive = !tags.is_empty();
         let nullable = col.ty.is_option();
-        let mut null_count = 0usize;
-        let mut distinct_seen: HashSet<String> = HashSet::new();
-        let mut dup_seen = false;
-        for row in &tv.rows {
-            match row.cells.get(ci) {
-                None | Some(Val::OptNone) => null_count += 1,
-                Some(v) => {
-                    if !is_sensitive && distinct_seen.len() <= 4096 {
-                        if !distinct_seen.insert(render_public_val(v)) {
-                            dup_seen = true;
-                        }
-                    } else if is_sensitive && distinct_seen.len() <= 4096 {
-                        let h = to_hex_lower(&sha256_bytes(render_public_val(v).as_bytes()));
-                        if !distinct_seen.insert(h) {
-                            dup_seen = true;
-                        }
-                    }
-                }
-            }
-        }
+        let (null_count, distinct) = null_count_and_distinctness(tv, ci);
         let null_rate = if n == 0 {
             0.0
         } else {
@@ -297,17 +319,15 @@ fn extract_table_profile(
                 raw
             }
         };
-        let unique = n >= 2 && null_count == 0 && !dup_seen && distinct_seen.len() == n;
+        let unique = n >= 2 && distinct;
 
         let base_ty = unwrap_opt_ty(&col.ty);
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
-            for row in &tv.rows {
-                if let Some(v) = row.cells.get(ci)
-                    && !matches!(v, Val::OptNone)
-                {
-                    total_len += render_public_val(v).len();
+            for v in column_vals(tv, ci) {
+                if !matches!(v, Val::OptNone) {
+                    total_len += render_public_val(&v).len();
                     cnt += 1;
                 }
             }
@@ -320,12 +340,8 @@ fn extract_table_profile(
                 ScalarTy::Int | ScalarTy::Decimal | ScalarTy::Float => {
                     let mut series = Vec::with_capacity(n);
                     let mut vals = Vec::new();
-                    for row in &tv.rows {
-                        let f = row
-                            .cells
-                            .get(ci)
-                            .and_then(unwrap_numeric_float)
-                            .filter(|x| x.is_finite());
+                    for v in column_vals(tv, ci) {
+                        let f = unwrap_numeric_float(&v).filter(|x| x.is_finite());
                         series.push(f);
                         if let Some(x) = f {
                             vals.push(x);
@@ -338,23 +354,12 @@ fn extract_table_profile(
                 ScalarTy::Bool => {
                     let mut t_cnt = 0usize;
                     let mut total = 0usize;
-                    for row in &tv.rows {
-                        match row.cells.get(ci) {
-                            Some(Val::Bool(b)) => {
-                                total += 1;
-                                if *b {
-                                    t_cnt += 1;
-                                }
+                    for v in column_vals(tv, ci) {
+                        if let Some(Val::Bool(b)) = present(&v) {
+                            total += 1;
+                            if *b {
+                                t_cnt += 1;
                             }
-                            Some(Val::OptSome(inner)) => {
-                                if let Val::Bool(b) = inner.as_ref() {
-                                    total += 1;
-                                    if *b {
-                                        t_cnt += 1;
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     let rate = if total == 0 {
@@ -368,15 +373,10 @@ fn extract_table_profile(
                     let is_ts = matches!(base_ty, ScalarTy::Timestamp);
                     let mut vals = Vec::new();
                     let mut wk = [1.0_f64; 7];
-                    for row in &tv.rows {
-                        let raw = match row.cells.get(ci) {
+                    for cell in column_vals(tv, ci) {
+                        let raw = match present(&cell) {
                             Some(Val::Date(d)) => d.to_i64(),
                             Some(Val::Timestamp(ts)) => ts.to_i64(),
-                            Some(Val::OptSome(inner)) => match inner.as_ref() {
-                                Val::Date(d) => d.to_i64(),
-                                Val::Timestamp(ts) => ts.to_i64(),
-                                _ => None,
-                            },
                             _ => None,
                         };
                         if let Some(v) = raw {
@@ -401,18 +401,10 @@ fn extract_table_profile(
                 }
                 _ => {
                     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                    let mut non_null = 0usize;
-                    for row in &tv.rows {
-                        if let Some(v) = row.cells.get(ci)
-                            && !matches!(v, Val::OptNone)
-                        {
-                            non_null += 1;
-                            let s = match v {
+                    for v in column_vals(tv, ci) {
+                        if let Some(inner) = present(&v) {
+                            let s = match inner {
                                 Val::Text(t) => t.clone(),
-                                Val::OptSome(inner) => match inner.as_ref() {
-                                    Val::Text(t) => t.clone(),
-                                    other => render_public_val(other),
-                                },
                                 other => render_public_val(other),
                             };
                             *counts.entry(s).or_insert(0) += 1;
@@ -438,7 +430,6 @@ fn extract_table_profile(
                         kept.push(("_other".to_string(), suppressed as f64));
                     }
                     let total_w: f64 = kept.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
-                    let _ = non_null;
                     for (_, w) in &mut kept {
                         *w /= total_w;
                     }
@@ -518,39 +509,23 @@ fn build_numeric_marginal(
     }
 }
 
-fn extract_fk_profile(
-    spec: &FkSpec,
-    child_tv: &TableVal,
-    parent_tv: &TableVal,
-) -> Option<FkProfile> {
-    let cci = child_tv
-        .cols
-        .iter()
-        .position(|c| c.name == spec.child_col)?;
-    let pci = parent_tv
-        .cols
-        .iter()
-        .position(|c| c.name == spec.parent_col)?;
-    let mut parent_keys: HashSet<String> = HashSet::new();
-    for r in &parent_tv.rows {
-        if let Some(v) = r.cells.get(pci)
-            && !matches!(v, Val::OptNone)
-        {
-            parent_keys.insert(render_public_val(v));
-        }
-    }
+fn extract_fk_profile(spec: &FkSpec, child_tv: &VmTable, parent_tv: &VmTable) -> Option<FkProfile> {
+    let cci = child_tv.find_col_idx(&spec.child_col)?;
+    let pci = parent_tv.find_col_idx(&spec.parent_col)?;
+    let parent_keys: HashSet<String> = column_vals(parent_tv, pci)
+        .filter(|v| !matches!(v, Val::OptNone))
+        .map(|v| render_public_val(&v))
+        .collect();
     if parent_keys.is_empty() {
         return None;
     }
     let mut child_counts: HashMap<String, usize> = HashMap::new();
     let mut matched = 0usize;
     let mut non_null = 0usize;
-    for r in &child_tv.rows {
-        if let Some(v) = r.cells.get(cci)
-            && !matches!(v, Val::OptNone)
-        {
+    for v in column_vals(child_tv, cci) {
+        if !matches!(v, Val::OptNone) {
             non_null += 1;
-            let k = render_public_val(v);
+            let k = render_public_val(&v);
             if parent_keys.contains(&k) {
                 matched += 1;
                 *child_counts.entry(k).or_insert(0) += 1;
@@ -1271,7 +1246,7 @@ pub fn load_twin_sources(
     db_uri: Option<&str>,
     source_specs: &[String],
     base_dir: &Path,
-) -> Result<Vec<(String, TableVal)>, String> {
+) -> Result<Vec<(String, Arc<VmTable>)>, String> {
     let mut out = Vec::new();
     if let Some(uri) = db_uri {
         let mut conn = open_connection(uri).map_err(|e| e.to_string())?;
@@ -1282,13 +1257,13 @@ pub fn load_twin_sources(
         for tbl in locked.tables {
             let spec = format!("{uri}::{}", tbl.name);
             let loaded = load_instant_source(&spec, base_dir, &InstantLoadOpts::default())?;
-            out.push((tbl.name, loaded.table.to_table_val()));
+            out.push((tbl.name, loaded.table));
         }
     }
     for spec in source_specs {
         let loaded = load_instant_source(spec, base_dir, &InstantLoadOpts::default())?;
         let tname = loaded.schema_name.to_ascii_lowercase();
-        out.push((tname, loaded.table.to_table_val()));
+        out.push((tname, loaded.table));
     }
     if out.is_empty() {
         return Err("no source tables provided (pass `--db URI` or `--from PATH`)".to_string());
