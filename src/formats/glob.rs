@@ -630,6 +630,38 @@ fn coerce_scalar(v: &Val, target: &ScalarTy) -> Val {
     }
 }
 
+fn find_lock_tags_for_table(base_dir: &Path, table_name: &str) -> HashMap<String, TagSet> {
+    let mut cur = Some(base_dir);
+    while let Some(dir) = cur {
+        let lock_path = dir.join("schema.lock");
+        if lock_path.is_file()
+            && let Ok(src) = fs::read_to_string(&lock_path)
+            && let Ok(lock) = crate::db::schema_lock::parse_schema_lock(&src)
+        {
+            for db in &lock.dbs {
+                if let Some(tbl) = db
+                    .tables
+                    .iter()
+                    .find(|t| t.name == table_name || t.name.eq_ignore_ascii_case(table_name))
+                {
+                    let mut out = HashMap::new();
+                    for col in &tbl.cols {
+                        if !col.tags.is_empty() {
+                            out.insert(col.name.clone(), col.tags.clone());
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    HashMap::new()
+}
+
 fn load_db_table_source(
     spec: &str,
     db_spec: &str,
@@ -703,6 +735,7 @@ fn load_db_table_source(
         .query_rows(&sql, &[], &expected)
         .map_err(|e| e.to_string())?;
 
+    let lock_col_tags = find_lock_tags_for_table(base_dir, &tbl.name);
     let mut inf_cols = Vec::with_capacity(tv.cols.len());
     for (ci, col) in tv.cols.iter_mut().enumerate() {
         let mut scanner = ColumnPiiScanner::new(&col.name, 2048);
@@ -720,11 +753,15 @@ fn load_db_table_source(
             }
         }
         let scan = scanner.finish();
-        let tags: Vec<String> = scan
+        let mut tag_set: std::collections::BTreeSet<String> = scan
             .tag_names(DEFAULT_PII_CONFIDENCE)
             .into_iter()
             .map(str::to_string)
             .collect();
+        if let Some(locked_tags) = lock_col_tags.get(&col.name) {
+            tag_set.extend(locked_tags.elems().iter().cloned());
+        }
+        let tags: Vec<String> = tag_set.into_iter().collect();
         col.tags = TagSet::of_list(tags.clone());
         let mut ic = InferredColumn::new(col.name.clone());
         ic.ty = scalar_to_inferred(&col.ty);

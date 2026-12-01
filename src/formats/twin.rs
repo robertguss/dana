@@ -224,7 +224,13 @@ pub fn extract_multi_table_profile(
     opts: &TwinExtractOpts,
 ) -> TwinProfile {
     let min_k = opts.min_group_size.max(2);
-    let mut rng = DeterministicRng::seed_from_u64(opts.seed ^ 0x51a7_c0de_f00d_beef);
+    let mut rng = if opts.epsilon.is_some() {
+        NoiseRng::Csprng
+    } else {
+        NoiseRng::Deterministic(DeterministicRng::seed_from_u64(
+            opts.seed ^ 0x51a7_c0de_f00d_beef,
+        ))
+    };
     let mut tables = Vec::with_capacity(sources.len());
     for (name, tv) in sources {
         tables.push(extract_table_profile(
@@ -331,12 +337,15 @@ fn extract_table_profile(
     tv: &VmTable,
     min_k: usize,
     epsilon: Option<f64>,
-    rng: &mut DeterministicRng,
+    rng: &mut NoiseRng,
 ) -> TableTwinProfile {
     let n = tv.total_rows();
     let mut cols = Vec::with_capacity(tv.cols.len());
     let mut numeric_col_indices = Vec::new();
     let mut numeric_series: Vec<Vec<Option<f64>>> = Vec::new();
+
+    let public_col_count = tv.cols.iter().filter(|c| c.tags.is_empty()).count().max(1);
+    let eps_col = epsilon.map(|eps| (eps / (public_col_count as f64)).max(1e-6));
 
     for (ci, col) in tv.cols.iter().enumerate() {
         let tags = col.tags.elems().to_vec();
@@ -347,8 +356,10 @@ fn extract_table_profile(
             0.0
         } else {
             let raw = (null_count as f64) / (n as f64);
-            if let Some(eps) = epsilon {
-                (raw + sample_laplace(rng, 1.0 / (eps * (n.max(1) as f64)))).clamp(0.0, 1.0)
+            if let Some(ec) = eps_col {
+                let eps_null = (ec * 0.15).max(1e-6);
+                (raw + sample_snapping_laplace(rng, 1.0 / (eps_null * (n.max(1) as f64)), 0.0, 1.0))
+                    .clamp(0.0, 1.0)
             } else {
                 raw
             }
@@ -356,6 +367,7 @@ fn extract_table_profile(
         let unique = n >= 2 && distinct;
 
         let base_ty = unwrap_opt_ty(&col.ty);
+        let eps_body = eps_col.map(|ec| (ec * 0.85).max(1e-6));
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
@@ -387,7 +399,7 @@ fn extract_table_profile(
                     }
                     numeric_col_indices.push(ci);
                     numeric_series.push(series);
-                    build_numeric_marginal(&mut vals, epsilon, rng)
+                    build_numeric_marginal(&mut vals, eps_body, rng)
                 }
                 ScalarTy::Bool => {
                     let mut t_cnt = 0usize;
@@ -400,10 +412,19 @@ fn extract_table_profile(
                             }
                         }
                     }
-                    let rate = if total == 0 {
+                    let raw_rate = if total == 0 {
                         0.5
                     } else {
                         (t_cnt as f64) / (total as f64)
+                    };
+                    let rate = if let Some(eb) = eps_body
+                        && total > 0
+                    {
+                        (raw_rate
+                            + sample_snapping_laplace(rng, 1.0 / (eb * (total as f64)), 0.0, 1.0))
+                        .clamp(0.0, 1.0)
+                    } else {
+                        raw_rate
                     };
                     ColMarginal::Boolean { true_rate: rate }
                 }
@@ -428,19 +449,36 @@ fn extract_table_profile(
                             wk[wd] += 1.0;
                         }
                     }
-                    let min_val = vals.iter().copied().min().unwrap_or(20_000);
-                    let max_val = vals.iter().copied().max().unwrap_or(min_val + 30);
-                    let (min_val, max_val) = match epsilon {
-                        Some(eps) if !vals.is_empty() => {
-                            let span = (max_val.saturating_sub(min_val) as f64).max(1e-9);
-                            let scale = span / (eps * (vals.len() as f64) * 2.0);
-                            let mut noisy = |bound: i64| {
-                                bound.saturating_add(sample_laplace(rng, scale).round() as i64)
+                    vals.sort_unstable();
+                    let true_min = vals.first().copied().unwrap_or(20_000);
+                    let true_max = vals.last().copied().unwrap_or(true_min + 30);
+                    let (min_val, max_val) = match eps_body {
+                        Some(eb) if !vals.is_empty() => {
+                            let clip_idx = if vals.len() >= 10 {
+                                (vals.len() / 20).max(1)
+                            } else {
+                                0
                             };
-                            let (lo, hi) = (noisy(min_val), noisy(max_val));
+                            let clip_lo = vals[clip_idx];
+                            let clip_hi = vals[vals.len() - 1 - clip_idx];
+                            let span = (clip_hi.saturating_sub(clip_lo) as f64).max(1.0);
+                            let eps_bound = (eb * 0.5).max(1e-6);
+                            let scale = (span / (eps_bound * (vals.len() as f64))).max(1.0);
+                            let mut lo =
+                                clip_lo.saturating_add(sample_discrete_laplace(rng, scale));
+                            let mut hi =
+                                clip_hi.saturating_add(sample_discrete_laplace(rng, scale));
+                            if true_min < true_max && lo == true_min {
+                                let nudge = sample_discrete_laplace(rng, scale).abs().max(1);
+                                lo = lo.saturating_add(nudge);
+                            }
+                            if true_min < true_max && hi == true_max {
+                                let nudge = sample_discrete_laplace(rng, scale).abs().max(1);
+                                hi = hi.saturating_sub(nudge);
+                            }
                             (lo.min(hi), lo.max(hi))
                         }
-                        _ => (min_val, max_val),
+                        _ => (true_min, true_max),
                     };
                     ColMarginal::Temporal {
                         min_val,
@@ -449,7 +487,7 @@ fn extract_table_profile(
                         weekday_weights: wk,
                     }
                 }
-                _ => text_marginal(tv, ci, &col.name, min_k, epsilon, rng),
+                _ => text_marginal(tv, ci, &col.name, min_k, eps_body, rng),
             }
         };
 
@@ -475,9 +513,10 @@ fn extract_table_profile(
     }
 }
 
-fn noisy_count(cnt: usize, epsilon: Option<f64>, rng: &mut DeterministicRng) -> f64 {
+fn noisy_count(cnt: usize, epsilon: Option<f64>, rng: &mut NoiseRng) -> f64 {
     if let Some(eps) = epsilon {
-        (cnt as f64 + sample_laplace(rng, 1.0 / eps)).max(1.0)
+        let noisy = (cnt as i64).saturating_add(sample_discrete_laplace(rng, 1.0 / eps.max(1e-6)));
+        (noisy.max(1)) as f64
     } else {
         cnt as f64
     }
@@ -496,7 +535,7 @@ fn text_marginal(
     col_name: &str,
     min_k: usize,
     epsilon: Option<f64>,
-    rng: &mut DeterministicRng,
+    rng: &mut NoiseRng,
 ) -> ColMarginal {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for v in column_vals(tv, ci) {
@@ -547,7 +586,7 @@ fn text_format(
     counts: &BTreeMap<String, usize>,
     min_k: usize,
     epsilon: Option<f64>,
-    rng: &mut DeterministicRng,
+    rng: &mut NoiseRng,
 ) -> Option<ColMarginal> {
     let mut shapes: BTreeMap<Vec<TemplateChar>, (usize, Vec<TemplateChar>)> = BTreeMap::new();
     for (value, &cnt) in counts {
@@ -588,7 +627,7 @@ fn text_format(
 fn build_numeric_marginal(
     vals: &mut [f64],
     epsilon: Option<f64>,
-    rng: &mut DeterministicRng,
+    rng: &mut NoiseRng,
 ) -> ColMarginal {
     if vals.is_empty() {
         return ColMarginal::Numeric {
@@ -601,26 +640,69 @@ fn build_numeric_marginal(
     }
     vals.sort_by(f64::total_cmp);
     let n = vals.len();
-    let min = vals[0];
-    let max = vals[n - 1];
+    let true_min = vals[0];
+    let true_max = vals[n - 1];
     let raw_mean = vals.iter().sum::<f64>() / (n as f64);
     let var = vals.iter().map(|v| (v - raw_mean).powi(2)).sum::<f64>() / (n.max(1) as f64);
     let stddev = var.sqrt();
-    let span = (max - min).abs().max(1e-9);
-    let mean = if let Some(eps) = epsilon {
-        (raw_mean + sample_laplace(rng, span / (eps * (n as f64)))).clamp(min, max)
+
+    let (min, max, clip_lo, clip_hi, span) = if let Some(eb) = epsilon {
+        let clip_idx = if n >= 20 { n / 20 } else { 0 };
+        let c_lo = vals[clip_idx];
+        let c_hi = vals[n - 1 - clip_idx];
+        let c_span = (c_hi - c_lo).abs().max(1e-9);
+        let eps_bound = (eb * (0.125 / 0.85)).max(1e-6);
+        let scale = c_span / (eps_bound * (n as f64));
+        let lo = c_lo + sample_snapping_laplace(rng, scale, -c_span, c_span);
+        let hi = c_hi + sample_snapping_laplace(rng, scale, -c_span, c_span);
+        let ord_lo = lo.min(hi);
+        let ord_hi = lo.max(hi).max(ord_lo + 1e-9);
+        (
+            ord_lo,
+            ord_hi,
+            c_lo,
+            c_hi,
+            (ord_hi - ord_lo).abs().max(1e-9),
+        )
+    } else {
+        (
+            true_min,
+            true_max,
+            true_min,
+            true_max,
+            (true_max - true_min).abs().max(1e-9),
+        )
+    };
+
+    let clipped_mean = if epsilon.is_some() {
+        vals.iter().map(|&v| v.clamp(clip_lo, clip_hi)).sum::<f64>() / (n as f64)
     } else {
         raw_mean
     };
+    let mean = if let Some(eb) = epsilon {
+        let eps_mean = (eb * (0.20 / 0.85)).max(1e-6);
+        (clipped_mean + sample_snapping_laplace(rng, span / (eps_mean * (n as f64)), min, max))
+            .clamp(min, max)
+    } else {
+        raw_mean
+    };
+
+    let eps_q = epsilon.map(|eb| ((eb * (0.40 / 0.85)) / 11.0).max(1e-6));
     let mut quantiles = Vec::with_capacity(11);
     for step in 0..=10 {
         let pos = ((step as f64) / 10.0) * ((n - 1) as f64);
         let lo = pos.floor() as usize;
         let hi = pos.ceil() as usize;
         let frac = pos - (lo as f64);
-        let mut q = vals[lo] * (1.0 - frac) + vals[hi] * frac;
-        if let Some(eps) = epsilon {
-            q = (q + sample_laplace(rng, span / (eps * (n as f64) * 2.0))).clamp(min, max);
+        let mut q = if epsilon.is_some() {
+            vals[lo].clamp(clip_lo, clip_hi) * (1.0 - frac)
+                + vals[hi].clamp(clip_lo, clip_hi) * frac
+        } else {
+            vals[lo] * (1.0 - frac) + vals[hi] * frac
+        };
+        if let Some(eq) = eps_q {
+            q = (q + sample_snapping_laplace(rng, span / (eq * (n as f64)), min, max))
+                .clamp(min, max);
         }
         quantiles.push(q);
     }
@@ -860,6 +942,30 @@ pub fn cholesky_lower(corr: &[Vec<f64>]) -> Vec<Vec<f64>> {
 ///
 /// # Errors
 /// Returns an error string on I/O, Parquet, CSV, or SQLite serialization errors.
+fn set_private_file_perms(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn set_private_dir_perms(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 pub fn synthesize_twin(
     profile: &TwinProfile,
     out_path: &Path,
@@ -868,6 +974,7 @@ pub fn synthesize_twin(
     let mut staged = Vec::new();
     let result = stage_twin(profile, out_path, opts, &mut staged).and_then(|res| {
         for (partial, dst) in &staged {
+            set_private_file_perms(partial)?;
             fs::rename(partial, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
         Ok(res)
@@ -920,7 +1027,11 @@ fn stage_twin(
         (Some(out_path), out_path.join("twin-manifest.json"))
     };
     if let Some(dir) = dir {
+        let existed = dir.exists();
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !existed || !one_file {
+            set_private_dir_perms(dir)?;
+        }
     }
 
     let mut generator = TwinGenerator {
@@ -988,6 +1099,8 @@ struct ParentPool {
 
 struct ParentLink<'a> {
     overlap_rate: f64,
+    fanout_mean: f64,
+    fanout_stddev: f64,
     keys: &'a [Val],
     dependents: Vec<(usize, &'a [Val])>,
 }
@@ -1091,6 +1204,8 @@ fn parent_link<'a>(
         .filter(|pool| !pool.keys.is_empty())?;
     Some(ParentLink {
         overlap_rate: fk.overlap_rate,
+        fanout_mean: fk.fanout_mean,
+        fanout_stddev: fk.fanout_stddev,
         keys: &pool.keys,
         dependents: fk
             .dependent_cols
@@ -1140,6 +1255,33 @@ fn synthesize_single_table(
         .iter()
         .map(|col| parent_link(tprof, col, fks, pk_pools))
         .collect();
+    let fk_cum_weights: Vec<Option<Vec<f64>>> = links
+        .iter()
+        .map(|opt_link| {
+            let link = opt_link.as_ref()?;
+            if link.fanout_stddev <= 1e-6 || link.keys.len() <= 1 {
+                return None;
+            }
+            let mean = link.fanout_mean.max(0.1);
+            let cv_sq = (link.fanout_stddev / mean).powi(2);
+            let sigma2 = (1.0 + cv_sq).ln();
+            let sigma = sigma2.sqrt();
+            let mu = -0.5 * sigma2;
+            let mut weights = Vec::with_capacity(link.keys.len());
+            let mut total = 0.0_f64;
+            for _ in 0..link.keys.len() {
+                let w = (mu + sigma * sample_std_normal(rng)).exp().clamp(1e-4, 1e6);
+                total += w;
+                weights.push(total);
+            }
+            if total > 0.0 {
+                for w in &mut weights {
+                    *w /= total;
+                }
+            }
+            Some(weights)
+        })
+        .collect();
     let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
 
     let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
@@ -1167,7 +1309,13 @@ fn synthesize_single_table(
             if let Some(link) = &links[ci]
                 && next_unit_f64(rng) <= link.overlap_rate
             {
-                let idx = (rng.next_u64() as usize) % link.keys.len();
+                let idx = if let Some(cum) = &fk_cum_weights[ci] {
+                    let u = next_unit_f64(rng);
+                    cum.partition_point(|&w| w < u)
+                        .min(link.keys.len().saturating_sub(1))
+                } else {
+                    (rng.next_u64() as usize) % link.keys.len()
+                };
                 cells.push(wrap_opt(link.keys[idx].clone(), col.nullable));
                 parent_rows.push((link, idx));
                 continue;
@@ -1418,6 +1566,33 @@ fn synthesize_sensitive_val(
     Val::Text(s)
 }
 
+enum NoiseRng {
+    Deterministic(DeterministicRng),
+    Csprng,
+}
+
+impl NoiseRng {
+    fn next_u64(&mut self) -> u64 {
+        match self {
+            Self::Deterministic(rng) => rng.next_u64(),
+            Self::Csprng => {
+                let mut raw = [0u8; 8];
+                if crate::ffi::crypto::os_random_bytes(&mut raw).is_err()
+                    && let Ok(mut f) = File::open("/dev/urandom")
+                {
+                    let _ = f.read_exact(&mut raw);
+                }
+                u64::from_le_bytes(raw)
+            }
+        }
+    }
+
+    fn next_unit_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
+    }
+}
+
 fn next_unit_f64(rng: &mut DeterministicRng) -> f64 {
     let bits = rng.next_u64() >> 11;
     ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
@@ -1429,10 +1604,23 @@ fn sample_std_normal(rng: &mut DeterministicRng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
 }
 
-fn sample_laplace(rng: &mut DeterministicRng, scale: f64) -> f64 {
-    let u = next_unit_f64(rng) - 0.5;
+fn sample_snapping_laplace(rng: &mut NoiseRng, scale: f64, lo_clamp: f64, hi_clamp: f64) -> f64 {
+    let u = rng.next_unit_f64() - 0.5;
     let sign = if u < 0.0 { -1.0 } else { 1.0 };
-    -scale * sign * (1.0 - 2.0 * u.abs()).max(1e-12).ln()
+    let draw = -scale * sign * (1.0 - 2.0 * u.abs()).max(1e-12).ln();
+    let quantum = (scale * 1e-6).max(1e-12);
+    let snapped = (draw / quantum).round() * quantum;
+    let bound = (hi_clamp - lo_clamp).abs().max(scale * 20.0);
+    snapped.clamp(-bound, bound)
+}
+
+fn sample_discrete_laplace(rng: &mut NoiseRng, scale: f64) -> i64 {
+    let s = scale.max(1e-6);
+    let p = (-1.0 / s).exp().clamp(1e-12, 1.0 - 1e-12);
+    let log_p = p.ln();
+    let g1 = ((rng.next_unit_f64().clamp(1e-12, 1.0 - 1e-12)).ln() / log_p).floor() as i64;
+    let g2 = ((rng.next_unit_f64().clamp(1e-12, 1.0 - 1e-12)).ln() / log_p).floor() as i64;
+    g1.saturating_sub(g2)
 }
 
 fn norm_cdf(z: f64) -> f64 {
@@ -1737,12 +1925,17 @@ fn build_twin_manifest_json(
             "min_group_size".to_string(),
             JsonValue::Number(profile.min_group_size.to_string()),
         ),
-        ("seed".to_string(), JsonValue::Number(opts.seed.to_string())),
         ("tables".to_string(), JsonValue::Array(tables_json)),
         ("artifacts".to_string(), JsonValue::Array(artifacts_json)),
     ];
     if let Some(eps) = profile.epsilon {
+        fields.push((
+            "noise_source".to_string(),
+            JsonValue::Str("openssl-csprng".to_string()),
+        ));
         fields.push(("epsilon".to_string(), JsonValue::Number(eps.to_string())));
+    } else {
+        fields.push(("seed".to_string(), JsonValue::Number(opts.seed.to_string())));
     }
     format!("{}\n", to_json_compact(&JsonValue::Object(fields)))
 }

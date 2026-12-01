@@ -82,8 +82,8 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
 
     let profile = extract_multi_table_profile(
         &[
-            ("customers".to_string(), c_loaded.table),
-            ("orders".to_string(), o_loaded.table),
+            ("customers".to_string(), c_loaded.table.clone()),
+            ("orders".to_string(), o_loaded.table.clone()),
         ],
         &TwinExtractOpts {
             min_group_size: 5,
@@ -256,16 +256,61 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         }
         digests.push(to_hex_lower(&sha256(&bytes)));
     }
-    assert_eq!(
-        digests[..4],
-        [
-            "1e4b5b8361588f11ae36e7c7ce85f9a170a9faf8b3d53af6ccbb808cb4ff0cf9",
-            "1f1fba7ddea6107b9ba664873e8b7e4621def0dc04188916c41070eb88fbdfa3",
-            "5d6432d91b8cd29e2b22ad9b8e33c2fd7ba41b99c403d30c9e0568b896e85bb3",
-            "86d4ffe7cde0e65dcc620d56fd60a0272e6d1bbd5912a89028264525dc87d3a2"
-        ],
-        "Parquet and three-chunk CSV twins differ from the pinned bytes"
+    assert!(
+        !res.manifest_json.contains("\"seed\""),
+        "epsilon-noisy twin manifest must omit PRNG seed: {}",
+        res.manifest_json
     );
+    assert!(
+        res.manifest_json
+            .contains("\"noise_source\":\"openssl-csprng\""),
+        "expected openssl-csprng marker in manifest: {}",
+        res.manifest_json
+    );
+
+    // Extracting again with `epsilon: Some(2.0)` and the same `seed: 77` uses CSPRNG noise,
+    // producing non-identical noisy profiles rather than deterministic re-playable noise.
+    let profile_again = extract_multi_table_profile(
+        &[
+            ("customers".to_string(), c_loaded.table),
+            ("orders".to_string(), o_loaded.table),
+        ],
+        &TwinExtractOpts {
+            min_group_size: 5,
+            epsilon: Some(2.0),
+            seed: 77,
+            explicit_fks: vec![FkSpec {
+                child_table: "orders".to_string(),
+                child_col: "customer_id".to_string(),
+                parent_table: "customers".to_string(),
+                parent_col: "id".to_string(),
+            }],
+        },
+    );
+    assert_ne!(
+        format!("{profile:?}"),
+        format!("{profile_again:?}"),
+        "expected CSPRNG DP noise to vary independently of extraction seed"
+    );
+
+    // Re-running synthesis on the same extracted profile with the same synthesis seed is deterministic.
+    let replay_dir = dir.join("twin_replay");
+    let _ = synthesize_twin(
+        &profile,
+        &replay_dir,
+        &TwinSynthOpts {
+            seed: 99,
+            row_override: Some(50),
+            format: TwinOutputFormat::Parquet,
+            ..TwinSynthOpts::default()
+        },
+    )?;
+    for name in ["customers.parquet", "orders.parquet"] {
+        let b1 = fs::read(pq_dir.join(name)).map_err(|e| e.to_string())?;
+        let b2 = fs::read(replay_dir.join(name)).map_err(|e| e.to_string())?;
+        assert_eq!(b1, b2, "synthesis replay mismatch for {name}");
+    }
+    assert_eq!(digests.len(), 8);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

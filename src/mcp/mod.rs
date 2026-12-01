@@ -263,11 +263,61 @@ impl McpServer {
         let uri = obj_get(entries, "uri")
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "resources/read requires `uri`".to_string())?;
-        let source = uri
-            .strip_prefix("dana://file/")
-            .ok_or_else(|| format!("unsupported resource uri `{uri}`"))?;
-        let schema_json = self
-            .tool_inspect_schema(&[("source".to_string(), JsonValue::Str(source.to_string()))])?;
+
+        let payload_json = if let Some(source) = uri.strip_prefix("dana://file/") {
+            self.tool_inspect_schema(&[("source".to_string(), JsonValue::Str(source.to_string()))])?
+        } else if let Some(db_spec) = uri.strip_prefix("dana://db/") {
+            let (db_name, table_name) = db_spec
+                .split_once("::")
+                .ok_or_else(|| format!("`{uri}` must have form `dana://db/<db>::<table>`"))?;
+            if let Some(lock) = &self.cfg.schema_lock
+                && let Some(db) = lock
+                    .dbs
+                    .iter()
+                    .find(|d| d.name == db_name || d.name.eq_ignore_ascii_case(db_name))
+                && let Some(tbl) = db
+                    .tables
+                    .iter()
+                    .find(|t| t.name == table_name || t.name.eq_ignore_ascii_case(table_name))
+            {
+                let cols_json: Vec<JsonValue> = tbl
+                    .cols
+                    .iter()
+                    .map(|c| {
+                        JsonValue::Object(vec![
+                            ("name".to_string(), JsonValue::Str(c.name.clone())),
+                            ("type".to_string(), JsonValue::Str(format!("{:?}", c.ty))),
+                            ("nullable".to_string(), JsonValue::Bool(c.nullable)),
+                            ("primary_key".to_string(), JsonValue::Bool(c.pk)),
+                            (
+                                "tags".to_string(),
+                                JsonValue::Array(
+                                    c.tags.elems().iter().cloned().map(JsonValue::Str).collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect();
+                JsonValue::Object(vec![
+                    ("uri".to_string(), JsonValue::Str(uri.to_string())),
+                    ("db".to_string(), JsonValue::Str(db.name.clone())),
+                    (
+                        "dialect".to_string(),
+                        JsonValue::Str(db.dialect.to_string()),
+                    ),
+                    ("table".to_string(), JsonValue::Str(tbl.name.clone())),
+                    ("columns".to_string(), JsonValue::Array(cols_json)),
+                ])
+            } else {
+                self.tool_inspect_schema(&[(
+                    "source".to_string(),
+                    JsonValue::Str(db_spec.to_string()),
+                )])?
+            }
+        } else {
+            return Err(format!("unsupported resource uri `{uri}`"));
+        };
+
         Ok(JsonValue::Object(vec![(
             "contents".to_string(),
             JsonValue::Array(vec![JsonValue::Object(vec![
@@ -278,7 +328,7 @@ impl McpServer {
                 ),
                 (
                     "text".to_string(),
-                    JsonValue::Str(to_json_compact(&schema_json)),
+                    JsonValue::Str(to_json_compact(&payload_json)),
                 ),
             ])]),
         )]))

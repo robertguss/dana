@@ -312,6 +312,22 @@ pub fn explain_exec_sensitivity_provenance_scoped(
     fmt_provenance_summary(&lines, out_tt.as_ref())
 }
 
+/// Infer the output [`TableTy`] (columns, scalar types, and sensitivity tags) of an [`ExecPlan`]
+/// within `prog` by walking lexical bindings and provenance transformations.
+#[must_use]
+pub fn infer_exec_plan_schema(plan: &ExecPlan, prog: &ExecProgram) -> Option<TableTy> {
+    let mut var_tags: HashMap<Ident, TagSet> = HashMap::new();
+    let mut table_vars: HashMap<Ident, TableTy> = HashMap::new();
+    for f in &prog.funs {
+        for (name, lty) in &f.params {
+            bind_lty_in_scope(name, lty, &mut var_tags, &mut table_vars);
+        }
+        collect_exec_let_ltys(&f.body, &mut var_tags, &mut table_vars);
+    }
+    let mut lines = Vec::new();
+    trace_exec_provenance(plan, prog, &var_tags, &table_vars, &mut lines)
+}
+
 fn collect_exec_let_ltys(
     expr: &ExecExpr,
     var_tags: &mut HashMap<Ident, TagSet>,
