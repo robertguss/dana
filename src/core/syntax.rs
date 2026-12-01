@@ -1615,8 +1615,6 @@ pub struct PolicyWriteRule {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Policy {
     pub min_group_size: BigInt,
-    pub min_l_diversity: Option<usize>,
-    pub dp_epsilon_ceiling_micros: Option<u64>,
     pub forbid_manual_declassify: bool,
     pub forbid_repl_sensitive: bool,
     pub forbid_local_http: bool,
@@ -1631,7 +1629,6 @@ pub struct Policy {
     pub allow_https: Vec<(String, TagSet)>,
     pub allow_local_http: Vec<(String, TagSet)>,
     pub allow_local_socket: Vec<(String, TagSet)>,
-    pub allow_s3: Vec<(String, TagSet)>,
     pub allow_write: Vec<PolicyWriteRule>,
 }
 
@@ -1639,8 +1636,6 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             min_group_size: BigInt::from(5u64),
-            min_l_diversity: None,
-            dp_epsilon_ceiling_micros: None,
             forbid_manual_declassify: false,
             forbid_repl_sensitive: false,
             forbid_local_http: false,
@@ -1655,7 +1650,6 @@ impl Default for Policy {
             allow_https: Vec::new(),
             allow_local_http: Vec::new(),
             allow_local_socket: Vec::new(),
-            allow_s3: Vec::new(),
             allow_write: Vec::new(),
         }
     }

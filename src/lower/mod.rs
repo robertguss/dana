@@ -51,7 +51,9 @@ pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnost
         Ok(core_prog) => match check_program(&core_prog) {
             Ok(()) => (Some(core_prog), None),
             Err(err) => {
-                match tagged_payload_branch_reason(&err, &checked.tagged_payload_branch_fns) {
+                match tagged_payload_branch_reason(&err, &checked.tagged_payload_branch_fns)
+                    .or_else(|| tagged_ctor_reason(&err, &checked.tagged_ctor_fns))
+                {
                     Some(reason) => (None, Some(reason)),
                     None => return Err(core_defect(&err, &checked.spans)),
                 }
@@ -73,6 +75,15 @@ fn tagged_payload_branch_reason(err: &CheckError, branch_fns: &[Ident]) -> Optio
     (err.kind == CheckErrorKind::Flow && branch_fns.contains(name)).then(|| {
         format!(
             "a `try` or `case` branch in function `{name}` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch"
+        )
+    })
+}
+
+fn tagged_ctor_reason(err: &CheckError, ctor_fns: &[Ident]) -> Option<String> {
+    let name = err.function.as_ref()?;
+    ctor_fns.contains(name).then(|| {
+        format!(
+            "a struct or enum constructor in function `{name}` carrying a tagged field; Core IR v0.1 taints the whole data value"
         )
     })
 }

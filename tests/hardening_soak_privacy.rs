@@ -306,7 +306,6 @@ fn assert_all_engines_match(
         max_threads: Some(1),
         optimize: false,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
-        memory_limit_bytes: None,
     };
     let vm_seq_opt = VmConfig {
         batch_size: 4,
@@ -314,7 +313,6 @@ fn assert_all_engines_match(
         max_threads: Some(1),
         optimize: true,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
-        memory_limit_bytes: None,
     };
     let vm_par_opt = VmConfig {
         batch_size: 4,
@@ -322,7 +320,6 @@ fn assert_all_engines_match(
         max_threads: Some(4),
         optimize: true,
         pseudonymize_mode: run_cfg.pseudonymize_mode,
-        memory_limit_bytes: None,
     };
 
     let oracle = eval_exec_entry(prog, "soak_entry", &[], run_cfg);

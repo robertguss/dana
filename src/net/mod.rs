@@ -6,7 +6,6 @@
 
 pub mod https;
 pub mod local_http;
-pub mod s3;
 
 pub use https::{
     DEFAULT_MAX_HTTPS_RESPONSE_BYTES, HttpsClientConfig, HttpsConfig, HttpsError, HttpsResponse,

@@ -7,6 +7,5 @@ import DanaCore.Check
 import DanaCore.Eval
 import DanaCore.Soundness
 import DanaCore.NonInterference
-import DanaCore.CoreV02
 import DanaCore.Text
 import DanaCore.Tests

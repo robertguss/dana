@@ -2443,6 +2443,18 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => EvalOut::Failed("TableCoerce requires Table".to_string()),
             },
+            ExecPrimOp::RebindFakeSecret(dst_name) => match args {
+                [
+                    Val::CapSecret {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapSecret {
+                    handle: *handle,
+                    name: dst_name.clone(),
+                }),
+                _ => EvalOut::Failed("RebindFakeSecret requires fake Secret capability".to_string()),
+            },
             ExecPrimOp::FormatCsv => match args {
                 [Val::Table(tv), Val::Bool(san)] => {
                     EvalOut::Ok(Val::Text(format_csv_table_with_options(tv, b',', *san)))

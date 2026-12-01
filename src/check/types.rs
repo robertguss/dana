@@ -31,6 +31,7 @@ pub struct CheckedProgram {
     /// Non-fatal compiler warnings (e.g. unused CSV/JSONL/XLSX quarantine tables).
     pub warnings: Vec<Diagnostic>,
     pub tagged_payload_branch_fns: Vec<Ident>,
+    pub tagged_ctor_fns: Vec<Ident>,
 }
 
 /// Check an already-resolved multi-module program.
@@ -125,6 +126,7 @@ struct FlowState {
     /// PC sensitivity raised by `continue` statements inside the innermost active loop.
     continue_pc: TagSet,
     tagged_payload_branch: bool,
+    tagged_ctor: bool,
 }
 
 impl FlowState {
@@ -142,6 +144,8 @@ const MAX_LOOP_FIXPOINT_ITERS: usize = 64;
 const TY_UPSERT_STATS: &str = "__UpsertStats";
 const TY_JSON_RESPONSE: &str = "__JsonResponse";
 const TY_IN_MEMORY_FILES: &str = "__InMemoryFiles";
+const TY_FAKE_SECRET: &str = "__FakeSecret";
+const TAG_FAKE_NET_DEFAULT: &str = "__fake_net_default";
 const TY_TABLE_ROW_PREFIX: &str = "__TableRow$";
 const TY_UNRESOLVED_LIST_ELEM: &str = "__UnresolvedElem";
 
@@ -211,6 +215,7 @@ struct Checker<'a> {
     current_mod_idx: usize,
     warnings: Vec<Diagnostic>,
     tagged_payload_branch_fns: Vec<Ident>,
+    tagged_ctor_fns: Vec<Ident>,
 }
 
 impl<'a> Checker<'a> {
@@ -263,6 +268,7 @@ impl<'a> Checker<'a> {
             current_mod_idx: 0,
             warnings: Vec::new(),
             tagged_payload_branch_fns: Vec::new(),
+            tagged_ctor_fns: Vec::new(),
         }
     }
 
@@ -477,6 +483,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn record_tagged_ctor(&mut self, arg: &LTy) {
+        if !arg.effective_tags().is_empty()
+            && let Some(f) = self.flow_stack.first_mut()
+        {
+            f.tagged_ctor = true;
+        }
+    }
+
     fn record_flow_break(&mut self, jmp_pc: &TagSet) {
         if let Some(f) = self.flow_stack.last_mut() {
             f.break_pc = f.break_pc.union(jmp_pc);
@@ -656,6 +670,7 @@ impl<'a> Checker<'a> {
             spans: self.spans,
             warnings: self.warnings,
             tagged_payload_branch_fns: self.tagged_payload_branch_fns,
+            tagged_ctor_fns: self.tagged_ctor_fns,
         }
     }
 
@@ -803,10 +818,12 @@ impl<'a> Checker<'a> {
                     Ty::Unit
                 }
             }
-            "DynamicTable" => Ty::DynamicTable(TagSet::empty()),
-            "Chart" => Ty::Chart(TagSet::empty()),
-            "Report" => Ty::Report(TagSet::empty()),
-            "Profile" => Ty::Profile(TagSet::empty()),
+            "DynamicTable" => {
+                Ty::DynamicTable(self.extract_container_allows_arg(args, "DynamicTable", span))
+            }
+            "Chart" => Ty::Chart(self.extract_container_allows_arg(args, "Chart", span)),
+            "Report" => Ty::Report(self.extract_container_allows_arg(args, "Report", span)),
+            "Profile" => Ty::Profile(self.extract_container_allows_arg(args, "Profile", span)),
             "Console" => {
                 let allows = self.extract_allows_arg(args, span);
                 Ty::Console(allows)
@@ -1076,8 +1093,14 @@ impl<'a> Checker<'a> {
                         agg_kind: AggKind::Raw,
                     });
                 }
-                ast::TypeArg::RowRest { .. } => {
-                    // Row-polymorphic `..R` tail allows callers to pass tables with extra columns.
+                ast::TypeArg::RowRest { span: rspan, .. } => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "row polymorphism `..R` is not yet supported",
+                        )
+                        .with_span(*rspan),
+                    );
                 }
                 _ => {
                     self.diags.push(
@@ -1118,6 +1141,36 @@ impl<'a> Checker<'a> {
             }
         }
         TagSet::empty()
+    }
+
+    fn extract_container_allows_arg(
+        &mut self,
+        args: &[ast::TypeArg],
+        ty_name: &str,
+        span: Span,
+    ) -> TagSet {
+        let mut allows = TagSet::empty();
+        for arg in args {
+            match arg {
+                ast::TypeArg::NamedTags { name, tags, .. }
+                    if name.name == "allows" || name.name == "allow" =>
+                {
+                    allows = allows.union(&self.resolve_tags(tags));
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!(
+                                "`{ty_name}` only accepts optional `allows: [tag1, ...]` argument"
+                            ),
+                        )
+                        .with_span(span),
+                    );
+                }
+            }
+        }
+        allows
     }
 
     fn extract_cap_ident_arg(
@@ -1207,7 +1260,11 @@ impl<'a> Checker<'a> {
         } else {
             ExecExpr::Lit(Literal::Unit)
         };
-        let allows = self.extract_fake_allows_list(args);
+        let allows = if named_expr_arg(args, "allows").is_some() {
+            self.extract_fake_allows_list(args)
+        } else {
+            TagSet::singleton(TAG_FAKE_NET_DEFAULT.to_string())
+        };
         (resp_ex, allows)
     }
 
@@ -1499,8 +1556,9 @@ impl<'a> Checker<'a> {
                         fields.push(LTy::public(self.resolve_type(ty)));
                     }
                     ast::VariantField::Named { ty, tags, .. } => {
-                        let rty = self.resolve_type(ty);
                         let ts = self.resolve_tags(tags);
+                        let base_ty = self.resolve_type(ty);
+                        let rty = distribute_tags_into_container_ty(&base_ty, &ts);
                         fields.push(LTy::new(rty, ts));
                     }
                 }
@@ -1721,8 +1779,9 @@ impl<'a> Checker<'a> {
                     .with_span(f.name.span),
                 );
             }
-            let rty = self.resolve_type(&f.ty);
             let tags = self.resolve_tags(&f.tags);
+            let base_ty = self.resolve_type(&f.ty);
+            let rty = distribute_tags_into_container_ty(&base_ty, &tags);
             field_names.push(f.name.name.clone());
             field_ltys.push(LTy::new(rty, tags));
         }
@@ -1790,11 +1849,13 @@ impl<'a> Checker<'a> {
                 is_pure = false;
             }
             let ptags = self.resolve_tags(&p.tags);
+            let pty = distribute_tags_into_container_ty(&pty, &ptags);
             params.push((p.name.name.clone(), LTy::new(pty, ptags)));
         }
         let ret = f.ret_ty.as_ref().map(|r| {
-            let rty = self.resolve_type(&r.ty);
             let rtags = self.resolve_tags(&r.tags);
+            let base_rty = self.resolve_type(&r.ty);
+            let rty = distribute_tags_into_container_ty(&base_rty, &rtags);
             LTy::new(rty, rtags)
         });
         let lowered_name = self.lowered_symbol_name(mod_idx, &f.name.name);
@@ -1877,6 +1938,9 @@ impl<'a> Checker<'a> {
         inferred_ret.tags = inferred_ret.tags.union(&fn_flow.ret_tags);
         if fn_flow.tagged_payload_branch {
             self.tagged_payload_branch_fns.push(sig.name.clone());
+        }
+        if fn_flow.tagged_ctor {
+            self.tagged_ctor_fns.push(sig.name.clone());
         }
 
         let final_ret = if let Some(declared) = &sig.ret {
@@ -2163,12 +2227,13 @@ impl<'a> Checker<'a> {
             assert_bare_bool_exprs,
             name,
         );
-        if self
-            .flow_stack
-            .pop()
-            .is_some_and(|f| f.tagged_payload_branch)
-        {
-            self.tagged_payload_branch_fns.push(name.to_string());
+        if let Some(f) = self.flow_stack.pop() {
+            if f.tagged_payload_branch {
+                self.tagged_payload_branch_fns.push(name.to_string());
+            }
+            if f.tagged_ctor {
+                self.tagged_ctor_fns.push(name.to_string());
+            }
         }
 
         self.flow_stack = outer_flow;
@@ -2357,7 +2422,15 @@ impl<'a> Checker<'a> {
                         &mut steps,
                     );
                     if let Some(a_ty) = ann {
-                        let target = LTy::new(a_ty, rhs_lty.tags.union(&cur_pc));
+                        let outer_rhs_tags = rhs_lty.tags.union(&cur_pc);
+                        let merged_inner_ty = if self.types_compat_no_diag(&a_ty, &rhs_lty.ty) {
+                            union_ty_tags(&a_ty, &rhs_lty.ty)
+                        } else {
+                            a_ty
+                        };
+                        let target_ty =
+                            distribute_tags_into_container_ty(&merged_inner_ty, &outer_rhs_tags);
+                        let target = LTy::new(target_ty, outer_rhs_tags);
                         rhs = self.coerce_expr(
                             rhs,
                             &rhs_lty,
@@ -2911,20 +2984,58 @@ impl<'a> Checker<'a> {
         ret_ctx: Option<(&str, Option<&Ty>)>,
         steps: &mut Vec<BlockStep>,
     ) {
-        let (rhs_ex, mut rhs_lty) =
-            self.check_expr_in_block(rhs, env, None, cur_pc, scope, ret_ctx, steps);
+        let mut expected_rhs = if let ExprKind::Ident(name) = &lhs.kind
+            && let Some(prev) = env.get(name)
+            && prev.mutable
+            && !is_unresolved_list(&prev.lty.ty)
+        {
+            Some(prev.lty.ty.clone())
+        } else {
+            None
+        };
+        let (mut rhs_ex, mut rhs_lty) = self.check_expr_in_block(
+            rhs,
+            env,
+            expected_rhs.take().as_ref(),
+            cur_pc,
+            scope,
+            ret_ctx,
+            steps,
+        );
         rhs_lty.tags = rhs_lty.tags.union(cur_pc);
         match &lhs.kind {
             ExprKind::Ident(name) => {
                 let was_mut = env.get(name).is_some_and(|b| b.mutable);
-                if let Some(prev) = env.get_mut(name)
+                if let Some(prev) = env.get_mut(name).cloned()
                     && prev.mutable
                 {
                     let merged_tags = prev.lty.tags.union(&rhs_lty.tags);
                     if is_unresolved_list(&prev.lty.ty) && matches!(rhs_lty.ty, Ty::List(_)) {
-                        prev.lty = LTy::new(rhs_lty.ty.clone(), merged_tags);
+                        let new_ty = distribute_tags_into_container_ty(&rhs_lty.ty, &merged_tags);
+                        if let Some(slot) = env.get_mut(name) {
+                            slot.lty = LTy::new(new_ty, merged_tags);
+                        }
                     } else {
-                        prev.lty.tags = merged_tags;
+                        let merged_inner_ty =
+                            if self.types_compat_no_diag(&prev.lty.ty, &rhs_lty.ty) {
+                                union_ty_tags(&prev.lty.ty, &rhs_lty.ty)
+                            } else {
+                                prev.lty.ty.clone()
+                            };
+                        let target_ty =
+                            distribute_tags_into_container_ty(&merged_inner_ty, &merged_tags);
+                        let target = LTy::new(target_ty, merged_tags.clone());
+                        rhs_ex = self.coerce_expr(
+                            rhs_ex,
+                            &rhs_lty,
+                            &target,
+                            rhs.span,
+                            &format!("assignment to `var {name}`"),
+                        );
+                        rhs_lty = target.clone();
+                        if let Some(slot) = env.get_mut(name) {
+                            slot.lty = target;
+                        }
                     }
                 } else {
                     env.insert(
@@ -3506,7 +3617,7 @@ impl<'a> Checker<'a> {
                                 ctor_name: name.clone(),
                                 args: Vec::new(),
                             },
-                            LTy::public(Ty::Data(enum_name)),
+                            LTy::new(Ty::Data(enum_name), pc.clone()),
                         );
                     }
                 }
@@ -3548,12 +3659,21 @@ impl<'a> Checker<'a> {
                 let mut exs = Vec::with_capacity(elems.len());
                 let mut ltys = Vec::with_capacity(elems.len());
                 for (i, e) in elems.iter().enumerate() {
-                    let e_exp = exp_elems.and_then(|ts| ts.get(i)).map(|l| &l.ty);
-                    let (ex, lty) = self.check_expr(e, env, e_exp, pc, scope, ret_ctx);
+                    let e_exp = exp_elems.and_then(|ts| ts.get(i));
+                    let (mut ex, mut lty) =
+                        self.check_expr(e, env, e_exp.map(|l| &l.ty), pc, scope, ret_ctx);
+                    if let Some(el_exp) = e_exp {
+                        let widened =
+                            LTy::new(el_exp.ty.clone(), el_exp.tags.union(&lty.tags).union(pc));
+                        if self.types_compat_no_diag(&lty.ty, &widened.ty) && lty.ty != widened.ty {
+                            ex = self.coerce_expr(ex, &lty, &widened, e.span, "tuple element");
+                            lty = widened;
+                        }
+                    }
                     exs.push(ex);
                     ltys.push(lty);
                 }
-                (ExecExpr::Tuple(exs), LTy::public(Ty::Tuple(ltys)))
+                (ExecExpr::Tuple(exs), LTy::new(Ty::Tuple(ltys), pc.clone()))
             }
             ExprKind::List(elems) => {
                 let exp_elem = match expected {
@@ -3569,7 +3689,7 @@ impl<'a> Checker<'a> {
                             op: ExecPrimOp::Core(PrimOp::ListLit(elem_lty.clone())),
                             args: Vec::new(),
                         },
-                        LTy::public(Ty::List(Box::new(elem_lty))),
+                        LTy::new(Ty::List(Box::new(elem_lty)), pc.clone()),
                     );
                 }
                 let mut exs = Vec::with_capacity(elems.len());
@@ -3579,43 +3699,178 @@ impl<'a> Checker<'a> {
                     let (ex, lty) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
                     inferred_elem = Some(match inferred_elem {
                         None => lty,
-                        Some(prev) => LTy::new(prev.ty, prev.tags.union(&lty.tags)),
+                        Some(prev) => {
+                            if is_unresolved_list(&lty.ty) && matches!(prev.ty, Ty::List(_)) {
+                                LTy::new(prev.ty, prev.tags.union(&lty.tags))
+                            } else if is_unresolved_list(&prev.ty) && matches!(lty.ty, Ty::List(_))
+                            {
+                                LTy::new(lty.ty, prev.tags.union(&lty.tags))
+                            } else if let (Ty::Option(p_in), Ty::Option(c_in)) = (&prev.ty, &lty.ty)
+                                && matches!(p_in.as_ref(), Ty::Unit)
+                            {
+                                LTy::new(Ty::Option(c_in.clone()), prev.tags.union(&lty.tags))
+                            } else if let (Ty::Option(_p_in), Ty::Option(c_in)) =
+                                (&prev.ty, &lty.ty)
+                                && matches!(c_in.as_ref(), Ty::Unit)
+                            {
+                                LTy::new(prev.ty, prev.tags.union(&lty.tags))
+                            } else if self.types_compat_no_diag(&lty.ty, &prev.ty) {
+                                LTy::new(
+                                    union_ty_tags(&prev.ty, &lty.ty),
+                                    prev.tags.union(&lty.tags),
+                                )
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "list literal elements must all have the same type: expected `{:?}`, found `{:?}`",
+                                            prev.ty, lty.ty
+                                        ),
+                                    )
+                                    .with_span(e.span),
+                                );
+                                LTy::new(prev.ty, prev.tags.union(&lty.tags))
+                            }
+                        }
                     });
                     exs.push(ex);
                 }
                 let el = inferred_elem.unwrap_or_else(|| LTy::public(Ty::Unit));
+                for ex in &mut exs {
+                    if let (Ty::Option(inner), ExecExpr::Lit(Literal::NoneLit(Ty::Unit))) =
+                        (&el.ty, &*ex)
+                    {
+                        *ex = ExecExpr::Lit(Literal::NoneLit(inner.as_ref().clone()));
+                    } else if let (
+                        Ty::List(inner_el),
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::Core(PrimOp::ListLit(prev_el)),
+                            args,
+                        },
+                    ) = (&el.ty, &*ex)
+                        && args.is_empty()
+                        && matches!(&prev_el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM)
+                    {
+                        *ex = ExecExpr::Prim {
+                            op: ExecPrimOp::Core(PrimOp::ListLit(inner_el.as_ref().clone())),
+                            args: Vec::new(),
+                        };
+                    }
+                }
                 (
                     ExecExpr::Prim {
                         op: ExecPrimOp::Core(PrimOp::ListLit(el.clone())),
                         args: exs,
                     },
-                    LTy::public(Ty::List(Box::new(el))),
+                    LTy::new(Ty::List(Box::new(el)), pc.clone()),
                 )
             }
             ExprKind::Map(entries) => {
-                let mut k_lty = LTy::public(Ty::Text);
-                let mut v_lty = LTy::public(Ty::Unit);
+                let (exp_k, exp_v) = match expected {
+                    Some(Ty::Map { key, val }) => {
+                        (Some(key.as_ref().clone()), Some(val.as_ref().clone()))
+                    }
+                    _ => (None, None),
+                };
+                if entries.is_empty() {
+                    let k_lty = exp_k.unwrap_or_else(|| LTy::public(Ty::Text));
+                    let v_lty = exp_v.unwrap_or_else(|| LTy::public(Ty::Unit));
+                    return (
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::Core(PrimOp::MapLit {
+                                key_lty: k_lty.clone(),
+                                val_lty: v_lty.clone(),
+                            }),
+                            args: Vec::new(),
+                        },
+                        LTy::new(
+                            Ty::Map {
+                                key: Box::new(k_lty),
+                                val: Box::new(v_lty),
+                            },
+                            pc.clone(),
+                        ),
+                    );
+                }
+                let mut k_opt = exp_k;
+                let mut v_opt = exp_v;
                 let mut args = Vec::with_capacity(entries.len() * 2);
-                for (idx, (k, v)) in entries.iter().enumerate() {
+                for (k, v) in entries {
+                    let khint = k_opt.as_ref().map(|l| &l.ty);
                     // Map keys written as bare identifiers (`{requests: 0}`) are Text keys!
                     let (kex, klty) = match &k.kind {
                         ExprKind::Ident(s) | ExprKind::CapName(s) => (
                             ExecExpr::Lit(Literal::Text(s.clone())),
                             LTy::public(Ty::Text),
                         ),
-                        _ => self.check_expr(k, env, None, pc, scope, ret_ctx),
+                        _ => self.check_expr(k, env, khint, pc, scope, ret_ctx),
                     };
-                    let (vex, vlty) = self.check_expr(v, env, None, pc, scope, ret_ctx);
-                    if idx == 0 {
-                        k_lty = klty;
-                        v_lty = vlty;
-                    } else {
-                        k_lty.tags = k_lty.tags.union(&klty.tags);
-                        v_lty.tags = v_lty.tags.union(&vlty.tags);
+                    if !crate::core::check::is_equatable_ty(&klty.ty) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!("map key type `{:?}` does not support equality", klty.ty),
+                            )
+                            .with_span(k.span),
+                        );
                     }
+                    let vhint = v_opt.as_ref().map(|l| &l.ty);
+                    let (vex, vlty) = self.check_expr(v, env, vhint, pc, scope, ret_ctx);
+                    k_opt = Some(match k_opt {
+                        None => klty,
+                        Some(prev) => {
+                            if !self.types_compat_no_diag(&klty.ty, &prev.ty) {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "map literal keys must all have the same type: expected `{:?}`, found `{:?}`",
+                                            prev.ty, klty.ty
+                                        ),
+                                    )
+                                    .with_span(k.span),
+                                );
+                            }
+                            LTy::new(
+                                union_ty_tags(&prev.ty, &klty.ty),
+                                prev.tags.union(&klty.tags),
+                            )
+                        }
+                    });
+                    v_opt = Some(match v_opt {
+                        None => vlty,
+                        Some(prev) => {
+                            if is_unresolved_list(&prev.ty) && matches!(vlty.ty, Ty::List(_)) {
+                                LTy::new(vlty.ty, prev.tags.union(&vlty.tags))
+                            } else if is_unresolved_list(&vlty.ty) && matches!(prev.ty, Ty::List(_))
+                            {
+                                LTy::new(prev.ty, prev.tags.union(&vlty.tags))
+                            } else if self.types_compat_no_diag(&vlty.ty, &prev.ty) {
+                                LTy::new(
+                                    union_ty_tags(&prev.ty, &vlty.ty),
+                                    prev.tags.union(&vlty.tags),
+                                )
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "map literal values must all have the same type: expected `{:?}`, found `{:?}`",
+                                            prev.ty, vlty.ty
+                                        ),
+                                    )
+                                    .with_span(v.span),
+                                );
+                                LTy::new(prev.ty, prev.tags.union(&vlty.tags))
+                            }
+                        }
+                    });
                     args.push(kex);
                     args.push(vex);
                 }
+                let k_lty = k_opt.unwrap_or_else(|| LTy::public(Ty::Text));
+                let v_lty = v_opt.unwrap_or_else(|| LTy::public(Ty::Unit));
                 (
                     ExecExpr::Prim {
                         op: ExecPrimOp::Core(PrimOp::MapLit {
@@ -3624,10 +3879,13 @@ impl<'a> Checker<'a> {
                         }),
                         args,
                     },
-                    LTy::public(Ty::Map {
-                        key: Box::new(k_lty),
-                        val: Box::new(v_lty),
-                    }),
+                    LTy::new(
+                        Ty::Map {
+                            key: Box::new(k_lty),
+                            val: Box::new(v_lty),
+                        },
+                        pc.clone(),
+                    ),
                 )
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -5350,6 +5608,12 @@ impl<'a> Checker<'a> {
         scope: LocalScopeKind,
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
+        if in_tt.cols.is_empty() && !self.diags.is_empty() {
+            return (
+                ExecExpr::Rel(Box::new(in_plan)),
+                LTy::new(Ty::Table(in_tt), outer_tags),
+            );
+        }
         match verb {
             "where" => {
                 let Some(CallArg::Positional(pred)) = args.first() else {
@@ -5379,11 +5643,16 @@ impl<'a> Checker<'a> {
                 let mut out_tt = in_tt;
                 out_tt.row_tags = out_tt.row_tags.union(&re_tags);
                 unsummarize(&mut out_tt);
-                (
-                    ExecExpr::Rel(Box::new(ExecPlan::Filter {
+                let plan = preserve_unconsumed_grouping(
+                    ExecPlan::Filter {
                         input: Box::new(in_plan),
                         pred: re,
-                    })),
+                    },
+                    &mut out_tt,
+                    &[],
+                );
+                (
+                    ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
@@ -5460,12 +5729,13 @@ impl<'a> Checker<'a> {
                 if !renames.is_empty() {
                     plan = ExecPlan::Rename {
                         input: Box::new(plan),
-                        pairs: renames,
+                        pairs: renames.clone(),
                     };
                 }
                 let mut out_tt = in_tt;
                 out_tt.cols = out_cols;
                 unsummarize(&mut out_tt);
+                let plan = preserve_unconsumed_grouping(plan, &mut out_tt, &renames);
                 (
                     ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
@@ -5500,11 +5770,16 @@ impl<'a> Checker<'a> {
                         .with_span(span),
                     );
                 }
-                (
-                    ExecExpr::Rel(Box::new(ExecPlan::Drop {
+                let plan = preserve_unconsumed_grouping(
+                    ExecPlan::Drop {
                         input: Box::new(in_plan),
                         cols: drop_cols,
-                    })),
+                    },
+                    &mut out_tt,
+                    &[],
+                );
+                (
+                    ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
@@ -5537,11 +5812,16 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
-                (
-                    ExecExpr::Rel(Box::new(ExecPlan::Rename {
+                let plan = preserve_unconsumed_grouping(
+                    ExecPlan::Rename {
                         input: Box::new(in_plan),
-                        pairs,
-                    })),
+                        pairs: pairs.clone(),
+                    },
+                    &mut out_tt,
+                    &pairs,
+                );
+                (
+                    ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
@@ -5618,11 +5898,16 @@ impl<'a> Checker<'a> {
                         spec,
                     });
                 }
-                (
-                    ExecExpr::Rel(Box::new(ExecPlan::Derive {
+                let plan = preserve_unconsumed_grouping(
+                    ExecPlan::Derive {
                         input: Box::new(in_plan),
                         items,
-                    })),
+                    },
+                    &mut out_tt,
+                    &[],
+                );
+                (
+                    ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
@@ -5724,6 +6009,18 @@ impl<'a> Checker<'a> {
                 let mut key_tags = TagSet::empty();
                 if args.is_empty() {
                     for c in &in_tt.cols {
+                        if !crate::core::check::is_equatable_ty(&c.ty.to_ty()) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!(
+                                        "`distinct` column `.{}` of type `{:?}` is not equatable",
+                                        c.name, c.ty
+                                    ),
+                                )
+                                .with_span(span),
+                            );
+                        }
                         key_tags = key_tags.union(&c.tags);
                     }
                 } else {
@@ -5732,6 +6029,18 @@ impl<'a> Checker<'a> {
                             && let ExprKind::DotField(m) = &e.kind
                         {
                             if let Some(c) = in_tt.find_col(&m.name) {
+                                if !crate::core::check::is_equatable_ty(&c.ty.to_ty()) {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            format!(
+                                                "`distinct` column `.{}` of type `{:?}` is not equatable",
+                                                c.name, c.ty
+                                            ),
+                                        )
+                                        .with_span(m.span),
+                                    );
+                                }
                                 key_tags = key_tags.union(&c.tags);
                                 cols.push(m.name.clone());
                             } else {
@@ -5745,14 +6054,29 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                let key_count = if args.is_empty() {
+                    in_tt.cols.len()
+                } else {
+                    cols.len()
+                };
+                let ord_dep = if key_count == in_tt.cols.len() {
+                    TagSet::empty()
+                } else {
+                    in_tt.order_tags.clone()
+                };
                 let mut out_tt = in_tt;
-                out_tt.row_tags = out_tt.row_tags.union(&key_tags);
+                out_tt.row_tags = out_tt.row_tags.union(&key_tags).union(&ord_dep);
                 unsummarize(&mut out_tt);
-                (
-                    ExecExpr::Rel(Box::new(ExecPlan::Distinct {
+                let plan = preserve_unconsumed_grouping(
+                    ExecPlan::Distinct {
                         input: Box::new(in_plan),
                         cols,
-                    })),
+                    },
+                    &mut out_tt,
+                    &[],
+                );
+                (
+                    ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
@@ -5869,6 +6193,7 @@ impl<'a> Checker<'a> {
                 };
                 let (oex, olty) = self.check_expr(other_e, env, None, pc, scope, ret_ctx);
                 let mut out_tt = in_tt;
+                clear_table_grouping(&mut out_tt);
                 if let Ty::Table(ott) = &olty.ty {
                     if ott.cols.len() != out_tt.cols.len()
                         || out_tt
@@ -5888,9 +6213,10 @@ impl<'a> Checker<'a> {
                         for (a, b) in out_tt.cols.iter_mut().zip(&ott.cols) {
                             a.tags = a.tags.union(&b.tags);
                             a.bucketed = a.bucketed && b.bucketed;
+                            a.agg_kind = AggKind::Raw;
                         }
                         out_tt.row_tags = out_tt.row_tags.union(&ott.row_tags);
-                        out_tt.order_tags = TagSet::empty();
+                        out_tt.order_tags = out_tt.order_tags.union(&ott.order_tags);
                     }
                 } else {
                     self.diags.push(
@@ -5928,9 +6254,24 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let mut out_tt = in_tt;
+                clear_table_grouping(&mut out_tt);
                 if let Some(c) = out_tt.cols.iter_mut().find(|c| c.name == col_name) {
+                    if !matches!(&c.ty, ScalarTy::Text)
+                        && !matches!(&c.ty, ScalarTy::Option(inner) if matches!(inner.as_ref(), ScalarTy::Text))
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "`redact` column `.{col_name}` must have type `Text` or `Text?`, found `{:?}`",
+                                    c.ty
+                                ),
+                            )
+                            .with_span(span),
+                        );
+                    }
                     c.ty = ScalarTy::Text;
-                    c.tags = TagSet::empty();
+                    c.tags = pc.clone();
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -6124,11 +6465,25 @@ impl<'a> Checker<'a> {
                 };
                 let clears = clears.unwrap_or_else(|| vec!["pii".to_string()]);
                 let mut out_tt = in_tt;
+                clear_table_grouping(&mut out_tt);
                 if let Some(c) = out_tt.cols.iter_mut().find(|c| c.name == col_name) {
+                    if !crate::core::check::is_equatable_ty(&c.ty.to_ty()) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!(
+                                    "`pseudonymize` column `.{col_name}` of type `{:?}` is not equatable",
+                                    c.ty
+                                ),
+                            )
+                            .with_span(span),
+                        );
+                    }
                     c.ty = ScalarTy::Text;
                     for tag in &clears {
                         c.tags = c.tags.remove(tag);
                     }
+                    c.tags = c.tags.union(pc);
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -7906,7 +8261,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let mut ctx_tags = in_tt.row_tags.clone();
+        let mut ctx_tags = in_tt.order_tags.clone();
         for c in &over {
             if let Some(cs) = in_tt.find_col(c) {
                 ctx_tags = ctx_tags.union(&cs.tags);
@@ -7919,6 +8274,7 @@ impl<'a> Checker<'a> {
         }
 
         let mut out_tt = in_tt;
+        clear_table_grouping(&mut out_tt);
         let mut win_items = Vec::new();
         let mut post_derives = Vec::new();
         let mut post_drops = Vec::new();
@@ -8220,13 +8576,31 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Columns NOT in `col`, `over`, or `fill` become `Option(T)` for synthesized gap rows.
+        // Columns NOT in `col`, `over`, or `fill` become `Option(T)` for synthesized gap rows,
+        // and inherit `new_row_tags` + previous `order_tags` matching Core IR `FillGaps`.
+        let time_tags = in_tt
+            .find_col(&col)
+            .map_or_else(TagSet::empty, |c| c.tags.clone());
+        let over_tags = TagSet::union_list(
+            over.iter()
+                .filter_map(|k| in_tt.find_col(k).map(|c| &c.tags)),
+        );
+        let new_row_tags = in_tt.row_tags.union(&time_tags).union(&over_tags);
+        let prev_order_tags = in_tt.order_tags.clone();
         let mut out_tt = in_tt;
+        clear_table_grouping(&mut out_tt);
+        out_tt.row_tags = new_row_tags.clone();
+        out_tt.order_tags = TagSet::empty();
         for c in &mut out_tt.cols {
             let is_key = c.name == col || over.contains(&c.name);
             let is_filled = fill.iter().any(|(fnm, _)| *fnm == c.name);
-            if !is_key && !is_filled {
-                c.ty = ensure_option_scalar(&c.ty);
+            c.agg_kind = AggKind::Raw;
+            c.bucketed = false;
+            if !is_key {
+                if !is_filled {
+                    c.ty = ensure_option_scalar(&c.ty);
+                }
+                c.tags = c.tags.union(&new_row_tags).union(&prev_order_tags);
             }
         }
         (
@@ -8317,20 +8691,29 @@ impl<'a> Checker<'a> {
             .cols
             .iter()
             .filter(|c| c.name != names_from && c.name != values_from)
-            .cloned()
+            .map(|c| ColSpec {
+                agg_kind: AggKind::Raw,
+                ..c.clone()
+            })
             .collect();
+        let id_tags = TagSet::union_list(out_cols.iter().map(|c| &c.tags));
+        let names_tags = names_col
+            .as_ref()
+            .map_or_else(TagSet::empty, |c| c.tags.clone());
+        let new_row_tags = in_tt.row_tags.union(&names_tags).union(&id_tags);
+        let cell_tags = val_tags.union(&new_row_tags).union(&in_tt.order_tags);
         for sc in &static_cols {
             out_cols.push(ColSpec {
                 name: sc.clone(),
                 ty: val_ty.clone(),
-                tags: val_tags.clone(),
+                tags: cell_tags.clone(),
                 bucketed: false,
                 agg_kind: AggKind::Raw,
             });
         }
         let out_tt = TableTy {
             cols: out_cols,
-            row_tags: in_tt.row_tags,
+            row_tags: new_row_tags,
             order_tags: TagSet::empty(),
             grouped_by: None,
             summarized: false,
@@ -8732,93 +9115,95 @@ impl<'a> Checker<'a> {
 
         let out_row_tags = left_tt.row_tags.union(&right_tt.row_tags).union(&key_tags);
 
-        let out_cols = match kind {
-            JoinKind::Semi | JoinKind::Anti => left_tt.cols.clone(),
-            _ => {
-                let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
-                let right_skip: HashSet<&str> = match &join_on {
-                    JoinOn::SameKeys(ks) => ks.iter().map(String::as_str).collect(),
-                    JoinOn::Pairs(_) => HashSet::new(),
-                };
-                let left_names: HashSet<&str> =
-                    left_tt.cols.iter().map(|c| c.name.as_str()).collect();
-                let mut collisions = HashSet::new();
-                for rc in &right_tt.cols {
-                    if !right_skip.contains(rc.name.as_str())
-                        && left_names.contains(rc.name.as_str())
-                    {
-                        collisions.insert(rc.name.clone());
-                    }
+        if !matches!(kind, JoinKind::Semi | JoinKind::Anti) && suffixes.is_none() {
+            let right_skip: HashSet<&str> = match &join_on {
+                JoinOn::SameKeys(ks) => ks.iter().map(String::as_str).collect(),
+                JoinOn::Pairs(_) => HashSet::new(),
+            };
+            let left_names: HashSet<&str> = left_tt.cols.iter().map(|c| c.name.as_str()).collect();
+            let mut collisions = Vec::new();
+            for rc in &right_tt.cols {
+                if !right_skip.contains(rc.name.as_str()) && left_names.contains(rc.name.as_str()) {
+                    collisions.push(rc.name.clone());
                 }
-                if !collisions.is_empty() && suffixes.is_none() {
-                    let mut names: Vec<String> = collisions.into_iter().collect();
-                    names.sort();
-                    if let Some((key, _)) = key_pairs
-                        .iter()
-                        .find(|(lk, rk)| lk == rk && names.contains(lk))
-                    {
-                        names.retain(|n| n != key);
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                format!(
-                                    "join key `.{key}` is on both sides: `left.{key} == right.{key}` keeps both `{key}` columns, which collide"
-                                ),
-                            )
-                            .with_span(span)
-                            .with_hint(format!(
-                                "write `on: .{key}` to keep one `{key}` column, or pass `suffixes: (\"_left\", \"_right\")` to keep both"
-                            )),
-                        );
-                    }
-                    if !names.is_empty() {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                format!(
-                                    "overlapping non-key join column(s): {}; pass `suffixes: (\"_left\", \"_right\")` or `select`/`drop` first",
-                                    names.join(", ")
-                                ),
-                            )
-                            .with_span(span),
-                        );
-                    }
-                    left_tt.cols.clone()
-                } else {
-                    let mut cols = Vec::new();
-                    for lc in &left_tt.cols {
-                        let mut c = lc.clone();
-                        if collisions.contains(&c.name)
-                            && let Some((ls, _)) = &suffixes
-                        {
-                            c.name.push_str(ls);
+            }
+            collisions.sort();
+            collisions.dedup();
+            if let Some((key, _)) = key_pairs
+                .iter()
+                .find(|(lk, rk)| lk == rk && collisions.contains(lk))
+            {
+                collisions.retain(|n| n != key);
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!(
+                            "join key `.{key}` is on both sides: `left.{key} == right.{key}` keeps both `{key}` columns, which collide"
+                        ),
+                    )
+                    .with_span(span)
+                    .with_hint(format!(
+                        "write `on: .{key}` to keep one `{key}` column, or pass `suffixes: (\"_left\", \"_right\")` to keep both"
+                    )),
+                );
+            }
+            if !collisions.is_empty() {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!(
+                            "overlapping non-key join column(s): {}; pass `suffixes: (\"_left\", \"_right\")` or `select`/`drop` first",
+                            collisions.join(", ")
+                        ),
+                    )
+                    .with_span(span),
+                );
+            }
+        }
+
+        let out_cols = match crate::core::check::build_joined_cols(
+            kind,
+            &left_tt.cols,
+            &right_tt.cols,
+            &join_on,
+            &suffixes,
+        ) {
+            Ok(cols) => cols,
+            Err(_) => {
+                // Recovery layout when a join column collision diagnostic was emitted above.
+                match kind {
+                    JoinKind::Semi | JoinKind::Anti => left_tt.cols.clone(),
+                    _ => {
+                        let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+                        let right_skip: HashSet<&str> = match &join_on {
+                            JoinOn::SameKeys(ks) => ks.iter().map(String::as_str).collect(),
+                            JoinOn::Pairs(_) => HashSet::new(),
+                        };
+                        let mut cols = left_tt.cols.clone();
+                        for rc in &right_tt.cols {
+                            if right_skip.contains(rc.name.as_str()) {
+                                continue;
+                            }
+                            let mut c = rc.clone();
+                            if is_left {
+                                c.ty = ensure_option_scalar(&c.ty);
+                            }
+                            cols.push(c);
                         }
-                        cols.push(c);
+                        cols
                     }
-                    for rc in &right_tt.cols {
-                        if right_skip.contains(rc.name.as_str()) {
-                            continue;
-                        }
-                        let mut c = rc.clone();
-                        if collisions.contains(&c.name)
-                            && let Some((_, rs)) = &suffixes
-                        {
-                            c.name.push_str(rs);
-                        }
-                        if is_left {
-                            c.ty = ensure_option_scalar(&c.ty);
-                        }
-                        cols.push(c);
-                    }
-                    cols
                 }
             }
         };
 
+        let out_order_tags = match kind {
+            JoinKind::Semi | JoinKind::Anti => left_tt.order_tags.clone(),
+            _ => left_tt.order_tags.union(&right_tt.order_tags),
+        };
         let out_tt = TableTy {
             cols: out_cols,
             row_tags: out_row_tags,
-            order_tags: TagSet::empty(),
+            order_tags: out_order_tags,
             grouped_by: None,
             summarized: false,
             distinct_by: None,
@@ -8990,7 +9375,7 @@ impl<'a> Checker<'a> {
                                         ctor_name: member.name.clone(),
                                         args: Vec::new(),
                                     },
-                                    LTy::public(Ty::Data(enum_name)),
+                                    LTy::new(Ty::Data(enum_name), pc.clone()),
                                 )
                             } else {
                                 self.diags.push(
@@ -9029,22 +9414,42 @@ impl<'a> Checker<'a> {
                     self.check_hof_app(cur_ex, cur_lty, None, args, sp, env, pc, scope, ret_ctx)
                 }
                 PostfixStep::Index(index, sp) => {
-                    let (iex, ilty) = self.check_expr(index, env, None, pc, scope, ret_ctx);
+                    let key_hint = match &cur_lty.ty {
+                        Ty::Map { key, .. } => Some(key.ty.clone()),
+                        _ => None,
+                    };
+                    let (iex, ilty) =
+                        self.check_expr(index, env, key_hint.as_ref(), pc, scope, ret_ctx);
                     match &cur_lty.ty {
-                        Ty::Map { key, val } => (
-                            ExecExpr::Prim {
-                                op: ExecPrimOp::Core(PrimOp::MapGet),
-                                args: vec![cur_ex, iex],
-                            },
-                            LTy::new(
-                                Ty::Option(Box::new(val.ty.clone())),
-                                cur_lty
-                                    .tags
-                                    .union(&self.whole_value_tags(&ilty))
-                                    .union(&self.whole_value_tags(key))
-                                    .union(&val.tags),
-                            ),
-                        ),
+                        Ty::Map { key, val } => {
+                            if ilty.ty != key.ty {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "`Map` index expects key of type `{:?}`, found `{:?}`",
+                                            key.ty, ilty.ty
+                                        ),
+                                    )
+                                    .with_span(index.span),
+                                );
+                            }
+                            (
+                                ExecExpr::Prim {
+                                    op: ExecPrimOp::Core(PrimOp::MapGet),
+                                    args: vec![cur_ex, iex],
+                                },
+                                LTy::new(
+                                    Ty::Option(Box::new(val.ty.clone())),
+                                    cur_lty
+                                        .tags
+                                        .union(&self.whole_value_tags(&ilty))
+                                        .union(&self.whole_value_tags(key))
+                                        .union(&val.tags)
+                                        .union(pc),
+                                ),
+                            )
+                        }
                         _ => {
                             self.diags.push(
                                 Diagnostic::error(DiagCode::TypeError, "indexing requires a `Map`")
@@ -10037,10 +10442,10 @@ impl<'a> Checker<'a> {
                 };
                 (
                     ExecExpr::Host {
-                        op: ExecHostOp::Core(HostOp::FakeSecret("fake".to_string())),
+                        op: ExecHostOp::Core(HostOp::FakeSecret(TY_FAKE_SECRET.to_string())),
                         args: vec![sex],
                     },
-                    LTy::public(Ty::Secret("fake".to_string())),
+                    LTy::public(Ty::Secret(TY_FAKE_SECRET.to_string())),
                 )
             }
             ("Https", "fake") => {
@@ -10921,17 +11326,10 @@ impl<'a> Checker<'a> {
                     );
                 }
 
-                let mut out_lty = val_lty.clone();
-                out_lty.tags = out_lty.tags.diff(allows);
-                if let Ty::Table(tt) = &out_lty.ty {
-                    let mut cleared_tt = tt.clone();
-                    for col in &mut cleared_tt.cols {
-                        col.tags = col.tags.diff(allows);
-                    }
-                    cleared_tt.row_tags = cleared_tt.row_tags.diff(allows);
-                    cleared_tt.order_tags = cleared_tt.order_tags.diff(allows);
-                    out_lty.ty = Ty::Table(cleared_tt);
-                }
+                let out_lty = LTy::new(
+                    strip_tags_from_ty(&val_lty.ty, allows),
+                    val_lty.tags.diff(allows),
+                );
                 return (
                     ExecExpr::Host {
                         op: ExecHostOp::Core(HostOp::DeclassifyApprove(allows.clone())),
@@ -11387,6 +11785,7 @@ impl<'a> Checker<'a> {
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
 
                 let mut payload_expr: Option<&Expr> = None;
+                let mut is_xlsx_sheets_arg = false;
                 let mut private_expr: Option<&Expr> = None;
                 let mut sanitize_expr: Option<&Expr> = None;
                 for extra in args.iter().skip(1) {
@@ -11419,6 +11818,7 @@ impl<'a> Checker<'a> {
                                     );
                                 } else {
                                     payload_expr = Some(value);
+                                    is_xlsx_sheets_arg = true;
                                 }
                             }
                             "private" => {
@@ -11476,48 +11876,123 @@ impl<'a> Checker<'a> {
                 }
 
                 let (pay_ex, pay_tags) = if let Some(pe) = payload_expr {
-                    let (ex, lty) = self.check_expr(pe, env, None, pc, scope, ret_ctx);
-                    if member.name == "write_markdown" && !matches!(lty.ty, Ty::Report(_)) {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                "`out.write_markdown` requires a `Report` payload",
-                            )
-                            .with_span(pe.span),
-                        );
-                    } else if member.name == "write_svg" && !matches!(lty.ty, Ty::Chart(_)) {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                "`out.write_svg` requires a `Chart` payload",
-                            )
-                            .with_span(pe.span),
-                        );
-                    } else if matches!(member.name.as_str(), "write_text" | "write_file")
-                        && lty.ty != Ty::Text
-                    {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                format!("`out.{}` requires a `Text` payload", member.name),
-                            )
-                            .with_span(pe.span),
-                        );
-                    }
-                    let tags = self.whole_value_tags(&lty);
-                    let coerced = if member.name == "write_parquet"
-                        && let Ty::Table(ref tt) = lty.ty
-                    {
-                        // Materialize exact static column types (including derived/summarized
-                        // columns) even when the table has 0 rows at runtime.
-                        ExecExpr::Prim {
-                            op: ExecPrimOp::TableCoerce(tt.clone()),
-                            args: vec![ex],
+                    if is_xlsx_sheets_arg && let ExprKind::Map(entries) = &pe.kind {
+                        if entries.is_empty() {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`out.write_xlsx` `sheets:` map cannot be empty",
+                                )
+                                .with_span(pe.span),
+                            );
                         }
+                        let mut kv_args = Vec::with_capacity(entries.len() * 2);
+                        let mut sheet_tags = TagSet::empty();
+                        for (k, v) in entries {
+                            let (kex, klty) = match &k.kind {
+                                ExprKind::Ident(s) | ExprKind::CapName(s) => (
+                                    ExecExpr::Lit(Literal::Text(s.clone())),
+                                    LTy::public(Ty::Text),
+                                ),
+                                _ => self.check_expr(k, env, Some(&Ty::Text), pc, scope, ret_ctx),
+                            };
+                            if klty.ty != Ty::Text {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "`out.write_xlsx` sheet names must be `Text`, found `{:?}`",
+                                            klty.ty
+                                        ),
+                                    )
+                                    .with_span(k.span),
+                                );
+                            }
+                            sheet_tags = sheet_tags.union(&self.whole_value_tags(&klty));
+                            let (mut vex, vlty) = self.check_expr(v, env, None, pc, scope, ret_ctx);
+                            if let Ty::Table(ref tt) = vlty.ty {
+                                vex = ExecExpr::Prim {
+                                    op: ExecPrimOp::TableCoerce(tt.clone()),
+                                    args: vec![vex],
+                                };
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!(
+                                            "`out.write_xlsx` `sheets:` values must be `Table`s, found `{:?}`",
+                                            vlty.ty
+                                        ),
+                                    )
+                                    .with_span(v.span),
+                                );
+                            }
+                            sheet_tags = sheet_tags.union(&self.whole_value_tags(&vlty));
+                            kv_args.push(kex);
+                            kv_args.push(vex);
+                        }
+                        (
+                            ExecExpr::Prim {
+                                op: ExecPrimOp::Core(PrimOp::MapLit {
+                                    key_lty: LTy::public(Ty::Text),
+                                    val_lty: LTy::public(Ty::DynamicTable(TagSet::empty())),
+                                }),
+                                args: kv_args,
+                            },
+                            sheet_tags,
+                        )
                     } else {
-                        ex
-                    };
-                    (coerced, tags)
+                        let (ex, lty) = self.check_expr(pe, env, None, pc, scope, ret_ctx);
+                        if member.name == "write_markdown" && !matches!(lty.ty, Ty::Report(_)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`out.write_markdown` requires a `Report` payload",
+                                )
+                                .with_span(pe.span),
+                            );
+                        } else if member.name == "write_svg" && !matches!(lty.ty, Ty::Chart(_)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`out.write_svg` requires a `Chart` payload",
+                                )
+                                .with_span(pe.span),
+                            );
+                        } else if matches!(member.name.as_str(), "write_text" | "write_file")
+                            && lty.ty != Ty::Text
+                        {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!("`out.{}` requires a `Text` payload", member.name),
+                                )
+                                .with_span(pe.span),
+                            );
+                        } else if member.name == "write_xlsx" && !matches!(lty.ty, Ty::Table(_)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`out.write_xlsx` requires a `Table` or `sheets: { ... }` map of `Table`s",
+                                )
+                                .with_span(pe.span),
+                            );
+                        }
+                        let tags = self.whole_value_tags(&lty);
+                        let coerced = if member.name == "write_parquet"
+                            && let Ty::Table(ref tt) = lty.ty
+                        {
+                            // Materialize exact static column types (including derived/summarized
+                            // columns) even when the table has 0 rows at runtime.
+                            ExecExpr::Prim {
+                                op: ExecPrimOp::TableCoerce(tt.clone()),
+                                args: vec![ex],
+                            }
+                        } else {
+                            ex
+                        };
+                        (coerced, tags)
+                    }
                 } else {
                     self.diags.push(
                         Diagnostic::error(
@@ -11601,7 +12076,7 @@ impl<'a> Checker<'a> {
                             "write_xlsx" => HostOp::WriteXlsx,
                             _ => HostOp::WriteFile,
                         };
-                        if has_explicit_private {
+                        if has_explicit_private || is_xlsx_sheets_arg {
                             (
                                 ExecHostOp::WritePrivate { inner: core_op },
                                 vec![rex, pex, pay_ex, priv_ex],
@@ -11637,7 +12112,13 @@ impl<'a> Checker<'a> {
                             )
                             .with_span(span),
                         );
-                        return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                        return (
+                            ExecExpr::TableLit {
+                                schema: TableTy::default(),
+                                rows: Vec::new(),
+                            },
+                            LTy::public(Ty::Table(TableTy::default())),
+                        );
                     }
                 };
                 let mut from_table: Option<String> = None;
@@ -11700,7 +12181,13 @@ impl<'a> Checker<'a> {
                         )
                         .with_span(span),
                     );
-                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                    return (
+                        ExecExpr::TableLit {
+                            schema: TableTy::default(),
+                            rows: Vec::new(),
+                        },
+                        LTy::public(Ty::Table(TableTy::default())),
+                    );
                 };
                 let lookup_name = from_table.as_deref().unwrap_or(&sname);
                 let mut resolved_table_name = lookup_name.to_string();
@@ -11961,17 +12448,17 @@ impl<'a> Checker<'a> {
                                 "`RawReadDB.raw_sql` requires a compile-time constant SQL string literal (no string interpolation or dynamic expressions; bind values via `params: [...]`)",
                             )
                             .with_span(other.span),
-                        );
+                    );
                         return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                     }
                     _ => {
                         self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                "`RawReadDB.raw_sql` requires a constant SQL string literal as its first argument",
-                            )
-                            .with_span(span),
-                        );
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`RawReadDB.raw_sql` requires a constant SQL string literal as its first argument",
+                        )
+                        .with_span(span),
+                    );
                         return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                     }
                 };
@@ -12759,18 +13246,27 @@ impl<'a> Checker<'a> {
                     } else {
                         Some(&el.ty)
                     };
-                    let (aex, alty) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
+                    let (mut aex, alty) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
                     let new_el = if is_unresolved_list(&rlty.ty) {
                         alty
                     } else {
-                        LTy::new(el.ty.clone(), el.tags.union(&alty.tags))
+                        let target_el =
+                            LTy::new(union_ty_tags(&el.ty, &alty.ty), el.tags.union(&alty.tags));
+                        aex = self.coerce_expr(
+                            aex,
+                            &alty,
+                            &target_el,
+                            e.span,
+                            "`List.append` element",
+                        );
+                        target_el
                     };
                     return (
                         ExecExpr::Prim {
                             op: ExecPrimOp::Core(PrimOp::ListAppend),
                             args: vec![rex, aex],
                         },
-                        LTy::new(Ty::List(Box::new(new_el)), rlty.tags),
+                        LTy::new(Ty::List(Box::new(new_el)), rlty.tags.union(pc)),
                     );
                 }
             }
@@ -13117,6 +13613,7 @@ impl<'a> Checker<'a> {
                 // Struct constructor (positional or named fields in any order).
                 if let Some(layout) = self.structs.get(cname).cloned() {
                     let mut ordered: Vec<Option<ExecExpr>> = vec![None; layout.field_names.len()];
+                    let mut extra_arg_tags = pc.clone();
                     for (idx, arg) in args.iter().enumerate() {
                         let (fidx, expr_arg) = match arg {
                             CallArg::Named { name, value, .. } => {
@@ -13143,6 +13640,9 @@ impl<'a> Checker<'a> {
                         if let Some(flty) = layout.field_ltys.get(fidx) {
                             let (mut aex, alty) =
                                 self.check_expr(expr_arg, env, Some(&flty.ty), pc, scope, ret_ctx);
+                            self.record_tagged_ctor(&alty);
+                            extra_arg_tags = extra_arg_tags
+                                .union(&alty.effective_tags().diff(&flty.effective_tags()));
                             aex = self.coerce_expr(
                                 aex,
                                 &alty,
@@ -13163,7 +13663,7 @@ impl<'a> Checker<'a> {
                             ctor_name: cname.to_string(),
                             args: final_args,
                         },
-                        LTy::public(Ty::Data(cname.to_string())),
+                        LTy::new(Ty::Data(cname.to_string()), extra_arg_tags),
                     );
                 }
 
@@ -13214,12 +13714,17 @@ impl<'a> Checker<'a> {
             .cloned()
             .unwrap_or_default();
         let mut cargs = Vec::with_capacity(args.len());
+        let mut extra_arg_tags = pc.clone();
         for (i, arg) in args.iter().enumerate() {
             let e = match arg {
                 CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
             };
             let flty = ctor.fields.get(i);
             let (mut ae, alty) = self.check_expr(e, env, flty.map(|l| &l.ty), pc, scope, ret_ctx);
+            self.record_tagged_ctor(&alty);
+            let declared_field_tags = flty.map_or_else(TagSet::empty, LTy::effective_tags);
+            extra_arg_tags =
+                extra_arg_tags.union(&alty.effective_tags().diff(&declared_field_tags));
             if let Some(flty) = flty {
                 ae = self.coerce_expr(
                     ae,
@@ -13237,7 +13742,7 @@ impl<'a> Checker<'a> {
                 ctor_name: ctor.name,
                 args: cargs,
             },
-            LTy::public(Ty::Data(enum_name)),
+            LTy::new(Ty::Data(enum_name), extra_arg_tags),
         )
     }
 
@@ -13702,12 +14207,26 @@ impl<'a> Checker<'a> {
                 };
             }
         } else {
+            let check_branch_compat = else_body.is_some() && !matches!(expected, Some(Ty::Unit));
             if else_body.is_none() && !else_div && else_lty.ty != Ty::Unit {
                 acc_else = self.discard_branch_to_unit(acc_else, else_lty);
+            } else if check_branch_compat && !else_div && else_lty.ty != resolved_ty {
+                let target_lty = LTy::new(resolved_ty.clone(), all_tags.clone());
+                let eb_span = else_body.as_ref().map_or(cond.span, |eb| eb.else_kw);
+                acc_else = self.coerce_expr(
+                    acc_else,
+                    &else_lty,
+                    &target_lty,
+                    eb_span,
+                    "`if` else branch",
+                );
             }
             while let Some((cex, mut tex, tlty, div, _, _)) = arms.pop() {
                 if else_body.is_none() && !div && tlty.ty != Ty::Unit {
                     tex = self.discard_branch_to_unit(tex, tlty);
+                } else if check_branch_compat && !div && tlty.ty != resolved_ty {
+                    let target_lty = LTy::new(resolved_ty.clone(), all_tags.clone());
+                    tex = self.coerce_expr(tex, &tlty, &target_lty, cond.span, "`if` branch");
                 }
                 acc_else = ExecExpr::IfE {
                     cond: Box::new(cex),
@@ -16200,17 +16719,43 @@ impl<'a> Checker<'a> {
         // - Width subtyping: `src_tt` may carry extra columns; every column required by `dst_tt`
         //   must be present with compatible scalar type (`T <: T?`, literal `Decimal -> Float`)
         //   and `sc.tags ⊆ dc.tags`.
-        // - Row-tag privacy: `src_tt.row_tags ⊆ dst_tt.total_tags()`.
+        // - Row-tag & order-tag privacy: `src_tt.row_tags ∪ src_tt.order_tags ∪ actual.tags ⊆ allowed_table_tags`.
         if let (Ty::Table(src_tt), Ty::Table(dst_tt)) = (&actual.ty, &expected.ty) {
-            let allowed_row_tags = dst_tt.total_tags();
-            if !src_tt.row_tags.is_subset(&allowed_row_tags) {
+            let allowed_table_tags = dst_tt.total_tags().union(&expected.tags);
+            if !actual.tags.is_subset(&allowed_table_tags) {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::PrivacyError,
+                        format!(
+                            "{context}: table sensitivity tags {:?} exceed target {:?}",
+                            actual.tags.elems(),
+                            allowed_table_tags.elems()
+                        ),
+                    )
+                    .with_span(span),
+                );
+            }
+            if !src_tt.row_tags.is_subset(&allowed_table_tags) {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::PrivacyError,
                         format!(
                             "{context}: table carries row sensitivity tags {:?} not permitted by expected schema {:?}",
                             src_tt.row_tags.elems(),
-                            allowed_row_tags.elems()
+                            allowed_table_tags.elems()
+                        ),
+                    )
+                    .with_span(span),
+                );
+            }
+            if !src_tt.order_tags.is_subset(&allowed_table_tags) {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::PrivacyError,
+                        format!(
+                            "{context}: table carries order sensitivity tags {:?} not permitted by expected schema {:?}",
+                            src_tt.order_tags.elems(),
+                            allowed_table_tags.elems()
                         ),
                     )
                     .with_span(span),
@@ -16246,7 +16791,8 @@ impl<'a> Checker<'a> {
                         .with_span(span),
                     );
                 }
-                if !sc.tags.is_subset(&dc.tags) {
+                let allowed_col_tags = dc.tags.union(&expected.tags);
+                if !sc.tags.is_subset(&allowed_col_tags) {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::PrivacyError,
@@ -16254,7 +16800,7 @@ impl<'a> Checker<'a> {
                                 "{context}: column `{}` carries sensitivity tags {:?} not allowed by target {:?}",
                                 dc.name,
                                 sc.tags.elems(),
-                                dc.tags.elems()
+                                allowed_col_tags.elems()
                             ),
                         )
                         .with_span(span),
@@ -16272,33 +16818,297 @@ impl<'a> Checker<'a> {
             return expr;
         }
 
-        // Strictly enforce sensitivity tag non-laundering on all scalar/record boundaries:
-        // tagged values may never flow into an untagged or under-tagged target.
-        if !actual.tags.is_subset(&expected.tags) {
+        // Enforce sensitivity tag non-laundering on outer labels and recursively inside containers.
+        let allowed_outer = expected.tags.clone();
+        if !actual.tags.is_subset(&allowed_outer) {
             self.diags.push(
                 Diagnostic::error(
                     DiagCode::PrivacyError,
                     format!(
                         "{context}: sensitivity tags {:?} exceed target {:?}",
                         actual.tags.elems(),
-                        expected.tags.elems()
+                        allowed_outer.elems()
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        self.check_container_tags(
+            &actual.ty,
+            &expected.ty,
+            &actual.tags,
+            &allowed_outer,
+            span,
+            context,
+        );
+
+        // Spec-only `Secret.fake(...)` coercion to a named `Secret("...")` parameter.
+        if let (Ty::Secret(src_name), Ty::Secret(dst_name)) = (&actual.ty, &expected.ty)
+            && src_name == TY_FAKE_SECRET
+        {
+            if let ExecExpr::Host {
+                op: ExecHostOp::Core(HostOp::FakeSecret(_)),
+                ref args,
+            } = expr
+            {
+                return ExecExpr::Host {
+                    op: ExecHostOp::Core(HostOp::FakeSecret(dst_name.clone())),
+                    args: args.clone(),
+                };
+            }
+            return ExecExpr::Prim {
+                op: ExecPrimOp::RebindFakeSecret(dst_name.clone()),
+                args: vec![expr],
+            };
+        }
+
+        // Polymorphic empty literal coercions (`[]`, `{}`, `none`) and `T <: Option(T)` promotion.
+        if let Ty::List(d_el) = &expected.ty
+            && matches!(
+                expr,
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::ListLit(_)),
+                    ref args
+                } if args.is_empty()
+            )
+            && is_unresolved_list(&actual.ty)
+        {
+            return ExecExpr::Prim {
+                op: ExecPrimOp::Core(PrimOp::ListLit(d_el.as_ref().clone())),
+                args: Vec::new(),
+            };
+        }
+        if let Ty::Map { key, val } = &expected.ty
+            && matches!(
+                expr,
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::MapLit { .. }),
+                    ref args
+                } if args.is_empty()
+            )
+        {
+            return ExecExpr::Prim {
+                op: ExecPrimOp::Core(PrimOp::MapLit {
+                    key_lty: key.as_ref().clone(),
+                    val_lty: val.as_ref().clone(),
+                }),
+                args: Vec::new(),
+            };
+        }
+        if let Ty::Option(inner) = &expected.ty {
+            if matches!(expr, ExecExpr::Lit(Literal::NoneLit(Ty::Unit)))
+                && matches!(&actual.ty, Ty::Option(a_in) if matches!(a_in.as_ref(), Ty::Unit))
+            {
+                return ExecExpr::Lit(Literal::NoneLit(inner.as_ref().clone()));
+            }
+            if self.types_compat_no_diag(&actual.ty, inner) {
+                return ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::SomeVal(actual.ty.clone())),
+                    args: vec![expr],
+                };
+            }
+        }
+
+        // Reproject tuple elements when inner `LTy.tags` widened while keeping structural types compatible.
+        if let (Ty::Tuple(s_elems), Ty::Tuple(d_elems)) = (&actual.ty, &expected.ty)
+            && s_elems.len() == d_elems.len()
+            && s_elems != d_elems
+            && s_elems
+                .iter()
+                .zip(d_elems)
+                .all(|(s, d)| self.types_compat_no_diag(&s.ty, &d.ty))
+        {
+            let tmp = self.fresh("tup_c");
+            let mut body_elems = Vec::with_capacity(d_elems.len());
+            for (idx, (s_el, d_el)) in s_elems.iter().zip(d_elems).enumerate() {
+                let proj = ExecExpr::Proj {
+                    tup: Box::new(ExecExpr::Var(tmp.clone())),
+                    idx: BigInt::from(idx),
+                };
+                let coerced_el = self.coerce_expr(
+                    proj,
+                    &LTy::new(s_el.ty.clone(), s_el.tags.union(&actual.tags)),
+                    &LTy::new(d_el.ty.clone(), d_el.tags.union(&allowed_outer)),
+                    span,
+                    context,
+                );
+                body_elems.push(coerced_el);
+            }
+            return ExecExpr::LetE {
+                name: tmp,
+                lty: actual.clone(),
+                bound: Box::new(expr),
+                body: Box::new(ExecExpr::Tuple(body_elems)),
+            };
+        }
+
+        // Structural type mismatch check (suppress only cascading Unit noise after an earlier error).
+        if !self.types_compat_no_diag(&actual.ty, &expected.ty)
+            && !((actual.ty == Ty::Unit || expected.ty == Ty::Unit) && !self.diags.is_empty())
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!(
+                        "{context}: expected `{:?}`, found `{:?}`",
+                        expected.ty, actual.ty
                     ),
                 )
                 .with_span(span),
             );
         }
 
-        // Scalar/general `T <: Option(T)` promotion.
-        if let Ty::Option(inner) = &expected.ty
-            && **inner == actual.ty
-        {
-            return ExecExpr::Prim {
-                op: ExecPrimOp::Core(PrimOp::SomeVal(actual.ty.clone())),
-                args: vec![expr],
-            };
-        }
-
         expr
+    }
+
+    fn check_container_tags(
+        &mut self,
+        actual_ty: &Ty,
+        expected_ty: &Ty,
+        amb_src: &TagSet,
+        amb_dst: &TagSet,
+        span: Span,
+        context: &str,
+    ) {
+        let emit = |diags: &mut Vec<Diagnostic>, src_tags: &TagSet, dst_tags: &TagSet| {
+            if !src_tags.is_subset(dst_tags) {
+                diags.push(
+                    Diagnostic::error(
+                        DiagCode::PrivacyError,
+                        format!(
+                            "{context}: sensitivity tags {:?} exceed target {:?}",
+                            src_tags.elems(),
+                            dst_tags.elems()
+                        ),
+                    )
+                    .with_span(span),
+                );
+            }
+        };
+        match (actual_ty, expected_ty) {
+            (Ty::List(s_el), Ty::List(d_el)) if !matches!(&s_el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM) =>
+            {
+                let next_s = s_el.tags.union(amb_src);
+                let next_d = d_el.tags.union(amb_dst);
+                emit(&mut self.diags, &next_s, &next_d);
+                self.check_container_tags(&s_el.ty, &d_el.ty, &next_s, &next_d, span, context);
+            }
+            (Ty::Map { key: sk, val: sv }, Ty::Map { key: dk, val: dv }) => {
+                let sk_tags = sk.tags.union(amb_src);
+                let dk_tags = dk.tags.union(amb_dst);
+                emit(&mut self.diags, &sk_tags, &dk_tags);
+                self.check_container_tags(&sk.ty, &dk.ty, &sk_tags, &dk_tags, span, context);
+                let sv_tags = sv.tags.union(amb_src);
+                let dv_tags = dv.tags.union(amb_dst);
+                emit(&mut self.diags, &sv_tags, &dv_tags);
+                self.check_container_tags(&sv.ty, &dv.ty, &sv_tags, &dv_tags, span, context);
+            }
+            (Ty::Tuple(ss), Ty::Tuple(ds)) if ss.len() == ds.len() => {
+                for (s, d) in ss.iter().zip(ds) {
+                    let next_s = s.tags.union(amb_src);
+                    let next_d = d.tags.union(amb_dst);
+                    emit(&mut self.diags, &next_s, &next_d);
+                    self.check_container_tags(&s.ty, &d.ty, &next_s, &next_d, span, context);
+                }
+            }
+            (Ty::Option(si), Ty::Option(di)) => {
+                self.check_container_tags(si, di, amb_src, amb_dst, span, context);
+            }
+            (inner_ty, Ty::Option(di)) => {
+                self.check_container_tags(inner_ty, di, amb_src, amb_dst, span, context);
+            }
+            (
+                Ty::Result {
+                    ok_ty: so,
+                    err_ty: se,
+                },
+                Ty::Result {
+                    ok_ty: do_,
+                    err_ty: de,
+                },
+            ) => {
+                self.check_container_tags(so, do_, amb_src, amb_dst, span, context);
+                self.check_container_tags(se, de, amb_src, amb_dst, span, context);
+            }
+            (Ty::DynamicTable(st), Ty::DynamicTable(dt))
+            | (Ty::Chart(st), Ty::Chart(dt))
+            | (Ty::Report(st), Ty::Report(dt))
+            | (Ty::Profile(st), Ty::Profile(dt)) => {
+                emit(&mut self.diags, &st.union(amb_src), &dt.union(amb_dst));
+            }
+            (Ty::Table(st), Ty::Table(dt)) => {
+                let allowed = dt.total_tags().union(amb_dst);
+                emit(&mut self.diags, &st.total_tags().union(amb_src), &allowed);
+            }
+            _ => {}
+        }
+    }
+
+    fn types_compat_no_diag(&self, actual: &Ty, expected: &Ty) -> bool {
+        if actual == expected {
+            return true;
+        }
+        match (actual, expected) {
+            (Ty::Option(a), Ty::Option(b)) => self.types_compat_no_diag(a, b),
+            (
+                Ty::Result {
+                    ok_ty: ao,
+                    err_ty: ae,
+                },
+                Ty::Result {
+                    ok_ty: bo,
+                    err_ty: be,
+                },
+            ) => self.types_compat_no_diag(ao, bo) && self.types_compat_no_diag(ae, be),
+            (Ty::Tuple(sa), Ty::Tuple(sb)) if sa.len() == sb.len() => sa
+                .iter()
+                .zip(sb)
+                .all(|(x, y)| self.types_compat_no_diag(&x.ty, &y.ty)),
+            (Ty::List(ea), Ty::List(eb)) => {
+                is_unresolved_list(actual)
+                    || is_unresolved_list(expected)
+                    || self.types_compat_no_diag(&ea.ty, &eb.ty)
+            }
+            (Ty::Map { key: ka, val: va }, Ty::Map { key: kb, val: vb }) => {
+                self.types_compat_no_diag(&ka.ty, &kb.ty)
+                    && self.types_compat_no_diag(&va.ty, &vb.ty)
+            }
+            (Ty::DynamicTable(_), Ty::DynamicTable(_))
+            | (Ty::Chart(_), Ty::Chart(_))
+            | (Ty::Report(_), Ty::Report(_))
+            | (Ty::Profile(_), Ty::Profile(_)) => true,
+            (Ty::Secret(a), Ty::Secret(_)) if a == TY_FAKE_SECRET => true,
+            (
+                Ty::HttpsAllow {
+                    host: ha,
+                    allows: aa,
+                },
+                Ty::HttpsAllow { host: hb, .. },
+            ) if ha == hb && aa.contains(TAG_FAKE_NET_DEFAULT) => true,
+            (
+                Ty::LocalHttpAllow {
+                    target: ta,
+                    allows: aa,
+                },
+                Ty::LocalHttpAllow { target: tb, .. },
+            ) if ta == tb && aa.contains(TAG_FAKE_NET_DEFAULT) => true,
+            (
+                Ty::LocalSocketAllow {
+                    target: ta,
+                    allows: aa,
+                },
+                Ty::LocalSocketAllow { target: tb, .. },
+            ) if ta == tb && aa.contains(TAG_FAKE_NET_DEFAULT) => true,
+            (Ty::Table(ta), Ty::Table(tb)) => {
+                ta.cols.len() == tb.cols.len()
+                    && ta
+                        .cols
+                        .iter()
+                        .zip(&tb.cols)
+                        .all(|(x, y)| x.name == y.name && x.ty == y.ty)
+            }
+            _ => false,
+        }
     }
 
     fn whole_value_tags(&self, lty: &LTy) -> TagSet {
@@ -16320,7 +17130,7 @@ impl<'a> Checker<'a> {
                 TagSet::union_owned(
                     fields
                         .into_iter()
-                        .map(|f| f.all_tags().union(&self.data_field_tags(&f.ty, seen))),
+                        .map(|f| f.effective_tags().union(&self.data_field_tags(&f.ty, seen))),
                 )
             }
             Ty::Option(inner) => self.data_field_tags(inner, seen),
@@ -16996,12 +17806,225 @@ fn upsert_col(cols: &mut Vec<ColSpec>, spec: ColSpec) {
 
 fn unsummarize(tt: &mut TableTy) {
     if tt.summarized {
-        for c in &mut tt.cols {
-            c.agg_kind = AggKind::Raw;
+        clear_table_grouping(tt);
+    }
+}
+
+fn clear_table_grouping(tt: &mut TableTy) {
+    for c in &mut tt.cols {
+        c.agg_kind = AggKind::Raw;
+    }
+    tt.grouped_by = None;
+    tt.summarized = false;
+    tt.distinct_by = None;
+}
+
+fn preserve_unconsumed_grouping(
+    plan: ExecPlan,
+    out_tt: &mut TableTy,
+    renames: &[(Ident, Ident)],
+) -> ExecPlan {
+    let Some(old_keys) = out_tt.grouped_by.take() else {
+        return plan;
+    };
+    let mut active_keys: Vec<Ident> = Vec::new();
+    for k in &old_keys {
+        let mapped = renames
+            .iter()
+            .find(|(old_n, _)| old_n == k)
+            .map_or(k, |(_, new_n)| new_n);
+        if out_tt.find_col(mapped).is_some() && !active_keys.contains(mapped) {
+            active_keys.push(mapped.clone());
         }
-        tt.grouped_by = None;
-        tt.summarized = false;
-        tt.distinct_by = None;
+    }
+    if active_keys.is_empty() {
+        clear_table_grouping(out_tt);
+        return plan;
+    }
+    for c in &mut out_tt.cols {
+        c.agg_kind = if active_keys.contains(&c.name) {
+            AggKind::GroupKey
+        } else {
+            AggKind::Raw
+        };
+    }
+    let key_tags = TagSet::union_list(
+        active_keys
+            .iter()
+            .filter_map(|k| out_tt.find_col(k).map(|c| &c.tags)),
+    );
+    out_tt.row_tags = out_tt.row_tags.union(&key_tags);
+    out_tt.grouped_by = Some(active_keys.clone());
+
+    // When `Filter` wraps an immediate `GroupBy` with identical keys, commute them to
+    // `GroupBy(Filter(X, pred), keys)` so SQL pushdown pushes both `WHERE` and `GROUP BY`.
+    let mut inner_plan = plan;
+    if active_keys == old_keys
+        && let ExecPlan::Filter { input, .. } = &mut inner_plan
+        && let ExecPlan::GroupBy {
+            input: gb_in,
+            keys: gb_keys,
+        } = input.as_mut()
+        && *gb_keys == old_keys
+    {
+        let dummy = Box::new(ExecPlan::SourceExpr(Box::new(ExecExpr::Lit(Literal::Unit))));
+        *input = std::mem::replace(gb_in, dummy);
+    }
+    ExecPlan::GroupBy {
+        input: Box::new(inner_plan),
+        keys: active_keys,
+    }
+}
+
+fn distribute_tags_into_container_ty(ty: &Ty, tags: &TagSet) -> Ty {
+    if tags.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::List(el) => Ty::List(Box::new(LTy::new(
+            distribute_tags_into_container_ty(&el.ty, tags),
+            el.tags.union(tags),
+        ))),
+        Ty::Map { key, val } => Ty::Map {
+            key: Box::new(LTy::new(
+                distribute_tags_into_container_ty(&key.ty, tags),
+                key.tags.union(tags),
+            )),
+            val: Box::new(LTy::new(
+                distribute_tags_into_container_ty(&val.ty, tags),
+                val.tags.union(tags),
+            )),
+        },
+        Ty::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| {
+                    LTy::new(
+                        distribute_tags_into_container_ty(&e.ty, tags),
+                        e.tags.union(tags),
+                    )
+                })
+                .collect(),
+        ),
+        Ty::Option(inner) => Ty::Option(Box::new(distribute_tags_into_container_ty(inner, tags))),
+        Ty::Result { ok_ty, err_ty } => Ty::Result {
+            ok_ty: Box::new(distribute_tags_into_container_ty(ok_ty, tags)),
+            err_ty: Box::new(distribute_tags_into_container_ty(err_ty, tags)),
+        },
+        Ty::DynamicTable(ts) => Ty::DynamicTable(ts.union(tags)),
+        Ty::Chart(ts) => Ty::Chart(ts.union(tags)),
+        Ty::Report(ts) => Ty::Report(ts.union(tags)),
+        Ty::Profile(ts) => Ty::Profile(ts.union(tags)),
+        other => other.clone(),
+    }
+}
+
+fn strip_tags_from_ty(ty: &Ty, allows: &TagSet) -> Ty {
+    match ty {
+        Ty::Table(tt) => {
+            let mut cleared_tt = tt.clone();
+            for col in &mut cleared_tt.cols {
+                col.tags = col.tags.diff(allows);
+            }
+            cleared_tt.row_tags = cleared_tt.row_tags.diff(allows);
+            cleared_tt.order_tags = cleared_tt.order_tags.diff(allows);
+            Ty::Table(cleared_tt)
+        }
+        Ty::List(el) => Ty::List(Box::new(LTy::new(
+            strip_tags_from_ty(&el.ty, allows),
+            el.tags.diff(allows),
+        ))),
+        Ty::Map { key, val } => Ty::Map {
+            key: Box::new(LTy::new(
+                strip_tags_from_ty(&key.ty, allows),
+                key.tags.diff(allows),
+            )),
+            val: Box::new(LTy::new(
+                strip_tags_from_ty(&val.ty, allows),
+                val.tags.diff(allows),
+            )),
+        },
+        Ty::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| LTy::new(strip_tags_from_ty(&e.ty, allows), e.tags.diff(allows)))
+                .collect(),
+        ),
+        Ty::Option(inner) => Ty::Option(Box::new(strip_tags_from_ty(inner, allows))),
+        Ty::Result { ok_ty, err_ty } => Ty::Result {
+            ok_ty: Box::new(strip_tags_from_ty(ok_ty, allows)),
+            err_ty: Box::new(strip_tags_from_ty(err_ty, allows)),
+        },
+        Ty::DynamicTable(ts) => Ty::DynamicTable(ts.diff(allows)),
+        Ty::Chart(ts) => Ty::Chart(ts.diff(allows)),
+        Ty::Report(ts) => Ty::Report(ts.diff(allows)),
+        Ty::Profile(ts) => Ty::Profile(ts.diff(allows)),
+        other => other.clone(),
+    }
+}
+
+fn union_ty_tags(a: &Ty, b: &Ty) -> Ty {
+    match (a, b) {
+        (Ty::Option(sa), Ty::Option(sb)) => Ty::Option(Box::new(union_ty_tags(sa, sb))),
+        (
+            Ty::Result {
+                ok_ty: ao,
+                err_ty: ae,
+            },
+            Ty::Result {
+                ok_ty: bo,
+                err_ty: be,
+            },
+        ) => Ty::Result {
+            ok_ty: Box::new(union_ty_tags(ao, bo)),
+            err_ty: Box::new(union_ty_tags(ae, be)),
+        },
+        (Ty::Tuple(sa), Ty::Tuple(sb)) if sa.len() == sb.len() => Ty::Tuple(
+            sa.iter()
+                .zip(sb)
+                .map(|(x, y)| LTy::new(union_ty_tags(&x.ty, &y.ty), x.tags.union(&y.tags)))
+                .collect(),
+        ),
+        (Ty::List(ea), Ty::List(eb)) => Ty::List(Box::new(LTy::new(
+            union_ty_tags(&ea.ty, &eb.ty),
+            ea.tags.union(&eb.tags),
+        ))),
+        (Ty::Map { key: ka, val: va }, Ty::Map { key: kb, val: vb }) => Ty::Map {
+            key: Box::new(LTy::new(
+                union_ty_tags(&ka.ty, &kb.ty),
+                ka.tags.union(&kb.tags),
+            )),
+            val: Box::new(LTy::new(
+                union_ty_tags(&va.ty, &vb.ty),
+                va.tags.union(&vb.tags),
+            )),
+        },
+        (Ty::DynamicTable(sa), Ty::DynamicTable(sb)) => Ty::DynamicTable(sa.union(sb)),
+        (Ty::Chart(sa), Ty::Chart(sb)) => Ty::Chart(sa.union(sb)),
+        (Ty::Report(sa), Ty::Report(sb)) => Ty::Report(sa.union(sb)),
+        (Ty::Profile(sa), Ty::Profile(sb)) => Ty::Profile(sa.union(sb)),
+        (Ty::Table(ta), Ty::Table(tb)) if ta.cols.len() == tb.cols.len() => {
+            let cols = ta
+                .cols
+                .iter()
+                .zip(&tb.cols)
+                .map(|(ca, cb)| ColSpec {
+                    tags: ca.tags.union(&cb.tags),
+                    bucketed: ca.bucketed && cb.bucketed,
+                    agg_kind: AggKind::Raw,
+                    ..ca.clone()
+                })
+                .collect();
+            Ty::Table(TableTy {
+                cols,
+                row_tags: ta.row_tags.union(&tb.row_tags),
+                order_tags: ta.order_tags.union(&tb.order_tags),
+                grouped_by: None,
+                summarized: false,
+                distinct_by: None,
+            })
+        }
+        _ => a.clone(),
     }
 }
 

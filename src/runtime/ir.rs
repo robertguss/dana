@@ -108,6 +108,8 @@ pub enum ExecPrimOp {
     TableBuildDynamic(TableTy),
     /// Coerce a table literal/value into a target `TableTy` (promoting `T` -> `Option(T)` and tags).
     TableCoerce(TableTy),
+    /// Rebind a spec-only `Secret.fake(...)` capability handle to the expected named `Secret` type.
+    RebindFakeSecret(Ident),
     /// Access named field on `Val::Ctor`, `Val::LinearModel`, `Val::StatTest`, or `TableRow` map/tuple.
     RecordField {
         type_name: Ident,
@@ -2368,6 +2370,7 @@ fn extension_name(op: &dyn std::fmt::Debug) -> String {
 fn prim_outside_core(op: &ExecPrimOp) -> String {
     match op {
         ExecPrimOp::ValToText => "string interpolation of a non-`Text` value".to_string(),
+        ExecPrimOp::RebindFakeSecret(_) => "spec `Secret.fake` variable coercion".to_string(),
         _ => extension_name(op),
     }
 }
@@ -3207,9 +3210,9 @@ fn is_const_row_expr(re: &ExecRowExpr) -> bool {
 }
 
 /// Returns `true` when a derived row expression is provably coarsened (via `.round_to(...)`,
-/// an already `bucketed` source column, or `.clamp`/optional/`if`/`??` wrappers around them).
+/// or `.clamp`/optional/`if`/`??` wrappers around them).
 #[must_use]
-pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, cols: &[ColSpec]) -> bool {
+pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, _cols: &[ColSpec]) -> bool {
     match re {
         ExecRowExpr::Prim {
             op: ExecPrimOp::RoundToFloat | ExecPrimOp::RoundToFloatEven,
@@ -3224,24 +3227,20 @@ pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, cols: &[ColSpec]) -> bool {
             args,
         } => args
             .first()
-            .is_some_and(|a| is_exec_row_expr_coarsened(a, cols)),
-        ExecRowExpr::Col(name) => cols
-            .iter()
-            .find(|c| c.name == *name)
-            .is_some_and(|c| c.bucketed),
+            .is_some_and(|a| is_exec_row_expr_coarsened(a, _cols)),
         ExecRowExpr::Coalesce {
             opt_expr,
             default_expr,
         } => {
-            is_exec_row_expr_coarsened(opt_expr, cols)
-                && (is_exec_row_expr_coarsened(default_expr, cols)
+            is_exec_row_expr_coarsened(opt_expr, _cols)
+                && (is_exec_row_expr_coarsened(default_expr, _cols)
                     || is_const_row_expr(default_expr))
         }
         ExecRowExpr::IfE {
             then_br, else_br, ..
         } => {
-            let tc = is_exec_row_expr_coarsened(then_br, cols);
-            let ec = is_exec_row_expr_coarsened(else_br, cols);
+            let tc = is_exec_row_expr_coarsened(then_br, _cols);
+            let ec = is_exec_row_expr_coarsened(else_br, _cols);
             (tc && ec) || (tc && is_const_row_expr(else_br)) || (ec && is_const_row_expr(then_br))
         }
         _ => false,
