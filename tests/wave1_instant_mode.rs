@@ -312,22 +312,21 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
         &dir,
         &InstantLoadOpts::default(),
     )?;
-    let report = diff_datasets(&left, &right, Some("id"), &TagSet::empty());
+    let report = diff_datasets(&left, &right, Some("id"), &TagSet::empty())?;
 
     let kd = report.key_diff.as_ref().ok_or("missing key diff")?;
     assert_eq!(kd.inserted, 1);
     assert_eq!(kd.deleted, 1);
     assert_eq!(kd.updated, 3);
-    assert!(
-        kd.sample_changes
-            .iter()
-            .all(|line| !line.contains("alice_new@example.com")
-                && !line.contains("alice@example.com"))
-    );
-    assert!(
-        kd.sample_changes
-            .iter()
-            .any(|line| line.contains("[REDACTED:pii]"))
+    assert_eq!(
+        kd.sample_changes,
+        [
+            "~ key=1: email: [REDACTED:pii] -> [REDACTED:pii], score: 10 -> 90",
+            "~ key=2: score: 12 -> 95",
+            "~ key=3: score: 11 -> 92",
+            "- key=4",
+            "+ key=5",
+        ]
     );
 
     assert!(two_sample_ks(&[10.0, 11.0, 12.0, 13.0], &[90.0, 92.0, 95.0, 98.0]) > 0.9);
@@ -352,6 +351,19 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
     assert!(html.contains("<!DOCTYPE html>"));
     let json = render_dataset_diff(&report, DiffFormat::Json);
     assert!(json.contains("\"privacy_regressions\""));
+    assert!(
+        json.contains(
+            r#""drift":[{"column":"id","ks":0.250000,"psi":6.214583,"left_mean":2.500000,"right_mean":2.750000},{"column":"score","ks":1.000000,"psi":27.630993,"left_mean":11.500000,"right_mean":93.750000}]"#
+        ),
+        "{json}"
+    );
+    let terminal = render_dataset_diff(&report, DiffFormat::Terminal);
+    assert!(
+        terminal.contains(
+            "  id: KS=0.250 PSI=6.215 mean=2.500->2.750 hist=█▁█▁█▁█▁ -> █▁█▁█▁▁█\n  score: KS=1.000 PSI=27.631 mean=11.500->93.750 hist=█▁▁▁▁▁▁▁ -> ▁▁▁▁▁▁▁█\n"
+        ),
+        "{terminal}"
+    );
 
     let v1 = "module M\nschema S\n  id: Int\n  email: Text [pii]\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\"), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 10)\nend\n";
     let v2 = "module M\nschema S\n  id: Int\n  email: Text\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\", allows: [pii]), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 3)\nend\n";

@@ -871,3 +871,172 @@ fn peek_sorts_each_column_by_its_type() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn diff_text(dir: &Path, left: &str, right: &str, key: &str) -> Result<String, String> {
+    let opts = InstantLoadOpts::default();
+    let left = load_instant_source(left, dir, &opts)?;
+    let right = load_instant_source(right, dir, &opts)?;
+    let report = dana::cli::diff::diff_datasets(&left, &right, Some(key), &TagSet::empty())?;
+    Ok(dana::cli::diff::render_dataset_diff(
+        &report,
+        dana::cli::diff::DiffFormat::Terminal,
+    ))
+}
+
+fn write_csv(dir: &Path, name: &str, text: &str) -> TestResult {
+    fs::write(dir.join(name), text).map_err(|e| e.to_string())
+}
+
+#[test]
+fn diff_lists_keys_in_type_order() -> TestResult {
+    let dir = fixture_dir("diff_order")?;
+
+    write_csv(&dir, "r.csv", "id,v\n2,x\n10,y\n100,z\n")?;
+    let filed = diff_text(&dir, "l.csv", "r.csv", "id")?;
+    assert!(
+        filed.contains(
+            "Row diff: +0 inserted, -0 deleted, ~3 updated\n  \
+             ~ key=2: v: a -> x\n  ~ key=10: v: b -> y\n  ~ key=100: v: c -> z\n"
+        ),
+        "{filed}"
+    );
+
+    write_csv(&dir, "l2.csv", "id,v\n100,c\n7,d\n2,a\n10,b\n")?;
+    write_csv(&dir, "r2.csv", "id,v\n30,n\n2,x\n4,m\n10,b\n100,z\n")?;
+    let mixed = diff_text(&dir, "l2.csv", "r2.csv", "id")?;
+    assert!(
+        mixed.contains(
+            "Row diff: +2 inserted, -1 deleted, ~2 updated\n  \
+             ~ key=2: v: a -> x\n  - key=7\n  ~ key=100: v: c -> z\n  + key=4\n  + key=30\n"
+        ),
+        "{mixed}"
+    );
+
+    write_csv(
+        &dir,
+        "ld.csv",
+        "day,v\n2025-11-01,a\n2025-02-10,b\n2024-12-31,c\n",
+    )?;
+    write_csv(
+        &dir,
+        "rd.csv",
+        "day,v\n2025-11-01,x\n2025-02-10,y\n2024-12-31,z\n",
+    )?;
+    let dated = diff_text(&dir, "ld.csv", "rd.csv", "day")?;
+    assert!(
+        dated.contains(
+            "  ~ key=2024-12-31: v: c -> z\n  ~ key=2025-02-10: v: b -> y\n  \
+             ~ key=2025-11-01: v: a -> x\n"
+        ),
+        "{dated}"
+    );
+
+    write_csv(
+        &dir,
+        "l40.csv",
+        &csv_text("id,v", 40, |i| format!("{},a", 41 - i)),
+    )?;
+    write_csv(
+        &dir,
+        "r40.csv",
+        &csv_text("id,v", 40, |i| format!("{},b", 41 - i)),
+    )?;
+    let capped = diff_text(&dir, "l40.csv", "r40.csv", "id")?;
+    let first_fifteen: String = (1..=15)
+        .map(|k| format!("  ~ key={k}: v: a -> b\n"))
+        .collect();
+    assert!(
+        capped.contains(&format!(
+            "Row diff: +0 inserted, -0 deleted, ~40 updated\n{first_fifteen}Statistical drift:"
+        )),
+        "{capped}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn diff_refuses_a_key_that_is_not_unique() -> TestResult {
+    let dir = fixture_dir("diff_dup")?;
+    write_csv(&dir, "a.csv", "id,v\n4101,a\n7707,b\n")?;
+    write_csv(&dir, "b.csv", "id,v\n4101,a\n7707,b\n7707,c\n7707,d\n")?;
+    write_csv(&dir, "c.csv", "id,v\n4101,a\n7707,b\n4101,c\n")?;
+    write_csv(&dir, "d.csv", "id,v\n7707,b\n7707,c\n9909,d\n9909,e\n")?;
+
+    for (left, right, repeats) in [
+        (
+            "a.csv",
+            "b.csv",
+            "2 row(s) repeat an earlier key in the right source",
+        ),
+        (
+            "c.csv",
+            "d.csv",
+            "1 row(s) repeat an earlier key in the left source, \
+             2 row(s) repeat an earlier key in the right source",
+        ),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dana"))
+            .args(["diff", left, right, "--key", "id"])
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("dana diff: key column `id` is not unique: {repeats}\n")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn diff_matches_an_int_key_to_a_decimal_key_by_value() -> TestResult {
+    let dir = fixture_dir("diff_widen")?;
+    write_csv(&dir, "ints.csv", "id,v\n1,a\n2,b\n3,c\n")?;
+    write_csv(&dir, "decimals.csv", "id,v\n1,a\n2.0,B\n3.5,c\n")?;
+
+    let text = diff_text(&dir, "ints.csv", "decimals.csv", "id")?;
+    assert!(
+        text.contains(
+            "Row diff: +1 inserted, -1 deleted, ~1 updated\n  \
+             ~ key=2: v: b -> B\n  - key=3\n  + key=3.5\n"
+        ),
+        "{text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn diff_redacts_a_tagged_key_column() -> TestResult {
+    let dir = fixture_dir("diff_tagged")?;
+    write_csv(
+        &dir,
+        "before.csv",
+        "email,v\nann@example.com,1\nbob@example.com,2\n",
+    )?;
+    write_csv(
+        &dir,
+        "after.csv",
+        "email,v\nann@example.com,1\nbob@example.com,3\ncat@example.com,4\n",
+    )?;
+
+    let text = diff_text(&dir, "before.csv", "after.csv", "email")?;
+    assert!(
+        text.contains(
+            "Row diff: +1 inserted, -0 deleted, ~1 updated\n  \
+             ~ key=[REDACTED:pii]: v: 2 -> 3\n  + key=[REDACTED:pii]\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("@example.com"), "{text}");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

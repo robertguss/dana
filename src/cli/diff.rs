@@ -4,24 +4,33 @@
 //! KS/PSI/histogram statistical drift (Shared Contract #3 with `driftkeel`), `--git REV1 REV2`
 //! privacy-regression diffing on `.dana` scripts, and terminal / Markdown / HTML / JSON output.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::base::SourceMap;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
-use crate::core::syntax::{Policy, TagSet};
+use crate::core::bigint::{BigInt, DEC_SCALE};
+use crate::core::syntax::{ColSpec, Policy, ScalarTy, TagSet};
 use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{TableVal, Val, redact_tags, unwrap_numeric_float};
+use crate::oracle::value::{Val, redact_tags, render_decimal, val_cmp};
 use crate::repl::format_public_cell;
+use crate::stats::extract_numeric_col_vm;
 use crate::stats::profile::format_scalar_ty_name;
 use crate::syntax::{
     CallArg, Expr, ExprKind, FnStmt, Module, Stmt, StmtKind, TopItem, TypeArg, TypeKind,
     parse_module,
 };
+use crate::vm::VmTable;
+use crate::vm::key::eq_col_cells;
+
+type RowPos = (usize, usize);
+
+const SAMPLE_LIMIT: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffFormat {
@@ -263,7 +272,13 @@ pub(crate) fn cmd_diff(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let report = diff_datasets(&left, &right, key_col.as_deref(), &allowed_show);
+        let report = match diff_datasets(&left, &right, key_col.as_deref(), &allowed_show) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("dana diff: {e}");
+                return 1;
+            }
+        };
         print!("{}", render_dataset_diff(&report, format));
         if fail_on_regression && !report.privacy_regressions.is_empty() {
             1
@@ -284,34 +299,33 @@ fn check_diff_policy(policy: Option<&Policy>, allowed_show: &TagSet) -> Result<(
 }
 
 /// Compute schema, key-row, KS/PSI statistical drift, and privacy-regression diffs between two datasets.
-#[must_use]
 pub fn diff_datasets(
     left: &LoadedSource,
     right: &LoadedSource,
     key_col: Option<&str>,
     allowed_show: &TagSet,
-) -> DatasetDiffReport {
-    let ltv = &left.table.to_table_val();
-    let rtv = &right.table.to_table_val();
+) -> Result<DatasetDiffReport, String> {
+    let ltbl = left.table.as_ref();
+    let rtbl = right.table.as_ref();
 
     let mut schema_changes = Vec::new();
     let mut privacy_regressions = Vec::new();
-    let lmap: HashMap<&str, usize> = ltv
+    let lmap: HashMap<&str, usize> = ltbl
         .cols
         .iter()
         .enumerate()
         .map(|(i, c)| (c.name.as_str(), i))
         .collect();
-    let rmap: HashMap<&str, usize> = rtv
+    let rmap: HashMap<&str, usize> = rtbl
         .cols
         .iter()
         .enumerate()
         .map(|(i, c)| (c.name.as_str(), i))
         .collect();
 
-    for lc in &ltv.cols {
+    for lc in &ltbl.cols {
         if let Some(&ri) = rmap.get(lc.name.as_str()) {
-            let rc = &rtv.cols[ri];
+            let rc = &rtbl.cols[ri];
             let lt = format_scalar_ty_name(&lc.ty);
             let rt = format_scalar_ty_name(&rc.ty);
             if lt != rt {
@@ -349,7 +363,7 @@ pub fn diff_datasets(
             });
         }
     }
-    for rc in &rtv.cols {
+    for rc in &rtbl.cols {
         if !lmap.contains_key(rc.name.as_str()) {
             schema_changes.push(SchemaChange {
                 column: rc.name.clone(),
@@ -367,29 +381,22 @@ pub fn diff_datasets(
         }
     }
 
-    let key_diff = key_col.and_then(|k| compute_key_diff(ltv, rtv, k, allowed_show));
+    let key_diff = match key_col {
+        Some(k) => compute_key_diff(ltbl, rtbl, k, allowed_show)?,
+        None => None,
+    };
 
     let mut drift = Vec::new();
-    for (li, lc) in ltv.cols.iter().enumerate() {
+    for lc in &ltbl.cols {
         let Some(&ri) = rmap.get(lc.name.as_str()) else {
             continue;
         };
-        let rc = &rtv.cols[ri];
+        let rc = &rtbl.cols[ri];
         if !lc.tags.diff(allowed_show).is_empty() || !rc.tags.diff(allowed_show).is_empty() {
             continue;
         }
-        let lvals: Vec<f64> = ltv
-            .rows
-            .iter()
-            .filter_map(|r| r.cells.get(li).and_then(unwrap_numeric_float))
-            .filter(|v| v.is_finite())
-            .collect();
-        let rvals: Vec<f64> = rtv
-            .rows
-            .iter()
-            .filter_map(|r| r.cells.get(ri).and_then(unwrap_numeric_float))
-            .filter(|v| v.is_finite())
-            .collect();
+        let lvals = extract_numeric_col_vm(ltbl, &lc.name).unwrap_or_default();
+        let rvals = extract_numeric_col_vm(rtbl, &rc.name).unwrap_or_default();
         if lvals.len() >= 2 && rvals.len() >= 2 {
             let ks_stat = two_sample_ks(&lvals, &rvals);
             let psi = compute_psi(&lvals, &rvals, 10);
@@ -417,119 +424,168 @@ pub fn diff_datasets(
         }
     }
 
-    DatasetDiffReport {
+    Ok(DatasetDiffReport {
         left_label: left.spec.clone(),
         right_label: right.spec.clone(),
-        left_rows: ltv.rows.len(),
-        right_rows: rtv.rows.len(),
+        left_rows: ltbl.total_rows(),
+        right_rows: rtbl.total_rows(),
         schema_changes,
         key_diff,
         drift,
         privacy_regressions,
-    }
+    })
 }
 
 fn compute_key_diff(
-    ltv: &TableVal,
-    rtv: &TableVal,
+    ltbl: &VmTable,
+    rtbl: &VmTable,
     key_name: &str,
     allowed_show: &TagSet,
-) -> Option<KeyRowDiff> {
-    let lki = ltv.cols.iter().position(|c| c.name == key_name)?;
-    let rki = rtv.cols.iter().position(|c| c.name == key_name)?;
-    let key_redacted = !ltv.cols[lki].tags.diff(allowed_show).is_empty()
-        || !rtv.cols[rki].tags.diff(allowed_show).is_empty();
-
-    let mut lrows: BTreeMap<String, usize> = BTreeMap::new();
-    for (ri, r) in ltv.rows.iter().enumerate() {
-        let k = cell_plain(r.cells.get(lki));
-        lrows.insert(k, ri);
-    }
-    let mut rrows: BTreeMap<String, usize> = BTreeMap::new();
-    for (ri, r) in rtv.rows.iter().enumerate() {
-        let k = cell_plain(r.cells.get(rki));
-        rrows.insert(k, ri);
-    }
-
-    let common_cols: Vec<(String, usize, usize, TagSet)> = ltv
+) -> Result<Option<KeyRowDiff>, String> {
+    let (Some(lki), Some(rki)) = (ltbl.find_col_idx(key_name), rtbl.find_col_idx(key_name)) else {
+        return Ok(None);
+    };
+    let key_tags = ltbl.cols[lki]
+        .tags
+        .union(&rtbl.cols[rki].tags)
+        .diff(allowed_show);
+    let show_key = |k: &Val| {
+        if key_tags.is_empty() {
+            format_public_cell(k)
+        } else {
+            redact_tags(&key_tags)
+        }
+    };
+    let common_cols: Vec<(&str, usize, usize, TagSet)> = ltbl
         .cols
         .iter()
         .enumerate()
+        .filter(|&(li, _)| li != lki)
         .filter_map(|(li, lc)| {
-            let ri = rtv.cols.iter().position(|rc| rc.name == lc.name)?;
-            Some((lc.name.clone(), li, ri, lc.tags.union(&rtv.cols[ri].tags)))
+            let ri = rtbl.find_col_idx(&lc.name)?;
+            let hidden = lc.tags.union(&rtbl.cols[ri].tags).diff(allowed_show);
+            Some((lc.name.as_str(), li, ri, hidden))
         })
         .collect();
-
-    let mut inserted = 0usize;
-    let mut deleted = 0usize;
-    let mut updated = 0usize;
-    let mut sample_changes = Vec::new();
-
-    for (k, &li) in &lrows {
-        let display_k = if key_redacted {
-            redact_tags(
-                &ltv.cols[lki]
-                    .tags
-                    .union(&rtv.cols[rki].tags)
-                    .diff(allowed_show),
-            )
-        } else {
-            k.clone()
-        };
-        if let Some(&ri) = rrows.get(k) {
-            let mut diffs = Vec::new();
-            for (cname, lci, rci, tags) in &common_cols {
-                let lv = cell_plain(ltv.rows[li].cells.get(*lci));
-                let rv = cell_plain(rtv.rows[ri].cells.get(*rci));
-                if lv != rv {
-                    let unallowed = tags.diff(allowed_show);
-                    if unallowed.is_empty() {
-                        diffs.push(format!("{cname}: {lv} -> {rv}"));
-                    } else {
-                        let m = redact_tags(&unallowed);
-                        diffs.push(format!("{cname}: {m} -> {m}"));
-                    }
+    let cell_changes = |(lb, lr): RowPos, (rb, rr): RowPos| {
+        common_cols
+            .iter()
+            .filter_map(move |(name, li, ri, hidden)| {
+                let lcol = &ltbl.batches[lb].cols[*li];
+                let rcol = &rtbl.batches[rb].cols[*ri];
+                if eq_col_cells(lcol, lr, rcol, rr) {
+                    return None;
                 }
-            }
-            if !diffs.is_empty() {
-                updated += 1;
-                if sample_changes.len() < 15 {
-                    sample_changes.push(format!("~ key={display_k}: {}", diffs.join(", ")));
-                }
-            }
-        } else {
-            deleted += 1;
-            if sample_changes.len() < 15 {
-                sample_changes.push(format!("- key={display_k}"));
-            }
-        }
-    }
-    for k in rrows.keys() {
-        if !lrows.contains_key(k) {
-            inserted += 1;
-            if sample_changes.len() < 15 {
-                let display_k = if key_redacted {
-                    redact_tags(
-                        &ltv.cols[lki]
-                            .tags
-                            .union(&rtv.cols[rki].tags)
-                            .diff(allowed_show),
-                    )
+                let lv = format_public_cell(&lcol.get_val(lr));
+                let rv = format_public_cell(&rcol.get_val(rr));
+                if lv == rv {
+                    None
+                } else if hidden.is_empty() {
+                    Some(format!("{name}: {lv} -> {rv}"))
                 } else {
-                    k.clone()
-                };
-                sample_changes.push(format!("+ key={display_k}"));
+                    let m = redact_tags(hidden);
+                    Some(format!("{name}: {m} -> {m}"))
+                }
+            })
+    };
+
+    let widen = is_decimal(&ltbl.cols[lki]) || is_decimal(&rtbl.cols[rki]);
+    let mut lrows: HashMap<String, (RowPos, bool)> = HashMap::with_capacity(ltbl.total_rows());
+    lrows.extend(column_cells(ltbl, lki).map(|(lpos, key)| (key_text(&key, widen), (lpos, false))));
+    let mut matched = 0usize;
+    let mut updated = 0usize;
+    let mut changed = Vec::new();
+    let mut right_only = HashSet::new();
+    let mut added = Vec::new();
+    for (rpos, key) in column_cells(rtbl, rki) {
+        let text = key_text(&key, widen);
+        if let Some((lpos, seen)) = lrows.get_mut(&text) {
+            if !std::mem::replace(seen, true) {
+                matched += 1;
+                let lpos = *lpos;
+                if cell_changes(lpos, rpos).next().is_some() {
+                    updated += 1;
+                    keep_first(&mut changed, cell_at(ltbl, lki, lpos), |key| {
+                        let cells: Vec<String> = cell_changes(lpos, rpos).collect();
+                        format!("~ key={}: {}", show_key(key), cells.join(", "))
+                    });
+                }
             }
+        } else if right_only.insert(text) {
+            keep_first(&mut added, key, |key| format!("+ key={}", show_key(key)));
         }
     }
 
-    Some(KeyRowDiff {
-        inserted,
-        deleted,
+    let repeats: Vec<String> = [
+        ("left", ltbl.total_rows() - lrows.len()),
+        ("right", rtbl.total_rows() - matched - right_only.len()),
+    ]
+    .into_iter()
+    .filter(|&(_, n)| n > 0)
+    .map(|(side, n)| format!("{n} row(s) repeat an earlier key in the {side} source"))
+    .collect();
+    if !repeats.is_empty() {
+        return Err(format!(
+            "key column `{key_name}` is not unique: {}",
+            repeats.join(", ")
+        ));
+    }
+
+    for &(lpos, seen) in lrows.values() {
+        if !seen {
+            keep_first(&mut changed, cell_at(ltbl, lki, lpos), |key| {
+                format!("- key={}", show_key(key))
+            });
+        }
+    }
+    Ok(Some(KeyRowDiff {
+        inserted: right_only.len(),
+        deleted: lrows.len() - matched,
         updated,
-        sample_changes,
+        sample_changes: changed
+            .into_iter()
+            .chain(added)
+            .map(|(_, line)| line)
+            .take(SAMPLE_LIMIT)
+            .collect(),
+    }))
+}
+
+fn is_decimal(col: &ColSpec) -> bool {
+    match &col.ty {
+        ScalarTy::Option(inner) => **inner == ScalarTy::Decimal,
+        ty => *ty == ScalarTy::Decimal,
+    }
+}
+
+fn column_cells(tbl: &VmTable, col_idx: usize) -> impl Iterator<Item = (RowPos, Val)> {
+    tbl.batches.iter().enumerate().flat_map(move |(bi, b)| {
+        b.active_indices().into_iter().map(move |r| {
+            let r = usize::from(r);
+            ((bi, r), b.cols[col_idx].get_val(r))
+        })
     })
+}
+
+fn key_text(key: &Val, widen: bool) -> String {
+    match key {
+        Val::OptSome(inner) => key_text(inner, widen),
+        Val::Int(n) if widen => render_decimal(&(n * &BigInt::from(DEC_SCALE))),
+        other => format_public_cell(other),
+    }
+}
+
+fn cell_at(tbl: &VmTable, col_idx: usize, (bi, r): RowPos) -> Val {
+    tbl.batches[bi].cols[col_idx].get_val(r)
+}
+
+fn keep_first(sample: &mut Vec<(Val, String)>, key: Val, line: impl FnOnce(&Val) -> String) {
+    let at = sample.partition_point(|(k, _)| val_cmp(k, &key) != Ordering::Greater);
+    if at < SAMPLE_LIMIT {
+        let line = line(&key);
+        sample.insert(at, (key, line));
+        sample.truncate(SAMPLE_LIMIT);
+    }
 }
 
 /// Compute the two-sample Kolmogorov-Smirnov statistic `D in [0, 1]`.
@@ -624,10 +680,6 @@ fn unicode_hist(vals: &[f64], min: f64, max: f64) -> String {
         .iter()
         .map(|&c| BARS[(c * (BARS.len() - 1)) / max_c])
         .collect()
-}
-
-fn cell_plain(v: Option<&Val>) -> String {
-    v.map_or_else(|| "none".to_string(), format_public_cell)
 }
 
 #[derive(Default)]
