@@ -54,6 +54,10 @@ Key design rules:
   `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `Console`,
   `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
+- **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
+  `main ... : Result(Int, E)` exits with `n` for `Ok(n)`. For `Error(e)` it writes `e` to stderr
+  and exits `1`, on both `dana run` and `dana run --oracle`, and `dana run --json` reports
+  `"ok": false`. An `e` whose type carries sensitivity tags prints as `[REDACTED:<tags>]`.
 - **Keyword-delimited blocks.** Blocks open with `schema`, `struct`, `enum`, `fn`, `if`
   (block form), `case`, `for`, `while`, `table`, `examples`, or `test`, and close with `end`.
   Indentation is purely stylistic (`dana format` uses 2 spaces).
