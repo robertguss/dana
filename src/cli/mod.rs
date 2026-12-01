@@ -694,6 +694,7 @@ fn cmd_check(args: &[String]) -> i32 {
 
     let mut sm = SourceMap::new();
     let mut all_diags = Vec::new();
+    let mut tiers = Vec::new();
     for path in expanded {
         let policy = match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
             Ok(p) => p,
@@ -746,8 +747,35 @@ fn cmd_check(args: &[String]) -> i32 {
                 match check_resolved_with_lock(&resolved, &sm, effective_lock.as_ref()) {
                     Ok(checked) => {
                         all_diags.extend(checked.warnings.iter().cloned());
-                        if let Err(d) = lower_program(checked) {
-                            all_diags.push(d);
+                        match lower_program(checked) {
+                            Ok(lowered) if json_out => {
+                                tiers.push(to_json_compact(&JsonValue::Object(vec![
+                                    ("code".to_string(), JsonValue::Str("tier".to_string())),
+                                    ("severity".to_string(), JsonValue::Str("info".to_string())),
+                                    (
+                                        "message".to_string(),
+                                        JsonValue::Str(lowered.tier_summary()),
+                                    ),
+                                    (
+                                        "file".to_string(),
+                                        JsonValue::Str(path.display().to_string()),
+                                    ),
+                                    (
+                                        "formal_tier".to_string(),
+                                        JsonValue::Str(lowered.formal_tier().to_string()),
+                                    ),
+                                    (
+                                        "outside_core_reason".to_string(),
+                                        lowered
+                                            .outside_core_reason
+                                            .map_or(JsonValue::Null, JsonValue::Str),
+                                    ),
+                                ])))
+                            }
+                            Ok(lowered) => {
+                                println!("{}: {}", path.display(), lowered.tier_summary());
+                            }
+                            Err(d) => all_diags.push(d),
                         }
                     }
                     Err(ds) => all_diags.extend(ds),
@@ -758,7 +786,16 @@ fn cmd_check(args: &[String]) -> i32 {
     }
 
     if json_out {
-        println!("{}", render_diagnostics_json(&all_diags, &sm));
+        let diags_json = render_diagnostics_json(&all_diags, &sm);
+        let diags = diags_json
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .filter(|inner| !inner.is_empty());
+        let entries: Vec<&str> = diags
+            .into_iter()
+            .chain(tiers.iter().map(String::as_str))
+            .collect();
+        println!("[{}]", entries.join(","));
     } else {
         for d in &all_diags {
             eprint!("{}", render_diagnostic(d, &sm));
@@ -1466,7 +1503,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             };
-            return emit_run_result_json(&res);
+            return emit_run_result_json(&res, lowered.formal_tier());
         }
         eprintln!("{cmd_name}: {message}");
         return 1;
@@ -1490,11 +1527,6 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     return 1;
                 }
             };
-            let formal_tier = if lowered.verified_core.is_some() {
-                "core-v0.1-lean-verified"
-            } else {
-                "surface-checked"
-            };
             let src_hash = sha256_file_hex(&path);
             let pol_hash = policy_path.as_deref().and_then(sha256_file_hex);
             let lock_hash = lock_path.as_deref().and_then(sha256_file_hex);
@@ -1512,7 +1544,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     vendor_lock_sha256: vendor_hash.clone(),
                     schema_lock_sha256: lock_hash.clone(),
                     policy_sha256: pol_hash.clone(),
-                    formal_tier: formal_tier.to_string(),
+                    formal_tier: lowered.formal_tier().to_string(),
                     min_group_size: policy_min_k,
                     suppressed_rows: 0,
                     inputs: Vec::new(),
@@ -1529,7 +1561,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         }
     }
     if json_out {
-        return emit_run_result_json(&res);
+        return emit_run_result_json(&res, lowered.formal_tier());
     }
     match res {
         RunResult::Ok {
@@ -1576,9 +1608,15 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     }
 }
 
-fn emit_run_result_json(res: &RunResult) -> i32 {
+fn emit_run_result_json(res: &RunResult, formal_tier: &str) -> i32 {
     let str_arr = |lines: &[String]| -> JsonValue {
         JsonValue::Array(lines.iter().cloned().map(JsonValue::Str).collect())
+    };
+    let tier = || {
+        (
+            "formal_tier".to_string(),
+            JsonValue::Str(formal_tier.to_string()),
+        )
     };
     match res {
         RunResult::Ok {
@@ -1592,6 +1630,7 @@ fn emit_run_result_json(res: &RunResult) -> i32 {
                 ("exit_code".to_string(), JsonValue::Number(code.to_string())),
                 ("stdout".to_string(), str_arr(stdout)),
                 ("stderr".to_string(), str_arr(stderr)),
+                tier(),
             ]);
             println!("{}", to_json_compact(&obj));
             code
@@ -1614,6 +1653,7 @@ fn emit_run_result_json(res: &RunResult) -> i32 {
                 ("stdout".to_string(), str_arr(stdout)),
                 ("stderr".to_string(), str_arr(stderr)),
                 ("bug".to_string(), bug_obj),
+                tier(),
             ]);
             println!("{}", to_json_compact(&obj));
             1
@@ -1629,6 +1669,7 @@ fn emit_run_result_json(res: &RunResult) -> i32 {
                 ("stdout".to_string(), str_arr(stdout)),
                 ("stderr".to_string(), str_arr(stderr)),
                 ("error".to_string(), JsonValue::Str(message.clone())),
+                tier(),
             ]);
             println!("{}", to_json_compact(&obj));
             1
@@ -2423,8 +2464,11 @@ fn cmd_explain(args: &[String]) -> i32 {
         }
     };
 
-    let report =
-        render_explain_report(&lowered.exec, explicit_dialect, schema_lock.as_ref(), &path);
+    let report = format!(
+        "verification tier: {}\n{}",
+        lowered.tier_summary(),
+        render_explain_report(&lowered.exec, explicit_dialect, schema_lock.as_ref(), &path)
+    );
     if json_out {
         println!(
             "{}",

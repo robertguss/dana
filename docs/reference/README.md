@@ -1223,6 +1223,27 @@ dana --version | -V
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live
 database schema validation during `dana check` is planned for Wave 1.
 
+**Verification tier:** every program that checks is in one of two tiers.
+`core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core
+verifier, the subset covered by the Lean proofs. `surface-checked` means the surface checker
+accepted the program and at least one construct is outside Core IR v0.1.
+
+- `dana check` prints one line per checked file on stdout. A `surface-checked` line names the
+  first construct outside Core IR v0.1:
+
+  ```text
+  clean.dana: core-v0.1-lean-verified
+  report.dana: surface-checked (outside Core IR v0.1: a `for` loop)
+  ```
+
+- `dana check --json` prints one array: the diagnostics, then one record per checked file with
+  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier` and
+  `outside_core_reason` (`null` for a verified program). The array is not empty on a clean
+  check; the exit code says whether the check passed.
+- `dana explain` starts with a `verification tier: ...` line.
+- `dana run --json` and `dana dry-run --json` add `formal_tier` to the result of a program that
+  compiled.
+
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
   around operators/annotations (`fn f(x: Int) : Int`), and aligned `|>` multi-line pipelines.
