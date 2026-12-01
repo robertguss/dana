@@ -780,3 +780,111 @@ fn instant_query_and_trace_run_the_filed_group_by_pipeline() -> TestResult {
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const REGIONS_CSV: &str = "region,amount_cents\nEast,100\nNorth,75\nEast,50\nWest,250\n";
+
+const AFTER_SUMMARIZE: [(&str, &str); 6] = [
+    ("where(.n > 1)", "region,n\nEast,2\n"),
+    ("select(.n)", "n\n2\n1\n1\n"),
+    ("drop(.n)", "region\nEast\nNorth\nWest\n"),
+    (
+        "rename(orders: .n)",
+        "region,orders\nEast,2\nNorth,1\nWest,1\n",
+    ),
+    (
+        "derive(twice: .n * 2)",
+        "region,n,twice\nEast,2,4\nNorth,1,2\nWest,1,2\n",
+    ),
+    ("distinct(.n)", "region,n\nEast,2\nNorth,1\n"),
+];
+
+fn after_summarize_module(verb: &str) -> String {
+    format!(
+        "module AfterSummarize\n\n\
+         schema Order\n  region: Text\n  amount_cents: Int\nend\n\n\
+         fn shaped(orders: Table(Order))\n  \
+         orders |> group_by(.region) |> summarize(n: count()) |> {verb}\nend\n\n\
+         fn main(console: Console) : Int\n  \
+         orders = table\n    \
+         | region  | amount_cents |\n    \
+         | \"East\"  | 100          |\n    \
+         | \"North\" | 75           |\n    \
+         | \"East\"  | 50           |\n    \
+         | \"West\"  | 250          |\n  \
+         end\n  \
+         console.print_table(shaped(orders))\n  0\nend\n"
+    )
+}
+
+fn printed_table_as_csv(stdout: &str) -> String {
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with("| -"))
+        .map(|line| {
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            cells.join(",") + "\n"
+        })
+        .collect()
+}
+
+#[test]
+fn table_verb_after_summarize_is_a_function_result_on_both_engines() -> TestResult {
+    let dir = tier_dir("after_summarize_fn")?;
+    for (verb, rows) in AFTER_SUMMARIZE {
+        fs::write(dir.join("shaped.dana"), after_summarize_module(verb))?;
+        for args in [
+            &["run", "shaped.dana"][..],
+            &["run", "--oracle", "shaped.dana"],
+        ] {
+            let out = dana(&dir, args)?;
+            assert!(out.status.success(), "{verb} {args:?}: {out:?}");
+            assert_eq!(
+                printed_table_as_csv(&String::from_utf8_lossy(&out.stdout)),
+                rows,
+                "{verb} {args:?}"
+            );
+        }
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn table_verb_after_summarize_runs_as_an_instant_query() -> TestResult {
+    let dir = tier_dir("after_summarize_q")?;
+    fs::write(dir.join("regions.csv"), REGIONS_CSV)?;
+    let query = |pipeline: &str| dana(&dir, &["q", "regions.csv", pipeline, "--format", "csv"]);
+    for (verb, rows) in AFTER_SUMMARIZE {
+        let out = query(&format!(
+            "|> group_by(.region) |> summarize(n: count()) |> {verb}"
+        ))?;
+        assert!(out.status.success(), "{verb}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), rows, "{verb}");
+    }
+    let still_grouped =
+        query("|> group_by(.region) |> where(.amount_cents > 60) |> summarize(n: count())")?;
+    assert_eq!(
+        String::from_utf8_lossy(&still_grouped.stdout),
+        "region,n\nEast,1\nNorth,1\nWest,1\n"
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn suppress_small_groups_must_follow_summarize_directly() -> TestResult {
+    let verbs = AFTER_SUMMARIZE.iter().map(|(verb, _)| *verb);
+    for verb in std::iter::once("sort_by(.n)").chain(verbs) {
+        let errors = checker_errors(&sales_module(&format!(
+            "sales |> group_by(.region) |> summarize(n: count()) |> {verb} \
+             |> suppress_small_groups(min: 5)"
+        )))?;
+        assert_eq!(errors.len(), 1, "{verb}: {errors:?}");
+        assert_eq!(
+            errors[0].0,
+            "`suppress_small_groups` requires a summarized table (after `summarize(...)`)",
+            "{verb}"
+        );
+    }
+    Ok(())
+}

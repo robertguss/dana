@@ -5323,6 +5323,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut out_tt = in_tt;
                 out_tt.row_tags = out_tt.row_tags.union(&re_tags);
+                unsummarize(&mut out_tt);
                 (
                     ExecExpr::Rel(Box::new(ExecPlan::Filter {
                         input: Box::new(in_plan),
@@ -5409,6 +5410,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut out_tt = in_tt;
                 out_tt.cols = out_cols;
+                unsummarize(&mut out_tt);
                 (
                     ExecExpr::Rel(Box::new(plan)),
                     LTy::new(Ty::Table(out_tt), outer_tags),
@@ -5433,6 +5435,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut out_tt = in_tt;
                 out_tt.cols.retain(|c| !drop_cols.contains(&c.name));
+                unsummarize(&mut out_tt);
                 if out_tt.cols.is_empty() {
                     self.diags.push(
                         Diagnostic::error(
@@ -5453,6 +5456,7 @@ impl<'a> Checker<'a> {
             "rename" => {
                 let mut pairs = Vec::new();
                 let mut out_tt = in_tt;
+                unsummarize(&mut out_tt);
                 for arg in args {
                     if let CallArg::Named { name, value, .. } = arg
                         && let ExprKind::DotField(m) = &value.kind
@@ -5489,6 +5493,7 @@ impl<'a> Checker<'a> {
             "derive" => {
                 let mut items = Vec::new();
                 let mut out_tt = in_tt;
+                unsummarize(&mut out_tt);
                 for arg in args {
                     let CallArg::Named { name, value, .. } = arg else {
                         self.diags.push(
@@ -5687,6 +5692,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut out_tt = in_tt;
                 out_tt.row_tags = out_tt.row_tags.union(&key_tags);
+                unsummarize(&mut out_tt);
                 (
                     ExecExpr::Rel(Box::new(ExecPlan::Distinct {
                         input: Box::new(in_plan),
@@ -16834,6 +16840,17 @@ fn upsert_col(cols: &mut Vec<ColSpec>, spec: ColSpec) {
         *existing = spec;
     } else {
         cols.push(spec);
+    }
+}
+
+fn unsummarize(tt: &mut TableTy) {
+    if tt.summarized {
+        for c in &mut tt.cols {
+            c.agg_kind = AggKind::Raw;
+        }
+        tt.grouped_by = None;
+        tt.summarized = false;
+        tt.distinct_by = None;
     }
 }
 
