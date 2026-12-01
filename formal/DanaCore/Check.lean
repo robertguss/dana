@@ -205,7 +205,8 @@ def noFreeJumpsPlan : Plan → Bool
   | .sourceDB cap _ _ => noFreeJumps [] cap
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
   | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .window p _
+  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
+  | .window p _
   | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => noFreeJumpsPlan p
   | .join _ l r _ _ | .union l r => noFreeJumpsPlan l && noFreeJumpsPlan r
@@ -828,6 +829,10 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
     .ok { name := item.name, ty := ensureOptionScalar sTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
   | _, _ => .error s!"invalid argument arity for aggregate '{item.name}'"
 
+def isTextTy : ScalarTy → Bool
+  | .text | .option .text => true
+  | _ => false
+
 def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item : DeriveItem) :
     Except String (List ColSpec) :=
   match item with
@@ -855,6 +860,23 @@ def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item :
           .ok (cols ++ [newCol])
       else .error s!"invalid cuts/labels in bucketCol '{name}'"
     | none => .error s!"unknown source column '{src}' in bucketCol"
+  | .coarsenCol name src allow _other =>
+    match cols.find? (fun c => c.name == src) with
+    | some srcCol =>
+      if isTextTy srcCol.ty && !allow.isEmpty then
+        let newCol : ColSpec := {
+          name := name
+          ty := .text
+          tags := srcCol.tags
+          bucketed := true
+          aggKind := .raw
+        }
+        if (cols.find? (fun c => c.name == name)).isSome then
+          .ok (cols.map (fun c => if c.name == name then newCol else c))
+        else
+          .ok (cols ++ [newCol])
+      else .error s!"coarsen requires a Text/Text? source and non-empty allow list"
+    | none => .error s!"unknown source column '{src}' in coarsen"
 
 def applyWindowItem (cols : List ColSpec) (orderTags : TagSet) (item : WindowItem) :
     Except String (List ColSpec) :=
@@ -1120,6 +1142,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
     some (PlanTy.toLTy curPc (.table { s with
       rowTags := s.rowTags.union extra
       orderTags := s.orderTags.union extra }))
+  | .suppressSmallCells _ _ _ _ => none
   | .select p selCols =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
@@ -1602,6 +1625,17 @@ def checkCaseArms (prog : Program) (env : TyEnv) (jenv : JoinEnv) (armPc : TagSe
   termination_by structural arms
 
 /- Static schema & privacy checker for pure relational `Plan`s. -/
+def distinctByMissing (tt : TableTy) (d : Option Ident) : Bool :=
+  match d with
+  | some x => (tt.findCol? x).isNone
+  | none => false
+
+def suppressSmallCellsRowSensitive (tt : TableTy) : Bool :=
+  tt.rowTags.mem "pii" || tt.rowTags.mem "secret"
+
+def suppressSmallCellsColSensitive (tt : TableTy) : Bool :=
+  tt.cols.any (fun c => c.tags.mem "pii" || c.tags.mem "secret")
+
 def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
     (plan : Plan) : Except String PlanTy :=
   match plan with
@@ -1908,6 +1942,33 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           summarized := false
           distinctBy := none })
     | .dynamic _ => .error "cannot SuppressSmallGroups on DynamicTable"
+  | .suppressSmallCells input byCols minK distinctBy => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      if byCols.isEmpty || !distinctIdents byCols then
+        .error "SuppressSmallCells requires a non-empty distinct by-column list"
+      else if byCols.any (fun c => (tt.findCol? c).isNone) then
+        .error "SuppressSmallCells references a missing by-column"
+      else if distinctBy.isSome && distinctByMissing tt distinctBy then
+        .error "SuppressSmallCells references a missing distinct_by column"
+      else
+        let floor : Nat := Nat.max ((prog.policy.map (fun p => p.minGroupSize)).getD 2) 2
+        if minK < floor then
+          .error s!"SuppressSmallCells min_k ({minK}) is below required minimum floor ({floor})"
+        else if suppressSmallCellsRowSensitive tt then
+          .error "SuppressSmallCells cannot run while row-level [pii] or [secret] tags remain"
+        else if suppressSmallCellsColSensitive tt then
+          .error "SuppressSmallCells cannot run while any column still carries [pii] or [secret]"
+        else
+          .ok (.table {
+            cols := suppressSmallCellsCols byCols tt.cols
+            rowTags := cellKeptTags tt.rowTags
+            orderTags := tt.orderTags
+            groupedBy := none
+            summarized := false
+            distinctBy := none })
+    | .dynamic _ => .error "cannot SuppressSmallCells on DynamicTable"
   | .window input items => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -2146,7 +2207,8 @@ def planIsPure : Plan → Bool
   | .sourceDB _ _ _ | .pseudonymize _ _ _ => false
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
   | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .window p _
+  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
+  | .window p _
   | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planIsPure p
   | .join _ l r _ _ | .union l r => planIsPure l && planIsPure r

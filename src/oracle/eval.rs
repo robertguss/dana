@@ -1947,7 +1947,9 @@ fn eval_host_step(prog: &Program, op: &HostOp, vs: &[Val], world: &mut World) ->
 
 fn derive_item_target_name(item: &DeriveItem) -> &str {
     match item {
-        DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => name,
+        DeriveItem::ColExpr { name, .. }
+        | DeriveItem::BucketCol { name, .. }
+        | DeriveItem::CoarsenCol { name, .. } => name,
     }
 }
 
@@ -1980,6 +1982,28 @@ fn eval_derive_cell(
                 Some(b_val) => PrimResult::Ok(b_val),
                 None => PrimResult::Wrong,
             }
+        }
+        DeriveItem::CoarsenCol {
+            source,
+            allow,
+            other,
+            ..
+        } => {
+            let Some((s_idx, _)) = lookup_col_idx(cur_cols, source) else {
+                return PrimResult::Wrong;
+            };
+            let Some(s_val) = row.cells.get(s_idx) else {
+                return PrimResult::Wrong;
+            };
+            let kept = match s_val {
+                Val::Text(s) if allow.iter().any(|a| a == s) => Some(s.clone()),
+                Val::OptSome(inner) => match inner.as_ref() {
+                    Val::Text(s) if allow.iter().any(|a| a == s) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            PrimResult::Ok(Val::Text(kept.unwrap_or_else(|| other.clone())))
         }
     }
 }
@@ -3102,6 +3126,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         | Plan::Limit { input, .. }
                         | Plan::GroupBy { input, .. }
                         | Plan::SuppressSmallGroups { input, .. }
+                        | Plan::SuppressSmallCells { input, .. }
                         | Plan::Crosstab { input, .. }
                         | Plan::Redact { input, .. } => {
                             frames.push(EvalFrame::PlanUnary {
@@ -4042,6 +4067,89 @@ fn eval_plan_unary_step(
                     }))
                 }
             }
+        }
+        Plan::SuppressSmallCells {
+            by_cols,
+            min_k,
+            distinct_by,
+            ..
+        } => {
+            if by_cols.is_empty() {
+                return EvalStep::Wrong;
+            }
+            let mut by_indices = Vec::with_capacity(by_cols.len());
+            for name in by_cols {
+                let Some((idx, _)) = lookup_col_idx(&tv.cols, name) else {
+                    return EvalStep::Wrong;
+                };
+                by_indices.push(idx);
+            }
+            let distinct_idx = match distinct_by {
+                Some(name) => match lookup_col_idx(&tv.cols, name) {
+                    Some((idx, _)) => Some(idx),
+                    None => return EvalStep::Wrong,
+                },
+                None => None,
+            };
+            let out_cols = tv
+                .cols
+                .iter()
+                .map(|c| {
+                    let clear = by_cols.contains(&c.name) || c.bucketed;
+                    let tags = if clear {
+                        TagSet::of_list(
+                            c.tags
+                                .elems()
+                                .iter()
+                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                                .cloned()
+                                .collect(),
+                        )
+                    } else {
+                        c.tags.clone()
+                    };
+                    ColSpec {
+                        tags,
+                        agg_kind: AggKind::Raw,
+                        ..c.clone()
+                    }
+                })
+                .collect();
+            let mut groups: Vec<(Vec<Val>, Vec<TableRow>)> = Vec::new();
+            for row in tv.rows {
+                let key: Vec<Val> = by_indices.iter().map(|&i| row.cells[i].clone()).collect();
+                if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| val_list_eq(k, &key)) {
+                    rows.push(row);
+                } else {
+                    groups.push((key, vec![row]));
+                }
+            }
+            let mut kept = Vec::new();
+            for (_, rows) in groups {
+                let size = match distinct_idx {
+                    Some(di) => {
+                        let mut seen: Vec<Val> = Vec::new();
+                        for row in &rows {
+                            let value = &row.cells[di];
+                            if !seen.iter().any(|s| val_eq(s, value)) {
+                                seen.push(value.clone());
+                            }
+                        }
+                        seen.len()
+                    }
+                    None => rows.len(),
+                };
+                if BigInt::from(size) >= *min_k {
+                    kept.extend(rows.into_iter().map(|mut row| {
+                        row.group_meta = None;
+                        row
+                    }));
+                }
+            }
+            EvalStep::Ok(Val::Table(TableVal {
+                cols: out_cols,
+                rows: kept,
+            }))
         }
         Plan::Crosstab {
             rows_col,

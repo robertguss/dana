@@ -2234,9 +2234,10 @@ impl ExecProgram {
             for rule in &p.allow_write {
                 push_custom(&rule.tags);
             }
-            tags.sort();
-            tags.dedup();
         }
+        tags.retain(|t| !BUILT_IN_TAGS.contains(&t.as_str()));
+        tags.sort();
+        tags.dedup();
         Ok(Program {
             version: self.version,
             tags,
@@ -2315,6 +2316,7 @@ enum BuildPlanOp<'a> {
     GroupBy(&'a [Ident]),
     Summarize(&'a [ExecAggItem], &'a Option<Ident>),
     SuppressSmallGroups(&'a BigInt, &'a Option<Ident>, SuppressMode),
+    SuppressSmallCells(&'a [Ident], &'a BigInt, &'a Option<Ident>),
     Window(&'a [WindowItem]),
     FillGaps(&'a Ident, &'a BigInt, &'a [Ident], &'a [(Ident, Literal)]),
     PivotWider(&'a Ident, &'a Ident, &'a [Ident], &'a Literal),
@@ -2614,8 +2616,18 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                 }
                 ExecPlan::PivotLonger { .. } => return Err("`pivot_longer`".to_string()),
                 ExecPlan::Shuffle { .. } => return Err("`shuffle`".to_string()),
-                ExecPlan::SuppressSmallCells { .. } => {
-                    return Err("`suppress_small_cells`".to_string());
+                ExecPlan::SuppressSmallCells {
+                    input,
+                    by_cols,
+                    min_k,
+                    distinct_by,
+                } => {
+                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::SuppressSmallCells(
+                        by_cols,
+                        min_k,
+                        distinct_by,
+                    )));
+                    tasks.push(ConvTask::Plan(input));
                 }
                 ExecPlan::DedupeBy { .. } => return Err("`dedupe_by`".to_string()),
                 ExecPlan::Crosstab {
@@ -2715,9 +2727,17 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                                 cuts: cuts.clone(),
                                 labels: labels.clone(),
                             }),
-                            ExecDeriveItem::CoarsenCol { .. } => {
-                                return Err("`coarsen`".to_string());
-                            }
+                            ExecDeriveItem::CoarsenCol {
+                                name,
+                                source,
+                                allow,
+                                other,
+                            } => citems.push(DeriveItem::CoarsenCol {
+                                name: name.clone(),
+                                source: source.clone(),
+                                allow: allow.clone(),
+                                other: other.clone(),
+                            }),
                         }
                     }
                     plans.push(Plan::Derive {
@@ -2807,6 +2827,15 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                         min_k: min_k.clone(),
                         distinct_by: distinct_by.clone(),
                         mode,
+                    });
+                }
+                BuildPlanOp::SuppressSmallCells(by_cols, min_k, distinct_by) => {
+                    let input = Box::new(pop_one(&mut plans)?);
+                    plans.push(Plan::SuppressSmallCells {
+                        input,
+                        by_cols: by_cols.to_vec(),
+                        min_k: min_k.clone(),
+                        distinct_by: distinct_by.clone(),
                     });
                 }
                 BuildPlanOp::Window(items) => {

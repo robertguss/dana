@@ -1641,6 +1641,18 @@ fn encode_derive_item(item: &DeriveItem) -> SExp {
             SExp::List(cuts.iter().map(encode_literal).collect()),
             SExp::List(labels.iter().cloned().map(SExp::Str).collect()),
         ]),
+        DeriveItem::CoarsenCol {
+            name,
+            source,
+            allow,
+            other,
+        } => SExp::List(vec![
+            atom("coarsen-col"),
+            encode_ident(name),
+            encode_ident(source),
+            SExp::List(allow.iter().cloned().map(SExp::Str).collect()),
+            SExp::Str(other.clone()),
+        ]),
     }
 }
 
@@ -1656,6 +1668,12 @@ fn decode_derive_item(s: &SExp) -> Result<DeriveItem, WireError> {
             source: decode_ident(src)?,
             cuts: map_decode(as_list(cuts)?, decode_literal)?,
             labels: map_decode(as_list(lbls)?, decode_str_only)?,
+        }),
+        [SExp::Atom(t), n, src, allow, other] if t == "coarsen-col" => Ok(DeriveItem::CoarsenCol {
+            name: decode_ident(n)?,
+            source: decode_ident(src)?,
+            allow: map_decode(as_list(allow)?, decode_str_only)?,
+            other: decode_str_only(other)?,
         }),
         _ => err("invalid DeriveItem"),
     }
@@ -2128,6 +2146,7 @@ fn encode_expr(expr: &Expr) -> SExp {
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
+                | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
@@ -2428,6 +2447,18 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             encode_big_nat(min_k),
             encode_opt(distinct_by, |db| encode_ident(db)),
             encode_suppress_mode(*mode),
+        ]),
+        Plan::SuppressSmallCells {
+            by_cols,
+            min_k,
+            distinct_by,
+            ..
+        } => SExp::List(vec![
+            atom("suppress-small-cells"),
+            in_sexp,
+            SExp::List(by_cols.iter().map(|c| encode_ident(c)).collect()),
+            encode_big_nat(min_k),
+            encode_opt(distinct_by, |db| encode_ident(db)),
         ]),
         Plan::Window { items, .. } => SExp::List(vec![
             atom("window"),
@@ -3170,6 +3201,14 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
                 min_k: decode_big_nat(k)?,
                 distinct_by: decode_opt(db, decode_ident)?,
                 mode: decode_suppress_mode(m)?,
+            })
+        }
+        [SExp::Atom(t), _, by, k, db] if t == "suppress-small-cells" => {
+            Ok(Plan::SuppressSmallCells {
+                input: Box::new(input),
+                by_cols: map_decode(as_list(by)?, decode_ident)?,
+                min_k: decode_big_nat(k)?,
+                distinct_by: decode_opt(db, decode_ident)?,
             })
         }
         [SExp::Atom(t), _, b, c, d, e] => match t.as_str() {

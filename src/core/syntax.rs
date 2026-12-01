@@ -1380,6 +1380,13 @@ pub enum DeriveItem {
         cuts: Vec<Literal>,
         labels: Vec<String>,
     },
+    /// `coarsen(.source, allow: [...], other: "...")` text declassifier column.
+    CoarsenCol {
+        name: Ident,
+        source: Ident,
+        allow: Vec<String>,
+        other: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1553,6 +1560,13 @@ pub enum Plan {
         min_k: BigInt,
         distinct_by: Option<Ident>,
         mode: SuppressMode,
+    },
+    /// Row-level `k`-anonymity suppression (`suppress_small_cells(by: [...], min: k)`).
+    SuppressSmallCells {
+        input: Box<Plan>,
+        by_cols: Vec<Ident>,
+        min_k: BigInt,
+        distinct_by: Option<Ident>,
     },
     Window {
         input: Box<Plan>,
@@ -2078,6 +2092,7 @@ fn push_plan_children(plan: &mut Plan, stack: &mut Vec<DropNode>) {
         | Plan::GroupBy { input, .. }
         | Plan::Summarize { input, .. }
         | Plan::SuppressSmallGroups { input, .. }
+        | Plan::SuppressSmallCells { input, .. }
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }

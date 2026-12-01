@@ -1087,6 +1087,14 @@ fn eval_core_plan_direct(
                         let target_spec = next_cols.iter().find(|c| c.name == *name).cloned();
                         t = op_derive_bucket(t, name, source, cuts, labels, target_spec, cfg)?;
                     }
+                    DeriveItem::CoarsenCol {
+                        name,
+                        source,
+                        allow,
+                        other,
+                    } => {
+                        t = op_derive_coarsen(t, name, source, allow, other, cfg)?;
+                    }
                 }
             }
             Ok(t)
@@ -1231,6 +1239,25 @@ fn eval_core_plan_direct(
                 pc,
                 cfg,
             ))
+        }
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            distinct_by,
+        } => {
+            let t = eval_core_plan_direct(
+                fuel,
+                prog,
+                env,
+                pc,
+                world,
+                input,
+                cfg,
+                source_var,
+                source_slot,
+            )?;
+            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), cfg)
         }
         Plan::Window { input, items } => {
             let t = eval_core_plan_direct(
@@ -1691,6 +1718,15 @@ fn eval_core_plan_to_table(
                         t = op_derive_bucket(t, name, source, cuts, labels, target_spec, cfg)
                             .map_err(VmStep::boxed_op_err)?;
                     }
+                    DeriveItem::CoarsenCol {
+                        name,
+                        source,
+                        allow,
+                        other,
+                    } => {
+                        t = op_derive_coarsen(t, name, source, allow, other, cfg)
+                            .map_err(VmStep::boxed_op_err)?;
+                    }
                 }
             }
             Ok(t)
@@ -1791,6 +1827,16 @@ fn eval_core_plan_to_table(
                 pc,
                 cfg,
             ))
+        }
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            distinct_by,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), cfg)
+                .map_err(VmStep::boxed_op_err)
         }
         Plan::Window { input, items } => {
             let Ok(PlanTy::Table(out_tt)) =

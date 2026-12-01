@@ -689,6 +689,9 @@ def encodeDeriveItem : DeriveItem → SExp
   | .bucketCol n src cuts lbls =>
     .list [.atom "bucket-col", encodeIdent n, encodeIdent src,
       .list (cuts.map encodeLiteral), .list (lbls.map SExp.str)]
+  | .coarsenCol n src allow other =>
+    .list [.atom "coarsen-col", encodeIdent n, encodeIdent src,
+      .list (allow.map SExp.str), SExp.str other]
 
 def decodeDeriveItem : SExp → Except String DeriveItem
   | .list [.atom "col-expr", n, re] => .colExpr <$> decodeIdent n <*> decodeRowExpr re
@@ -698,6 +701,11 @@ def decodeDeriveItem : SExp → Except String DeriveItem
     let cLits ← mapDecode decodeLiteral cuts
     let lStrs ← mapDecode (fun | .str s => .ok s | _ => .error "expected string label") lbls
     .ok (.bucketCol name source cLits lStrs)
+  | .list [.atom "coarsen-col", n, src, .list allow, .str other] => do
+    let name ← decodeIdent n
+    let source ← decodeIdent src
+    let aStrs ← mapDecode (fun | .str s => .ok s | _ => .error "expected string allow") allow
+    .ok (.coarsenCol name source aStrs other)
   | _ => .error "invalid DeriveItem"
 
 def encodeSortDir : SortDir → SExp
@@ -888,6 +896,9 @@ def encodePlan : Plan → SExp
   | .suppressSmallGroups p k db m =>
     .list [.atom "suppress-small-groups", encodePlan p, encodeNat k,
       encodeOpt encodeIdent db, encodeSuppressMode m]
+  | .suppressSmallCells p byCols k db =>
+    .list [.atom "suppress-small-cells", encodePlan p, .list (byCols.map encodeIdent),
+      encodeNat k, encodeOpt encodeIdent db]
   | .window p items => .list [.atom "window", encodePlan p, .list (items.map encodeWindowItem)]
   | .fillGaps p col step ov fill =>
     .list [.atom "fill-gaps", encodePlan p, encodeIdent col, encodeInt step,
@@ -997,6 +1008,9 @@ partial def decodePlan : SExp → Except String Plan
   | .list [.atom "suppress-small-groups", p, k, db, m] =>
     .suppressSmallGroups <$> decodePlan p <*> decodeNat k <*>
       decodeOpt decodeIdent db <*> decodeSuppressMode m
+  | .list [.atom "suppress-small-cells", p, .list byCols, k, db] =>
+    .suppressSmallCells <$> decodePlan p <*> mapDecode decodeIdent byCols <*>
+      decodeNat k <*> decodeOpt decodeIdent db
   | .list [.atom "window", p, .list items] =>
     .window <$> decodePlan p <*> mapDecode decodeWindowItem items
   | .list [.atom "fill-gaps", p, col, step, .list ov, .list fill] => do

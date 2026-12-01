@@ -789,7 +789,7 @@ theorem checkPlan_inSpec_true {prog : Program} :
         | ok sLTy => rw [checkExpr_inSpec_true hs]; simpa [hs] using h
     | select inp _ | drop inp _ | rename inp _ | derive inp _ | filter inp _
     | distinct inp _ | sort inp _ | limit inp _ | groupBy inp _
-    | summarize inp _ _ | suppressSmallGroups inp _ _ _ | window inp _
+    | summarize inp _ _ | suppressSmallGroups inp _ _ _ | suppressSmallCells inp _ _ _ | window inp _
     | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ | crosstab inp _ _ _ _
     | redact inp _ _ =>
       unfold checkPlan at h ⊢; simp only [bind, Except.bind] at h ⊢
@@ -2411,10 +2411,34 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
         rw [heq]
         exact ⟨distinctIdents_replace_or_append nc cols huniq,
           colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+  | coarsenCol name src allow other =>
+    unfold applyDeriveItem at happly
+    cases hs : cols.find? (fun c => c.name == src) with
+    | none => simp [hs] at happly
+    | some srcCol =>
+      simp only [hs] at happly
+      split at happly
+      · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+        have heq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
+            cols.map (fun c => if c.name == nc.name then nc else c)
+          else cols ++ [nc]) := by
+          dsimp only [nc]
+          cases hex : (cols.find? (fun c => c.name == name)).isSome
+          · simp only [hex, ↓reduceIte] at happly
+            injection happly with h
+            exact h.symm
+          · simp only [hex, Bool.false_eq_true, ↓reduceIte] at happly
+            injection happly with h
+            exact h.symm
+        rw [heq]
+        exact ⟨distinctIdents_replace_or_append nc cols huniq,
+          colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+      · simp_all
 
 def deriveItemName : DeriveItem → Ident
   | .colExpr n _ => n
   | .bucketCol n _ _ _ => n
+  | .coarsenCol n _ _ _ => n
 
 theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
     (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
@@ -2444,6 +2468,33 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
         PrimResultWf prog newCol.ty.toTy (evalDeriveCell evalRE cols r item) := by
     intro r hrCells
     cases item with
+    | coarsenCol name src allow other =>
+      unfold applyDeriveItem at happly
+      cases hs : cols.find? (fun c => c.name == src) with
+      | none => simp [hs] at happly
+      | some srcCol =>
+        simp only [hs] at happly
+        split at happly
+        · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+          rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlookSrc, hgetSrc⟩
+          rcases hrCells.getElem?_wf hgetSrc with ⟨sVal, hsVal, _⟩
+          refine ⟨nc, rfl, ?_, ?_⟩
+          · dsimp only [itemName, deriveItemName, nc]
+            have heq : nextCols = (if (cols.find? (fun c => c.name == name)).isSome then
+                cols.map (fun c => if c.name == name then nc else c)
+              else cols ++ [nc]) := by
+              dsimp only [nc]
+              cases hex : (cols.find? (fun c => c.name == name)).isSome
+              · simp only [hex, ↓reduceIte] at happly
+                injection happly with h
+                exact h.symm
+              · simp only [hex, Bool.false_eq_true, ↓reduceIte] at happly
+                injection happly with h
+                exact h.symm
+            exact heq
+          · simp only [evalDeriveCell, hlookSrc, hsVal, nc]
+            exact .ok (.text _)
+        · simp_all
     | colExpr name re =>
       unfold applyDeriveItem at happly; simp only [bind, Except.bind] at happly
       cases hre : checkRowExpr prog tEnv cols re with
@@ -2471,6 +2522,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
           · dsimp only [itemName, deriveItemName]
             split at happly <;> simp_all
           · simp only [evalDeriveCell, hlookSrc, hsVal, hbVal]; exact .ok hbWf
+
   induction rs with
   | nil => intro _ hm; nomatch hm
   | cons r rest ih =>
@@ -2583,6 +2635,25 @@ theorem applyDeriveItem_raw {prog : Program} {tEnv : TyEnv} {cols nextCols : Lis
           subst happly
           rw [List.mem_map] at hc; rcases hc with ⟨orig, horig, rfl⟩
           split; rfl; exact hraw orig horig
+  | coarsenCol name src allow other =>
+    unfold applyDeriveItem at happly
+    cases hs : cols.find? (fun x => x.name == src) with
+    | none => simp [hs] at happly
+    | some srcCol =>
+      simp only [hs] at happly
+      split at happly
+      · cases ex : (cols.find? (fun x => x.name == name)).isSome
+        · simp only [ex, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at happly
+          subst happly
+          rw [List.mem_append] at hc; rcases hc with hl | hr
+          · exact hraw c hl
+          · simp at hr; subst hr; rfl
+        · simp only [ex, ↓reduceIte, Except.ok.injEq] at happly
+          subst happly
+          rw [List.mem_map] at hc; rcases hc with ⟨orig, horig, rfl⟩
+          split; rfl; exact hraw orig horig
+      · simp_all
+
 
 theorem evalDeriveItems_sound {prog : Program} {tEnv : TyEnv}
     (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
@@ -4906,6 +4977,55 @@ def JoinLoopSoundAt (fuel : Nat) (prog : Program) : Prop :=
     OutcomeWf prog jenv retLTy.ty
       (evalJoinLoop fuel prog baseEnv label params joinPc rhs curEnv w)
 
+
+theorem checkSuppressSmallCells_ok {prog : Program} {env : TyEnv} {pc : TagSet}
+    {inSpec : Bool} {input : Plan} {byCols : List Ident} {minK : Nat}
+    {distinctBy : Option Ident} {pTy : PlanTy}
+    (h : checkPlan prog env pc inSpec (.suppressSmallCells input byCols minK distinctBy) = .ok pTy) :
+    ∃ tt, checkPlan prog env pc inSpec input = .ok (.table tt) ∧
+      pTy = .table {
+        cols := suppressSmallCellsCols byCols tt.cols
+        rowTags := cellKeptTags tt.rowTags
+        orderTags := tt.orderTags
+        groupedBy := none
+        summarized := false
+        distinctBy := none } := by
+  unfold checkPlan at h
+  simp only [bind, Except.bind] at h
+  cases hi : checkPlan prog env pc inSpec input with
+  | error _ => simp [hi] at h
+  | ok inP =>
+    simp only [hi] at h
+    cases inP with
+    | dynamic _ => simp at h
+    | table tt =>
+      dsimp only at h
+      cases h1 : (byCols.isEmpty || !distinctIdents byCols) with
+      | true => rw [h1] at h; simp at h
+      | false =>
+        rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases h2 : (byCols.any (fun c => (tt.findCol? c).isNone)) with
+        | true => rw [h2] at h; simp at h
+        | false =>
+          rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases h3 : (distinctBy.isSome && distinctByMissing tt distinctBy) with
+          | true => rw [h3] at h; simp at h
+          | false =>
+            rw [h3] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+            by_cases h4 : minK < ((Option.map (fun p : Policy => p.minGroupSize) prog.policy).getD 2).max 2
+            · simp [h4] at h
+            · simp [h4] at h
+              cases h5 : (suppressSmallCellsRowSensitive tt) with
+              | true => rw [h5] at h; simp at h
+              | false =>
+                rw [h5] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                cases h6 : (suppressSmallCellsColSensitive tt) with
+                | true => rw [h6] at h; simp at h
+                | false =>
+                  rw [h6] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                  injection h with hp
+                  exact ⟨tt, rfl, hp.symm⟩
+
 def PlanSoundAt (fuel : Nat) (prog : Program) : Prop :=
   checkProgram prog = .ok () →
   ∀ env pc inSpec w plan pTy,
@@ -6832,6 +6952,49 @@ theorem eval_fuel_sound (prog : Program) :
                   · exact wrapWf (fun c hc => (httProps c hc).1) horigWf
                   · exact maskWf (fun c hc => (httProps c hc).1) horigWf
                 exact hif _
+      | suppressSmallCells inp byCols minK distinctBy =>
+        dsimp only
+        rcases checkSuppressSmallCells_ok hchk with ⟨tt, hi, hp⟩
+        subst hp
+        have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+        cases houtI : evalPlan fuel' prog env pc w inp with
+        | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+        | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+        | outOfFuel => exact .outOfFuel
+        | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+        | wrong => rw [houtI] at hevI; nomatch hevI
+        | ok iv w1 =>
+          rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+          cases hiv with | @table tv _ hcols hschema hrows =>
+          have hcolsEq : tv.cols = tt.cols := hcols
+          rcases tableSchemaWf_cols_props (by simpa [PlanTy.toLTy] using hschema) with ⟨httUniq, httProps⟩
+          have houtNames : (suppressSmallCellsCols byCols tt.cols).map ColSpec.name =
+              tt.cols.map ColSpec.name := by
+            induction tt.cols with
+            | nil => rfl
+            | cons c cs ih => simp [suppressSmallCellsCols, suppressSmallCellsCol, ih]
+          have houtProps : ∀ c ∈ suppressSmallCellsCols byCols tt.cols,
+              validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+            intro c hc; rw [suppressSmallCellsCols, List.mem_map] at hc
+            rcases hc with ⟨o, ho, rfl⟩
+            rcases httProps o ho with ⟨hv, hb⟩
+            dsimp only [suppressSmallCellsCol]
+            exact ⟨hv, hb, rfl⟩
+          have houtSchema := rawTableSchemaWf_of_props
+            (cellKeptTags tt.rowTags) tt.orderTags (houtNames ▸ httUniq) houtProps
+          have houtTys : tt.cols.map ColSpec.ty =
+              (suppressSmallCellsCols byCols tt.cols).map ColSpec.ty := by
+            induction tt.cols with
+            | nil => rfl
+            | cons c cs ih => simp [suppressSmallCellsCols, suppressSmallCellsCol, ih]
+          simp only [evalSuppressSmallCells]
+          apply OutcomeWf.ok _ hw1
+          refine .table ?_ houtSchema (RowsWf.of_forall_raw ?_)
+          · rw [hcolsEq]
+          · intro r hr
+            rcases suppressSmallCellsRows_subset hr with ⟨r0, hr0, hcells⟩
+            have hcellWf := (hrows.to_forall r0 hr0).congr_ty houtTys
+            simpa [hcells] using hcellWf
       | window inp items =>
         have hchkTrue := checkPlan_inSpec_true hchk
         dsimp only
