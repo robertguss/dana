@@ -2,7 +2,7 @@ CC ?= gcc
 BISON ?= bison
 CFLAGS ?= -std=c17 -Wall -Wextra -Werror -O2
 
-.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-wave2 test-wave3 test-diff fuzz-parsers fuzz-soak soak learnability bench keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 check-v10 clean
+.PHONY: grammar formal oracle test-parser-parity test-examples test-db test-phase4 test-v04 test-v05 test-v06 test-v07 test-v073 test-kernel test-wave0 test-wave1 test-wave2 test-wave3 test-wave4 test-diff fuzz-parsers fuzz-soak soak learnability bench gate-wave4 keel-qa check-all check-v03 check-v04 check-v05 check-v06 check-v07 check-v10 clean
 
 build/dana.tab.c build/dana.tab.h: grammar/dana.y
 	mkdir -p build
@@ -85,6 +85,9 @@ test-wave2:
 test-wave3:
 	cargo test --test wave3_s3_quarantine --test wave3_spill --test wave3_lang_stats --test wave3_dp
 
+test-wave4:
+	cargo test --test wave4_checker --test wave4_instant_columnar --test wave4_first_touch --test wave4_twin
+
 test-diff:
 	cargo test --test differential_vm --test differential_sql --test differential_lean
 
@@ -103,6 +106,9 @@ learnability:
 bench:
 	cargo build --release && python3 benchmarks/run_benchmarks.py
 
+gate-wave4:
+	cargo build --release && python3 benchmarks/wave4_gate.py
+
 keel-qa:
 	./scripts/keel-qa/run.sh
 
@@ -118,7 +124,7 @@ check-v06: grammar formal oracle fuzz-parsers fuzz-soak learnability
 
 check-v07: grammar formal oracle fuzz-parsers fuzz-soak learnability test-v06 test-v07 test-v073 test-kernel test-wave0
 
-check-v10: grammar formal oracle fuzz-soak learnability test-wave0 test-wave1 test-wave2 test-wave3
+check-v10: grammar formal oracle fuzz-soak learnability test-wave0 test-wave1 test-wave2 test-wave3 test-wave4
 
 clean:
 	rm -rf build

@@ -209,6 +209,8 @@ make test-v06    # run v0.6 dogfood hardening suite (numerics, CSV, coarsen, SQL
 make test-v07    # run v0.7 capability-gated LocalHttpAllow / LocalSocketAllow suite
 make test-v073   # run v0.7.3 DX regression suite
 make test-wave0  # run Wave 0 security/privacy/pushdown hardening suite
+make test-wave4  # run Wave 4 five-minute-depth suites (checker, instant mode, first touch, twin)
+make gate-wave4  # run the Wave 4 fresh-user gate on a generated 1 GB CSV
 make check-v07   # full v0.7.3/Wave 0 gate
 ```
 

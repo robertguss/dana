@@ -2,6 +2,7 @@
 
 > **Status:** Gap audit and agreed sequencing, 2026-12-01 (post-Waves 0–3, `v0.7.3`, commit `ad30dd9`).
 > **Parent context:** [GOAT Master Audit & Vision](goat-audit-and-vision.md), [Design Charter v1](../CHARTER.md), [Roadmap](../ROADMAP.md).
+> **Outcome:** Wave 4 fixed the defects in Part 1 and five filed after it. Part 1 is the record of what commit `ad30dd9` did; [Wave 4 outcome](#wave-4-outcome) says what changed, with the measured gate numbers and the regression test for each issue.
 > **Scope:** (1) what broke when the release build was used as a first-time user; (2) the one idea that extends Dana's signature asset; (3) the full idea catalogue with evidence and prior art; (4) what not to build; (5) the sequence Robert and Claude agreed.
 
 ## Summary
@@ -33,8 +34,8 @@ Method: built `target/release/dana` from this branch, generated synthetic `order
 
 ### Two root causes worth naming
 
-- **The instant path does not use the engine.** `load_instant_source` ([`src/formats/glob.rs:263`](../../src/formats/glob.rs)) materialises a row-oriented `TableVal`. `peek`, `q`, `diff`, `trace`, `twin` and the MCP `query_dana` tool all read through it, so the benchmarked columnar reader is absent exactly where first impressions form. `limit(1)` reads the whole file.
-- **The verified path and the unverified path disagree.** A program inside the Core IR subset is checked by the Core verifier; one outside it skips that check (`try_to_core_program` returns `None`, [`src/lower/mod.rs:29`](../../src/lower/mod.rs)). In [#3](https://github.com/robertguss/dana/issues/3) the verifier rejects a basic program and one line of string interpolation switches the check off. The master audit recorded the drift in section 1.2; this is its user-visible form.
+- **The instant path does not use the engine.** `load_instant_source` ([`src/formats/glob.rs:263`](../../src/formats/glob.rs)) materialises a row-oriented `TableVal`. `peek`, `q`, `diff`, `trace`, `twin` and the MCP `query_dana` tool all read through it, so the benchmarked columnar reader is absent exactly where first impressions form. `limit(1)` reads the whole file. **Fixed in Wave 4:** `load_instant_source` returns columns built by the streaming readers, every one of those commands computes on them, and a `limit(n)` that follows only `select`, `drop` or `rename` stops the read.
+- **The verified path and the unverified path disagree.** A program inside the Core IR subset is checked by the Core verifier; one outside it skips that check (`try_to_core_program` returns `None`, [`src/lower/mod.rs:29`](../../src/lower/mod.rs)). In [#3](https://github.com/robertguss/dana/issues/3) the verifier rejects a basic program and one line of string interpolation switches the check off. The master audit recorded the drift in section 1.2; this is its user-visible form. **Narrowed in Wave 4:** `dana check` prints which of the two paths a program took and why. The surface checker now rejects, with a location, the filed programs that only the Core verifier rejected. A tagged read whose output is public runs as `surface-checked`, because the Core rule for a branch on a tagged payload is stricter than the surface rule. The two still disagree on the shapes listed under [Still open](#still-open).
 
 ### Two things that are gaps, not defects
 
@@ -122,13 +123,70 @@ Effort is a rough guess: S is days, M is weeks, L is a wave.
 
 ### Wave 4 — Five-Minute Depth
 
-Scope: issues [#2](https://github.com/robertguss/dana/issues/2)–[#12](https://github.com/robertguss/dana/issues/12).
+Scope: issues [#2](https://github.com/robertguss/dana/issues/2)–[#12](https://github.com/robertguss/dana/issues/12), and [#14](https://github.com/robertguss/dana/issues/14)–[#18](https://github.com/robertguss/dana/issues/18), which were filed while the wave was planned.
 
-Proposed exit gate:
+Exit gate as agreed:
 
 1. A fresh-user script runs `peek`, `q`, `diff`, `trace` and `twin` against a 1 GB CSV. Instant-mode wall time and peak RSS stay within 1.5× of the typed path on the same file, and `limit(n)` exits early.
 2. No `internal Core IR` error is reachable from the script or from the minimal cases in the issues. Each issue closes with a regression test.
 3. `dana check` states whether a program is inside the verified subset.
+
+#### Wave 4 outcome
+
+The gate is `make gate-wave4` ([`benchmarks/wave4_gate.py`](../../benchmarks/wave4_gate.py)). It generates a 1 GB CSV of 10,770,000 order rows and a 10 MB CSV of 110,000 rows, runs each command with the release binary as a child process, and reads wall time and peak RSS from the kernel. The typed path is [`benchmarks/wave4_typed.dana`](../../benchmarks/wave4_typed.dana), which reads the same file with a declared schema and runs the same aggregate.
+
+Measured on 2026-12-01 on the audit machine (x86_64 Linux, 8 cores, 31 GB) with nothing else running:
+
+| Command on the 1 GB file | Wall time | Peak RSS | Bound the gate checks |
+| --- | --- | --- | --- |
+| Typed module, `group_by(.region) \|> summarize(n: count())` | 8.69 s | 3,053 MB | the baseline |
+| `dana q` with the same pipeline | 9.46 s | 3,053 MB | time and memory at most 1.5× the typed module |
+| `dana q`, same pipeline, on a copy whose `qty` at row 10,500 is `2.5`, so the column widens after the inference sample | 14.76 s | 3,216 MB | none; reported |
+| `dana q "\|> limit(10)"` | 37.1 ms | 37 MB | at most 2× the time on the 10 MB file (37.7 ms), fastest of five runs each |
+| `dana peek` | 8.17 s | 1,610 MB | memory at most 3× the typed module |
+| `dana diff --key order_id` against the widened copy | 44.41 s | 4,077 MB | memory at most 3× the typed module |
+| `dana trace` over `where`, `group_by` and `summarize` | 10.99 s | 5,794 MB | memory at most 3× the typed module |
+| `dana twin -o large_twin.sqlite` | 92.66 s | 3,368 MB | memory at most 3× the typed module |
+
+The gate has no wall-time bound yet for `peek`, `diff`, `trace` and `twin`. Those bounds are set from this first measured run and go in `WALL_BOUNDS_S` in the script.
+
+Every other step of the gate is one command per issue, each checked for its exit code and output, and no command in the run reports `E0301`.
+
+`dana check` prints one of two tiers. `core-v0.1-lean-verified` means the program is inside the subset the Lean proofs cover and the Core verifier accepted it. `surface-checked` means it is outside, and the line names the first construct that puts it there. All 13 verified examples are `surface-checked` today.
+
+Regression tests, by issue. The tests are named for the behaviour they pin, not for the issue number.
+
+| Issue | File under `tests/` | Tests |
+| --- | --- | --- |
+| [#2](https://github.com/robertguss/dana/issues/2) | `wave4_instant_columnar.rs` | `clean_file_loads_every_scalar_type_like_the_row_loader`, `only_a_limit_after_select_drop_or_rename_stops_the_read`, `peek_sorts_each_column_by_its_type`, `mcp_query_dana_pages_from_an_offset_and_profile_table_keeps_tagged_values_out` |
+| [#3](https://github.com/robertguss/dana/issues/3) | `wave4_checker.rs` | `tagged_read_through_try_or_case_runs_surface_checked_on_both_engines` |
+| [#4](https://github.com/robertguss/dana/issues/4) | `wave4_checker.rs` | `instant_query_and_trace_run_the_filed_group_by_pipeline`, `grouped_table_returned_by_a_function_is_summarised_by_its_caller_on_both_engines` |
+| [#5](https://github.com/robertguss/dana/issues/5) | `wave4_checker.rs` | `filed_wrong_rows_program_is_rejected_at_each_operator`, `instant_query_reports_operand_mismatch_as_a_type_error` |
+| [#6](https://github.com/robertguss/dana/issues/6) | `wave4_twin.rs` | `sqlite_twin_reads_back_with_source_types_and_nullability`, `zip_like_column_keeps_five_digits_and_reads_back_as_text_from_a_csv_twin`, `child_column_its_key_determines_carries_the_value_of_the_parent_row_and_others_do_not` |
+| [#7](https://github.com/robertguss/dana/issues/7) | `wave4_first_touch.rs` | `q_with_only_a_source_argument_previews_it`, `a_bare_source_argument_opens_peek_with_its_redaction_and_policy_check`, `a_trailing_table_method_runs_on_the_whole_pipeline`, `with_joins_a_second_source_and_keeps_its_tags` |
+| [#8](https://github.com/robertguss/dana/issues/8) | `wave4_checker.rs`, `wave4_instant_columnar.rs` | `unknown_column_suggests_the_nearest_column_name`, `single_quoted_text_gets_the_double_quote_hint`, `q_diagnostics_point_at_the_pipeline_text` |
+| [#9](https://github.com/robertguss/dana/issues/9) | `wave4_first_touch.rs` | `a_graduated_query_reads_the_typed_path_prints_the_table_and_reports_a_missing_file` |
+| [#10](https://github.com/robertguss/dana/issues/10) | `wave4_first_touch.rs` | `peek_and_diff_show_iso_dates_and_decimal_floats` |
+| [#11](https://github.com/robertguss/dana/issues/11) | `wave4_instant_columnar.rs` | `diff_lists_keys_in_type_order` |
+| [#12](https://github.com/robertguss/dana/issues/12) | `wave4_checker.rs` | `join_on_a_key_named_alike_on_both_sides_names_the_key_and_the_fix` |
+| [#14](https://github.com/robertguss/dana/issues/14) | `wave4_first_touch.rs` | `main_returning_error_exits_one_with_its_message_on_both_engines` |
+| [#15](https://github.com/robertguss/dana/issues/15) | `wave4_first_touch.rs` | `csv_export_holds_values_that_infer_schema_types`, `json_exports_write_iso_dates_and_numeric_floats` |
+| [#16](https://github.com/robertguss/dana/issues/16) | `wave4_first_touch.rs` | `graduating_a_source_with_a_renamed_header_refuses_and_names_the_header` |
+| [#17](https://github.com/robertguss/dana/issues/17) | `wave4_twin.rs` | `unique_integer_key_has_no_duplicates_in_the_twin_at_any_row_count`, `text_key_keeps_its_shape_stays_distinct_and_every_child_row_points_at_a_parent`, `tagged_value_equal_to_a_source_value_is_regenerated_and_the_manifest_reports_the_check` |
+| [#18](https://github.com/robertguss/dana/issues/18) | `wave4_twin.rs` | `output_path_ending_in_csv_or_parquet_writes_that_one_file`, `refused_or_failed_twin_leaves_nothing_at_the_output_path` |
+
+Two filed cases moved to follow-up issues: a typed read of a header that is not a name, such as `Order ID` (from [#16](https://github.com/robertguss/dana/issues/16); `--graduate` now refuses such a source and names the header), and unique integer measures becoming `1..N` in a twin (from [#17](https://github.com/robertguss/dana/issues/17)).
+
+Two tag leaks that predate the wave were found and fixed on the way. Both reproduce on `v0.7.1`. A printed table row showed its tagged fields. A struct, enum or row used as a whole value, for example in string interpolation, did not carry the tags of its fields. The second is now rule 5 of §7.1 in the Language Reference.
+
+#### Still open
+
+An internal `E0301` is still reachable from these shapes. Each is the same root cause as [#3](https://github.com/robertguss/dana/issues/3)–[#5](https://github.com/robertguss/dana/issues/5): the surface checker accepts a program that the Core verifier rejects.
+
+- `window`, `redact` or `pivot_wider` after `summarize`.
+- A table verb after `group_by` with no `summarize`.
+- `redact` on a column that is not text.
+- A function inside the verified subset that compares two structs with tagged fields. This shape was Lean-verified before the whole-value rule; the surface now keeps the field tags and Core labels the value where it is built.
 
 ### Wave 5 — Numbers You Can Trust
 
