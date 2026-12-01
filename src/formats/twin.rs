@@ -873,6 +873,21 @@ fn synthesize_single_table(
         num_pos_map.insert(ci, pos);
     }
 
+    let cum_weights: Vec<Vec<f64>> = tprof
+        .cols
+        .iter()
+        .map(|col| match &col.marginal {
+            ColMarginal::Categorical { categories } => categories
+                .iter()
+                .scan(0.0, |acc, (_, w)| {
+                    *acc += *w;
+                    Some(*acc)
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+
     let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
     for row_idx in 0..n_rows {
         let mut indep = Vec::with_capacity(k);
@@ -926,7 +941,8 @@ fn synthesize_single_table(
                     float_to_typed_val(val_f, unwrap_opt_ty(&col.ty))
                 }
                 ColMarginal::Categorical { categories } => {
-                    let picked = pick_weighted_category(categories, next_unit_f64(rng));
+                    let picked =
+                        pick_weighted_category(categories, &cum_weights[ci], next_unit_f64(rng));
                     Val::Text(picked)
                 }
                 ColMarginal::SyntheticSensitive { kind, .. } => {
@@ -1008,15 +1024,11 @@ fn float_to_typed_val(f: f64, ty: &ScalarTy) -> Val {
     }
 }
 
-fn pick_weighted_category(cats: &[(String, f64)], u: f64) -> String {
-    let mut acc = 0.0;
-    for (label, w) in cats {
-        acc += *w;
-        if u <= acc {
-            return label.clone();
-        }
-    }
-    cats.last()
+fn pick_weighted_category(cats: &[(String, f64)], cum_weights: &[f64], u: f64) -> String {
+    let idx = cum_weights
+        .partition_point(|&acc| acc < u)
+        .min(cats.len().saturating_sub(1));
+    cats.get(idx)
         .map_or_else(|| "synthetic".to_string(), |(l, _)| l.clone())
 }
 
