@@ -600,6 +600,15 @@ over Dana Core IR) and enforces runtime redaction everywhere.
 4. **Control-flow taint (`pc`):** Inside `if sensitive_cond ... end`, impure capability calls
    (printing, writing files/DBs, HTTPS) are forbidden unless the sink allows the condition's
    tags, and any returned/assigned values inherit the condition's tags.
+5. **Whole-value flow:** A struct, enum or table-row value used as a whole carries the tags of
+   every field it can hold. Interpolating it, comparing it with `==` or `!=`, using it as a `Map`
+   key, storing it in a table cell, matching it against a literal inside a `case` pattern, or
+   passing it to `console.print`, a write, a report or an HTTP request needs a sink that allows
+   those tags. When such a value ends the program, through `stop`, a failed `try` or an
+   `Error(...)` returned from `main`, the message shows `[REDACTED:tag]` in its place. Naming a
+   field (`row.id`) or binding an untagged enum payload keeps only that field's tags. Enum
+   constructor arguments follow the struct-field rule, and a tagged value cannot flow into an
+   untagged `T?` field, parameter or return.
 
 ### 7.2 Audited Built-In Declassifiers
 

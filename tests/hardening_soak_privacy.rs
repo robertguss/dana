@@ -3157,3 +3157,302 @@ end
     );
     Ok(())
 }
+
+const WHOLE_VALUE_PRELUDE: &str = r#"module WholeValue
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+struct Holder
+  id: Int
+  ssn: Text [pii]
+end
+struct Note
+  text: Text?
+end
+enum Contact
+  Ssn(v: Text [pii])
+  Label(v: Text)
+end
+fn people() : Table(People)
+  table
+    | id | ssn           |
+    | 1  | "111-11-1111" |
+  end
+end
+fn held(id: Int) : Holder
+  Holder(id: id, ssn: "111-11-1111")
+end
+fn failed() : Result(Int, Holder)
+  Error(held(1))
+end
+fn retried() : Result(Int, Holder)
+  v = try failed()
+  Ok(v + 1)
+end
+"#;
+
+fn whole_value_program(ret: &str, body: &str, tail: &str) -> String {
+    format!(
+        "{WHOLE_VALUE_PRELUDE}fn main(console: Console) : {ret}\n  row = people().first!\n  h = Holder(id: row.id, ssn: row.ssn)\n  c = Ssn(row.ssn)\n{body}\n  {tail}\nend\n"
+    )
+}
+
+#[test]
+fn redteam_04_whole_data_values_cannot_reach_public_sinks() -> TestResult {
+    let filed: [(&str, &str); 3] = [
+        (
+            "whole_filed_interp_row",
+            r##"
+module Probe
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  row = people.first!
+  console.print("#{row}")
+  Ok(0)
+end
+"##,
+        ),
+        (
+            "whole_filed_enum_ctor_launder",
+            r#"
+module Probe
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+enum Contact
+  Ssn(v: Text)
+  Nothing
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  row = people.first!
+  c = Ssn(row.ssn)
+  case c
+    Ssn(x): console.print(x)
+    Nothing: console.print("none")
+  end
+  Ok(0)
+end
+"#,
+        ),
+        (
+            "whole_filed_error_interp_row",
+            r##"
+module Probe
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  Error("bad row #{people.first!}")
+end
+"##,
+        ),
+    ];
+    let bodies: [(&str, &str); 17] = [
+        (
+            "whole_interp_for_row",
+            r##"  for r in people()
+    console.print("#{r}")
+  end"##,
+        ),
+        ("whole_interp_struct", r##"  console.print("#{h}")"##),
+        ("whole_interp_tagged_enum", r##"  console.print("#{c}")"##),
+        (
+            "whole_interp_nested_in_list_and_option",
+            r##"  console.print("#{[Some(h)]}")"##,
+        ),
+        ("whole_console_print_struct", "  console.print(h)"),
+        (
+            "whole_qualified_enum_ctor_launder",
+            r#"  case WholeValue.Label(row.ssn)
+    Label(x): console.print(x)
+    Ssn(_): console.print("ssn")
+  end"#,
+        ),
+        (
+            "whole_optional_field_launder",
+            r#"  console.print(Note(text: row.ssn).text ?? "none")"#,
+        ),
+        (
+            "whole_eq_struct_branch",
+            r#"  if h == held(1)
+    console.print("match")
+  end"#,
+        ),
+        (
+            "whole_ne_enum_branch",
+            r#"  if c != Ssn("000-00-0000")
+    console.print("differ")
+  end"#,
+        ),
+        (
+            "whole_eq_tagged_list_element_branch",
+            r#"  if [row.ssn] == ["111-11-1111"]
+    console.print("match")
+  end"#,
+        ),
+        (
+            "whole_case_literal_on_tagged_payload",
+            r#"  case c
+    Ssn("111-11-1111"): console.print("match")
+    _: console.print("differ")
+  end"#,
+        ),
+        (
+            "whole_map_lookup_by_struct_key",
+            r##"  m = {held(1): 1}
+  console.print("#{m[h] ?? 0}")"##,
+        ),
+        (
+            "whole_map_lookup_of_tagged_key",
+            r##"  m = {row.ssn: 1}
+  console.print("#{m["111-11-1111"] ?? 0}")"##,
+        ),
+        (
+            "whole_where_eq_struct_count",
+            r##"  console.print("#{(people() |> where(h == held(1))).count()}")"##,
+        ),
+        (
+            "whole_derive_interp_struct",
+            r##"  console.print_table(people() |> select(.id) |> derive(x: "#{h}"))"##,
+        ),
+        (
+            "whole_derive_struct_cell",
+            "  console.print_table(people() |> select(.id) |> derive(x: held(.id)))",
+        ),
+        (
+            "whole_table_literal_struct_cell",
+            r#"  t = table
+    | x |
+    | h |
+  end
+  console.print_table(t)"#,
+        ),
+    ];
+    let mut probes: Vec<(&str, String)> = filed
+        .iter()
+        .map(|(name, src)| (*name, (*src).to_string()))
+        .collect();
+    probes.extend(
+        bodies
+            .iter()
+            .map(|(name, body)| (*name, whole_value_program("Int", body, "0"))),
+    );
+    let leaks: Vec<String> = probes
+        .iter()
+        .filter_map(|(name, src)| {
+            assert_compile_rejected(name, src, None, &[DiagCode::PrivacyError])
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect();
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+
+    let withheld = [
+        (
+            "whole_main_error_exit",
+            whole_value_program("Result(Int, Holder)", "", "Error(h)"),
+            "[REDACTED:pii]",
+        ),
+        (
+            "whole_try_fail_in_int_main",
+            whole_value_program("Int", "  v = try failed()", "v"),
+            "[REDACTED:pii]",
+        ),
+        (
+            "whole_stop_detail",
+            whole_value_program("Int", "  stop h", "0"),
+            "[REDACTED:pii]",
+        ),
+        (
+            "whole_assert_operands",
+            whole_value_program("Int", "  assert h == held(2)", "0"),
+            "assertion failed",
+        ),
+    ];
+    let cfg = RunConfig::default();
+    for (name, src, shows) in &withheld {
+        let prog = compile_dana_source(src, None)?;
+        for (engine, res) in [
+            ("oracle", run_exec_program(&prog, &cfg)),
+            ("vm", run_exec_program_vm(&prog, &cfg, &VmConfig::default())),
+        ] {
+            let shown = format!("{res:?}");
+            assert!(
+                !shown.contains("111-11-1111"),
+                "{name}/{engine} printed a tagged field: {shown}"
+            );
+            assert!(
+                shown.contains(shows),
+                "{name}/{engine} expected `{shows}`: {shown}"
+            );
+        }
+    }
+    eprintln!(
+        "[redteam/04_whole_value] {} whole-value probes statically blocked (E0202), {} runtime messages withhold the tagged field",
+        probes.len(),
+        withheld.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn redteam_04_named_fields_and_untagged_payloads_stay_public() -> TestResult {
+    let src = whole_value_program(
+        "Int",
+        r##"  console.print("#{row.id}")
+  console.print("#{h.id}")
+  case Label("public")
+    Label(x): console.print(x)
+    Ssn(_): console.print("ssn")
+  end
+  console.print("#{Note(text: "memo")}")
+  case c
+    Ssn(_): console.print("tagged constructor")
+    Label(_): console.print("label")
+  end
+  if Some(h) == none
+    console.print("absent")
+  end
+  case retried()
+    Ok(n): console.print("#{n}")
+    Error(_): console.print("retry failed")
+  end"##,
+        "0",
+    );
+    let prog = compile_dana_source(&src, None)?;
+    let cfg = RunConfig::default();
+    for (engine, res) in [
+        ("oracle", run_exec_program(&prog, &cfg)),
+        ("vm", run_exec_program_vm(&prog, &cfg, &VmConfig::default())),
+    ] {
+        match res {
+            RunResult::Ok {
+                exit_code: 0,
+                stdout,
+                ..
+            } => assert_eq!(
+                stdout,
+                [
+                    "1",
+                    "1",
+                    "public",
+                    "Note(some(memo))",
+                    "tagged constructor",
+                    "retry failed"
+                ],
+                "{engine}"
+            ),
+            other => return Err(format!("{engine}: expected exit 0, got {other:?}").into()),
+        }
+    }
+    Ok(())
+}

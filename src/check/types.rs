@@ -1366,7 +1366,7 @@ impl<'a> Checker<'a> {
             return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
         };
         let (uex, ulty) = self.check_expr(url_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
-        let url_tags = ulty.effective_tags().union(pc);
+        let url_tags = self.whole_value_tags(&ulty).union(pc);
         if !url_tags.is_subset(allows) {
             self.diags.push(
                 Diagnostic::error(
@@ -1454,7 +1454,7 @@ impl<'a> Checker<'a> {
 
         let hdr_ex = if let Some(he) = named_expr_arg(args, "headers") {
             let (hex, hlty) = self.check_expr(he, env, None, pc, scope, ret_ctx);
-            let non_secret = hlty.effective_tags().remove("secret");
+            let non_secret = self.whole_value_tags(&hlty).remove("secret");
             if !non_secret.is_subset(allows) {
                 self.diags.push(
                     Diagnostic::error(
@@ -1957,13 +1957,18 @@ impl<'a> Checker<'a> {
             s_entry.ret = Some(final_ret.clone());
         }
 
+        let exit_tags = if sig.name == "main" {
+            self.data_field_tags(&final_ret.ty, &mut HashSet::new())
+        } else {
+            TagSet::empty()
+        };
         let exec_fn = ExecFun {
             name: sig.name.clone(),
             kind: FunKind::Function,
             is_pure: sig.is_pure,
             params: sig.params.clone(),
             pc: TagSet::empty(),
-            ret: final_ret.clone(),
+            ret: final_ret.add_tags(&exit_tags),
             body: wrapped_body,
         };
         self.checked_funs.insert(sig.name.clone(), exec_fn);
@@ -2599,7 +2604,10 @@ impl<'a> Checker<'a> {
                                 ret_ctx,
                                 &mut steps,
                             );
-                            (Some(Box::new(de)), dlty.effective_tags().union(&cur_pc))
+                            (
+                                Some(Box::new(de)),
+                                self.whole_value_tags(&dlty).union(&cur_pc),
+                            )
                         }
                         None => (None, cur_pc.clone()),
                     };
@@ -3836,7 +3844,7 @@ impl<'a> Checker<'a> {
                 }
                 ast::InterpPart::Expr(ex) => {
                     let (e, lty) = self.check_expr(ex, env, None, pc, scope, ret_ctx);
-                    tags = tags.union(&lty.effective_tags());
+                    tags = tags.union(&self.whole_value_tags(&lty));
                     if lty.ty == Ty::Text {
                         e
                     } else {
@@ -3959,9 +3967,11 @@ impl<'a> Checker<'a> {
                         if !ret_pc.is_empty() {
                             self.record_flow_ret(&TagSet::empty(), &ret_pc);
                         }
-                        if !err_tags.is_empty() {
+                        let shown_tags =
+                            err_tags.union(&self.data_field_tags(&err_ty, &mut HashSet::new()));
+                        if !shown_tags.is_empty() {
                             ExecExpr::Fail(Box::new(ExecExpr::Lit(Literal::Text(
-                                crate::oracle::value::redact_tags(&err_tags),
+                                crate::oracle::value::redact_tags(&shown_tags),
                             ))))
                         } else {
                             ExecExpr::Fail(Box::new(ExecExpr::Prim {
@@ -4334,7 +4344,12 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let tags = llty.tags.union(&rlty.tags);
+        let tags = if matches!(op, BinOp::Eq | BinOp::Ne) && !matches!(rhs.kind, ExprKind::None) {
+            self.whole_value_tags(&llty)
+                .union(&self.whole_value_tags(&rlty))
+        } else {
+            llty.tags.union(&rlty.tags)
+        };
         let _ = expected;
 
         match op {
@@ -5067,7 +5082,7 @@ impl<'a> Checker<'a> {
             return (rep_ex, LTy::new(Ty::Report(rep_tags), outer_tags));
         };
         let (aex, alty) = self.check_expr(arg0, env, None, pc, scope, ret_ctx);
-        let merged = rep_tags.union(&alty.effective_tags());
+        let merged = rep_tags.union(&self.whole_value_tags(&alty));
         let exec_op = match verb {
             "add_summary" => ExecPrimOp::Core(PrimOp::ReportAddSummary),
             "add_chart" => ExecPrimOp::Core(PrimOp::ReportAddChart),
@@ -8981,14 +8996,18 @@ impl<'a> Checker<'a> {
                 PostfixStep::Index(index, sp) => {
                     let (iex, ilty) = self.check_expr(index, env, None, pc, scope, ret_ctx);
                     match &cur_lty.ty {
-                        Ty::Map { val, .. } => (
+                        Ty::Map { key, val } => (
                             ExecExpr::Prim {
                                 op: ExecPrimOp::Core(PrimOp::MapGet),
                                 args: vec![cur_ex, iex],
                             },
                             LTy::new(
                                 Ty::Option(Box::new(val.ty.clone())),
-                                cur_lty.tags.union(&ilty.tags).union(&val.tags),
+                                cur_lty
+                                    .tags
+                                    .union(&self.whole_value_tags(&ilty))
+                                    .union(&self.whole_value_tags(key))
+                                    .union(&val.tags),
                             ),
                         ),
                         _ => {
@@ -10644,27 +10663,13 @@ impl<'a> Checker<'a> {
                             );
                             return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                         }
-                        let cdecl = self
-                            .enums
-                            .get(&enum_name)
-                            .and_then(|d| d.ctors.get(vidx))
-                            .cloned();
-                        let mut cargs = Vec::with_capacity(args.len());
-                        for (i, arg) in args.iter().enumerate() {
-                            let e = match arg {
-                                CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
-                            };
-                            let hint = cdecl.as_ref().and_then(|c| c.fields.get(i)).map(|l| &l.ty);
-                            let (ae, _) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
-                            cargs.push(ae);
-                        }
-                        return (
-                            ExecExpr::Ctor {
-                                type_name: enum_name.clone(),
-                                ctor_name: method.to_string(),
-                                args: cargs,
-                            },
-                            LTy::public(Ty::Data(enum_name)),
+                        return self.check_enum_ctor(
+                            (enum_name, vidx),
+                            args,
+                            env,
+                            pc,
+                            scope,
+                            ret_ctx,
                         );
                     }
                     if !crate::check::resolve::is_value_exposed(rm, method) {
@@ -10915,7 +10920,7 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (aex, alty) = self.check_expr(arg0, env, None, pc, scope, ret_ctx);
-                let eff_tags = alty.effective_tags().union(pc);
+                let eff_tags = self.whole_value_tags(&alty).union(pc);
                 if !eff_tags.is_subset(allows) {
                     self.diags.push(
                         Diagnostic::error(
@@ -11464,7 +11469,7 @@ impl<'a> Checker<'a> {
                             .with_span(pe.span),
                         );
                     }
-                    let tags = lty.effective_tags();
+                    let tags = self.whole_value_tags(&lty);
                     let coerced = if member.name == "write_parquet"
                         && let Ty::Table(ref tt) = lty.ty
                     {
@@ -11489,7 +11494,7 @@ impl<'a> Checker<'a> {
                     (ExecExpr::Lit(Literal::Unit), TagSet::empty())
                 };
 
-                let mut total_tags = pay_tags.union(&plty.effective_tags()).union(pc);
+                let mut total_tags = pay_tags.union(&self.whole_value_tags(&plty)).union(pc);
                 let has_explicit_private = private_expr.is_some();
                 let priv_ex = if let Some(pe) = private_expr {
                     let (ex, lty) = self.check_expr(pe, env, Some(&Ty::Bool), pc, scope, ret_ctx);
@@ -13143,28 +13148,7 @@ impl<'a> Checker<'a> {
                 if let Some((enum_name, vidx)) = self.ctor_to_enum.get(cname).cloned()
                     && self.enum_ctor_visible(cname)
                 {
-                    let cdecl = self
-                        .enums
-                        .get(&enum_name)
-                        .and_then(|d| d.ctors.get(vidx))
-                        .cloned();
-                    let mut cargs = Vec::with_capacity(args.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        let e = match arg {
-                            CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
-                        };
-                        let hint = cdecl.as_ref().and_then(|c| c.fields.get(i)).map(|l| &l.ty);
-                        let (ae, _) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
-                        cargs.push(ae);
-                    }
-                    return (
-                        ExecExpr::Ctor {
-                            type_name: enum_name.clone(),
-                            ctor_name: cname.to_string(),
-                            args: cargs,
-                        },
-                        LTy::public(Ty::Data(enum_name)),
-                    );
+                    return self.check_enum_ctor((enum_name, vidx), args, env, pc, scope, ret_ctx);
                 }
 
                 self.diags.push(
@@ -13177,6 +13161,49 @@ impl<'a> Checker<'a> {
                 (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
             }
         }
+    }
+
+    fn check_enum_ctor(
+        &mut self,
+        (enum_name, vidx): (Ident, usize),
+        args: &[CallArg],
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let ctor = self
+            .enums
+            .get(&enum_name)
+            .and_then(|d| d.ctors.get(vidx))
+            .cloned()
+            .unwrap_or_default();
+        let mut cargs = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let e = match arg {
+                CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
+            };
+            let flty = ctor.fields.get(i);
+            let (mut ae, alty) = self.check_expr(e, env, flty.map(|l| &l.ty), pc, scope, ret_ctx);
+            if let Some(flty) = flty {
+                ae = self.coerce_expr(
+                    ae,
+                    &alty,
+                    flty,
+                    e.span,
+                    &format!("argument {} of `{}`", i + 1, ctor.name),
+                );
+            }
+            cargs.push(ae);
+        }
+        (
+            ExecExpr::Ctor {
+                type_name: enum_name.clone(),
+                ctor_name: ctor.name,
+                args: cargs,
+            },
+            LTy::public(Ty::Data(enum_name)),
+        )
     }
 
     fn check_date_trunc_expr(
@@ -13772,7 +13799,6 @@ impl<'a> Checker<'a> {
     ) -> (ExecExpr, LTy) {
         let (sex, slty) = self.check_expr(scrut, env, None, pc, scope, ret_ctx);
         self.record_tagged_payload_branch(&slty);
-        let case_pc = pc.union(&slty.tags);
         let tail = if state_vars.is_empty() {
             BlockTail::Value
         } else {
@@ -13809,14 +13835,20 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let mut case_pc = pc.union(&slty.tags);
+        let mut arm_patterns = Vec::with_capacity(grouped.len());
+        for (pat_expr, _) in &grouped {
+            let mut arm_env = env.clone();
+            let pat = self.check_case_pattern(pat_expr, &slty, &mut arm_env, &mut case_pc);
+            arm_patterns.push((pat, arm_env));
+        }
+
         let mut raw_arms: Vec<(ExecPattern, ExecExpr, LTy, bool, usize)> =
             Vec::with_capacity(grouped.len());
         let mut out_ty: Option<Ty> = expected.cloned();
         let mut out_tags = case_pc.clone();
 
-        for (pat_expr, arm_body) in grouped {
-            let mut arm_env = env.clone();
-            let pat = self.check_case_pattern(pat_expr, &slty, &mut arm_env);
+        for ((pat_expr, arm_body), (pat, mut arm_env)) in grouped.into_iter().zip(arm_patterns) {
             let (body_ex, body_lty, arm_diverges) = match arm_body {
                 CaseArmBody::Inline(expr) => {
                     let (ex, lty) =
@@ -13938,7 +13970,14 @@ impl<'a> Checker<'a> {
         pat: &Expr,
         scrut_lty: &LTy,
         arm_env: &mut HashMap<Ident, VarBinding>,
+        tested: &mut TagSet,
     ) -> ExecPattern {
+        if !matches!(
+            pat.kind,
+            ExprKind::Underscore | ExprKind::Ident(_) | ExprKind::Tuple(_)
+        ) {
+            *tested = tested.union(&scrut_lty.tags);
+        }
         match &pat.kind {
             ExprKind::Underscore => ExecPattern::Wildcard,
             ExprKind::Ident(n) => {
@@ -14027,7 +14066,7 @@ impl<'a> Checker<'a> {
                         .get(i)
                         .cloned()
                         .unwrap_or_else(|| LTy::new(Ty::Unit, scrut_lty.tags.clone()));
-                    pats.push(self.check_case_pattern(sub, &flty, arm_env));
+                    pats.push(self.check_case_pattern(sub, &flty, arm_env, tested));
                 }
                 ExecPattern::Ctor {
                     ctor: cname.clone(),
@@ -14071,7 +14110,7 @@ impl<'a> Checker<'a> {
                                 .get(i)
                                 .map(|l| LTy::new(l.ty.clone(), l.tags.union(&scrut_lty.tags)))
                                 .unwrap_or_else(|| LTy::new(Ty::Unit, scrut_lty.tags.clone()));
-                            self.check_case_pattern(sub, &lty, arm_env)
+                            self.check_case_pattern(sub, &lty, arm_env, tested)
                         })
                         .collect(),
                 )
@@ -14093,7 +14132,7 @@ impl<'a> Checker<'a> {
                 ExecPattern::List(
                     items
                         .iter()
-                        .map(|sub| self.check_case_pattern(sub, &elem_lty, arm_env))
+                        .map(|sub| self.check_case_pattern(sub, &elem_lty, arm_env, tested))
                         .collect(),
                 )
             }
@@ -14406,7 +14445,7 @@ impl<'a> Checker<'a> {
                 if !matches!(cex, ExecExpr::Lit(_)) {
                     all_const_lits = false;
                 }
-                col_tags[ci] = col_tags[ci].union(&clty.effective_tags());
+                col_tags[ci] = col_tags[ci].union(&self.whole_value_tags(&clty));
                 if matches!(cell.kind, ExprKind::None) {
                     col_has_none[ci] = true;
                 } else if let Some(st) = clty.ty.to_scalar_ty() {
@@ -15231,7 +15270,7 @@ impl<'a> Checker<'a> {
                     (
                         ExecRowExpr::OuterVar(name.clone()),
                         b.lty.ty.clone(),
-                        b.lty.effective_tags(),
+                        self.whole_value_tags(&b.lty),
                     )
                 } else if let Some(const_name) = self.resolve_scoped_const_name(name)
                     && let Some(c) = self.consts.get(&const_name)
@@ -15239,7 +15278,7 @@ impl<'a> Checker<'a> {
                     (
                         ExecRowExpr::ConstRef(const_name.clone()),
                         c.lty.ty.clone(),
-                        c.lty.effective_tags(),
+                        self.whole_value_tags(&c.lty),
                     )
                 } else {
                     self.diags.push(
@@ -15901,7 +15940,7 @@ impl<'a> Checker<'a> {
                             );
                         }
                         let mut rargs = Vec::with_capacity(args.len());
-                        let mut tags = ret_lty.tags;
+                        let mut tags = self.whole_value_tags(&ret_lty);
                         for (i, arg) in args.iter().enumerate() {
                             let e = match arg {
                                 CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
@@ -16198,16 +16237,6 @@ impl<'a> Checker<'a> {
             return expr;
         }
 
-        // Scalar/general `T <: Option(T)` promotion.
-        if let Ty::Option(inner) = &expected.ty
-            && **inner == actual.ty
-        {
-            return ExecExpr::Prim {
-                op: ExecPrimOp::Core(PrimOp::SomeVal(actual.ty.clone())),
-                args: vec![expr],
-            };
-        }
-
         // Strictly enforce sensitivity tag non-laundering on all scalar/record boundaries:
         // tagged values may never flow into an untagged or under-tagged target.
         if !actual.tags.is_subset(&expected.tags) {
@@ -16224,7 +16253,54 @@ impl<'a> Checker<'a> {
             );
         }
 
+        // Scalar/general `T <: Option(T)` promotion.
+        if let Ty::Option(inner) = &expected.ty
+            && **inner == actual.ty
+        {
+            return ExecExpr::Prim {
+                op: ExecPrimOp::Core(PrimOp::SomeVal(actual.ty.clone())),
+                args: vec![expr],
+            };
+        }
+
         expr
+    }
+
+    fn whole_value_tags(&self, lty: &LTy) -> TagSet {
+        lty.effective_tags()
+            .union(&self.data_field_tags(&lty.ty, &mut HashSet::new()))
+    }
+
+    fn data_field_tags(&self, ty: &Ty, seen: &mut HashSet<Ident>) -> TagSet {
+        match ty {
+            Ty::Data(name) if seen.insert(name.clone()) => {
+                if let Some(tt) = self.table_row_schemas.get(name) {
+                    return tt.total_tags();
+                }
+                let fields: Vec<&LTy> = match (self.structs.get(name), self.enums.get(name)) {
+                    (Some(layout), _) => layout.field_ltys.iter().collect(),
+                    (None, Some(decl)) => decl.ctors.iter().flat_map(|c| &c.fields).collect(),
+                    (None, None) => Vec::new(),
+                };
+                TagSet::union_owned(
+                    fields
+                        .into_iter()
+                        .map(|f| f.all_tags().union(&self.data_field_tags(&f.ty, seen))),
+                )
+            }
+            Ty::Option(inner) => self.data_field_tags(inner, seen),
+            Ty::Result { ok_ty, err_ty } => self
+                .data_field_tags(ok_ty, seen)
+                .union(&self.data_field_tags(err_ty, seen)),
+            Ty::Tuple(elems) => {
+                TagSet::union_owned(elems.iter().map(|e| self.data_field_tags(&e.ty, seen)))
+            }
+            Ty::List(elem) => self.data_field_tags(&elem.ty, seen),
+            Ty::Map { key, val } => self
+                .data_field_tags(&key.ty, seen)
+                .union(&self.data_field_tags(&val.ty, seen)),
+            _ => TagSet::empty(),
+        }
     }
 
     fn require_spec_scope(&mut self, scope: LocalScopeKind, span: Span, what: &str) {
