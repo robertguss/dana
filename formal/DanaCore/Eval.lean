@@ -1644,7 +1644,7 @@ inductive RowListResult where
   deriving Repr
 
 def deriveItemTargetName : DeriveItem → Ident
-  | .colExpr n _ | .bucketCol n _ _ _ => n
+  | .colExpr n _ | .bucketCol n _ _ _ | .coarsenCol n _ _ _ => n
 
 def evalDeriveCell (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
     (curCols : List ColSpec) (r : TableRow) (item : DeriveItem) : PrimResult :=
@@ -1660,7 +1660,19 @@ def evalDeriveCell (evalRE : List ColSpec → TableRow → RowExpr → PrimResul
         match evalBucketCell sVal (cuts.map evalLiteral) labels with
         | some bVal => .ok bVal
         | none => .wrong
-
+  | .coarsenCol _ src allow other =>
+    match lookupColIdx? curCols src with
+    | none => .wrong
+    | some (sIdx, _) =>
+      match r.cells[sIdx]? with
+      | none => .wrong
+      | some sVal =>
+        let kept := match sVal with
+          | .text s => if allow.contains s then some s else none
+          | .optSome (.text s) => if allow.contains s then some s else none
+          | _ => none
+        .ok (.text (kept.getD other))
+  
 def evalDeriveMapRows (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
     (curCols : List ColSpec) (item : DeriveItem) (existingIdx? : Option (Nat × ColSpec)) :
     List TableRow → RowListResult
@@ -2093,6 +2105,44 @@ def evalJoinLoop (fuel : Nat) (prog : Program) (baseEnv : Env) (label : Ident)
     | other => other
   termination_by fuel
 
+def suppressSmallCellsKeep (tv : TableVal) (byCols : List Ident) (minK : Nat)
+    (distinctBy : Option Ident) (r : TableRow) : Bool :=
+  match extractKeyVals tv.cols byCols r with
+  | none => false
+  | some key =>
+    let groupRows := tv.rows.filter (fun r2 =>
+      match extractKeyVals tv.cols byCols r2 with
+      | none => false
+      | some k2 => valListEq k2 key)
+    let size := match distinctBy with
+      | none => groupRows.length
+      | some d =>
+        match lookupColIdx? tv.cols d with
+        | none => 0
+        | some (di, _) =>
+          let distinct := groupRows.foldl (fun acc r2 =>
+            let cellOpt : Option Val :=
+              match (r2.cells[di]? : Option Val) with
+              | some Val.optNone | none => none
+              | some (Val.optSome inner) => some inner
+              | some v => some v
+            match cellOpt with
+            | none => acc
+            | some v => if acc.any (fun x => valEq x v) then acc else v :: acc) []
+          distinct.length
+    decide (size >= minK)
+
+def suppressSmallCellsRows (tv : TableVal) (byCols : List Ident) (minK : Nat)
+    (distinctBy : Option Ident) : List TableRow :=
+  (tv.rows.filter (suppressSmallCellsKeep tv byCols minK distinctBy)).map
+    (fun r => { r with groupMeta := none })
+
+/-- Row-level `k`-anonymity suppression over a materialized table. -/
+def evalSuppressSmallCells (pc : TagSet) (tv : TableVal) (byCols : List Ident) (minK : Nat)
+    (distinctBy : Option Ident) : Option TableVal :=
+  some { cols := suppressSmallCellsCols pc byCols tv.cols,
+         rows := suppressSmallCellsRows tv byCols minK distinctBy }
+
 /-- Pure relational `Plan` evaluator (strictly free of output side-effects). -/
 def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : World)
     (plan : Plan) : Outcome :=
@@ -2336,6 +2386,14 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           .ok (.table { cols := outCols, rows := outRows }) w1
       | .ok _ _ => .wrong
       | other => other
+    | .suppressSmallCells input byCols minK distinctBy =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        match evalSuppressSmallCells pc tv byCols minK distinctBy with
+        | some out => .ok (.table out) w1
+        | none => .wrong
+      | .ok _ _ => .wrong
+      | other => other
     | .window input items =>
       match checkPlan prog (envToTyEnv env) pc true (.window input items) with
       | .error _ => .wrong
@@ -2466,6 +2524,15 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
       | other => other
   termination_by fuel
 end
+
+theorem suppressSmallCellsRows_subset {tv : TableVal} {byCols : List Ident} {minK : Nat}
+    {distinctBy : Option Ident} {r : TableRow}
+    (h : r ∈ suppressSmallCellsRows tv byCols minK distinctBy) :
+    ∃ r0 ∈ tv.rows, r.cells = r0.cells := by
+  unfold suppressSmallCellsRows at h
+  simp only [List.mem_map, List.mem_filter] at h
+  rcases h with ⟨r0, ⟨hr0, _⟩, rfl⟩
+  exact ⟨r0, hr0, rfl⟩
 
 /-! ## Top-Level Entry Runner -/
 

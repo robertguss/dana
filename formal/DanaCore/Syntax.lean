@@ -515,6 +515,16 @@ structure TableTy where
   distinctBy : Option Ident := none
   deriving DecidableEq, Repr, Inhabited
 
+def cellKeptTags (tags : TagSet) : TagSet :=
+  tags.filterTags (fun t => t == "pii" || t == "secret")
+
+def suppressSmallCellsCol (pc : TagSet) (byCols : List Ident) (c : ColSpec) : ColSpec :=
+  let clear := byCols.contains c.name || c.bucketed
+  { c with tags := if clear then (cellKeptTags c.tags).union pc else c.tags, aggKind := .raw }
+
+def suppressSmallCellsCols (pc : TagSet) (byCols : List Ident) (cols : List ColSpec) : List ColSpec :=
+  cols.map (suppressSmallCellsCol pc byCols)
+
 namespace TableTy
 
 def findCol? (tt : TableTy) (name : Ident) : Option ColSpec :=
@@ -1079,6 +1089,7 @@ structure AggItem where
 inductive DeriveItem where
   | colExpr (name : Ident) (expr : RowExpr)
   | bucketCol (name : Ident) (source : Ident) (cuts : List Literal) (labels : List String)
+  | coarsenCol (name : Ident) (source : Ident) (allow : List String) (other : String)
   deriving BEq, Repr, Inhabited
 
 inductive WindowFn where
@@ -1147,6 +1158,7 @@ inductive Plan where
   | groupBy (input : Plan) (keys : List Ident)
   | summarize (input : Plan) (aggs : List AggItem) (distinctKey : Option Ident)
   | suppressSmallGroups (input : Plan) (minK : Nat) (distinctBy : Option Ident) (mode : SuppressMode)
+  | suppressSmallCells (input : Plan) (byCols : List Ident) (minK : Nat) (distinctBy : Option Ident)
   | window (input : Plan) (items : List WindowItem)
   | fillGaps (input : Plan) (col : Ident) (stepMicros : Int) (over : List Ident)
       (fill : List (Ident × Literal))

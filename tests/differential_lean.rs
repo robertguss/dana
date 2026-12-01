@@ -20,6 +20,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dana::base::{SourceMap, render_diagnostic};
+use dana::check::check_module;
 use dana::core::{
     AggItem, AggKind, AggOp, BigInt, BugKind, CaseArm, ChartKind, ColSpec, CompilerMetadata,
     ConstDecl, CoreVersion, CtorDecl, DEC_MAX, DEC_SCALE, DataDecl, DeriveItem, Expr, Float64,
@@ -27,7 +29,10 @@ use dana::core::{
     Program, RowExpr, RowLit, ScalarTy, SchemaDecl, SortDir, SourceSpan, SuppressMode, TableTy,
     TagSet, Ty, WindowFn, WindowItem, check_program, parse_program, print_program, print_report,
 };
+use dana::lower::lower_program;
 use dana::oracle::{ExitStatus, World, run_program};
+use dana::syntax::parse_module;
+use dana::vm::{VmConfig, run_core_program_vm};
 
 static LEAN_BIN: OnceLock<PathBuf> = OnceLock::new();
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4139,7 +4144,7 @@ fn gen_fuzz_program(rng: &mut SplitMix64, idx: usize) -> (Program, Option<usize>
             let mut plan = Plan::SourceExpr(Box::new(Expr::TableLit { schema, rows }));
             let stages = rng.gen_range(4) + 1;
             for _ in 0..stages {
-                plan = match rng.gen_range(7) {
+                plan = match rng.gen_range(8) {
                     0 => Plan::Filter {
                         input: Box::new(plan),
                         pred: RowExpr::Prim {
@@ -4153,12 +4158,21 @@ fn gen_fuzz_program(rng: &mut SplitMix64, idx: usize) -> (Program, Option<usize>
                     },
                     1 => Plan::Derive {
                         input: Box::new(plan),
-                        items: vec![DeriveItem::BucketCol {
-                            name: "b".into(),
-                            source: "k".into(),
-                            cuts: vec![Literal::int(0), Literal::int(5)],
-                            labels: vec!["neg".into(), "small".into(), "big".into()],
-                        }],
+                        items: if rng.gen_bool(1, 2) {
+                            vec![DeriveItem::BucketCol {
+                                name: "b".into(),
+                                source: "k".into(),
+                                cuts: vec![Literal::int(0), Literal::int(5)],
+                                labels: vec!["neg".into(), "small".into(), "big".into()],
+                            }]
+                        } else {
+                            vec![DeriveItem::CoarsenCol {
+                                name: "g_clean".into(),
+                                source: "g".into(),
+                                allow: vec!["A".into(), "B".into()],
+                                other: "Other".into(),
+                            }]
+                        },
                     },
                     2 => Plan::Distinct {
                         input: Box::new(plan),
@@ -4218,12 +4232,18 @@ fn gen_fuzz_program(rng: &mut SplitMix64, idx: usize) -> (Program, Option<usize>
                             order: vec![("k".into(), SortDir::Asc)],
                         }],
                     },
-                    _ => Plan::FillGaps {
+                    6 => Plan::FillGaps {
                         input: Box::new(plan),
                         col: "k".into(),
                         step_micros: BigInt::from(1),
                         over: vec!["g".into()],
                         fill: vec![("f".into(), f64_lit(0.0))],
+                    },
+                    _ => Plan::SuppressSmallCells {
+                        input: Box::new(plan),
+                        by_cols: vec!["g".into()],
+                        min_k: BigInt::from((2 + rng.gen_range(3)) as u64),
+                        distinct_by: None,
                     },
                 };
             }
@@ -5178,4 +5198,333 @@ fn differential_closure_chains_and_non_peeled_deep_shapes_match_lean() {
             None,
         );
     }
+}
+
+fn compile_surface_core(name: &str, src: &str) -> Result<Program, String> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(name.to_string(), src.to_string());
+    let m = parse_module(fid, src)
+        .map_err(|d| format!("{name} parse:\n{}", render_diagnostic(&d, &sm)))?;
+    let checked = check_module(fid, m, None, &sm).map_err(|ds| {
+        ds.iter()
+            .map(|d| render_diagnostic(d, &sm))
+            .collect::<String>()
+    })?;
+    let lowered = lower_program(checked)
+        .map_err(|d| format!("{name} lower:\n{}", render_diagnostic(&d, &sm)))?;
+    lowered.verified_core.ok_or_else(|| {
+        format!(
+            "{name} expected verified_core, got outside reason: {:?}",
+            lowered.outside_core_reason
+        )
+    })
+}
+
+fn assert_surface_lean_oracle_vm_parity(
+    name: &str,
+    src: &str,
+) -> Result<dana::oracle::ExecReport, String> {
+    let core_prog = compile_surface_core(name, src)?;
+    check_program(&core_prog).map_err(|e| format!("{name} core::check_program: {e}"))?;
+    assert_diff_program(name, &print_program(&core_prog), Some(50_000), None);
+    let rep_oracle = run_program(50_000, &core_prog, World::default())
+        .map_err(|e| format!("{name} oracle: {e:?}"))?;
+    let expected = print_report(&rep_oracle);
+    for (cfg_name, cfg) in [
+        ("vm_seq_unopt", VmConfig::sequential_unoptimized()),
+        ("vm_seq_opt", VmConfig::sequential_optimized()),
+        ("vm_par_opt", VmConfig::parallel_optimized(2, 2)),
+    ] {
+        let rep_vm = run_core_program_vm(50_000, &core_prog, World::default(), &cfg)
+            .map_err(|e| format!("{name} {cfg_name}: {e:?}"))?;
+        let actual = print_report(&rep_vm);
+        if actual != expected {
+            return Err(format!(
+                "{name} {cfg_name} mismatch:\nexpected:\n{expected}\nactual:\n{actual}"
+            ));
+        }
+    }
+    Ok(rep_oracle)
+}
+
+#[test]
+fn differential_pr22_coarsen_suppress_small_cells_and_groups() -> Result<(), String> {
+    // 1. Blocking Bug 1 regression: LetE-bound bucketed group key + suppress_small_groups
+    // extracts into verified Core IR and passes check/run parity across Lean, Oracle, and VM.
+    let let_suppress_src = r#"
+module LetSuppressBucket
+
+schema RawScore
+  grp: Text
+  score: Int
+end
+
+fn summarize_bucket(raw: Table(RawScore)) : Table(band: Text, n: Int)
+  summary = raw
+    |> derive(band: bucket(.score, cuts: [60], labels: ["low", "high"]))
+    |> group_by(.band)
+    |> summarize(n: count())
+    |> suppress_small_groups(min: 5)
+  summary
+end
+
+fn main(console: Console) : Int
+  raw = table
+    | grp | score |
+    | "a" | 10    |
+    | "a" | 20    |
+    | "a" | 30    |
+    | "a" | 40    |
+    | "a" | 50    |
+    | "b" | 90    |
+  end
+  summary = summarize_bucket(raw)
+  console.print_table(summary)
+  0
+end
+"#;
+    let rep_let =
+        assert_surface_lean_oracle_vm_parity("pr22_let_suppress_bucket", let_suppress_src)?;
+    let let_out = rep_let.stdout.join("\n");
+    assert!(
+        let_out.contains("low | 5"),
+        "expected suppressed summary band=low in stdout:\n{let_out}"
+    );
+
+    // 2. Blocking Bug 3 regression: coarsen + suppress_small_cells preserves interleaved input order
+    // across surface -> verified Core IR -> Lean, Oracle, and VM.
+    let interleaved_cells_src = r#"
+module InterleavedCells
+
+schema CityRow
+  city: Text
+  v: Int
+end
+
+fn release_safe(raw: Table(CityRow)) : Table(v: Int, city_clean: Text)
+  safe = raw
+    |> derive(city_clean: coarsen(.city, allow: ["NY", "CA"], other: "Other"))
+    |> drop(.city)
+    |> suppress_small_cells(by: [.city_clean], min: 2)
+  safe
+end
+
+fn main(console: Console) : Int
+  raw = table
+    | city | v  |
+    | "NY" | 10 |
+    | "CA" | 20 |
+    | "NY" | 30 |
+    | "TX" | 40 |
+    | "CA" | 50 |
+  end
+  safe = release_safe(raw)
+  console.print_table(safe)
+  0
+end
+"#;
+    let rep_cells = assert_surface_lean_oracle_vm_parity(
+        "pr22_interleaved_coarsen_cells",
+        interleaved_cells_src,
+    )?;
+    let cells_out = rep_cells.stdout.join("\n");
+    assert!(
+        cells_out.contains("10 | NY\n20 | CA\n30 | NY\n50 | CA"),
+        "expected exact interleaved row order NY, CA, NY, CA in stdout:\n{cells_out}"
+    );
+    assert!(
+        !cells_out.contains("Other"),
+        "expected rare TX->Other group dropped:\n{cells_out}"
+    );
+
+    // 3. Blocking Bug 2 regression: nullable distinct_by excludes `none` from `min_k` across
+    // surface -> verified Core IR -> Lean, Oracle, and VM.
+    let null_distinct_src = r#"
+module NullDistinctCells
+
+schema RawVisit
+  grp: Text
+  has_uid: Bool
+  uid_raw: Text
+end
+
+fn release_visits(raw: Table(RawVisit)) : Table(grp: Text, uid: Text?)
+  safe = raw
+    |> derive(uid: if .has_uid: .uid_raw else: none)
+    |> drop(.has_uid, .uid_raw)
+    |> suppress_small_cells(by: [.grp], min: 2, distinct_by: .uid)
+  safe
+end
+
+fn main(console: Console) : Int
+  raw = table
+    | grp | has_uid | uid_raw |
+    | "A" | true    | "u1"    |
+    | "A" | false   | ""      |
+    | "A" | false   | ""      |
+    | "B" | true    | "u2"    |
+    | "B" | true    | "u3"    |
+    | "B" | false   | ""      |
+  end
+  safe = release_visits(raw)
+  console.print_table(safe)
+  0
+end
+"#;
+    let rep_null =
+        assert_surface_lean_oracle_vm_parity("pr22_null_distinct_cells", null_distinct_src)?;
+    let null_out = rep_null.stdout.join("\n");
+    assert!(
+        !null_out.contains("u1") && null_out.contains("u2") && null_out.contains("u3"),
+        "expected group A (1 non-null distinct uid + 2 none) suppressed, group B kept:\n{null_out}"
+    );
+
+    // 3b. Direct Core IR `[ferpa]` declassification & LetE `bucketed` alignment parity
+    // across Lean, Oracle, and VM.
+    let ferpa_cells_prog = mk_console_prog(print_table(Plan::SuppressSmallCells {
+        input: Box::new(Plan::Drop {
+            input: Box::new(Plan::Derive {
+                input: Box::new(Plan::SourceExpr(Box::new(Expr::TableLit {
+                    schema: TableTy {
+                        cols: vec![
+                            col("city", ScalarTy::Text, ts(&["ferpa"])),
+                            col("v", ScalarTy::Int, TagSet::empty()),
+                        ],
+                        ..TableTy::default()
+                    },
+                    rows: vec![
+                        RowLit {
+                            cells: vec![Literal::Text("NY".into()), Literal::int(10)],
+                        },
+                        RowLit {
+                            cells: vec![Literal::Text("CA".into()), Literal::int(20)],
+                        },
+                        RowLit {
+                            cells: vec![Literal::Text("NY".into()), Literal::int(30)],
+                        },
+                        RowLit {
+                            cells: vec![Literal::Text("TX".into()), Literal::int(40)],
+                        },
+                        RowLit {
+                            cells: vec![Literal::Text("CA".into()), Literal::int(50)],
+                        },
+                    ],
+                }))),
+                items: vec![DeriveItem::CoarsenCol {
+                    name: "city_clean".into(),
+                    source: "city".into(),
+                    allow: vec!["NY".into(), "CA".into()],
+                    other: "Other".into(),
+                }],
+            }),
+            cols: vec!["city".into()],
+        }),
+        by_cols: vec!["city_clean".into()],
+        min_k: BigInt::from(2u64),
+        distinct_by: None,
+    }));
+    check_program(&ferpa_cells_prog).map_err(|e| format!("ferpa check: {e}"))?;
+    assert_diff_program(
+        "pr22_ferpa_coarsen_cells",
+        &print_program(&ferpa_cells_prog),
+        Some(50_000),
+        None,
+    );
+    let rep_ferpa = run_program(50_000, &ferpa_cells_prog, World::default())
+        .map_err(|e| format!("ferpa oracle: {e:?}"))?;
+    let expected_ferpa = print_report(&rep_ferpa);
+    for cfg in [
+        VmConfig::sequential_unoptimized(),
+        VmConfig::sequential_optimized(),
+        VmConfig::parallel_optimized(2, 2),
+    ] {
+        let vm_rep = run_core_program_vm(50_000, &ferpa_cells_prog, World::default(), &cfg)
+            .map_err(|e| format!("ferpa vm: {e:?}"))?;
+        assert_eq!(print_report(&vm_rep), expected_ferpa);
+    }
+
+    // 4. Secondary fixes parity:
+    // (a) Residual `[pii]` column rejected identically in Lean & Rust Core check;
+    let pii_cells_prog = Program {
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Int),
+            body: Expr::Prim {
+                op: PrimOp::TableCount,
+                args: vec![Expr::Rel(Box::new(Plan::SuppressSmallCells {
+                    input: Box::new(Plan::SourceExpr(Box::new(Expr::TableLit {
+                        schema: TableTy {
+                            cols: vec![
+                                col("grp", ScalarTy::Text, TagSet::empty()),
+                                col("ssn", ScalarTy::Text, ts(&["pii"])),
+                            ],
+                            ..TableTy::default()
+                        },
+                        rows: vec![],
+                    }))),
+                    by_cols: vec!["grp".into()],
+                    min_k: BigInt::from(2u64),
+                    distinct_by: None,
+                }))],
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert!(check_program(&pii_cells_prog).is_err());
+    assert_diff_program(
+        "pr22_pii_cells_rejected",
+        &print_program(&pii_cells_prog),
+        None,
+        None,
+    );
+
+    // (b) Ambient `[ferpa]` pc preserved on cleared columns under `SuppressSmallCells`.
+    let pc_cells_prog = Program {
+        consts: vec![ConstDecl {
+            name: "SECRET_FLAG".into(),
+            lty: LTy::new(Ty::Bool, ts(&["ferpa"])),
+            value: Literal::Bool(true),
+        }],
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("c".into(), LTy::public(Ty::Console(TagSet::empty())))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::IfE {
+                cond: Box::new(Expr::ConstRef("SECRET_FLAG".into())),
+                then_br: Box::new(print_table(Plan::SuppressSmallCells {
+                    input: Box::new(Plan::SourceExpr(Box::new(Expr::TableLit {
+                        schema: TableTy {
+                            cols: vec![col("g", ScalarTy::Text, TagSet::empty())],
+                            ..TableTy::default()
+                        },
+                        rows: vec![RowLit {
+                            cells: vec![Literal::Text("A".into())],
+                        }],
+                    }))),
+                    by_cols: vec!["g".into()],
+                    min_k: BigInt::from(2u64),
+                    distinct_by: None,
+                })),
+                else_br: Box::new(Expr::Lit(Literal::Unit)),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert!(check_program(&pc_cells_prog).is_err());
+    assert_diff_program(
+        "pr22_pc_tag_preserved_cells_rejected",
+        &print_program(&pc_cells_prog),
+        None,
+        None,
+    );
+    Ok(())
 }

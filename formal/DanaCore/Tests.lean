@@ -1053,6 +1053,123 @@ private def mkBadPercentileProg (p : Float64) : Program := {
 #guard hasErrSubstr (checkProgram (mkBadPercentileProg (mkF64 (-0.1)))) "percentile parameter p must be finite in [0.0, 1.0]"
 #guard hasErrSubstr (checkProgram (mkBadPercentileProg { bits := 0x7ff8000000000000 })) "percentile parameter p must be finite in [0.0, 1.0]"
 
+/-! ## Scenario 17: `coarsenCol` & `suppressSmallCells` Privacy, Row Order, Nulls, and Ambient `pc` -/
+
+private def coarsenCellsSchema : TableTy := {
+  cols := [
+    { name := "city", ty := .text, tags := ferpa },
+    { name := "v", ty := .int, tags := pub }
+  ]
+}
+
+private def coarsenCellsProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("console", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit coarsenCellsSchema [
+        { cells := [.text "NY", .int 10] },
+        { cells := [.text "CA", .int 20] },
+        { cells := [.text "NY", .int 30] },
+        { cells := [.text "TX", .int 40] },
+        { cells := [.text "CA", .int 50] }
+      ]
+      let p : Plan :=
+        .suppressSmallCells
+          (.drop
+            (.derive (.sourceExpr tbl)
+              [.coarsenCol "city_clean" "city" ["NY", "CA"] "Other"])
+            ["city"])
+          ["city_clean"] 2 none
+      .host .consolePrintTable [.var "console", .rel p]
+  }]
+  entry := some "main"
+}
+
+#guard checkProgram coarsenCellsProg == .ok ()
+#guard (match runProgram 64 coarsenCellsProg with
+  | .ok rep =>
+    rep.status == .ok &&
+    rep.stdout == ["v | city_clean\n10 | NY\n20 | CA\n30 | NY\n50 | CA"]
+  | .error _ => false)
+
+private def nullDistinctCellsSchema : TableTy := {
+  cols := [
+    { name := "grp", ty := .text, tags := ferpa },
+    { name := "hasUid", ty := .bool, tags := pub },
+    { name := "uidRaw", ty := .text, tags := pub }
+  ]
+}
+
+private def nullDistinctCellsProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("console", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit nullDistinctCellsSchema [
+        { cells := [.text "A", .bool true, .text "u1"] },
+        { cells := [.text "A", .bool false, .text ""] },
+        { cells := [.text "A", .bool false, .text ""] }
+      ]
+      let p : Plan :=
+        .suppressSmallCells
+          (.drop
+            (.derive (.sourceExpr tbl)
+              [.colExpr "uid"
+                (.ifE (.col "hasUid")
+                  (.prim (.someVal .text) [.col "uidRaw"])
+                  (.lit (.noneLit .text)))])
+            ["hasUid", "uidRaw"])
+          ["grp"] 2 (some "uid")
+      .host .consolePrintTable [.var "console", .rel p]
+  }]
+  entry := some "main"
+}
+
+#guard checkProgram nullDistinctCellsProg == .ok ()
+#guard (match runProgram 64 nullDistinctCellsProg with
+  | .ok rep => rep.status == .ok && rep.stdout == ["grp | uid"]
+  | .error _ => false)
+
+private def piiSuppressCellsProg : Program := {
+  funs := [{
+    name := "main"
+    params := []
+    ret := .mk .int pub
+    body :=
+      let tbl : Expr := .tableLit {
+        cols := [
+          { name := "grp", ty := .text, tags := pub },
+          { name := "ssn", ty := .text, tags := pii }
+        ]
+      } []
+      .prim .tableCount [.rel (.suppressSmallCells (.sourceExpr tbl) ["grp"] 2 none)]
+  }]
+  entry := some "main"
+}
+
+private def pcPreservedSuppressCellsProg : Program := {
+  consts := [{ name := "SECRET_FLAG", lty := .mk .bool ferpa, value := .bool true }]
+  funs := [{
+    name := "main"
+    params := [("console", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit {
+        cols := [{ name := "grp", ty := .text, tags := pub }]
+      } [{ cells := [.text "A"] }, { cells := [.text "A"] }]
+      .ifE (.constRef "SECRET_FLAG")
+        (.host .consolePrintTable [.var "console", .rel (.suppressSmallCells (.sourceExpr tbl) ["grp"] 2 none)])
+        (.lit .unit)
+  }]
+  entry := some "main"
+}
+
+#guard hasErrSubstr (checkProgram piiSuppressCellsProg) "[pii] or [secret]"
+#guard hasErrSubstr (checkProgram pcPreservedSuppressCellsProg) "Console.printTable unauthorized"
+
 /-! ## Axiom Footprint Audit (Theorem 1 & Theorem 2) -/
 
 #print axioms theorem1_expr_soundness

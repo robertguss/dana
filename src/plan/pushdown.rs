@@ -4863,6 +4863,7 @@ fn core_plan_has_source_db(plan: &Plan, ctx: &CoreSplitCtx<'_>, filter_db: Optio
             | Plan::GroupBy { input, .. }
             | Plan::Summarize { input, .. }
             | Plan::SuppressSmallGroups { input, .. }
+            | Plan::SuppressSmallCells { input, .. }
             | Plan::Window { input, .. }
             | Plan::FillGaps { input, .. }
             | Plan::PivotWider { input, .. }
@@ -5030,7 +5031,9 @@ fn core_plan_cols_and_uqs_hint(
             let (mut cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
             for it in items {
                 let name = match it {
-                    DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => name,
+                    DeriveItem::ColExpr { name, .. }
+                    | DeriveItem::BucketCol { name, .. }
+                    | DeriveItem::CoarsenCol { name, .. } => name,
                 };
                 if cols.contains(name) {
                     uqs.retain(|uk| !uk.contains(name));
@@ -5044,7 +5047,8 @@ fn core_plan_cols_and_uqs_hint(
         | Plan::Sort { input, .. }
         | Plan::Limit { input, .. }
         | Plan::GroupBy { input, .. }
-        | Plan::SuppressSmallGroups { input, .. } => core_plan_cols_and_uqs_hint(input, ctx),
+        | Plan::SuppressSmallGroups { input, .. }
+        | Plan::SuppressSmallCells { input, .. } => core_plan_cols_and_uqs_hint(input, ctx),
         Plan::Distinct { input, cols } => {
             let (in_cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
             if cols.is_empty() || in_cols.iter().all(|c| cols.contains(c)) {
@@ -5269,6 +5273,17 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             min_k: min_k.clone(),
             distinct_by: distinct_by.clone(),
             mode: *mode,
+        },
+        Plan::SuppressSmallCells {
+            by_cols,
+            min_k,
+            distinct_by,
+            ..
+        } => Plan::SuppressSmallCells {
+            input: Box::new(new_input),
+            by_cols: by_cols.clone(),
+            min_k: min_k.clone(),
+            distinct_by: distinct_by.clone(),
         },
         Plan::Window { items, .. } => Plan::Window {
             input: Box::new(new_input),
@@ -5502,6 +5517,35 @@ fn split_core_node(
                                     }
                                 }
                             }
+                            DeriveItem::CoarsenCol {
+                                name,
+                                source,
+                                allow,
+                                other,
+                            } => match translate_coarsen_col(
+                                &waves.working_schema,
+                                name,
+                                source,
+                                allow,
+                                other,
+                                ctx.dialect,
+                            ) {
+                                Ok((sql_e, spec)) => {
+                                    cur = waves.push_item(cur, name, sql_e, spec);
+                                    names.push(name.clone());
+                                }
+                                Err(reason) => {
+                                    return NodeSplit::Hybrid {
+                                        pushed: orig,
+                                        placeholder_var: PLACEHOLDER.to_string(),
+                                        local_plan: rebuild_core_unary(
+                                            plan,
+                                            core_placeholder_plan(PLACEHOLDER),
+                                        ),
+                                        reason,
+                                    };
+                                }
+                            },
                             DeriveItem::BucketCol {
                                 name,
                                 source,
@@ -5552,6 +5596,14 @@ fn split_core_node(
                 NodeSplit::LocalOnly { reason } => NodeSplit::LocalOnly { reason },
             }
         }
+        Plan::SuppressSmallCells { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            order_insensitive,
+            false,
+            "suppress_small_cells requires local VM",
+        ),
         Plan::Redact {
             input,
             col,
@@ -6168,6 +6220,7 @@ fn core_unary_child(plan: &Plan) -> Option<&Plan> {
         | Plan::GroupBy { input, .. }
         | Plan::Summarize { input, .. }
         | Plan::SuppressSmallGroups { input, .. }
+        | Plan::SuppressSmallCells { input, .. }
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }

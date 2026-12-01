@@ -940,6 +940,7 @@ end
 def deriveItemSafeForNI (L : TagSet) : DeriveItem → Bool
   | .colExpr _ re => rowExprSafeForNI L re
   | .bucketCol _ _ _ _ => true
+  | .coarsenCol _ _ _ _ => true
 
 def aggItemSafeForNI (L : TagSet) (a : AggItem) : Bool :=
   match a.arg with
@@ -995,6 +996,7 @@ def planSafeForNI (L : TagSet) : Plan → Bool
   | .join _ l r _ _ | .union l r => planSafeForNI L l && planSafeForNI L r
   | .summarize p aggs _ => planSafeForNI L p && aggs.all (aggItemSafeForNI L)
   | .suppressSmallGroups p _ _ _ => planSafeForNI L p
+  | .suppressSmallCells _ _ _ _ => false
   | .pseudonymize p _ sec =>
     L.mem "pii" && L.mem "secret" && planSafeForNI L p && exprSafeForNI L sec
 end
@@ -1035,7 +1037,7 @@ def planNoSpecCalls (prog : Program) : Plan → Bool
   | .sourceDB cap _ _ => exprNoSpecCalls prog cap
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
   | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _ | .summarize p _ _
-  | .suppressSmallGroups p _ _ _ | .window p _ | .fillGaps p _ _ _ _
+  | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
   | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _ | .redact p _ _ => planNoSpecCalls prog p
   | .join _ l r _ _ | .union l r => planNoSpecCalls prog l && planNoSpecCalls prog r
   | .pseudonymize p _ sec => planNoSpecCalls prog p && exprNoSpecCalls prog sec
@@ -1123,6 +1125,7 @@ def planSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
     match checkPlan prog env pc false inp with
     | .ok (.table tt) => suppressClearsOnlyL L tt
     | _ => false
+  | .suppressSmallCells _ _ _ _ => false
   | .pseudonymize p _ sec =>
     planSuppressSafe prog L env pc p && exprSuppressSafe prog L env pc sec
 end
@@ -1280,6 +1283,7 @@ theorem checkPlan_noSpecCalls {prog : Program} :
   | _, _, .derive p _, _, hchk | _, _, .filter p _, _, hchk | _, _, .distinct p _, _, hchk
   | _, _, .sort p _, _, hchk | _, _, .limit p _, _, hchk | _, _, .groupBy p _, _, hchk
   | _, _, .summarize p _ _, _, hchk | _, _, .suppressSmallGroups p _ _ _, _, hchk
+  | _, _, .suppressSmallCells p _ _ _, _, hchk
   | _, _, .window p _, _, hchk | _, _, .fillGaps p _ _ _ _, _, hchk
   | _, _, .pivotWider p _ _ _ _, _, hchk | _, _, .crosstab p _ _ _ _, _, hchk
   | _, _, .redact p _ _, _, hchk => by
@@ -3489,6 +3493,8 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
     · intro hprog hsafeProg env pc inSpec w plan pTy henvWf henvSafe henvNs hwWf hpsafe hpns hchk
       unfold evalPlan
       cases plan with
+      | suppressSmallCells _ _ _ _ =>
+        simp [planSafeForNI] at hpsafe
       | sourceExpr e =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -4575,7 +4581,7 @@ def planRespectsDB (w : World) : Plan → Prop
     (∀ fdb ∈ w.fakeDBs, ∀ st ∈ fdb.tables, st.tableName = tableName → st.schema = schema)
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
   | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .window p _
+  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ | .window p _
   | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planRespectsDB w p
   | .join _ l r _ _ | .union l r => planRespectsDB w l ∧ planRespectsDB w r
@@ -5203,6 +5209,8 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     repeat (split at hchk <;> try contradiction)
     injection hchk with h; subst h
     rw [TagSet.subset_iff]; intro t ht; simp [planTyMainTags, ht]
+  | env, pc, inSpec, .suppressSmallCells _ _ _ _, _, hs, hchk => by
+    simp [planSafeForNI] at hs
   | env, pc, inSpec, .crosstab inp rC cC vC fill, _, _, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -7263,6 +7271,7 @@ theorem planRespectsDB_congr {w1 w2 : World} (hw : WorldDBSame w1 w2) :
   | .groupBy p _, h => planRespectsDB_congr hw (p := p) h
   | .summarize p _ _, h => planRespectsDB_congr hw (p := p) h
   | .suppressSmallGroups p _ _ _, h => planRespectsDB_congr hw (p := p) h
+  | .suppressSmallCells p _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .window p _, h => planRespectsDB_congr hw (p := p) h
   | .fillGaps p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .pivotWider p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
@@ -8282,6 +8291,8 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                 | none => exact ⟨trivial, hw1⟩
                 | some st => simp only []; split <;> first | exact ⟨trivial, hw1⟩ | exact hw1
           | _ => trivial
+      | suppressSmallCells _ _ _ _ =>
+        simp [planSuppressSafe] at hpsup
       | select inp _ | drop inp _ | rename inp _ | distinct inp _ | sort inp _
       | limit inp _ | groupBy inp _ | crosstab inp _ _ _ _ | redact inp _ _ =>
         dsimp only
@@ -9475,6 +9486,28 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
       rw [hnextEq]
       exact cellsEquiv_replace_or_append (newCol := nc) huniq hrow (fun hlow =>
         evalRowExpr_low_eq hprog hsafeProg henv hcols hr1Wf hr2Wf hrow hre hlow hc1 hc2)
+  | coarsenCol name src allow other =>
+    unfold applyDeriveItem at happly
+    cases hs : cols.find? (fun c => c.name == src) with
+    | none => simp [hs] at happly
+    | some srcCol =>
+      simp only [hs] at happly
+      split at happly <;> try contradiction
+      let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+      have hnextEq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
+          cols.map (fun c => if c.name == nc.name then nc else c) else cols ++ [nc]) := by
+        dsimp only [nc]; split at happly <;> simp_all
+      rw [hnextEq]
+      apply cellsEquiv_replace_or_append (newCol := nc) huniq hrow
+      intro hlow
+      have hlowSrc : srcCol.tags.subset L = true := by simpa [nc] using hlow
+      dsimp only [evalDeriveCell] at hc1 hc2
+      rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlkSrc, hgetSrc⟩
+      rw [hlkSrc] at hc1 hc2; dsimp only at hc1 hc2
+      have hcellEq := hrow.getElem?_eq hgetSrc hlowSrc
+      rw [hcellEq] at hc1
+      cases hg2 : r2.cells[sIdx]? <;> rw [hg2] at hc1 hc2 <;> try contradiction
+      injection hc1 with e1; injection hc2 with e2; exact e1.symm.trans e2
   | bucketCol name src cuts labels =>
     unfold applyDeriveItem at happly; dsimp only at happly
     cases hs : cols.find? (fun c => c.name == src) with
@@ -13927,6 +13960,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
       -- Low `pc` (`pc ⊆ L`)
       · unfold evalPlan at hev1 hev2
         cases plan with
+        | suppressSmallCells _ _ _ _ =>
+          simp [planSuppressSafe] at hpsup
         | suppressSmallGroups inp minK distinctBy mode =>
           dsimp only at hev1 hev2
           unfold planSuppressSafe at hpsup

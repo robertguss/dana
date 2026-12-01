@@ -534,6 +534,12 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                         cuts: vec![Literal::int(0), Literal::int(10)],
                         labels: vec!["neg".into(), "mid".into(), "high".into()],
                     },
+                    DeriveItem::CoarsenCol {
+                        name: "g_clean".into(),
+                        source: "g".into(),
+                        allow: vec!["A".into(), "B".into()],
+                        other: "Other".into(),
+                    },
                 ],
             };
             if rng.gen_bool(1, 2) {
@@ -561,7 +567,13 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                 }
                 plan = Plan::Select {
                     input: Box::new(plan),
-                    cols: vec!["grp".into(), "val_x".into(), "score".into(), "tier".into()],
+                    cols: vec![
+                        "grp".into(),
+                        "val_x".into(),
+                        "score".into(),
+                        "tier".into(),
+                        "g_clean".into(),
+                    ],
                 };
                 if rng.gen_bool(1, 2) {
                     plan = Plan::Distinct {
@@ -3941,5 +3953,130 @@ fn large_multibatch_parallel_vs_sequential_parity() -> Result<(), String> {
     );
     assert_eq!(print_report(&trap_oracle), print_report(&trap_seq));
     assert_eq!(print_report(&trap_oracle), print_report(&trap_par));
+    Ok(())
+}
+
+#[test]
+fn vm_coarsen_and_suppress_small_cells_interleaved_null_distinct_parity() -> Result<(), String> {
+    let schema = TableTy {
+        cols: vec![
+            col("city", ScalarTy::Text, ts(&["ferpa"])),
+            col("has_uid", ScalarTy::Bool, TagSet::empty()),
+            col("uid_raw", ScalarTy::Text, TagSet::empty()),
+            col("score", ScalarTy::Int, TagSet::empty()),
+        ],
+        ..TableTy::default()
+    };
+    let rows = vec![
+        RowLit {
+            cells: vec![
+                Literal::Text("NY".into()),
+                Literal::Bool(true),
+                Literal::Text("u1".into()),
+                Literal::int(1),
+            ],
+        },
+        RowLit {
+            cells: vec![
+                Literal::Text("LA".into()),
+                Literal::Bool(true),
+                Literal::Text("u2".into()),
+                Literal::int(2),
+            ],
+        },
+        RowLit {
+            cells: vec![
+                Literal::Text("NY".into()),
+                Literal::Bool(false),
+                Literal::Text(String::new()),
+                Literal::int(3),
+            ],
+        },
+        RowLit {
+            cells: vec![
+                Literal::Text("SF".into()),
+                Literal::Bool(true),
+                Literal::Text("u3".into()),
+                Literal::int(4),
+            ],
+        },
+        RowLit {
+            cells: vec![
+                Literal::Text("NY".into()),
+                Literal::Bool(false),
+                Literal::Text(String::new()),
+                Literal::int(5),
+            ],
+        },
+        RowLit {
+            cells: vec![
+                Literal::Text("TX".into()),
+                Literal::Bool(false),
+                Literal::Text(String::new()),
+                Literal::int(6),
+            ],
+        },
+    ];
+    let plan = Plan::SuppressSmallCells {
+        input: Box::new(Plan::Drop {
+            input: Box::new(Plan::Derive {
+                input: Box::new(Plan::SourceExpr(Box::new(Expr::TableLit { schema, rows }))),
+                items: vec![
+                    DeriveItem::ColExpr {
+                        name: "uid".into(),
+                        expr: Box::new(RowExpr::IfE {
+                            cond: Box::new(RowExpr::Col("has_uid".into())),
+                            then_br: Box::new(RowExpr::Prim {
+                                op: PrimOp::SomeVal(Ty::Text),
+                                args: vec![RowExpr::Col("uid_raw".into())],
+                            }),
+                            else_br: Box::new(RowExpr::Lit(Literal::NoneLit(Ty::Text))),
+                        }),
+                    },
+                    DeriveItem::CoarsenCol {
+                        name: "region".into(),
+                        source: "city".into(),
+                        allow: vec!["NY".into()],
+                        other: "Other".into(),
+                    },
+                ],
+            }),
+            cols: vec!["city".into(), "has_uid".into(), "uid_raw".into()],
+        }),
+        by_cols: vec!["region".into()],
+        min_k: BigInt::from(2u64),
+        distinct_by: Some("uid".into()),
+    };
+    let prog = mk_console_prog(print_table(plan));
+    check_program(&prog).map_err(|e| format!("check failed: {e}"))?;
+    let oracle_rep =
+        run_program(50_000, &prog, World::default()).map_err(|e| format!("oracle: {e:?}"))?;
+    let expected = print_report(&oracle_rep);
+    assert_eq!(oracle_rep.stdout.len(), 1);
+    assert!(
+        oracle_rep.stdout[0]
+            .contains("2 | some(u2) | Other\n4 | some(u3) | Other\n6 | none | Other"),
+        "expected Other rows in exact input order with 2 non-null distinct uids, got:\n{}",
+        oracle_rep.stdout[0]
+    );
+    assert!(
+        !oracle_rep.stdout[0].contains("u1"),
+        "expected NY group (1 non-null distinct uid + 2 none) suppressed:\n{}",
+        oracle_rep.stdout[0]
+    );
+    for cfg in [
+        VmConfig::sequential_unoptimized(),
+        VmConfig::sequential_optimized(),
+        VmConfig {
+            batch_size: 2,
+            parallel_threshold_rows: 2,
+            max_threads: Some(2),
+            ..VmConfig::parallel_optimized(2, 2)
+        },
+    ] {
+        let vm_rep = run_core_program_vm(50_000, &prog, World::default(), &cfg)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(print_report(&vm_rep), expected);
+    }
     Ok(())
 }

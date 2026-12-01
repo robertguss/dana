@@ -1380,6 +1380,12 @@ fn generate_case(rng: &mut SplitMix64, idx: usize) -> GeneratedCase {
                         cuts: vec![Literal::int(0i64), Literal::int(10i64)],
                         labels: vec!["neg".to_string(), "low".to_string(), "high".to_string()],
                     },
+                    DeriveItem::CoarsenCol {
+                        name: "name_grp".to_string(),
+                        source: "name".to_string(),
+                        allow: vec!["alice".to_string(), "bob".to_string()],
+                        other: "Other".to_string(),
+                    },
                 ],
             };
             let post_filtered = Plan::Filter {
@@ -1398,6 +1404,7 @@ fn generate_case(rng: &mut SplitMix64, idx: usize) -> GeneratedCase {
                     "id".to_string(),
                     "tagged".to_string(),
                     "val_band".to_string(),
+                    "name_grp".to_string(),
                 ],
             };
             ("derive_bucket", pl)

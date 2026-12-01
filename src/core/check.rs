@@ -617,6 +617,7 @@ fn run_no_free_jumps(mut stack: Vec<JumpWork<'_>>) -> bool {
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
+                | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
@@ -2642,6 +2643,50 @@ pub(crate) fn apply_derive_item_arc(
             }
             None => err(format!("unknown source column '{source}' in bucketCol")),
         },
+        DeriveItem::CoarsenCol {
+            name,
+            source,
+            allow,
+            ..
+        } => match cols.iter().find(|c| c.name == *source) {
+            Some(src_col) => {
+                let is_text = matches!(&src_col.ty, ScalarTy::Text)
+                    || matches!(&src_col.ty, ScalarTy::Option(inner) if matches!(inner.as_ref(), ScalarTy::Text));
+                if !is_text {
+                    return err(format!(
+                        "coarsen requires a Text or Text? column, found {:?} on '{source}'",
+                        src_col.ty
+                    ));
+                }
+                if allow.is_empty() {
+                    return err("coarsen requires a non-empty allow list");
+                }
+                let new_col = ColSpec {
+                    name: name.clone(),
+                    ty: ScalarTy::Text,
+                    tags: src_col.tags.clone(),
+                    bucketed: true,
+                    agg_kind: AggKind::Raw,
+                };
+                if cols.iter().any(|c| c.name == *name) {
+                    Ok(cols
+                        .iter()
+                        .map(|c| {
+                            if c.name == *name {
+                                new_col.clone()
+                            } else {
+                                c.clone()
+                            }
+                        })
+                        .collect())
+                } else {
+                    let mut out = cols.to_vec();
+                    out.push(new_col);
+                    Ok(out)
+                }
+            }
+            None => err(format!("unknown source column '{source}' in coarsen")),
+        },
     }
 }
 
@@ -3491,6 +3536,7 @@ fn infer_branch_lty_arc(
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
+                | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
@@ -4885,6 +4931,7 @@ fn check_ir_iter(
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
+                | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
@@ -6025,6 +6072,101 @@ fn check_plan_unary_step(
             }
             PlanTy::Dynamic(_) => err("cannot SuppressSmallGroups on DynamicTable"),
         },
+        Plan::SuppressSmallCells {
+            by_cols,
+            min_k,
+            distinct_by,
+            ..
+        } => match in_plan {
+            PlanTy::Table(tt) => {
+                if by_cols.is_empty() || !distinct_idents(by_cols) {
+                    return err("SuppressSmallCells requires a non-empty distinct by-column list");
+                }
+                for c in by_cols {
+                    match tt.find_col(c) {
+                        None => return err("SuppressSmallCells references a missing by-column"),
+                        Some(col) if !is_equatable_ty(&col.ty.to_ty()) => {
+                            return err("SuppressSmallCells by-columns must have equatable types");
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if let Some(d) = distinct_by {
+                    match tt.find_col(d) {
+                        None => {
+                            return err(
+                                "SuppressSmallCells references a missing distinct_by column",
+                            );
+                        }
+                        Some(col) if !is_equatable_ty(&col.ty.to_ty()) => {
+                            return err(
+                                "SuppressSmallCells distinct_by column must have an equatable type",
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let floor = prog
+                    .policy
+                    .as_ref()
+                    .map(|p| p.min_group_size.clone())
+                    .unwrap_or_else(|| BigInt::from(2u64))
+                    .max(BigInt::from(2u64));
+                if *min_k < floor {
+                    return err(format!(
+                        "SuppressSmallCells min_k ({min_k}) is below required minimum floor ({floor})"
+                    ));
+                }
+                if tt.row_tags.contains("pii") || tt.row_tags.contains("secret") {
+                    return err(
+                        "SuppressSmallCells cannot run while row-level [pii] or [secret] tags remain",
+                    );
+                }
+                if tt
+                    .cols
+                    .iter()
+                    .any(|c| c.tags.contains("pii") || c.tags.contains("secret"))
+                {
+                    return err(
+                        "SuppressSmallCells cannot run while any column still carries [pii] or [secret]",
+                    );
+                }
+                let filter_kept = |tags: &TagSet| {
+                    TagSet::of_list(
+                        tags.elems()
+                            .iter()
+                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                            .cloned()
+                            .collect(),
+                    )
+                };
+                let out_cols = tt
+                    .cols
+                    .into_iter()
+                    .map(|c| {
+                        let clear = by_cols.contains(&c.name) || c.bucketed;
+                        ColSpec {
+                            tags: if clear {
+                                filter_kept(&c.tags).union(pc)
+                            } else {
+                                c.tags.clone()
+                            },
+                            agg_kind: AggKind::Raw,
+                            ..c
+                        }
+                    })
+                    .collect();
+                Ok(PlanTy::Table(TableTy {
+                    cols: out_cols,
+                    row_tags: filter_kept(&tt.row_tags).union(pc),
+                    order_tags: tt.order_tags,
+                    grouped_by: None,
+                    summarized: false,
+                    distinct_by: None,
+                }))
+            }
+            PlanTy::Dynamic(_) => err("cannot SuppressSmallCells on DynamicTable"),
+        },
         Plan::Window { items, .. } => match in_plan {
             PlanTy::Table(tt) => {
                 if items.is_empty() {
@@ -6417,6 +6559,7 @@ fn run_is_pure(mut stack: Vec<PureWork<'_>>) -> bool {
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
+                | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }

@@ -230,7 +230,7 @@ const fn prim_op_may_stop(op: &PrimOp) -> bool {
 fn may_stop_core_derive_item(item: &DeriveItem) -> bool {
     match item {
         DeriveItem::ColExpr { expr, .. } => may_stop_core_row_expr(expr),
-        DeriveItem::BucketCol { .. } => false,
+        DeriveItem::BucketCol { .. } | DeriveItem::CoarsenCol { .. } => false,
     }
 }
 
@@ -335,7 +335,9 @@ fn known_core_plan_cols(plan: &Plan) -> Option<Vec<Ident>> {
             let mut cols = known_core_plan_cols(input)?;
             for it in items {
                 let name = match it {
-                    DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => name,
+                    DeriveItem::ColExpr { name, .. }
+                    | DeriveItem::BucketCol { name, .. }
+                    | DeriveItem::CoarsenCol { name, .. } => name,
                 };
                 if !cols.contains(name) {
                     cols.push(name.clone());
@@ -349,6 +351,7 @@ fn known_core_plan_cols(plan: &Plan) -> Option<Vec<Ident>> {
         | Plan::Limit { input, .. }
         | Plan::GroupBy { input, .. }
         | Plan::SuppressSmallGroups { input, .. }
+        | Plan::SuppressSmallCells { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::Redact { input, .. }
         | Plan::Pseudonymize { input, .. } => known_core_plan_cols(input),
@@ -720,6 +723,17 @@ fn rewrite_core_plan(plan: &Plan, prog: &Program, stats: &mut OptStats) -> Plan 
             distinct_by: distinct_by.clone(),
             mode: *mode,
         },
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            distinct_by,
+        } => Plan::SuppressSmallCells {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            by_cols: by_cols.clone(),
+            min_k: min_k.clone(),
+            distinct_by: distinct_by.clone(),
+        },
         Plan::Window { input, items } => {
             let opt_in = rewrite_core_plan(input, prog, stats);
             if items.is_empty() {
@@ -878,7 +892,9 @@ fn push_or_fuse_core_filter(input: &Plan, pred: RowExpr, stats: &mut OptStats) -
             Plan::GroupBy { .. } | Plan::Summarize { .. }
         ) && items.iter().all(|it| {
             let target = match it {
-                DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => name,
+                DeriveItem::ColExpr { name, .. }
+                | DeriveItem::BucketCol { name, .. }
+                | DeriveItem::CoarsenCol { name, .. } => name,
             };
             !pred_cols.contains(target) && !may_stop_core_derive_item(it)
         }) =>
@@ -1107,14 +1123,17 @@ fn prune_core_plan_derives(
             let mut keep_flags = vec![false; items.len()];
             for (idx, it) in items.iter().enumerate().rev() {
                 let target = match it {
-                    DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => name,
+                    DeriveItem::ColExpr { name, .. }
+                    | DeriveItem::BucketCol { name, .. }
+                    | DeriveItem::CoarsenCol { name, .. } => name,
                 };
                 if live.contains(target) || may_stop_core_derive_item(it) {
                     keep_flags[idx] = true;
                     live.remove(target);
                     match it {
                         DeriveItem::ColExpr { expr, .. } => core_row_expr_cols(expr, &mut live),
-                        DeriveItem::BucketCol { source, .. } => {
+                        DeriveItem::BucketCol { source, .. }
+                        | DeriveItem::CoarsenCol { source, .. } => {
                             live.insert(source.clone());
                         }
                     }
@@ -1209,6 +1228,17 @@ fn prune_core_plan_derives(
             min_k: min_k.clone(),
             distinct_by: distinct_by.clone(),
             mode: *mode,
+        },
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            distinct_by,
+        } => Plan::SuppressSmallCells {
+            input: Box::new(prune_core_plan_derives(input, None, stats)),
+            by_cols: by_cols.clone(),
+            min_k: min_k.clone(),
+            distinct_by: distinct_by.clone(),
         },
         Plan::Window { input, items } => Plan::Window {
             input: Box::new(prune_core_plan_derives(input, None, stats)),

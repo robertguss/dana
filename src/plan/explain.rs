@@ -736,6 +736,35 @@ fn trace_core_provenance(
                             cols.push(new_col);
                         }
                     }
+                    DeriveItem::CoarsenCol {
+                        name,
+                        source,
+                        allow,
+                        ..
+                    } => {
+                        let src_tags = cols
+                            .iter()
+                            .find(|c| c.name == *source)
+                            .map(|c| c.tags.clone())
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "COARSEN Derive({name} <- {source}): allow={} tags={}, bucketed=true",
+                            allow.len(),
+                            fmt_tags(&src_tags)
+                        ));
+                        let new_col = ColSpec {
+                            name: name.clone(),
+                            ty: ScalarTy::Text,
+                            tags: src_tags,
+                            bucketed: true,
+                            agg_kind: AggKind::Raw,
+                        };
+                        if let Some(slot) = cols.iter_mut().find(|c| c.name == *name) {
+                            *slot = new_col;
+                        } else {
+                            cols.push(new_col);
+                        }
+                    }
                     DeriveItem::BucketCol { name, source, .. } => {
                         let src_tags = cols
                             .iter()
@@ -962,6 +991,62 @@ fn trace_core_provenance(
             let cleared = before_tags.diff(&out_tt.total_tags());
             lines.push(format!(
                 "CLEAR SuppressSmallGroups(min={min_k}, mode={mode:?}): cleared {} (remaining={})",
+                fmt_tags(&cleared),
+                fmt_tags(&out_tt.total_tags())
+            ));
+            Some(out_tt)
+        }
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            ..
+        } => {
+            let tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
+            let before_tags = tt.total_tags();
+            let out_cols = tt
+                .cols
+                .iter()
+                .map(|c| {
+                    let clear = by_cols.contains(&c.name) || c.bucketed;
+                    let tags = if clear {
+                        TagSet::of_list(
+                            c.tags
+                                .elems()
+                                .iter()
+                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                                .cloned()
+                                .collect(),
+                        )
+                    } else {
+                        c.tags.clone()
+                    };
+                    ColSpec {
+                        tags,
+                        agg_kind: AggKind::Raw,
+                        ..c.clone()
+                    }
+                })
+                .collect();
+            let out_tt = TableTy {
+                cols: out_cols,
+                row_tags: TagSet::of_list(
+                    tt.row_tags
+                        .elems()
+                        .iter()
+                        .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                        .cloned()
+                        .collect(),
+                ),
+                order_tags: tt.order_tags,
+                grouped_by: None,
+                summarized: false,
+                distinct_by: None,
+            };
+            let cleared = before_tags.diff(&out_tt.total_tags());
+            lines.push(format!(
+                "CLEAR SuppressSmallCells(by={}, min={min_k}): cleared {} (remaining={})",
+                by_cols.join(","),
                 fmt_tags(&cleared),
                 fmt_tags(&out_tt.total_tags())
             ));
@@ -2219,9 +2304,9 @@ fn fmt_core_plan(plan: &Plan, depth: usize, out: &mut String) {
             let names: Vec<&str> = items
                 .iter()
                 .map(|it| match it {
-                    DeriveItem::ColExpr { name, .. } | DeriveItem::BucketCol { name, .. } => {
-                        name.as_str()
-                    }
+                    DeriveItem::ColExpr { name, .. }
+                    | DeriveItem::BucketCol { name, .. }
+                    | DeriveItem::CoarsenCol { name, .. } => name.as_str(),
                 })
                 .collect();
             let _ = writeln!(out, "Derive([{}])", names.join(", "));
@@ -2276,6 +2361,19 @@ fn fmt_core_plan(plan: &Plan, depth: usize, out: &mut String) {
             input, min_k, mode, ..
         } => {
             let _ = writeln!(out, "SuppressSmallGroups(min={min_k}, mode={mode:?})");
+            fmt_core_plan(input, depth + 1, out);
+        }
+        Plan::SuppressSmallCells {
+            input,
+            by_cols,
+            min_k,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "SuppressSmallCells(by={}, min={min_k})",
+                by_cols.join(",")
+            );
             fmt_core_plan(input, depth + 1, out);
         }
         Plan::Window { input, items } => {
