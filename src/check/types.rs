@@ -30,6 +30,7 @@ pub struct CheckedProgram {
     pub spans: Vec<(Ident, String, Span)>,
     /// Non-fatal compiler warnings (e.g. unused CSV/JSONL/XLSX quarantine tables).
     pub warnings: Vec<Diagnostic>,
+    pub tagged_payload_branch_fns: Vec<Ident>,
 }
 
 /// Check an already-resolved multi-module program.
@@ -123,6 +124,7 @@ struct FlowState {
     break_pc: TagSet,
     /// PC sensitivity raised by `continue` statements inside the innermost active loop.
     continue_pc: TagSet,
+    tagged_payload_branch: bool,
 }
 
 impl FlowState {
@@ -203,6 +205,7 @@ struct Checker<'a> {
     current_fn_declared_ret: Option<LTy>,
     current_mod_idx: usize,
     warnings: Vec<Diagnostic>,
+    tagged_payload_branch_fns: Vec<Ident>,
 }
 
 impl<'a> Checker<'a> {
@@ -254,6 +257,7 @@ impl<'a> Checker<'a> {
             current_fn_declared_ret: None,
             current_mod_idx: 0,
             warnings: Vec::new(),
+            tagged_payload_branch_fns: Vec::new(),
         }
     }
 
@@ -460,6 +464,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn record_tagged_payload_branch(&mut self, scrut: &LTy) {
+        if !scrut.effective_tags().is_subset(&scrut.tags)
+            && let Some(f) = self.flow_stack.first_mut()
+        {
+            f.tagged_payload_branch = true;
+        }
+    }
+
     fn record_flow_break(&mut self, jmp_pc: &TagSet) {
         if let Some(f) = self.flow_stack.last_mut() {
             f.break_pc = f.break_pc.union(jmp_pc);
@@ -635,6 +647,7 @@ impl<'a> Checker<'a> {
             },
             spans: self.spans,
             warnings: self.warnings,
+            tagged_payload_branch_fns: self.tagged_payload_branch_fns,
         }
     }
 
@@ -1854,6 +1867,9 @@ impl<'a> Checker<'a> {
         );
         let fn_flow = self.flow_stack.pop().unwrap_or_default();
         inferred_ret.tags = inferred_ret.tags.union(&fn_flow.ret_tags);
+        if fn_flow.tagged_payload_branch {
+            self.tagged_payload_branch_fns.push(sig.name.clone());
+        }
 
         let final_ret = if let Some(declared) = &sig.ret {
             body_expr = self.coerce_expr(
@@ -2134,7 +2150,13 @@ impl<'a> Checker<'a> {
             assert_bare_bool_exprs,
             name,
         );
-        self.flow_stack.pop();
+        if self
+            .flow_stack
+            .pop()
+            .is_some_and(|f| f.tagged_payload_branch)
+        {
+            self.tagged_payload_branch_fns.push(name.to_string());
+        }
 
         self.flow_stack = outer_flow;
         self.loop_state_stack = outer_loops;
@@ -3858,6 +3880,7 @@ impl<'a> Checker<'a> {
             }
             UnaryOp::Try => {
                 let (e, lty) = self.check_expr(inner, env, None, pc, scope, ret_ctx);
+                self.record_tagged_payload_branch(&lty);
                 let (ok_ty, err_ty) = match &lty.ty {
                     Ty::Result { ok_ty, err_ty } => {
                         (ok_ty.as_ref().clone(), err_ty.as_ref().clone())
@@ -13692,6 +13715,7 @@ impl<'a> Checker<'a> {
         arm_envs: &mut Vec<HashMap<Ident, VarBinding>>,
     ) -> (ExecExpr, LTy) {
         let (sex, slty) = self.check_expr(scrut, env, None, pc, scope, ret_ctx);
+        self.record_tagged_payload_branch(&slty);
         let case_pc = pc.union(&slty.tags);
         let tail = if state_vars.is_empty() {
             BlockTail::Value

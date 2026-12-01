@@ -2022,6 +2022,73 @@ fn main(p: Table(Patient), console: Console) : Int
 end
 "#,
         ),
+        (
+            "rel_13a_try_read_where_count_oracle",
+            r##"
+module RelTryReadCount
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  hits = people |> where(.ssn == "111-11-1111")
+  console.print("n=#{hits.count()}")
+  Ok(0)
+end
+"##,
+        ),
+        (
+            "rel_13b_try_read_if_count_literal",
+            r#"
+module RelTryReadIfCount
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  hits = people |> where(.ssn == "111-11-1111")
+  if hits.count() > 0
+    console.print("found")
+  end
+  Ok(0)
+end
+"#,
+        ),
+        (
+            "rel_13c_try_read_if_empty_literal",
+            r#"
+module RelTryReadIfEmpty
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (people, _bad) = try files.read_csv("people.csv", as: People)
+  hits = people |> where(.ssn == "111-11-1111")
+  if hits.empty?
+    console.print("none")
+  end
+  Ok(0)
+end
+"#,
+        ),
+        (
+            "rel_13d_try_read_bad_rows_raw_value",
+            r#"
+module RelTryReadRawValue
+schema People
+  id: Int
+  ssn: Text [pii]
+end
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (_people, bad) = try files.read_csv("people.csv", as: People)
+  console.print_table(bad |> select(.raw_value))
+  Ok(0)
+end
+"#,
+        ),
     ];
 
     for (name, src) in probes {

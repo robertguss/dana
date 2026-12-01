@@ -81,6 +81,18 @@ The effective sensitivity of emitting a column `c` from table `T` is always
 - Outside table pipelines, branching on a tagged condition (`if`, `case`, `while`) elevates
   the block's **program-counter label** `pc := pc ∪ tags(cond)`. Every value produced or
   effect invoked inside that branch inherits `pc`.
+- `tags(cond)` is the value's own label. A `case` or `try` on a value whose payload is tagged
+  (a `Result` holding a table with a `[pii]` column) does not elevate `pc` by the payload's
+  tags; those tags stay on the values the arms bind. Code after
+  `try files.read_csv(path, as: S)` is therefore public when `S` has tagged columns, and every
+  value derived from a tagged column keeps its tags: a count, an emptiness test or a lookup
+  over rows filtered on a tagged column is tagged, and branching on it elevates `pc`.
+
+The Core IR v0.1 verifier is stricter at this one point: its `Case` rule elevates `pc` by the
+payload's tags as well, so it rejects a program that reads a tagged schema through `try` or
+`case` and then writes untagged output. The compiler runs such a program as `surface-checked`
+and says why. [core-ir.md](core-ir.md) (section 4) states both rules, the exact condition, and
+the Core IR v0.2 follow-up.
 
 ### Relational Pipeline Propagation Rules
 
@@ -312,6 +324,14 @@ Being honest about boundaries matters as much as the proof itself:
   explicit `.stop` executed conditionally under a sensitive `pc` is observable and can leak an
   entire small-domain sensitive value in one run (though explicit `.stop` diagnostic payloads
   are proven redacted by Theorem 2E when the detail expression evaluates normally).
+- **The outcome of a file read is public.** The `Result` of a file read has the label `[]`,
+  and the `line`, `column` and `error_kind` columns of its `bad_rows` table are public. The
+  number of quarantined rows, and whether a read with `on_bad_rows: :error` fails, can
+  therefore depend on a tagged cell: with `email: Text [pii] where . != "alice@x.com"`, a
+  program may print whether `bad_rows` is empty. This is accepted. A constraint is a predicate
+  the schema's author chooses, and the same author writes the tag. Database reads do not apply
+  constraints. The Core IR v0.1 `Case` rule would cover this flow, because it taints the code
+  after the branch with the payload's tags; the surface rule does not.
 - **Database schema & tag fidelity (`progRespectsDB`)**: stored database tables read via
   `SourceDB` are trusted to match their declared `SourceDB` / `schema.lock` column types and
   sensitivity tags (verified offline against `schema.lock` and at runtime by the DB driver).

@@ -1245,14 +1245,19 @@ database schema validation during `dana check` is planned for Wave 1.
 **Verification tier:** every program that checks is in one of two tiers.
 `core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core
 verifier, the subset covered by the Lean proofs. `surface-checked` means the surface checker
-accepted the program and at least one construct is outside Core IR v0.1.
+accepted the program and the Core verifier did not verify it, for one of two reasons: a
+construct is outside Core IR v0.1, or the program branches with `try` or `case` on a value
+that carries tagged columns, such as `try files.read_csv(path, as: S)` where `S` has a `[pii]`
+column. Core IR v0.1 treats the code after that branch as tagged; the surface checker keeps
+the tags on the columns.
 
-- `dana check` prints one line per checked file on stdout. A `surface-checked` line names the
-  first construct outside Core IR v0.1:
+- `dana check` prints one line per checked file on stdout. A `surface-checked` line gives the
+  reason:
 
   ```text
   clean.dana: core-v0.1-lean-verified
   report.dana: surface-checked (outside Core IR v0.1: a `for` loop)
+  orders.dana: surface-checked (outside Core IR v0.1: a `try` or `case` branch in function `main` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch)
   ```
 
 - `dana check --json` prints one array: the diagnostics, then one record per checked file with

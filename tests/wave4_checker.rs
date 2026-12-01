@@ -587,3 +587,115 @@ fn suggestion_for_a_tagged_column_names_the_column_and_no_cell_value() -> TestRe
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const ORDERS_MIN_CSV: &str = "order_id,email,region,amount_cents\n\
+1,a@example.com,East,100\n\
+2,b@example.com,West,250\n\
+3,c@example.com,East,50\n";
+
+const PII_MIN_SRC: &str = r#"module PiiMin
+
+schema Orders
+  order_id: Int
+  email: Text [pii]
+  region: Text
+  amount_cents: Int
+end
+
+fn main(files: ReadFiles, console: Console) : Result(Int, Text)
+  (orders, _bad) = try files.read_csv("orders_min.csv", as: Orders)
+  by_region = orders |> group_by(.region) |> summarize(rev: sum(.amount_cents))
+  console.print_table(by_region)
+  Ok(0)
+end
+"#;
+
+const TAGGED_SINK_SRC: &str = "module Sink\n\n\
+fn show(label: Text [pii], console: Console(allows: [pii])) : Int\n  \
+console.print(label)\n  0\nend\n";
+
+#[test]
+fn tagged_read_through_try_or_case_runs_surface_checked_on_both_engines() -> TestResult {
+    let dir = tier_dir("tagged_read")?;
+    fs::write(dir.join("orders_min.csv"), ORDERS_MIN_CSV)?;
+    let case_src = PII_MIN_SRC.replace(
+        "try files.read_csv(\"orders_min.csv\", as: Orders)",
+        "case files.read_csv(\"orders_min.csv\", as: Orders)\n    \
+         Ok(parsed): parsed\n    Error(failure):\n      return Error(failure)\n  end",
+    );
+    assert_ne!(case_src, PII_MIN_SRC);
+    for (file, src, verified) in [
+        ("pii_min.dana", PII_MIN_SRC.to_string(), false),
+        ("pii_case.dana", case_src, false),
+        ("no_pii.dana", PII_MIN_SRC.replace(" [pii]", ""), true),
+    ] {
+        fs::write(dir.join(file), src)?;
+        for args in [&["run", file][..], &["run", "--oracle", file]] {
+            let out = dana(&dir, args)?;
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "| region | rev |\n| ------ | --- |\n| East   | 150 |\n| West   | 250 |\n",
+                "{args:?}"
+            );
+        }
+        let json = tier_stdout(&dir, &["check", "--json", file])?;
+        let tier = tier_json_field(&json, "formal_tier");
+        let reason = tier_json_field(&json, "outside_core_reason");
+        if verified {
+            assert_eq!(
+                tier.as_deref(),
+                Some("core-v0.1-lean-verified"),
+                "{file}: {json}"
+            );
+            assert_eq!(reason, None, "{file}: {json}");
+        } else {
+            assert_eq!(tier.as_deref(), Some("surface-checked"), "{file}: {json}");
+            assert!(
+                reason.is_some_and(|r| r
+                    .contains("branch in function `main` on a value that carries tagged columns")),
+                "{file}: {json}"
+            );
+        }
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn core_rejections_outside_the_tagged_branch_rule_stay_e0301() -> TestResult {
+    let mut tagged_try = tier_checked(PII_MIN_SRC)?;
+    for f in &mut tagged_try.exec.funs {
+        for (_, lty) in &mut f.params {
+            lty.tags = TagSet::singleton("undeclared");
+        }
+    }
+    let rejected = check_program(&tagged_try.exec.try_to_core_program()?)
+        .err()
+        .ok_or("Core accepted an undeclared tag in a signature")?;
+    assert_eq!(rejected.kind, CheckErrorKind::Other);
+    assert_eq!(rejected.function.as_deref(), Some("main"));
+    assert_eq!(
+        lower_program(tagged_try).err().map(|d| d.code()),
+        Some(DiagCode::CoreVerifyError)
+    );
+
+    let mut sink = tier_checked(TAGGED_SINK_SRC)?;
+    for f in &mut sink.exec.funs {
+        for (_, lty) in &mut f.params {
+            if matches!(lty.ty, Ty::Console(_)) {
+                lty.ty = Ty::Console(TagSet::empty());
+            }
+        }
+    }
+    let rejected = check_program(&sink.exec.try_to_core_program()?)
+        .err()
+        .ok_or("Core accepted a tagged value at a sink that allows no tags")?;
+    assert_eq!(rejected.kind, CheckErrorKind::Flow);
+    assert_eq!(rejected.function.as_deref(), Some("show"));
+    assert_eq!(
+        lower_program(sink).err().map(|d| d.code()),
+        Some(DiagCode::CoreVerifyError)
+    );
+    Ok(())
+}

@@ -139,6 +139,48 @@ Expr ::=
   like Mo Core: only `spec` functions may call `Fail` or construct `DB.in_memory`,
   `Files.in_memory`, `Console.fake`, `Https.fake`, `Secret.fake`).
 
+### `Case` on a Value with a Tagged Payload: Two Rules and the Gap Between Them
+
+The surface checker and the Core verifier label the code after a `case` or `try` differently
+when the scrutinee's payload carries tags that its own label does not. The usual instance is
+`try files.read_csv(path, as: S)` where `S` has a `[pii]` column: the `Result` is public, and
+the table inside it has a tagged column.
+
+- **Surface rule:** the branch elevates `pc` by the scrutinee's own label, `tags(scrut)`.
+  Payload tags stay on the values the arms bind.
+- **Core rule:** `Case` elevates `pc` by the scrutinee's effective tags: its own label joined
+  with every tag in its payload (column tags, `row_tags`, tuple elements). The arms, and every
+  join point they jump to, are checked under that `pc`.
+
+The Core rule rejects the program above. The early return in the `Error` arm jumps from a `pc`
+above the join point's bound, and a public sink after the branch is not authorised for the
+payload's tags. The surface rule accepts it, because no value with a tagged label reaches a
+public sink.
+
+The Core rule is not wrong. It also covers the outcome of the read: whether a row was
+quarantined, or whether the read failed, can depend on a tagged cell. The surface rule treats
+that outcome as public (see the trust boundary in [privacy.md](privacy.md)).
+
+The compiler reports this gap. The surface checker records each function in which a `try` or
+`case` scrutinee has payload tags outside its own label. A rejection by the Core verifier is
+downgraded only when both hold:
+
+1. it is a flow rejection: a jump from a `pc` above the join point's bound, or a sink that is
+   not authorised for the tags of a value or of the `pc`;
+2. it was raised in a function that holds such a record.
+
+The program then compiles as `surface-checked`, and the reason names the function and the
+branch. Every other Core rejection is still the internal error `E0301`: a type or structural
+rejection, and a flow rejection in a function with no record. A program that passes the Core
+verifier stays `core-v0.1-lean-verified`. The Core verifier stops at its first rejection, so a
+downgraded program gets no Core checking past that point; the surface checker is its guard, as
+it is for every program outside Core IR v0.1.
+
+**Follow-up (Core IR v0.2):** a `Case` rule that elevates `pc` by the scrutinee's own label and
+leaves payload tags on the bound variables. It changes a typing rule the Lean theorems depend
+on, so it needs the non-interference proof redone and an audit of every construct that lowers
+to `Case`.
+
 ---
 
 ## 5. Pure Relational Plan Sub-Calculus (`Plan`)

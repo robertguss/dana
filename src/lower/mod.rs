@@ -4,7 +4,7 @@
 
 use crate::base::{DiagCode, Diagnostic, Span};
 use crate::check::CheckedProgram;
-use crate::core::check::{CheckError, check_program};
+use crate::core::check::{CheckError, CheckErrorKind, check_program};
 use crate::core::syntax::{Ident, Program as CoreProgram};
 use crate::runtime::ir::ExecProgram;
 
@@ -44,15 +44,19 @@ impl LoweredProgram {
 ///
 /// # Errors
 /// Returns a [`Diagnostic`] with [`DiagCode::CoreVerifyError`] if a pure Core IR v0.1
-/// lowered program fails the internal Core IR verifier (indicating a compiler lowering bug).
+/// lowered program fails the internal Core IR verifier (indicating a compiler lowering bug),
+/// unless the failure is a flow rejection in a function that branches on a tagged payload.
 pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnostic> {
     let (verified_core, outside_core_reason) = match checked.exec.try_to_core_program() {
-        Ok(core_prog) => {
-            if let Err(err) = check_program(&core_prog) {
-                return Err(core_defect(&err, &checked.spans));
+        Ok(core_prog) => match check_program(&core_prog) {
+            Ok(()) => (Some(core_prog), None),
+            Err(err) => {
+                match tagged_payload_branch_reason(&err, &checked.tagged_payload_branch_fns) {
+                    Some(reason) => (None, Some(reason)),
+                    None => return Err(core_defect(&err, &checked.spans)),
+                }
             }
-            (Some(core_prog), None)
-        }
+        },
         Err(reason) => (None, Some(reason)),
     };
 
@@ -61,6 +65,15 @@ pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnost
         exec: checked.exec,
         verified_core,
         outside_core_reason,
+    })
+}
+
+fn tagged_payload_branch_reason(err: &CheckError, branch_fns: &[Ident]) -> Option<String> {
+    let name = err.function.as_ref()?;
+    (err.kind == CheckErrorKind::Flow && branch_fns.contains(name)).then(|| {
+        format!(
+            "a `try` or `case` branch in function `{name}` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch"
+        )
     })
 }
 
