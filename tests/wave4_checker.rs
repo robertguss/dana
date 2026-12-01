@@ -1,16 +1,16 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use dana::base::{DiagCode, SourceMap};
-use dana::check::{CheckedProgram, check_resolved, resolve_module_in_dir};
+use dana::check::{CheckedProgram, check_module, check_resolved, resolve_module_in_dir};
 use dana::core::check::{CheckErrorKind, check_program};
 use dana::core::syntax::{LTy, TagSet, Ty};
 use dana::lower::lower_program;
 use dana::syntax::parse_module;
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const TIER_VERIFIED_SRC: &str = r#"module Tier
 
@@ -248,5 +248,175 @@ fn attestation_receipt_tier_equals_check_tier() -> TestResult {
         check_tier,
         "{receipt}"
     );
+    Ok(())
+}
+
+const EVENTS_CSV: &str = "id,placed_at,day,n\n\
+1,2026-11-02T02:15:00Z,2026-11-02,5\n\
+2,2026-01-17T06:15:00Z,2026-01-17,\n";
+
+fn events_module(body: &str) -> String {
+    format!(
+        "module Cmp\n\n\
+         schema Ev\n  id: Int\n  placed_at: Timestamp\n  day: Date\n  n: Int?\nend\n\n\
+         fn main(files: ReadFiles, console: Console) : Result(Int, Text)\n  \
+         (ev, _bad) = try files.read_csv(\"ev.csv\", as: Ev)\n{body}  Ok(0)\nend\n"
+    )
+}
+
+fn type_errors(src: &str) -> TestResult<Vec<(String, String)>> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("wave4.dana", src.to_string());
+    let module = parse_module(fid, src).map_err(|d| format!("parse error: {d:?}"))?;
+    let Err(diags) = check_module(fid, module, None, &sm) else {
+        return Err("expected a type error, but checking succeeded".into());
+    };
+    let mut found = Vec::new();
+    for d in &diags {
+        if d.code() != DiagCode::TypeError {
+            return Err(format!("expected only E0201, got {diags:?}").into());
+        }
+        let span = d.primary().ok_or("type error without a span")?.span;
+        let spanned = src
+            .get(span.start as usize..span.end as usize)
+            .ok_or("span outside the source")?;
+        found.push((spanned.to_string(), d.hints().join("\n")));
+    }
+    Ok(found)
+}
+
+fn events_dir(tag: &str) -> TestResult<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("dana_wave4_checker_{tag}_{}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("ev.csv"), EVENTS_CSV)?;
+    Ok(dir)
+}
+
+fn dana(dir: &Path, args: &[&str]) -> TestResult<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_dana"))
+        .current_dir(dir)
+        .args(args)
+        .output()?)
+}
+
+#[test]
+fn filed_wrong_rows_program_is_rejected_at_each_operator() -> TestResult {
+    let src = events_module(
+        "  a = ev |> where(.placed_at > \"2026-06-01\")\n  \
+         b = ev |> where(.id == \"1\")\n  \
+         console.print(\"a=#{a.count()} b=#{b.count()} all=#{ev.count()}\")\n",
+    );
+    let errors = type_errors(&src)?;
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[0].0, ">");
+    assert!(errors[0].1.contains("`2026-06-01T00:00:00Z`"), "{errors:?}");
+    assert_eq!(errors[1].0, "==");
+    assert!(errors[1].1.contains("without quotes: `1`"), "{errors:?}");
+    Ok(())
+}
+
+#[test]
+fn row_operand_mismatches_name_the_fix() -> TestResult {
+    for (predicate, operator, hint) in [
+        (".placed_at > 2026-06-01", ">", ".date_in_tz("),
+        (
+            ".day >= \"2026-06-01\"",
+            ">=",
+            "`Date` literal without quotes: `2026-06-01`",
+        ),
+        (".id and true", "and", "`Bool`"),
+        (".n > 1", ">", "??"),
+    ] {
+        let src = events_module(&format!("  hits = ev |> where({predicate})\n"));
+        let errors = type_errors(&src)?;
+        assert_eq!(errors.len(), 1, "{predicate}: {errors:?}");
+        assert_eq!(errors[0].0, operator, "{predicate}");
+        assert!(errors[0].1.contains(hint), "{predicate}: {errors:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn instant_query_reports_operand_mismatch_as_a_type_error() -> TestResult {
+    let dir = events_dir("query")?;
+    for (pipeline, hint) in [
+        (
+            "|> where(.placed_at > \"2026-06-01\")",
+            "`2026-06-01T00:00:00Z`",
+        ),
+        ("|> where(.placed_at > 2026-06-01)", ".date_in_tz("),
+        ("|> where(.id == \"1\")", "without quotes: `1`"),
+        ("|> where(.id and true)", "`Bool`"),
+        ("|> where(.n > 1)", "??"),
+    ] {
+        let out = dana(&dir, &["q", "ev.csv", pipeline])?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{pipeline} succeeded");
+        assert!(stderr.contains("error[E0201]"), "{pipeline}: {stderr}");
+        assert!(!stderr.contains("E0301"), "{pipeline}: {stderr}");
+        assert!(stderr.contains(hint), "{pipeline}: {stderr}");
+    }
+    let out = dana(
+        &dir,
+        &["q", "ev.csv", "|> where(.n == 5)", "--format", "csv"],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn matching_operands_return_the_june_row_on_both_engines() -> TestResult {
+    let dir = events_dir("run")?;
+    let src = events_module(
+        "  a = ev |> where(.placed_at > 2026-06-01T00:00:00Z)\n  \
+         b = ev |> where(.placed_at.date_in_tz(\"UTC\") > 2026-06-01)\n  \
+         c = ev |> where(.n == 5)\n  \
+         console.print(\"a=#{a.count()} b=#{b.count()} c=#{c.count()}\")\n",
+    );
+    fs::write(dir.join("cmp.dana"), src)?;
+    for args in [&["run", "cmp.dana"][..], &["run", "--oracle", "cmp.dana"]] {
+        let out = dana(&dir, args)?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a=1 b=1 c=1\n");
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn scalar_equality_rejects_mismatched_operands_only() -> TestResult {
+    let errors = type_errors(
+        "module S\n\nfn main(console: Console) : Int\n  b = 1 == \"a\"\n  \
+         if b\n    console.print(\"y\")\n  end\n  0\nend\n",
+    )?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "==");
+
+    let accepted = "module S\n\nfn f() : Result(Int, Text)\n  Ok(1)\nend\n\n\
+                    fn main(console: Console) : Int\n  xs = [1, 2]\n  \
+                    opt = Some(1)\n  \
+                    if opt == 1 and opt != none and [] != xs and Error(\"x\") != f()\n    \
+                    console.print(\"y\")\n  end\n  0\nend\n";
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("wave4_ok.dana", accepted.to_string());
+    let module = parse_module(fid, accepted).map_err(|d| format!("parse error: {d:?}"))?;
+    check_module(fid, module, None, &sm).map_err(|ds| format!("check error: {ds:?}"))?;
+    Ok(())
+}
+
+#[test]
+fn print_table_rejects_a_tuple_argument() -> TestResult {
+    let src = "module Pt\n\nschema Ev\n  id: Int\nend\n\n\
+               fn main(files: ReadFiles, console: Console) : Result(Int, Text)\n  \
+               (a, b) = try files.read_csv(\"ev.csv\", as: Ev)\n  \
+               console.print_table((a, b))\n  Ok(0)\nend\n";
+    let errors = type_errors(src)?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "(a, b)");
     Ok(())
 }

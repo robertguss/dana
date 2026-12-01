@@ -4000,6 +4000,85 @@ impl<'a> Checker<'a> {
         (acc_ex, acc_lty)
     }
 
+    fn check_comparison_operands(
+        &mut self,
+        op: BinOp,
+        lty: &Ty,
+        rty: &Ty,
+        lhs: Option<&Expr>,
+        rhs: &Expr,
+        fallback: Span,
+    ) {
+        let message = match op {
+            BinOp::And | BinOp::Or => {
+                if *lty == Ty::Bool && *rty == Ty::Bool {
+                    return;
+                }
+                format!(
+                    "`{}` requires `Bool` operands, found {lty:?} and {rty:?}",
+                    op.as_str()
+                )
+            }
+            BinOp::Eq | BinOp::Ne => {
+                if lty == rty
+                    || matches!(
+                        (lty, rty),
+                        (Ty::List(_), Ty::List(_))
+                            | (Ty::Tuple(_), Ty::Tuple(_))
+                            | (Ty::Map { .. }, Ty::Map { .. })
+                            | (Ty::Result { .. }, Ty::Result { .. })
+                    )
+                {
+                    return;
+                }
+                format!(
+                    "incompatible operand types for `{}`: {lty:?} and {rty:?}",
+                    op.as_str()
+                )
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if lty == rty
+                    && matches!(
+                        option_inner(lty),
+                        Ty::Int
+                            | Ty::Decimal
+                            | Ty::Float
+                            | Ty::Text
+                            | Ty::Date
+                            | Ty::Timestamp
+                            | Ty::Duration
+                            | Ty::Bool
+                    )
+                {
+                    return;
+                }
+                format!("incompatible operand types for comparison: {lty:?} and {rty:?}")
+            }
+            _ => return,
+        };
+        let mut diag = Diagnostic::error(DiagCode::TypeError, message)
+            .with_span(self.operator_span(op, rhs, fallback));
+        if let Some(hint) = comparison_hint(op, lty, rty, lhs, rhs) {
+            diag = diag.with_hint(hint);
+        }
+        self.diags.push(diag);
+    }
+
+    fn operator_span(&self, op: BinOp, rhs: &Expr, fallback: Span) -> Span {
+        let symbol = op.as_str();
+        self.sm
+            .file(rhs.span.file)
+            .and_then(|file| file.source.get(..rhs.span.start as usize))
+            .map(str::trim_end)
+            .filter(|before| before.ends_with(symbol))
+            .and_then(|before| {
+                let end = u32::try_from(before.len()).ok()?;
+                let start = end.checked_sub(u32::try_from(symbol.len()).ok()?)?;
+                Some(Span::new(rhs.span.file, start, end))
+            })
+            .unwrap_or(fallback)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "single binary step combines already-checked LHS with RHS expression"
@@ -4159,15 +4238,7 @@ impl<'a> Checker<'a> {
 
         match op {
             BinOp::And | BinOp::Or => {
-                if llty.ty != Ty::Bool || rlty.ty != Ty::Bool {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("`{}` requires `Bool` operands", op.as_str()),
-                        )
-                        .with_span(span),
-                    );
-                }
+                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let ex = if op == BinOp::And {
                     ExecExpr::IfE {
                         cond: Box::new(lex),
@@ -4283,6 +4354,7 @@ impl<'a> Checker<'a> {
                     );
                 }
 
+                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let pop = if op == BinOp::Eq {
                     PrimOp::Eq
                 } else {
@@ -4297,40 +4369,7 @@ impl<'a> Checker<'a> {
                 )
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                fn ordered_base(ty: &Ty) -> Option<&Ty> {
-                    match ty {
-                        Ty::Option(inner) => Some(inner.as_ref()),
-                        other => Some(other),
-                    }
-                }
-                let ordered = matches!(
-                    (ordered_base(&llty.ty), ordered_base(&rlty.ty)),
-                    (Some(a), Some(b))
-                        if a == b
-                            && matches!(
-                                a,
-                                Ty::Int
-                                    | Ty::Decimal
-                                    | Ty::Float
-                                    | Ty::Text
-                                    | Ty::Date
-                                    | Ty::Timestamp
-                                    | Ty::Duration
-                                    | Ty::Bool
-                            )
-                );
-                if !ordered {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!(
-                                "incompatible operand types for comparison: {:?} and {:?}",
-                                llty.ty, rlty.ty
-                            ),
-                        )
-                        .with_span(span),
-                    );
-                }
+                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let pop = match op {
                     BinOp::Lt => PrimOp::Lt,
                     BinOp::Le => PrimOp::Le,
@@ -10748,6 +10787,17 @@ impl<'a> Checker<'a> {
                         .with_hint("use `redact`, `pseudonymize`, or `suppress_small_groups` before printing"),
                     );
                 }
+                if member.name == "print_table"
+                    && !matches!(alty.ty, Ty::Table(_) | Ty::DynamicTable(_))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`console.print_table` requires a table argument",
+                        )
+                        .with_span(arg0.span),
+                    );
+                }
                 let hop = match member.name.as_str() {
                     "print" => ExecHostOp::Core(HostOp::ConsolePrint),
                     "error" => ExecHostOp::Core(HostOp::ConsoleError),
@@ -15324,6 +15374,14 @@ impl<'a> Checker<'a> {
                             lty = rty.clone();
                         }
                     }
+                    self.check_comparison_operands(
+                        cur_op,
+                        &lty,
+                        &rty,
+                        lhs_lit_expr,
+                        cur_rhs,
+                        cur_rhs.span,
+                    );
                     let tags = ltags.union(&rtags);
                     let arithmetic_valid = match cur_op {
                         BinOp::Add => matches!(
@@ -16953,6 +17011,60 @@ fn is_unresolved_list(ty: &Ty) -> bool {
         ty,
         Ty::List(el) if matches!(&el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM)
     )
+}
+
+fn option_inner(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Option(inner) => inner.as_ref(),
+        other => other,
+    }
+}
+
+fn comparison_hint(
+    op: BinOp,
+    lty: &Ty,
+    rty: &Ty,
+    lhs: Option<&Expr>,
+    rhs: &Expr,
+) -> Option<String> {
+    if matches!(op, BinOp::And | BinOp::Or) {
+        let operand = if *lty == Ty::Bool { rty } else { lty };
+        return Some(format!(
+            "compare the `{operand:?}` operand with a value to get a `Bool`"
+        ));
+    }
+    let quoted = |e: &Expr| match &e.kind {
+        ExprKind::Text { value, .. } => Some(value.clone()),
+        _ => None,
+    };
+    let literal = match (lhs.and_then(quoted), quoted(rhs)) {
+        (Some(text), None) => Some((text, option_inner(rty))),
+        (None, Some(text)) => Some((text, option_inner(lty))),
+        _ => None,
+    };
+    if let Some((text, target)) = literal {
+        let unquoted = match target {
+            Ty::Timestamp if parse_iso_date(&text).is_ok() => format!("{text}T00:00:00Z"),
+            Ty::Timestamp if parse_iso_timestamp(&text).is_ok() => text,
+            Ty::Date if parse_iso_date(&text).is_ok() => text,
+            Ty::Int if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => text,
+            _ => return None,
+        };
+        return Some(format!(
+            "write the `{target:?}` literal without quotes: `{unquoted}`"
+        ));
+    }
+    match (option_inner(lty), option_inner(rty)) {
+        (Ty::Date, Ty::Timestamp) | (Ty::Timestamp, Ty::Date) => Some(
+            "convert the `Timestamp` operand to a `Date` in a named time zone first, \
+             for example `.date_in_tz(\"UTC\")`"
+                .to_string(),
+        ),
+        (l, r) if l == r && lty != rty => Some(format!(
+            "give the `Option({l:?})` operand a default with `??` before comparing"
+        )),
+        _ => None,
+    }
 }
 
 fn is_numeric_lit(expr: &Expr) -> bool {

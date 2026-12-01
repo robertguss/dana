@@ -305,6 +305,21 @@ end
 9. Unary prefix: `-`, `try`
 10. Postfix: `.member`, `.method(args)`, `(args)`, `[index]`
 
+**Operand types.** Comparison, equality, and logical operands are checked at compile time, in
+ordinary expressions and inside `where(...)` / `derive(...)` alike. A mismatch is `E0201` on
+the operator, never a silently wrong result:
+
+- `and` / `or` take `Bool` on both sides.
+- `==` / `!=` take two operands of the same type. A `T?` operand also compares against a plain
+  `T` or `none`.
+- `<`, `<=`, `>`, `>=` take two operands of the same type, and that type must be ordered: `Int`,
+  `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Duration`, or `Bool`. A `T?` operand is
+  never ordered against a plain `T`; give it a default first (`.score ?? 0 > 80`).
+- A numeric literal adapts to the other operand (`.price > 5` on a `Decimal` column). A quoted
+  string never becomes a date, timestamp, or number: write `.placed_at > 2026-06-01T00:00:00Z`,
+  `.day > 2026-06-01`, or `.placed_at.date_in_tz("UTC") > 2026-06-01`, not
+  `.placed_at > "2026-06-01"`.
+
 ### 5.2 Bindings & Control Flow
 
 - Immutable binding: `x = expr`. Mutable variable (required before reassigning): `var x = 0`
