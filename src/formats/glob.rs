@@ -776,9 +776,9 @@ fn table_name_to_cap(raw: &str) -> String {
 
 /// Summarize sorted unique tag names present across all columns of a loaded table.
 #[must_use]
-pub fn table_sensitivity_summary(tv: &TableVal) -> Vec<String> {
+pub fn table_sensitivity_summary(cols: &[ColSpec]) -> Vec<String> {
     let mut tags: BTreeMap<String, ()> = BTreeMap::new();
-    for c in &tv.cols {
+    for c in cols {
         for t in c.tags.elems() {
             tags.insert(t.clone(), ());
         }

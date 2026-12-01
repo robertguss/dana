@@ -378,3 +378,132 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn peek_screen(loaded: &dana::formats::glob::LoadedSource, keys: &str) -> Result<String, String> {
+    let mut input = Cursor::new(format!("{keys}q").into_bytes());
+    let mut screen = Vec::new();
+    run_peek_with_io(
+        loaded,
+        &TagSet::empty(),
+        None,
+        100,
+        15,
+        &mut input,
+        &mut screen,
+    )?;
+    String::from_utf8(screen).map_err(|e| e.to_string())
+}
+
+#[test]
+fn peek_keystroke_screens_for_sort_jump_filter_group_and_profile() -> TestResult {
+    let dir = temp_dir("peek_screens");
+    fs::write(
+        dir.join("people.csv"),
+        "id,email,region,amount,score,joined\n\
+         1,alice@example.com,west,100,7.5,2024-03-01\n\
+         2,bob@example.com,east,250,,2023-12-25\n\
+         3,carol@example.com,west,150,9.25,2024-01-15\n\
+         4,dave@example.com,north,75,3,2024-02-10\n\
+         5,erin@example.com,east,300,8,2023-11-05\n\
+         6,frank@example.com,west,125,,2024-04-20\n\
+         7,grace@example.com,south,90,6.5,2024-05-01\n\
+         8,heidi@example.com,east,410,5,2023-10-31\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let loaded = load_instant_source("people.csv", &dir, &InstantLoadOpts::default())?;
+    let head = "dana peek | people.csv | 8 rows x 6 cols | tags:[pii] | keys: j/k h/l /filter s:sort c:group p:profile e:eject q:quit\n";
+
+    for (keys, body) in [
+        (
+            "lslls",
+            "state: sort=.amount asc | blocked: cannot sort on redacted sensitive column\n\
+             col [4]: amount (Int) nulls:░░░░░░ 0% spark:█▅▁▁▃▃▁▃\n\
+             | id | email          | region |*amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 7  | [REDACTED:pii] | south  | 90     | 6.5   | 2024-05-01 |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             showing 0..5 of 8 matched rows\n",
+        ),
+        (
+            "llllG",
+            "col [5]: score (Decimal?) nulls:█░░░░░ 25% spark:█▁█▁████\n\
+             | id | email          | region | amount |*score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 5  | [REDACTED:pii] | east   | 300    | 8.0   | 2023-11-05 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             | 7  | [REDACTED:pii] | south  | 90     | 6.5   | 2024-05-01 |\n\
+             | 8  | [REDACTED:pii] | east   | 410    | 5.0   | 2023-10-31 |\n\
+             showing 3..8 of 8 matched rows\n",
+        ),
+        (
+            "/west\n",
+            "state: filter=\"west\"\n\
+             col [1]: id (Int) nulls:░░░░░░ 0% spark:████████\n\
+             |*id | email          | region | amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             showing 0..3 of 3 matched rows\n",
+        ),
+        (
+            "/alice\n",
+            "state: filter=\"alice\"\n\
+             col [1]: id (Int) nulls:░░░░░░ 0% spark:████████\n\
+             |*id | email | region | amount | score | joined |\n\
+             | -- | ----- | ------ | ------ | ----- | ------ |\n\
+             showing 0..0 of 0 matched rows\n",
+        ),
+        (
+            "llc",
+            "state: group_by=.region\n\
+             col [3]: region (Text) nulls:░░░░░░ 0%\n\
+             | region | count |\n\
+             | --- | --- |\n\
+             | east | 3 |\n\
+             | west | 3 |\n\
+             | north | 1 |\n\
+             | south | 1 |\n",
+        ),
+        (
+            "lc",
+            "state: blocked: cannot group on redacted sensitive column\n\
+             col [2]: email (Text) [REDACTED:pii]\n\
+             | id |*email          | region | amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 2  | [REDACTED:pii] | east   | 250    | none  | 2023-12-25 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 5  | [REDACTED:pii] | east   | 300    | 8.0   | 2023-11-05 |\n\
+             showing 0..5 of 8 matched rows\n",
+        ),
+        (
+            "p",
+            "Dataset Profile (8 rows, 6 cols)\n\
+             | Column | Type     | Null %     | Distinct   | Summary                                                           | Sparkline |\n\
+             | ------ | -------- | ---------- | ---------- | ----------------------------------------------------------------- | --------- |\n\
+             | id     | Int      | 0.0% (0)   | 8          | mean=4.5 sd=2.449 min=1 p25=2.75 med=4.5 p75=6.25 max=8           | ████████  |\n\
+             | email  | Text     | [REDACTED] | [REDACTED] | [REDACTED:pii]                                                    | -         |\n\
+             | region | Text     | 0.0% (0)   | 4          | top: \"east\" (3), \"west\" (3), \"north\" (1)                          | -         |\n\
+             | amount | Int      | 0.0% (0)   | 8          | mean=187.5 sd=120.238 min=75 p25=97.5 med=137.5 p75=262.5 max=410 | █▆▁▁▃▃▁▃  |\n\
+             | score  | Decimal? | 25.0% (2)  | 6          | mean=6.542 sd=2.25 min=3 p25=5.375 med=7 p75=7.875 max=9.25       | █▁█▁████  |\n\
+             | joined | Date     | 0.0% (0)   | 8          | top: \"2023-10-31\" (1), \"2023-11-05\" (1), \"2023-12-25\" (1)         | -         |\n",
+        ),
+    ] {
+        let screen = peek_screen(&loaded, keys)?;
+        assert!(!screen.contains("@example.com"), "keys {keys:?}: {screen}");
+        assert_eq!(
+            screen.rsplit("\x1b[2J\x1b[H").next().unwrap_or_default(),
+            format!("{head}{body}"),
+            "keys {keys:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

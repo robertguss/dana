@@ -795,3 +795,79 @@ fn parquet_files_load_like_the_row_reader() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn peek_column_after(
+    dir: &Path,
+    file: &str,
+    keys: &str,
+    col: usize,
+) -> Result<Vec<String>, String> {
+    let loaded = load_instant_source(file, dir, &InstantLoadOpts::default())?;
+    let mut input = Cursor::new(format!("{keys}q").into_bytes());
+    let mut screen = Vec::new();
+    dana::cli::peek::run_peek_with_io(
+        &loaded,
+        &TagSet::empty(),
+        None,
+        100,
+        30,
+        &mut input,
+        &mut screen,
+    )?;
+    let text = String::from_utf8(screen).map_err(|e| e.to_string())?;
+    let frame = text.rsplit("\x1b[2J\x1b[H").next().unwrap_or_default();
+    Ok(frame
+        .lines()
+        .skip_while(|line| !line.starts_with("| -"))
+        .skip(1)
+        .filter_map(|line| line.split('|').nth(col + 1))
+        .map(|cell| cell.trim().to_string())
+        .collect())
+}
+
+#[test]
+fn peek_sorts_each_column_by_its_type() -> TestResult {
+    let dir = fixture_dir("peek_sort")?;
+    fs::write(
+        dir.join("sort.csv"),
+        "id,ticket,day,at,note\n\
+         100,1234567890123456788,2024-03-01,2025-01-02T03:04:05Z,pear\n\
+         2,1234567890123456789,2023-12-25,2025-01-02T03:04:05.5Z,\n\
+         10,1234567890123456787,2024-01-15,2025-01-02T03:04:04Z,apple\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    for (keys, col, want) in [
+        ("s", 0, ["2", "10", "100"]),
+        ("ss", 0, ["100", "10", "2"]),
+        (
+            "ls",
+            1,
+            [
+                "1234567890123456787",
+                "1234567890123456788",
+                "1234567890123456789",
+            ],
+        ),
+        ("lls", 2, ["2023-12-25", "2024-01-15", "2024-03-01"]),
+        (
+            "llls",
+            3,
+            [
+                "2025-01-02T03:04:04Z",
+                "2025-01-02T03:04:05Z",
+                "2025-01-02T03:04:05.5Z",
+            ],
+        ),
+        ("lllls", 4, ["none", "apple", "pear"]),
+    ] {
+        assert_eq!(
+            peek_column_after(&dir, "sort.csv", keys, col)?,
+            want,
+            "keys {keys:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
