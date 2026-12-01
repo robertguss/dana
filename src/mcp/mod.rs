@@ -26,7 +26,7 @@ use crate::oracle::value::{TableVal, Val, redact_tags};
 use crate::plan::explain_exec_plan_with_pushdown_scoped;
 use crate::repl::{format_lty_human, format_repl_value};
 use crate::runtime::{EvalProgramResult, RunConfig, RunResult};
-use crate::stats::profile::{format_scalar_ty_name, profile_table, render_profile_terminal};
+use crate::stats::profile::{format_scalar_ty_name, profile_vm_table, render_profile_terminal};
 use crate::vm::instant::{
     INSTANT_ENTRY, InstantSource, compile_instant, eval_instant, load_rows_for,
 };
@@ -428,7 +428,7 @@ impl McpServer {
             .iter()
             .map(|c| (c.name.clone(), c.tags.clone()))
             .collect();
-        let prof = profile_table(&loaded.table.to_table_val(), &TagSet::empty(), &col_tags);
+        let prof = profile_vm_table(&loaded.table, &TagSet::empty(), &col_tags);
         let rendered = render_profile_terminal(&prof);
         Ok(JsonValue::Object(vec![
             ("source".to_string(), JsonValue::Str(spec.to_string())),
@@ -481,11 +481,19 @@ impl McpServer {
                 ));
             }
 
-            let tv = val
-                .to_table_val()
-                .ok_or_else(|| "internal error: expected table result".to_string())?;
+            let (total_rows, tv) = match &val {
+                Val::Columnar(vm) => (
+                    vm.total_rows(),
+                    vm.slice_first(offset.saturating_add(limit)).to_table_val(),
+                ),
+                _ => {
+                    let tv = val
+                        .to_table_val()
+                        .ok_or_else(|| "internal error: expected table result".to_string())?;
+                    (tv.rows.len(), tv)
+                }
+            };
             let safe_tv = redact_table_for_output(&tv, tt, &ret_lty.tags, &TagSet::empty());
-            let total_rows = safe_tv.rows.len();
             let page = TableVal {
                 cols: safe_tv.cols,
                 rows: safe_tv.rows.into_iter().skip(offset).take(limit).collect(),

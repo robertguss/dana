@@ -1705,3 +1705,70 @@ fn a_capped_parquet_read_skips_the_row_groups_past_the_cap() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn mcp_query_dana_pages_from_an_offset_and_profile_table_keeps_tagged_values_out() -> TestResult {
+    let dir = fixture_dir("mcp_page")?;
+    let people = csv_text("a,contact", 5_000, |i| format!("{i},user{i}@example.com"));
+    fs::write(dir.join("people.csv"), people).map_err(|e| e.to_string())?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+    let call = |tool: &str, args: &str| {
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"source\":\"people.csv\"{args}}}}}}}"
+        );
+        server
+            .handle_json_line(&req)
+            .map(|r| to_json_compact(&r))
+            .ok_or("no MCP response")
+    };
+    let page = |offset: usize, limit: usize| {
+        call(
+            "query_dana",
+            &format!(
+                ",\"pipeline\":\"select(.a, .contact)\",\"offset\":{offset},\"limit\":{limit}"
+            ),
+        )
+    };
+    let row = |a: usize| format!("{{\\\"a\\\":{a},\\\"contact\\\":\\\"[REDACTED:pii]\\\"}}");
+
+    let across_batches = page(2_047, 3)?;
+    assert!(
+        across_batches.contains("\\\"total_rows\\\":5000,"),
+        "{across_batches}"
+    );
+    assert!(
+        across_batches.contains("\\\"has_more\\\":true"),
+        "{across_batches}"
+    );
+    let rows = format!("[{},{},{}]", row(2_048), row(2_049), row(2_050));
+    assert!(across_batches.contains(&rows), "{across_batches}");
+
+    let last = page(4_998, 50)?;
+    assert!(last.contains("\\\"total_rows\\\":5000,"), "{last}");
+    assert!(last.contains("\\\"has_more\\\":false"), "{last}");
+    assert!(
+        last.contains(&format!("[{},{}]", row(4_999), row(5_000))),
+        "{last}"
+    );
+
+    let past_the_end = page(5_000, 10)?;
+    assert!(past_the_end.contains("\\\"rows\\\":[]"), "{past_the_end}");
+    assert!(
+        past_the_end.contains("\\\"has_more\\\":false"),
+        "{past_the_end}"
+    );
+
+    let profile = call("profile_table", "")?;
+    assert!(profile.contains("\"isError\":false"), "{profile}");
+    assert!(profile.contains("\\\"row_count\\\":5000"), "{profile}");
+    assert!(profile.contains("[REDACTED:pii]"), "{profile}");
+    for out in [&across_batches, &last, &profile] {
+        assert!(!out.contains("@example.com"), "{out}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
