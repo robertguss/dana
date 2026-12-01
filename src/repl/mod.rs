@@ -27,6 +27,7 @@ use std::time::Instant;
 
 use crate::base::{DiagCode, Diagnostic, FileId, SourceMap, render_diagnostic};
 use crate::check::resolve::STDLIB_MODULES;
+use crate::check::types::enum_ctor_layout_key;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::syntax::{BUILT_IN_TAGS, Ident, LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
 use crate::db::SqlDialect;
@@ -2278,32 +2279,33 @@ pub fn format_repl_value_with_limit(
         }
         (
             Val::Ctor {
-                type_name,
-                ctor_name,
-                fields,
+                ctor_name, fields, ..
             },
-            Ty::Data(_),
+            Ty::Data(data_name),
         ) => {
-            if let Some(layout) = struct_layouts.get(type_name) {
+            let layout = struct_layouts
+                .get(data_name)
+                .or_else(|| struct_layouts.get(&enum_ctor_layout_key(data_name, ctor_name)));
+            if let Some(layout) = layout {
                 let parts: Vec<String> = layout
-                    .field_names
+                    .field_ltys
                     .iter()
-                    .zip(&layout.field_ltys)
                     .zip(fields)
-                    .map(|((fname, flty), fv)| {
+                    .enumerate()
+                    .map(|(idx, (flty, fv))| {
                         let eff = LTy::new(flty.ty.clone(), flty.tags.union(&lty.tags));
-                        format!(
-                            "{fname}: {}",
-                            format_repl_value(fv, &eff, allowed_show_tags, struct_layouts)
-                        )
+                        let shown = format_repl_value(fv, &eff, allowed_show_tags, struct_layouts);
+                        match layout.field_names.get(idx) {
+                            Some(fname) => format!("{fname}: {shown}"),
+                            None => shown,
+                        }
                     })
                     .collect();
-                format!("{ctor_name}({})", parts.join(", "))
+                format!("{}({})", layout.name, parts.join(", "))
             } else if fields.is_empty() {
                 ctor_name.clone()
             } else {
-                let parts: Vec<String> = fields.iter().map(format_public_scalar).collect();
-                format!("{ctor_name}({})", parts.join(", "))
+                format!("{ctor_name}(..)")
             }
         }
         (

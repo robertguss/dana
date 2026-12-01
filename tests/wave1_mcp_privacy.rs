@@ -246,3 +246,32 @@ fn blind_adversarial_mcp_privacy_firewall_zero_leaks() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn query_dana_redacts_tagged_fields_of_a_row_value() -> TestResult {
+    let dir = temp_dir("row");
+    fs::write(
+        dir.join("users.csv"),
+        "id,ssn,dept\n1,123-45-6789,History\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+
+    let resp = call_tool(
+        &server,
+        1,
+        "query_dana",
+        "{\"source\":\"users.csv\",\"pipeline\":\"rows.first!\"}",
+    );
+    assert!(
+        resp.contains(r#"(id: 1, ssn: [REDACTED:pii], dept: \\\"History\\\")"#),
+        "{resp}"
+    );
+    assert!(!resp.contains("123-45-6789"), "{resp}");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

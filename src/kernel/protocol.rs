@@ -1016,17 +1016,12 @@ fn scalar_or_composite_json(
                 })
                 .collect(),
         ),
-        (
-            Val::Ctor {
-                type_name,
-                ctor_name,
-                fields,
-            },
-            Ty::Data(_),
-        ) => {
-            if let Some(layout) = struct_layouts.get(type_name) {
+        (Val::Ctor { fields, .. }, Ty::Data(data_name)) => {
+            if let Some(layout) = struct_layouts.get(data_name) {
                 let mut pairs = Vec::with_capacity(fields.len() + 1);
-                pairs.push(("_ctor".to_string(), json_str(ctor_name)));
+                if !layout.name.is_empty() {
+                    pairs.push(("_ctor".to_string(), json_str(&layout.name)));
+                }
                 for ((fname, flty), fv) in layout
                     .field_names
                     .iter()

@@ -145,6 +145,11 @@ const TY_IN_MEMORY_FILES: &str = "__InMemoryFiles";
 const TY_TABLE_ROW_PREFIX: &str = "__TableRow$";
 const TY_UNRESOLVED_LIST_ELEM: &str = "__UnresolvedElem";
 
+#[must_use]
+pub(crate) fn enum_ctor_layout_key(enum_name: &str, ctor_name: &str) -> String {
+    format!("{enum_name}.{ctor_name}")
+}
+
 const TABLE_VERBS: &[&str] = &[
     "where",
     "select",
@@ -577,6 +582,7 @@ impl<'a> Checker<'a> {
     }
 
     fn finish(mut self) -> CheckedProgram {
+        let mut struct_layouts = self.display_layouts();
         let mut datas: Vec<DataDecl> = self.enums.into_values().collect();
         for (name, layout) in &self.structs {
             if !name.starts_with("__") {
@@ -631,6 +637,8 @@ impl<'a> Checker<'a> {
             });
         }
 
+        struct_layouts.extend(self.structs);
+
         CheckedProgram {
             root_name: self.resolved.root_name.clone(),
             exec: ExecProgram {
@@ -638,7 +646,7 @@ impl<'a> Checker<'a> {
                 tags,
                 policy: self.resolved.policy.clone(),
                 datas,
-                struct_layouts: self.structs,
+                struct_layouts,
                 schemas,
                 consts,
                 funs,
@@ -3347,6 +3355,38 @@ impl<'a> Checker<'a> {
         let name = format!("{TY_TABLE_ROW_PREFIX}{}", self.table_row_schemas.len() + 1);
         self.table_row_schemas.insert(name.clone(), tt.clone());
         name
+    }
+
+    fn display_layouts(&self) -> HashMap<Ident, StructLayout> {
+        let mut layouts = HashMap::new();
+        for (name, tt) in &self.table_row_schemas {
+            let row_tags = tt.row_tags.union(&tt.order_tags);
+            layouts.insert(
+                name.clone(),
+                StructLayout {
+                    name: String::new(),
+                    field_names: tt.cols.iter().map(|c| c.name.clone()).collect(),
+                    field_ltys: tt
+                        .cols
+                        .iter()
+                        .map(|c| LTy::new(c.ty.to_ty(), c.tags.union(&row_tags)))
+                        .collect(),
+                },
+            );
+        }
+        for data in self.enums.values() {
+            for ctor in data.ctors.iter().filter(|c| !c.fields.is_empty()) {
+                layouts.insert(
+                    enum_ctor_layout_key(&data.name, &ctor.name),
+                    StructLayout {
+                        name: ctor.name.clone(),
+                        field_names: Vec::new(),
+                        field_ltys: ctor.fields.clone(),
+                    },
+                );
+            }
+        }
+        layouts
     }
 
     // -----------------------------------------------------------------------

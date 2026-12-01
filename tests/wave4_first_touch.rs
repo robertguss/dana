@@ -432,3 +432,189 @@ fn with_rejects_rows_keywords_and_repeated_names() -> TestResult {
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const ROW_USERS_CSV: &str = "id,ssn,dept\n1,123-45-6789,History\n2,234-56-7890,Physics\n";
+
+const ROW_REPL_SESSION: &str = r#"schema SecretRecord
+  ssn: Text [pii]
+  gpa: Decimal [ferpa]
+  dept: Text
+end
+enum Contact
+  Ssn(v: Text [pii])
+  Dept(Text)
+end
+fn make_records() : Table(SecretRecord)
+  table
+    | ssn           | gpa  | dept      |
+    | "999-88-7777" | 3.95 | "History" |
+  end
+end
+make_records().first!
+Some(make_records().first!)
+[make_records().first!]
+(make_records().first!, 1)
+Ssn("999-88-7777")
+Dept("History")
+"#;
+
+fn row_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = main_exit_dir(&format!("row_{tag}"))?;
+    fs::write(dir.join("users.csv"), ROW_USERS_CSV)?;
+    Ok(dir)
+}
+
+fn repl_session(dir: &Path, args: &[&str], session: &str) -> Result<String, Box<dyn Error>> {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dana"))
+        .arg("repl")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("repl stdin was not piped")?
+        .write_all(session.as_bytes())?;
+    let out = child.wait_with_output()?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?
+    ))
+}
+
+#[test]
+fn row_value_redacts_tagged_columns_in_every_query_format() -> TestResult {
+    let dir = row_dir("q")?;
+    assert_eq!(
+        dana(&dir, &["q", "users.csv", "rows.first!"])?,
+        "(id: 1, ssn: [REDACTED:pii], dept: \"History\")\n"
+    );
+    for format in ["csv", "jsonl", "json"] {
+        let out = dana(&dir, &["q", "users.csv", "rows.first!", "--format", format])?;
+        assert!(
+            out.contains("ssn: [REDACTED:pii]") && !out.contains("123-45-6789"),
+            "{format}: {out}"
+        );
+    }
+    dana(
+        &dir,
+        &[
+            "q",
+            "users.csv",
+            "rows.first!",
+            "--format",
+            "json",
+            "--out",
+            "row.json",
+        ],
+    )?;
+    let exported = fs::read_to_string(dir.join("row.json"))?;
+    assert!(
+        exported.contains("ssn: [REDACTED:pii]") && !exported.contains("123-45-6789"),
+        "{exported}"
+    );
+
+    assert_eq!(
+        dana(
+            &dir,
+            &["q", "users.csv", "rows.first!", "--show-sensitive", "pii"]
+        )?,
+        "(id: 1, ssn: \"123-45-6789\", dept: \"History\")\n"
+    );
+    assert_eq!(
+        dana(
+            &dir,
+            &[
+                "q",
+                "users.csv",
+                "(rows |> where(.ssn == \"123-45-6789\")).first!"
+            ]
+        )?,
+        "[REDACTED:pii]\n"
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn repl_redacts_tagged_fields_of_rows_and_enum_payloads() -> TestResult {
+    let dir = main_exit_dir("row_repl")?;
+    let row = "(ssn: [REDACTED:pii], gpa: [REDACTED:ferpa], dept: \"History\")";
+
+    let hidden = repl_session(&dir, &[], ROW_REPL_SESSION)?;
+    assert!(
+        hidden.ends_with(&format!(
+            "{row}\n{row}\n[{row}]\n({row}, 1)\nSsn([REDACTED:pii])\nDept(\"History\")\n"
+        )),
+        "{hidden}"
+    );
+    assert!(
+        !hidden.contains("999-88-7777") && !hidden.contains("3.95"),
+        "{hidden}"
+    );
+
+    let shown = repl_session(&dir, &["--show-sensitive", "pii"], ROW_REPL_SESSION)?;
+    let row = "(ssn: \"999-88-7777\", gpa: [REDACTED:ferpa], dept: \"History\")";
+    assert!(
+        shown.ends_with(&format!(
+            "{row}\n{row}\n[{row}]\n({row}, 1)\nSsn(\"999-88-7777\")\nDept(\"History\")\n"
+        )),
+        "{shown}"
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn kernel_cell_redacts_tagged_fields_of_a_row_value() -> TestResult {
+    use dana::formats::json::to_json_compact;
+    use dana::kernel::KernelConfig;
+    use dana::kernel::dag::{CellKind, CellSpec, KernelEngine};
+
+    let dir = row_dir("kernel")?;
+    let mut engine = KernelEngine::new(KernelConfig {
+        work_dir: dir.clone(),
+        ..KernelConfig::default()
+    })?;
+    let cells = [
+        (
+            "schema",
+            "schema User\n  id: Int\n  ssn: Text [pii]\n  dept: Text\nend",
+        ),
+        (
+            "load",
+            "(users, _) = try files.read_csv(\"users.csv\", as: User)",
+        ),
+        ("row", "users.first!"),
+    ];
+    engine
+        .upsert_cells(
+            cells
+                .iter()
+                .map(|(id, source)| CellSpec {
+                    id: (*id).to_string(),
+                    kind: CellKind::Code,
+                    source: (*source).to_string(),
+                    order: None,
+                    db: None,
+                    result_var: None,
+                })
+                .collect(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    engine.run_cells(None).map_err(|e| format!("{e:?}"))?;
+
+    let state = to_json_compact(&engine.state_to_json());
+    assert!(
+        state.contains(r#""value":{"id":1,"ssn":"[REDACTED:pii]","dept":"History"}"#),
+        "{state}"
+    );
+    assert!(!state.contains("123-45-6789"), "{state}");
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
