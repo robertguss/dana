@@ -44,7 +44,7 @@ Q_MEMORY_FACTOR = 1.5
 LIMIT_TIME_FACTOR = 2.0
 LIMIT_RUNS = 5
 INSTANT_MEMORY_FACTOR = 3.0
-WALL_BOUNDS_S: dict[str, float] = {}
+WALL_BOUNDS_S = {"peek": 15, "diff": 70, "trace": 20, "twin": 140}
 
 GROUP_QUERY = "|> group_by(.region) |> summarize(n: count())"
 
@@ -265,8 +265,7 @@ def run_gate() -> int:
     ]:
         res = g.step(f"{name}, 1 GB", args)
         g.bound(f"{name} memory", res["rss_mb"] <= memory_cap, f"{res['rss_mb']:.0f}MB <= {memory_cap:.0f}MB")
-        if name in WALL_BOUNDS_S:
-            g.bound(f"{name} time", res["wall"] <= WALL_BOUNDS_S[name], f"{res['wall']:.1f}s <= {WALL_BOUNDS_S[name]}s")
+        g.bound(f"{name} time", res["wall"] <= WALL_BOUNDS_S[name], f"{res['wall']:.1f}s <= {WALL_BOUNDS_S[name]}s")
 
     g.step("#3 tagged read, public output", ["run", "pii_read.dana"], has=("East",))
     g.step("#3 same on the oracle", ["run", "--oracle", "pii_read.dana"], has=("East",))

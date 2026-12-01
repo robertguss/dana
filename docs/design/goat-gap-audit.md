@@ -139,16 +139,16 @@ Measured on 2026-12-01 on the audit machine (x86_64 Linux, 8 cores, 31 GB) with 
 
 | Command on the 1 GB file | Wall time | Peak RSS | Bound the gate checks |
 | --- | --- | --- | --- |
-| Typed module, `group_by(.region) \|> summarize(n: count())` | 8.69 s | 3,053 MB | the baseline |
-| `dana q` with the same pipeline | 9.46 s | 3,053 MB | time and memory at most 1.5× the typed module |
-| `dana q`, same pipeline, on a copy whose `qty` at row 10,500 is `2.5`, so the column widens after the inference sample | 14.76 s | 3,216 MB | none; reported |
-| `dana q "\|> limit(10)"` | 37.1 ms | 37 MB | at most 2× the time on the 10 MB file (37.7 ms), fastest of five runs each |
-| `dana peek` | 8.17 s | 1,610 MB | memory at most 3× the typed module |
-| `dana diff --key order_id` against the widened copy | 44.41 s | 4,077 MB | memory at most 3× the typed module |
-| `dana trace` over `where`, `group_by` and `summarize` | 10.99 s | 5,794 MB | memory at most 3× the typed module |
-| `dana twin -o large_twin.sqlite` | 92.66 s | 3,368 MB | memory at most 3× the typed module |
+| Typed module, `group_by(.region) \|> summarize(n: count())` | 8.65 s | 3,053 MB | the baseline |
+| `dana q` with the same pipeline | 9.20 s | 3,052 MB | time and memory at most 1.5× the typed module |
+| `dana q`, same pipeline, on a copy whose `qty` at row 10,500 is `2.5`, so the column widens after the inference sample | 14.36 s | 3,216 MB | none; reported |
+| `dana q "\|> limit(10)"` | 39.9 ms | 37 MB | at most 2× the time on the 10 MB file (37.9 ms), fastest of five runs each |
+| `dana peek` | 8.15 s | 1,611 MB | at most 15 s; memory at most 3× the typed module |
+| `dana diff --key order_id` against the widened copy | 46.55 s | 4,077 MB | at most 70 s; memory at most 3× the typed module |
+| `dana trace` over `where`, `group_by` and `summarize` | 11.64 s | 5,795 MB | at most 20 s; memory at most 3× the typed module |
+| `dana twin -o large_twin.sqlite` | 89.16 s | 3,368 MB | at most 140 s; memory at most 3× the typed module |
 
-The gate has no wall-time bound yet for `peek`, `diff`, `trace` and `twin`. Those bounds are set from this first measured run and go in `WALL_BOUNDS_S` in the script.
+The wall-time bounds for `peek`, `diff`, `trace` and `twin` are fixed numbers in `WALL_BOUNDS_S` in the script. Each is about 1.5× the time measured over three runs on this machine, rounded up to the next 5 s. A slower machine needs its own numbers.
 
 Every other step of the gate is one command per issue, each checked for its exit code and output, and no command in the run reports `E0301`.
 
