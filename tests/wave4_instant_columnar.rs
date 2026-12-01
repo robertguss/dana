@@ -1040,3 +1040,668 @@ fn diff_redacts_a_tagged_key_column() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+use std::io::Read;
+
+use dana::formats::compress::open_auto_decoded_file;
+use dana::formats::glob::load_instant_source_capped;
+use dana::formats::infer::read_csv_columnar_untyped;
+
+const FULL_READ_FAILS: &str = "invalid UTF-8 in CSV line 30002";
+
+fn limit_fixture(tag: &str) -> Result<PathBuf, String> {
+    let dir = fixture_dir(tag)?;
+    let widens_late = csv_text("a", 60_000, |i| {
+        if i == 50_000 {
+            "1.5".to_string()
+        } else {
+            i.to_string()
+        }
+    });
+    fs::write(dir.join("widens_late.csv"), widens_late).map_err(|e| e.to_string())?;
+    let mut bad_tail =
+        csv_text("a,contact", 30_000, |i| format!("{i},user{i}@example.com")).into_bytes();
+    bad_tail.extend_from_slice(b"7,\xff\xfe\n");
+    fs::write(dir.join("bad_tail.csv"), bad_tail).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn limit_query(
+    dir: &Path,
+    source: &str,
+    pipeline: &str,
+    change: impl FnOnce(&mut QueryRequest),
+) -> Result<String, String> {
+    let mut req = QueryRequest {
+        source_spec: source.to_string(),
+        with_sources: Vec::new(),
+        pipeline: pipeline.to_string(),
+        format: QueryOutputFormat::Csv,
+        out_file: None,
+        graduate_path: None,
+        allowed_show: TagSet::empty(),
+        load_opts: InstantLoadOpts::default(),
+    };
+    change(&mut req);
+    execute_query(&req, dir, None).map(|outcome| outcome.stdout)
+}
+
+fn reads_whole_file(
+    dir: &Path,
+    pipeline: &str,
+    change: impl FnOnce(&mut QueryRequest),
+) -> TestResult {
+    match limit_query(dir, "bad_tail.csv", pipeline, change) {
+        Err(e) if e.contains(FULL_READ_FAILS) => Ok(()),
+        other => Err(format!(
+            "`{pipeline}` did not read the whole file: {other:?}"
+        )),
+    }
+}
+
+#[test]
+fn only_a_limit_after_select_drop_or_rename_stops_the_read() -> TestResult {
+    let dir = limit_fixture("limit_shape")?;
+
+    for (pipeline, header) in [
+        ("|> limit(3)", "a,contact"),
+        ("rows |> limit(3)", "a,contact"),
+        ("|> select(.a) |> limit(3)", "a"),
+        ("|> drop(.contact) |> limit(3)", "a"),
+        ("|> rename(n: .a) |> limit(3)", "n,contact"),
+        (
+            "|> select(.contact, .a) |> rename(n: .a) |> drop(.contact) |> limit(3)",
+            "n",
+        ),
+    ] {
+        let shown = limit_query(&dir, "bad_tail.csv", pipeline, |_| {})
+            .map_err(|e| format!("`{pipeline}` read past its limit: {e}"))?;
+        assert_eq!(shown.lines().next(), Some(header), "{pipeline}");
+        assert_eq!(shown.lines().count(), 4, "{pipeline}: {shown}");
+    }
+    let shown = limit_query(&dir, "bad_tail.csv", "|> limit(3)", |_| {})?;
+    assert_eq!(
+        shown,
+        "a,contact\n1,[REDACTED:pii]\n2,[REDACTED:pii]\n3,[REDACTED:pii]\n"
+    );
+
+    for pipeline in [
+        "",
+        "|> where(.a > 1) |> limit(3)",
+        "|> sort_by(.a) |> limit(3)",
+        "|> derive(h: .a / 2) |> limit(3)",
+        "|> distinct() |> limit(3)",
+        "|> limit(3) |> select(.a)",
+        "|> limit(3) |> limit(2)",
+        "|> limit(3) |> count()",
+    ] {
+        reads_whole_file(&dir, pipeline, |_| {})?;
+    }
+    reads_whole_file(&dir, "|> limit(3)", |req| {
+        req.with_sources
+            .push(("other".to_string(), "l.csv".to_string()));
+    })?;
+    reads_whole_file(&dir, "|> limit(3)", |req| {
+        req.graduate_path = Some(dir.join("bad_tail.dana"));
+    })?;
+
+    let piped = fs::read(dir.join("bad_tail.csv")).map_err(|e| e.to_string())?;
+    let shown = limit_query(&dir, "-", "|> select(.a) |> limit(2)", |req| {
+        req.load_opts.stdin_bytes = Some(piped);
+    })?;
+    assert_eq!(shown, "a\n1\n2\n");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn a_capped_query_shows_sample_types_and_an_uncapped_one_full_file_types() -> TestResult {
+    let dir = limit_fixture("limit_values")?;
+    let q = |pipeline: &str| limit_query(&dir, "widens_late.csv", pipeline, |_| {});
+
+    assert_eq!(q("|> select(.a) |> limit(5)")?, "a\n1\n2\n3\n4\n5\n");
+    assert_eq!(q("|> limit(10)")?, "a\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    assert_eq!(q("|> limit(0)")?, "a\n");
+
+    assert_eq!(
+        q("|> where(.a > 1) |> limit(5)")?,
+        "a\n2.0\n3.0\n4.0\n5.0\n6.0\n"
+    );
+    assert_eq!(
+        q("|> sort_by(.a) |> limit(5)")?,
+        "a\n1.0\n1.5\n2.0\n3.0\n4.0\n"
+    );
+    assert_eq!(
+        q("|> derive(h: .a / 2) |> limit(5)")?,
+        "a,h\n1.0,0.5\n2.0,1.0\n3.0,1.5\n4.0,2.0\n5.0,2.5\n"
+    );
+
+    let whole = q("")?;
+    assert_eq!(whole.lines().count(), 60_001);
+    assert!(whole.starts_with("a\n1.0\n2.0\n"), "{}", &whole[..20]);
+    assert_eq!(q("|> limit(100000)")?, whole);
+
+    let script = dir.join("first_rows.dana");
+    let graduating = limit_query(&dir, "widens_late.csv", "|> limit(2)", |req| {
+        req.graduate_path = Some(script.clone());
+    })?;
+    assert_eq!(graduating, "a\n1.0\n2.0\n");
+    let written = fs::read_to_string(&script).map_err(|e| e.to_string())?;
+    assert!(
+        written.contains("schema WidensLate\n  a: Decimal\nend\n"),
+        "{written}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_query_dana_stops_the_read_at_a_limit() -> TestResult {
+    let dir = limit_fixture("limit_mcp")?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+    let call = |pipeline: &str| {
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"query_dana\",\"arguments\":{{\"source\":\"bad_tail.csv\",\"pipeline\":\"{pipeline}\"}}}}}}"
+        );
+        server
+            .handle_json_line(&req)
+            .map(|r| to_json_compact(&r))
+            .ok_or("no MCP response")
+    };
+
+    let capped = call("select(.a, .contact) |> limit(3)")?;
+    assert!(capped.contains("\"isError\":false"), "{capped}");
+    assert!(capped.contains("\\\"total_rows\\\":3,"), "{capped}");
+    assert!(
+        capped.contains("{\\\"a\\\":3,\\\"contact\\\":\\\"[REDACTED:pii]\\\"}"),
+        "{capped}"
+    );
+    assert!(!capped.contains("@example.com"), "{capped}");
+
+    let uncapped = call("where(.a > 1) |> limit(3)")?;
+    assert!(uncapped.contains("\"isError\":true"), "{uncapped}");
+    assert!(uncapped.contains(FULL_READ_FAILS), "{uncapped}");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct FailsPast {
+    bytes: Cursor<Vec<u8>>,
+    offset: u64,
+}
+
+impl Read for FailsPast {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = usize::try_from(self.offset.saturating_sub(self.bytes.position()))
+            .map_err(std::io::Error::other)?;
+        if left == 0 {
+            return Err(std::io::Error::other("read past the row cap"));
+        }
+        let take = buf.len().min(left);
+        self.bytes.read(&mut buf[..take])
+    }
+}
+
+#[test]
+fn a_capped_csv_read_stops_before_a_reader_that_fails_past_an_offset() -> TestResult {
+    let body = csv_text("a,b", 60_000, |i| format!("{i},x{i}"));
+    let open = || {
+        Ok(FailsPast {
+            bytes: Cursor::new(body.clone().into_bytes()),
+            offset: body.len() as u64 / 2,
+        })
+    };
+
+    let (schema, table) = read_csv_columnar_untyped(open, "T", b',', "t", &|_| Some(10))?;
+    assert_eq!(schema.rows_sampled, SAMPLE_ROWS);
+    let tv = table.to_table_val();
+    assert_eq!(tv.rows.len(), 10);
+    assert_cell(&tv, 10, 0, &int(10))?;
+    assert_cell(&tv, 10, 1, &text("x10"))?;
+
+    let whole = read_csv_columnar_untyped(open, "T", b',', "t", &|_| None).map(|_| ());
+    assert_eq!(whole, Err("read past the row cap".to_string()));
+    Ok(())
+}
+
+fn limit_corpus(dir: &Path) -> Result<Vec<&'static str>, String> {
+    let mut files = Vec::new();
+    let mut put = |file: &'static str, bytes: &[u8]| {
+        files.push(file);
+        fs::write(dir.join(file), bytes).map_err(|e| e.to_string())
+    };
+    let nth = |rows: usize, at: usize, odd: &str| {
+        csv_text("n", rows, |i| {
+            if i == at {
+                odd.to_string()
+            } else {
+                i.to_string()
+            }
+        })
+    };
+
+    put(
+        "clean.csv",
+        b"i,d,f,t,day,at,ok\n1,1.50,1e3,west,2025-01-02,2025-01-02T03:04:05Z,true\n-2,3,2.5,east,2024-02-29,2024-02-29 23:59:59.5+02:00,FALSE\n",
+    )?;
+    put(
+        "int_then_decimal.csv",
+        nth(60_000, 50_000, "1.5").as_bytes(),
+    )?;
+    put(
+        "late_leading_zero.csv",
+        nth(25_000, 20_000, "00501").as_bytes(),
+    )?;
+    let late_non_date = csv_text("day", 12_500, |i| {
+        if i == 12_000 { "n/a" } else { "2025-01-02" }.to_string()
+    });
+    put("late_non_date.csv", late_non_date.as_bytes())?;
+    let late_blank = csv_text("id,n", 10_500, |i| {
+        if i == 10_001 {
+            format!("{i},")
+        } else {
+            format!("{i},{i}")
+        }
+    });
+    put("late_blank.csv", late_blank.as_bytes())?;
+    let blank_then_int = csv_text("id,n", 12_500, |i| {
+        if i < 12_000 {
+            format!("{i},")
+        } else {
+            format!("{i},{i}")
+        }
+    });
+    put("blank_then_int.csv", blank_then_int.as_bytes())?;
+    let two_misfits = csv_text("a,b,c", 10_500, |i| {
+        if i == 10_200 {
+            "x,2.5,7".to_string()
+        } else {
+            format!("{i},{i},{i}")
+        }
+    });
+    put("two_misfits_in_one_row.csv", two_misfits.as_bytes())?;
+    let decimal_past_128_bits = csv_text("d", 10_500, |i| {
+        if i == 10_400 {
+            "340282366920938463463374607431768211456.5"
+        } else {
+            "1.5"
+        }
+        .to_string()
+    });
+    put(
+        "decimal_past_128_bits.csv",
+        decimal_past_128_bits.as_bytes(),
+    )?;
+    put(
+        "mixed.csv",
+        b"at,maybe\n2025-01-02T03:04:05Z,2025-01-02T03:04:05Z\n2025-01-03,\n2025-01-04T00:00:00Z,2025-01-05\n",
+    )?;
+    let late_date = csv_text("at", SAMPLE_ROWS + 5, |i| {
+        if i == SAMPLE_ROWS + 3 {
+            "2025-01-03"
+        } else {
+            "2025-01-02T03:04:05Z"
+        }
+        .to_string()
+    });
+    put("late_date.csv", late_date.as_bytes())?;
+    put("ragged.csv", b"a,b,c\n1,2\n3,4,5,6\n")?;
+    put(
+        "headers.csv",
+        b"Order ID,Order ID,where,2024 total,\nA-1,7,x,1.5,\n",
+    )?;
+    put(
+        "quoted.csv",
+        b"id,note\n1,\"line one\nline two\"\n2,\"said \"\"hi\"\", twice\"\n",
+    )?;
+    put("tabs.tsv", b"id\tname\n1\ta,b\n2\tc\n")?;
+    let widening = csv_text("n,zip", SAMPLE_ROWS + 50, |i| {
+        if i == SAMPLE_ROWS + 20 {
+            "1.5,00501".to_string()
+        } else {
+            format!("{i},{}", 10_000 + i)
+        }
+    });
+    let gz =
+        compress_bytes(widening.as_bytes(), CompressionKind::Gzip).map_err(|e| e.to_string())?;
+    put("widening.csv.gz", &gz)?;
+    put("header_only.csv", b"id,name\n")?;
+    put("one_column.csv", b"n\n1\n\n3\n")?;
+    put(
+        "obfuscated.csv",
+        concat!(
+            "c1,c2,c3,c4\n",
+            "a@example.com,4111 1111 1111 1111,sk_live_1234567890abcdef,1\n",
+            "b@example.com,4111 1111 1111 1111,sk_live_1234567890abcdef,2\n",
+            "c@example.com,4111 1111 1111 1111,sk_live_1234567890abcdef,3\n",
+            "d@example.com,4111 1111 1111 1111,sk_live_1234567890abcdef,4\n",
+            "e@example.com,4111 1111 1111 1111,sk_live_1234567890abcdef,5\n"
+        )
+        .as_bytes(),
+    )?;
+    put(
+        "metrics.csv",
+        b"id,status,balance\n1,open,0.5\n2,closed,1.5\n3,open,2.5\n4,closed,3.5\n5,open,4.5\n6,closed,5.5\n",
+    )?;
+    put(
+        "detectors.csv",
+        concat!(
+            "c1,c2,c3,c5,c9,provider,student_id,diagnosis_code,client_secret\n",
+            "a@example.com,123-45-6789,555-123-4567,GB29 NWBK 6016 1331 9268 19,E11.9,1234567893,s1,x,k1\n",
+            "bob.smith@test.org,234-56-7890,(555) 123-4567,GB29 NWBK 6016 1331 9268 19,I10,1234567893,s2,y,k2\n",
+            "not an email,none,x,GB29 NWBK 6016 1331 9268 19,A10,1234567893,s3,z,k3\n",
+            "carol@example.net,x,y,GB29 NWBK 6016 1331 9268 19,notes,1234567893,s4,w,k4\n",
+            "dave@example.net,x,z,GB29 NWBK 6016 1331 9268 19,notes,1234567893,s5,v,k5\n"
+        )
+        .as_bytes(),
+    )?;
+    let late_emails = csv_text("id,contact", 2_048 + 2_000, |i| {
+        if i <= 2_048 {
+            format!("{i},n/a")
+        } else {
+            format!("{i},user{i}@example.com")
+        }
+    });
+    put("late_emails.csv", late_emails.as_bytes())?;
+
+    let sampled = [
+        "7",
+        "1.5",
+        "1e3",
+        "true",
+        "2025-01-02",
+        "2025-01-02T03:04:05Z",
+        "abc",
+        "",
+    ];
+    let late = [
+        "7",
+        "-3",
+        "+12",
+        "007",
+        "-01",
+        "0",
+        "1.5",
+        "2.",
+        ".5",
+        "1.0000000000000000001",
+        "9223372036854775808",
+        "170141183460469231731.5",
+        "1e3",
+        "inf",
+        "NaN",
+        "TRUE",
+        "yes",
+        "2025-01-02",
+        "2025-01-02T03:04:05Z",
+        "2025-13-01",
+        " 42 ",
+        "abc",
+        "",
+        "  ",
+        "00.5",
+        "-0",
+        "-.5",
+        "1_000",
+        "5E-1",
+        " TRUE ",
+        "2025-01-02 03:04:05+02:00",
+        "2025-01-02T03:04:05",
+        "2024-02-30",
+    ];
+    let header: Vec<String> = (0..sampled.len() * late.len())
+        .map(|c| format!("c{c}"))
+        .collect();
+    let sample_row = sampled
+        .iter()
+        .flat_map(|s| std::iter::repeat_n(*s, late.len()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let late_row = std::iter::repeat_n(late.join(","), sampled.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let tokens = csv_text(&header.join(","), SAMPLE_ROWS + 2, |i| {
+        if i == SAMPLE_ROWS + 1 {
+            late_row.clone()
+        } else {
+            sample_row.clone()
+        }
+    });
+    put("tokens.csv", tokens.as_bytes())?;
+
+    let col = |name: &str, ty: ScalarTy| ColSpec {
+        name: name.to_string(),
+        ty,
+        tags: TagSet::empty(),
+        bucketed: false,
+        agg_kind: AggKind::Raw,
+    };
+    let opt = |ty: ScalarTy| ScalarTy::Option(Box::new(ty));
+    let row = |i: i64, email: &str, total: &str, note: Val| -> Result<TableRow, String> {
+        Ok(TableRow {
+            cells: vec![
+                int(i),
+                text(email),
+                dec(total)?,
+                note,
+                Val::Bool(i % 2 == 0),
+                some(float(0.5 * i as f64)),
+                date("2026-10-01")?,
+                timestamp("2026-10-01T12:34:56.123456Z")?,
+                Val::Bytes(vec![0x00, 0xDE, 0xAD]),
+            ],
+            group_meta: None,
+        })
+    };
+    let orders = TableVal {
+        cols: vec![
+            col("Order ID", ScalarTy::Int),
+            col("Contact", ScalarTy::Text),
+            col("order.total", ScalarTy::Decimal),
+            col("note", opt(ScalarTy::Text)),
+            col("ok", ScalarTy::Bool),
+            col("ratio", opt(ScalarTy::Float)),
+            col("day", ScalarTy::Date),
+            col("at", ScalarTy::Timestamp),
+            col("raw", ScalarTy::Bytes),
+        ],
+        rows: vec![
+            row(
+                1,
+                "a@example.com",
+                "123456789012345.123456789012345678",
+                Val::OptNone,
+            )?,
+            row(
+                2,
+                "b@example.com",
+                "-0.000000000000000001",
+                some(text("present")),
+            )?,
+            row(3, "c@example.com", "0.00", some(text("ok")))?,
+        ],
+    };
+    for (file, compression, row_group_rows) in [
+        ("plain.parquet", ParquetCompression::Uncompressed, 1024),
+        ("gzip.parquet", ParquetCompression::Gzip, 1024),
+        ("zstd_two_groups.parquet", ParquetCompression::Zstd, 2),
+    ] {
+        let bytes = write_parquet_bytes_with_options(
+            &orders,
+            ParquetWriteOptions {
+                compression,
+                row_group_rows,
+            },
+        )?;
+        put(file, &bytes)?;
+    }
+    Ok(files)
+}
+
+fn row_loader_on_head(path: &Path, rows: usize) -> Result<(InferredSchema, TableVal), String> {
+    let mut body = String::new();
+    open_auto_decoded_file(path)
+        .and_then(|mut reader| reader.read_to_string(&mut body))
+        .map_err(|e| e.to_string())?;
+    let head: String = body
+        .split_inclusive('\n')
+        .take(1 + rows.max(SAMPLE_ROWS))
+        .collect();
+    let delim = if path.extension().is_some_and(|ext| ext == "tsv") {
+        b'\t'
+    } else {
+        b','
+    };
+    let name = default_schema_name_from_path(path);
+    let mut oracle = read_csv_reader_untyped(Cursor::new(head), &name, delim, "head")?;
+    oracle.1.rows.truncate(rows);
+    Ok(oracle)
+}
+
+#[test]
+fn a_capped_read_returns_the_first_rows_of_every_corpus_file() -> TestResult {
+    let dir = fixture_dir("limit_corpus")?;
+    let opts = InstantLoadOpts::default();
+    let tags = |loaded: &LoadedSource| -> Vec<TagSet> {
+        loaded.table.cols.iter().map(|c| c.tags.clone()).collect()
+    };
+    let mut typed_by_the_sample = Vec::new();
+
+    for file in limit_corpus(&dir)? {
+        let full = load_instant_source(file, &dir, &opts)?;
+        let whole = full.table.to_table_val();
+        let caps: &[usize] = if file == "tokens.csv" {
+            &[5]
+        } else {
+            &[5, SAMPLE_ROWS + 250]
+        };
+        for &rows in caps {
+            let what = format!("{file} capped at {rows}");
+            let capped = load_instant_source_capped(file, &dir, &opts, &|_| Some(rows))?;
+            assert_eq!(tags(&capped), tags(&full), "{what}");
+            if capped.table.cols == full.table.cols {
+                let first = TableVal {
+                    cols: whole.cols.clone(),
+                    rows: whole.rows.iter().take(rows).cloned().collect(),
+                };
+                same_load(&what, &(full.inferred.clone(), first), &capped)?;
+            } else {
+                typed_by_the_sample.push(what.clone());
+            }
+            if !file.ends_with(".parquet") {
+                same_load(&what, &row_loader_on_head(&dir.join(file), rows)?, &capped)?;
+            }
+        }
+    }
+    assert_eq!(
+        typed_by_the_sample,
+        [
+            "int_then_decimal.csv capped at 5",
+            "int_then_decimal.csv capped at 10250",
+            "late_leading_zero.csv capped at 5",
+            "late_leading_zero.csv capped at 10250",
+            "late_non_date.csv capped at 5",
+            "late_non_date.csv capped at 10250",
+            "late_blank.csv capped at 5",
+            "blank_then_int.csv capped at 5",
+            "blank_then_int.csv capped at 10250",
+            "two_misfits_in_one_row.csv capped at 5",
+            "decimal_past_128_bits.csv capped at 5",
+            "decimal_past_128_bits.csv capped at 10250",
+            "widening.csv.gz capped at 5",
+            "tokens.csv capped at 5",
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn a_capped_parquet_read_skips_the_row_groups_past_the_cap() -> TestResult {
+    let dir = fixture_dir("limit_parquet")?;
+    let opts = InstantLoadOpts::default();
+    let col = |name: &str, ty: ScalarTy| ColSpec {
+        name: name.to_string(),
+        ty,
+        tags: TagSet::empty(),
+        bucketed: false,
+        agg_kind: AggKind::Raw,
+    };
+    let groups_of_1000 = |rows: i64| {
+        let table = TableVal {
+            cols: vec![col("id", ScalarTy::Int), col("contact", ScalarTy::Text)],
+            rows: (1..=rows)
+                .map(|i| TableRow {
+                    cells: vec![int(i), text(&format!("user{i}@example.com"))],
+                    group_meta: None,
+                })
+                .collect(),
+        };
+        write_parquet_bytes_with_options(
+            &table,
+            ParquetWriteOptions {
+                compression: ParquetCompression::Uncompressed,
+                row_group_rows: 1_000,
+            },
+        )
+    };
+
+    let three = groups_of_1000(3_000)?;
+    let five = groups_of_1000(5_000)?;
+    let footer_len: [u8; 4] = three[three.len() - 8..three.len() - 4]
+        .try_into()
+        .map_err(|_| "no footer length")?;
+    let fourth_group = three.len() - 8 - u32::from_le_bytes(footer_len) as usize;
+    assert_eq!(five[..fourth_group], three[..fourth_group]);
+    let mut damaged = five.clone();
+    damaged[fourth_group..fourth_group + 16].fill(0xFF);
+    fs::write(dir.join("five_groups.parquet"), &five).map_err(|e| e.to_string())?;
+    fs::write(dir.join("bad_fourth_group.parquet"), &damaged).map_err(|e| e.to_string())?;
+
+    let whole = load_instant_source("five_groups.parquet", &dir, &opts)?;
+    let whole_tv = whole.table.to_table_val();
+    assert_eq!(whole_tv.rows.len(), 5_000);
+    assert!(load_instant_source("bad_fourth_group.parquet", &dir, &opts).is_err());
+
+    for rows in [0, 10, 1_001, 2_500] {
+        let capped =
+            load_instant_source_capped("bad_fourth_group.parquet", &dir, &opts, &|_| Some(rows))?;
+        let first = TableVal {
+            cols: whole_tv.cols.clone(),
+            rows: whole_tv.rows.iter().take(rows).cloned().collect(),
+        };
+        same_load(
+            &format!("capped at {rows}"),
+            &(whole.inferred.clone(), first),
+            &capped,
+        )?;
+    }
+    assert!(whole_tv.cols[1].tags.contains("pii"));
+
+    let shown = limit_query(
+        &dir,
+        "bad_fourth_group.parquet",
+        "|> select(.contact, .id) |> limit(2)",
+        |_| {},
+    )?;
+    assert_eq!(shown, "contact,id\n[REDACTED:pii],1\n[REDACTED:pii],2\n");
+    assert!(
+        limit_query(
+            &dir,
+            "bad_fourth_group.parquet",
+            "|> where(.id > 0) |> limit(2)",
+            |_| {}
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

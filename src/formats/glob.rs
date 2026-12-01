@@ -11,7 +11,7 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::infer::{
-    InferFormat, InferredColumn, InferredSchema, InferredTy, classify_text_cell,
+    InferFormat, InferredColumn, InferredSchema, InferredTy, RowCap, classify_text_cell,
     default_schema_name_from_path, read_csv_columnar_untyped, read_csv_file_untyped,
     read_jsonl_file_untyped, read_jsonl_reader_untyped, sanitize_col_name,
 };
@@ -268,6 +268,15 @@ pub fn load_instant_source(
     base_dir: &Path,
     opts: &InstantLoadOpts,
 ) -> Result<LoadedSource, String> {
+    load_instant_source_capped(spec, base_dir, opts, &|_| None)
+}
+
+pub fn load_instant_source_capped(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+    row_cap: RowCap<'_>,
+) -> Result<LoadedSource, String> {
     if spec == "-" {
         let bytes = match &opts.stdin_bytes {
             Some(b) => b.clone(),
@@ -287,8 +296,8 @@ pub fn load_instant_source(
                 "Stdin",
                 "stdin",
             )?),
-            InferFormat::Tsv => read_csv_columnar_untyped(stdin, "Stdin", b'\t', "stdin")?,
-            InferFormat::Csv => read_csv_columnar_untyped(stdin, "Stdin", b',', "stdin")?,
+            InferFormat::Tsv => read_csv_columnar_untyped(stdin, "Stdin", b'\t', "stdin", row_cap)?,
+            InferFormat::Csv => read_csv_columnar_untyped(stdin, "Stdin", b',', "stdin", row_cap)?,
         };
         return Ok(LoadedSource {
             spec: spec.to_string(),
@@ -329,7 +338,7 @@ pub fn load_instant_source(
         append_hive_columns(&mut inferred, &mut rows, &extract_hive_partitions(&path));
         columnar((inferred, rows))
     } else {
-        load_single_file_columnar(&path, &schema_name, opts)?
+        load_single_file_columnar(&path, &schema_name, opts, row_cap)?
     };
     Ok(LoadedSource {
         spec: spec.to_string(),
@@ -406,6 +415,7 @@ fn load_single_file_columnar(
     path: &Path,
     schema_name: &str,
     opts: &InstantLoadOpts,
+    row_cap: RowCap<'_>,
 ) -> Result<(InferredSchema, VmTable), String> {
     match file_kind(path, opts.format) {
         FileKind::Delimited(delim) => read_csv_columnar_untyped(
@@ -413,8 +423,9 @@ fn load_single_file_columnar(
             schema_name,
             delim,
             &path.display().to_string(),
+            row_cap,
         ),
-        FileKind::Parquet => read_parquet_file_columnar_untyped(path, schema_name),
+        FileKind::Parquet => read_parquet_file_columnar_untyped(path, schema_name, row_cap),
         FileKind::Xlsx | FileKind::Jsonl => load_single_file(path, schema_name, opts).map(columnar),
     }
 }

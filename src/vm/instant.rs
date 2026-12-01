@@ -7,11 +7,11 @@ use crate::base::{Diagnostic, FileId, Severity, SourceMap, Span, render_diagnost
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::syntax::{BUILT_IN_TAGS, Policy, TableTy};
 use crate::db::schema_lock::SchemaLockFile;
-use crate::formats::glob::LoadedSource;
+use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source_capped};
 use crate::lower::{LoweredProgram, lower_program};
 use crate::oracle::value::Val;
 use crate::repl::render_table_ty_as_schema;
-use crate::runtime::{EvalProgramResult, RunConfig};
+use crate::runtime::{EvalProgramResult, ExecExpr, ExecPlan, RunConfig};
 use crate::syntax::parse_module;
 use crate::vm::trace::split_pipeline_stages;
 use crate::vm::{VmConfig, VmTable, eval_exec_entry_vm};
@@ -208,6 +208,51 @@ pub(crate) fn compile_instant(
             .map(|d| render_diagnostic(&spans.relocate(d), &sm))
             .collect::<Vec<_>>()
             .join("\n")
+    })
+}
+
+fn limit_row_cap(lowered: &LoweredProgram) -> Option<usize> {
+    let ExecExpr::Rel(root) = &lowered.exec.find_fun(INSTANT_ENTRY)?.body else {
+        return None;
+    };
+    let ExecPlan::Limit { input, n } = root.as_ref() else {
+        return None;
+    };
+    let mut plan = input.as_ref();
+    loop {
+        match plan {
+            ExecPlan::Select { input, .. }
+            | ExecPlan::Drop { input, .. }
+            | ExecPlan::Rename { input, .. } => plan = input,
+            ExecPlan::SourceExpr(source) if matches!(source.as_ref(), ExecExpr::Var(name) if name == "rows") =>
+            {
+                return n.to_usize();
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn load_rows_for(
+    pipeline: &str,
+    spec: &str,
+    opts: &InstantLoadOpts,
+    base_dir: &Path,
+    policy: Option<&Policy>,
+    schema_lock: Option<&SchemaLockFile>,
+) -> Result<LoadedSource, String> {
+    load_instant_source_capped(spec, base_dir, opts, &|sample| {
+        let rows = InstantSource {
+            name: "rows",
+            schema_name: &sample.name,
+            ty: sample.to_tagged_table_ty(),
+            table: Arc::new(VmTable::empty()),
+        };
+        let stage = 0..pipeline.len();
+        compile_instant(&[rows], pipeline, stage, base_dir, policy, schema_lock)
+            .ok()
+            .as_ref()
+            .and_then(limit_row_cap)
     })
 }
 

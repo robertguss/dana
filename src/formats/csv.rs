@@ -1220,6 +1220,7 @@ pub(crate) fn read_csv_positional_to_vm_table<R, F>(
     specs: &[ColSpec],
     delimiter: u8,
     batch_size: usize,
+    max_rows: usize,
     mut cell_slot: F,
 ) -> Result<Option<VmTable>, String>
 where
@@ -1240,21 +1241,24 @@ where
         .collect();
     let mut building = Some((col_bufs, Vec::new()));
     let mut cur_len = 0usize;
+    let mut rows = 0usize;
 
     let mut scratch_line = String::with_capacity(256);
     let mut scratch_ranges: Vec<(usize, usize)> = Vec::with_capacity(specs.len().max(8));
     let mut scratch_fallback: Option<CsvRecord> = None;
     let mut row_slots: Vec<CsvRowSlot> = Vec::with_capacity(specs.len());
 
-    while batch_reader
-        .next_record_fast(
-            &mut scratch_line,
-            &mut scratch_ranges,
-            &mut scratch_fallback,
-        )
-        .map_err(|e| e.to_string())?
-        .is_some()
+    while rows < max_rows
+        && batch_reader
+            .next_record_fast(
+                &mut scratch_line,
+                &mut scratch_ranges,
+                &mut scratch_fallback,
+            )
+            .map_err(|e| e.to_string())?
+            .is_some()
     {
+        rows += 1;
         let field = |idx: usize| {
             csv_field(&scratch_fallback, &scratch_line, &scratch_ranges, idx).unwrap_or("")
         };

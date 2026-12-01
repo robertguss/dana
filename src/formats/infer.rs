@@ -32,6 +32,8 @@ use crate::vm::ops::VmTable;
 const INSTANT_SAMPLE_ROWS: usize = 10_000;
 pub(crate) const TAG_SCAN_VALUES: usize = 2048;
 
+pub type RowCap<'a> = &'a dyn Fn(&InferredSchema) -> Option<usize>;
+
 /// Input data format for schema inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InferFormat {
@@ -911,32 +913,41 @@ fn read_csv_fitting<R: Read>(
     reader: R,
     inferred: &mut InferredSchema,
     delim: u8,
+    max_rows: usize,
 ) -> Result<Option<VmTable>, String> {
     let specs = inferred.to_tagged_table_ty().cols;
     let cols = &mut inferred.cols;
-    read_csv_positional_to_vm_table(reader, &specs, delim, CSV_BATCH_SIZE, |ci, raw| {
-        let col = &mut cols[ci];
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            let fits = col.nullable;
-            col.nullable = true;
-            return fits.then_some(CsvRowSlot::Null);
-        }
-        let slot = fitting_slot(col.ty, trimmed, ci);
-        if slot.is_none()
-            && let Some(seen) = classify_text_cell(trimmed)
-        {
-            col.ty = col.ty.join(seen);
-        }
-        slot
-    })
+    read_csv_positional_to_vm_table(
+        reader,
+        &specs,
+        delim,
+        CSV_BATCH_SIZE,
+        max_rows,
+        |ci, raw| {
+            let col = &mut cols[ci];
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                let fits = col.nullable;
+                col.nullable = true;
+                return fits.then_some(CsvRowSlot::Null);
+            }
+            let slot = fitting_slot(col.ty, trimmed, ci);
+            if slot.is_none()
+                && let Some(seen) = classify_text_cell(trimmed)
+            {
+                col.ty = col.ty.join(seen);
+            }
+            slot
+        },
+    )
 }
 
-pub(crate) fn read_csv_columnar_untyped<R: Read>(
+pub fn read_csv_columnar_untyped<R: Read>(
     open: impl Fn() -> Result<R, String>,
     schema_name: &str,
     delim: u8,
     source_label: &str,
+    row_cap: RowCap<'_>,
 ) -> Result<(InferredSchema, VmTable), String> {
     let sample = infer_csv_sample(
         open()?,
@@ -948,8 +959,9 @@ pub(crate) fn read_csv_columnar_untyped<R: Read>(
     let Some(mut inferred) = sample else {
         return Err(format!("cannot read empty CSV file `{source_label}`"));
     };
+    let max_rows = row_cap(&inferred).unwrap_or(usize::MAX);
     for _ in 0..2 {
-        if let Some(table) = read_csv_fitting(open()?, &mut inferred, delim)? {
+        if let Some(table) = read_csv_fitting(open()?, &mut inferred, delim, max_rows)? {
             return Ok((inferred, table));
         }
     }

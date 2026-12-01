@@ -26,7 +26,9 @@ use crate::plan::explain_exec_plan_with_pushdown_scoped;
 use crate::repl::{format_lty_human, format_repl_value};
 use crate::runtime::{EvalProgramResult, RunConfig, RunResult};
 use crate::stats::profile::{format_scalar_ty_name, profile_table, render_profile_terminal};
-use crate::vm::instant::{INSTANT_ENTRY, InstantSource, compile_instant, eval_instant};
+use crate::vm::instant::{
+    INSTANT_ENTRY, InstantSource, compile_instant, eval_instant, load_rows_for,
+};
 use crate::vm::{VmConfig, run_exec_program_vm};
 
 const MAX_PAGE_LIMIT: usize = 100;
@@ -447,7 +449,14 @@ impl McpServer {
             .unwrap_or(DEFAULT_PAGE_LIMIT)
             .clamp(1, MAX_PAGE_LIMIT);
 
-        let loaded = self.load_confined(spec)?;
+        let loaded = load_rows_for(
+            pipeline,
+            &self.resolve_confined_source(spec)?,
+            &InstantLoadOpts::default(),
+            &self.cfg.work_dir,
+            self.cfg.policy.as_ref(),
+            self.cfg.schema_lock.as_ref(),
+        )?;
         let (val, ret_lty, layouts) = self.eval_checked_pipeline(&loaded, pipeline)?;
 
         // IRON-CLAD PRIVACY FIREWALL: block implicit filter/order/group side channels.

@@ -20,7 +20,7 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::ffi::{GzipReader, GzipWriter, ZstdReader, zstd_compress_block, zstd_decompress_block};
 use crate::formats::constraint::FastColConstraint;
 use crate::formats::infer::{
-    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, TAG_SCAN_VALUES,
+    InferredColumn, InferredColumnTracker, InferredSchema, InferredTy, RowCap, TAG_SCAN_VALUES,
     sanitize_col_name,
 };
 use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, unwrap_numeric_float};
@@ -2647,28 +2647,38 @@ fn read_parquet_bytes_untyped(
 pub(crate) fn read_parquet_file_columnar_untyped(
     path: &Path,
     schema_name: &str,
+    row_cap: RowCap<'_>,
 ) -> Result<(InferredSchema, VmTable), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let fm = read_parquet_footer(&bytes)?;
-    let (mut inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
-    let mut table =
-        read_parquet_bytes_to_vm_table(&bytes, &raw_schema, BATCH_SIZE, &[], |_, _| true)?;
-    let mut trackers: Vec<InferredColumnTracker> = inferred_cols
+    let (inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
+    let mut inferred = InferredSchema {
+        name: schema_name.to_string(),
+        rows_sampled: 0,
+        cols: inferred_cols,
+    };
+    let cap = row_cap(&inferred);
+    let mut table = read_parquet_row_groups(
+        &bytes,
+        &raw_schema,
+        BATCH_SIZE,
+        &[],
+        |_, _| true,
+        cap.map_or(usize::MAX, |n| n.max(TAG_SCAN_VALUES)),
+    )?;
+    let mut trackers: Vec<InferredColumnTracker> = inferred
+        .cols
         .iter()
         .map(|c| InferredColumnTracker::new(&c.name, TAG_SCAN_VALUES))
         .collect();
     let scanned = table.collect_rows_limited(TAG_SCAN_VALUES);
     for cells in &scanned {
-        observe_parquet_row(&mut inferred_cols, &mut trackers, cells);
+        observe_parquet_row(&mut inferred.cols, &mut trackers, cells);
     }
-    for (tracker, col) in trackers.into_iter().zip(inferred_cols.iter_mut()) {
+    for (tracker, col) in trackers.into_iter().zip(inferred.cols.iter_mut()) {
         tracker.finish(col, scanned.len());
     }
-    let inferred = InferredSchema {
-        name: schema_name.to_string(),
-        rows_sampled: scanned.len(),
-        cols: inferred_cols,
-    };
+    inferred.rows_sampled = scanned.len();
     for (ci, inf_col) in inferred.cols.iter().enumerate() {
         let spec = &mut table.cols[ci];
         spec.name.clone_from(&inf_col.name);
@@ -2676,6 +2686,11 @@ pub(crate) fn read_parquet_file_columnar_untyped(
         for batch in &mut table.batches {
             batch.cols[ci].spec.clone_from(spec);
         }
+    }
+    if let Some(n) = cap
+        && table.total_rows() > n
+    {
+        table = table.slice_first(n);
     }
     Ok((inferred, table))
 }
@@ -4079,7 +4094,28 @@ pub fn read_parquet_bytes_to_vm_table<F>(
     schema: &TableTy,
     batch_size: usize,
     fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_row_groups(
+        bytes,
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        usize::MAX,
+    )
+}
+
+fn read_parquet_row_groups<F>(
+    bytes: &[u8],
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
     mut fallback_constraint: F,
+    max_rows: usize,
 ) -> Result<VmTable, String>
 where
     F: FnMut(usize, &Val) -> bool,
@@ -4132,10 +4168,14 @@ where
     let total_rows = usize::try_from(fm.num_rows)
         .map_err(|_| "Parquet file has negative num_rows".to_string())?;
     let chunk_size = batch_size.clamp(1, usize::from(u16::MAX));
-    let mut all_batches: Vec<Batch> = Vec::with_capacity(total_rows.div_ceil(chunk_size));
+    let mut all_batches: Vec<Batch> =
+        Vec::with_capacity(total_rows.min(max_rows).div_ceil(chunk_size));
     let mut global_row_offset = 0usize;
 
     for rg in &fm.row_groups {
+        if global_row_offset >= max_rows {
+            break;
+        }
         let rg_rows = usize::try_from(rg.num_rows)
             .map_err(|_| "Parquet row group has negative num_rows".to_string())?;
         if rg_rows == 0 {

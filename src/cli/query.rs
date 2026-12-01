@@ -25,7 +25,7 @@ use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, format_module, lex, parse_module};
-use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
+use crate::vm::instant::{InstantSource, compile_instant, eval_instant, load_rows_for};
 
 const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
@@ -375,7 +375,18 @@ pub fn execute_query(
         );
     }
 
-    let loaded = load_instant_source(&req.source_spec, base_dir, &req.load_opts)?;
+    let loaded = if req.graduate_path.is_none() && req.with_sources.is_empty() {
+        load_rows_for(
+            &req.pipeline,
+            &req.source_spec,
+            &req.load_opts,
+            base_dir,
+            policy,
+            None,
+        )?
+    } else {
+        load_instant_source(&req.source_spec, base_dir, &req.load_opts)?
+    };
     let with_loaded = req
         .with_sources
         .iter()

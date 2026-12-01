@@ -1290,6 +1290,16 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   it: the first example runs as `(rows |> where(.amount > 100)).count()`. This holds for the
   last stage of an instant query only. In a module, and in any earlier stage, these stay
   methods (`tbl.count()`).
+- **A query that only takes the first rows skips the rest of the source.** When the whole
+  pipeline is `limit(n)`, with nothing before it but `select`, `drop` or `rename`, `dana q`
+  loads only the first `n` rows of a CSV, TSV or Parquet file, or of CSV or TSV text on stdin.
+  The column types of a CSV or TSV source then come from its first 10,000 rows, or from its
+  first `n` rows when `n` is larger, and not from the whole source. The cell values are the
+  same either way. A column whose type changes later in the file keeps the earlier type, on
+  screen and in an `--out` file: a column of integers that holds `1.5` at row 50,000 is `Int`
+  and prints `1` under `|> limit(10)`, and is `Decimal` and prints `1.0` under
+  `|> where(.n > 0) |> limit(10)`. Tags are the same in both cases. Every other pipeline loads
+  the whole source, and so does a query with `--with` or `--graduate`.
 - **`--with NAME=SOURCE` binds another source** as the table `NAME`, so one command can join two
   files. The flag can repeat. The text is split at the first `=`, so a source path may hold
   `=` (`--with west=sales/region=West/a.csv`). `NAME` is a lowercase identifier that is not
