@@ -618,3 +618,153 @@ fn kernel_cell_redacts_tagged_fields_of_a_row_value() -> TestResult {
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const ORDERS_PREVIEW: &str = "\
+| order_id | customer_id | amount |
+| -------- | ----------- | ------ |
+| 1        | 10          | 5      |
+| 2        | 11          | 7      |
+| 3        | 10          | 9      |
+(3 rows, 3 cols)
+";
+
+fn first_touch_run(
+    dir: &Path,
+    args: &[&str],
+    stdin: Stdio,
+) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_dana"))
+        .current_dir(dir)
+        .args(args)
+        .stdin(stdin)
+        .output()?;
+    Ok((
+        out.status.code(),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
+#[test]
+fn q_with_only_a_source_argument_previews_it() -> TestResult {
+    let dir = two_source_dir("q_preview")?;
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["q", "orders.csv"], Stdio::null())?;
+    assert_eq!(
+        (code, stdout.as_str()),
+        (Some(0), ORDERS_PREVIEW),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["q", "archive/*.csv"], Stdio::null())?;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("| 2        | dhl     |"), "{stdout}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn q_with_only_a_pipeline_still_reads_stdin() -> TestResult {
+    let dir = two_source_dir("q_stdin")?;
+    for (pipeline, row) in [
+        ("|> limit(1)", "| 1        | 10          | 5      |"),
+        (
+            "derive(d: .amount * 2) |> limit(1)",
+            "| 1        | 10          | 5      | 10 |",
+        ),
+    ] {
+        let orders = fs::File::open(dir.join("orders.csv"))?;
+        let (code, stdout, stderr) = first_touch_run(&dir, &["q", pipeline], orders.into())?;
+        assert_eq!(code, Some(0), "{pipeline}: {stderr}");
+        assert!(stdout.contains(row), "{pipeline}: {stdout}");
+        assert!(stdout.contains("(1 rows, "), "{pipeline}: {stdout}");
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn q_arguments_map_to_a_source_a_stdin_pipeline_or_usage() -> TestResult {
+    let dir = two_source_dir("q_map")?;
+    let map = |positionals: &[&str], stdin_is_tty: bool| {
+        let positionals: Vec<String> = positionals.iter().map(ToString::to_string).collect();
+        dana::cli::query::map_query_args(None, &positionals, &dir, stdin_is_tty)
+    };
+    let pair = |source: &str, pipeline: &str| Some((source.to_string(), pipeline.to_string()));
+
+    assert_eq!(map(&["|> limit(1)"], true), None);
+    assert_eq!(map(&[], true), None);
+    assert_eq!(map(&["|> limit(1)"], false), pair("-", "|> limit(1)"));
+    assert_eq!(map(&[""], false), pair("-", ""));
+    assert_eq!(map(&["empty?"], false), pair("-", "empty?"));
+    for source in ["orders.csv", "archive/*.csv", "shop.db::orders"] {
+        assert_eq!(map(&[source], true), pair(source, ""), "{source}");
+    }
+    assert_eq!(
+        map(&["orders.csv", "|> limit(1)"], true),
+        pair("orders.csv", "|> limit(1)")
+    );
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_bare_source_argument_opens_peek_with_its_redaction_and_policy_check() -> TestResult {
+    let dir = two_source_dir("bare_peek")?;
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["customers.csv"], Stdio::null())?;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.starts_with("dana peek | customers.csv | 2 rows x 3 cols | tags:[pii]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("| 10          | gold   | [REDACTED:pii] |"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("example.com"), "{stdout}");
+    let peek = first_touch_run(&dir, &["peek", "customers.csv"], Stdio::null())?;
+    assert_eq!(peek, (Some(0), stdout, String::new()));
+
+    fs::write(
+        dir.join("dana.policy"),
+        "version 1\nforbid repl_show_sensitive\n",
+    )?;
+    let (code, stdout, stderr) = first_touch_run(
+        &dir,
+        &["customers.csv", "--show-sensitive", "pii"],
+        Stdio::null(),
+    )?;
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(stderr.contains("forbids `--show-sensitive`"), "{stderr}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_command_word_wins_over_a_file_of_the_same_name() -> TestResult {
+    let dir = two_source_dir("cmd_word")?;
+    fs::write(dir.join("check"), SHIPMENTS)?;
+    fs::write(dir.join("q"), SHIPMENTS)?;
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["check"], Stdio::null())?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.starts_with("dana check: "), "{stderr}");
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["q"], Stdio::null())?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.starts_with("usage: dana q "), "{stderr}");
+
+    let (code, stdout, stderr) = first_touch_run(&dir, &["chekc"], Stdio::null())?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(
+        stderr.starts_with("dana: unknown command `chekc`\n\ndana — "),
+        "{stderr}"
+    );
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

@@ -93,7 +93,7 @@ COMMANDS:
       Start a safe read-only, privacy-redacted interactive REPL (or run a one-liner via `--eval`).
   peek <SOURCE> [--policy FILE] [--show-sensitive TAGS] [--sheet NAME] [--hive|--no-hive] [--union-by-name] [--eject-out FILE.dana]
       Launch the zero-boilerplate interactive TUI data explorer with auto-PII masking and `e` Eject Button.
-  q [--from SOURCE] [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\"
+  q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]
       Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
   diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
@@ -170,6 +170,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         "vendor" => cmd_vendor(rest),
         "infer-schema" => cmd_infer_schema(rest),
         "fake" => cmd_fake(rest),
+        other if std::env::current_dir().is_ok_and(|cwd| query::is_source_arg(other, &cwd)) => {
+            peek::cmd_peek(args)
+        }
         other => {
             eprintln!("dana: unknown command `{other}`\n\n{USAGE}");
             2

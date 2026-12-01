@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 
 use crate::base::FileId;
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
+use crate::ffi::tty::is_stdin_tty;
 use crate::formats::csv::format_csv_table;
-use crate::formats::glob::{InstantLoadOpts, LoadedSource, SourceKind, load_instant_source};
+use crate::formats::glob::{
+    InstantLoadOpts, LoadedSource, SourceKind, expand_glob, has_glob_meta, load_instant_source,
+    split_db_table_spec,
+};
 use crate::formats::infer::{InferFormat, default_schema_name_from_path};
 use crate::formats::json::{
     JsonValue, format_json_array_table, format_jsonl_table, to_json_compact,
@@ -22,6 +26,8 @@ use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, format_module, lex, parse_module};
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
+
+const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryOutputFormat {
@@ -212,9 +218,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                 "--no-hive" => load_opts.hive_partitioning = Some(false),
                 "--union-by-name" => load_opts.union_by_name = true,
                 "--help" | "-h" => {
-                    println!(
-                        "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\""
-                    );
+                    println!("{QUERY_USAGE}");
                     return 0;
                 }
                 flag if flag.starts_with('-') && flag != "-" => {
@@ -227,17 +231,12 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (source_spec, pipeline) = match (from_spec, positionals.as_slice()) {
-        (Some(src), []) => (src, String::new()),
-        (Some(src), [pipe]) => (src, pipe.clone()),
-        (None, [pipe]) => ("-".to_string(), pipe.clone()),
-        (None, [src, pipe]) => (src.clone(), pipe.clone()),
-        _ => {
-            eprintln!(
-                "dana q: expected `[SOURCE] \"<pipeline>\"` or `--from SOURCE \"<pipeline>\"`"
-            );
-            return 2;
-        }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some((source_spec, pipeline)) =
+        map_query_args(from_spec, &positionals, &cwd, is_stdin_tty())
+    else {
+        eprintln!("{QUERY_USAGE}");
+        return 2;
     };
 
     let with_sources: Vec<(String, String)> =
@@ -255,7 +254,6 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         }
     }
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let policy = match super::load_policy_for_dir(&cwd, policy_path.as_deref()) {
         Ok(p) => p,
         Err(d) => {
@@ -299,6 +297,33 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
             eprintln!("dana q: {e}");
             1
         }
+    }
+}
+
+#[must_use]
+pub fn map_query_args(
+    from_spec: Option<String>,
+    positionals: &[String],
+    cwd: &Path,
+    stdin_is_tty: bool,
+) -> Option<(String, String)> {
+    match (from_spec, positionals) {
+        (Some(src), []) => Some((src, String::new())),
+        (Some(src), [pipe]) => Some((src, pipe.clone())),
+        (None, [src]) if is_source_arg(src, cwd) => Some((src.clone(), String::new())),
+        (None, [pipe]) if !stdin_is_tty => Some(("-".to_string(), pipe.clone())),
+        (None, [src, pipe]) => Some((src.clone(), pipe.clone())),
+        _ => None,
+    }
+}
+
+pub(super) fn is_source_arg(arg: &str, cwd: &Path) -> bool {
+    if split_db_table_spec(arg).is_some() {
+        true
+    } else if has_glob_meta(arg) {
+        !arg.contains(['(', '|']) && expand_glob(arg, cwd).is_ok()
+    } else {
+        !arg.is_empty() && cwd.join(arg).exists()
     }
 }
 

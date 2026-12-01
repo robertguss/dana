@@ -1272,11 +1272,19 @@ the tags on the columns.
 the table as `rows`, and runs the pipeline on it.
 
 ```sh
-dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] "<pipeline>"
+dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
+dana q orders.csv
 dana q orders.csv "|> where(.amount > 100) |> count()"
 dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers, on: .customer_id) |> limit(3)"
 ```
 
+- **One argument is enough.** `dana q orders.csv` previews the file. A lone argument is the
+  source, with an empty pipeline, when it is an existing path, a `path::table` spec, or a glob
+  that matches a file. Any other lone argument is the pipeline and the source is stdin
+  (`cat orders.csv | dana q "|> limit(5)"`); text that holds `(` or `|` is never read as a glob.
+  With no source and a terminal on stdin, `dana q` prints its usage line and exits 2 and does not
+  wait for input. `dana orders.csv`, with no command word, runs `dana peek orders.csv`; a command
+  word always wins over a file of the same name.
 - **A table method can end the pipeline.** When the last `|>` stage is `count()`, `sum(.c)`,
   `mean(.c)`, `stddev(.c)`, `profile()` or `empty?`, `dana q` calls it on the pipeline before
   it: the first example runs as `(rows |> where(.amount > 100)).count()`. This holds for the
