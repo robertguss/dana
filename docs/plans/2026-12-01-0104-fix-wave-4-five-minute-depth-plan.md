@@ -12,13 +12,14 @@ execution: code
 ## Goal Capsule
 
 - **Objective:** A person or agent who points Dana at a real file gets correct, fast answers in the first five minutes. The commands they try first finish on a 1 GB CSV, a small program with tagged columns runs, a mistake produces an error that points at their own text, and no command returns a wrong answer with exit code 0.
-- **Means:** Fix the fifteen filed defects (#2–#12, #14–#17). Two root causes cover most of them: move instant mode onto the columnar readers (KTD6–KTD11), and make the surface checker and the Core verifier agree or say plainly that they do not (KTD1–KTD5). The rest are separate fixes: output formatting and first-touch arguments (KTD12, KTD13), graduated scripts (KTD14), the twin (KTD15–KTD17, KTD19) and the exit code of `main` (KTD18).
+- **Means:** Fix the sixteen filed defects (#2–#12, #14–#18). Two root causes cover most of them: move instant mode onto the columnar readers (KTD6–KTD11), and make the surface checker and the Core verifier agree or say plainly that they do not (KTD1–KTD5). The rest are separate fixes: output formatting and first-touch arguments (KTD12, KTD13), graduated scripts (KTD14), the twin (KTD15–KTD17, KTD19) and the exit code of `main` (KTD18).
 - **Authority:** `AGENTS.md` non-negotiable rules, then `docs/CHARTER.md`, `docs/reference/README.md`, `docs/design/privacy.md`, `docs/design/core-ir.md`, then this plan. Issue bodies are the source for repro cases.
 - **Stop and report when:**
   - a fix needs a change under `formal/` or to a Lean theorem statement;
   - a fix needs an external crate, or `unsafe` outside `src/ffi/`;
   - the columnar loader cannot match the v0.7.3 loader on a class of files (R10), or a privacy probe that must fail starts passing;
   - a Success Criteria threshold is missed after the planned work. Report the measured numbers; do not loosen the threshold.
+  - the first full gate run on the 1 GB file is in. Report the wall times of `peek`, `diff`, `trace` and `twin`, and wait for Robert to set their bounds (KD4).
 - **Execution profile:** one pull request from a new branch off `main`, one commit per unit, 22 units in dependency order. Each commit leaves `make oracle` green.
 - **Who finishes:** the implementing agent builds and verifies every unit and opens the pull request. Robert reviews and merges. The `v1.0` hold is unchanged.
 
@@ -32,7 +33,7 @@ Wave 4 adds no headline feature. It fixes the defects a new user hits in the fir
 
 ### Problem Frame
 
-Dogfooding v0.7.3 on 2026-12-01 produced eleven filed defects (`docs/design/goat-gap-audit.md`, Part 1). Planning research found four more (#14–#17). Most of them come from two root causes.
+Dogfooding v0.7.3 on 2026-12-01 produced eleven filed defects (`docs/design/goat-gap-audit.md`, Part 1). Planning research found five more (#14–#18). Most of them come from two root causes.
 
 **Instant mode does not use the engine.** `load_instant_source` in `src/formats/glob.rs` infers types from every row, keeps every cell as a `String`, parses every cell again into a boxed `Val`, and `dana q` then copies the table three more times before the VM converts it to columns. On a 95 MB, 3,000,000-row CSV (8 cores, 31 GB):
 
@@ -55,8 +56,11 @@ Three defects return a wrong result with no error: the mismatched comparison (#5
 
 ### Key Decisions
 
-- KD1. **Fix first, features second.** (session-settled: user-approved — chosen over starting grain types and receipts for numbers first: first-use defects would undercut any headline feature.) Governs R1–R26.
+- KD1. **Fix first, features second.** (session-settled: user-approved — chosen over starting grain types and receipts for numbers first: first-use defects would undercut any headline feature.) Governs R1–R27.
 - KD2. **The wave exits on a fresh-user script against a 1 GB CSV.** (session-settled: user-approved — chosen over closing issues on unit tests alone: the defects were found by using the tool, so the gate uses the tool the same way.) Governs R26.
+- KD3. **The outcome of a file read is public.** (session-settled: user-approved — chosen over tagging the outcome of a read, in Wave 4 or after it: for a file source the author of a constraint also writes the tag, and the stricter rule would tag the row count of most tagged tables.) A bad-row count and a failed read can depend on tagged cells, and `docs/design/privacy.md` says so. Database reads do not apply constraints. Governs R3.
+- KD4. **`q` is gated at 1.5 times the typed path now; `peek`, `diff`, `trace` and `twin` get wall-time bounds after the first measured 1 GB run.** (session-settled: user-approved — chosen over 1.5 times for all five commands now, and over a memory bound alone: those four commands have no typed equivalent, so a bound set before measuring would be a guess.) Governs R26.
+- KD5. **The five defects found during planning (#14–#18) are in Wave 4.** (session-settled: user-approved — chosen over the agreed scope of #2–#12 alone, and over leaving #18 for later: each is a first-use failure in a command the gate script runs.) Two filed cases stay deferred: the header alias in #16 and item 3 of #17. Governs R18, R20, R22, R24, R27.
 
 ### Requirements
 
@@ -64,7 +68,7 @@ Three defects return a wrong result with no error: the mismatched comparison (#5
 
 - R1. `dana check`, `dana explain`, `dana run --json` and attestation receipts state whether a program is inside the Lean-verified Core subset, and name the first construct that puts it outside.
 - R2. A program that reads a schema with tagged columns through `try` or `case` and writes only untagged output compiles and runs on the VM and the oracle (#3).
-- R3. A flow through a tagged discriminant stays rejected: branching on a value whose own label is tagged, or on a count, emptiness test or lookup derived from tagged rows, cannot reach an unauthorised sink.
+- R3. A flow through a tagged discriminant stays rejected: branching on a value whose own label is tagged, or on a count, emptiness test or lookup derived from tagged rows, cannot reach an unauthorised sink. The outcome of a file read is outside this rule (KD3).
 - R4. Comparison, equality and boolean operators reject mismatched operand types at check time, with a span and a hint that names the correct literal form (#5).
 - R5. A grouped table is valid as a function result, and `dana trace` reports the same rows per stage as `dana q` on `group_by |> summarize` (#4).
 - R6. An internal Core IR error (`E0301`) names the function, points at its source span, and says it is a compiler defect.
@@ -95,10 +99,11 @@ Three defects return a wrong result with no error: the mismatched comparison (#5
 - R22. An untagged text column whose values are all rarer than `min_group_size` keeps its format instead of collapsing to one placeholder, and a unique column stays unique at any row count (#6, #17).
 - R23. A child column that a foreign key determines, and that mirrors a parent column, carries the parent's synthetic value (#6).
 - R24. The twin releases no value derived from a tagged column, releases a text format only when at least `min_group_size` rows share it, and sets its manifest claim about sensitive records from a check that runs during synthesis (#17).
+- R27. `dana twin` with no `--format` and an output path that ends in `.csv` or `.parquet` writes that one file for a single-table twin, and refuses with a hint when the twin has several tables (#18).
 
 **Wave gate**
 
-- R25. Each of #2–#12 and #14–#17 closes with a regression test that reproduces the filed case. Two filed cases are deferred and move to follow-up issues before their parent closes: the typed read of a header such as `Order ID` (#16), and unique integer measures becoming `1..N` (#17 item 3).
+- R25. Each of #2–#12 and #14–#18 closes with a regression test that reproduces the filed case. Two filed cases are deferred and move to follow-up issues before their parent closes: the typed read of a header such as `Order ID` (#16), and unique integer measures becoming `1..N` (#17 item 3).
 - R26. A fresh-user script runs the instant commands on a generated 1 GB CSV and meets the Success Criteria.
 
 ### Success Criteria
@@ -107,11 +112,11 @@ Measured by the gate script (U21) on the reference machine, with the release bin
 
 - SC1. `dana q FILE "|> group_by(.k) |> summarize(n: count())"` on the 1 GB CSV uses at most 1.5 times the wall time and 1.5 times the peak memory of the same pipeline in a typed module.
 - SC2. `dana q FILE "|> limit(10)"` on the 1 GB CSV exits early: its wall time does not grow with file size.
-- SC3. `dana peek`, `dana diff`, `dana trace` and `dana twin` complete on the 1 GB CSV.
+- SC3. `dana peek`, `dana diff`, `dana trace` and `dana twin` complete on the 1 GB CSV, each with peak memory at most three times that of a typed read of the same file. The gate records their wall times. A wall-time bound for each is set after the first measured run and then enforced by the gate (KD4).
 - SC4. No command in the script reports `E0301`.
 - SC5. `dana check` states the verification tier for each program in the script.
 
-The numeric bounds for SC2 and SC3 are planning assumptions; see Assumptions.
+The numeric bound for SC2 is a planning assumption; see Assumptions.
 
 ### Acceptance Examples
 
@@ -173,7 +178,8 @@ Verified directly on 2026-12-01 with `target/release/dana` (v0.7.3):
 - `dana twin` on a 200,000-row, five-column CSV peaks at 369 MB at its default row count and 187 MB with `--rows 1000`, about 0.9 KB for each generated row.
 - `derive(h: .a / 2)` gives 2 for `a` = 5 on an `Int` column and 2.5 on a `Decimal` column.
 - `|> filter(.a > 5)` reports `unknown table pipeline verb` with no hint.
-- A schema with `email: Text [pii] where . != "alice@x.com"` lets a program print whether the bad-row table is empty, or whether a read with `on_bad_rows: :error` failed, on both engines (see Deferred / Open Questions).
+- A schema with `email: Text [pii] where . != "alice@x.com"` lets a program print whether the bad-row table is empty, or whether a read with `on_bad_rows: :error` failed, on both engines. The same schema on a SQLite read returns every row, because database reads do not apply constraints (KD3).
+- `dana twin t200k.csv -o tw.csv` writes a file that starts with `SQLite format 3`, and `dana q tw.csv` then fails with `invalid UTF-8 in CSV line 1` (#18).
 
 From code reading and experiments by research agents, not re-run here:
 
@@ -271,9 +277,7 @@ flowchart TB
 
 These are planning bets that the requester has not confirmed.
 
-- The four defects found during planning (#14–#17) are in Wave 4, except the header alias in #16 and item 3 of #17.
 - SC2's bound: the 1 GB run takes at most twice as long as the same command on a 10 MB file with the same columns.
-- SC3's bound: each of `peek`, `diff`, `trace` and `twin` completes with peak memory at most three times that of a typed read of the same input. Wall time is recorded with no threshold, because no typed equivalent exists to compare against.
 - `dana peek` loads the whole file through the columnar reader, with no row cap.
 - A `limit`-headed instant query takes column types from the first 10,000 rows.
 - Trailing table methods are an instant-mode convenience. Modules keep method syntax, and graduated scripts emit it.
@@ -298,7 +302,7 @@ These are planning bets that the requester has not confirmed.
 | The columnar reader accepts a cell the v0.7.3 loader types differently, and a value changes silently (AE4). | KTD8 misfit rule and the parity corpus in U7. |
 | Tighter operand checks reject programs that compiled before. | U3 runs the 13 examples, the learnability reference solutions and the reference snippets. A program this rejects was returning wrong rows. |
 | Marking group keys changes `TableTy` equality somewhere else. | `make test-diff` and `tests/examples_e2e.rs` in U4. |
-| KTD1 leaves tagged-CSV programs guarded by the surface checker alone, as all 13 examples already are. The surface rule treats the outcome of a read as public (see Deferred / Open Questions). | Probes in `tests/hardening_soak_privacy.rs` (U2); the tier is visible (R1); Core v0.2 is listed as follow-up. |
+| KTD1 leaves tagged-CSV programs guarded by the surface checker alone, as all 13 examples already are. The surface rule treats the outcome of a file read as public (KD3). | Probes in `tests/hardening_soak_privacy.rs` (U2); the tier is visible (R1); Core v0.2 is listed as follow-up. |
 | Twin profiling on 1 GB exceeds the assumed memory bound, because the correlation step keeps one number per row for each numeric column. | The gate reports the figure. If it misses, estimate the correlation from a fixed-size row sample above a row threshold, which leaves small fixtures unchanged. |
 | A real file with one late odd cell takes two passes, so it loads about twice as slowly as the clean gate file. | The gate also times a file with one widening cell and reports it (U21). |
 | A 1 GB CSV on stdin is held twice, as raw bytes and as columns, so that it can be read again. | No Success Criterion covers stdin. Spooling to a private temporary file is the upgrade if it matters. |
@@ -375,7 +379,7 @@ U22 was added after review and keeps its number; it runs between U18 and U19.
 - **Approach:**
   1. At `try` and `case`, the checker records when the scrutinee's payload tags are not a subset of its own label.
   2. `lower_program` applies KTD1: on a flow rejection raised in a function that holds such a record, it returns the program as `surface-checked` with the reason. Any other rejection stays `E0301`.
-  3. The two design documents state both rules and name the gap, with the Core v0.2 follow-up. They do not call the Core rule wrong: it also covers the outcome of a read, which the surface rule treats as public (see Deferred / Open Questions).
+  3. The two design documents state both rules and name the gap, with the Core v0.2 follow-up. They do not call the Core rule wrong: it also covers the outcome of a read. `docs/design/privacy.md` states under its trust boundary that the outcome of a file read is public: a bad-row count and a failed read can depend on tagged cells, and a constraint is a predicate the author chooses (KD3).
 - **Patterns to follow:** `compile_source` then both runners in `tests/v073_dx.rs`; `assert_compile_rejected` in `tests/hardening_soak_privacy.rs`.
 - **Test scenarios:**
   - Covers AE1. The #3 repro compiles, lowers and runs on both engines with equal output, and reports `surface-checked` with the branch reason.
@@ -715,8 +719,8 @@ U22 was added after review and keeps its number; it runs between U18 and U19.
 
 ### U22. Twin synthesis in bounded memory
 
-- **Goal:** `dana twin` on a large source finishes at its default row count.
-- **Requirements:** R26 (SC3).
+- **Goal:** `dana twin` on a large source finishes at its default row count, and writes the kind of file its output path names.
+- **Requirements:** R26 (SC3), R27.
 - **Dependencies:** U18.
 - **Files:** `src/formats/twin.rs` (`synthesize_twin`, `synthesize_single_table`, `write_twin_sqlite`, `render_table_csv_bytes`, `build_twin_manifest_json`, `TwinArtifactResult`), `src/cli/twin.rs`, `tests/wave2_twin.rs`, `tests/wave4_twin.rs`.
 - **Approach:** Apply KTD19.
@@ -724,6 +728,7 @@ U22 was added after review and keeps its number; it runs between U18 and U19.
   2. A CSV twin writes each chunk to a buffered file and feeds the same bytes to a running SHA-256. A SQLite twin inserts each chunk inside its one transaction, and the finished file is hashed in fixed-size reads. A Parquet twin appends each chunk to column builders and writes once through the columnar writer.
   3. Parent pools keep only the columns a foreign key references. Today every column of every table is copied.
   4. The manifest and `TwinArtifactResult` take table names and row counts. Tests that read generated rows read the artifact back.
+  5. With no `--format`, an output path that ends in `.csv` or `.parquet` picks that format and writes that one file for a single-table twin. For several tables it is refused, with a hint that names `--format` and a directory. Any other path writes SQLite as today (R27).
 - **Execution note:** Record the twin bytes of the existing fixtures under a fixed seed before changing the loop.
 - **Patterns to follow:** the `Sha256` hasher in `src/formats/`; `write_parquet_vm_table_bytes` in `src/formats/parquet.rs`.
 - **Test scenarios:**
@@ -731,7 +736,10 @@ U22 was added after review and keeps its number; it runs between U18 and U19.
   - A 5,000-row twin, which spans three chunks, has the requested row count, and every child key exists in its parent.
   - The artifact hash in the manifest equals the SHA-256 of the written file, for each format.
   - The existing twin assertions pass against the artifact read back.
-- **Verification:** `dana twin` on the 200,000-row file used for the 369 MB measurement peaks within 10% of the same command with `--rows 1000`. Record both numbers in the pull request.
+  - `dana twin orders.csv -o twin.csv` writes a CSV file that `dana q twin.csv` reads with the source's column names.
+  - The same output path for a two-table source is refused, names `--format`, exits non-zero and writes nothing.
+  - `--format csv -o dir` still writes one file for each table into the directory.
+- **Verification:** The #18 repro reads back, and `dana twin` on the 200,000-row file used for the 369 MB measurement peaks within 10% of the same command with `--rows 1000`. Record both numbers in the pull request.
 
 ### U19. Text format marginal and the twin privacy contract
 
@@ -784,8 +792,9 @@ U22 was added after review and keeps its number; it runs between U18 and U19.
 - **Files:** `Makefile` (`test-wave4`, `gate-wave4`, and `test-wave4` added to `check-v10`), `benchmarks/wave4_gate.py`, `benchmarks/wave4_typed.dana`, `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, `docs/design/goat-gap-audit.md`, `docs/reference/README.md`.
 - **Approach:**
   1. The gate script generates the 1 GB and 10 MB CSVs, runs one command per filed issue plus the SC1–SC3 commands, measures wall time and peak memory of each child process, prints a table and exits non-zero on a miss. Every command runs as a new user would type it; the twin step uses its default row count. The script also runs the SC1 command on a copy of the 1 GB file with one widening cell after row 10,000, and reports its time and memory with no threshold.
-  2. `AGENTS.md` gains the two make targets and one sentence on the verified subset's current reach.
-  3. The roadmap and the gap audit record each issue's status and the measured gate numbers.
+  2. After the first full run on the 1 GB file, report the wall times of `peek`, `diff`, `trace` and `twin` and wait for their bounds (KD4). Then write the bounds into the script.
+  3. `AGENTS.md` gains the two make targets and one sentence on the verified subset's current reach.
+  4. The roadmap and the gap audit record each issue's status and the measured gate numbers.
 - **Patterns to follow:** `benchmarks/run_benchmarks.py`; the `test-wave3` target in the `Makefile`.
 - **Test scenarios:** Test expectation: none -- the gate script is itself the check; its printed table is the evidence.
 - **Verification:** `make gate-wave4` prints a pass for SC1–SC5 on the reference machine, and its output is in the pull request.
@@ -822,31 +831,11 @@ Where the new tests live, and what each seam catches:
 
 ## Definition of Done
 
-- Each of #2–#12 and #14–#17 has a regression test named for its issue that fails on `main` and passes on the branch. The header alias from #16 and item 3 of #17 have their own follow-up issues.
-- `make check-v10`, including `test-wave4`, passes. `make gate-wave4` passes SC1–SC5. Both outputs are in the pull request.
+- Each of #2–#12 and #14–#18 has a regression test named for its issue that fails on `main` and passes on the branch. The header alias from #16 and item 3 of #17 have their own follow-up issues.
+- `make check-v10`, including `test-wave4`, passes. `make gate-wave4` passes SC1–SC5 with the wall-time bounds set under KD4. Both outputs are in the pull request.
 - `git diff --stat main -- formal/` is empty. `Cargo.toml` has no dependencies. Every module outside `src/ffi/` keeps `#![forbid(unsafe_code)]`.
 - No call converts a loaded source to rows in `src/cli/`, `src/mcp/`, `src/vm/trace.rs` or `src/formats/twin.rs`.
 - The three old graduate generators and the three wrapper copies are deleted, and no code from an abandoned attempt remains in the diff.
 - `docs/reference/README.md`, `docs/ROADMAP.md`, `docs/design/goat-gap-audit.md`, `docs/design/privacy.md`, `docs/design/core-ir.md` and `AGENTS.md` match the code.
 - Line coverage on the branch is reported next to coverage on `main`, and any drop is explained.
 - Each unit's Verification line holds.
-
----
-
-## Deferred / Open Questions
-
-These are review items left for the author. They do not block implementation.
-
-### From 2026-12-01 review
-
-- **The outcome of a read reveals a tagged cell** — KTD1 (which Core rejections downgrade); R3 (flows through a tagged discriminant stay rejected) (P1, adversarial, confidence 75)
-
-  A program can learn a yes-or-no fact about a tagged cell and print it. A schema constraint on a tagged column decides whether a row is quarantined, and the surface checker treats the bad-row count, and the failure of a read under `on_bad_rows: :error`, as public. On v0.7.3, a constraint `. != "alice@x.com"` on an `email [pii]` column makes a program print "alice present" or "alice absent" on both engines. `docs/design/privacy.md` section 5 lists a bad row's line, column and error kind as public, so this is the documented design, but a constraint is a predicate the author chooses. The Core verifier rejects such programs. KTD1 lets the few that are inside Core run, as every program outside Core already does. Decision needed: keep the outcome of a read public and say so in the privacy design, or give it the tags of the constrained column, which would also tag the row count of any table read through a tagged constraint. Not checked: whether a database read with tags pinned by `schema.lock` has the same channel. No issue is filed for this yet.
-
-- **The gate holds 1.5 times the typed path for one command only** — Success Criteria (SC1, SC3) and Assumptions (P1, scope-guardian, confidence 75)
-
-  The wave could pass its gate while `peek`, `diff`, `trace` or `twin` is still several times slower than a typed read. The approved gate said instant-mode wall time and peak memory stay within 1.5 times the typed path. The plan holds that bound for one `dana q` pipeline. For the other four commands it assumes peak memory at most three times a typed read and records wall time with no threshold, because none of them has a typed equivalent to compare against. Decision needed: accept the restated bounds, or set a bound for each of the four commands after the first measured run.
-
-- **Four defects found during planning were added to the wave** — Assumptions; R18, R20, R22, R24 (P2, scope-guardian, confidence 75)
-
-  The wave is larger than the scope that was agreed, which was issues #2–#12. The plan also fixes #14 (a failed `main` exits 0), #15 (raw dates and floats in exported files), the graduation refusal from #16, and the uniqueness and privacy items from #17. The twin privacy work is the largest part: format templates, noise on date bounds, and a check behind the manifest claim. If these are not wanted in this wave, U15, the refusal in U16, and steps 3 to 5 of U19 move to follow-up work.
