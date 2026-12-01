@@ -2121,7 +2121,12 @@ def suppressSmallCellsKeep (tv : TableVal) (byCols : List Ident) (minK : Nat)
         | none => 0
         | some (di, _) =>
           let distinct := groupRows.foldl (fun acc r2 =>
-            match r2.cells[di]? with
+            let cellOpt : Option Val :=
+              match (r2.cells[di]? : Option Val) with
+              | some Val.optNone | none => none
+              | some (Val.optSome inner) => some inner
+              | some v => some v
+            match cellOpt with
             | none => acc
             | some v => if acc.any (fun x => valEq x v) then acc else v :: acc) []
           distinct.length
@@ -2133,9 +2138,9 @@ def suppressSmallCellsRows (tv : TableVal) (byCols : List Ident) (minK : Nat)
     (fun r => { r with groupMeta := none })
 
 /-- Row-level `k`-anonymity suppression over a materialized table. -/
-def evalSuppressSmallCells (tv : TableVal) (byCols : List Ident) (minK : Nat)
+def evalSuppressSmallCells (pc : TagSet) (tv : TableVal) (byCols : List Ident) (minK : Nat)
     (distinctBy : Option Ident) : Option TableVal :=
-  some { cols := suppressSmallCellsCols byCols tv.cols,
+  some { cols := suppressSmallCellsCols pc byCols tv.cols,
          rows := suppressSmallCellsRows tv byCols minK distinctBy }
 
 /-- Pure relational `Plan` evaluator (strictly free of output side-effects). -/
@@ -2384,7 +2389,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
     | .suppressSmallCells input byCols minK distinctBy =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
-        match evalSuppressSmallCells tv byCols minK distinctBy with
+        match evalSuppressSmallCells pc tv byCols minK distinctBy with
         | some out => .ok (.table out) w1
         | none => .wrong
       | .ok _ _ => .wrong

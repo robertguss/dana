@@ -518,12 +518,12 @@ structure TableTy where
 def cellKeptTags (tags : TagSet) : TagSet :=
   tags.filterTags (fun t => t == "pii" || t == "secret")
 
-def suppressSmallCellsCol (byCols : List Ident) (c : ColSpec) : ColSpec :=
+def suppressSmallCellsCol (pc : TagSet) (byCols : List Ident) (c : ColSpec) : ColSpec :=
   let clear := byCols.contains c.name || c.bucketed
-  { c with tags := if clear then cellKeptTags c.tags else c.tags, aggKind := .raw }
+  { c with tags := if clear then (cellKeptTags c.tags).union pc else c.tags, aggKind := .raw }
 
-def suppressSmallCellsCols (byCols : List Ident) (cols : List ColSpec) : List ColSpec :=
-  cols.map (suppressSmallCellsCol byCols)
+def suppressSmallCellsCols (pc : TagSet) (byCols : List Ident) (cols : List ColSpec) : List ColSpec :=
+  cols.map (suppressSmallCellsCol pc byCols)
 
 namespace TableTy
 

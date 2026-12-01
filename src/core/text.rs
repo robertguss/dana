@@ -2872,7 +2872,12 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
-                    [SExp::Atom(t), a, _, _, _] if t == "suppress-small-groups" => {
+                    [SExp::Atom(t), a, _, _, _]
+                        if matches!(
+                            t.as_str(),
+                            "suppress-small-groups" | "suppress-small-cells"
+                        ) =>
+                    {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
                     }

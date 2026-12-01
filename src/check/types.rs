@@ -5832,13 +5832,13 @@ impl<'a> Checker<'a> {
             }
             "summarize" => self.check_summarize_verb(in_plan, in_tt, outer_tags, args, span, env),
             "suppress_small_groups" => {
-                self.check_suppress_verb(in_plan, in_tt, outer_tags, args, span)
+                self.check_suppress_verb(in_plan, in_tt, outer_tags, args, span, pc)
             }
             "shuffle" => self.check_shuffle_verb(
                 in_plan, in_tt, outer_tags, args, span, env, pc, scope, ret_ctx,
             ),
             "suppress_small_cells" => {
-                self.check_suppress_cells_verb(in_plan, in_tt, outer_tags, args, span)
+                self.check_suppress_cells_verb(in_plan, in_tt, outer_tags, args, span, pc)
             }
             "format_csv" => self.check_format_csv_call(
                 ExecExpr::Rel(Box::new(in_plan)),
@@ -7197,6 +7197,7 @@ impl<'a> Checker<'a> {
         outer_tags: TagSet,
         args: &[CallArg],
         span: Span,
+        pc: &TagSet,
     ) -> (ExecExpr, LTy) {
         if !in_tt.summarized {
             self.diags.push(
@@ -7357,27 +7358,27 @@ impl<'a> Checker<'a> {
         let mut out_cols = Vec::with_capacity(in_tt.cols.len());
         for c in &in_tt.cols {
             let new_tags = match c.agg_kind {
-                AggKind::Blending => TagSet::empty(),
-                AggKind::GroupKey if c.bucketed => TagSet::empty(),
+                AggKind::Blending => pc.clone(),
+                AggKind::GroupKey if c.bucketed => pc.clone(),
                 AggKind::GroupKey | AggKind::NonBlending | AggKind::Raw => c.tags.clone(),
             };
-            let new_ty = match (mode, c.agg_kind) {
+            let (new_ty, new_bucketed) = match (mode, c.agg_kind) {
                 (SuppressMode::MaskComplementary, AggKind::Blending | AggKind::NonBlending) => {
-                    ensure_option_scalar(&c.ty)
+                    (ensure_option_scalar(&c.ty), false)
                 }
-                _ => c.ty.clone(),
+                _ => (c.ty.clone(), c.bucketed),
             };
             out_cols.push(ColSpec {
                 name: c.name.clone(),
                 ty: new_ty,
                 tags: new_tags,
-                bucketed: false,
+                bucketed: new_bucketed,
                 agg_kind: AggKind::Raw,
             });
         }
         let out_tt = TableTy {
             cols: out_cols,
-            row_tags: raw_key_tags,
+            row_tags: raw_key_tags.union(pc),
             order_tags: TagSet::empty(),
             grouped_by: None,
             summarized: false,
@@ -7494,6 +7495,7 @@ impl<'a> Checker<'a> {
         outer_tags: TagSet,
         args: &[CallArg],
         span: Span,
+        pc: &TagSet,
     ) -> (ExecExpr, LTy) {
         let mut by_cols: Vec<Ident> = Vec::new();
         let mut saw_by = false;
@@ -7519,18 +7521,39 @@ impl<'a> Checker<'a> {
                             ExprKind::List(items) => {
                                 for it in items {
                                     if let ExprKind::DotField(m) = &it.kind {
-                                        if in_tt.find_col(&m.name).is_none() {
-                                            self.unknown_column(
-                                                format!(
-                                                    "unknown column `.{}` in `suppress_small_cells(by: ...)`",
-                                                    m.name
-                                                ),
-                                                &m.name,
-                                                &in_tt.cols,
-                                                m.span,
-                                            );
-                                        } else if !by_cols.contains(&m.name) {
-                                            by_cols.push(m.name.clone());
+                                        match in_tt.find_col(&m.name) {
+                                            None => {
+                                                self.unknown_column(
+                                                    format!(
+                                                        "unknown column `.{}` in `suppress_small_cells(by: ...)`",
+                                                        m.name
+                                                    ),
+                                                    &m.name,
+                                                    &in_tt.cols,
+                                                    m.span,
+                                                );
+                                            }
+                                            Some(col)
+                                                if !crate::core::check::is_equatable_ty(
+                                                    &col.ty.to_ty(),
+                                                ) =>
+                                            {
+                                                self.diags.push(
+                                                    Diagnostic::error(
+                                                        DiagCode::TypeError,
+                                                        format!(
+                                                            "`suppress_small_cells(by: ...)` column `.{}` must have an equatable type",
+                                                            m.name
+                                                        ),
+                                                    )
+                                                    .with_span(m.span),
+                                                );
+                                            }
+                                            Some(_) => {
+                                                if !by_cols.contains(&m.name) {
+                                                    by_cols.push(m.name.clone());
+                                                }
+                                            }
                                         }
                                     } else {
                                         self.diags.push(
@@ -7580,16 +7603,33 @@ impl<'a> Checker<'a> {
                     }
                     "distinct_by" => {
                         if let ExprKind::DotField(m) = &value.kind {
-                            if in_tt.find_col(&m.name).is_none() {
-                                self.unknown_column(
-                                    format!(
-                                        "unknown column `.{}` in `suppress_small_cells(distinct_by: ...)`",
-                                        m.name
-                                    ),
-                                    &m.name,
-                                    &in_tt.cols,
-                                    m.span,
-                                );
+                            match in_tt.find_col(&m.name) {
+                                None => {
+                                    self.unknown_column(
+                                        format!(
+                                            "unknown column `.{}` in `suppress_small_cells(distinct_by: ...)`",
+                                            m.name
+                                        ),
+                                        &m.name,
+                                        &in_tt.cols,
+                                        m.span,
+                                    );
+                                }
+                                Some(col)
+                                    if !crate::core::check::is_equatable_ty(&col.ty.to_ty()) =>
+                                {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            format!(
+                                                "`suppress_small_cells(distinct_by: ...)` column `.{}` must have an equatable type",
+                                                m.name
+                                            ),
+                                        )
+                                        .with_span(m.span),
+                                    );
+                                }
+                                Some(_) => {}
                             }
                             distinct_by = Some(m.name.clone());
                         } else {
@@ -7702,6 +7742,16 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let filter_kept = |tags: &TagSet| {
+            TagSet::of_list(
+                tags.elems()
+                    .iter()
+                    .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                    .cloned()
+                    .collect(),
+            )
+            .union(pc)
+        };
         let out_cols = in_tt
             .cols
             .iter()
@@ -7711,14 +7761,7 @@ impl<'a> Checker<'a> {
                     name: c.name.clone(),
                     ty: c.ty.clone(),
                     tags: if clear_declassified {
-                        TagSet::of_list(
-                            c.tags
-                                .elems()
-                                .iter()
-                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                                .cloned()
-                                .collect(),
-                        )
+                        filter_kept(&c.tags)
                     } else {
                         c.tags.clone()
                     },
@@ -7729,15 +7772,7 @@ impl<'a> Checker<'a> {
             .collect();
         let out_tt = TableTy {
             cols: out_cols,
-            row_tags: TagSet::of_list(
-                in_tt
-                    .row_tags
-                    .elems()
-                    .iter()
-                    .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                    .cloned()
-                    .collect(),
-            ),
+            row_tags: filter_kept(&in_tt.row_tags),
             order_tags: in_tt.order_tags,
             grouped_by: None,
             summarized: false,

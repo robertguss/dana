@@ -1914,6 +1914,7 @@ pub fn op_suppress_small_cells(
     by_cols: &[Ident],
     min_k: &BigInt,
     distinct_by: Option<&str>,
+    pc: &TagSet,
     cfg: &OpExecConfig,
 ) -> Result<VmTable, OpErr> {
     if by_cols.is_empty() {
@@ -1960,6 +1961,7 @@ pub fn op_suppress_small_cells(
                             .cloned()
                             .collect(),
                     )
+                    .union(pc)
                 } else {
                     c.tags.clone()
                 },

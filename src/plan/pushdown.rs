@@ -5274,6 +5274,17 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             distinct_by: distinct_by.clone(),
             mode: *mode,
         },
+        Plan::SuppressSmallCells {
+            by_cols,
+            min_k,
+            distinct_by,
+            ..
+        } => Plan::SuppressSmallCells {
+            input: Box::new(new_input),
+            by_cols: by_cols.clone(),
+            min_k: min_k.clone(),
+            distinct_by: distinct_by.clone(),
+        },
         Plan::Window { items, .. } => Plan::Window {
             input: Box::new(new_input),
             items: items.clone(),
@@ -5506,11 +5517,35 @@ fn split_core_node(
                                     }
                                 }
                             }
-                            DeriveItem::CoarsenCol { .. } => {
-                                return NodeSplit::LocalOnly {
-                                    reason: "coarsen requires local VM".to_string(),
-                                };
-                            }
+                            DeriveItem::CoarsenCol {
+                                name,
+                                source,
+                                allow,
+                                other,
+                            } => match translate_coarsen_col(
+                                &waves.working_schema,
+                                name,
+                                source,
+                                allow,
+                                other,
+                                ctx.dialect,
+                            ) {
+                                Ok((sql_e, spec)) => {
+                                    cur = waves.push_item(cur, name, sql_e, spec);
+                                    names.push(name.clone());
+                                }
+                                Err(reason) => {
+                                    return NodeSplit::Hybrid {
+                                        pushed: orig,
+                                        placeholder_var: PLACEHOLDER.to_string(),
+                                        local_plan: rebuild_core_unary(
+                                            plan,
+                                            core_placeholder_plan(PLACEHOLDER),
+                                        ),
+                                        reason,
+                                    };
+                                }
+                            },
                             DeriveItem::BucketCol {
                                 name,
                                 source,
@@ -5561,9 +5596,14 @@ fn split_core_node(
                 NodeSplit::LocalOnly { reason } => NodeSplit::LocalOnly { reason },
             }
         }
-        Plan::SuppressSmallCells { .. } => NodeSplit::LocalOnly {
-            reason: "suppress_small_cells requires local VM".to_string(),
-        },
+        Plan::SuppressSmallCells { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            order_insensitive,
+            false,
+            "suppress_small_cells requires local VM",
+        ),
         Plan::Redact {
             input,
             col,

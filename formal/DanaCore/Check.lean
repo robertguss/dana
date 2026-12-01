@@ -1630,6 +1630,19 @@ def distinctByMissing (tt : TableTy) (d : Option Ident) : Bool :=
   | some x => (tt.findCol? x).isNone
   | none => false
 
+def byColsEquatable (tt : TableTy) (byCols : List Ident) : Bool :=
+  byCols.all (fun c =>
+    match tt.findCol? c with
+    | some col => isEquatableTy col.ty.toTy
+    | none => false)
+
+def distinctByEquatable (tt : TableTy) : Option Ident → Bool
+  | none => true
+  | some d =>
+    match tt.findCol? d with
+    | some col => isEquatableTy col.ty.toTy
+    | none => false
+
 def suppressSmallCellsRowSensitive (tt : TableTy) : Bool :=
   tt.rowTags.mem "pii" || tt.rowTags.mem "secret"
 
@@ -1950,8 +1963,12 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
         .error "SuppressSmallCells requires a non-empty distinct by-column list"
       else if byCols.any (fun c => (tt.findCol? c).isNone) then
         .error "SuppressSmallCells references a missing by-column"
+      else if !byColsEquatable tt byCols then
+        .error "SuppressSmallCells by-columns must have equatable types"
       else if distinctBy.isSome && distinctByMissing tt distinctBy then
         .error "SuppressSmallCells references a missing distinct_by column"
+      else if !distinctByEquatable tt distinctBy then
+        .error "SuppressSmallCells distinct_by column must have an equatable type"
       else
         let floor : Nat := Nat.max ((prog.policy.map (fun p => p.minGroupSize)).getD 2) 2
         if minK < floor then
@@ -1962,8 +1979,8 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           .error "SuppressSmallCells cannot run while any column still carries [pii] or [secret]"
         else
           .ok (.table {
-            cols := suppressSmallCellsCols byCols tt.cols
-            rowTags := cellKeptTags tt.rowTags
+            cols := suppressSmallCellsCols pc byCols tt.cols
+            rowTags := (cellKeptTags tt.rowTags).union pc
             orderTags := tt.orderTags
             groupedBy := none
             summarized := false

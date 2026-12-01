@@ -6029,13 +6029,11 @@ fn check_plan_unary_step(
                                     ColSpec {
                                         tags: pc.clone(),
                                         agg_kind: AggKind::Raw,
-                                        bucketed: false,
                                         ..c
                                     }
                                 } else {
                                     ColSpec {
                                         agg_kind: AggKind::Raw,
-                                        bucketed: false,
                                         ..c
                                     }
                                 }
@@ -6043,12 +6041,10 @@ fn check_plan_unary_step(
                             AggKind::Blending => ColSpec {
                                 tags: pc.clone(),
                                 agg_kind: AggKind::Raw,
-                                bucketed: false,
                                 ..c
                             },
                             AggKind::NonBlending | AggKind::Raw => ColSpec {
                                 agg_kind: AggKind::Raw,
-                                bucketed: false,
                                 ..c
                             },
                         };
@@ -6087,14 +6083,28 @@ fn check_plan_unary_step(
                     return err("SuppressSmallCells requires a non-empty distinct by-column list");
                 }
                 for c in by_cols {
-                    if tt.find_col(c).is_none() {
-                        return err("SuppressSmallCells references a missing by-column");
+                    match tt.find_col(c) {
+                        None => return err("SuppressSmallCells references a missing by-column"),
+                        Some(col) if !is_equatable_ty(&col.ty.to_ty()) => {
+                            return err("SuppressSmallCells by-columns must have equatable types");
+                        }
+                        Some(_) => {}
                     }
                 }
-                if let Some(d) = distinct_by
-                    && tt.find_col(d).is_none()
-                {
-                    return err("SuppressSmallCells references a missing distinct_by column");
+                if let Some(d) = distinct_by {
+                    match tt.find_col(d) {
+                        None => {
+                            return err(
+                                "SuppressSmallCells references a missing distinct_by column",
+                            );
+                        }
+                        Some(col) if !is_equatable_ty(&col.ty.to_ty()) => {
+                            return err(
+                                "SuppressSmallCells distinct_by column must have an equatable type",
+                            );
+                        }
+                        Some(_) => {}
+                    }
                 }
                 let floor = prog
                     .policy
@@ -6137,7 +6147,7 @@ fn check_plan_unary_step(
                         let clear = by_cols.contains(&c.name) || c.bucketed;
                         ColSpec {
                             tags: if clear {
-                                filter_kept(&c.tags)
+                                filter_kept(&c.tags).union(pc)
                             } else {
                                 c.tags.clone()
                             },
@@ -6148,7 +6158,7 @@ fn check_plan_unary_step(
                     .collect();
                 Ok(PlanTy::Table(TableTy {
                     cols: out_cols,
-                    row_tags: filter_kept(&tt.row_tags),
+                    row_tags: filter_kept(&tt.row_tags).union(pc),
                     order_tags: tt.order_tags,
                     grouped_by: None,
                     summarized: false,

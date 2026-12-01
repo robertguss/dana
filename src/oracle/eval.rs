@@ -4105,6 +4105,7 @@ fn eval_plan_unary_step(
                                 .cloned()
                                 .collect(),
                         )
+                        .union(pc)
                     } else {
                         c.tags.clone()
                     };
@@ -4115,35 +4116,57 @@ fn eval_plan_unary_step(
                     }
                 })
                 .collect();
-            let mut groups: Vec<(Vec<Val>, Vec<TableRow>)> = Vec::new();
-            for row in tv.rows {
+            // Two-pass count then filter in original row order (matching Lean `evalSuppressSmallCells` and VM).
+            let mut group_keys: Vec<Vec<Val>> = Vec::new();
+            let mut group_counts: Vec<usize> = Vec::new();
+            let mut group_distinct: Vec<Vec<Val>> = Vec::new();
+            let mut row_groups: Vec<usize> = Vec::with_capacity(tv.rows.len());
+            for row in &tv.rows {
                 let key: Vec<Val> = by_indices.iter().map(|&i| row.cells[i].clone()).collect();
-                if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| val_list_eq(k, &key)) {
-                    rows.push(row);
+                let gid = if let Some(pos) = group_keys.iter().position(|k| val_list_eq(k, &key)) {
+                    pos
                 } else {
-                    groups.push((key, vec![row]));
+                    let pos = group_keys.len();
+                    group_keys.push(key);
+                    group_counts.push(0);
+                    if distinct_idx.is_some() {
+                        group_distinct.push(Vec::new());
+                    }
+                    pos
+                };
+                if let Some(di) = distinct_idx {
+                    let mut cur = &row.cells[di];
+                    let inner_opt = loop {
+                        match cur {
+                            Val::OptNone => break None,
+                            Val::OptSome(inner) => cur = inner.as_ref(),
+                            other => break Some(other),
+                        }
+                    };
+                    if let Some(val) = inner_opt {
+                        let seen = &mut group_distinct[gid];
+                        if !seen.iter().any(|s| val_eq(s, val)) {
+                            seen.push(val.clone());
+                        }
+                    }
+                } else {
+                    group_counts[gid] += 1;
                 }
+                row_groups.push(gid);
             }
             let mut kept = Vec::new();
-            for (_, rows) in groups {
-                let size = match distinct_idx {
-                    Some(di) => {
-                        let mut seen: Vec<Val> = Vec::new();
-                        for row in &rows {
-                            let value = &row.cells[di];
-                            if !seen.iter().any(|s| val_eq(s, value)) {
-                                seen.push(value.clone());
-                            }
-                        }
-                        seen.len()
-                    }
-                    None => rows.len(),
+            for (idx, mut row) in tv.rows.into_iter().enumerate() {
+                let Some(&gid) = row_groups.get(idx) else {
+                    continue;
+                };
+                let size = if distinct_idx.is_some() {
+                    group_distinct[gid].len()
+                } else {
+                    group_counts[gid]
                 };
                 if BigInt::from(size) >= *min_k {
-                    kept.extend(rows.into_iter().map(|mut row| {
-                        row.group_meta = None;
-                        row
-                    }));
+                    row.group_meta = None;
+                    kept.push(row);
                 }
             }
             EvalStep::Ok(Val::Table(TableVal {

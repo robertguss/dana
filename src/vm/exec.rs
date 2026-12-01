@@ -777,7 +777,14 @@ fn eval_exec_plan_to_table(
                 ..
             } => {
                 let floor = prog.min_cell_floor().max(min_k.clone());
-                op_suppress_small_cells(cur, by_cols, &floor, distinct_by.as_deref(), cfg)?
+                op_suppress_small_cells(
+                    cur,
+                    by_cols,
+                    &floor,
+                    distinct_by.as_deref(),
+                    &TagSet::empty(),
+                    cfg,
+                )?
             }
             ExecPlan::Window { items, .. } => op_window(cur, items, None, cfg)?,
             ExecPlan::FillGaps {
@@ -1257,7 +1264,7 @@ fn eval_core_plan_direct(
                 source_var,
                 source_slot,
             )?;
-            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), cfg)
+            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), pc, cfg)
         }
         Plan::Window { input, items } => {
             let t = eval_core_plan_direct(
@@ -1835,7 +1842,7 @@ fn eval_core_plan_to_table(
             distinct_by,
         } => {
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
-            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), cfg)
+            op_suppress_small_cells(t, by_cols, min_k, distinct_by.as_deref(), pc, cfg)
                 .map_err(VmStep::boxed_op_err)
         }
         Plan::Window { input, items } => {
