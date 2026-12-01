@@ -22,6 +22,7 @@ use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
+use crate::formats::time::{format_iso_date, format_iso_timestamp};
 use crate::oracle::value::{
     TableRow, TableVal, Val, render_decimal, render_public_val, unwrap_numeric_float,
 };
@@ -1120,14 +1121,17 @@ fn write_twin_sqlite(path: &Path, tables: &[(String, TableVal)]) -> Result<(), S
             .iter()
             .map(|c| {
                 let sql_ty = match unwrap_opt_ty(&c.ty) {
-                    ScalarTy::Int | ScalarTy::Bool | ScalarTy::Date | ScalarTy::Timestamp => {
-                        "INTEGER"
-                    }
+                    ScalarTy::Int => "INTEGER",
+                    ScalarTy::Bool => "BOOLEAN",
+                    ScalarTy::Date => "DATE",
+                    ScalarTy::Timestamp => "TIMESTAMP",
+                    ScalarTy::Decimal => "DECIMAL_TEXT",
                     ScalarTy::Float => "REAL",
                     ScalarTy::Bytes => "BLOB",
                     _ => "TEXT",
                 };
-                format!("{} {sql_ty}", quote_sql_ident(&c.name))
+                let not_null = if c.ty.is_option() { "" } else { " NOT NULL" };
+                format!("{} {sql_ty}{not_null}", quote_sql_ident(&c.name))
             })
             .collect();
         let create = format!(
@@ -1160,8 +1164,14 @@ fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Resu
         Val::Bool(b) => stmt
             .bind_int64(idx, i64::from(*b))
             .map_err(|e| e.to_string()),
-        Val::Int(n) | Val::Date(n) | Val::Timestamp(n) => stmt
+        Val::Int(n) => stmt
             .bind_int64(idx, n.to_i64().unwrap_or(0))
+            .map_err(|e| e.to_string()),
+        Val::Date(n) => stmt
+            .bind_text(idx, &format_iso_date(n.to_i64().unwrap_or(0)))
+            .map_err(|e| e.to_string()),
+        Val::Timestamp(n) => stmt
+            .bind_text(idx, &format_iso_timestamp(n.to_i64().unwrap_or(0)))
             .map_err(|e| e.to_string()),
         Val::Float(f) => stmt.bind_double(idx, f.to_f64()).map_err(|e| e.to_string()),
         Val::Decimal(d) => stmt
