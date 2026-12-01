@@ -79,21 +79,24 @@ fn build_module(sources: &[InstantSource<'_>], pipeline: &str) -> (String, Range
     let _ = write!(text, "fn {INSTANT_ENTRY}({})\n  ", params.join(", "));
 
     let trimmed = pipeline.trim();
-    let at = if let Some(at) = trailing_method(trimmed) {
-        let before = trimmed[..at].trim_end();
-        let head = before.strip_suffix("|>").unwrap_or(before).trim_end();
-        let gap = trimmed[head.len()..at].replacen("|>", "", 1);
-        let _ = write!(text, "({}{head}{gap}).", subject(head));
-        at
-    } else {
-        text.push_str(subject(trimmed));
-        0
-    };
+    let (prefix, at) = instant_expr_prefix(trimmed);
+    text.push_str(&prefix);
     let start = text.len() - at;
     text.push_str(&trimmed[at..]);
     let end = text.len();
     text.push_str("\nend\n");
     (text, start..end)
+}
+
+pub(crate) fn instant_expr_prefix(trimmed: &str) -> (String, usize) {
+    if let Some(at) = trailing_method(trimmed) {
+        let before = trimmed[..at].trim_end();
+        let head = before.strip_suffix("|>").unwrap_or(before).trim_end();
+        let gap = trimmed[head.len()..at].replacen("|>", "", 1);
+        (format!("({}{head}{gap}).", subject(head)), at)
+    } else {
+        (subject(trimmed).to_string(), 0)
+    }
 }
 
 fn subject(pipeline: &str) -> &'static str {
@@ -163,7 +166,7 @@ impl PipelineSpans {
     }
 }
 
-fn lower_module(
+pub(crate) fn lower_module(
     wrapper: FileId,
     module_src: &str,
     base_dir: &Path,

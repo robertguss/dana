@@ -14,10 +14,13 @@ use dana::ffi::sqlite::{SqliteConn, SqliteOpenMode};
 use dana::formats::glob::{
     InstantLoadOpts, expand_glob, extract_hive_partitions, glob_match, load_instant_source,
 };
+use dana::formats::json::{JsonValue, parse_json};
 use dana::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
 use dana::lower::lower_program;
+use dana::mcp::{McpConfig, McpServer};
+use dana::repl::{ReplConfig, ReplOutput, ReplSession};
 use dana::runtime::{RunConfig, RunResult};
 use dana::syntax::{format_module, parse_module};
 use dana::vm::{VmConfig, run_exec_program_vm, run_program_tests_vm};
@@ -33,6 +36,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn check_and_test_graduated_script(path: &Path, dir: &Path) -> TestResult {
     let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    assert!(!src.contains("1 + 1 == 2"), "placeholder test in:\n{src}");
     let mut sm = SourceMap::new();
     let fid = sm.add_file(path.display().to_string(), src.clone());
     let parsed = parse_module(fid, &src).map_err(|d| format!("parse failed: {d:?}\n{src}"))?;
@@ -281,6 +285,75 @@ fn dana_q_runs_pipelines_redacts_all_formats_and_graduates() -> TestResult {
     }
 
     check_and_test_graduated_script(&grad_path, &dir)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn repl_graduate_and_mcp_graduate_script_pass_the_check_and_test_helper() -> TestResult {
+    let dir = temp_dir("grad_paths");
+    fs::write(
+        dir.join("orders.csv"),
+        "id,email,region,amount\n1,alice@example.com,west,100\n2,bob@example.com,east,250\n3,carol@example.com,west,150\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut session = ReplSession::new(ReplConfig {
+        work_dir: dir.clone(),
+        ..ReplConfig::default()
+    })
+    .map_err(|d| format!("{d:?}"))?;
+    for line in [
+        "orders = untyped.read_csv(\"orders.csv\")",
+        "big = orders |> where(.amount >= 150) |> sort_desc(.amount)",
+        ":graduate from_repl.dana",
+    ] {
+        if let ReplOutput::Error(e) = session.eval_input(line) {
+            return Err(format!("`{line}`: {e}"));
+        }
+    }
+    let from_repl = dir.join("from_repl.dana");
+    check_and_test_graduated_script(&from_repl, &dir)?;
+    let repl_script = fs::read_to_string(&from_repl).map_err(|e| e.to_string())?;
+    assert!(
+        repl_script.contains("files.read_csv(\"orders.csv\", as: Orders)"),
+        "{repl_script}"
+    );
+    assert!(!repl_script.contains("@example.com"), "{repl_script}");
+
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+    let reply = server
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"graduate_script","arguments":{"source":"orders.csv","pipeline":"where(.amount >= 150)","name":"from_mcp.dana"}}}"#,
+        )
+        .ok_or("no MCP reply")?;
+    let payload = reply
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| match c {
+            JsonValue::Array(items) => items.first(),
+            _ => None,
+        })
+        .and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str)
+        .ok_or("MCP reply has no text")?;
+    let payload = parse_json(payload).map_err(|e| format!("{e:?}: {payload}"))?;
+    let mcp_script = payload
+        .get("script")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("no script in {payload:?}"))?;
+    assert!(
+        mcp_script.contains("files.read_csv(\"orders.csv\", as: Orders)"),
+        "{mcp_script}"
+    );
+    assert!(!mcp_script.contains("@example.com"), "{mcp_script}");
+    let from_mcp = dir.join("from_mcp.dana");
+    fs::write(&from_mcp, mcp_script).map_err(|e| e.to_string())?;
+    check_and_test_graduated_script(&from_mcp, &dir)?;
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

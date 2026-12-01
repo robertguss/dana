@@ -226,7 +226,7 @@ impl DbUri {
     }
 }
 
-fn redact_uri_credentials(uri: &str) -> String {
+pub(crate) fn redact_uri_credentials(uri: &str) -> String {
     if let Some(scheme_end) = uri.find("://") {
         let after = &uri[scheme_end + 3..];
         let auth_end = after.find(['/', '?']).unwrap_or(after.len());

@@ -49,7 +49,7 @@ use crate::plan::{
 };
 use crate::repl::cache::{
     BindingRecord, CachedVar, GraduatedUntypedSource, build_cached_var, complete_repl_input,
-    render_graduated_script,
+    graduate_session,
 };
 use crate::repl::editor::{
     LineEditor, ReadLineResult, default_history_path, load_history, save_history,
@@ -640,19 +640,18 @@ impl ReplSession {
 
     fn cmd_graduate(&self, raw_path: &str) -> ReplOutput {
         let path = self.resolve_data_path(raw_path.trim_matches('"'));
-        let raw_bindings: Vec<String> = self
-            .binding_records
-            .iter()
-            .map(|r| r.raw_source.clone())
-            .collect();
-        let script = render_graduated_script(
+        let script = match graduate_session(
             &path,
             &self.uses,
             &self.top_decls,
-            &raw_bindings,
+            &self.binding_records,
             &self.graduated_untyped,
-            &self.cfg.db_bindings,
-        );
+            &self.cfg.work_dir,
+            self.cfg.policy.as_ref(),
+        ) {
+            Ok(script) => script,
+            Err(e) => return ReplOutput::Error(e),
+        };
         match std::fs::write(&path, &script) {
             Ok(()) => ReplOutput::Info(format!("graduated session to {}", path.display())),
             Err(e) => ReplOutput::Error(format!("failed to write `{}`: {e}", path.display())),

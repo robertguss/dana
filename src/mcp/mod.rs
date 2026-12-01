@@ -12,7 +12,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::base::{SourceMap, render_diagnostic};
 use crate::check::{check_resolved_with_lock, resolve_path};
-use crate::cli::query::{generate_graduated_query_script, redact_table_for_output};
+use crate::cli::graduate::{GraduateSource, graduate_pipeline};
+use crate::cli::query::redact_table_for_output;
 use crate::core::syntax::{LTy, Policy, TagSet, Ty};
 use crate::db::SqlDialect;
 use crate::db::schema_lock::SchemaLockFile;
@@ -645,8 +646,15 @@ impl McpServer {
         let out_name = obj_get(args, "name")
             .and_then(JsonValue::as_str)
             .unwrap_or("graduated_pipeline.dana");
-        let loaded = self.load_confined(spec)?;
-        let script = generate_graduated_query_script(&loaded, pipeline, Path::new(out_name));
+        let mut loaded = self.load_confined(spec)?;
+        loaded.spec = spec.trim().to_string();
+        let script = graduate_pipeline(
+            Path::new(out_name),
+            vec![GraduateSource::from_loaded("rows", &loaded, None)?],
+            pipeline,
+            &self.cfg.work_dir,
+            self.cfg.policy.as_ref(),
+        )?;
         Ok(JsonValue::Object(vec![
             ("source".to_string(), JsonValue::Str(spec.to_string())),
             ("script".to_string(), JsonValue::Str(script)),

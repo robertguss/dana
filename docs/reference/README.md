@@ -1387,7 +1387,21 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   `=` (`--with west=sales/region=West/a.csv`). `NAME` is a lowercase identifier that is not
   `rows` or a keyword. A tagged column of any source prints `[REDACTED:<tags>]`.
   `--input-format`, `--sheet`, `--hive` and `--union-by-name` apply to `SOURCE` only; a `--with`
-  source is read by its file extension. `--graduate` rejects a query that uses `--with`.
+  source is read by its file extension.
+- **`--graduate OUT.dana` writes the query as a script to keep.** The script declares the
+  inferred schema of each source and holds the pipeline in a function `query`. Its `main` reads
+  each source by the path as typed, prints the result of `query`, and prints the reason and
+  returns 1 when a read fails. Each `--with` source is one more read. `query` carries an
+  `examples` block: five synthetic rows for each source and the result the pipeline gives on
+  them, so `dana test OUT.dana` passes on the script as written. The script is already formatted
+  and passes `dana check`. A tagged column holds synthetic values in the example and prints
+  `[REDACTED]` from `main`. An untagged text column with at most 16 distinct values in its first
+  2,048 rows uses those values in the example, so a `where(.region == "East")` example keeps
+  rows. `dana q` exits 1 and writes no script when the source is stdin, a glob or a Postgres
+  table, when inference renamed a column header (the message names each header), and when the
+  result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
+  `dana repl` and the MCP tool `graduate_script` write the same script; `:graduate` uses source
+  values in the example only for a column of at most 2,048 values.
 
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces

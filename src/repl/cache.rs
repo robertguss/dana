@@ -1,15 +1,13 @@
 //! Incremental variable caching, Tab completion, and `:graduate` script synthesis for `dana repl`.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::base::FileId;
-use crate::core::syntax::{BUILT_IN_TAGS, LTy, TableTy, Ty};
-use crate::formats::infer::{InferredSchema, default_schema_name_from_path};
+use crate::cli::graduate::{GraduateRequest, GraduateSource, Reader, graduate};
+use crate::core::syntax::{BUILT_IN_TAGS, LTy, Policy, TableTy, Ty};
+use crate::formats::infer::InferredSchema;
 use crate::oracle::value::Val;
 use crate::repl::{TopDeclEntry, render_table_ty_as_schema};
-use crate::syntax::{format_module, parse_module};
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedVar {
@@ -338,156 +336,77 @@ fn find_pipe_receiver_var(prefix: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn render_graduated_script(
+pub(crate) fn graduate_session(
     out_path: &Path,
     uses: &[String],
     top_decls: &[TopDeclEntry],
-    raw_bindings: &[String],
+    bindings: &[BindingRecord],
     untyped_sources: &[GraduatedUntypedSource],
-    db_bindings: &[(String, String)],
-) -> String {
-    let mod_name = default_schema_name_from_path(out_path);
-    let mut out = String::new();
-    let _ = writeln!(out, "module {mod_name}");
-    for u in uses {
-        let _ = writeln!(out, "{}", u.trim());
-    }
-    out.push('\n');
-
-    let mut emitted_schemas: HashSet<String> = HashSet::new();
-    let mut declared_tags: HashSet<String> =
-        BUILT_IN_TAGS.iter().map(|t| (*t).to_string()).collect();
-    for d in top_decls {
-        if d.kind == "tag" {
-            declared_tags.insert(d.name.clone());
-        }
-        if d.kind == "schema" {
-            emitted_schemas.insert(d.name.clone());
-        }
-    }
-    for src in untyped_sources {
-        for c in &src.inferred.cols {
-            for t in &c.tags {
-                if declared_tags.insert(t.clone()) {
-                    let _ = writeln!(out, "tag {t}");
-                }
-            }
-        }
-    }
-
-    for src in untyped_sources {
-        if emitted_schemas.insert(src.schema_name.clone()) {
-            let mut renamed = src.inferred.clone();
-            renamed.name.clone_from(&src.schema_name);
-            out.push_str(&renamed.render_dana());
-            out.push('\n');
-        }
-    }
-
-    for d in top_decls {
-        out.push_str(d.source.trim());
-        out.push_str("\n\n");
-    }
-
-    let mut params = vec![
-        "files: ReadFiles".to_string(),
-        "console: Console".to_string(),
-    ];
-    for (db_name, _) in db_bindings {
-        let lower = db_name.to_ascii_lowercase();
-        params.push(format!("{lower}: ReadDB({db_name})"));
-    }
-
-    let returns_result = !untyped_sources.is_empty();
-    let ret_ty = if returns_result {
-        "Result(Int, Text)"
-    } else {
-        "Unit"
+    base_dir: &Path,
+    policy: Option<&Policy>,
+) -> Result<String, String> {
+    let Some(last) = bindings.last() else {
+        return Err(
+            "nothing to graduate: bind a value first, such as `orders = untyped.read_csv(\"orders.csv\")`"
+                .to_string(),
+        );
     };
-    let _ = writeln!(out, "fn main({}) : {ret_ty}", params.join(", "));
-    if raw_bindings.is_empty() {
-        out.push_str("  console.print(\"ok\")\n");
-    } else {
-        let mut hoist_idx = 0usize;
-        for b in raw_bindings {
-            let mut line_src = b.clone();
-            let mut hoisted = Vec::new();
-            for src in untyped_sources {
-                if !line_src.contains(&src.raw_call_fragment) {
-                    continue;
-                }
-                let call = match src.method.as_str() {
-                    "read_csv" => {
-                        format!(
-                            "try files.read_csv({:?}, as: {})",
-                            src.path, src.schema_name
-                        )
-                    }
-                    "read_jsonl" => {
-                        format!(
-                            "try files.read_jsonl({:?}, as: {})",
-                            src.path, src.schema_name
-                        )
-                    }
-                    "read_parquet" => {
-                        let repl = format!(
-                            "try files.read_parquet({:?}, as: {})",
-                            src.path, src.schema_name
-                        );
-                        line_src = line_src.replace(&src.raw_call_fragment, &repl);
-                        continue;
-                    }
-                    "read_xlsx" => match &src.sheet {
-                        Some(sh) => format!(
-                            "try files.read_xlsx({:?}, as: {}, sheet: {:?})",
-                            src.path, src.schema_name, sh
-                        ),
-                        None => format!(
-                            "try files.read_xlsx({:?}, as: {})",
-                            src.path, src.schema_name
-                        ),
-                    },
-                    _ => continue,
-                };
-                if let Some((lhs, rhs)) = line_src.split_once('=')
-                    && rhs.trim() == src.raw_call_fragment
-                {
-                    let lhs_trim = lhs.trim();
-                    let var_name = lhs_trim.strip_prefix("var ").unwrap_or(lhs_trim).trim();
-                    line_src = format!("({var_name}, _bad_{var_name}) = {call}");
-                } else {
-                    hoist_idx += 1;
-                    let tmp = format!("__src_{hoist_idx}");
-                    hoisted.push(format!("({tmp}, _bad_{hoist_idx}) = {call}"));
-                    line_src = line_src.replace(&src.raw_call_fragment, &tmp);
-                }
+    let result = match last.bound_names.as_slice() {
+        [name] => name.clone(),
+        names => format!("({})", names.join(", ")),
+    };
+    let mut lines: Vec<String> = bindings
+        .iter()
+        .map(|b| b.raw_source.trim().to_string())
+        .collect();
+    let mut sources = Vec::with_capacity(untyped_sources.len());
+    for (i, src) in untyped_sources.iter().enumerate() {
+        let direct = lines.iter().position(|line| {
+            line.split_once('=')
+                .is_some_and(|(_, rhs)| rhs.trim() == src.raw_call_fragment)
+        });
+        let name = match direct {
+            Some(at) => {
+                let line = lines.remove(at);
+                let lhs = line.split('=').next().unwrap_or_default().trim();
+                lhs.strip_prefix("var ").unwrap_or(lhs).trim().to_string()
             }
-            for (db_name, _) in db_bindings {
-                let lower = db_name.to_ascii_lowercase();
-                line_src = line_src.replace(&format!("{db_name}."), &format!("{lower}."));
-            }
-            for h in hoisted {
-                out.push_str("  ");
-                out.push_str(&h);
-                out.push('\n');
-            }
-            for line in line_src.lines() {
-                out.push_str("  ");
-                out.push_str(line);
-                out.push('\n');
-            }
+            None => format!("source_{}", i + 1),
+        };
+        for line in &mut lines {
+            *line = line.replace(&src.raw_call_fragment, &name);
         }
+        let mut schema = src.inferred.clone();
+        schema.name.clone_from(&src.schema_name);
+        sources.push(GraduateSource {
+            name,
+            path: src.path.clone(),
+            reader: match src.method.as_str() {
+                "read_jsonl" => Reader::Jsonl,
+                "read_parquet" => Reader::Parquet,
+                "read_xlsx" => Reader::Xlsx(src.sheet.clone()),
+                _ => Reader::Csv,
+            },
+            choices: src
+                .inferred
+                .cols
+                .iter()
+                .map(|c| c.distinct_sample.clone())
+                .collect(),
+            schema,
+        });
     }
-    if returns_result {
-        out.push_str("  Ok(0)\n");
-    }
-    out.push_str("end\n\n");
-    out.push_str("test \"graduated smoke\"\n");
-    out.push_str("  assert 1 + 1 == 2\n");
-    out.push_str("end\n");
-
-    match parse_module(FileId(0), &out) {
-        Ok(m) => format_module(&m),
-        Err(_) => out,
-    }
+    lines.push(result);
+    graduate(&GraduateRequest {
+        out_path,
+        sources,
+        uses: uses.iter().map(|u| format!("{}\n", u.trim())).collect(),
+        decls: top_decls
+            .iter()
+            .map(|d| format!("{}\n\n", d.source.trim()))
+            .collect(),
+        body: lines.join("\n"),
+        base_dir,
+        policy,
+    })
 }

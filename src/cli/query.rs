@@ -1,19 +1,18 @@
 //! Zero-boilerplate CLI query runner (`dana q`) over files, globs, Hive partitions, stdin,
 //! SQLite (`file.db::table`), and Postgres with full privacy enforcement and `--graduate`.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::base::FileId;
+use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
 use crate::ffi::tty::is_stdin_tty;
 use crate::formats::csv::format_csv_table;
 use crate::formats::glob::{
-    InstantLoadOpts, LoadedSource, SourceKind, expand_glob, has_glob_meta, load_instant_source,
-    split_db_table_spec,
+    InstantLoadOpts, expand_glob, has_glob_meta, load_instant_source, split_db_table_spec,
 };
-use crate::formats::infer::{InferFormat, default_schema_name_from_path};
+use crate::formats::infer::InferFormat;
 use crate::formats::json::{
     JsonValue, format_json_array_table, format_jsonl_table, to_json_compact,
 };
@@ -24,7 +23,7 @@ use crate::oracle::cli::parse_comma_tags;
 use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
-use crate::syntax::{TokenKind, format_module, lex, parse_module};
+use crate::syntax::{TokenKind, lex};
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant, load_rows_for};
 
 const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
@@ -369,12 +368,6 @@ pub fn execute_query(
         ));
     }
 
-    if req.graduate_path.is_some() && !req.with_sources.is_empty() {
-        return Err(
-            "`--graduate` cannot write a script for a query that uses `--with`".to_string(),
-        );
-    }
-
     let loaded = if req.graduate_path.is_none() && req.with_sources.is_empty() {
         load_rows_for(
             &req.pipeline,
@@ -400,7 +393,15 @@ pub fn execute_query(
         eval_pipeline_on_sources(&sources, &req.pipeline, base_dir, policy)?;
 
     let graduated = if let Some(ref grad_p) = req.graduate_path {
-        let script = generate_graduated_query_script(&loaded, &req.pipeline, grad_p);
+        let mut grad_sources = vec![GraduateSource::from_loaded(
+            "rows",
+            &loaded,
+            req.load_opts.sheet.as_deref(),
+        )?];
+        for ((name, _), with) in req.with_sources.iter().zip(&with_loaded) {
+            grad_sources.push(GraduateSource::from_loaded(name, with, None)?);
+        }
+        let script = graduate_pipeline(grad_p, grad_sources, &req.pipeline, base_dir, policy)?;
         fs::write(grad_p, &script)
             .map_err(|e| format!("failed to write `{}`: {e}", grad_p.display()))?;
         Some(grad_p.clone())
@@ -559,99 +560,5 @@ fn csv_escape(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
-    }
-}
-
-/// Generate a standalone, canonically formatted Dana script for `dana q --graduate`.
-#[must_use]
-pub fn generate_graduated_query_script(
-    source: &LoadedSource,
-    pipeline: &str,
-    out_path: &Path,
-) -> String {
-    let mod_name = default_schema_name_from_path(out_path);
-    let schema_name = &source.schema_name;
-    let trimmed = pipeline.trim();
-    let pipe_expr = if trimmed.is_empty() {
-        "rows".to_string()
-    } else if trimmed.starts_with("|>") {
-        format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        trimmed.to_string()
-    } else {
-        format!("rows |> {trimmed}")
-    };
-
-    let mut out = String::new();
-    let _ = writeln!(out, "module {mod_name}\nuse Stats\n");
-    out.push_str(&source.inferred.render_dana());
-    out.push('\n');
-
-    let (ret_ty, load_stmt, ret_ok) = match &source.kind {
-        SourceKind::SingleFile(p) => {
-            let lower = p.to_string_lossy().to_ascii_lowercase();
-            let p_str = p.display().to_string();
-            if lower.ends_with(".parquet") {
-                (
-                    "Result(Int, Text)",
-                    format!("  rows = try files.read_parquet({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-                (
-                    "Result(Int, Text)",
-                    format!(
-                        "  (rows, _bad) = try files.read_jsonl({p_str:?}, as: {schema_name})\n"
-                    ),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".xlsx") {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_xlsx({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_csv({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            }
-        }
-        SourceKind::SqliteTable { db_path, table } => (
-            "Unit",
-            format!(
-                "  db = files.open_sqlite({:?})\n  rows = db.table({schema_name}, from: {table:?})\n",
-                db_path.display().to_string()
-            ),
-            "",
-        ),
-        _ => (
-            "Result(Int, Text)",
-            format!(
-                "  (rows, _bad) = try files.read_csv({:?}, as: {schema_name})\n",
-                source.spec
-            ),
-            "  Ok(0)\n",
-        ),
-    };
-
-    let _ = writeln!(
-        out,
-        "fn main(files: ReadFiles, console: Console) : {ret_ty}"
-    );
-    out.push_str(&load_stmt);
-    let _ = writeln!(out, "  result = {pipe_expr}");
-    out.push_str("  console.print(\"rows: #{result.count()}\")\n");
-    out.push_str(ret_ok);
-    out.push_str("end\n\n");
-    out.push_str("test \"graduated query smoke\"\n");
-    out.push_str("  assert 1 + 1 == 2\n");
-    out.push_str("end\n");
-
-    match parse_module(FileId(0), &out) {
-        Ok(m) => format_module(&m),
-        Err(_) => out,
     }
 }

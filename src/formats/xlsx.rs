@@ -1373,7 +1373,7 @@ fn decode_xlsx_untyped_bytes(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn::new(name)
+            InferredColumn::from_header(raw, name)
         })
         .collect();
     let mut trackers: Vec<InferredColumnTracker> = cols

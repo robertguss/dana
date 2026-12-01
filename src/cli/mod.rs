@@ -15,6 +15,7 @@
 //! - `dana infer-schema` / `dana fake`
 
 pub mod diff;
+pub mod graduate;
 pub mod peek;
 pub mod query;
 pub mod trace;

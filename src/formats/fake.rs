@@ -450,6 +450,41 @@ pub fn generate_fake_table(schema: &CompiledSchema, rows: usize, seed: u64) -> T
     }
 }
 
+#[must_use]
+pub fn generate_example_table(
+    schema: &CompiledSchema,
+    rows: usize,
+    choices: &[Vec<String>],
+) -> TableVal {
+    let cols = &schema.decl.schema.cols;
+    let mut out_rows = vec![TableRow::default(); rows];
+    for (ci, col) in cols.iter().enumerate() {
+        let hints = extract_hints(schema.constraints.get(ci).and_then(Option::as_ref));
+        let seed = col.name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let mut rng = DeterministicRng::seed_from_u64(seed);
+        let is_text = matches!(&col.ty, ScalarTy::Text)
+            || matches!(&col.ty, ScalarTy::Option(inner) if **inner == ScalarTy::Text);
+        let picks = choices
+            .get(ci)
+            .filter(|c| is_text && col.tags.is_empty() && !c.is_empty());
+        for (r, row) in out_rows.iter_mut().enumerate() {
+            row.cells.push(match picks {
+                Some(c) if col.ty.is_option() => {
+                    Val::OptSome(Box::new(Val::Text(c[r % c.len()].clone())))
+                }
+                Some(c) => Val::Text(c[r % c.len()].clone()),
+                None => gen_scalar_val(&mut rng, col, &col.ty, &hints, r),
+            });
+        }
+    }
+    TableVal {
+        cols: cols.clone(),
+        rows: out_rows,
+    }
+}
+
 /// Stream `rows` deterministic synthetic rows directly to `writer` without materializing all rows in RAM.
 ///
 /// # Errors

@@ -768,3 +768,286 @@ fn a_command_word_wins_over_a_file_of_the_same_name() -> TestResult {
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const GRAD_ORDERS: &str = "order_id,customer_id,email,region,amount_cents\n\
+1,10,ann@example.com,East,100\n\
+2,11,bob@example.com,West,250\n\
+3,10,cy@example.com,East,50\n\
+4,12,di@example.com,North,75\n\
+5,11,ed@example.com,South,300\n\
+6,12,flo@example.com,West,125\n";
+
+const GRAD_CUSTOMERS: &str = "customer_id,tier,ssn\n\
+10,gold,123-45-6789\n\
+11,silver,234-56-7890\n\
+12,gold,345-67-8901\n";
+
+fn graduate_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = main_exit_dir(&format!("grad_{tag}"))?;
+    fs::write(dir.join("orders.csv"), GRAD_ORDERS)?;
+    fs::write(dir.join("customers.csv"), GRAD_CUSTOMERS)?;
+    fs::write(dir.join("hdr.csv"), "Order ID,Amount\n1,5\n2,7\n")?;
+    Ok(dir)
+}
+
+fn graduate_query(
+    dir: &Path,
+    args: &[&str],
+    script: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let mut full = vec!["q"];
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--graduate", script]);
+    let shown = dana(dir, &full)?;
+    let text = fs::read_to_string(dir.join(script))?;
+    assert!(!text.contains("1 + 1 == 2"), "{text}");
+    assert!(!text.contains(&dir.display().to_string()), "{text}");
+    for step in [
+        &["format", "--check", script][..],
+        &["check", script],
+        &["test", script],
+        &["test", "--oracle", script],
+    ] {
+        let (code, stdout, stderr) = first_touch_run(dir, step, Stdio::null())?;
+        assert_eq!(code, Some(0), "dana {step:?}: {stdout}{stderr}\n{text}");
+    }
+    Ok((shown, text))
+}
+
+fn example_output(script: &str) -> Vec<&str> {
+    script
+        .split("_input) == ")
+        .nth(1)
+        .unwrap_or_default()
+        .lines()
+        .take_while(|line| line.trim() != "end")
+        .collect()
+}
+
+#[test]
+fn a_graduated_query_reads_the_typed_path_prints_the_table_and_reports_a_missing_file() -> TestResult
+{
+    let dir = graduate_dir("table")?;
+    let (shown, script) = graduate_query(
+        &dir,
+        &[
+            "orders.csv",
+            "group_by(.region) |> summarize(rev: sum(.amount_cents))",
+        ],
+        "by_region.dana",
+    )?;
+    assert!(
+        script.contains("files.read_csv(\"orders.csv\", as: Orders)"),
+        "{script}"
+    );
+    assert!(example_output(&script).len() > 2, "{script}");
+
+    for engine in [&["run"][..], &["run", "--oracle"]] {
+        let (code, stdout, stderr) = main_exit_run(&dir, engine, &["by_region.dana"])?;
+        assert_eq!(code, Some(0), "{engine:?}: {stderr}");
+        assert!(
+            stdout.lines().count() == 6 && shown.starts_with(&stdout),
+            "{engine:?} printed:\n{stdout}\nthe query printed:\n{shown}"
+        );
+    }
+
+    fs::remove_file(dir.join("orders.csv"))?;
+    let (code, stdout, stderr) = main_exit_run(&dir, &["run"], &["by_region.dana"])?;
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(stderr.contains("orders.csv"), "{stderr}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_graduated_example_matches_the_filter_and_holds_no_tagged_source_value() -> TestResult {
+    let dir = graduate_dir("filter")?;
+    let (_, script) = graduate_query(
+        &dir,
+        &["orders.csv", "|> where(.region == \"East\")"],
+        "east.dana",
+    )?;
+    let expected = example_output(&script);
+    assert!(
+        expected.len() > 2 && expected[2..].iter().all(|row| row.contains("\"East\"")),
+        "{script}"
+    );
+    for email in ["ann@", "bob@", "cy@", "di@", "ed@", "flo@"] {
+        assert!(!script.contains(email), "`{email}` leaked into:\n{script}");
+    }
+
+    let (code, stdout, stderr) = main_exit_run(&dir, &["run"], &["east.dana"])?;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("| 1        | 10          | [REDACTED] | East   | 100          |"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("@example.com"), "{stdout}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_trailing_count_graduates_as_a_method_with_a_scalar_example() -> TestResult {
+    let dir = graduate_dir("count")?;
+    let (shown, script) = graduate_query(
+        &dir,
+        &["orders.csv", "|> where(.amount_cents > 60) |> count()"],
+        "big.dana",
+    )?;
+    assert_eq!(shown, "5\n");
+    assert!(
+        script.contains("(rows |> where(.amount_cents > 60)).count()"),
+        "{script}"
+    );
+    let expected = example_output(&script);
+    assert!(
+        expected.len() == 1 && expected[0].parse::<u32>().is_ok(),
+        "{script}"
+    );
+
+    let (code, stdout, stderr) = main_exit_run(&dir, &["run"], &["big.dana"])?;
+    assert_eq!((code, stdout.as_str()), (Some(0), "5\n"), "{stderr}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_two_source_query_graduates_with_two_reads() -> TestResult {
+    let dir = graduate_dir("join")?;
+    let (shown, script) = graduate_query(
+        &dir,
+        &[
+            "orders.csv",
+            "--with",
+            "customers=customers.csv",
+            "|> join_many_to_one(customers, on: .customer_id) |> select(.order_id, .tier)",
+        ],
+        "tiers.dana",
+    )?;
+    for read in [
+        "files.read_csv(\"orders.csv\", as: Orders)",
+        "files.read_csv(\"customers.csv\", as: Customers)",
+    ] {
+        assert!(script.contains(read), "missing `{read}`:\n{script}");
+    }
+    assert!(example_output(&script).len() > 2, "{script}");
+    assert!(!script.contains("-6789"), "{script}");
+
+    let (code, stdout, stderr) = main_exit_run(&dir, &["run"], &["tiers.dana"])?;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.lines().count() == 8 && shown.starts_with(&stdout),
+        "{stdout}\n{shown}"
+    );
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn graduating_a_source_with_a_renamed_header_refuses_and_names_the_header() -> TestResult {
+    let dir = graduate_dir("hdr")?;
+
+    let (code, stdout, stderr) = first_touch_run(
+        &dir,
+        &["q", "hdr.csv", "|> limit(1)", "--graduate", "q.dana"],
+        Stdio::null(),
+    )?;
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(stderr.contains("`Order ID`"), "{stderr}");
+
+    let said = repl_session(
+        &dir,
+        &[],
+        "h = untyped.read_csv(\"hdr.csv\")\n:graduate repl.dana\n",
+    )?;
+    assert!(said.contains("`Order ID`"), "{said}");
+
+    let loaded = dana::formats::glob::load_instant_source("hdr.csv", &dir, &Default::default())?;
+    let mut keys = std::io::Cursor::new(b"eq".to_vec());
+    let ejected = dana::cli::peek::run_peek_with_io(
+        &loaded,
+        &dana::core::syntax::TagSet::empty(),
+        Some(&dir.join("peek.dana")),
+        100,
+        30,
+        &mut keys,
+        &mut Vec::new(),
+    );
+    assert!(
+        ejected.as_ref().is_err_and(|e| e.contains("`Order ID`")),
+        "{ejected:?}"
+    );
+
+    for script in ["q.dana", "repl.dana", "peek.dana"] {
+        assert!(!dir.join(script).exists(), "{script} was written");
+    }
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_postgres_source_is_refused_without_its_password_or_full_uri() -> TestResult {
+    use dana::formats::glob::{LoadedSource, SourceKind};
+    use dana::formats::infer::InferredSchema;
+
+    let dir = graduate_dir("pg")?;
+    let uri = "postgres://app:hunter2@127.0.0.1:1/shop?password=hunter2";
+    let loaded = LoadedSource {
+        spec: format!("{uri}::orders"),
+        kind: SourceKind::PostgresTable {
+            uri: uri.to_string(),
+            table: "orders".to_string(),
+        },
+        schema_name: "Orders".to_string(),
+        inferred: InferredSchema {
+            name: "Orders".to_string(),
+            rows_sampled: 0,
+            cols: Vec::new(),
+        },
+        table: std::sync::Arc::new(dana::vm::VmTable::empty()),
+    };
+    let refused = dana::cli::graduate::GraduateSource::from_loaded("rows", &loaded, None);
+    let said = refused.err().ok_or("a Postgres source graduated")?;
+    assert!(
+        said.contains("`db.table(Schema)`") && said.contains("--db Name=URI"),
+        "{said}"
+    );
+    assert!(
+        said.contains("postgres://[REDACTED:secret]@127.0.0.1:1/shop`"),
+        "{said}"
+    );
+
+    let server = dana::mcp::McpServer::new(dana::mcp::McpConfig {
+        work_dir: dir.clone(),
+        ..Default::default()
+    });
+    let request = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"graduate_script","arguments":{{"source":"{uri}::orders"}}}}}}"#
+    );
+    let reply = server
+        .handle_json_line(&request)
+        .map(|r| dana::formats::json::to_json_compact(&r))
+        .ok_or("no MCP reply")?;
+    assert!(reply.contains(r#""isError":true"#), "{reply}");
+
+    let (code, stdout, stderr) = first_touch_run(
+        &dir,
+        &["q", &loaded.spec, "|> limit(1)", "--graduate", "pg.dana"],
+        Stdio::null(),
+    )?;
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+
+    for text in [&said, &reply, &stderr] {
+        assert!(!text.contains("hunter2") && !text.contains(uri), "{text}");
+    }
+    assert!(!dir.join("pg.dana").exists());
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

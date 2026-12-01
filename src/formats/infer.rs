@@ -139,9 +139,18 @@ pub struct InferredColumn {
     pub unique_in_sample: bool,
     pub numeric_min: Option<f64>,
     pub numeric_max: Option<f64>,
+    pub renamed_from: Option<String>,
 }
 
 impl InferredColumn {
+    #[must_use]
+    pub fn from_header(raw: &str, name: String) -> Self {
+        Self {
+            renamed_from: (raw.trim() != name).then(|| raw.to_string()),
+            ..Self::new(name)
+        }
+    }
+
     #[must_use]
     pub fn new(name: String) -> Self {
         Self {
@@ -156,6 +165,7 @@ impl InferredColumn {
             unique_in_sample: false,
             numeric_min: None,
             numeric_max: None,
+            renamed_from: None,
         }
     }
 }
@@ -353,7 +363,7 @@ impl InferredSchema {
     }
 }
 
-fn dana_string_literal(raw: &str) -> String {
+pub(crate) fn dana_string_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
@@ -370,7 +380,7 @@ fn dana_string_literal(raw: &str) -> String {
         }
     }
     out.push('"');
-    out
+    out.replace("#{", "\\#{")
 }
 
 fn inferred_constraint(c: &InferredColumn) -> String {
@@ -563,7 +573,7 @@ fn infer_csv_sample<R: Read>(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn::new(name)
+            InferredColumn::from_header(raw, name)
         })
         .collect();
     let mut trackers: Vec<InferredColumnTracker> = cols
@@ -657,7 +667,7 @@ pub fn infer_schema_from_reader<R: Read>(
                             idx
                         } else {
                             let idx = cols.len();
-                            let mut col = InferredColumn::new(name);
+                            let mut col = InferredColumn::from_header(k, name);
                             col.nullable = rows_sampled > 1;
                             trackers.push(InferredColumnTracker::new(&col.name, limit));
                             cols.push(col);
@@ -785,7 +795,7 @@ pub fn read_csv_reader_untyped<R: Read>(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn::new(name)
+            InferredColumn::from_header(raw, name)
         })
         .collect();
     let mut trackers: Vec<InferredColumnTracker> = cols
@@ -1017,7 +1027,7 @@ pub fn read_jsonl_reader_untyped<R: Read>(
                     idx
                 } else {
                     let idx = cols.len();
-                    let mut col = InferredColumn::new(name.clone());
+                    let mut col = InferredColumn::from_header(k, name.clone());
                     col.nullable = row_idx > 0;
                     trackers.push(InferredColumnTracker::new(&col.name, 2048));
                     cols.push(col);

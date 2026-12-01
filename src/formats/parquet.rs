@@ -2575,7 +2575,7 @@ fn parquet_untyped_schema(fm: &FileMetaData) -> Result<(Vec<InferredColumn>, Tab
             bucketed: false,
             agg_kind: AggKind::Raw,
         });
-        let mut col = InferredColumn::new(dana_name);
+        let mut col = InferredColumn::from_header(&se.name, dana_name);
         col.ty = ty;
         col.nullable = nullable;
         inferred_cols.push(col);

@@ -7,21 +7,20 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::base::FileId;
+use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::core::syntax::{ColSpec, Policy, ScalarTy, TagSet};
 use crate::ffi::tty::{
     KeyEvent, RawModeGuard, is_stdin_tty, is_stdout_tty, read_key_event, terminal_size,
 };
 use crate::formats::glob::{
-    InstantLoadOpts, LoadedSource, SourceKind, load_instant_source, table_sensitivity_summary,
+    InstantLoadOpts, LoadedSource, load_instant_source, table_sensitivity_summary,
 };
-use crate::formats::infer::default_schema_name_from_path;
+use crate::formats::infer::dana_string_literal;
 use crate::oracle::cli::parse_comma_tags;
 use crate::oracle::value::{Val, redact_tags};
 use crate::repl::format_public_cell;
 use crate::stats::extract_numeric_col_vm;
 use crate::stats::profile::{format_scalar_ty_name, profile_vm_table, render_profile_terminal};
-use crate::syntax::{format_module, parse_module};
 use crate::vm::batch::{Column, ColumnData};
 use crate::vm::key::cmp_col_cells;
 use crate::vm::ops::VmTable;
@@ -327,7 +326,13 @@ pub fn run_peek_with_io<R: Read, W: Write>(
                 let target = eject_out
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| default_eject_path(source));
-                let script = generate_ejected_script(source, &state, &target);
+                let script = graduate_pipeline(
+                    &target,
+                    vec![GraduateSource::from_loaded("rows", source, None)?],
+                    &view_pipeline(source, &state),
+                    Path::new("."),
+                    None,
+                )?;
                 fs::write(&target, &script)
                     .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
                 state.status_msg = format!("ejected {}", target.display());
@@ -624,16 +629,7 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Generate a standalone, canonically formatted Dana script representing the current `dana peek`
-/// view (inferred schema + active filter/sort/group pipeline + smoke test).
-#[must_use]
-fn generate_ejected_script(
-    source: &LoadedSource,
-    state: &PeekViewState,
-    out_path: &Path,
-) -> String {
-    let mod_name = default_schema_name_from_path(out_path);
-    let schema_name = &source.schema_name;
+fn view_pipeline(source: &LoadedSource, state: &PeekViewState) -> String {
     let mut pipeline_steps = Vec::new();
     if !state.filter_text.is_empty()
         && let Some(col) = source
@@ -643,8 +639,9 @@ fn generate_ejected_script(
             .find(|c| c.tags.is_empty() && matches!(base_scalar(&c.ty), ScalarTy::Text))
     {
         pipeline_steps.push(format!(
-            "where(.{}.contains?({:?}))",
-            col.name, state.filter_text
+            "where(.{}.contains?({}))",
+            col.name,
+            dana_string_literal(&state.filter_text)
         ));
     }
     if let Some(gci) = state.group_col
@@ -664,104 +661,10 @@ fn generate_ejected_script(
         }
     }
 
-    let mut out = String::new();
-    let _ = writeln!(out, "module {mod_name}\n");
-    out.push_str(&source.inferred.render_dana());
-    out.push('\n');
-
-    let (ret_ty, load_stmt, ret_ok) = match &source.kind {
-        SourceKind::SingleFile(p) => {
-            let lower = p.to_string_lossy().to_ascii_lowercase();
-            let p_str = p.display().to_string();
-            if lower.ends_with(".parquet") {
-                (
-                    "Result(Int, Text)",
-                    format!("  rows = try files.read_parquet({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-                (
-                    "Result(Int, Text)",
-                    format!(
-                        "  (rows, _bad) = try files.read_jsonl({p_str:?}, as: {schema_name})\n"
-                    ),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".xlsx") {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_xlsx({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_csv({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            }
-        }
-        SourceKind::SqliteTable { db_path, table } => (
-            "Unit",
-            format!(
-                "  db = files.open_sqlite({:?})\n  rows = db.table({schema_name}, from: {table:?})\n",
-                db_path.display().to_string()
-            ),
-            "",
-        ),
-        _ => (
-            "Result(Int, Text)",
-            format!(
-                "  (rows, _bad) = try files.read_csv({:?}, as: {schema_name})\n",
-                source.spec
-            ),
-            "  Ok(0)\n",
-        ),
-    };
-
-    let _ = writeln!(
-        out,
-        "fn main(files: ReadFiles, console: Console) : {ret_ty}"
-    );
-    out.push_str(&load_stmt);
-    if pipeline_steps.is_empty() {
-        out.push_str("  result = rows\n");
-    } else {
-        let _ = writeln!(out, "  result = rows |> {}", pipeline_steps.join(" |> "));
-    }
-    let has_sensitive = source.table.cols.iter().any(|c| !c.tags.is_empty());
-    if has_sensitive {
-        let pub_cols: Vec<String> = source
-            .table
-            .cols
-            .iter()
-            .filter(|c| c.tags.is_empty())
-            .map(|c| format!(".{}", c.name))
-            .collect();
-        if state.group_col.is_some() {
-            out.push_str("  console.print_table(result)\n");
-        } else if !pub_cols.is_empty() {
-            let _ = writeln!(
-                out,
-                "  console.print_table(result |> select({}))",
-                pub_cols.join(", ")
-            );
-        } else {
-            out.push_str("  console.print(\"rows: #{result.count()}\")\n");
-        }
-    } else {
-        out.push_str("  console.print_table(result)\n");
-    }
-    out.push_str(ret_ok);
-    out.push_str("end\n\n");
-    out.push_str("test \"ejected peek smoke\"\n");
-    out.push_str("  assert 1 + 1 == 2\n");
-    out.push_str("end\n");
-
-    match parse_module(FileId(0), &out) {
-        Ok(m) => format_module(&m),
-        Err(_) => out,
-    }
+    pipeline_steps
+        .iter()
+        .map(|step| format!("|> {step} "))
+        .collect()
 }
 
 fn base_scalar(ty: &ScalarTy) -> &ScalarTy {
