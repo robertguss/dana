@@ -54,6 +54,10 @@ Key design rules:
   `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `Console`,
   `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
+- **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
+  `main ... : Result(Int, E)` exits with `n` for `Ok(n)`. For `Error(e)` it writes `e` to stderr
+  and exits `1`, on both `dana run` and `dana run --oracle`, and `dana run --json` reports
+  `"ok": false`. An `e` whose type carries sensitivity tags prints as `[REDACTED:<tags>]`.
 - **Keyword-delimited blocks.** Blocks open with `schema`, `struct`, `enum`, `fn`, `if`
   (block form), `case`, `for`, `while`, `table`, `examples`, or `test`, and close with `end`.
   Indentation is purely stylistic (`dana format` uses 2 spaces).
@@ -304,6 +308,21 @@ end
 8. Multiplicative: `*`, `/`, `%`
 9. Unary prefix: `-`, `try`
 10. Postfix: `.member`, `.method(args)`, `(args)`, `[index]`
+
+**Operand types.** Comparison, equality, and logical operands are checked at compile time, in
+ordinary expressions and inside `where(...)` / `derive(...)` alike. A mismatch is `E0201` on
+the operator, never a silently wrong result:
+
+- `and` / `or` take `Bool` on both sides.
+- `==` / `!=` take two operands of the same type. A `T?` operand also compares against a plain
+  `T` or `none`.
+- `<`, `<=`, `>`, `>=` take two operands of the same type, and that type must be ordered: `Int`,
+  `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Duration`, or `Bool`. A `T?` operand is
+  never ordered against a plain `T`; give it a default first (`.score ?? 0 > 80`).
+- A numeric literal adapts to the other operand (`.price > 5` on a `Decimal` column). A quoted
+  string never becomes a date, timestamp, or number: write `.placed_at > 2026-06-01T00:00:00Z`,
+  `.day > 2026-06-01`, or `.placed_at.date_in_tz("UTC") > 2026-06-01`, not
+  `.placed_at > "2026-06-01"`.
 
 ### 5.2 Bindings & Control Flow
 
@@ -581,6 +600,15 @@ over Dana Core IR) and enforces runtime redaction everywhere.
 4. **Control-flow taint (`pc`):** Inside `if sensitive_cond ... end`, impure capability calls
    (printing, writing files/DBs, HTTPS) are forbidden unless the sink allows the condition's
    tags, and any returned/assigned values inherit the condition's tags.
+5. **Whole-value flow:** A struct, enum or table-row value used as a whole carries the tags of
+   every field it can hold. Interpolating it, comparing it with `==` or `!=`, using it as a `Map`
+   key, storing it in a table cell, matching it against a literal inside a `case` pattern, or
+   passing it to `console.print`, a write, a report or an HTTP request needs a sink that allows
+   those tags. When such a value ends the program, through `stop`, a failed `try` or an
+   `Error(...)` returned from `main`, the message shows `[REDACTED:tag]` in its place. Naming a
+   field (`row.id`) or binding an untagged enum payload keeps only that field's tags. Enum
+   constructor arguments follow the struct-field rule, and a tagged value cannot flow into an
+   untagged `T?` field, parameter or return.
 
 ### 7.2 Audited Built-In Declassifiers
 
@@ -720,6 +748,92 @@ remain permitted by default.
 - Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, or `LocalSocketAllow`
   requires **both** compile-time `allows: [...]` (permitted by `dana.policy`) **and** runtime
   `--allow-export=tag1,tag2`.
+
+### 7.5 Synthetic Twins (`dana twin`)
+
+`dana twin` profiles one or more source tables and writes generated rows plus a
+`twin-manifest.json`. The profile holds aggregates only. It stays in memory and is never
+written, and no source row is copied.
+
+```sh
+dana twin customers.csv orders.csv --fk orders.customer_id=customers.customer_id --out twin.sqlite
+```
+
+**Released exactly.** These reach the twin with no threshold:
+
+- table names, column names, types and nullability, and each table's row count (`--rows` and
+  `--scale` change the count);
+- each column's share of missing values, and whether all of its values are distinct;
+- for an untagged numeric column: the minimum, the nine deciles and the maximum, and its rank
+  correlation with every other untagged numeric column of the table;
+- for an untagged `Bool` column: the share of `true`;
+- for an untagged `Date` or `Timestamp` column: the earliest and the latest value;
+- for a foreign key: the share of child values that match a parent key, and the name of each
+  child column that mirrors a parent column.
+
+A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
+`Int` column whose values are all distinct becomes `1, 2, 3, …`.
+
+**Mirrored columns.** A child column mirrors a column of another table, its parent, when the
+two have the same name, tags and type (nullability aside), every child key occurs with one value
+of the column, and that value is the parent row's value on at least 99% of the child rows whose
+key has a parent. The test compares the first 128 bits of a SHA-256 hash of each value, a
+missing value counts as a value, and only the column's name enters the profile. A twin child row
+takes its key and its mirrored columns from one generated parent row, so `orders.email` equals
+`customers.email` across the join and a parent row with a missing value gives a missing value in
+its children. A child row whose key was not drawn from a parent row keeps values of its own. So
+does a column that is not nullable when the parent row's value is missing.
+
+**Thresholded by `min_group_size`.** `--min-group-size K` defaults to 5 and cannot go below 2. A
+`min_group_size` in `dana.policy` raises it. It governs untagged text columns:
+
+- A value is released as itself, with its frequency, only when at least `K` rows hold it. When
+  some value is released and at least `K` rows hold rarer ones, those rows become `_other`.
+- When no value reaches `K` rows, the column keeps its shapes. A shape replaces each ASCII
+  digit, uppercase letter and lowercase letter of a value with its class and keeps every other
+  character. A shape is released only when at least `K` rows share it. In a released shape, a
+  digit or letter appears as itself only at a position where every value of that shape has it.
+  The other positions get random characters of their class, so a `zip` column of five-digit
+  codes yields five-digit values. A column whose values are all distinct counts up by row in its
+  most common shape (`C-0001`, `C-0002`, …) and appends the row number once the shape is full.
+- When no shape reaches `K` rows either, every row holds `synthetic_<column>_value`.
+
+**Tagged columns.** No value of a tagged column is released, at any count, and none of its text
+enters the profile. Each cell is generated from a fixed pattern picked from the column's name
+and tags, such as `synth_user_<n>_<r>@example.invalid`, `900-00-<r>` or `Synthetic Person <n>`,
+where `<n>` is the row number and `<r>` a random four-digit number. A tagged `Int` column gets
+`900000 + <n>`, or `1, 2, 3, …` when all of its source values are distinct. Every other tagged
+column gets pattern text whatever its type, so a SQLite twin with a tagged `Date` column does
+not read back under its declared types.
+
+**The manifest claim.** While rows are generated, each value bound for a tagged column is
+compared with every source value of that column, by the first 64 bits of a SHA-256 hash. A match
+is regenerated, up to 16 times. A value that a child row takes from its parent row is compared
+with the child column's source values in the same way, and a match is replaced by a value
+generated for that row alone. `zero_real_sensitive_records` is `true` when no match was left.
+It is `false` when a value still matched after the last try and was written, which happens when
+the source already holds the values the pattern produces (a large twin used as a source, for
+example). The claim covers tagged columns only. An untagged column can hold real values: a
+frequent text value, an integer key, or a shape that random characters filled with a real code.
+
+**Covered by `--epsilon E`.** Laplace noise goes into these statistics and no others:
+
+| Statistic | Noise scale |
+| --- | --- |
+| share of missing values | `1 / (E × rows)` |
+| numeric minimum, deciles and maximum | `span / (2 × E × n)`, clamped to the true minimum and maximum |
+| `Date` and `Timestamp` bounds | `span / (2 × E × n)`, rounded to a whole day or microsecond |
+| frequency of a released text value or shape | `1 / E` rows |
+
+`span` is the column's maximum minus its minimum, and `n` its number of present values. The
+threshold test uses true counts. Row counts, distinctness, `Bool` shares, correlations and
+foreign-key match shares take no noise. `--epsilon` is therefore not a differential-privacy
+guarantee for the whole twin, and on a column with many rows the temporal noise can round to
+zero.
+
+**CSV twins** quote fields as `write_csv` does and, as `sanitize_formulas: true` does, put `'`
+before a column name or text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage
+return.
 
 ---
 
@@ -1222,6 +1336,89 @@ dana --version | -V
 `dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live
 database schema validation during `dana check` is planned for Wave 1.
+
+**Verification tier:** every program that checks is in one of two tiers.
+`core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core
+verifier, the subset covered by the Lean proofs. `surface-checked` means the surface checker
+accepted the program and the Core verifier did not verify it, for one of two reasons: a
+construct is outside Core IR v0.1, or the program branches with `try` or `case` on a value
+that carries tagged columns, such as `try files.read_csv(path, as: S)` where `S` has a `[pii]`
+column. Core IR v0.1 treats the code after that branch as tagged; the surface checker keeps
+the tags on the columns.
+
+- `dana check` prints one line per checked file on stdout. A `surface-checked` line gives the
+  reason:
+
+  ```text
+  clean.dana: core-v0.1-lean-verified
+  report.dana: surface-checked (outside Core IR v0.1: a `for` loop)
+  orders.dana: surface-checked (outside Core IR v0.1: a `try` or `case` branch in function `main` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch)
+  ```
+
+- `dana check --json` prints one array: the diagnostics, then one record per checked file with
+  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier` and
+  `outside_core_reason` (`null` for a verified program). The array is not empty on a clean
+  check; the exit code says whether the check passed.
+- `dana explain` starts with a `verification tier: ...` line.
+- `dana run --json` and `dana dry-run --json` add `formal_tier` to the result of a program that
+  compiled.
+
+**Instant queries (`dana q`):** `dana q SOURCE "<pipeline>"` infers a schema for `SOURCE`, binds
+the table as `rows`, and runs the pipeline on it.
+
+```sh
+dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
+dana q orders.csv
+dana q orders.csv "|> where(.amount > 100) |> count()"
+dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers, on: .customer_id) |> limit(3)"
+```
+
+- **One argument is enough.** `dana q orders.csv` previews the file. A lone argument is the
+  source, with an empty pipeline, when it is an existing path, a `path::table` spec, or a glob
+  that matches a file. Any other lone argument is the pipeline and the source is stdin
+  (`cat orders.csv | dana q "|> limit(5)"`); text that holds `(` or `|` is never read as a glob.
+  With no source and a terminal on stdin, `dana q` prints its usage line and exits 2 and does not
+  wait for input. `dana orders.csv`, with no command word, runs `dana peek orders.csv`; a command
+  word always wins over a file of the same name.
+- **A table method can end the pipeline.** When the last `|>` stage is `count()`, `sum(.c)`,
+  `mean(.c)`, `stddev(.c)`, `profile()` or `empty?`, `dana q` calls it on the pipeline before
+  it: the first example runs as `(rows |> where(.amount > 100)).count()`. This holds for the
+  last stage of an instant query only. In a module, and in any earlier stage, these stay
+  methods (`tbl.count()`).
+- **A query that only takes the first rows skips the rest of the source.** When the whole
+  pipeline is `limit(n)`, with nothing before it but `select`, `drop` or `rename`, `dana q`
+  loads only the first `n` rows of a CSV, TSV or Parquet file, or of CSV or TSV text on stdin.
+  The column types of a CSV or TSV source then come from its first 10,000 rows, or from its
+  first `n` rows when `n` is larger, and not from the whole source. The cell values are the
+  same either way. A column whose type changes later in the file keeps the earlier type, on
+  screen and in an `--out` file: a column of integers that holds `1.5` at row 50,000 is `Int`
+  and prints `1` under `|> limit(10)`, and is `Decimal` and prints `1.0` under
+  `|> where(.n > 0) |> limit(10)`. Tags are the same in both cases. Every other pipeline loads
+  the whole source, and so does a query with `--with` or `--graduate`.
+- **`--with NAME=SOURCE` binds another source** as the table `NAME`, so one command can join two
+  files. The flag can repeat. The text is split at the first `=`, so a source path may hold
+  `=` (`--with west=sales/region=West/a.csv`). `NAME` is a lowercase identifier that is not
+  `rows` or a keyword. A tagged column of any source prints `[REDACTED:<tags>]`.
+  `--input-format`, `--sheet`, `--hive` and `--union-by-name` apply to `SOURCE` only; a `--with`
+  source is read by its file extension.
+- **`--format json` and `--format jsonl` write typed cells.** An `Int` or `Float` cell is a JSON
+  number, a `Decimal` cell is an exact JSON string (`"12.5"`), and a `Date` or `Timestamp` cell
+  is an ISO 8601 string. The MCP tool `query_dana` returns its rows the same way.
+- **`--graduate OUT.dana` writes the query as a script to keep.** The script declares the
+  inferred schema of each source and holds the pipeline in a function `query`. Its `main` reads
+  each source by the path as typed, prints the result of `query`, and prints the reason and
+  returns 1 when a read fails. Each `--with` source is one more read. `query` carries an
+  `examples` block: five synthetic rows for each source and the result the pipeline gives on
+  them, so `dana test OUT.dana` passes on the script as written. The script is already formatted
+  and passes `dana check`. A tagged column holds synthetic values in the example and prints
+  `[REDACTED]` from `main`. An untagged text column with at most 16 distinct values in its first
+  2,048 rows uses those values in the example, so a `where(.region == "East")` example keeps
+  rows. `dana q` exits 1 and writes no script when the source is stdin, a glob or a Postgres
+  table, when inference renamed a column header (the message names each header), and when the
+  result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
+  `dana repl` and the MCP tool `graduate_script` write the same script; `:graduate` uses source
+  values in the example only for a column of at most 2,048 values. When `e` cannot graduate the
+  source, `dana peek` shows the reason on its `state:` line and stays open.
 
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces

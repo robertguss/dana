@@ -20,7 +20,7 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w31_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 

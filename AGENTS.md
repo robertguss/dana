@@ -20,7 +20,12 @@ PostgreSQL Interop, Row/Aggregate Stdlib, Atomic `0700`/`0600` Private Exports, 
 Sanitization, Deterministic `shuffle`, Row-Level `suppress_small_cells` & `examples/wts/`
 Pilots (**v0.5, pre-1.0**), real-world dogfood hardening (**v0.6**), capability-gated local
 HTTP/UDS networking (**v0.7**), and Wave 0 security/privacy/pushdown hardening through **v0.7.3** —
-are complete. **`v1.0` GA is intentionally held** for sustained production soak and final
+are complete. Wave 4 (Five-Minute Depth) closed the first-use defects filed as issues #2–#12 and
+#14–#18: instant mode (`dana q`, `peek`, `diff`, `trace`, `twin` and the MCP `query_dana` tool)
+loads through the columnar readers, and `dana check` reports whether a program is inside the
+Lean-verified Core IR v0.1 subset. That subset is narrow today: all 13 verified examples compile
+as `surface-checked`, each naming the first construct that puts it outside.
+**`v1.0` GA is intentionally held** for sustained production soak and final
 hardening sign-off. Run `make check-all` (or `make check-v07`) after
 changes to `grammar/`, `examples/`, `formal/`, `src/`, or `docs/reference/README.md`. The verified corpus contains 13 example scripts: 11 top-level
 `examples/*.dana` plus `examples/wts/export_colab_parquet.dana` and
@@ -57,18 +62,20 @@ make test-wave0            # run Wave 0 security/privacy/pushdown hardening suit
 make test-wave1            # run Wave 1 UX/REPL/instant-mode/MCP/reports/kernel/CLI suites
 make test-wave2            # run Wave 2 twin/attest/trace/LSP/lineage/schema-clauses suites
 make test-wave3            # run Wave 3 S3-SigV4/quarantine/spill/regex/stats/DP suites
+make test-wave4            # run Wave 4 checker/verifier agreement, columnar instant mode, first-touch CLI & twin suites
 make test-diff             # run Lean/oracle/VM/SQL-pushdown differential verification suites (6,000+ cases)
 make fuzz-parsers          # run 13-parser zero-crate fuzzer (--release)
-make fuzz-soak             # run extended differential soak & 47-probe adversarial privacy suite (--release)
+make fuzz-soak             # run extended differential soak & adversarial privacy red-team suite (--release)
 make soak                  # run 10,000-case extended differential soak (DANA_SOAK_CASES=10000)
 make learnability          # run Phase 5C deterministic AI learnability grading harness
 make bench                 # build release binary and run Dana vs. Python/Pandas/Polars benchmarks
+make gate-wave4            # build release binary and run the Wave 4 fresh-user gate on a generated 1 GB CSV (fixtures in /tmp/dana-wave4-gate)
 make keel-qa               # run black-box keel-stack QA suite (requires keel-stack CLIs on PATH)
 make check-all             # run grammar, formal, and oracle checks end-to-end
 make check-v04             # run full v0.4 verification (grammar, formal, oracle, fuzz-parsers, fuzz-soak, learnability)
 make check-v05             # run full v0.5 verification (grammar, formal, oracle, fuzz-parsers, fuzz-soak, learnability)
 make check-v07             # run full v0.7.3/Wave 0 verification gate
-make check-v10             # run full v1.0 Waves 0–3 release verification gate
+make check-v10             # run full v1.0 Waves 0–4 release verification gate
 ```
 
 ## Non-Negotiable Engineering Rules

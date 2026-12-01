@@ -1,27 +1,32 @@
 //! Zero-boilerplate CLI query runner (`dana q`) over files, globs, Hive partitions, stdin,
 //! SQLite (`file.db::table`), and Postgres with full privacy enforcement and `--graduate`.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::base::FileId;
+use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
-use crate::formats::glob::{InstantLoadOpts, LoadedSource, SourceKind, load_instant_source};
-use crate::formats::infer::{InferFormat, default_schema_name_from_path};
-use crate::formats::json::{JsonValue, to_json_compact};
+use crate::ffi::tty::is_stdin_tty;
+use crate::formats::csv::{format_csv_table, push_csv_escaped};
+use crate::formats::glob::{
+    InstantLoadOpts, expand_glob, has_glob_meta, load_instant_source, split_db_table_spec,
+};
+use crate::formats::infer::InferFormat;
+use crate::formats::json::{
+    JsonValue, format_json_array_table, format_jsonl_table, to_json_compact,
+};
 use crate::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
-use crate::lower::lower_program;
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{
-    TableRow, TableVal, Val, redact_tags, render_decimal, render_public_val,
-};
-use crate::repl::{format_repl_value, render_table_ty_as_schema};
+use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
+use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
-use crate::syntax::{format_module, parse_module};
-use crate::vm::{VmConfig, eval_exec_entry_vm};
+use crate::syntax::{TokenKind, lex};
+use crate::vm::instant::{InstantSource, ROWS, compile_instant, eval_instant, load_rows_for};
+
+const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryOutputFormat {
@@ -50,6 +55,7 @@ impl QueryOutputFormat {
 #[derive(Clone, Debug)]
 pub struct QueryRequest {
     pub source_spec: String,
+    pub with_sources: Vec<(String, String)>,
     pub pipeline: String,
     pub format: QueryOutputFormat,
     pub out_file: Option<PathBuf>,
@@ -67,6 +73,7 @@ pub struct QueryOutcome {
 
 pub(crate) fn cmd_query(args: &[String]) -> i32 {
     let mut from_spec: Option<String> = None;
+    let mut with_specs: Vec<String> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut format = QueryOutputFormat::Table;
     let mut out_file: Option<PathBuf> = None;
@@ -80,6 +87,8 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         let arg = args[i].as_str();
         if let Some(v) = arg.strip_prefix("--from=") {
             from_spec = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--with=") {
+            with_specs.push(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--format=") {
             match QueryOutputFormat::parse(v) {
                 Ok(f) => format = f,
@@ -121,6 +130,14 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                         return 2;
                     };
                     from_spec = Some(v.clone());
+                }
+                "--with" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana q: `--with` requires NAME=SOURCE");
+                        return 2;
+                    };
+                    with_specs.push(v.clone());
                 }
                 "--format" => {
                     i += 1;
@@ -200,9 +217,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                 "--no-hive" => load_opts.hive_partitioning = Some(false),
                 "--union-by-name" => load_opts.union_by_name = true,
                 "--help" | "-h" => {
-                    println!(
-                        "usage: dana q [--from SOURCE] [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\""
-                    );
+                    println!("{QUERY_USAGE}");
                     return 0;
                 }
                 flag if flag.starts_with('-') && flag != "-" => {
@@ -215,20 +230,29 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (source_spec, pipeline) = match (from_spec, positionals.as_slice()) {
-        (Some(src), []) => (src, String::new()),
-        (Some(src), [pipe]) => (src, pipe.clone()),
-        (None, [pipe]) => ("-".to_string(), pipe.clone()),
-        (None, [src, pipe]) => (src.clone(), pipe.clone()),
-        _ => {
-            eprintln!(
-                "dana q: expected `[SOURCE] \"<pipeline>\"` or `--from SOURCE \"<pipeline>\"`"
-            );
-            return 2;
-        }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some((source_spec, pipeline)) =
+        map_query_args(from_spec, &positionals, &cwd, is_stdin_tty())
+    else {
+        eprintln!("{QUERY_USAGE}");
+        return 2;
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let with_sources: Vec<(String, String)> =
+        match with_specs.iter().map(|w| parse_with(w)).collect() {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("dana q: {e}");
+                return 2;
+            }
+        };
+    for (i, (name, _)) in with_sources.iter().enumerate() {
+        if with_sources[..i].iter().any(|(prev, _)| prev == name) {
+            eprintln!("dana q: `--with` name `{name}` is given twice");
+            return 2;
+        }
+    }
+
     let policy = match super::load_policy_for_dir(&cwd, policy_path.as_deref()) {
         Ok(p) => p,
         Err(d) => {
@@ -239,6 +263,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
 
     let req = QueryRequest {
         source_spec,
+        with_sources,
         pipeline,
         format,
         out_file,
@@ -274,6 +299,50 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
     }
 }
 
+#[must_use]
+pub fn map_query_args(
+    from_spec: Option<String>,
+    positionals: &[String],
+    cwd: &Path,
+    stdin_is_tty: bool,
+) -> Option<(String, String)> {
+    match (from_spec, positionals) {
+        (Some(src), []) => Some((src, String::new())),
+        (Some(src), [pipe]) => Some((src, pipe.clone())),
+        (None, [src]) if is_source_arg(src, cwd) => Some((src.clone(), String::new())),
+        (None, [pipe]) if !stdin_is_tty => Some(("-".to_string(), pipe.clone())),
+        (None, [src, pipe]) => Some((src.clone(), pipe.clone())),
+        _ => None,
+    }
+}
+
+pub(super) fn is_source_arg(arg: &str, cwd: &Path) -> bool {
+    if split_db_table_spec(arg).is_some() {
+        true
+    } else if has_glob_meta(arg) {
+        !arg.contains(['(', '|']) && expand_glob(arg, cwd).is_ok()
+    } else {
+        !arg.is_empty() && cwd.join(arg).exists()
+    }
+}
+
+fn parse_with(raw: &str) -> Result<(String, String), String> {
+    let (name, spec) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("`--with` expects NAME=SOURCE, got `{raw}`"))?;
+    let is_name = lex(FileId(0), name).is_ok_and(|out| {
+        out.tokens
+            .first()
+            .is_some_and(|t| t.kind == TokenKind::Name(name.to_string()))
+    });
+    if name == ROWS || !is_name {
+        return Err(format!(
+            "`--with` name `{name}` must be a lowercase identifier that is not `rows` or a keyword"
+        ));
+    }
+    Ok((name.to_string(), spec.to_string()))
+}
+
 fn parse_infer_fmt(raw: &str) -> Result<InferFormat, String> {
     match raw.to_ascii_lowercase().as_str() {
         "csv" => Ok(InferFormat::Csv),
@@ -299,12 +368,40 @@ pub fn execute_query(
         ));
     }
 
-    let loaded = load_instant_source(&req.source_spec, base_dir, &req.load_opts)?;
+    let loaded = if req.graduate_path.is_none() && req.with_sources.is_empty() {
+        load_rows_for(
+            &req.pipeline,
+            &req.source_spec,
+            &req.load_opts,
+            base_dir,
+            policy,
+            None,
+        )?
+    } else {
+        load_instant_source(&req.source_spec, base_dir, &req.load_opts)?
+    };
+    let with_loaded = req
+        .with_sources
+        .iter()
+        .map(|(_, spec)| load_instant_source(spec, base_dir, &InstantLoadOpts::default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut sources = vec![InstantSource::rows(&loaded)];
+    for ((name, _), with) in req.with_sources.iter().zip(&with_loaded) {
+        sources.push(InstantSource::named(name, with));
+    }
     let (val, ret_lty, struct_layouts) =
-        eval_pipeline_on_source(&loaded, &req.pipeline, base_dir, policy)?;
+        eval_pipeline_on_sources(&sources, &req.pipeline, base_dir, policy)?;
 
     let graduated = if let Some(ref grad_p) = req.graduate_path {
-        let script = generate_graduated_query_script(&loaded, &req.pipeline, grad_p);
+        let mut grad_sources = vec![GraduateSource::from_loaded(
+            ROWS,
+            &loaded,
+            req.load_opts.sheet.as_deref(),
+        )?];
+        for ((name, _), with) in req.with_sources.iter().zip(&with_loaded) {
+            grad_sources.push(GraduateSource::from_loaded(name, with, None)?);
+        }
+        let script = graduate_pipeline(grad_p, grad_sources, &req.pipeline, base_dir, policy)?;
         fs::write(grad_p, &script)
             .map_err(|e| format!("failed to write `{}`: {e}", grad_p.display()))?;
         Some(grad_p.clone())
@@ -327,8 +424,8 @@ pub fn execute_query(
     })
 }
 
-fn eval_pipeline_on_source(
-    loaded: &LoadedSource,
+fn eval_pipeline_on_sources(
+    sources: &[InstantSource<'_>],
     pipeline: &str,
     base_dir: &Path,
     policy: Option<&Policy>,
@@ -340,78 +437,12 @@ fn eval_pipeline_on_source(
     ),
     String,
 > {
-    let tt = TableTy {
-        cols: loaded.table.cols.clone(),
-        ..TableTy::default()
-    };
-    let schema_src = render_table_ty_as_schema(&loaded.schema_name, &tt);
-    let trimmed = pipeline.trim();
-    let body_expr = if trimmed.is_empty() {
-        "rows".to_string()
-    } else if trimmed.starts_with("|>") {
-        format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        trimmed.to_string()
-    } else {
-        format!("rows |> {trimmed}")
-    };
-
-    let mut module_src = String::new();
-    module_src.push_str("module DanaQuery\nuse Stats\n\n");
-    let mut custom_tags = Vec::new();
-    for c in &tt.cols {
-        for t in c.tags.elems() {
-            if !crate::core::syntax::BUILT_IN_TAGS.contains(&t.as_str()) && !custom_tags.contains(t)
-            {
-                custom_tags.push(t.clone());
-            }
-        }
-    }
-    for t in &custom_tags {
-        let _ = writeln!(module_src, "tag {t}");
-    }
-    module_src.push_str(&schema_src);
-    module_src.push('\n');
-    let _ = writeln!(
-        module_src,
-        "fn __query_entry(rows: Table({}))\n  {body_expr}\nend",
-        loaded.schema_name
-    );
-
-    let mut sm = crate::base::SourceMap::new();
-    let fid = sm.add_file("<dana-q>".to_string(), module_src.clone());
-    let parsed =
-        parse_module(fid, &module_src).map_err(|d| crate::base::render_diagnostic(&d, &sm))?;
-    let resolved =
-        crate::check::resolve_module_in_dir(fid, parsed, Some(base_dir), policy.cloned(), &mut sm)
-            .map_err(|diags| {
-                diags
-                    .iter()
-                    .map(|d| crate::base::render_diagnostic(d, &sm))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })?;
-    let checked =
-        crate::check::check_resolved_with_lock(&resolved, &sm, None).map_err(|diags| {
-            diags
-                .iter()
-                .map(|d| crate::base::render_diagnostic(d, &sm))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-    let lowered = lower_program(checked).map_err(|d| crate::base::render_diagnostic(&d, &sm))?;
-    let prebound = vec![("rows".to_string(), Val::Table(loaded.table.clone()))];
+    let lowered = compile_instant(sources, pipeline, 0..pipeline.len(), base_dir, policy, None)?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
         ..RunConfig::default()
     };
-    match eval_exec_entry_vm(
-        &lowered.exec,
-        "__query_entry",
-        &prebound,
-        &run_cfg,
-        &VmConfig::default(),
-    ) {
+    match eval_instant(&lowered, sources, &run_cfg) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
             Ok((*val, *ret_lty, lowered.exec.struct_layouts))
         }
@@ -442,7 +473,12 @@ fn format_query_output(
             QueryOutputFormat::Json | QueryOutputFormat::Jsonl => {
                 Ok((to_json_compact(&JsonValue::Str(rendered)), None))
             }
-            QueryOutputFormat::Csv => Ok((format!("value\n{}\n", csv_escape(&rendered)), None)),
+            QueryOutputFormat::Csv => {
+                let mut out = String::from("value\n");
+                push_csv_escaped(&mut out, &rendered, b',');
+                out.push('\n');
+                Ok((out, None))
+            }
             QueryOutputFormat::Parquet => {
                 Err("cannot write non-table result as Parquet".to_string())
             }
@@ -460,39 +496,9 @@ fn format_query_output(
     let safe_tv = redact_table_for_output(&raw_tv, &tt, &lty.tags, allowed_show);
 
     match fmt {
-        QueryOutputFormat::Csv => {
-            let mut out = String::new();
-            let header: Vec<String> = safe_tv.cols.iter().map(|c| csv_escape(&c.name)).collect();
-            out.push_str(&header.join(","));
-            out.push('\n');
-            for row in &safe_tv.rows {
-                let cells: Vec<String> = row
-                    .cells
-                    .iter()
-                    .map(|v| csv_escape(&cell_to_plain_str(v)))
-                    .collect();
-                out.push_str(&cells.join(","));
-                out.push('\n');
-            }
-            Ok((out, None))
-        }
-        QueryOutputFormat::Jsonl => {
-            let mut out = String::new();
-            for row in &safe_tv.rows {
-                let obj = row_to_json(&safe_tv, row);
-                out.push_str(&to_json_compact(&obj));
-                out.push('\n');
-            }
-            Ok((out, None))
-        }
-        QueryOutputFormat::Json => {
-            let arr: Vec<JsonValue> = safe_tv
-                .rows
-                .iter()
-                .map(|r| row_to_json(&safe_tv, r))
-                .collect();
-            Ok((to_json_compact(&JsonValue::Array(arr)), None))
-        }
+        QueryOutputFormat::Csv => Ok((format_csv_table(&safe_tv, b','), None)),
+        QueryOutputFormat::Jsonl => Ok((format_jsonl_table(&safe_tv), None)),
+        QueryOutputFormat::Json => Ok((format_json_array_table(&safe_tv), None)),
         QueryOutputFormat::Parquet => {
             let bytes = write_parquet_bytes_with_options(
                 &safe_tv,
@@ -552,149 +558,4 @@ pub(crate) fn redact_table_for_output(
         })
         .collect();
     TableVal { cols, rows }
-}
-
-fn cell_to_plain_str(v: &Val) -> String {
-    match v {
-        Val::OptNone => String::new(),
-        Val::OptSome(inner) => cell_to_plain_str(inner),
-        Val::Decimal(d) => render_decimal(d),
-        Val::Text(s) => s.clone(),
-        other => render_public_val(other),
-    }
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
-fn row_to_json(tv: &TableVal, row: &TableRow) -> JsonValue {
-    let pairs = tv
-        .cols
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| {
-            let jv = row.cells.get(ci).map_or(JsonValue::Null, val_to_json);
-            (c.name.clone(), jv)
-        })
-        .collect();
-    JsonValue::Object(pairs)
-}
-
-fn val_to_json(v: &Val) -> JsonValue {
-    match v {
-        Val::OptNone | Val::Unit => JsonValue::Null,
-        Val::OptSome(inner) => val_to_json(inner),
-        Val::Bool(b) => JsonValue::Bool(*b),
-        Val::Int(n) => JsonValue::Number(n.to_string()),
-        Val::Decimal(d) => JsonValue::Number(render_decimal(d)),
-        Val::Float(f) => {
-            let x = f.to_f64();
-            if x.is_finite() {
-                JsonValue::Number(x.to_string())
-            } else {
-                JsonValue::Null
-            }
-        }
-        Val::Text(s) => JsonValue::Str(s.clone()),
-        other => JsonValue::Str(render_public_val(other)),
-    }
-}
-
-/// Generate a standalone, canonically formatted Dana script for `dana q --graduate`.
-#[must_use]
-pub fn generate_graduated_query_script(
-    source: &LoadedSource,
-    pipeline: &str,
-    out_path: &Path,
-) -> String {
-    let mod_name = default_schema_name_from_path(out_path);
-    let schema_name = &source.schema_name;
-    let trimmed = pipeline.trim();
-    let pipe_expr = if trimmed.is_empty() {
-        "rows".to_string()
-    } else if trimmed.starts_with("|>") {
-        format!("rows {trimmed}")
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        trimmed.to_string()
-    } else {
-        format!("rows |> {trimmed}")
-    };
-
-    let mut out = String::new();
-    let _ = writeln!(out, "module {mod_name}\nuse Stats\n");
-    out.push_str(&source.inferred.render_dana());
-    out.push('\n');
-
-    let (ret_ty, load_stmt, ret_ok) = match &source.kind {
-        SourceKind::SingleFile(p) => {
-            let lower = p.to_string_lossy().to_ascii_lowercase();
-            let p_str = p.display().to_string();
-            if lower.ends_with(".parquet") {
-                (
-                    "Result(Int, Text)",
-                    format!("  rows = try files.read_parquet({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-                (
-                    "Result(Int, Text)",
-                    format!(
-                        "  (rows, _bad) = try files.read_jsonl({p_str:?}, as: {schema_name})\n"
-                    ),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".xlsx") {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_xlsx({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_csv({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            }
-        }
-        SourceKind::SqliteTable { db_path, table } => (
-            "Unit",
-            format!(
-                "  db = files.open_sqlite({:?})\n  rows = db.table({schema_name}, from: {table:?})\n",
-                db_path.display().to_string()
-            ),
-            "",
-        ),
-        _ => (
-            "Result(Int, Text)",
-            format!(
-                "  (rows, _bad) = try files.read_csv({:?}, as: {schema_name})\n",
-                source.spec
-            ),
-            "  Ok(0)\n",
-        ),
-    };
-
-    let _ = writeln!(
-        out,
-        "fn main(files: ReadFiles, console: Console) : {ret_ty}"
-    );
-    out.push_str(&load_stmt);
-    let _ = writeln!(out, "  result = {pipe_expr}");
-    out.push_str("  console.print(\"rows: #{result.count()}\")\n");
-    out.push_str(ret_ok);
-    out.push_str("end\n\n");
-    out.push_str("test \"graduated query smoke\"\n");
-    out.push_str("  assert 1 + 1 == 2\n");
-    out.push_str("end\n");
-
-    match parse_module(FileId(0), &out) {
-        Ok(m) => format_module(&m),
-        Err(_) => out,
-    }
 }

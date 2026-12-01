@@ -14,10 +14,13 @@ use dana::ffi::sqlite::{SqliteConn, SqliteOpenMode};
 use dana::formats::glob::{
     InstantLoadOpts, expand_glob, extract_hive_partitions, glob_match, load_instant_source,
 };
+use dana::formats::json::{JsonValue, parse_json};
 use dana::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
 };
 use dana::lower::lower_program;
+use dana::mcp::{McpConfig, McpServer};
+use dana::repl::{ReplConfig, ReplOutput, ReplSession};
 use dana::runtime::{RunConfig, RunResult};
 use dana::syntax::{format_module, parse_module};
 use dana::vm::{VmConfig, run_exec_program_vm, run_program_tests_vm};
@@ -27,12 +30,13 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w13_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
 fn check_and_test_graduated_script(path: &Path, dir: &Path) -> TestResult {
     let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    assert!(!src.contains("1 + 1 == 2"), "placeholder test in:\n{src}");
     let mut sm = SourceMap::new();
     let fid = sm.add_file(path.display().to_string(), src.clone());
     let parsed = parse_module(fid, &src).map_err(|d| format!("parse failed: {d:?}\n{src}"))?;
@@ -105,7 +109,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
             ..InstantLoadOpts::default()
         },
     )?;
-    assert_eq!(loaded.table.rows.len(), 3);
+    assert_eq!(loaded.table.total_rows(), 3);
     let col_names: Vec<&str> = loaded.table.cols.iter().map(|c| c.name.as_str()).collect();
     assert!(col_names.contains(&"year"));
     assert!(col_names.contains(&"month"));
@@ -120,7 +124,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
 
     let pq_path = dir.join("merged.parquet");
     let pq_bytes = write_parquet_bytes_with_options(
-        &loaded.table,
+        &loaded.table.to_table_val(),
         ParquetWriteOptions {
             compression: ParquetCompression::Uncompressed,
             ..ParquetWriteOptions::default()
@@ -128,7 +132,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
     )?;
     fs::write(&pq_path, pq_bytes).map_err(|e| e.to_string())?;
     let loaded_pq = load_instant_source("merged.parquet", &dir, &InstantLoadOpts::default())?;
-    assert_eq!(loaded_pq.table.rows.len(), 3);
+    assert_eq!(loaded_pq.table.total_rows(), 3);
 
     let stdin_loaded = load_instant_source(
         "-",
@@ -141,7 +145,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
             ..InstantLoadOpts::default()
         },
     )?;
-    assert_eq!(stdin_loaded.table.rows.len(), 2);
+    assert_eq!(stdin_loaded.table.total_rows(), 2);
     assert!(
         stdin_loaded
             .table
@@ -162,7 +166,7 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
     drop(conn);
 
     let db_loaded = load_instant_source("local.db::customers", &dir, &InstantLoadOpts::default())?;
-    assert_eq!(db_loaded.table.rows.len(), 2);
+    assert_eq!(db_loaded.table.total_rows(), 2);
     assert!(
         db_loaded
             .table
@@ -263,6 +267,7 @@ fn dana_q_runs_pipelines_redacts_all_formats_and_graduates() -> TestResult {
         let outcome = execute_query(
             &QueryRequest {
                 source_spec: csv.display().to_string(),
+                with_sources: Vec::new(),
                 pipeline: "where(.amount >= 150) |> sort_desc(.amount)".to_string(),
                 format: fmt,
                 out_file: None,
@@ -280,6 +285,75 @@ fn dana_q_runs_pipelines_redacts_all_formats_and_graduates() -> TestResult {
     }
 
     check_and_test_graduated_script(&grad_path, &dir)?;
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn repl_graduate_and_mcp_graduate_script_pass_the_check_and_test_helper() -> TestResult {
+    let dir = temp_dir("grad_paths");
+    fs::write(
+        dir.join("orders.csv"),
+        "id,email,region,amount\n1,alice@example.com,west,100\n2,bob@example.com,east,250\n3,carol@example.com,west,150\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut session = ReplSession::new(ReplConfig {
+        work_dir: dir.clone(),
+        ..ReplConfig::default()
+    })
+    .map_err(|d| format!("{d:?}"))?;
+    for line in [
+        "orders = untyped.read_csv(\"orders.csv\")",
+        "big = orders |> where(.amount >= 150) |> sort_desc(.amount)",
+        ":graduate from_repl.dana",
+    ] {
+        if let ReplOutput::Error(e) = session.eval_input(line) {
+            return Err(format!("`{line}`: {e}"));
+        }
+    }
+    let from_repl = dir.join("from_repl.dana");
+    check_and_test_graduated_script(&from_repl, &dir)?;
+    let repl_script = fs::read_to_string(&from_repl).map_err(|e| e.to_string())?;
+    assert!(
+        repl_script.contains("files.read_csv(\"orders.csv\", as: Orders)"),
+        "{repl_script}"
+    );
+    assert!(!repl_script.contains("@example.com"), "{repl_script}");
+
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+    let reply = server
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"graduate_script","arguments":{"source":"orders.csv","pipeline":"where(.amount >= 150)","name":"from_mcp.dana"}}}"#,
+        )
+        .ok_or("no MCP reply")?;
+    let payload = reply
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| match c {
+            JsonValue::Array(items) => items.first(),
+            _ => None,
+        })
+        .and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str)
+        .ok_or("MCP reply has no text")?;
+    let payload = parse_json(payload).map_err(|e| format!("{e:?}: {payload}"))?;
+    let mcp_script = payload
+        .get("script")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("no script in {payload:?}"))?;
+    assert!(
+        mcp_script.contains("files.read_csv(\"orders.csv\", as: Orders)"),
+        "{mcp_script}"
+    );
+    assert!(!mcp_script.contains("@example.com"), "{mcp_script}");
+    let from_mcp = dir.join("from_mcp.dana");
+    fs::write(&from_mcp, mcp_script).map_err(|e| e.to_string())?;
+    check_and_test_graduated_script(&from_mcp, &dir)?;
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -311,22 +385,21 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
         &dir,
         &InstantLoadOpts::default(),
     )?;
-    let report = diff_datasets(&left, &right, Some("id"), &TagSet::empty());
+    let report = diff_datasets(&left, &right, Some("id"), &TagSet::empty())?;
 
     let kd = report.key_diff.as_ref().ok_or("missing key diff")?;
     assert_eq!(kd.inserted, 1);
     assert_eq!(kd.deleted, 1);
     assert_eq!(kd.updated, 3);
-    assert!(
-        kd.sample_changes
-            .iter()
-            .all(|line| !line.contains("alice_new@example.com")
-                && !line.contains("alice@example.com"))
-    );
-    assert!(
-        kd.sample_changes
-            .iter()
-            .any(|line| line.contains("[REDACTED:pii]"))
+    assert_eq!(
+        kd.sample_changes,
+        [
+            "~ key=1: email: [REDACTED:pii] -> [REDACTED:pii], score: 10 -> 90",
+            "~ key=2: score: 12 -> 95",
+            "~ key=3: score: 11 -> 92",
+            "- key=4",
+            "+ key=5",
+        ]
     );
 
     assert!(two_sample_ks(&[10.0, 11.0, 12.0, 13.0], &[90.0, 92.0, 95.0, 98.0]) > 0.9);
@@ -351,6 +424,19 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
     assert!(html.contains("<!DOCTYPE html>"));
     let json = render_dataset_diff(&report, DiffFormat::Json);
     assert!(json.contains("\"privacy_regressions\""));
+    assert!(
+        json.contains(
+            r#""drift":[{"column":"id","ks":0.250000,"psi":6.214583,"left_mean":2.500000,"right_mean":2.750000},{"column":"score","ks":1.000000,"psi":27.630993,"left_mean":11.500000,"right_mean":93.750000}]"#
+        ),
+        "{json}"
+    );
+    let terminal = render_dataset_diff(&report, DiffFormat::Terminal);
+    assert!(
+        terminal.contains(
+            "  id: KS=0.250 PSI=6.215 mean=2.500->2.750 hist=█▁█▁█▁█▁ -> █▁█▁█▁▁█\n  score: KS=1.000 PSI=27.631 mean=11.500->93.750 hist=█▁▁▁▁▁▁▁ -> ▁▁▁▁▁▁▁█\n"
+        ),
+        "{terminal}"
+    );
 
     let v1 = "module M\nschema S\n  id: Int\n  email: Text [pii]\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\"), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 10)\nend\n";
     let v2 = "module M\nschema S\n  id: Int\n  email: Text\n  dept: Text\nend\nfn main(out: WriteFiles(\"out\", allows: [pii]), rows: Table(S)) : Unit\n  safe = rows |> drop(.email) |> group_by(.dept) |> summarize(n: count()) |> suppress_small_groups(min: 3)\nend\n";
@@ -373,6 +459,135 @@ fn dana_diff_key_rows_ks_psi_drift_and_privacy_regression() -> TestResult {
             .iter()
             .any(|r| r.contains("newly allows sensitive tags [pii]"))
     );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn peek_screen(loaded: &dana::formats::glob::LoadedSource, keys: &str) -> Result<String, String> {
+    let mut input = Cursor::new(format!("{keys}q").into_bytes());
+    let mut screen = Vec::new();
+    run_peek_with_io(
+        loaded,
+        &TagSet::empty(),
+        None,
+        100,
+        15,
+        &mut input,
+        &mut screen,
+    )?;
+    String::from_utf8(screen).map_err(|e| e.to_string())
+}
+
+#[test]
+fn peek_keystroke_screens_for_sort_jump_filter_group_and_profile() -> TestResult {
+    let dir = temp_dir("peek_screens");
+    fs::write(
+        dir.join("people.csv"),
+        "id,email,region,amount,score,joined\n\
+         1,alice@example.com,west,100,7.5,2024-03-01\n\
+         2,bob@example.com,east,250,,2023-12-25\n\
+         3,carol@example.com,west,150,9.25,2024-01-15\n\
+         4,dave@example.com,north,75,3,2024-02-10\n\
+         5,erin@example.com,east,300,8,2023-11-05\n\
+         6,frank@example.com,west,125,,2024-04-20\n\
+         7,grace@example.com,south,90,6.5,2024-05-01\n\
+         8,heidi@example.com,east,410,5,2023-10-31\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let loaded = load_instant_source("people.csv", &dir, &InstantLoadOpts::default())?;
+    let head = "dana peek | people.csv | 8 rows x 6 cols | tags:[pii] | keys: j/k h/l /filter s:sort c:group p:profile e:eject q:quit\n";
+
+    for (keys, body) in [
+        (
+            "lslls",
+            "state: sort=.amount asc | blocked: cannot sort on redacted sensitive column\n\
+             col [4]: amount (Int) nulls:░░░░░░ 0% spark:█▅▁▁▃▃▁▃\n\
+             | id | email          | region |*amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 7  | [REDACTED:pii] | south  | 90     | 6.5   | 2024-05-01 |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             showing 0..5 of 8 matched rows\n",
+        ),
+        (
+            "llllG",
+            "col [5]: score (Decimal?) nulls:█░░░░░ 25% spark:█▁█▁████\n\
+             | id | email          | region | amount |*score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 5  | [REDACTED:pii] | east   | 300    | 8.0   | 2023-11-05 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             | 7  | [REDACTED:pii] | south  | 90     | 6.5   | 2024-05-01 |\n\
+             | 8  | [REDACTED:pii] | east   | 410    | 5.0   | 2023-10-31 |\n\
+             showing 3..8 of 8 matched rows\n",
+        ),
+        (
+            "/west\n",
+            "state: filter=\"west\"\n\
+             col [1]: id (Int) nulls:░░░░░░ 0% spark:████████\n\
+             |*id | email          | region | amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             | 6  | [REDACTED:pii] | west   | 125    | none  | 2024-04-20 |\n\
+             showing 0..3 of 3 matched rows\n",
+        ),
+        (
+            "/alice\n",
+            "state: filter=\"alice\"\n\
+             col [1]: id (Int) nulls:░░░░░░ 0% spark:████████\n\
+             |*id | email | region | amount | score | joined |\n\
+             | -- | ----- | ------ | ------ | ----- | ------ |\n\
+             showing 0..0 of 0 matched rows\n",
+        ),
+        (
+            "llc",
+            "state: group_by=.region\n\
+             col [3]: region (Text) nulls:░░░░░░ 0%\n\
+             | region | count |\n\
+             | --- | --- |\n\
+             | east | 3 |\n\
+             | west | 3 |\n\
+             | north | 1 |\n\
+             | south | 1 |\n",
+        ),
+        (
+            "lc",
+            "state: blocked: cannot group on redacted sensitive column\n\
+             col [2]: email (Text) [REDACTED:pii]\n\
+             | id |*email          | region | amount | score | joined     |\n\
+             | -- | -------------- | ------ | ------ | ----- | ---------- |\n\
+             | 1  | [REDACTED:pii] | west   | 100    | 7.5   | 2024-03-01 |\n\
+             | 2  | [REDACTED:pii] | east   | 250    | none  | 2023-12-25 |\n\
+             | 3  | [REDACTED:pii] | west   | 150    | 9.25  | 2024-01-15 |\n\
+             | 4  | [REDACTED:pii] | north  | 75     | 3.0   | 2024-02-10 |\n\
+             | 5  | [REDACTED:pii] | east   | 300    | 8.0   | 2023-11-05 |\n\
+             showing 0..5 of 8 matched rows\n",
+        ),
+        (
+            "p",
+            "Dataset Profile (8 rows, 6 cols)\n\
+             | Column | Type     | Null %     | Distinct   | Summary                                                           | Sparkline |\n\
+             | ------ | -------- | ---------- | ---------- | ----------------------------------------------------------------- | --------- |\n\
+             | id     | Int      | 0.0% (0)   | 8          | mean=4.5 sd=2.449 min=1 p25=2.75 med=4.5 p75=6.25 max=8           | ████████  |\n\
+             | email  | Text     | [REDACTED] | [REDACTED] | [REDACTED:pii]                                                    | -         |\n\
+             | region | Text     | 0.0% (0)   | 4          | top: \"east\" (3), \"west\" (3), \"north\" (1)                          | -         |\n\
+             | amount | Int      | 0.0% (0)   | 8          | mean=187.5 sd=120.238 min=75 p25=97.5 med=137.5 p75=262.5 max=410 | █▆▁▁▃▃▁▃  |\n\
+             | score  | Decimal? | 25.0% (2)  | 6          | mean=6.542 sd=2.25 min=3 p25=5.375 med=7 p75=7.875 max=9.25       | █▁█▁████  |\n\
+             | joined | Date     | 0.0% (0)   | 8          | top: \"2023-10-31\" (1), \"2023-11-05\" (1), \"2023-12-25\" (1)         | -         |\n",
+        ),
+    ] {
+        let screen = peek_screen(&loaded, keys)?;
+        assert!(!screen.contains("@example.com"), "keys {keys:?}: {screen}");
+        assert_eq!(
+            screen.rsplit("\x1b[2J\x1b[H").next().unwrap_or_default(),
+            format!("{head}{body}"),
+            "keys {keys:?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

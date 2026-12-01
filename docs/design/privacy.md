@@ -81,6 +81,18 @@ The effective sensitivity of emitting a column `c` from table `T` is always
 - Outside table pipelines, branching on a tagged condition (`if`, `case`, `while`) elevates
   the block's **program-counter label** `pc := pc ∪ tags(cond)`. Every value produced or
   effect invoked inside that branch inherits `pc`.
+- `tags(cond)` is the value's own label. A `case` or `try` on a value whose payload is tagged
+  (a `Result` holding a table with a `[pii]` column) does not elevate `pc` by the payload's
+  tags; those tags stay on the values the arms bind. Code after
+  `try files.read_csv(path, as: S)` is therefore public when `S` has tagged columns, and every
+  value derived from a tagged column keeps its tags: a count, an emptiness test or a lookup
+  over rows filtered on a tagged column is tagged, and branching on it elevates `pc`.
+
+The Core IR v0.1 verifier is stricter at this one point: its `Case` rule elevates `pc` by the
+payload's tags as well, so it rejects a program that reads a tagged schema through `try` or
+`case` and then writes untagged output. The compiler runs such a program as `surface-checked`
+and says why. [core-ir.md](core-ir.md) (section 4) states both rules, the exact condition, and
+the Core IR v0.2 follow-up.
 
 ### Relational Pipeline Propagation Rules
 
@@ -274,6 +286,40 @@ logs or an AI agent's context window. Dana enforces **safe-by-default runtime re
 | **`dana repl`** | Prints tables directly. | Auto-redacts tagged columns (`[REDACTED:pii]`) by default. Local interactive display requires explicit `--show-sensitive=pii,ferpa` (blocked if `dana.policy` sets `forbid repl_show_sensitive`). |
 | **`dana explain`** | Prints query plan & SQL pushdown split. | Also prints the exact **sensitivity provenance trace**: every line where tags enter, propagate into `row_tags`, get cleared by an audited declassifier, or exit an authorized sink. |
 | **`dana fake`** | Generates deterministic typed fixture tables. | Generates deterministic, realistic synthetic fixtures matching types, `where` constraints, and format hints (e.g., `user_001@example.invalid`) so AI agents can develop and test with **zero real records**. |
+| **`dana twin`** | Releases aggregates of the source and values generated from them (see 5.1). | A tagged column's values never enter the profile, the manifest or the twin; each cell comes from a fixed pattern, and every generated value is checked against the source. |
+
+### 5.1 Synthetic Twins (`dana twin`)
+
+`dana twin` is a release path outside the type system: it reads tables through the instant
+loader and writes a twin and a manifest with no `allows:` capability. Its rules are therefore
+fixed in the generator, and `docs/reference/README.md` §7.5 lists every statistic it releases.
+
+- **Tagged values are never released.** For a tagged column the in-memory profile keeps the
+  share of missing values, whether the values are distinct, the average value length, the
+  pattern to generate from, and a sorted list of 64-bit SHA-256 prefixes of the source values.
+  The list exists only for the check below. It is never written, and printing a profile shows
+  `SourceHashes(..)` in its place.
+- **Text is thresholded.** An untagged text value is released only when at least
+  `min_group_size` rows hold it. Otherwise only a character-class shape shared by at least
+  `min_group_size` rows is released, and a literal digit or letter only at a position where
+  every value of that shape has it.
+- **The manifest claim is a check.** Each generated value of a tagged column is compared with
+  the source hashes before its chunk is written or reused as a foreign-key parent. A match is
+  regenerated up to 16 times. `zero_real_sensitive_records` is `false` when a match was left. A
+  hash-prefix collision only regenerates a value.
+- **Which columns mirror a parent is released, for tagged columns too.** For a foreign key the
+  profile lists each child column that has a parent column's name, type and tags, holds one
+  value for each child key, and equals the parent row's value on at least 99% of the child rows
+  whose key has a parent. The test compares 128-bit SHA-256 prefixes of the values and keeps
+  the column's name alone. A twin child row takes the generated value of the parent row its key
+  came from. The tags are equal, so a tagged child column receives only a value generated from
+  a pattern, and that value is still compared with the child column's own source hashes. A
+  match is replaced by a value generated for that row.
+- **Not thresholded.** Numeric minimum, deciles and maximum, temporal bounds, `Bool` shares,
+  correlations, row counts and foreign-key match shares are released from untagged columns at
+  any group size, and so is the list of mirrored columns. `--epsilon` adds Laplace noise to
+  missing-value shares, numeric quantiles, temporal bounds and text frequencies. It is not an
+  end-to-end differential-privacy guarantee.
 
 ---
 
@@ -312,6 +358,14 @@ Being honest about boundaries matters as much as the proof itself:
   explicit `.stop` executed conditionally under a sensitive `pc` is observable and can leak an
   entire small-domain sensitive value in one run (though explicit `.stop` diagnostic payloads
   are proven redacted by Theorem 2E when the detail expression evaluates normally).
+- **The outcome of a file read is public.** The `Result` of a file read has the label `[]`,
+  and the `line`, `column` and `error_kind` columns of its `bad_rows` table are public. The
+  number of quarantined rows, and whether a read with `on_bad_rows: :error` fails, can
+  therefore depend on a tagged cell: with `email: Text [pii] where . != "alice@x.com"`, a
+  program may print whether `bad_rows` is empty. This is accepted. A constraint is a predicate
+  the schema's author chooses, and the same author writes the tag. Database reads do not apply
+  constraints. The Core IR v0.1 `Case` rule would cover this flow, because it taints the code
+  after the branch with the payload's tags; the surface rule does not.
 - **Database schema & tag fidelity (`progRespectsDB`)**: stored database tables read via
   `SourceDB` are trusted to match their declared `SourceDB` / `schema.lock` column types and
   sensitivity tags (verified offline against `schema.lock` and at runtime by the DB driver).

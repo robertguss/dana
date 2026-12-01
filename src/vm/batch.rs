@@ -325,6 +325,15 @@ impl Column {
     }
 
     #[must_use]
+    pub fn is_null(&self, row: usize) -> bool {
+        match (&self.validity, &self.data) {
+            (Some(valid), _) => !valid.is_valid(row),
+            (None, ColumnData::Generic(vals)) => matches!(vals.get(row), Some(Val::OptNone)),
+            _ => false,
+        }
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }

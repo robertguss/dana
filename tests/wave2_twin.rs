@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use dana::formats::crypto::{sha256, to_hex_lower};
 use dana::formats::glob::{InstantLoadOpts, load_instant_source};
 use dana::formats::twin::{
     ColMarginal, FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts,
@@ -14,7 +15,7 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w21_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
@@ -119,8 +120,8 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         &TwinSynthOpts {
             seed: 77,
             row_override: Some(200),
-            scale: 1.0,
             format: TwinOutputFormat::Sqlite,
+            ..TwinSynthOpts::default()
         },
     )?;
 
@@ -129,29 +130,21 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
             .contains("\"zero_real_sensitive_records\":true")
     );
     assert!(res.manifest_json.contains("\"epsilon\":2"));
-    let sqlite_bytes = fs::read(&sqlite_out).map_err(|e| e.to_string())?;
-    let sqlite_lossy = String::from_utf8_lossy(&sqlite_bytes);
-    for secret in &real_secrets {
-        assert!(
-            !sqlite_lossy.contains(secret),
-            "REAL PII LEAKED into synthetic twin DB: {secret}"
-        );
-        assert!(
-            !res.manifest_json.contains(secret),
-            "REAL PII LEAKED into twin manifest: {secret}"
-        );
-    }
-
-    let (_, syn_cust) = res
-        .tables
-        .iter()
-        .find(|(n, _)| n == "customers")
-        .ok_or("missing customers")?;
-    let (_, syn_ord) = res
-        .tables
-        .iter()
-        .find(|(n, _)| n == "orders")
-        .ok_or("missing orders")?;
+    assert_eq!(
+        res.tables,
+        [("customers".to_string(), 200), ("orders".to_string(), 200)]
+    );
+    let read_back = |table: &str| {
+        load_instant_source(
+            &format!("{}::{table}", sqlite_out.display()),
+            &dir,
+            &InstantLoadOpts::default(),
+        )
+        .map(|loaded| loaded.table.to_table_val())
+    };
+    let syn_cust = &read_back("customers")?;
+    let syn_ord = &read_back("orders")?;
+    assert_eq!((syn_cust.rows.len(), syn_ord.rows.len()), (200, 200));
 
     // Check synthesized emails use @example.invalid
     let email_idx = syn_cust
@@ -221,13 +214,58 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         &TwinSynthOpts {
             seed: 99,
             row_override: Some(50),
-            scale: 1.0,
             format: TwinOutputFormat::Parquet,
+            ..TwinSynthOpts::default()
         },
     )?;
     assert!(pq_dir.join("customers.parquet").is_file());
     assert!(pq_dir.join("orders.parquet").is_file());
     assert!(pq_res.manifest_path.is_file());
+
+    let csv_dir = dir.join("twin_csv");
+    let csv_res = synthesize_twin(
+        &profile,
+        &csv_dir,
+        &TwinSynthOpts {
+            seed: 99,
+            row_override: Some(5000),
+            format: TwinOutputFormat::Csv,
+            ..TwinSynthOpts::default()
+        },
+    )?;
+    let artifacts = [
+        pq_dir.join("customers.parquet"),
+        pq_dir.join("orders.parquet"),
+        csv_dir.join("customers.csv"),
+        csv_dir.join("orders.csv"),
+        sqlite_out,
+        res.manifest_path,
+        pq_res.manifest_path,
+        csv_res.manifest_path,
+    ];
+    let mut digests = Vec::new();
+    for artifact in &artifacts {
+        let bytes = fs::read(artifact).map_err(|e| format!("{}: {e}", artifact.display()))?;
+        let lossy = String::from_utf8_lossy(&bytes);
+        for secret in &real_secrets {
+            assert!(
+                !lossy.contains(secret),
+                "REAL PII LEAKED into {}: {secret}",
+                artifact.display()
+            );
+        }
+        digests.push(to_hex_lower(&sha256(&bytes)));
+    }
+    assert_eq!(
+        digests[..4],
+        [
+            "1e4b5b8361588f11ae36e7c7ce85f9a170a9faf8b3d53af6ccbb808cb4ff0cf9",
+            "1f1fba7ddea6107b9ba664873e8b7e4621def0dc04188916c41070eb88fbdfa3",
+            "5d6432d91b8cd29e2b22ad9b8e33c2fd7ba41b99c403d30c9e0568b896e85bb3",
+            "86d4ffe7cde0e65dcc620d56fd60a0272e6d1bbd5912a89028264525dc87d3a2"
+        ],
+        "Parquet and three-chunk CSV twins differ from the pinned bytes"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

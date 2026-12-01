@@ -344,7 +344,7 @@ end
     assert!(!col.tags.contains("pii"));
     assert!(!col.tags.contains("custom_id"));
     assert!(
-        checked.exec.try_to_core_program().is_none(),
+        checked.exec.try_to_core_program().is_err(),
         "custom clears must opt out of Core IR v0.1 lowering"
     );
 
@@ -365,7 +365,7 @@ end
 "#;
     let default_checked = check_src(default_src)?;
     assert!(
-        default_checked.exec.try_to_core_program().is_some(),
+        default_checked.exec.try_to_core_program().is_ok(),
         "default pii clearance must preserve Core IR v0.1 lowering"
     );
 

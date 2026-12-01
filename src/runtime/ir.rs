@@ -2179,21 +2179,8 @@ impl ExecProgram {
     }
 
     /// Extract a pure Core IR v0.1 [`Program`] if every construct in `self` lies within
-    /// the Lean-verified Core IR v0.1 subset. Returns `None` if Phase 2 runtime extensions are used.
-    #[must_use]
-    pub fn try_to_core_program(&self) -> Option<Program> {
-        if let Some(p) = &self.policy
-            && (p.forbid_local_http
-                || p.forbid_local_socket
-                || p.forbid_raw_sql
-                || p.forbid_https
-                || p.forbid_write_files
-                || p.forbid_secret
-                || !p.allow_local_http.is_empty()
-                || !p.allow_local_socket.is_empty())
-        {
-            return None;
-        }
+    /// the Lean-verified Core IR v0.1 subset, or a short name for the first construct outside it.
+    pub fn try_to_core_program(&self) -> Result<Program, String> {
         let mut funs = Vec::with_capacity(self.funs.len());
         for f in &self.funs {
             if f.params
@@ -2201,7 +2188,7 @@ impl ExecProgram {
                 .any(|(_, l)| ty_uses_phase7_local_cap(&l.ty))
                 || ty_uses_phase7_local_cap(&f.ret.ty)
             {
-                return None;
+                return Err("a `LocalHttpAllow` or `LocalSocketAllow` capability".to_string());
             }
             let body = try_exec_expr_to_core(&f.body)?;
             funs.push(FunDecl {
@@ -2213,6 +2200,18 @@ impl ExecProgram {
                 ret: f.ret.clone(),
                 body,
             });
+        }
+        if let Some(p) = &self.policy
+            && (p.forbid_local_http
+                || p.forbid_local_socket
+                || p.forbid_raw_sql
+                || p.forbid_https
+                || p.forbid_write_files
+                || p.forbid_secret
+                || !p.allow_local_http.is_empty()
+                || !p.allow_local_socket.is_empty())
+        {
+            return Err("a `forbid` or local-network rule in `dana.policy`".to_string());
         }
         // Include any custom tags referenced by a repository-wide `dana.policy` so Core IR v0.1's
         // closed-world policy tag validation accepts programs that don't use every repo-wide tag.
@@ -2238,7 +2237,7 @@ impl ExecProgram {
             tags.sort();
             tags.dedup();
         }
-        Some(Program {
+        Ok(Program {
             version: self.version,
             tags,
             policy: self.policy.clone(),
@@ -2343,13 +2342,57 @@ enum BuildExprOp<'a> {
     Fail,
 }
 
-fn pop_n<T>(v: &mut Vec<T>, n: usize) -> Option<Vec<T>> {
-    let start = v.len().checked_sub(n)?;
-    Some(v.split_off(start))
+const CONVERSION_DEFECT: &str = "an internal Core IR conversion defect";
+const NESTED_PATTERN: &str = "a `case` pattern that is not a constructor with plain bindings";
+
+fn pop_n<T>(v: &mut Vec<T>, n: usize) -> Result<Vec<T>, &'static str> {
+    let start = v.len().checked_sub(n).ok_or(CONVERSION_DEFECT)?;
+    Ok(v.split_off(start))
 }
 
-/// Iterative O(1)-stack conversion from [`ExecExpr`] to Core IR v0.1 [`Expr`].
-fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
+fn pop_one<T>(v: &mut Vec<T>) -> Result<T, &'static str> {
+    v.pop().ok_or(CONVERSION_DEFECT)
+}
+
+fn extension_name(op: &dyn std::fmt::Debug) -> String {
+    let debug = format!("{op:?}");
+    let variant = debug
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    format!("the runtime extension `{variant}`")
+}
+
+fn prim_outside_core(op: &ExecPrimOp) -> String {
+    match op {
+        ExecPrimOp::ValToText => "string interpolation of a non-`Text` value".to_string(),
+        _ => extension_name(op),
+    }
+}
+
+fn host_outside_core(op: &ExecHostOp) -> String {
+    match op {
+        ExecHostOp::ReadCsvEx {
+            error_on_bad_rows,
+            coerce_integral_floats,
+            ..
+        } => {
+            let option = if *error_on_bad_rows {
+                "on_bad_rows"
+            } else if *coerce_integral_floats {
+                "coerce_integral_floats"
+            } else {
+                "require_verified"
+            };
+            format!("`read_csv` with `{option}:`")
+        }
+        _ => extension_name(op),
+    }
+}
+
+/// Iterative O(1)-stack conversion from [`ExecExpr`] to Core IR v0.1 [`Expr`], or a short name
+/// for the first construct outside Core IR v0.1.
+fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
     let mut tasks = vec![ConvTask::Expr(root)];
     let mut exprs: Vec<Expr> = Vec::new();
     let mut plans: Vec<Plan> = Vec::new();
@@ -2364,7 +2407,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 ExecRowExpr::ConstRef(c) => rows.push(RowExpr::ConstRef(c.clone())),
                 ExecRowExpr::Prim { op, args } => {
                     let ExecPrimOp::Core(cop) = op else {
-                        return None;
+                        return Err(prim_outside_core(op));
                     };
                     tasks.push(ConvTask::BuildRow(BuildRowOp::Prim(cop, args.len())));
                     for a in args.iter().rev() {
@@ -2408,9 +2451,9 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildRowOp::IfE => {
-                    let else_br = Box::new(rows.pop()?);
-                    let then_br = Box::new(rows.pop()?);
-                    let cond = Box::new(rows.pop()?);
+                    let else_br = Box::new(pop_one(&mut rows)?);
+                    let then_br = Box::new(pop_one(&mut rows)?);
+                    let cond = Box::new(pop_one(&mut rows)?);
                     rows.push(RowExpr::IfE {
                         cond,
                         then_br,
@@ -2418,8 +2461,8 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildRowOp::Coalesce => {
-                    let default_expr = Box::new(rows.pop()?);
-                    let opt_expr = Box::new(rows.pop()?);
+                    let default_expr = Box::new(pop_one(&mut rows)?);
+                    let opt_expr = Box::new(pop_one(&mut rows)?);
                     rows.push(RowExpr::Coalesce {
                         opt_expr,
                         default_expr,
@@ -2569,10 +2612,12 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     )));
                     tasks.push(ConvTask::Plan(input));
                 }
-                ExecPlan::PivotLonger { .. }
-                | ExecPlan::Shuffle { .. }
-                | ExecPlan::SuppressSmallCells { .. }
-                | ExecPlan::DedupeBy { .. } => return None,
+                ExecPlan::PivotLonger { .. } => return Err("`pivot_longer`".to_string()),
+                ExecPlan::Shuffle { .. } => return Err("`shuffle`".to_string()),
+                ExecPlan::SuppressSmallCells { .. } => {
+                    return Err("`suppress_small_cells`".to_string());
+                }
+                ExecPlan::DedupeBy { .. } => return Err("`dedupe_by`".to_string()),
                 ExecPlan::Crosstab {
                     input,
                     rows_col,
@@ -2601,7 +2646,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     clears,
                 } => {
                     if version.is_some() || clears.as_slice() != ["pii"] {
-                        return None;
+                        return Err("`pseudonymize` with `version:` or `clears:`".to_string());
                     }
                     tasks.push(ConvTask::BuildPlan(BuildPlanOp::Pseudonymize(col)));
                     tasks.push(ConvTask::Expr(secret));
@@ -2610,31 +2655,31 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
             },
             ConvTask::BuildPlan(op) => match op {
                 BuildPlanOp::SourceExpr => {
-                    plans.push(Plan::SourceExpr(Box::new(exprs.pop()?)));
+                    plans.push(Plan::SourceExpr(Box::new(pop_one(&mut exprs)?)));
                 }
                 BuildPlanOp::SourceDB(table_name, schema) => {
                     plans.push(Plan::SourceDB {
-                        cap: Box::new(exprs.pop()?),
+                        cap: Box::new(pop_one(&mut exprs)?),
                         table_name: table_name.clone(),
                         schema: schema.clone(),
                     });
                 }
                 BuildPlanOp::Select(cols) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Select {
                         input,
                         cols: cols.to_vec(),
                     });
                 }
                 BuildPlanOp::Drop(cols) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Drop {
                         input,
                         cols: cols.to_vec(),
                     });
                 }
                 BuildPlanOp::Rename(pairs) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Rename {
                         input,
                         // `ExecPlan::Rename` stores `(old_name, new_name)`, while Core IR
@@ -2648,7 +2693,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 BuildPlanOp::Derive(items) => {
                     let row_count = items.iter().filter(|it| it.col_expr().is_some()).count();
                     let mut row_vals = pop_n(&mut rows, row_count)?.into_iter();
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     let mut citems = Vec::with_capacity(items.len());
                     for item in items {
                         match item {
@@ -2656,7 +2701,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                             | ExecDeriveItem::SummaryCol { name, .. } => {
                                 citems.push(DeriveItem::ColExpr {
                                     name: name.clone(),
-                                    expr: Box::new(row_vals.next()?),
+                                    expr: Box::new(row_vals.next().ok_or(CONVERSION_DEFECT)?),
                                 });
                             }
                             ExecDeriveItem::BucketCol {
@@ -2670,7 +2715,9 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                                 cuts: cuts.clone(),
                                 labels: labels.clone(),
                             }),
-                            ExecDeriveItem::CoarsenCol { .. } => return None,
+                            ExecDeriveItem::CoarsenCol { .. } => {
+                                return Err("`coarsen`".to_string());
+                            }
                         }
                     }
                     plans.push(Plan::Derive {
@@ -2679,34 +2726,34 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Filter => {
-                    let pred = rows.pop()?;
-                    let input = Box::new(plans.pop()?);
+                    let pred = pop_one(&mut rows)?;
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Filter { input, pred });
                 }
                 BuildPlanOp::Distinct(cols) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Distinct {
                         input,
                         cols: cols.to_vec(),
                     });
                 }
                 BuildPlanOp::Sort(keys) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Sort {
                         input,
                         keys: keys.to_vec(),
                     });
                 }
                 BuildPlanOp::Limit(n) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Limit {
                         input,
                         n: n.clone(),
                     });
                 }
                 BuildPlanOp::Join(kind, on, suffixes) => {
-                    let right = Box::new(plans.pop()?);
-                    let left = Box::new(plans.pop()?);
+                    let right = Box::new(pop_one(&mut plans)?);
+                    let left = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Join {
                         kind,
                         left,
@@ -2716,12 +2763,12 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Union => {
-                    let right = Box::new(plans.pop()?);
-                    let left = Box::new(plans.pop()?);
+                    let right = Box::new(pop_one(&mut plans)?);
+                    let left = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Union { left, right });
                 }
                 BuildPlanOp::GroupBy(keys) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::GroupBy {
                         input,
                         keys: keys.to_vec(),
@@ -2730,14 +2777,14 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 BuildPlanOp::Summarize(aggs, distinct_key) => {
                     let arg_count = aggs.iter().filter(|a| a.arg.is_some()).count();
                     let mut arg_vals = pop_n(&mut rows, arg_count)?.into_iter();
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     let mut caggs = Vec::with_capacity(aggs.len());
                     for a in aggs {
                         let ExecAggOp::Core(cop) = a.op else {
-                            return None;
+                            return Err("`count_if`".to_string());
                         };
                         let arg = if a.arg.is_some() {
-                            Some(arg_vals.next()?)
+                            Some(arg_vals.next().ok_or(CONVERSION_DEFECT)?)
                         } else {
                             None
                         };
@@ -2754,7 +2801,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::SuppressSmallGroups(min_k, distinct_by, mode) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::SuppressSmallGroups {
                         input,
                         min_k: min_k.clone(),
@@ -2763,14 +2810,14 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Window(items) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Window {
                         input,
                         items: items.to_vec(),
                     });
                 }
                 BuildPlanOp::FillGaps(col, step_micros, over, fill) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::FillGaps {
                         input,
                         col: col.clone(),
@@ -2780,7 +2827,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::PivotWider(names_from, values_from, static_cols, fill) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::PivotWider {
                         input,
                         names_from: names_from.clone(),
@@ -2790,7 +2837,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Crosstab(rows_col, cols_col, values_col, fill) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Crosstab {
                         input,
                         rows_col: rows_col.clone(),
@@ -2800,7 +2847,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Redact(col, replacement) => {
-                    let input = Box::new(plans.pop()?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Redact {
                         input,
                         col: col.clone(),
@@ -2808,8 +2855,8 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildPlanOp::Pseudonymize(col) => {
-                    let secret = Box::new(exprs.pop()?);
-                    let input = Box::new(plans.pop()?);
+                    let secret = Box::new(pop_one(&mut exprs)?);
+                    let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Pseudonymize {
                         input,
                         col: col.clone(),
@@ -2857,13 +2904,13 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                                         ExecPattern::Wildcard => {
                                             binders.push(format!("_w{arg_idx}"));
                                         }
-                                        _ => return None,
+                                        _ => return Err(NESTED_PATTERN.to_string()),
                                     }
                                 }
                                 (ctor.clone(), binders)
                             }
                             ExecPattern::Wildcard => ("_".to_string(), Vec::new()),
-                            _ => return None,
+                            _ => return Err(NESTED_PATTERN.to_string()),
                         };
                         arm_meta.push(pair);
                     }
@@ -2937,12 +2984,12 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 }
                 ExecExpr::Prim { op, args } => {
                     let ExecPrimOp::Core(cop) = op else {
-                        return None;
+                        return Err(prim_outside_core(op));
                     };
                     // Phase 4B surface `Stats.corr` returns `Float`, whereas Core IR v0.1
                     // `PrimOp::StatsCorr` checks as `Option(Float)`.
                     if matches!(cop, PrimOp::StatsCorr { .. }) {
-                        return None;
+                        return Err("`Stats.corr`".to_string());
                     }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::Prim(cop, args.len())));
                     for a in args.iter().rev() {
@@ -2955,10 +3002,10 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 }
                 ExecExpr::Host { op, args } => {
                     let ExecHostOp::Core(cop) = op else {
-                        return None;
+                        return Err(host_outside_core(op));
                     };
                     if matches!(cop, HostOp::DeclassifyApprove(_)) {
-                        return None;
+                        return Err("`approve` on a `Declassify` capability".to_string());
                     }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::Host(cop, args.len())));
                     for a in args.iter().rev() {
@@ -2975,18 +3022,27 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     }
                 }
                 ExecExpr::Fail(e) => {
+                    if matches!(
+                        **e,
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::ValToText,
+                            ..
+                        }
+                    ) {
+                        return Err("`try` in a function that does not return `Result`".to_string());
+                    }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::Fail));
                     tasks.push(ConvTask::Expr(e));
                 }
-                ExecExpr::ForLoop { .. }
-                | ExecExpr::WhileLoop { .. }
-                | ExecExpr::Assert { .. }
-                | ExecExpr::CheckPromise { .. } => return None,
+                ExecExpr::ForLoop { .. } => return Err("a `for` loop".to_string()),
+                ExecExpr::WhileLoop { .. } => return Err("a `while` loop".to_string()),
+                ExecExpr::Assert { .. } => return Err("`assert`".to_string()),
+                ExecExpr::CheckPromise { .. } => return Err("a `promise` check".to_string()),
             },
             ConvTask::BuildExpr(op) => match op {
                 BuildExprOp::LetE(name, lty) => {
-                    let body = Box::new(exprs.pop()?);
-                    let bound = Box::new(exprs.pop()?);
+                    let body = Box::new(pop_one(&mut exprs)?);
+                    let bound = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::LetE {
                         name: name.clone(),
                         lty: lty.clone(),
@@ -2995,9 +3051,9 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildExprOp::IfE => {
-                    let else_br = Box::new(exprs.pop()?);
-                    let then_br = Box::new(exprs.pop()?);
-                    let cond = Box::new(exprs.pop()?);
+                    let else_br = Box::new(pop_one(&mut exprs)?);
+                    let then_br = Box::new(pop_one(&mut exprs)?);
+                    let cond = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::IfE {
                         cond,
                         then_br,
@@ -3006,7 +3062,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 }
                 BuildExprOp::CaseE(meta) => {
                     let bodies = pop_n(&mut exprs, meta.len())?;
-                    let scrut = Box::new(exprs.pop()?);
+                    let scrut = Box::new(pop_one(&mut exprs)?);
                     let arms = meta
                         .into_iter()
                         .zip(bodies)
@@ -3019,7 +3075,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     exprs.push(Expr::CaseE { scrut, arms });
                 }
                 BuildExprOp::Lam(params, pc, ret) => {
-                    let body = Arc::new(exprs.pop()?);
+                    let body = Arc::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::Lam {
                         params: params.to_vec(),
                         pc: pc.clone(),
@@ -3029,7 +3085,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 }
                 BuildExprOp::App(n) => {
                     let args = pop_n(&mut exprs, n)?;
-                    let fn_expr = Box::new(exprs.pop()?);
+                    let fn_expr = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::App { fn_expr, args });
                 }
                 BuildExprOp::Call(fn_name, n) => {
@@ -3040,8 +3096,8 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildExprOp::Join(label, params) => {
-                    let body = Box::new(exprs.pop()?);
-                    let rhs = Box::new(exprs.pop()?);
+                    let body = Box::new(pop_one(&mut exprs)?);
+                    let rhs = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::Join {
                         label: label.clone(),
                         params: params.to_vec(),
@@ -3061,7 +3117,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     exprs.push(Expr::Tuple(xs));
                 }
                 BuildExprOp::Proj(idx) => {
-                    let tup = Box::new(exprs.pop()?);
+                    let tup = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::Proj {
                         tup,
                         idx: idx.clone(),
@@ -3083,7 +3139,7 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                     });
                 }
                 BuildExprOp::Rel => {
-                    exprs.push(Expr::Rel(Box::new(plans.pop()?)));
+                    exprs.push(Expr::Rel(Box::new(pop_one(&mut plans)?)));
                 }
                 BuildExprOp::Host(cop, n) => {
                     let args = pop_n(&mut exprs, n)?;
@@ -3094,20 +3150,20 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Option<Expr> {
                 }
                 BuildExprOp::Stop(kind, has_detail) => {
                     let detail = if has_detail {
-                        Some(Box::new(exprs.pop()?))
+                        Some(Box::new(pop_one(&mut exprs)?))
                     } else {
                         None
                     };
                     exprs.push(Expr::Stop { kind, detail });
                 }
                 BuildExprOp::Fail => {
-                    let inner = Box::new(exprs.pop()?);
+                    let inner = Box::new(pop_one(&mut exprs)?);
                     exprs.push(Expr::Fail(inner));
                 }
             },
         }
     }
-    exprs.pop()
+    Ok(pop_one(&mut exprs)?)
 }
 
 fn is_const_row_expr(re: &ExecRowExpr) -> bool {

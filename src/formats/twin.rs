@@ -5,26 +5,32 @@
 //! synthesized output — and preserves cross-column correlations via pure-Rust Cholesky Gaussian
 //! copulas and multi-table foreign-key referential integrity.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::core::bigint::{BigInt, DEC_SCALE};
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
 use crate::ffi::sqlite::{SqliteConn, SqliteOpenMode};
-use crate::formats::crypto::{sha256 as sha256_bytes, to_hex_lower};
-use crate::formats::csv::render_csv_cell;
+use crate::formats::crypto::{Sha256, sha256 as sha256_bytes, to_hex_lower};
+use crate::formats::csv::{push_csv_escaped, render_csv_cell, sanitize_csv_formula_cell};
 use crate::formats::fake::DeterministicRng;
 use crate::formats::glob::{InstantLoadOpts, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::{
-    ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
+    ParquetCompression, ParquetWriteOptions, write_parquet_vm_table_bytes_with_options,
 };
+use crate::formats::time::{format_iso_date, format_iso_timestamp};
 use crate::oracle::value::{
-    TableRow, TableVal, Val, render_decimal, render_public_val, unwrap_numeric_float,
+    TableRow, Val, render_decimal, render_public_val, unwrap_numeric_float,
 };
+use crate::vm::batch::{BATCH_SIZE, Batch, Column};
+use crate::vm::ops::VmTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwinOutputFormat {
@@ -62,6 +68,29 @@ pub enum SensitiveSynthKind {
     GenericText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TemplateChar {
+    Digit,
+    Upper,
+    Lower,
+    Literal(char),
+}
+
+#[derive(Clone)]
+pub struct SourceHashes(Vec<u64>);
+
+impl std::fmt::Debug for SourceHashes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourceHashes(..)")
+    }
+}
+
+impl SourceHashes {
+    fn holds(&self, v: &Val) -> bool {
+        self.0.binary_search(&(value_hash(v) as u64)).is_ok()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ColMarginal {
     Numeric {
@@ -74,9 +103,14 @@ pub enum ColMarginal {
     Categorical {
         categories: Vec<(String, f64)>,
     },
+    TextFormat {
+        templates: Vec<Vec<TemplateChar>>,
+        cumulative_shares: Vec<f64>,
+    },
     SyntheticSensitive {
         kind: SensitiveSynthKind,
         avg_len: usize,
+        source_hashes: SourceHashes,
     },
     Temporal {
         min_val: i64,
@@ -114,6 +148,7 @@ pub struct FkProfile {
     pub overlap_rate: f64,
     pub fanout_mean: f64,
     pub fanout_stddev: f64,
+    pub dependent_cols: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +193,7 @@ pub struct TwinSynthOpts {
     pub row_override: Option<usize>,
     pub scale: f64,
     pub format: TwinOutputFormat,
+    pub single_file: bool,
 }
 
 impl Default for TwinSynthOpts {
@@ -167,6 +203,7 @@ impl Default for TwinSynthOpts {
             row_override: None,
             scale: 1.0,
             format: TwinOutputFormat::Sqlite,
+            single_file: false,
         }
     }
 }
@@ -175,15 +212,15 @@ impl Default for TwinSynthOpts {
 pub struct TwinArtifactResult {
     pub out_path: PathBuf,
     pub manifest_path: PathBuf,
-    pub tables: Vec<(String, TableVal)>,
+    pub tables: Vec<(String, usize)>,
     pub manifest_json: String,
 }
 
-/// Extract an aggregate-only [`TwinProfile`] from one or more in-memory `(table_name, TableVal)`
+/// Extract an aggregate-only [`TwinProfile`] from one or more in-memory `(table_name, VmTable)`
 /// sources without copying any raw sensitive records.
 #[must_use]
 pub fn extract_multi_table_profile(
-    sources: &[(String, TableVal)],
+    sources: &[(String, Arc<VmTable>)],
     opts: &TwinExtractOpts,
 ) -> TwinProfile {
     let min_k = opts.min_group_size.max(2);
@@ -250,14 +287,53 @@ pub fn extract_multi_table_profile(
     }
 }
 
+fn column_vals(tv: &VmTable, ci: usize) -> impl Iterator<Item = Val> + '_ {
+    tv.batches.iter().flat_map(move |b| {
+        b.active_indices()
+            .into_iter()
+            .filter_map(move |r| b.cols.get(ci).map(|c| c.get_val(usize::from(r))))
+    })
+}
+
+fn present(v: &Val) -> Option<&Val> {
+    match v {
+        Val::OptNone => None,
+        Val::OptSome(inner) => Some(inner),
+        other => Some(other),
+    }
+}
+
+fn value_hash(v: &Val) -> u128 {
+    let digest = sha256_bytes(render_public_val(v).as_bytes());
+    let mut half = [0u8; 16];
+    half.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(half)
+}
+
+fn null_count_and_distinctness(tv: &VmTable, ci: usize) -> (usize, bool) {
+    let mut null_count = 0usize;
+    let mut seen = Some(HashSet::new());
+    for v in column_vals(tv, ci) {
+        if matches!(v, Val::OptNone) {
+            null_count += 1;
+            seen = None;
+        } else if let Some(hashes) = &mut seen
+            && !hashes.insert(value_hash(&v))
+        {
+            seen = None;
+        }
+    }
+    (null_count, seen.is_some())
+}
+
 fn extract_table_profile(
     name: &str,
-    tv: &TableVal,
+    tv: &VmTable,
     min_k: usize,
     epsilon: Option<f64>,
     rng: &mut DeterministicRng,
 ) -> TableTwinProfile {
-    let n = tv.rows.len();
+    let n = tv.total_rows();
     let mut cols = Vec::with_capacity(tv.cols.len());
     let mut numeric_col_indices = Vec::new();
     let mut numeric_series: Vec<Vec<Option<f64>>> = Vec::new();
@@ -266,26 +342,7 @@ fn extract_table_profile(
         let tags = col.tags.elems().to_vec();
         let is_sensitive = !tags.is_empty();
         let nullable = col.ty.is_option();
-        let mut null_count = 0usize;
-        let mut distinct_seen: HashSet<String> = HashSet::new();
-        let mut dup_seen = false;
-        for row in &tv.rows {
-            match row.cells.get(ci) {
-                None | Some(Val::OptNone) => null_count += 1,
-                Some(v) => {
-                    if !is_sensitive && distinct_seen.len() <= 4096 {
-                        if !distinct_seen.insert(render_public_val(v)) {
-                            dup_seen = true;
-                        }
-                    } else if is_sensitive && distinct_seen.len() <= 4096 {
-                        let h = to_hex_lower(&sha256_bytes(render_public_val(v).as_bytes()));
-                        if !distinct_seen.insert(h) {
-                            dup_seen = true;
-                        }
-                    }
-                }
-            }
-        }
+        let (null_count, distinct) = null_count_and_distinctness(tv, ci);
         let null_rate = if n == 0 {
             0.0
         } else {
@@ -296,35 +353,33 @@ fn extract_table_profile(
                 raw
             }
         };
-        let unique = n >= 2 && null_count == 0 && !dup_seen && distinct_seen.len() == n;
+        let unique = n >= 2 && distinct;
 
         let base_ty = unwrap_opt_ty(&col.ty);
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
-            for row in &tv.rows {
-                if let Some(v) = row.cells.get(ci)
-                    && !matches!(v, Val::OptNone)
-                {
-                    total_len += render_public_val(v).len();
+            let mut hashes = Vec::new();
+            for v in column_vals(tv, ci) {
+                if let Some(inner) = present(&v) {
+                    total_len += render_public_val(&v).len();
                     cnt += 1;
+                    hashes.push(value_hash(inner) as u64);
                 }
             }
+            hashes.sort_unstable();
             ColMarginal::SyntheticSensitive {
                 kind: infer_sensitive_synth_kind(&col.name, &tags),
                 avg_len: total_len.checked_div(cnt).unwrap_or(12).clamp(4, 40),
+                source_hashes: SourceHashes(hashes),
             }
         } else {
             match base_ty {
                 ScalarTy::Int | ScalarTy::Decimal | ScalarTy::Float => {
                     let mut series = Vec::with_capacity(n);
                     let mut vals = Vec::new();
-                    for row in &tv.rows {
-                        let f = row
-                            .cells
-                            .get(ci)
-                            .and_then(unwrap_numeric_float)
-                            .filter(|x| x.is_finite());
+                    for v in column_vals(tv, ci) {
+                        let f = unwrap_numeric_float(&v).filter(|x| x.is_finite());
                         series.push(f);
                         if let Some(x) = f {
                             vals.push(x);
@@ -337,23 +392,12 @@ fn extract_table_profile(
                 ScalarTy::Bool => {
                     let mut t_cnt = 0usize;
                     let mut total = 0usize;
-                    for row in &tv.rows {
-                        match row.cells.get(ci) {
-                            Some(Val::Bool(b)) => {
-                                total += 1;
-                                if *b {
-                                    t_cnt += 1;
-                                }
+                    for v in column_vals(tv, ci) {
+                        if let Some(Val::Bool(b)) = present(&v) {
+                            total += 1;
+                            if *b {
+                                t_cnt += 1;
                             }
-                            Some(Val::OptSome(inner)) => {
-                                if let Val::Bool(b) = inner.as_ref() {
-                                    total += 1;
-                                    if *b {
-                                        t_cnt += 1;
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     let rate = if total == 0 {
@@ -367,15 +411,10 @@ fn extract_table_profile(
                     let is_ts = matches!(base_ty, ScalarTy::Timestamp);
                     let mut vals = Vec::new();
                     let mut wk = [1.0_f64; 7];
-                    for row in &tv.rows {
-                        let raw = match row.cells.get(ci) {
+                    for cell in column_vals(tv, ci) {
+                        let raw = match present(&cell) {
                             Some(Val::Date(d)) => d.to_i64(),
                             Some(Val::Timestamp(ts)) => ts.to_i64(),
-                            Some(Val::OptSome(inner)) => match inner.as_ref() {
-                                Val::Date(d) => d.to_i64(),
-                                Val::Timestamp(ts) => ts.to_i64(),
-                                _ => None,
-                            },
                             _ => None,
                         };
                         if let Some(v) = raw {
@@ -391,6 +430,18 @@ fn extract_table_profile(
                     }
                     let min_val = vals.iter().copied().min().unwrap_or(20_000);
                     let max_val = vals.iter().copied().max().unwrap_or(min_val + 30);
+                    let (min_val, max_val) = match epsilon {
+                        Some(eps) if !vals.is_empty() => {
+                            let span = (max_val.saturating_sub(min_val) as f64).max(1e-9);
+                            let scale = span / (eps * (vals.len() as f64) * 2.0);
+                            let mut noisy = |bound: i64| {
+                                bound.saturating_add(sample_laplace(rng, scale).round() as i64)
+                            };
+                            let (lo, hi) = (noisy(min_val), noisy(max_val));
+                            (lo.min(hi), lo.max(hi))
+                        }
+                        _ => (min_val, max_val),
+                    };
                     ColMarginal::Temporal {
                         min_val,
                         max_val,
@@ -398,51 +449,7 @@ fn extract_table_profile(
                         weekday_weights: wk,
                     }
                 }
-                _ => {
-                    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                    let mut non_null = 0usize;
-                    for row in &tv.rows {
-                        if let Some(v) = row.cells.get(ci)
-                            && !matches!(v, Val::OptNone)
-                        {
-                            non_null += 1;
-                            let s = match v {
-                                Val::Text(t) => t.clone(),
-                                Val::OptSome(inner) => match inner.as_ref() {
-                                    Val::Text(t) => t.clone(),
-                                    other => render_public_val(other),
-                                },
-                                other => render_public_val(other),
-                            };
-                            *counts.entry(s).or_insert(0) += 1;
-                        }
-                    }
-                    let mut kept: Vec<(String, f64)> = Vec::new();
-                    let mut suppressed = 0usize;
-                    for (k, cnt) in counts {
-                        if cnt >= min_k {
-                            let noisy = if let Some(eps) = epsilon {
-                                (cnt as f64 + sample_laplace(rng, 1.0 / eps)).max(1.0)
-                            } else {
-                                cnt as f64
-                            };
-                            kept.push((k, noisy));
-                        } else {
-                            suppressed += cnt;
-                        }
-                    }
-                    if suppressed > 0 && kept.is_empty() {
-                        kept.push((format!("synthetic_{}_value", col.name), suppressed as f64));
-                    } else if suppressed >= min_k {
-                        kept.push(("_other".to_string(), suppressed as f64));
-                    }
-                    let total_w: f64 = kept.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
-                    let _ = non_null;
-                    for (_, w) in &mut kept {
-                        *w /= total_w;
-                    }
-                    ColMarginal::Categorical { categories: kept }
-                }
+                _ => text_marginal(tv, ci, &col.name, min_k, epsilon, rng),
             }
         };
 
@@ -466,6 +473,116 @@ fn extract_table_profile(
         numeric_col_indices,
         corr_matrix,
     }
+}
+
+fn noisy_count(cnt: usize, epsilon: Option<f64>, rng: &mut DeterministicRng) -> f64 {
+    if let Some(eps) = epsilon {
+        (cnt as f64 + sample_laplace(rng, 1.0 / eps)).max(1.0)
+    } else {
+        cnt as f64
+    }
+}
+
+fn normalize_weights<T>(weighted: &mut [(T, f64)]) {
+    let total_w: f64 = weighted.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
+    for (_, w) in weighted {
+        *w /= total_w;
+    }
+}
+
+fn text_marginal(
+    tv: &VmTable,
+    ci: usize,
+    col_name: &str,
+    min_k: usize,
+    epsilon: Option<f64>,
+    rng: &mut DeterministicRng,
+) -> ColMarginal {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for v in column_vals(tv, ci) {
+        if let Some(inner) = present(&v) {
+            let s = match inner {
+                Val::Text(t) => t.clone(),
+                other => render_public_val(other),
+            };
+            *counts.entry(s).or_insert(0) += 1;
+        }
+    }
+    let mut kept: Vec<(String, f64)> = Vec::new();
+    let mut suppressed = 0usize;
+    for (k, &cnt) in &counts {
+        if cnt >= min_k {
+            kept.push((k.clone(), noisy_count(cnt, epsilon, rng)));
+        } else {
+            suppressed += cnt;
+        }
+    }
+    if kept.is_empty()
+        && let Some(format) = text_format(&counts, min_k, epsilon, rng)
+    {
+        return format;
+    }
+    if suppressed > 0 && kept.is_empty() {
+        kept.push((format!("synthetic_{col_name}_value"), suppressed as f64));
+    } else if suppressed >= min_k {
+        kept.push(("_other".to_string(), suppressed as f64));
+    }
+    normalize_weights(&mut kept);
+    ColMarginal::Categorical { categories: kept }
+}
+
+fn char_class(ch: char) -> TemplateChar {
+    if ch.is_ascii_digit() {
+        TemplateChar::Digit
+    } else if ch.is_ascii_uppercase() {
+        TemplateChar::Upper
+    } else if ch.is_ascii_lowercase() {
+        TemplateChar::Lower
+    } else {
+        TemplateChar::Literal(ch)
+    }
+}
+
+fn text_format(
+    counts: &BTreeMap<String, usize>,
+    min_k: usize,
+    epsilon: Option<f64>,
+    rng: &mut DeterministicRng,
+) -> Option<ColMarginal> {
+    let mut shapes: BTreeMap<Vec<TemplateChar>, (usize, Vec<TemplateChar>)> = BTreeMap::new();
+    for (value, &cnt) in counts {
+        let (rows, template) = shapes
+            .entry(value.chars().map(char_class).collect())
+            .or_insert_with(|| (0, value.chars().map(TemplateChar::Literal).collect()));
+        *rows += cnt;
+        for (slot, ch) in template.iter_mut().zip(value.chars()) {
+            if *slot != TemplateChar::Literal(ch) {
+                *slot = char_class(ch);
+            }
+        }
+    }
+    let mut weighted: Vec<(Vec<TemplateChar>, f64)> = shapes
+        .into_values()
+        .filter(|(rows, _)| *rows >= min_k)
+        .map(|(rows, template)| (template, noisy_count(rows, epsilon, rng)))
+        .collect();
+    if weighted.is_empty() {
+        return None;
+    }
+    weighted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    normalize_weights(&mut weighted);
+    let mut share = 0.0;
+    let (templates, cumulative_shares) = weighted
+        .into_iter()
+        .map(|(template, weight)| {
+            share += weight;
+            (template, share)
+        })
+        .unzip();
+    Some(ColMarginal::TextFormat {
+        templates,
+        cumulative_shares,
+    })
 }
 
 fn build_numeric_marginal(
@@ -517,39 +634,23 @@ fn build_numeric_marginal(
     }
 }
 
-fn extract_fk_profile(
-    spec: &FkSpec,
-    child_tv: &TableVal,
-    parent_tv: &TableVal,
-) -> Option<FkProfile> {
-    let cci = child_tv
-        .cols
-        .iter()
-        .position(|c| c.name == spec.child_col)?;
-    let pci = parent_tv
-        .cols
-        .iter()
-        .position(|c| c.name == spec.parent_col)?;
-    let mut parent_keys: HashSet<String> = HashSet::new();
-    for r in &parent_tv.rows {
-        if let Some(v) = r.cells.get(pci)
-            && !matches!(v, Val::OptNone)
-        {
-            parent_keys.insert(render_public_val(v));
-        }
-    }
+fn extract_fk_profile(spec: &FkSpec, child_tv: &VmTable, parent_tv: &VmTable) -> Option<FkProfile> {
+    let cci = child_tv.find_col_idx(&spec.child_col)?;
+    let pci = parent_tv.find_col_idx(&spec.parent_col)?;
+    let parent_keys: HashSet<String> = column_vals(parent_tv, pci)
+        .filter(|v| !matches!(v, Val::OptNone))
+        .map(|v| render_public_val(&v))
+        .collect();
     if parent_keys.is_empty() {
         return None;
     }
     let mut child_counts: HashMap<String, usize> = HashMap::new();
     let mut matched = 0usize;
     let mut non_null = 0usize;
-    for r in &child_tv.rows {
-        if let Some(v) = r.cells.get(cci)
-            && !matches!(v, Val::OptNone)
-        {
+    for v in column_vals(child_tv, cci) {
+        if !matches!(v, Val::OptNone) {
             non_null += 1;
-            let k = render_public_val(v);
+            let k = render_public_val(&v);
             if parent_keys.contains(&k) {
                 matched += 1;
                 *child_counts.entry(k).or_insert(0) += 1;
@@ -575,7 +676,72 @@ fn extract_fk_profile(
         overlap_rate,
         fanout_mean,
         fanout_stddev: fanout_var.sqrt(),
+        dependent_cols: dependent_cols(spec, child_tv, cci, parent_tv, pci),
     })
+}
+
+fn dependent_cols(
+    spec: &FkSpec,
+    child_tv: &VmTable,
+    child_key: usize,
+    parent_tv: &VmTable,
+    parent_key: usize,
+) -> Vec<String> {
+    if spec.child_table == spec.parent_table {
+        return Vec::new();
+    }
+    let mirrored = |(ci, col): (usize, &ColSpec)| {
+        let pi = parent_tv.find_col_idx(&col.name)?;
+        let parent_col = &parent_tv.cols[pi];
+        (ci != child_key
+            && pi != parent_key
+            && unwrap_opt_ty(&col.ty) == unwrap_opt_ty(&parent_col.ty)
+            && col.tags == parent_col.tags
+            && mirrors_parent(child_tv, child_key, ci, parent_tv, parent_key, pi))
+        .then(|| col.name.clone())
+    };
+    child_tv
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(mirrored)
+        .collect()
+}
+
+fn key_and_value_hashes(
+    tv: &VmTable,
+    key_ci: usize,
+    value_ci: usize,
+) -> impl Iterator<Item = (u128, Option<u128>)> + '_ {
+    column_vals(tv, key_ci)
+        .zip(column_vals(tv, value_ci))
+        .filter_map(|(key, value)| {
+            Some((value_hash(present(&key)?), present(&value).map(value_hash)))
+        })
+}
+
+fn mirrors_parent(
+    child_tv: &VmTable,
+    child_key: usize,
+    child_col: usize,
+    parent_tv: &VmTable,
+    parent_key: usize,
+    parent_col: usize,
+) -> bool {
+    let parent: HashMap<u128, Option<u128>> =
+        key_and_value_hashes(parent_tv, parent_key, parent_col).collect();
+    let mut child: HashMap<u128, Option<u128>> = HashMap::new();
+    let (mut joined, mut equal) = (0usize, 0usize);
+    for (key, value) in key_and_value_hashes(child_tv, child_key, child_col) {
+        if *child.entry(key).or_insert(value) != value {
+            return false;
+        }
+        if let Some(parent_value) = parent.get(&key) {
+            joined += 1;
+            equal += usize::from(*parent_value == value);
+        }
+    }
+    joined > 0 && equal * 100 >= joined * 99
 }
 
 fn compute_gaussian_copula_corr(series: &[Vec<Option<f64>>], n: usize) -> Vec<Vec<f64>> {
@@ -606,10 +772,10 @@ fn compute_gaussian_copula_corr(series: &[Vec<Option<f64>>], n: usize) -> Vec<Ve
         for j in (i + 1)..k {
             let mut xs = Vec::new();
             let mut ys = Vec::new();
-            for r in 0..n {
-                if let (Some(x), Some(y)) = (normal_scores[i][r], normal_scores[j][r]) {
-                    xs.push(x);
-                    ys.push(y);
+            for pair in normal_scores[i].iter().zip(&normal_scores[j]) {
+                if let (Some(x), Some(y)) = pair {
+                    xs.push(*x);
+                    ys.push(*y);
                 }
             }
             let r_ij = pearson_corr(&xs, &ys).clamp(-0.98, 0.98);
@@ -660,8 +826,8 @@ pub fn cholesky_lower(corr: &[Vec<f64>]) -> Vec<Vec<f64>> {
                     corr[i][j] * (1.0 - shrink)
                 };
                 let mut sum = 0.0;
-                for k in 0..j {
-                    sum += l[i][k] * l[j][k];
+                for (a, b) in l[i][..j].iter().zip(&l[j][..j]) {
+                    sum += a * b;
                 }
                 if i == j {
                     let diag = a_ij - sum;
@@ -699,98 +865,189 @@ pub fn synthesize_twin(
     out_path: &Path,
     opts: &TwinSynthOpts,
 ) -> Result<TwinArtifactResult, String> {
-    let mut rng = DeterministicRng::seed_from_u64(opts.seed);
-    let ordered_tables = topo_order_twin_tables(profile);
-    let mut generated_tables: Vec<(String, TableVal)> = Vec::with_capacity(ordered_tables.len());
-    let mut pk_pools: HashMap<(String, String), Vec<Val>> = HashMap::new();
-
-    for tprof in ordered_tables {
-        let target_rows = opts
-            .row_override
-            .unwrap_or_else(|| ((tprof.row_count as f64) * opts.scale).round().max(1.0) as usize);
-        let tv = synthesize_single_table(
-            tprof,
-            target_rows,
-            &profile.foreign_keys,
-            &pk_pools,
-            &mut rng,
-        );
-        for (ci, col) in tprof.cols.iter().enumerate() {
-            let pool: Vec<Val> = tv
-                .rows
-                .iter()
-                .filter_map(|r| {
-                    let v = r.cells.get(ci)?;
-                    match v {
-                        Val::OptNone => None,
-                        Val::OptSome(inner) => Some((**inner).clone()),
-                        other => Some(other.clone()),
-                    }
-                })
-                .collect();
-            pk_pools.insert((tprof.name.clone(), col.name.clone()), pool);
+    let mut staged = Vec::new();
+    let result = stage_twin(profile, out_path, opts, &mut staged).and_then(|res| {
+        for (partial, dst) in &staged {
+            fs::rename(partial, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
-        generated_tables.push((tprof.name.clone(), tv));
+        Ok(res)
+    });
+    if result.is_err() {
+        for (partial, _) in &staged {
+            let _ = fs::remove_file(partial);
+        }
+    }
+    result
+}
+
+fn stage(staged: &mut Vec<(PathBuf, PathBuf)>, dst: &Path) -> PathBuf {
+    let mut partial = dst.as_os_str().to_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    staged.push((partial.clone(), dst.to_path_buf()));
+    partial
+}
+
+fn stage_twin(
+    profile: &TwinProfile,
+    out_path: &Path,
+    opts: &TwinSynthOpts,
+    staged: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<TwinArtifactResult, String> {
+    let ordered = topo_order_twin_tables(profile);
+    let table_ext = match opts.format {
+        TwinOutputFormat::Sqlite => None,
+        TwinOutputFormat::Parquet => Some("parquet"),
+        TwinOutputFormat::Csv => Some("csv"),
+    };
+    let one_file = opts.single_file || table_ext.is_none();
+    if let Some(ext) = table_ext
+        && opts.single_file
+        && ordered.len() != 1
+    {
+        return Err(format!(
+            "`{}` names one {ext} file, but this twin has {} tables; pass `--format {ext}` and a directory for `--out` to write one file for each table",
+            out_path.display(),
+            ordered.len()
+        ));
+    }
+    let (dir, manifest_path) = if one_file {
+        (
+            out_path.parent().filter(|p| !p.as_os_str().is_empty()),
+            out_path.with_extension("twin-manifest.json"),
+        )
+    } else {
+        (Some(out_path), out_path.join("twin-manifest.json"))
+    };
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
-    let (artifact_hashes, manifest_path) = match opts.format {
-        TwinOutputFormat::Sqlite => {
-            if let Some(parent) = out_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            if out_path.exists() {
-                let _ = fs::remove_file(out_path);
-            }
-            write_twin_sqlite(out_path, &generated_tables)?;
-            let bytes = fs::read(out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
-            let hash = to_hex_lower(&sha256_bytes(&bytes));
-            let mp = out_path.with_extension("twin-manifest.json");
-            (vec![(out_path.display().to_string(), hash)], mp)
-        }
-        TwinOutputFormat::Parquet | TwinOutputFormat::Csv => {
-            fs::create_dir_all(out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
-            let mut hashes = Vec::new();
-            for (tname, tv) in &generated_tables {
-                let ext = if opts.format == TwinOutputFormat::Parquet {
-                    "parquet"
-                } else {
-                    "csv"
-                };
-                let fp = out_path.join(format!("{tname}.{ext}"));
-                let bytes = if opts.format == TwinOutputFormat::Parquet {
-                    write_parquet_bytes_with_options(
-                        tv,
-                        ParquetWriteOptions {
-                            compression: ParquetCompression::Uncompressed,
-                            ..ParquetWriteOptions::default()
-                        },
-                    )?
-                } else {
-                    render_table_csv_bytes(tv)
-                };
-                fs::write(&fp, &bytes).map_err(|e| format!("{}: {e}", fp.display()))?;
-                hashes.push((
-                    fp.display().to_string(),
-                    to_hex_lower(&sha256_bytes(&bytes)),
-                ));
-            }
-            (hashes, out_path.join("twin-manifest.json"))
-        }
+    let mut generator = TwinGenerator {
+        profile,
+        opts,
+        rng: DeterministicRng::seed_from_u64(opts.seed),
+        pk_pools: HashMap::new(),
+        zero_real_sensitive_records: true,
     };
+    let mut tables = Vec::with_capacity(ordered.len());
+    let mut artifacts = Vec::new();
+    match table_ext {
+        None => {
+            let partial = stage(staged, out_path);
+            let row_counts = write_twin_sqlite(&partial, &ordered, &mut generator)?;
+            tables.extend(ordered.into_iter().zip(row_counts));
+            artifacts.push((out_path.display().to_string(), sha256_file(&partial)?));
+        }
+        Some(ext) => {
+            for tprof in ordered {
+                let dst = if one_file {
+                    out_path.to_path_buf()
+                } else {
+                    out_path.join(format!("{}.{ext}", tprof.name))
+                };
+                let partial = stage(staged, &dst);
+                let (rows, hash) = if opts.format == TwinOutputFormat::Csv {
+                    write_twin_csv(&partial, tprof, &mut generator)?
+                } else {
+                    write_twin_parquet(&partial, tprof, &mut generator)?
+                };
+                tables.push((tprof, rows));
+                artifacts.push((dst.display().to_string(), hash));
+            }
+        }
+    }
 
-    let manifest_json =
-        build_twin_manifest_json(profile, &generated_tables, &artifact_hashes, opts);
-    fs::write(&manifest_path, &manifest_json)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest_json = build_twin_manifest_json(
+        profile,
+        &tables,
+        &artifacts,
+        opts,
+        generator.zero_real_sensitive_records,
+    );
+    let manifest_partial = stage(staged, &manifest_path);
+    fs::write(&manifest_partial, &manifest_json)
+        .map_err(|e| format!("{}: {e}", manifest_partial.display()))?;
 
     Ok(TwinArtifactResult {
         out_path: out_path.to_path_buf(),
         manifest_path,
-        tables: generated_tables,
+        tables: tables
+            .into_iter()
+            .map(|(tprof, rows)| (tprof.name.clone(), rows))
+            .collect(),
         manifest_json,
     })
+}
+
+#[derive(Default)]
+struct ParentPool {
+    keys: Vec<Val>,
+    dependents: BTreeMap<String, (usize, Vec<Val>)>,
+}
+
+struct ParentLink<'a> {
+    overlap_rate: f64,
+    keys: &'a [Val],
+    dependents: Vec<(usize, &'a [Val])>,
+}
+
+struct TwinGenerator<'a> {
+    profile: &'a TwinProfile,
+    opts: &'a TwinSynthOpts,
+    rng: DeterministicRng,
+    pk_pools: HashMap<(String, String), ParentPool>,
+    zero_real_sensitive_records: bool,
+}
+
+impl TwinGenerator<'_> {
+    fn table(
+        &mut self,
+        tprof: &TableTwinProfile,
+        mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let n_rows = self.opts.row_override.unwrap_or_else(|| {
+            ((tprof.row_count as f64) * self.opts.scale)
+                .round()
+                .max(1.0) as usize
+        });
+        let fks = &self.profile.foreign_keys;
+        let col_idx = |name: &String| tprof.cols.iter().position(|c| c.name == *name);
+        let mut pools: BTreeMap<usize, ParentPool> = BTreeMap::new();
+        for fk in fks.iter().filter(|fk| fk.spec.parent_table == tprof.name) {
+            if let Some(key_ci) = col_idx(&fk.spec.parent_col) {
+                let pool = pools.entry(key_ci).or_default();
+                for (name, ci) in fk
+                    .dependent_cols
+                    .iter()
+                    .filter_map(|name| Some((name, col_idx(name)?)))
+                {
+                    pool.dependents
+                        .entry(name.clone())
+                        .or_insert((ci, Vec::new()));
+                }
+            }
+        }
+        self.zero_real_sensitive_records &=
+            synthesize_single_table(tprof, n_rows, fks, &self.pk_pools, &mut self.rng, |rows| {
+                for (&key_ci, pool) in &mut pools {
+                    for row in rows {
+                        if let Some(key) = present(&row.cells[key_ci]) {
+                            pool.keys.push(key.clone());
+                            for (ci, vals) in pool.dependents.values_mut() {
+                                vals.push(row.cells[*ci].clone());
+                            }
+                        }
+                    }
+                }
+                write_rows(rows)
+            })?;
+        for (key_ci, pool) in pools {
+            self.pk_pools
+                .insert((tprof.name.clone(), tprof.cols[key_ci].name.clone()), pool);
+        }
+        Ok(n_rows)
+    }
 }
 
 fn topo_order_twin_tables(profile: &TwinProfile) -> Vec<&TableTwinProfile> {
@@ -820,13 +1077,42 @@ fn topo_order_twin_tables(profile: &TwinProfile) -> Vec<&TableTwinProfile> {
     out
 }
 
+fn parent_link<'a>(
+    tprof: &TableTwinProfile,
+    col: &ColTwinProfile,
+    fks: &[FkProfile],
+    pk_pools: &'a HashMap<(String, String), ParentPool>,
+) -> Option<ParentLink<'a>> {
+    let fk = fks
+        .iter()
+        .find(|fk| fk.spec.child_table == tprof.name && fk.spec.child_col == col.name)?;
+    let pool = pk_pools
+        .get(&(fk.spec.parent_table.clone(), fk.spec.parent_col.clone()))
+        .filter(|pool| !pool.keys.is_empty())?;
+    Some(ParentLink {
+        overlap_rate: fk.overlap_rate,
+        keys: &pool.keys,
+        dependents: fk
+            .dependent_cols
+            .iter()
+            .filter_map(|name| {
+                let ci = tprof.cols.iter().position(|c| c.name == *name)?;
+                Some((ci, pool.dependents.get(name)?.1.as_slice()))
+            })
+            .collect(),
+    })
+}
+
 fn synthesize_single_table(
     tprof: &TableTwinProfile,
     n_rows: usize,
     fks: &[FkProfile],
-    pk_pools: &HashMap<(String, String), Vec<Val>>,
+    pk_pools: &HashMap<(String, String), ParentPool>,
     rng: &mut DeterministicRng,
-) -> TableVal {
+    mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut zero_real_sensitive_records = true;
+    let regeneration_step = n_rows.max(tprof.row_count);
     let k = tprof.numeric_col_indices.len();
     let chol = cholesky_lower(&tprof.corr_matrix);
     let mut num_pos_map: HashMap<usize, usize> = HashMap::new();
@@ -834,19 +1120,29 @@ fn synthesize_single_table(
         num_pos_map.insert(ci, pos);
     }
 
-    let cols: Vec<ColSpec> = tprof
+    let cum_weights: Vec<Vec<f64>> = tprof
         .cols
         .iter()
-        .map(|c| ColSpec {
-            name: c.name.clone(),
-            ty: c.ty.clone(),
-            tags: TagSet::of_list(c.tags.clone()),
-            bucketed: false,
-            agg_kind: AggKind::Raw,
+        .map(|col| match &col.marginal {
+            ColMarginal::Categorical { categories } => categories
+                .iter()
+                .scan(0.0, |acc, (_, w)| {
+                    *acc += *w;
+                    Some(*acc)
+                })
+                .collect(),
+            _ => Vec::new(),
         })
         .collect();
 
-    let mut rows = Vec::with_capacity(n_rows);
+    let links: Vec<Option<ParentLink<'_>>> = tprof
+        .cols
+        .iter()
+        .map(|col| parent_link(tprof, col, fks, pk_pools))
+        .collect();
+    let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
+
+    let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
     for row_idx in 0..n_rows {
         let mut indep = Vec::with_capacity(k);
         for _ in 0..k {
@@ -868,17 +1164,12 @@ fn synthesize_single_table(
                 continue;
             }
 
-            if let Some(fk) = fks
-                .iter()
-                .find(|fk| fk.spec.child_table == tprof.name && fk.spec.child_col == col.name)
-                && let Some(pool) =
-                    pk_pools.get(&(fk.spec.parent_table.clone(), fk.spec.parent_col.clone()))
-                && !pool.is_empty()
-                && next_unit_f64(rng) <= fk.overlap_rate
+            if let Some(link) = &links[ci]
+                && next_unit_f64(rng) <= link.overlap_rate
             {
-                let idx = (rng.next_u64() as usize) % pool.len();
-                let base_v = pool[idx].clone();
-                cells.push(wrap_opt(base_v, col.nullable));
+                let idx = (rng.next_u64() as usize) % link.keys.len();
+                cells.push(wrap_opt(link.keys[idx].clone(), col.nullable));
+                parent_rows.push((link, idx));
                 continue;
             }
 
@@ -899,9 +1190,20 @@ fn synthesize_single_table(
                     float_to_typed_val(val_f, unwrap_opt_ty(&col.ty))
                 }
                 ColMarginal::Categorical { categories } => {
-                    let picked = pick_weighted_category(categories, next_unit_f64(rng));
+                    let picked =
+                        pick_weighted_category(categories, &cum_weights[ci], next_unit_f64(rng));
                     Val::Text(picked)
                 }
+                ColMarginal::TextFormat {
+                    templates,
+                    cumulative_shares,
+                } => Val::Text(template_text(
+                    templates,
+                    cumulative_shares,
+                    col.unique,
+                    row_idx + 1,
+                    rng,
+                )),
                 ColMarginal::SyntheticSensitive { kind, .. } => {
                     synthesize_sensitive_val(*kind, row_idx + 1, rng, unwrap_opt_ty(&col.ty))
                 }
@@ -924,13 +1226,56 @@ fn synthesize_single_table(
             };
             cells.push(wrap_opt(base_v, col.nullable));
         }
+        for (link, idx) in parent_rows.drain(..) {
+            for &(ci, vals) in &link.dependents {
+                let nullable = tprof.cols[ci].nullable;
+                match present(&vals[idx]) {
+                    Some(v) => cells[ci] = wrap_opt(v.clone(), nullable),
+                    None if nullable => cells[ci] = Val::OptNone,
+                    None => {}
+                }
+            }
+        }
+        for (cell, col) in cells.iter_mut().zip(&tprof.cols) {
+            let ColMarginal::SyntheticSensitive {
+                kind,
+                source_hashes,
+                ..
+            } = &col.marginal
+            else {
+                continue;
+            };
+            let mut attempt = 0;
+            while present(cell).is_some_and(|v| source_hashes.holds(v)) {
+                if attempt == REGENERATION_ATTEMPTS {
+                    zero_real_sensitive_records = false;
+                    break;
+                }
+                attempt += 1;
+                *cell = wrap_opt(
+                    synthesize_sensitive_val(
+                        *kind,
+                        row_idx + 1 + attempt * regeneration_step,
+                        rng,
+                        unwrap_opt_ty(&col.ty),
+                    ),
+                    col.nullable,
+                );
+            }
+        }
         rows.push(TableRow {
             cells,
             group_meta: None,
         });
+        if rows.len() == BATCH_SIZE {
+            write_rows(&rows)?;
+            rows.clear();
+        }
     }
-
-    TableVal { cols, rows }
+    if !rows.is_empty() {
+        write_rows(&rows)?;
+    }
+    Ok(zero_real_sensitive_records)
 }
 
 fn wrap_opt(v: Val, nullable: bool) -> Val {
@@ -974,17 +1319,60 @@ fn float_to_typed_val(f: f64, ty: &ScalarTy) -> Val {
     }
 }
 
-fn pick_weighted_category(cats: &[(String, f64)], u: f64) -> String {
-    let mut acc = 0.0;
-    for (label, w) in cats {
-        acc += *w;
-        if u <= acc {
-            return label.clone();
-        }
-    }
-    cats.last()
+fn pick_weighted_category(cats: &[(String, f64)], cum_weights: &[f64], u: f64) -> String {
+    let idx = cum_weights
+        .partition_point(|&acc| acc < u)
+        .min(cats.len().saturating_sub(1));
+    cats.get(idx)
         .map_or_else(|| "synthetic".to_string(), |(l, _)| l.clone())
 }
+
+fn template_text(
+    templates: &[Vec<TemplateChar>],
+    cumulative_shares: &[f64],
+    unique: bool,
+    row_number: usize,
+    rng: &mut DeterministicRng,
+) -> String {
+    let template = |i: usize| templates.get(i).map_or(&[][..], Vec::as_slice);
+    if !unique {
+        let u = next_unit_f64(rng);
+        let picked = cumulative_shares
+            .partition_point(|&share| share < u)
+            .min(templates.len().saturating_sub(1));
+        return fill_template(template(picked), |radix| rng.next_u64() % radix);
+    }
+    let mut rest = row_number as u64;
+    let mut text = fill_template(template(0), |radix| {
+        let digit = rest % radix;
+        rest /= radix;
+        digit
+    });
+    if rest > 0 {
+        text.push_str(&row_number.to_string());
+    }
+    text
+}
+
+fn fill_template(template: &[TemplateChar], mut pick: impl FnMut(u64) -> u64) -> String {
+    let mut chars: Vec<char> = template
+        .iter()
+        .rev()
+        .map(|&slot| {
+            let (first, radix) = match slot {
+                TemplateChar::Digit => (b'0', 10),
+                TemplateChar::Upper => (b'A', 26),
+                TemplateChar::Lower => (b'a', 26),
+                TemplateChar::Literal(ch) => return ch,
+            };
+            char::from(first + pick(radix) as u8)
+        })
+        .collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+const REGENERATION_ATTEMPTS: usize = 16;
 
 fn infer_sensitive_synth_kind(col_name: &str, tags: &[String]) -> SensitiveSynthKind {
     let lower = col_name.to_ascii_lowercase();
@@ -1109,48 +1497,75 @@ fn norm_inv_cdf(p: f64) -> f64 {
     }
 }
 
-fn write_twin_sqlite(path: &Path, tables: &[(String, TableVal)]) -> Result<(), String> {
-    let conn = SqliteConn::open(&path.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
+fn write_twin_sqlite(
+    partial: &Path,
+    tables: &[&TableTwinProfile],
+    generator: &mut TwinGenerator<'_>,
+) -> Result<Vec<usize>, String> {
+    let _ = fs::remove_file(partial);
+    let conn = SqliteConn::open(&partial.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
         .map_err(|e| e.to_string())?;
     conn.execute_batch("BEGIN TRANSACTION;")
         .map_err(|e| e.to_string())?;
-    for (tname, tv) in tables {
-        let col_defs: Vec<String> = tv
+    let mut row_counts = Vec::with_capacity(tables.len());
+    for tprof in tables {
+        let col_defs: Vec<String> = tprof
             .cols
             .iter()
             .map(|c| {
                 let sql_ty = match unwrap_opt_ty(&c.ty) {
-                    ScalarTy::Int | ScalarTy::Bool | ScalarTy::Date | ScalarTy::Timestamp => {
-                        "INTEGER"
-                    }
+                    ScalarTy::Int => "INTEGER",
+                    ScalarTy::Bool => "BOOLEAN",
+                    ScalarTy::Date => "DATE",
+                    ScalarTy::Timestamp => "TIMESTAMP",
+                    ScalarTy::Decimal => "DECIMAL_TEXT",
                     ScalarTy::Float => "REAL",
                     ScalarTy::Bytes => "BLOB",
                     _ => "TEXT",
                 };
-                format!("{} {sql_ty}", quote_sql_ident(&c.name))
+                let not_null = if c.ty.is_option() { "" } else { " NOT NULL" };
+                format!("{} {sql_ty}{not_null}", quote_sql_ident(&c.name))
             })
             .collect();
         let create = format!(
             "CREATE TABLE {} ({});",
-            quote_sql_ident(tname),
+            quote_sql_ident(&tprof.name),
             col_defs.join(", ")
         );
         conn.execute_batch(&create).map_err(|e| e.to_string())?;
-        let placeholders = vec!["?"; tv.cols.len()].join(", ");
+        let placeholders = vec!["?"; tprof.cols.len()].join(", ");
         let insert = format!(
             "INSERT INTO {} VALUES ({placeholders})",
-            quote_sql_ident(tname)
+            quote_sql_ident(&tprof.name)
         );
-        for row in &tv.rows {
+        row_counts.push(generator.table(tprof, |rows| {
             let mut stmt = conn.prepare(&insert).map_err(|e| e.to_string())?;
-            for (ci, cell) in row.cells.iter().enumerate() {
-                bind_sqlite_val(&mut stmt, (ci + 1) as i32, cell)?;
+            for row in rows {
+                for (ci, cell) in row.cells.iter().enumerate() {
+                    bind_sqlite_val(&mut stmt, (ci + 1) as i32, cell)?;
+                }
+                while stmt.step().map_err(|e| e.to_string())? == crate::ffi::StepResult::Row {}
+                stmt.reset().map_err(|e| e.to_string())?;
             }
-            while stmt.step().map_err(|e| e.to_string())? == crate::ffi::StepResult::Row {}
-        }
+            Ok(())
+        })?);
     }
     conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(row_counts)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = File::open(path).map_err(io_err)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            return Ok(to_hex_lower(&hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
 }
 
 fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Result<(), String> {
@@ -1160,8 +1575,14 @@ fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Resu
         Val::Bool(b) => stmt
             .bind_int64(idx, i64::from(*b))
             .map_err(|e| e.to_string()),
-        Val::Int(n) | Val::Date(n) | Val::Timestamp(n) => stmt
+        Val::Int(n) => stmt
             .bind_int64(idx, n.to_i64().unwrap_or(0))
+            .map_err(|e| e.to_string()),
+        Val::Date(n) => stmt
+            .bind_text(idx, &format_iso_date(n.to_i64().unwrap_or(0)))
+            .map_err(|e| e.to_string()),
+        Val::Timestamp(n) => stmt
+            .bind_text(idx, &format_iso_timestamp(n.to_i64().unwrap_or(0)))
             .map_err(|e| e.to_string()),
         Val::Float(f) => stmt.bind_double(idx, f.to_f64()).map_err(|e| e.to_string()),
         Val::Decimal(d) => stmt
@@ -1175,29 +1596,105 @@ fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Resu
     }
 }
 
-fn render_table_csv_bytes(tv: &TableVal) -> Vec<u8> {
-    let mut out = String::new();
-    let hdr: Vec<&str> = tv.cols.iter().map(|c| c.name.as_str()).collect();
-    out.push_str(&hdr.join(","));
-    out.push('\n');
-    for row in &tv.rows {
-        let cells: Vec<String> = row.cells.iter().map(render_csv_cell).collect();
-        out.push_str(&cells.join(","));
-        out.push('\n');
+fn write_twin_csv(
+    partial: &Path,
+    tprof: &TableTwinProfile,
+    generator: &mut TwinGenerator<'_>,
+) -> Result<(usize, String), String> {
+    let io_err = |e: std::io::Error| format!("{}: {e}", partial.display());
+    let mut file = BufWriter::new(File::create(partial).map_err(io_err)?);
+    let mut hasher = Sha256::new();
+    let mut write = |text: String| {
+        hasher.update(text.as_bytes());
+        file.write_all(text.as_bytes()).map_err(io_err)
+    };
+    let mut header = String::new();
+    push_csv_line(
+        &mut header,
+        tprof
+            .cols
+            .iter()
+            .map(|c| sanitize_csv_formula_cell(&c.name)),
+    );
+    write(header)?;
+    let rows = generator.table(tprof, |rows| {
+        let mut text = String::new();
+        for row in rows {
+            push_csv_line(
+                &mut text,
+                row.cells.iter().map(|cell| match present(cell) {
+                    Some(Val::Text(s)) => sanitize_csv_formula_cell(s),
+                    _ => Cow::Owned(render_csv_cell(cell)),
+                }),
+            );
+        }
+        write(text)
+    })?;
+    file.flush().map_err(io_err)?;
+    Ok((rows, to_hex_lower(&hasher.finalize())))
+}
+
+fn push_csv_line<'a>(out: &mut String, fields: impl Iterator<Item = Cow<'a, str>>) {
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_csv_escaped(out, &field, b',');
     }
-    out.into_bytes()
+    out.push('\n');
+}
+
+fn write_twin_parquet(
+    partial: &Path,
+    tprof: &TableTwinProfile,
+    generator: &mut TwinGenerator<'_>,
+) -> Result<(usize, String), String> {
+    let cols: Vec<ColSpec> = tprof
+        .cols
+        .iter()
+        .map(|c| ColSpec {
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            tags: TagSet::of_list(c.tags.clone()),
+            bucketed: false,
+            agg_kind: AggKind::Raw,
+        })
+        .collect();
+    let mut batches = Vec::new();
+    let rows = generator.table(tprof, |rows| {
+        batches.push(Batch {
+            cols: cols
+                .iter()
+                .enumerate()
+                .map(|(ci, spec)| Column::from_table_rows(spec.clone(), rows, ci))
+                .collect(),
+            len: rows.len(),
+            selection: None,
+            group_meta: None,
+        });
+        Ok(())
+    })?;
+    let bytes = write_parquet_vm_table_bytes_with_options(
+        &VmTable { cols, batches },
+        ParquetWriteOptions {
+            compression: ParquetCompression::Uncompressed,
+            ..ParquetWriteOptions::default()
+        },
+    )?;
+    fs::write(partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+    Ok((rows, to_hex_lower(&sha256_bytes(&bytes))))
 }
 
 fn build_twin_manifest_json(
     profile: &TwinProfile,
-    tables: &[(String, TableVal)],
+    tables: &[(&TableTwinProfile, usize)],
     artifacts: &[(String, String)],
     opts: &TwinSynthOpts,
+    zero_real_sensitive_records: bool,
 ) -> String {
     let tables_json: Vec<JsonValue> = tables
         .iter()
-        .zip(&profile.tables)
-        .map(|((name, tv), prof)| {
+        .map(|(prof, rows)| {
             let sens_cols: Vec<JsonValue> = prof
                 .cols
                 .iter()
@@ -1205,14 +1702,11 @@ fn build_twin_manifest_json(
                 .map(|c| JsonValue::Str(c.name.clone()))
                 .collect();
             JsonValue::Object(vec![
-                ("name".to_string(), JsonValue::Str(name.clone())),
-                (
-                    "rows".to_string(),
-                    JsonValue::Number(tv.rows.len().to_string()),
-                ),
+                ("name".to_string(), JsonValue::Str(prof.name.clone())),
+                ("rows".to_string(), JsonValue::Number(rows.to_string())),
                 (
                     "cols".to_string(),
-                    JsonValue::Number(tv.cols.len().to_string()),
+                    JsonValue::Number(prof.cols.len().to_string()),
                 ),
                 (
                     "synthesized_sensitive_cols".to_string(),
@@ -1237,7 +1731,7 @@ fn build_twin_manifest_json(
         ),
         (
             "zero_real_sensitive_records".to_string(),
-            JsonValue::Bool(true),
+            JsonValue::Bool(zero_real_sensitive_records),
         ),
         (
             "min_group_size".to_string(),
@@ -1261,7 +1755,7 @@ pub fn load_twin_sources(
     db_uri: Option<&str>,
     source_specs: &[String],
     base_dir: &Path,
-) -> Result<Vec<(String, TableVal)>, String> {
+) -> Result<Vec<(String, Arc<VmTable>)>, String> {
     let mut out = Vec::new();
     if let Some(uri) = db_uri {
         let mut conn = open_connection(uri).map_err(|e| e.to_string())?;

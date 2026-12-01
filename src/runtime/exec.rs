@@ -336,9 +336,20 @@ pub(crate) fn run_exec_program_with_engine(
     let out = ev.eval_expr(&entry_fn.body, &env);
     match out {
         EvalOut::Ok(v) => {
-            let code = match &v {
+            let int_code = |val: &Val| match val {
                 Val::Int(n) => n.to_i64().unwrap_or(0),
                 _ => 0,
+            };
+            let code = match &v {
+                Val::ResErr(e) => {
+                    let tags = entry_fn.ret.all_tags();
+                    ew.world
+                        .stderr
+                        .push(crate::oracle::value::format_diag_detail(&tags, e));
+                    1
+                }
+                Val::ResOk(ok) => int_code(ok),
+                other => int_code(other),
             };
             RunResult::Ok {
                 exit_code: code,

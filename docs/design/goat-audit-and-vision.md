@@ -2,6 +2,7 @@
 
 > **Status:** Living Master Audit & Vision Capture (Post-`v0.7.3`, Pre-`v1.0` GA)
 > **Parent Context:** [Design Charter v1](../CHARTER.md), [Dana + Mo Ecosystem Vision](ecosystem-vision.md), [Roadmap](../ROADMAP.md)
+> **Follow-Up:** [GOAT Gap Audit](goat-gap-audit.md) (post-Waves 0–3 dogfood findings, issues #2–#12, and the agreed Wave 4 / Wave 5 sequence)
 > **Scope:** (1) Ruthless ground-truth codebase audit at `v0.7.3`; (2) 8 category-defining "so obvious it feels like magic" breakthroughs; (3) 4-wave Dana roadmap for `/plan`; (4) "Rising tide raises all ships" elevation plan across **DanaBook**, **Keel Data Stack**, and **Mo / MoDB / Arvo / Mosh / MoBrowse**.
 
 ---
@@ -168,7 +169,7 @@ dana diff --git HEAD~1 HEAD -- enrollment_report.dana --db Seminary=sqlite://...
 ```
 
 - **Auto-PII protection even without a `schema`:** Content + header classification automatically masks `[pii]`/`[ferpa]` columns in `dana peek` unless cleared by `dana.policy` + `--show-sensitive`.
-- **The Eject Button (`e` in `dana peek`, `--graduate` in `dana q`, `:graduate` in `dana repl`):** Freezes the inferred schema, detected sensitivity tags, and every `|>` step interactively explored into a clean, canonically formatted `.dana` module complete with an inline `test` block. Exploration never gets stranded in a throwaway shell command or messy notebook.
+- **The Eject Button (`e` in `dana peek`, `--graduate` in `dana q`, `:graduate` in `dana repl`):** Freezes the inferred schema, detected sensitivity tags, and every `|>` step interactively explored into a clean, canonically formatted `.dana` module whose pipeline function carries an `examples` block of synthetic rows, so `dana test` passes on the script as written. Exploration never gets stranded in a throwaway shell command or messy notebook.
 - **`dana diff` privacy regression check:** Flags not only schema/value/statistical drift, but policy-level regressions (e.g., *"PR exposed `[ferpa]` column `.raw_gpa` to public output or lowered `min_group_size` from 10 to 5"*) as terminal diffs, GitHub PR Markdown, or standalone HTML.
 
 ### Breakthrough 2 — `dana twin` (Mathematically Private Synthetic Twins)

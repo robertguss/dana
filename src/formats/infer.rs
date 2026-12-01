@@ -10,17 +10,30 @@ use std::fmt::Write as _;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use crate::core::syntax::{AggKind, ColSpec, ScalarTy, TableTy, TagSet};
+use crate::core::bigint::BigInt;
+use crate::core::check::base_of_scalar;
+use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
-use crate::formats::csv::{CsvBatchReader, parse_csv_cell};
+use crate::formats::csv::{
+    CSV_BATCH_SIZE, CsvBatchReader, CsvRowSlot, parse_csv_cell, read_csv_positional_to_vm_table,
+};
 use crate::formats::json::{
     JsonValue, JsonlBatchReader, json_value_to_dana, parse_json, to_json_compact,
 };
 use crate::formats::pii_scan::{
     ColumnPiiScanner, DEFAULT_PII_CONFIDENCE, PiiFinding, scan_column_name,
 };
-use crate::formats::time::{parse_decimal_bigint_strict, parse_iso_date, parse_iso_timestamp};
+use crate::formats::time::{
+    MICROS_PER_DAY, parse_decimal_bigint_strict, parse_decimal_i128, parse_iso_date,
+    parse_iso_timestamp,
+};
 use crate::oracle::value::{TableRow, TableVal, Val};
+use crate::vm::ops::VmTable;
+
+const INSTANT_SAMPLE_ROWS: usize = 10_000;
+pub(crate) const TAG_SCAN_VALUES: usize = 2048;
+
+pub type RowCap<'a> = &'a dyn Fn(&InferredSchema) -> Option<usize>;
 
 /// Input data format for schema inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,9 +140,18 @@ pub struct InferredColumn {
     pub unique_in_sample: bool,
     pub numeric_min: Option<f64>,
     pub numeric_max: Option<f64>,
+    pub renamed_from: Option<String>,
 }
 
 impl InferredColumn {
+    #[must_use]
+    pub fn from_header(raw: &str, name: String) -> Self {
+        Self {
+            renamed_from: (raw.trim() != name).then(|| raw.to_string()),
+            ..Self::new(name)
+        }
+    }
+
     #[must_use]
     pub fn new(name: String) -> Self {
         Self {
@@ -144,6 +166,7 @@ impl InferredColumn {
             unique_in_sample: false,
             numeric_min: None,
             numeric_max: None,
+            renamed_from: None,
         }
     }
 }
@@ -341,7 +364,7 @@ impl InferredSchema {
     }
 }
 
-fn dana_string_literal(raw: &str) -> String {
+pub(crate) fn dana_string_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
@@ -358,7 +381,7 @@ fn dana_string_literal(raw: &str) -> String {
         }
     }
     out.push('"');
-    out
+    out.replace("#{", "\\#{")
 }
 
 fn inferred_constraint(c: &InferredColumn) -> String {
@@ -530,6 +553,72 @@ pub fn looks_like_pii_column(name: &str) -> bool {
     !scan_column_name(name).is_empty()
 }
 
+fn infer_csv_sample<R: Read>(
+    reader: R,
+    schema_name: &str,
+    delim: u8,
+    sample_rows: usize,
+    scan_values: usize,
+) -> Result<Option<InferredSchema>, String> {
+    let mut csv_r = CsvBatchReader::new(BufReader::new(reader), delim);
+    let Some(header) = csv_r.next_record().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mut seen_names = HashSet::new();
+    let mut cols: Vec<InferredColumn> = header
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let mut name = sanitize_col_name(raw, i);
+            while !seen_names.insert(name.clone()) {
+                name.push('_');
+            }
+            InferredColumn::from_header(raw, name)
+        })
+        .collect();
+    let mut trackers: Vec<InferredColumnTracker> = cols
+        .iter()
+        .map(|c| InferredColumnTracker::new(&c.name, scan_values))
+        .collect();
+
+    if header.fields.len() == 1 {
+        csv_r.set_preserve_empty_lines(true);
+    }
+    let mut rows_sampled = 0usize;
+    while rows_sampled < sample_rows {
+        let batch = csv_r
+            .next_batch((sample_rows - rows_sampled).min(2048))
+            .map_err(|e| e.to_string())?;
+        if batch.is_empty() {
+            break;
+        }
+        for rec in batch {
+            rows_sampled += 1;
+            for (ci, col) in cols.iter_mut().enumerate() {
+                let raw = rec.fields.get(ci).map(String::as_str);
+                let classified = raw.and_then(classify_text_cell);
+                trackers[ci].observe(raw, classified);
+                match classified {
+                    None => col.nullable = true,
+                    Some(t) => {
+                        col.ty = col.ty.join(t);
+                        col.non_null_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
+        tracker.finish(col, rows_sampled);
+    }
+    Ok(Some(InferredSchema {
+        name: schema_name.to_string(),
+        rows_sampled,
+        cols,
+    }))
+}
+
 /// Infer a [`InferredSchema`] from a streaming reader up to `sample_rows` rows.
 ///
 /// # Errors
@@ -548,63 +637,8 @@ pub fn infer_schema_from_reader<R: Read>(
             } else {
                 b','
             };
-            let mut csv_r = CsvBatchReader::new(BufReader::new(reader), delim);
-            let Some(header) = csv_r.next_record().map_err(|e| e.to_string())? else {
-                return Err("cannot infer schema from empty CSV/TSV file".to_string());
-            };
-            let mut seen_names = HashSet::new();
-            let mut cols: Vec<InferredColumn> = header
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(i, raw)| {
-                    let mut name = sanitize_col_name(raw, i);
-                    while !seen_names.insert(name.clone()) {
-                        name.push('_');
-                    }
-                    InferredColumn::new(name)
-                })
-                .collect();
-            let mut trackers: Vec<InferredColumnTracker> = cols
-                .iter()
-                .map(|c| InferredColumnTracker::new(&c.name, limit))
-                .collect();
-
-            if header.fields.len() == 1 {
-                csv_r.set_preserve_empty_lines(true);
-            }
-            let mut rows_sampled = 0usize;
-            while rows_sampled < limit {
-                let batch = csv_r
-                    .next_batch((limit - rows_sampled).min(2048))
-                    .map_err(|e| e.to_string())?;
-                if batch.is_empty() {
-                    break;
-                }
-                for rec in batch {
-                    rows_sampled += 1;
-                    for (ci, col) in cols.iter_mut().enumerate() {
-                        let raw = rec.fields.get(ci).map(String::as_str);
-                        let classified = raw.and_then(classify_text_cell);
-                        trackers[ci].observe(raw, classified);
-                        match classified {
-                            None => col.nullable = true,
-                            Some(t) => {
-                                col.ty = col.ty.join(t);
-                                col.non_null_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (tracker, col) in trackers.into_iter().zip(cols.iter_mut()) {
-                tracker.finish(col, rows_sampled);
-            }
-            Ok(InferredSchema {
-                name: schema_name.to_string(),
-                rows_sampled,
-                cols,
-            })
+            infer_csv_sample(reader, schema_name, delim, limit, limit)?
+                .ok_or_else(|| "cannot infer schema from empty CSV/TSV file".to_string())
         }
         InferFormat::Jsonl => {
             let mut jl_r = JsonlBatchReader::new(BufReader::new(reader));
@@ -634,7 +668,7 @@ pub fn infer_schema_from_reader<R: Read>(
                             idx
                         } else {
                             let idx = cols.len();
-                            let mut col = InferredColumn::new(name);
+                            let mut col = InferredColumn::from_header(k, name);
                             col.nullable = rows_sampled > 1;
                             trackers.push(InferredColumnTracker::new(&col.name, limit));
                             cols.push(col);
@@ -762,7 +796,7 @@ pub fn read_csv_reader_untyped<R: Read>(
             while !seen_names.insert(name.clone()) {
                 name.push('_');
             }
-            InferredColumn::new(name)
+            InferredColumn::from_header(raw, name)
         })
         .collect();
     let mut trackers: Vec<InferredColumnTracker> = cols
@@ -811,15 +845,17 @@ pub fn read_csv_reader_untyped<R: Read>(
         let mut cells = Vec::with_capacity(table_ty.cols.len());
         for (ci, col) in table_ty.cols.iter().enumerate() {
             let cell_str = raw.get(ci).map_or("", String::as_str);
-            let val = parse_csv_cell(cell_str, &col.ty).unwrap_or_else(|_| {
-                if col.ty.is_option() && cell_str.trim().is_empty() {
-                    Val::OptNone
-                } else if col.ty.is_option() {
-                    Val::OptSome(Box::new(Val::Text(cell_str.to_string())))
-                } else {
-                    Val::Text(cell_str.to_string())
-                }
-            });
+            let val = parse_csv_cell(cell_str, &col.ty)
+                .or_else(|kind| date_cell_as_timestamp(cell_str, &col.ty).ok_or(kind))
+                .unwrap_or_else(|_| {
+                    if col.ty.is_option() && cell_str.trim().is_empty() {
+                        Val::OptNone
+                    } else if col.ty.is_option() {
+                        Val::OptSome(Box::new(Val::Text(cell_str.to_string())))
+                    } else {
+                        Val::Text(cell_str.to_string())
+                    }
+                });
             cells.push(val);
         }
         rows.push(TableRow {
@@ -834,6 +870,109 @@ pub fn read_csv_reader_untyped<R: Read>(
             rows,
         },
     ))
+}
+
+fn midnight_micros(trimmed: &str) -> Option<i64> {
+    parse_iso_date(trimmed)
+        .ok()
+        .map(|days| days * MICROS_PER_DAY)
+}
+
+fn date_cell_as_timestamp(raw: &str, ty: &ScalarTy) -> Option<Val> {
+    if *base_of_scalar(ty) != ScalarTy::Timestamp {
+        return None;
+    }
+    let at = Val::Timestamp(BigInt::from(midnight_micros(raw.trim())?));
+    Some(if ty.is_option() {
+        Val::OptSome(Box::new(at))
+    } else {
+        at
+    })
+}
+
+fn fitting_slot(ty: InferredTy, trimmed: &str, field: usize) -> Option<CsvRowSlot> {
+    match ty {
+        InferredTy::Text => Some(CsvRowSlot::TextField(field)),
+        InferredTy::Bool if trimmed.eq_ignore_ascii_case("true") => Some(CsvRowSlot::Bool(true)),
+        InferredTy::Bool if trimmed.eq_ignore_ascii_case("false") => Some(CsvRowSlot::Bool(false)),
+        InferredTy::Date => parse_iso_date(trimmed).ok().map(CsvRowSlot::Date),
+        InferredTy::Timestamp => parse_iso_timestamp(trimmed)
+            .ok()
+            .or_else(|| midnight_micros(trimmed))
+            .map(CsvRowSlot::Timestamp),
+        InferredTy::Int | InferredTy::Decimal | InferredTy::Float
+            if has_leading_zero_int(trimmed) =>
+        {
+            None
+        }
+        InferredTy::Int => trimmed.parse().ok().map(CsvRowSlot::Int),
+        InferredTy::Decimal => parse_decimal_i128(trimmed).map(CsvRowSlot::Decimal),
+        InferredTy::Float => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| CsvRowSlot::Float(Float64::from_f64(f).bits)),
+        InferredTy::Empty | InferredTy::Bool | InferredTy::Bytes => None,
+    }
+}
+
+fn read_csv_fitting<R: Read>(
+    reader: R,
+    inferred: &mut InferredSchema,
+    delim: u8,
+    max_rows: usize,
+) -> Result<Option<VmTable>, String> {
+    let specs = inferred.to_tagged_table_ty().cols;
+    let cols = &mut inferred.cols;
+    read_csv_positional_to_vm_table(
+        reader,
+        &specs,
+        delim,
+        CSV_BATCH_SIZE,
+        max_rows,
+        |ci, raw| {
+            let col = &mut cols[ci];
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                let fits = col.nullable;
+                col.nullable = true;
+                return fits.then_some(CsvRowSlot::Null);
+            }
+            let slot = fitting_slot(col.ty, trimmed, ci);
+            if slot.is_none()
+                && let Some(seen) = classify_text_cell(trimmed)
+            {
+                col.ty = col.ty.join(seen);
+            }
+            slot
+        },
+    )
+}
+
+pub fn read_csv_columnar_untyped<R: Read>(
+    open: impl Fn() -> Result<R, String>,
+    schema_name: &str,
+    delim: u8,
+    source_label: &str,
+    row_cap: RowCap<'_>,
+) -> Result<(InferredSchema, VmTable), String> {
+    let sample = infer_csv_sample(
+        open()?,
+        schema_name,
+        delim,
+        INSTANT_SAMPLE_ROWS,
+        TAG_SCAN_VALUES,
+    )?;
+    let Some(mut inferred) = sample else {
+        return Err(format!("cannot read empty CSV file `{source_label}`"));
+    };
+    let max_rows = row_cap(&inferred).unwrap_or(usize::MAX);
+    for _ in 0..2 {
+        if let Some(table) = read_csv_fitting(open()?, &mut inferred, delim, max_rows)? {
+            return Ok((inferred, table));
+        }
+    }
+    Err(format!("`{source_label}` changed while it was being read"))
 }
 
 /// Read a JSONL/NDJSON file without a pre-declared schema (used by REPL `untyped.read_jsonl`).
@@ -885,7 +1024,7 @@ pub fn read_jsonl_reader_untyped<R: Read>(
                     idx
                 } else {
                     let idx = cols.len();
-                    let mut col = InferredColumn::new(name.clone());
+                    let mut col = InferredColumn::from_header(k, name.clone());
                     col.nullable = row_idx > 0;
                     trackers.push(InferredColumnTracker::new(&col.name, 2048));
                     cols.push(col);

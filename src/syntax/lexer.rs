@@ -832,11 +832,15 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                     let ch_text = &self.src[start..self.pos];
-                    return Err(Diagnostic::error(
+                    let mut diag = Diagnostic::error(
                         DiagCode::LexError,
                         format!("unexpected character `{ch_text}`"),
                     )
-                    .with_primary(self.span(start, self.pos), "unrecognized token"));
+                    .with_primary(self.span(start, self.pos), "unrecognized token");
+                    if ch_text == "'" {
+                        diag = diag.with_hint("text literals use double quotes");
+                    }
+                    return Err(diag);
                 }
             };
             self.emit(one, start, self.pos, tok_line);

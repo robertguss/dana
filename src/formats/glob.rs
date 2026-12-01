@@ -4,21 +4,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::core::bigint::BigInt;
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
-use crate::formats::compress::strip_compression_ext;
+use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::infer::{
-    InferFormat, InferredColumn, InferredSchema, InferredTy, classify_text_cell,
-    default_schema_name_from_path, read_csv_file_untyped, read_csv_reader_untyped,
+    InferFormat, InferredColumn, InferredSchema, InferredTy, RowCap, classify_text_cell,
+    default_schema_name_from_path, read_csv_columnar_untyped, read_csv_file_untyped,
     read_jsonl_file_untyped, read_jsonl_reader_untyped, sanitize_col_name,
 };
-use crate::formats::parquet::read_parquet_file_untyped;
+use crate::formats::parquet::{read_parquet_file_columnar_untyped, read_parquet_file_untyped};
 use crate::formats::pii_scan::{ColumnPiiScanner, DEFAULT_PII_CONFIDENCE};
 use crate::formats::time::parse_decimal_bigint_strict;
 use crate::formats::xlsx::read_xlsx_file_untyped;
 use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, render_public_val};
+use crate::vm::batch::BATCH_SIZE;
+use crate::vm::ops::VmTable;
 
 #[derive(Clone, Debug, Default)]
 pub struct InstantLoadOpts {
@@ -53,7 +56,7 @@ pub struct LoadedSource {
     pub kind: SourceKind,
     pub schema_name: String,
     pub inferred: InferredSchema,
-    pub table: TableVal,
+    pub table: Arc<VmTable>,
 }
 
 #[must_use]
@@ -265,6 +268,15 @@ pub fn load_instant_source(
     base_dir: &Path,
     opts: &InstantLoadOpts,
 ) -> Result<LoadedSource, String> {
+    load_instant_source_capped(spec, base_dir, opts, &|_| None)
+}
+
+pub fn load_instant_source_capped(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+    row_cap: RowCap<'_>,
+) -> Result<LoadedSource, String> {
     if spec == "-" {
         let bytes = match &opts.stdin_bytes {
             Some(b) => b.clone(),
@@ -277,21 +289,22 @@ pub fn load_instant_source(
             }
         };
         let fmt = opts.format.unwrap_or_else(|| sniff_text_format(&bytes));
+        let stdin = || Ok(Cursor::new(&bytes));
         let (inferred, table) = match fmt {
-            InferFormat::Jsonl => read_jsonl_reader_untyped(Cursor::new(&bytes), "Stdin", "stdin")?,
-            InferFormat::Tsv => {
-                read_csv_reader_untyped(Cursor::new(&bytes), "Stdin", b'\t', "stdin")?
-            }
-            InferFormat::Csv => {
-                read_csv_reader_untyped(Cursor::new(&bytes), "Stdin", b',', "stdin")?
-            }
+            InferFormat::Jsonl => columnar(read_jsonl_reader_untyped(
+                Cursor::new(&bytes),
+                "Stdin",
+                "stdin",
+            )?),
+            InferFormat::Tsv => read_csv_columnar_untyped(stdin, "Stdin", b'\t', "stdin", row_cap)?,
+            InferFormat::Csv => read_csv_columnar_untyped(stdin, "Stdin", b',', "stdin", row_cap)?,
         };
         return Ok(LoadedSource {
             spec: spec.to_string(),
             kind: SourceKind::Stdin,
             schema_name: "Stdin".to_string(),
             inferred,
-            table,
+            table: Arc::new(table),
         });
     }
 
@@ -304,7 +317,8 @@ pub fn load_instant_source(
         let schema_name = default_schema_name_from_path(&files[0]);
         let auto_hive = files.iter().any(|f| !extract_hive_partitions(f).is_empty());
         let use_hive = opts.hive_partitioning.unwrap_or(auto_hive);
-        let (inferred, table) = load_and_merge_files(&files, &schema_name, opts, use_hive)?;
+        let (inferred, table) =
+            columnar(load_and_merge_files(&files, &schema_name, opts, use_hive)?);
         return Ok(LoadedSource {
             spec: spec.to_string(),
             kind: SourceKind::Glob {
@@ -313,25 +327,31 @@ pub fn load_instant_source(
             },
             schema_name,
             inferred,
-            table,
+            table: Arc::new(table),
         });
     }
 
     let path = resolve_path(spec, base_dir);
     let schema_name = default_schema_name_from_path(&path);
-    let (mut inferred, mut table) = load_single_file(&path, &schema_name, opts)?;
-    let use_hive = opts.hive_partitioning.unwrap_or(false);
-    if use_hive {
-        let parts = extract_hive_partitions(&path);
-        append_hive_columns(&mut inferred, &mut table, &parts);
-    }
+    let (inferred, table) = if opts.hive_partitioning.unwrap_or(false) {
+        let (mut inferred, mut rows) = load_single_file(&path, &schema_name, opts)?;
+        append_hive_columns(&mut inferred, &mut rows, &extract_hive_partitions(&path));
+        columnar((inferred, rows))
+    } else {
+        load_single_file_columnar(&path, &schema_name, opts, row_cap)?
+    };
     Ok(LoadedSource {
         spec: spec.to_string(),
         kind: SourceKind::SingleFile(path),
         schema_name,
         inferred,
-        table,
+        table: Arc::new(table),
     })
+}
+
+fn columnar(loaded: (InferredSchema, TableVal)) -> (InferredSchema, VmTable) {
+    let (inferred, rows) = loaded;
+    (inferred, VmTable::from_table_val(&rows, BATCH_SIZE))
 }
 
 fn resolve_path(raw: &str, base_dir: &Path) -> PathBuf {
@@ -357,29 +377,56 @@ fn sniff_text_format(bytes: &[u8]) -> InferFormat {
     InferFormat::Csv
 }
 
+enum FileKind {
+    Delimited(u8),
+    Parquet,
+    Xlsx,
+    Jsonl,
+}
+
+fn file_kind(path: &Path, format: Option<InferFormat>) -> FileKind {
+    let lower = strip_compression_ext(&path.to_string_lossy()).to_ascii_lowercase();
+    match format {
+        Some(InferFormat::Csv) => FileKind::Delimited(b','),
+        Some(InferFormat::Tsv) => FileKind::Delimited(b'\t'),
+        Some(InferFormat::Jsonl) => FileKind::Jsonl,
+        None if lower.ends_with(".parquet") => FileKind::Parquet,
+        None if lower.ends_with(".xlsx") => FileKind::Xlsx,
+        None if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") => FileKind::Jsonl,
+        None if lower.ends_with(".tsv") => FileKind::Delimited(b'\t'),
+        None => FileKind::Delimited(b','),
+    }
+}
+
 fn load_single_file(
     path: &Path,
     schema_name: &str,
     opts: &InstantLoadOpts,
 ) -> Result<(InferredSchema, TableVal), String> {
-    let lower = strip_compression_ext(&path.to_string_lossy()).to_ascii_lowercase();
-    if let Some(fmt) = opts.format {
-        return match fmt {
-            InferFormat::Csv => read_csv_file_untyped(path, schema_name, Some(b',')),
-            InferFormat::Tsv => read_csv_file_untyped(path, schema_name, Some(b'\t')),
-            InferFormat::Jsonl => read_jsonl_file_untyped(path, schema_name),
-        };
+    match file_kind(path, opts.format) {
+        FileKind::Delimited(delim) => read_csv_file_untyped(path, schema_name, Some(delim)),
+        FileKind::Parquet => read_parquet_file_untyped(path, schema_name),
+        FileKind::Xlsx => read_xlsx_file_untyped(path, opts.sheet.as_deref(), schema_name),
+        FileKind::Jsonl => read_jsonl_file_untyped(path, schema_name),
     }
-    if lower.ends_with(".parquet") {
-        read_parquet_file_untyped(path, schema_name)
-    } else if lower.ends_with(".xlsx") {
-        read_xlsx_file_untyped(path, opts.sheet.as_deref(), schema_name)
-    } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-        read_jsonl_file_untyped(path, schema_name)
-    } else if lower.ends_with(".tsv") {
-        read_csv_file_untyped(path, schema_name, Some(b'\t'))
-    } else {
-        read_csv_file_untyped(path, schema_name, None)
+}
+
+fn load_single_file_columnar(
+    path: &Path,
+    schema_name: &str,
+    opts: &InstantLoadOpts,
+    row_cap: RowCap<'_>,
+) -> Result<(InferredSchema, VmTable), String> {
+    match file_kind(path, opts.format) {
+        FileKind::Delimited(delim) => read_csv_columnar_untyped(
+            || open_auto_decoded_file(path).map_err(|e| format!("{}: {e}", path.display())),
+            schema_name,
+            delim,
+            &path.display().to_string(),
+            row_cap,
+        ),
+        FileKind::Parquet => read_parquet_file_columnar_untyped(path, schema_name, row_cap),
+        FileKind::Xlsx | FileKind::Jsonl => load_single_file(path, schema_name, opts).map(columnar),
     }
 }
 
@@ -700,7 +747,7 @@ fn load_db_table_source(
         kind,
         schema_name,
         inferred,
-        table: tv,
+        table: Arc::new(VmTable::from_table_val(&tv, BATCH_SIZE)),
     })
 }
 
@@ -740,9 +787,9 @@ fn table_name_to_cap(raw: &str) -> String {
 
 /// Summarize sorted unique tag names present across all columns of a loaded table.
 #[must_use]
-pub fn table_sensitivity_summary(tv: &TableVal) -> Vec<String> {
+pub fn table_sensitivity_summary(cols: &[ColSpec]) -> Vec<String> {
     let mut tags: BTreeMap<String, ()> = BTreeMap::new();
-    for c in &tv.cols {
+    for c in cols {
         for t in c.tags.elems() {
             tags.insert(t.clone(), ());
         }

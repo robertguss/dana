@@ -14,9 +14,17 @@ use crate::core::syntax::{
     Policy, PrimOp, Program, RowExpr, RowLit, ScalarTy, TableTy, TagSet, Ty, WindowFn, WindowItem,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckErrorKind {
+    Flow,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckError {
     pub message: String,
+    pub kind: CheckErrorKind,
+    pub function: Option<Ident>,
 }
 
 impl CheckError {
@@ -24,6 +32,8 @@ impl CheckError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: CheckErrorKind::Other,
+            function: None,
         }
     }
 }
@@ -38,6 +48,25 @@ impl std::error::Error for CheckError {}
 
 fn err<T>(msg: impl Into<String>) -> Result<T, CheckError> {
     Err(CheckError::new(msg))
+}
+
+fn flow_err<T>(msg: impl Into<String>) -> Result<T, CheckError> {
+    Err(CheckError {
+        kind: CheckErrorKind::Flow,
+        ..CheckError::new(msg)
+    })
+}
+
+fn table_sink_err<T>(
+    col_tags: &TagSet,
+    allows: &TagSet,
+    msg: impl Into<String>,
+) -> Result<T, CheckError> {
+    if col_tags.is_subset(allows) {
+        flow_err(msg)
+    } else {
+        err(msg)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1791,7 +1820,7 @@ pub fn check_host_op(
             if eff.is_subset(allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
-                err("Console sink unauthorized for value or pc sensitivity tags")
+                flow_err("Console sink unauthorized for value or pc sensitivity tags")
             }
         }
         (
@@ -1812,7 +1841,11 @@ pub fn check_host_op(
             if eff.is_subset(allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
-                err("Console.printTable unauthorized for table sensitivity tags")
+                table_sink_err(
+                    &tt.all_col_tags(),
+                    allows,
+                    "Console.printTable unauthorized for table sensitivity tags",
+                )
             }
         }
         (
@@ -1889,7 +1922,7 @@ pub fn check_host_op(
                     eff,
                 ))
             } else {
-                err(format!(
+                flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for sensitivity tags"
                 ))
             }
@@ -1928,7 +1961,7 @@ pub fn check_host_op(
                     eff,
                 ))
             } else {
-                err(format!(
+                flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
                 ))
             }
@@ -1960,9 +1993,13 @@ pub fn check_host_op(
                 .union(&src_tt.row_tags.union(&src_tt.order_tags));
             let eff_all = eff_row.union(&src_tt.all_col_tags());
             if !eff_all.is_subset(allows) {
-                err(format!(
-                    "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
-                ))
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!(
+                        "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
+                    ),
+                )
             } else if !check_write_table_cols(&src_tt.cols, dest_cols, &eff_row, dest_row_tags) {
                 err(format!(
                     "WriteTable({db}.{tbl}) column-by-column schema or tag mismatch"
@@ -2075,7 +2112,7 @@ pub fn check_host_op(
                     eff,
                 ))
             } else {
-                err(format!(
+                flow_err(format!(
                     "HttpsAllow(\"{host}\") unauthorized for URL/pc sensitivity tags"
                 ))
             }
@@ -2149,9 +2186,11 @@ pub fn check_host_op(
                     eff,
                 ))
             } else {
-                err(format!(
-                    "WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"
-                ))
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"),
+                )
             }
         }
         (HostOp::FakeConsole(allows), []) => {
@@ -5186,7 +5225,7 @@ fn check_ir_iter(
                 match jenv.lookup(label) {
                     Some(sig) => {
                         if !pc.is_subset(&sig.join_pc) {
-                            return err(format!("jump to '{label}' from pc exceeding joinPc"));
+                            return flow_err(format!("jump to '{label}' from pc exceeding joinPc"));
                         } else if !pc.is_subset(&sig.ret_lty.effective_tags()) {
                             return err(format!(
                                 "jump to '{label}' pc not reflected in join return tags"
@@ -6525,7 +6564,10 @@ fn check_program_inner(prog: &Program) -> Result<(), CheckError> {
         return err("duplicate function names");
     }
     for f in &prog.funs {
-        check_fun_decl(prog, f)?;
+        check_fun_decl(prog, f).map_err(|e| CheckError {
+            function: Some(f.name.clone()),
+            ..e
+        })?;
     }
     if let Some(main_name) = &prog.entry {
         let Some(main_fn) = prog.find_fun(main_name) else {

@@ -1,30 +1,34 @@
 //! Zero-crate interactive TUI explorer (`dana peek <source>`) with privacy redaction,
 //! column sparklines, null-rate bars, interactive filter/sort/group, and the `e` Eject Button.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::base::FileId;
-use crate::core::syntax::{Policy, ScalarTy, TagSet};
+use crate::cli::graduate::{GraduateSource, graduate_pipeline};
+use crate::core::syntax::{ColSpec, Policy, ScalarTy, TagSet};
 use crate::ffi::tty::{
     KeyEvent, RawModeGuard, is_stdin_tty, is_stdout_tty, read_key_event, terminal_size,
 };
 use crate::formats::glob::{
-    InstantLoadOpts, LoadedSource, SourceKind, load_instant_source, table_sensitivity_summary,
+    InstantLoadOpts, LoadedSource, load_instant_source, table_sensitivity_summary,
 };
-use crate::formats::infer::default_schema_name_from_path;
+use crate::formats::infer::dana_string_literal;
 use crate::oracle::cli::parse_comma_tags;
-use crate::oracle::value::{
-    TableVal, Val, redact_tags, render_decimal, render_public_val, unwrap_numeric_float,
-};
-use crate::stats::profile::{format_scalar_ty_name, profile_table, render_profile_terminal};
-use crate::syntax::{format_module, parse_module};
+use crate::oracle::value::{Val, redact_tags};
+use crate::repl::format_public_cell;
+use crate::stats::extract_numeric_col_vm;
+use crate::stats::profile::{format_scalar_ty_name, profile_vm_table, render_profile_terminal};
+use crate::vm::batch::Column;
+use crate::vm::instant::ROWS;
+use crate::vm::key::cmp_col_cells;
+use crate::vm::ops::VmTable;
 
 const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+type RowPos = (u32, u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortDir {
@@ -221,7 +225,8 @@ pub fn run_peek_with_io<R: Read, W: Write>(
 ) -> Result<Option<PathBuf>, String> {
     let mut state = PeekViewState::default();
     let mut ejected_path: Option<PathBuf> = None;
-    let col_count = source.table.cols.len().max(1);
+    let cols = &source.table.cols;
+    let col_count = cols.len().max(1);
     let page_rows = usize::from(term_rows.saturating_sub(10)).max(5);
 
     loop {
@@ -251,7 +256,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('g') => state.row_offset = 0,
             KeyEvent::Char('G') => {
-                state.row_offset = source.table.rows.len().saturating_sub(page_rows);
+                state.row_offset = source.table.total_rows().saturating_sub(page_rows);
             }
             KeyEvent::Right | KeyEvent::Char('l') => {
                 state.active_col = (state.active_col + 1) % col_count;
@@ -272,7 +277,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('s') => {
                 let ci = state.active_col;
-                if is_col_redacted(&source.table, ci, allowed_show) {
+                if is_col_redacted(cols, ci, allowed_show) {
                     state.status_msg =
                         "blocked: cannot sort on redacted sensitive column".to_string();
                 } else {
@@ -287,7 +292,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             }
             KeyEvent::Char('c') => {
                 let ci = state.active_col;
-                if is_col_redacted(&source.table, ci, allowed_show) {
+                if is_col_redacted(cols, ci, allowed_show) {
                     state.status_msg =
                         "blocked: cannot group on redacted sensitive column".to_string();
                 } else if state.group_col == Some(ci) {
@@ -322,11 +327,24 @@ pub fn run_peek_with_io<R: Read, W: Write>(
                 let target = eject_out
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| default_eject_path(source));
-                let script = generate_ejected_script(source, &state, &target);
-                fs::write(&target, &script)
-                    .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
-                state.status_msg = format!("ejected {}", target.display());
-                ejected_path = Some(target);
+                let script = GraduateSource::from_loaded(ROWS, source, None).and_then(|src| {
+                    graduate_pipeline(
+                        &target,
+                        vec![src],
+                        &view_pipeline(source, &state),
+                        Path::new("."),
+                        None,
+                    )
+                });
+                match script {
+                    Ok(script) => {
+                        fs::write(&target, &script)
+                            .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
+                        state.status_msg = format!("ejected {}", target.display());
+                        ejected_path = Some(target);
+                    }
+                    Err(e) => state.status_msg = format!("eject blocked: {e}"),
+                }
             }
             _ => {}
         }
@@ -339,10 +357,27 @@ fn default_eject_path(source: &LoadedSource) -> PathBuf {
     PathBuf::from(format!("{stem}_explore.dana"))
 }
 
-fn is_col_redacted(tv: &TableVal, col_idx: usize, allowed_show: &TagSet) -> bool {
-    tv.cols
-        .get(col_idx)
+fn is_col_redacted(cols: &[ColSpec], col_idx: usize, allowed_show: &TagSet) -> bool {
+    cols.get(col_idx)
         .is_some_and(|c| !c.tags.diff(allowed_show).is_empty())
+}
+
+fn row_positions(table: &VmTable) -> Vec<RowPos> {
+    let mut out = Vec::with_capacity(table.total_rows());
+    for (bi, b) in table.batches.iter().enumerate() {
+        for &r in &b.active_indices() {
+            out.push((bi as u32, r));
+        }
+    }
+    out
+}
+
+fn col_at(table: &VmTable, pos: RowPos, col_idx: usize) -> &Column {
+    &table.batches[pos.0 as usize].cols[col_idx]
+}
+
+fn cell_at(table: &VmTable, pos: RowPos, col_idx: usize) -> Val {
+    col_at(table, pos, col_idx).get_val(usize::from(pos.1))
 }
 
 fn render_peek_snapshot(
@@ -352,9 +387,10 @@ fn render_peek_snapshot(
     _width: usize,
     max_rows: usize,
 ) -> String {
-    let tv = &source.table;
     let mut out = String::new();
-    let sens = table_sensitivity_summary(tv);
+    let table = &*source.table;
+    let cols = &table.cols;
+    let sens = table_sensitivity_summary(cols);
     let sens_label = if sens.is_empty() {
         "public".to_string()
     } else {
@@ -364,8 +400,8 @@ fn render_peek_snapshot(
         out,
         "dana peek | {} | {} rows x {} cols | {} | keys: j/k h/l /filter s:sort c:group p:profile e:eject q:quit",
         source.spec,
-        tv.rows.len(),
-        tv.cols.len(),
+        table.total_rows(),
+        cols.len(),
         sens_label
     );
     if !state.filter_text.is_empty()
@@ -378,13 +414,13 @@ fn render_peek_snapshot(
             pills.push(format!("filter={:?}", state.filter_text));
         }
         if let Some((ci, dir)) = state.sort_col
-            && let Some(c) = tv.cols.get(ci)
+            && let Some(c) = cols.get(ci)
         {
             let d = if dir == SortDir::Asc { "asc" } else { "desc" };
             pills.push(format!("sort=.{} {d}", c.name));
         }
         if let Some(ci) = state.group_col
-            && let Some(c) = tv.cols.get(ci)
+            && let Some(c) = cols.get(ci)
         {
             pills.push(format!("group_by=.{}", c.name));
         }
@@ -395,18 +431,18 @@ fn render_peek_snapshot(
     }
 
     if state.show_profile {
-        let col_tags: Vec<(String, TagSet)> = tv
-            .cols
+        let col_tags: Vec<(String, TagSet)> = cols
             .iter()
             .map(|c| (c.name.clone(), c.tags.diff(allowed_show)))
             .collect();
-        let prof = profile_table(tv, &TagSet::empty(), &col_tags);
+        let prof = profile_vm_table(table, &TagSet::empty(), &col_tags);
         out.push_str(&render_profile_terminal(&prof));
         out.push('\n');
         return out;
     }
 
-    if let Some(col) = tv.cols.get(state.active_col) {
+    let rows = row_positions(table);
+    if let Some(col) = cols.get(state.active_col) {
         let redacted = !col.tags.diff(allowed_show).is_empty();
         let ty_name = format_scalar_ty_name(&col.ty);
         let stat_str = if redacted {
@@ -415,8 +451,8 @@ fn render_peek_snapshot(
                 col.tags.diff(allowed_show).elems().join(",")
             )
         } else {
-            let null_bar = render_null_bar(tv, state.active_col);
-            let spark = render_sparkline(tv, state.active_col);
+            let null_bar = render_null_bar(table, &rows, state.active_col);
+            let spark = render_sparkline(table, &col.name);
             if spark.is_empty() {
                 null_bar
             } else {
@@ -432,19 +468,16 @@ fn render_peek_snapshot(
     }
 
     if let Some(gci) = state.group_col
-        && !is_col_redacted(tv, gci, allowed_show)
+        && !is_col_redacted(cols, gci, allowed_show)
     {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for row in &tv.rows {
-            let key = row
-                .cells
-                .get(gci)
-                .map_or_else(|| "none".to_string(), format_cell_short);
+        for &pos in &rows {
+            let key = format_public_cell(&cell_at(table, pos, gci));
             *counts.entry(key).or_insert(0) += 1;
         }
         let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
         pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let _ = writeln!(out, "| {} | count |", tv.cols[gci].name);
+        let _ = writeln!(out, "| {} | count |", cols[gci].name);
         let _ = writeln!(out, "| --- | --- |");
         for (k, cnt) in pairs.iter().skip(state.row_offset).take(max_rows) {
             let _ = writeln!(out, "| {k} | {cnt} |");
@@ -452,23 +485,28 @@ fn render_peek_snapshot(
         return out;
     }
 
-    let mut row_indices: Vec<usize> = (0..tv.rows.len()).collect();
+    let mut matched = rows;
     if !state.filter_text.is_empty() {
         let needle = state.filter_text.to_ascii_lowercase();
-        row_indices.retain(|&ri| {
-            tv.cols.iter().enumerate().any(|(ci, _)| {
-                !is_col_redacted(tv, ci, allowed_show)
-                    && tv.rows[ri].cells.get(ci).is_some_and(|v| {
-                        format_cell_short(v).to_ascii_lowercase().contains(&needle)
-                    })
+        matched.retain(|&pos| {
+            (0..cols.len()).any(|ci| {
+                !is_col_redacted(cols, ci, allowed_show)
+                    && format_public_cell(&cell_at(table, pos, ci))
+                        .to_ascii_lowercase()
+                        .contains(&needle)
             })
         });
     }
     if let Some((ci, dir)) = state.sort_col
-        && !is_col_redacted(tv, ci, allowed_show)
+        && !is_col_redacted(cols, ci, allowed_show)
     {
-        row_indices.sort_by(|&a, &b| {
-            let ord = cmp_vals(tv.rows[a].cells.get(ci), tv.rows[b].cells.get(ci));
+        matched.sort_by(|&a, &b| {
+            let ord = cmp_col_cells(
+                col_at(table, a, ci),
+                usize::from(a.1),
+                col_at(table, b, ci),
+                usize::from(b.1),
+            );
             if dir == SortDir::Asc {
                 ord
             } else {
@@ -477,29 +515,25 @@ fn render_peek_snapshot(
         });
     }
 
-    let visible: Vec<usize> = row_indices
+    let visible: Vec<RowPos> = matched
         .iter()
         .copied()
         .skip(state.row_offset)
         .take(max_rows)
         .collect();
-    let mut widths: Vec<usize> = tv
-        .cols
+    let mut widths: Vec<usize> = cols
         .iter()
         .map(|c| c.name.chars().count().min(28))
         .collect();
     let mut rendered: Vec<Vec<String>> = Vec::with_capacity(visible.len());
-    for &ri in &visible {
-        let mut rcells = Vec::with_capacity(tv.cols.len());
-        for (ci, col) in tv.cols.iter().enumerate() {
+    for &pos in &visible {
+        let mut rcells = Vec::with_capacity(cols.len());
+        for (ci, col) in cols.iter().enumerate() {
             let unallowed = col.tags.diff(allowed_show);
             let cell = if !unallowed.is_empty() {
                 redact_tags(&unallowed)
             } else {
-                tv.rows[ri]
-                    .cells
-                    .get(ci)
-                    .map_or_else(|| "none".to_string(), format_cell_short)
+                format_public_cell(&cell_at(table, pos, ci))
             };
             let trunc = truncate_cell(&cell, 28);
             widths[ci] = widths[ci].max(trunc.chars().count());
@@ -509,7 +543,7 @@ fn render_peek_snapshot(
     }
 
     out.push('|');
-    for (ci, c) in tv.cols.iter().enumerate() {
+    for (ci, c) in cols.iter().enumerate() {
         let mark = if ci == state.active_col { "*" } else { " " };
         let name = truncate_cell(&c.name, 27);
         let pad = widths[ci].saturating_sub(name.chars().count());
@@ -531,22 +565,21 @@ fn render_peek_snapshot(
     let _ = writeln!(
         out,
         "\nshowing {}..{} of {} matched rows",
-        state.row_offset.min(row_indices.len()),
-        (state.row_offset + visible.len()).min(row_indices.len()),
-        row_indices.len()
+        state.row_offset.min(matched.len()),
+        (state.row_offset + visible.len()).min(matched.len()),
+        matched.len()
     );
     out
 }
 
-fn render_null_bar(tv: &TableVal, col_idx: usize) -> String {
-    let total = tv.rows.len();
+fn render_null_bar(table: &VmTable, rows: &[RowPos], col_idx: usize) -> String {
+    let total = rows.len();
     if total == 0 {
         return "nulls:0%".to_string();
     }
-    let nulls = tv
-        .rows
+    let nulls = rows
         .iter()
-        .filter(|r| matches!(r.cells.get(col_idx), None | Some(Val::OptNone)))
+        .filter(|&&pos| col_at(table, pos, col_idx).is_null(usize::from(pos.1)))
         .count();
     let pct = (nulls * 100) / total;
     let filled = (pct * 6) / 100;
@@ -557,13 +590,8 @@ fn render_null_bar(tv: &TableVal, col_idx: usize) -> String {
     )
 }
 
-fn render_sparkline(tv: &TableVal, col_idx: usize) -> String {
-    let vals: Vec<f64> = tv
-        .rows
-        .iter()
-        .filter_map(|r| r.cells.get(col_idx).and_then(unwrap_numeric_float))
-        .filter(|v| v.is_finite())
-        .collect();
+fn render_sparkline(table: &VmTable, col_name: &str) -> String {
+    let vals = extract_numeric_col_vm(table, col_name).unwrap_or_default();
     if vals.len() < 2 {
         return String::new();
     }
@@ -590,16 +618,6 @@ fn render_sparkline(tv: &TableVal, col_idx: usize) -> String {
         .collect()
 }
 
-fn format_cell_short(v: &Val) -> String {
-    match v {
-        Val::OptNone => "none".to_string(),
-        Val::OptSome(inner) => format_cell_short(inner),
-        Val::Decimal(d) => render_decimal(d),
-        Val::Text(s) => s.clone(),
-        other => render_public_val(other),
-    }
-}
-
 fn truncate_cell(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -611,27 +629,7 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn cmp_vals(a: Option<&Val>, b: Option<&Val>) -> Ordering {
-    let a_num = a.and_then(unwrap_numeric_float);
-    let b_num = b.and_then(unwrap_numeric_float);
-    if let (Some(x), Some(y)) = (a_num, b_num) {
-        return x.total_cmp(&y);
-    }
-    let sa = a.map_or_else(String::new, format_cell_short);
-    let sb = b.map_or_else(String::new, format_cell_short);
-    sa.cmp(&sb)
-}
-
-/// Generate a standalone, canonically formatted Dana script representing the current `dana peek`
-/// view (inferred schema + active filter/sort/group pipeline + smoke test).
-#[must_use]
-fn generate_ejected_script(
-    source: &LoadedSource,
-    state: &PeekViewState,
-    out_path: &Path,
-) -> String {
-    let mod_name = default_schema_name_from_path(out_path);
-    let schema_name = &source.schema_name;
+fn view_pipeline(source: &LoadedSource, state: &PeekViewState) -> String {
     let mut pipeline_steps = Vec::new();
     if !state.filter_text.is_empty()
         && let Some(col) = source
@@ -641,8 +639,9 @@ fn generate_ejected_script(
             .find(|c| c.tags.is_empty() && matches!(base_scalar(&c.ty), ScalarTy::Text))
     {
         pipeline_steps.push(format!(
-            "where(.{}.contains?({:?}))",
-            col.name, state.filter_text
+            "where(.{}.contains?({}))",
+            col.name,
+            dana_string_literal(&state.filter_text)
         ));
     }
     if let Some(gci) = state.group_col
@@ -662,104 +661,10 @@ fn generate_ejected_script(
         }
     }
 
-    let mut out = String::new();
-    let _ = writeln!(out, "module {mod_name}\n");
-    out.push_str(&source.inferred.render_dana());
-    out.push('\n');
-
-    let (ret_ty, load_stmt, ret_ok) = match &source.kind {
-        SourceKind::SingleFile(p) => {
-            let lower = p.to_string_lossy().to_ascii_lowercase();
-            let p_str = p.display().to_string();
-            if lower.ends_with(".parquet") {
-                (
-                    "Result(Int, Text)",
-                    format!("  rows = try files.read_parquet({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-                (
-                    "Result(Int, Text)",
-                    format!(
-                        "  (rows, _bad) = try files.read_jsonl({p_str:?}, as: {schema_name})\n"
-                    ),
-                    "  Ok(0)\n",
-                )
-            } else if lower.ends_with(".xlsx") {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_xlsx({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            } else {
-                (
-                    "Result(Int, Text)",
-                    format!("  (rows, _bad) = try files.read_csv({p_str:?}, as: {schema_name})\n"),
-                    "  Ok(0)\n",
-                )
-            }
-        }
-        SourceKind::SqliteTable { db_path, table } => (
-            "Unit",
-            format!(
-                "  db = files.open_sqlite({:?})\n  rows = db.table({schema_name}, from: {table:?})\n",
-                db_path.display().to_string()
-            ),
-            "",
-        ),
-        _ => (
-            "Result(Int, Text)",
-            format!(
-                "  (rows, _bad) = try files.read_csv({:?}, as: {schema_name})\n",
-                source.spec
-            ),
-            "  Ok(0)\n",
-        ),
-    };
-
-    let _ = writeln!(
-        out,
-        "fn main(files: ReadFiles, console: Console) : {ret_ty}"
-    );
-    out.push_str(&load_stmt);
-    if pipeline_steps.is_empty() {
-        out.push_str("  result = rows\n");
-    } else {
-        let _ = writeln!(out, "  result = rows |> {}", pipeline_steps.join(" |> "));
-    }
-    let has_sensitive = source.table.cols.iter().any(|c| !c.tags.is_empty());
-    if has_sensitive {
-        let pub_cols: Vec<String> = source
-            .table
-            .cols
-            .iter()
-            .filter(|c| c.tags.is_empty())
-            .map(|c| format!(".{}", c.name))
-            .collect();
-        if state.group_col.is_some() {
-            out.push_str("  console.print_table(result)\n");
-        } else if !pub_cols.is_empty() {
-            let _ = writeln!(
-                out,
-                "  console.print_table(result |> select({}))",
-                pub_cols.join(", ")
-            );
-        } else {
-            out.push_str("  console.print(\"rows: #{result.count()}\")\n");
-        }
-    } else {
-        out.push_str("  console.print_table(result)\n");
-    }
-    out.push_str(ret_ok);
-    out.push_str("end\n\n");
-    out.push_str("test \"ejected peek smoke\"\n");
-    out.push_str("  assert 1 + 1 == 2\n");
-    out.push_str("end\n");
-
-    match parse_module(FileId(0), &out) {
-        Ok(m) => format_module(&m),
-        Err(_) => out,
-    }
+    pipeline_steps
+        .iter()
+        .map(|step| format!("|> {step} "))
+        .collect()
 }
 
 fn base_scalar(ty: &ScalarTy) -> &ScalarTy {

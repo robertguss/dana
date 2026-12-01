@@ -40,7 +40,7 @@ impl PrivacyBudget {
         if !max_epsilon.is_finite() || max_epsilon <= 0.0 {
             return Err("PrivacyBudget requires finite epsilon > 0".to_string());
         }
-        if !max_delta.is_finite() || max_delta < 0.0 || max_delta >= 1.0 {
+        if !(0.0..1.0).contains(&max_delta) {
             return Err("PrivacyBudget requires 0 <= delta < 1".to_string());
         }
         Ok(Self {

@@ -1,0 +1,22 @@
+module Wave4Typed
+
+schema GateOrder
+  order_id: Int
+  customer_id: Int
+  region: Text
+  placed_on: Date
+  placed_at: Timestamp
+  amount_cents: Int
+  unit_price: Decimal
+  qty: Int
+  email: Text [pii]
+  zip: Text
+  note: Text?
+end
+
+fn main(args: Args, files: ReadFiles, console: Console) : Int
+  in_path = args.first.or_return(2)
+  (orders, _bad) = try files.read_csv(in_path, as: GateOrder)
+  console.print_table(orders |> group_by(.region) |> summarize(n: count()))
+  0
+end

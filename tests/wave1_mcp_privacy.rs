@@ -10,7 +10,7 @@ type TestResult = Result<(), String>;
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dana_w14_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
@@ -18,8 +18,10 @@ fn call_tool(server: &McpServer, id: usize, tool: &str, args_json: &str) -> Stri
     let req = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{args_json}}}}}"
     );
-    let resp = server.handle_json_line(&req).expect("expected response");
-    to_json_compact(&resp)
+    server
+        .handle_json_line(&req)
+        .map(|resp| to_json_compact(&resp))
+        .unwrap_or_default()
 }
 
 #[test]
@@ -106,6 +108,36 @@ fn mcp_protocol_lifecycle_and_all_seven_tools() -> TestResult {
     );
     assert!(grad_r.contains("schema Patients"));
     assert!(grad_r.contains("files.read_csv"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn query_dana_returns_iso_dates_numeric_floats_and_exact_decimal_strings() -> TestResult {
+    let dir = temp_dir("cells");
+    fs::write(
+        dir.join("fl.csv"),
+        "id,p,d,amt\n1,1.5e3,2025-01-02,12.50\n2,2.5e-1,2025-01-03,0.10\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+
+    let resp = call_tool(
+        &server,
+        1,
+        "query_dana",
+        "{\"source\":\"fl.csv\",\"pipeline\":\"limit(1)\"}",
+    );
+    assert!(
+        resp.contains(
+            r#"\"rows\":[{\"id\":1,\"p\":1500.0,\"d\":\"2025-01-02\",\"amt\":\"12.5\"}]"#
+        ),
+        "{resp}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -212,6 +244,35 @@ fn blind_adversarial_mcp_privacy_firewall_zero_leaks() -> TestResult {
         "count oracle on sensitive filter must be redacted or blocked: {count_oracle}"
     );
     assert!(!count_oracle.contains("\\\"value\\\":\\\"1\\\""));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn query_dana_redacts_tagged_fields_of_a_row_value() -> TestResult {
+    let dir = temp_dir("row");
+    fs::write(
+        dir.join("users.csv"),
+        "id,ssn,dept\n1,123-45-6789,History\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.clone(),
+        ..McpConfig::default()
+    });
+
+    let resp = call_tool(
+        &server,
+        1,
+        "query_dana",
+        "{\"source\":\"users.csv\",\"pipeline\":\"rows.first!\"}",
+    );
+    assert!(
+        resp.contains(r#"(id: 1, ssn: [REDACTED:pii], dept: \\\"History\\\")"#),
+        "{resp}"
+    );
+    assert!(!resp.contains("123-45-6789"), "{resp}");
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
