@@ -13,6 +13,7 @@ use std::process::Command;
 use crate::base::SourceMap;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::bigint::{BigInt, DEC_SCALE};
+use crate::core::check::base_of_scalar;
 use crate::core::syntax::{ColSpec, Policy, ScalarTy, TagSet};
 use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
@@ -552,10 +553,7 @@ fn compute_key_diff(
 }
 
 fn is_decimal(col: &ColSpec) -> bool {
-    match &col.ty {
-        ScalarTy::Option(inner) => **inner == ScalarTy::Decimal,
-        ty => *ty == ScalarTy::Decimal,
-    }
+    *base_of_scalar(&col.ty) == ScalarTy::Decimal
 }
 
 fn column_cells(tbl: &VmTable, col_idx: usize) -> impl Iterator<Item = (RowPos, Val)> {

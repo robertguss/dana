@@ -16,8 +16,8 @@ use crate::oracle::value::{Val, render_public_val};
 use crate::repl::format_public_cell;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::vm::VmTable;
-use crate::vm::batch::{BATCH_SIZE, Column, ColumnData};
-use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
+use crate::vm::batch::{BATCH_SIZE, Column};
+use crate::vm::instant::{InstantSource, ROWS, compile_instant, eval_instant};
 
 #[derive(Clone, Debug)]
 pub struct StageTrace {
@@ -107,7 +107,7 @@ pub fn split_pipeline_stages(pipeline: &str) -> Vec<Range<usize>> {
     let mut push_stage = |from: usize, to: usize| {
         let seg = &pipeline[from..to];
         let trimmed = seg.trim();
-        if !trimmed.is_empty() && trimmed != "rows" {
+        if !trimmed.is_empty() && trimmed != ROWS {
             let start = from + seg.len() - seg.trim_start().len();
             stages.push(start..start + trimmed.len());
         }
@@ -389,7 +389,7 @@ fn eval_single_stage(
     };
     let schema_name = format!("TraceStage_{stage_num}");
     let sources = [InstantSource {
-        name: "rows",
+        name: ROWS,
         schema_name: &schema_name,
         ty,
         table: Arc::clone(prev),
@@ -460,11 +460,7 @@ fn count_matching_rows(table: &VmTable, col_name: &str, needle: &str) -> usize {
 }
 
 fn count_col_nulls(table: &VmTable, col_name: &str) -> Option<usize> {
-    count_cells(table, col_name, |col, r| match (&col.validity, &col.data) {
-        (Some(valid), _) => !valid.is_valid(r),
-        (None, ColumnData::Generic(vals)) => matches!(vals.get(r), Some(Val::OptNone)),
-        (None, _) => false,
-    })
+    count_cells(table, col_name, Column::is_null)
 }
 
 /// Render a [`TraceReport`] as an aligned terminal execution waterfall (with optional `--watch`

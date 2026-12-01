@@ -264,7 +264,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
             "5d6432d91b8cd29e2b22ad9b8e33c2fd7ba41b99c403d30c9e0568b896e85bb3",
             "86d4ffe7cde0e65dcc620d56fd60a0272e6d1bbd5912a89028264525dc87d3a2"
         ],
-        "Parquet and three-chunk CSV twins differ from the bytes recorded before chunked synthesis"
+        "Parquet and three-chunk CSV twins differ from the pinned bytes"
     );
 
     let _ = fs::remove_dir_all(&dir);

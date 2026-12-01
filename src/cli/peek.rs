@@ -21,7 +21,8 @@ use crate::oracle::value::{Val, redact_tags};
 use crate::repl::format_public_cell;
 use crate::stats::extract_numeric_col_vm;
 use crate::stats::profile::{format_scalar_ty_name, profile_vm_table, render_profile_terminal};
-use crate::vm::batch::{Column, ColumnData};
+use crate::vm::batch::Column;
+use crate::vm::instant::ROWS;
 use crate::vm::key::cmp_col_cells;
 use crate::vm::ops::VmTable;
 
@@ -328,7 +329,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
                     .unwrap_or_else(|| default_eject_path(source));
                 let script = graduate_pipeline(
                     &target,
-                    vec![GraduateSource::from_loaded("rows", source, None)?],
+                    vec![GraduateSource::from_loaded(ROWS, source, None)?],
                     &view_pipeline(source, &state),
                     Path::new("."),
                     None,
@@ -564,14 +565,6 @@ fn render_peek_snapshot(
     out
 }
 
-fn is_null(col: &Column, row: usize) -> bool {
-    match (&col.validity, &col.data) {
-        (Some(valid), _) => !valid.is_valid(row),
-        (None, ColumnData::Generic(vals)) => matches!(vals.get(row), Some(Val::OptNone)),
-        _ => false,
-    }
-}
-
 fn render_null_bar(table: &VmTable, rows: &[RowPos], col_idx: usize) -> String {
     let total = rows.len();
     if total == 0 {
@@ -579,7 +572,7 @@ fn render_null_bar(table: &VmTable, rows: &[RowPos], col_idx: usize) -> String {
     }
     let nulls = rows
         .iter()
-        .filter(|&&pos| is_null(col_at(table, pos, col_idx), usize::from(pos.1)))
+        .filter(|&&pos| col_at(table, pos, col_idx).is_null(usize::from(pos.1)))
         .count();
     let pct = (nulls * 100) / total;
     let filled = (pct * 6) / 100;

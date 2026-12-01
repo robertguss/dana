@@ -4108,7 +4108,7 @@ impl<'a> Checker<'a> {
         (acc_ex, acc_lty)
     }
 
-    fn check_comparison_operands(
+    fn check_binary_operands(
         &mut self,
         op: BinOp,
         lty: &Ty,
@@ -4354,7 +4354,7 @@ impl<'a> Checker<'a> {
 
         match op {
             BinOp::And | BinOp::Or => {
-                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
+                self.check_binary_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let ex = if op == BinOp::And {
                     ExecExpr::IfE {
                         cond: Box::new(lex),
@@ -4470,7 +4470,7 @@ impl<'a> Checker<'a> {
                     );
                 }
 
-                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
+                self.check_binary_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let pop = if op == BinOp::Eq {
                     PrimOp::Eq
                 } else {
@@ -4485,7 +4485,7 @@ impl<'a> Checker<'a> {
                 )
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                self.check_comparison_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
+                self.check_binary_operands(op, &llty.ty, &rlty.ty, lhs_lit_expr, rhs, span);
                 let pop = match op {
                     BinOp::Lt => PrimOp::Lt,
                     BinOp::Le => PrimOp::Le,
@@ -15557,7 +15557,7 @@ impl<'a> Checker<'a> {
                             lty = rty.clone();
                         }
                     }
-                    self.check_comparison_operands(
+                    self.check_binary_operands(
                         cur_op,
                         &lty,
                         &rty,

@@ -9,6 +9,7 @@
 use std::io::{self, Write};
 
 use crate::core::bigint::{BigInt, DEC_MIN, DEC_SCALE};
+use crate::core::check::base_of_scalar;
 use crate::core::syntax::{ColSpec, Float64, Literal, PrimOp, ScalarTy};
 use crate::formats::csv::{push_csv_escaped, render_csv_cell};
 use crate::formats::json::{push_dana_val_as_json, push_json_string};
@@ -464,8 +465,7 @@ pub fn generate_example_table(
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
         let mut rng = DeterministicRng::seed_from_u64(seed);
-        let is_text = matches!(&col.ty, ScalarTy::Text)
-            || matches!(&col.ty, ScalarTy::Option(inner) if **inner == ScalarTy::Text);
+        let is_text = matches!(base_of_scalar(&col.ty), ScalarTy::Text);
         let picks = choices
             .get(ci)
             .filter(|c| is_text && col.tags.is_empty() && !c.is_empty());

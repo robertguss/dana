@@ -8,7 +8,7 @@ use crate::base::FileId;
 use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
 use crate::ffi::tty::is_stdin_tty;
-use crate::formats::csv::format_csv_table;
+use crate::formats::csv::{format_csv_table, push_csv_escaped};
 use crate::formats::glob::{
     InstantLoadOpts, expand_glob, has_glob_meta, load_instant_source, split_db_table_spec,
 };
@@ -24,7 +24,7 @@ use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, lex};
-use crate::vm::instant::{InstantSource, compile_instant, eval_instant, load_rows_for};
+use crate::vm::instant::{InstantSource, ROWS, compile_instant, eval_instant, load_rows_for};
 
 const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
@@ -335,7 +335,7 @@ fn parse_with(raw: &str) -> Result<(String, String), String> {
             .first()
             .is_some_and(|t| t.kind == TokenKind::Name(name.to_string()))
     });
-    if name == "rows" || !is_name {
+    if name == ROWS || !is_name {
         return Err(format!(
             "`--with` name `{name}` must be a lowercase identifier that is not `rows` or a keyword"
         ));
@@ -394,7 +394,7 @@ pub fn execute_query(
 
     let graduated = if let Some(ref grad_p) = req.graduate_path {
         let mut grad_sources = vec![GraduateSource::from_loaded(
-            "rows",
+            ROWS,
             &loaded,
             req.load_opts.sheet.as_deref(),
         )?];
@@ -473,7 +473,12 @@ fn format_query_output(
             QueryOutputFormat::Json | QueryOutputFormat::Jsonl => {
                 Ok((to_json_compact(&JsonValue::Str(rendered)), None))
             }
-            QueryOutputFormat::Csv => Ok((format!("value\n{}\n", csv_escape(&rendered)), None)),
+            QueryOutputFormat::Csv => {
+                let mut out = String::from("value\n");
+                push_csv_escaped(&mut out, &rendered, b',');
+                out.push('\n');
+                Ok((out, None))
+            }
             QueryOutputFormat::Parquet => {
                 Err("cannot write non-table result as Parquet".to_string())
             }
@@ -553,12 +558,4 @@ pub(crate) fn redact_table_for_output(
         })
         .collect();
     TableVal { cols, rows }
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
 }

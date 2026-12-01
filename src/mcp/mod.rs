@@ -28,7 +28,7 @@ use crate::repl::{format_lty_human, format_repl_value};
 use crate::runtime::{EvalProgramResult, RunConfig, RunResult};
 use crate::stats::profile::{format_scalar_ty_name, profile_vm_table, render_profile_terminal};
 use crate::vm::instant::{
-    INSTANT_ENTRY, InstantSource, compile_instant, eval_instant, load_rows_for,
+    INSTANT_ENTRY, InstantSource, ROWS, compile_instant, eval_instant, load_rows_for,
 };
 use crate::vm::{VmConfig, run_exec_program_vm};
 
@@ -658,7 +658,7 @@ impl McpServer {
         loaded.spec = spec.trim().to_string();
         let script = graduate_pipeline(
             Path::new(out_name),
-            vec![GraduateSource::from_loaded("rows", &loaded, None)?],
+            vec![GraduateSource::from_loaded(ROWS, &loaded, None)?],
             pipeline,
             &self.cfg.work_dir,
             self.cfg.policy.as_ref(),

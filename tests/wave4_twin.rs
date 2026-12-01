@@ -366,7 +366,7 @@ fn orders_twin_digests(profile: &TwinProfile, dir: &Path) -> Result<[String; 3],
 }
 
 #[test]
-fn twin_bytes_and_sqlite_rows_equal_those_recorded_before_chunked_synthesis() -> TestResult {
+fn twin_bytes_and_sqlite_rows_for_a_seed_are_pinned() -> TestResult {
     let typed = typed_source_and_sqlite_twin("pinned_typed")?;
     assert_eq!(
         orders_twin_digests(&profile_of(&typed.source_spec, &typed.dir)?, &typed.dir)?,

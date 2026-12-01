@@ -11,6 +11,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::core::bigint::BigInt;
+use crate::core::check::base_of_scalar;
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::csv::{
@@ -878,15 +879,11 @@ fn midnight_micros(trimmed: &str) -> Option<i64> {
 }
 
 fn date_cell_as_timestamp(raw: &str, ty: &ScalarTy) -> Option<Val> {
-    let (inner, optional) = match ty {
-        ScalarTy::Option(inner) => (inner.as_ref(), true),
-        other => (other, false),
-    };
-    if *inner != ScalarTy::Timestamp {
+    if *base_of_scalar(ty) != ScalarTy::Timestamp {
         return None;
     }
     let at = Val::Timestamp(BigInt::from(midnight_micros(raw.trim())?));
-    Some(if optional {
+    Some(if ty.is_option() {
         Val::OptSome(Box::new(at))
     } else {
         at

@@ -18,6 +18,8 @@ use crate::vm::{VmConfig, VmTable, eval_exec_entry_vm};
 
 pub(crate) const INSTANT_ENTRY: &str = "__query_entry";
 
+pub(crate) const ROWS: &str = "rows";
+
 const TABLE_METHODS: [&str; 6] = ["count", "empty?", "profile", "sum", "mean", "stddev"];
 
 pub(crate) struct InstantSource<'a> {
@@ -29,7 +31,7 @@ pub(crate) struct InstantSource<'a> {
 
 impl<'a> InstantSource<'a> {
     pub(crate) fn rows(loaded: &'a LoadedSource) -> Self {
-        Self::named("rows", loaded)
+        Self::named(ROWS, loaded)
     }
 
     pub(crate) fn named(name: &'a str, loaded: &'a LoadedSource) -> Self {
@@ -227,7 +229,7 @@ fn limit_row_cap(lowered: &LoweredProgram) -> Option<usize> {
             ExecPlan::Select { input, .. }
             | ExecPlan::Drop { input, .. }
             | ExecPlan::Rename { input, .. } => plan = input,
-            ExecPlan::SourceExpr(source) if matches!(source.as_ref(), ExecExpr::Var(name) if name == "rows") =>
+            ExecPlan::SourceExpr(source) if matches!(source.as_ref(), ExecExpr::Var(name) if name == ROWS) =>
             {
                 return n.to_usize();
             }
@@ -246,7 +248,7 @@ pub(crate) fn load_rows_for(
 ) -> Result<LoadedSource, String> {
     load_instant_source_capped(spec, base_dir, opts, &|sample| {
         let rows = InstantSource {
-            name: "rows",
+            name: ROWS,
             schema_name: &sample.name,
             ty: sample.to_tagged_table_ty(),
             table: Arc::new(VmTable::empty()),
