@@ -18,7 +18,7 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
     let mut seed = 42u64;
     let mut min_group_size = 5usize;
     let mut epsilon: Option<f64> = None;
-    let mut format = TwinOutputFormat::Sqlite;
+    let mut format: Option<TwinOutputFormat> = None;
     let mut i = 0usize;
 
     while i < args.len() {
@@ -81,7 +81,7 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             }
         } else if let Some(v) = arg.strip_prefix("--format=") {
             match TwinOutputFormat::parse(v) {
-                Ok(f) => format = f,
+                Ok(f) => format = Some(f),
                 Err(e) => {
                     eprintln!("dana twin: {e}");
                     return 2;
@@ -212,7 +212,7 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
                         return 2;
                     };
                     match TwinOutputFormat::parse(v) {
-                        Ok(f) => format = f,
+                        Ok(f) => format = Some(f),
                         Err(e) => {
                             eprintln!("dana twin: {e}");
                             return 2;
@@ -222,6 +222,9 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
                 "--help" | "-h" => {
                     println!(
                         "usage: dana twin [--from SOURCE]... [--db URI] [--fk child.col=parent.col]... [--rows N] [--scale F] [--seed S] [--min-group-size K] [--epsilon E] [--format sqlite|parquet|csv] [--policy FILE] --out PATH"
+                    );
+                    println!(
+                        "without --format, an --out PATH ending in .csv or .parquet writes that one file for a single-table twin; any other PATH writes a SQLite database"
                     );
                     return 0;
                 }
@@ -238,6 +241,16 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
     let Some(out_path) = out_path else {
         eprintln!("dana twin: missing required `--out PATH`");
         return 2;
+    };
+    let out_ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let (format, single_file) = match (format, out_ext.as_deref()) {
+        (Some(f), _) => (f, false),
+        (None, Some("csv")) => (TwinOutputFormat::Csv, true),
+        (None, Some("parquet")) => (TwinOutputFormat::Parquet, true),
+        (None, _) => (TwinOutputFormat::Sqlite, false),
     };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -282,6 +295,7 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             row_override: rows,
             scale,
             format,
+            single_file,
         },
     ) {
         Ok(res) => {

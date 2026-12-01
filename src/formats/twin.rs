@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,18 +16,19 @@ use crate::core::bigint::{BigInt, DEC_SCALE};
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
 use crate::ffi::sqlite::{SqliteConn, SqliteOpenMode};
-use crate::formats::crypto::{sha256 as sha256_bytes, to_hex_lower};
+use crate::formats::crypto::{Sha256, sha256 as sha256_bytes, to_hex_lower};
 use crate::formats::csv::render_csv_cell;
 use crate::formats::fake::DeterministicRng;
 use crate::formats::glob::{InstantLoadOpts, load_instant_source};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::{
-    ParquetCompression, ParquetWriteOptions, write_parquet_bytes_with_options,
+    ParquetCompression, ParquetWriteOptions, write_parquet_vm_table_bytes_with_options,
 };
 use crate::formats::time::{format_iso_date, format_iso_timestamp};
 use crate::oracle::value::{
-    TableRow, TableVal, Val, render_decimal, render_public_val, unwrap_numeric_float,
+    TableRow, Val, render_decimal, render_public_val, unwrap_numeric_float,
 };
+use crate::vm::batch::{BATCH_SIZE, Batch, Column};
 use crate::vm::ops::VmTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +163,7 @@ pub struct TwinSynthOpts {
     pub row_override: Option<usize>,
     pub scale: f64,
     pub format: TwinOutputFormat,
+    pub single_file: bool,
 }
 
 impl Default for TwinSynthOpts {
@@ -170,6 +173,7 @@ impl Default for TwinSynthOpts {
             row_override: None,
             scale: 1.0,
             format: TwinOutputFormat::Sqlite,
+            single_file: false,
         }
     }
 }
@@ -178,7 +182,7 @@ impl Default for TwinSynthOpts {
 pub struct TwinArtifactResult {
     pub out_path: PathBuf,
     pub manifest_path: PathBuf,
-    pub tables: Vec<(String, TableVal)>,
+    pub tables: Vec<(String, usize)>,
     pub manifest_json: String,
 }
 
@@ -675,98 +679,156 @@ pub fn synthesize_twin(
     out_path: &Path,
     opts: &TwinSynthOpts,
 ) -> Result<TwinArtifactResult, String> {
-    let mut rng = DeterministicRng::seed_from_u64(opts.seed);
-    let ordered_tables = topo_order_twin_tables(profile);
-    let mut generated_tables: Vec<(String, TableVal)> = Vec::with_capacity(ordered_tables.len());
-    let mut pk_pools: HashMap<(String, String), Vec<Val>> = HashMap::new();
-
-    for tprof in ordered_tables {
-        let target_rows = opts
-            .row_override
-            .unwrap_or_else(|| ((tprof.row_count as f64) * opts.scale).round().max(1.0) as usize);
-        let tv = synthesize_single_table(
-            tprof,
-            target_rows,
-            &profile.foreign_keys,
-            &pk_pools,
-            &mut rng,
-        );
-        for (ci, col) in tprof.cols.iter().enumerate() {
-            let pool: Vec<Val> = tv
-                .rows
-                .iter()
-                .filter_map(|r| {
-                    let v = r.cells.get(ci)?;
-                    match v {
-                        Val::OptNone => None,
-                        Val::OptSome(inner) => Some((**inner).clone()),
-                        other => Some(other.clone()),
-                    }
-                })
-                .collect();
-            pk_pools.insert((tprof.name.clone(), col.name.clone()), pool);
+    let mut staged = Vec::new();
+    let result = stage_twin(profile, out_path, opts, &mut staged).and_then(|res| {
+        for (partial, dst) in &staged {
+            fs::rename(partial, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
-        generated_tables.push((tprof.name.clone(), tv));
+        Ok(res)
+    });
+    if result.is_err() {
+        for (partial, _) in &staged {
+            let _ = fs::remove_file(partial);
+        }
+    }
+    result
+}
+
+fn stage(staged: &mut Vec<(PathBuf, PathBuf)>, dst: &Path) -> PathBuf {
+    let mut partial = dst.as_os_str().to_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    staged.push((partial.clone(), dst.to_path_buf()));
+    partial
+}
+
+fn stage_twin(
+    profile: &TwinProfile,
+    out_path: &Path,
+    opts: &TwinSynthOpts,
+    staged: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<TwinArtifactResult, String> {
+    let ordered = topo_order_twin_tables(profile);
+    let table_ext = match opts.format {
+        TwinOutputFormat::Sqlite => None,
+        TwinOutputFormat::Parquet => Some("parquet"),
+        TwinOutputFormat::Csv => Some("csv"),
+    };
+    let one_file = opts.single_file || table_ext.is_none();
+    if let Some(ext) = table_ext
+        && opts.single_file
+        && ordered.len() != 1
+    {
+        return Err(format!(
+            "`{}` names one {ext} file, but this twin has {} tables; pass `--format {ext}` and a directory for `--out` to write one file for each table",
+            out_path.display(),
+            ordered.len()
+        ));
+    }
+    let (dir, manifest_path) = if one_file {
+        (
+            out_path.parent().filter(|p| !p.as_os_str().is_empty()),
+            out_path.with_extension("twin-manifest.json"),
+        )
+    } else {
+        (Some(out_path), out_path.join("twin-manifest.json"))
+    };
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
-    let (artifact_hashes, manifest_path) = match opts.format {
-        TwinOutputFormat::Sqlite => {
-            if let Some(parent) = out_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            if out_path.exists() {
-                let _ = fs::remove_file(out_path);
-            }
-            write_twin_sqlite(out_path, &generated_tables)?;
-            let bytes = fs::read(out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
-            let hash = to_hex_lower(&sha256_bytes(&bytes));
-            let mp = out_path.with_extension("twin-manifest.json");
-            (vec![(out_path.display().to_string(), hash)], mp)
-        }
-        TwinOutputFormat::Parquet | TwinOutputFormat::Csv => {
-            fs::create_dir_all(out_path).map_err(|e| format!("{}: {e}", out_path.display()))?;
-            let mut hashes = Vec::new();
-            for (tname, tv) in &generated_tables {
-                let ext = if opts.format == TwinOutputFormat::Parquet {
-                    "parquet"
-                } else {
-                    "csv"
-                };
-                let fp = out_path.join(format!("{tname}.{ext}"));
-                let bytes = if opts.format == TwinOutputFormat::Parquet {
-                    write_parquet_bytes_with_options(
-                        tv,
-                        ParquetWriteOptions {
-                            compression: ParquetCompression::Uncompressed,
-                            ..ParquetWriteOptions::default()
-                        },
-                    )?
-                } else {
-                    render_table_csv_bytes(tv)
-                };
-                fs::write(&fp, &bytes).map_err(|e| format!("{}: {e}", fp.display()))?;
-                hashes.push((
-                    fp.display().to_string(),
-                    to_hex_lower(&sha256_bytes(&bytes)),
-                ));
-            }
-            (hashes, out_path.join("twin-manifest.json"))
-        }
+    let mut generator = TwinGenerator {
+        profile,
+        opts,
+        rng: DeterministicRng::seed_from_u64(opts.seed),
+        pk_pools: HashMap::new(),
     };
+    let mut tables = Vec::with_capacity(ordered.len());
+    let mut artifacts = Vec::new();
+    match table_ext {
+        None => {
+            let partial = stage(staged, out_path);
+            let row_counts = write_twin_sqlite(&partial, &ordered, &mut generator)?;
+            tables.extend(ordered.into_iter().zip(row_counts));
+            artifacts.push((out_path.display().to_string(), sha256_file(&partial)?));
+        }
+        Some(ext) => {
+            for tprof in ordered {
+                let dst = if one_file {
+                    out_path.to_path_buf()
+                } else {
+                    out_path.join(format!("{}.{ext}", tprof.name))
+                };
+                let partial = stage(staged, &dst);
+                let (rows, hash) = if opts.format == TwinOutputFormat::Csv {
+                    write_twin_csv(&partial, tprof, &mut generator)?
+                } else {
+                    write_twin_parquet(&partial, tprof, &mut generator)?
+                };
+                tables.push((tprof, rows));
+                artifacts.push((dst.display().to_string(), hash));
+            }
+        }
+    }
 
-    let manifest_json =
-        build_twin_manifest_json(profile, &generated_tables, &artifact_hashes, opts);
-    fs::write(&manifest_path, &manifest_json)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest_json = build_twin_manifest_json(profile, &tables, &artifacts, opts);
+    let manifest_partial = stage(staged, &manifest_path);
+    fs::write(&manifest_partial, &manifest_json)
+        .map_err(|e| format!("{}: {e}", manifest_partial.display()))?;
 
     Ok(TwinArtifactResult {
         out_path: out_path.to_path_buf(),
         manifest_path,
-        tables: generated_tables,
+        tables: tables
+            .into_iter()
+            .map(|(tprof, rows)| (tprof.name.clone(), rows))
+            .collect(),
         manifest_json,
     })
+}
+
+struct TwinGenerator<'a> {
+    profile: &'a TwinProfile,
+    opts: &'a TwinSynthOpts,
+    rng: DeterministicRng,
+    pk_pools: HashMap<(String, String), Vec<Val>>,
+}
+
+impl TwinGenerator<'_> {
+    fn table(
+        &mut self,
+        tprof: &TableTwinProfile,
+        mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let n_rows = self.opts.row_override.unwrap_or_else(|| {
+            ((tprof.row_count as f64) * self.opts.scale)
+                .round()
+                .max(1.0) as usize
+        });
+        let fks = &self.profile.foreign_keys;
+        let parent_cols: Vec<usize> = (0..tprof.cols.len())
+            .filter(|&ci| {
+                fks.iter().any(|fk| {
+                    fk.spec.parent_table == tprof.name && fk.spec.parent_col == tprof.cols[ci].name
+                })
+            })
+            .collect();
+        let mut pools: Vec<Vec<Val>> = vec![Vec::new(); parent_cols.len()];
+        synthesize_single_table(tprof, n_rows, fks, &self.pk_pools, &mut self.rng, |rows| {
+            for (pool, &ci) in pools.iter_mut().zip(&parent_cols) {
+                pool.extend(
+                    rows.iter()
+                        .filter_map(|r| present(r.cells.get(ci)?).cloned()),
+                );
+            }
+            write_rows(rows)
+        })?;
+        for (pool, ci) in pools.into_iter().zip(parent_cols) {
+            self.pk_pools
+                .insert((tprof.name.clone(), tprof.cols[ci].name.clone()), pool);
+        }
+        Ok(n_rows)
+    }
 }
 
 fn topo_order_twin_tables(profile: &TwinProfile) -> Vec<&TableTwinProfile> {
@@ -802,7 +864,8 @@ fn synthesize_single_table(
     fks: &[FkProfile],
     pk_pools: &HashMap<(String, String), Vec<Val>>,
     rng: &mut DeterministicRng,
-) -> TableVal {
+    mut write_rows: impl FnMut(&[TableRow]) -> Result<(), String>,
+) -> Result<(), String> {
     let k = tprof.numeric_col_indices.len();
     let chol = cholesky_lower(&tprof.corr_matrix);
     let mut num_pos_map: HashMap<usize, usize> = HashMap::new();
@@ -810,19 +873,7 @@ fn synthesize_single_table(
         num_pos_map.insert(ci, pos);
     }
 
-    let cols: Vec<ColSpec> = tprof
-        .cols
-        .iter()
-        .map(|c| ColSpec {
-            name: c.name.clone(),
-            ty: c.ty.clone(),
-            tags: TagSet::of_list(c.tags.clone()),
-            bucketed: false,
-            agg_kind: AggKind::Raw,
-        })
-        .collect();
-
-    let mut rows = Vec::with_capacity(n_rows);
+    let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
     for row_idx in 0..n_rows {
         let mut indep = Vec::with_capacity(k);
         for _ in 0..k {
@@ -904,9 +955,16 @@ fn synthesize_single_table(
             cells,
             group_meta: None,
         });
+        if rows.len() == BATCH_SIZE {
+            write_rows(&rows)?;
+            rows.clear();
+        }
     }
-
-    TableVal { cols, rows }
+    if rows.is_empty() {
+        Ok(())
+    } else {
+        write_rows(&rows)
+    }
 }
 
 fn wrap_opt(v: Val, nullable: bool) -> Val {
@@ -1085,13 +1143,19 @@ fn norm_inv_cdf(p: f64) -> f64 {
     }
 }
 
-fn write_twin_sqlite(path: &Path, tables: &[(String, TableVal)]) -> Result<(), String> {
-    let conn = SqliteConn::open(&path.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
+fn write_twin_sqlite(
+    partial: &Path,
+    tables: &[&TableTwinProfile],
+    generator: &mut TwinGenerator<'_>,
+) -> Result<Vec<usize>, String> {
+    let _ = fs::remove_file(partial);
+    let conn = SqliteConn::open(&partial.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
         .map_err(|e| e.to_string())?;
     conn.execute_batch("BEGIN TRANSACTION;")
         .map_err(|e| e.to_string())?;
-    for (tname, tv) in tables {
-        let col_defs: Vec<String> = tv
+    let mut row_counts = Vec::with_capacity(tables.len());
+    for tprof in tables {
+        let col_defs: Vec<String> = tprof
             .cols
             .iter()
             .map(|c| {
@@ -1111,25 +1175,43 @@ fn write_twin_sqlite(path: &Path, tables: &[(String, TableVal)]) -> Result<(), S
             .collect();
         let create = format!(
             "CREATE TABLE {} ({});",
-            quote_sql_ident(tname),
+            quote_sql_ident(&tprof.name),
             col_defs.join(", ")
         );
         conn.execute_batch(&create).map_err(|e| e.to_string())?;
-        let placeholders = vec!["?"; tv.cols.len()].join(", ");
+        let placeholders = vec!["?"; tprof.cols.len()].join(", ");
         let insert = format!(
             "INSERT INTO {} VALUES ({placeholders})",
-            quote_sql_ident(tname)
+            quote_sql_ident(&tprof.name)
         );
-        for row in &tv.rows {
+        row_counts.push(generator.table(tprof, |rows| {
             let mut stmt = conn.prepare(&insert).map_err(|e| e.to_string())?;
-            for (ci, cell) in row.cells.iter().enumerate() {
-                bind_sqlite_val(&mut stmt, (ci + 1) as i32, cell)?;
+            for row in rows {
+                for (ci, cell) in row.cells.iter().enumerate() {
+                    bind_sqlite_val(&mut stmt, (ci + 1) as i32, cell)?;
+                }
+                while stmt.step().map_err(|e| e.to_string())? == crate::ffi::StepResult::Row {}
+                stmt.reset().map_err(|e| e.to_string())?;
             }
-            while stmt.step().map_err(|e| e.to_string())? == crate::ffi::StepResult::Row {}
-        }
+            Ok(())
+        })?);
     }
     conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(row_counts)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = File::open(path).map_err(io_err)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            return Ok(to_hex_lower(&hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
 }
 
 fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Result<(), String> {
@@ -1160,29 +1242,83 @@ fn bind_sqlite_val(stmt: &mut crate::ffi::SqliteStmt, idx: i32, v: &Val) -> Resu
     }
 }
 
-fn render_table_csv_bytes(tv: &TableVal) -> Vec<u8> {
-    let mut out = String::new();
-    let hdr: Vec<&str> = tv.cols.iter().map(|c| c.name.as_str()).collect();
-    out.push_str(&hdr.join(","));
-    out.push('\n');
-    for row in &tv.rows {
-        let cells: Vec<String> = row.cells.iter().map(render_csv_cell).collect();
-        out.push_str(&cells.join(","));
-        out.push('\n');
-    }
-    out.into_bytes()
+fn write_twin_csv(
+    partial: &Path,
+    tprof: &TableTwinProfile,
+    generator: &mut TwinGenerator<'_>,
+) -> Result<(usize, String), String> {
+    let io_err = |e: std::io::Error| format!("{}: {e}", partial.display());
+    let mut file = BufWriter::new(File::create(partial).map_err(io_err)?);
+    let mut hasher = Sha256::new();
+    let mut write = |text: String| {
+        hasher.update(text.as_bytes());
+        file.write_all(text.as_bytes()).map_err(io_err)
+    };
+    let header: Vec<&str> = tprof.cols.iter().map(|c| c.name.as_str()).collect();
+    write(format!("{}\n", header.join(",")))?;
+    let rows = generator.table(tprof, |rows| {
+        let mut text = String::new();
+        for row in rows {
+            let cells: Vec<String> = row.cells.iter().map(render_csv_cell).collect();
+            text.push_str(&cells.join(","));
+            text.push('\n');
+        }
+        write(text)
+    })?;
+    file.flush().map_err(io_err)?;
+    Ok((rows, to_hex_lower(&hasher.finalize())))
+}
+
+fn write_twin_parquet(
+    partial: &Path,
+    tprof: &TableTwinProfile,
+    generator: &mut TwinGenerator<'_>,
+) -> Result<(usize, String), String> {
+    let cols: Vec<ColSpec> = tprof
+        .cols
+        .iter()
+        .map(|c| ColSpec {
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            tags: TagSet::of_list(c.tags.clone()),
+            bucketed: false,
+            agg_kind: AggKind::Raw,
+        })
+        .collect();
+    let mut batches = Vec::new();
+    let rows = generator.table(tprof, |rows| {
+        batches.push(Batch {
+            cols: cols
+                .iter()
+                .enumerate()
+                .map(|(ci, spec)| Column::from_table_rows(spec.clone(), rows, ci))
+                .collect(),
+            len: rows.len(),
+            selection: None,
+            group_meta: None,
+        });
+        Ok(())
+    })?;
+    let bytes = write_parquet_vm_table_bytes_with_options(
+        &VmTable { cols, batches },
+        ParquetWriteOptions {
+            compression: ParquetCompression::Uncompressed,
+            ..ParquetWriteOptions::default()
+        },
+    )?;
+    fs::write(partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+    Ok((rows, to_hex_lower(&sha256_bytes(&bytes))))
 }
 
 fn build_twin_manifest_json(
     profile: &TwinProfile,
-    tables: &[(String, TableVal)],
+    tables: &[(&TableTwinProfile, usize)],
     artifacts: &[(String, String)],
     opts: &TwinSynthOpts,
 ) -> String {
     let tables_json: Vec<JsonValue> = tables
         .iter()
-        .zip(&profile.tables)
-        .map(|((name, tv), prof)| {
+        .map(|(prof, rows)| {
             let sens_cols: Vec<JsonValue> = prof
                 .cols
                 .iter()
@@ -1190,14 +1326,11 @@ fn build_twin_manifest_json(
                 .map(|c| JsonValue::Str(c.name.clone()))
                 .collect();
             JsonValue::Object(vec![
-                ("name".to_string(), JsonValue::Str(name.clone())),
-                (
-                    "rows".to_string(),
-                    JsonValue::Number(tv.rows.len().to_string()),
-                ),
+                ("name".to_string(), JsonValue::Str(prof.name.clone())),
+                ("rows".to_string(), JsonValue::Number(rows.to_string())),
                 (
                     "cols".to_string(),
-                    JsonValue::Number(tv.cols.len().to_string()),
+                    JsonValue::Number(prof.cols.len().to_string()),
                 ),
                 (
                     "synthesized_sensitive_cols".to_string(),
