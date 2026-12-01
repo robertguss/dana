@@ -833,7 +833,7 @@ fn tool_definitions() -> JsonValue {
         ),
         tool_def(
             "query_dana",
-            "Run a compiler-checked read-only Dana pipeline with automatic PII/FERPA/secret redaction and implicit-flow firewall.",
+            "Run a compiler-checked read-only Dana pipeline with automatic PII/FERPA/secret redaction and implicit-flow firewall. Each row is a JSON object: an Int or Float cell is a number, a Decimal cell is an exact string such as \"12.5\", and a Date or Timestamp cell is an ISO 8601 string.",
             &[
                 ("source", "string", true),
                 ("pipeline", "string", false),

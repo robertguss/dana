@@ -169,9 +169,16 @@ downgraded only when both hold:
    not authorised for the tags of a value or of the `pc`;
 2. it was raised in a function that holds such a record.
 
+A table sink (`Console.printTable`, `WriteTable`, `WriteParquet`, `WriteXlsx`) that is not
+authorised for a tag on one of the table's own columns is not a flow rejection under this
+rule. Core types the columns of a table without the `pc`, so the branch cannot be the cause.
+
 The program then compiles as `surface-checked`, and the reason names the function and the
 branch. Every other Core rejection is still the internal error `E0301`: a type or structural
-rejection, and a flow rejection in a function with no record. A program that passes the Core
+rejection, a tagged column at a table sink, and a flow rejection in a function with no record.
+A scalar sink cannot be told apart this way, because the label of a scalar value includes the
+`pc`: in a function with a record, a Core rejection at `Console.print` or `WriteFile` is
+downgraded whether or not the branch caused it. A program that passes the Core
 verifier stays `core-v0.1-lean-verified`. The Core verifier stops at its first rejection, so a
 downgraded program gets no Core checking past that point; the surface checker is its guard, as
 it is for every program outside Core IR v0.1.

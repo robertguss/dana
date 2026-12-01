@@ -327,17 +327,24 @@ pub fn run_peek_with_io<R: Read, W: Write>(
                 let target = eject_out
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| default_eject_path(source));
-                let script = graduate_pipeline(
-                    &target,
-                    vec![GraduateSource::from_loaded(ROWS, source, None)?],
-                    &view_pipeline(source, &state),
-                    Path::new("."),
-                    None,
-                )?;
-                fs::write(&target, &script)
-                    .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
-                state.status_msg = format!("ejected {}", target.display());
-                ejected_path = Some(target);
+                let script = GraduateSource::from_loaded(ROWS, source, None).and_then(|src| {
+                    graduate_pipeline(
+                        &target,
+                        vec![src],
+                        &view_pipeline(source, &state),
+                        Path::new("."),
+                        None,
+                    )
+                });
+                match script {
+                    Ok(script) => {
+                        fs::write(&target, &script)
+                            .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
+                        state.status_msg = format!("ejected {}", target.display());
+                        ejected_path = Some(target);
+                    }
+                    Err(e) => state.status_msg = format!("eject blocked: {e}"),
+                }
             }
             _ => {}
         }

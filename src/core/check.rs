@@ -57,6 +57,18 @@ fn flow_err<T>(msg: impl Into<String>) -> Result<T, CheckError> {
     })
 }
 
+fn table_sink_err<T>(
+    col_tags: &TagSet,
+    allows: &TagSet,
+    msg: impl Into<String>,
+) -> Result<T, CheckError> {
+    if col_tags.is_subset(allows) {
+        flow_err(msg)
+    } else {
+        err(msg)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Basic Uniqueness & Validity Helpers
 // ---------------------------------------------------------------------------
@@ -1829,7 +1841,11 @@ pub fn check_host_op(
             if eff.is_subset(allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
-                flow_err("Console.printTable unauthorized for table sensitivity tags")
+                table_sink_err(
+                    &tt.all_col_tags(),
+                    allows,
+                    "Console.printTable unauthorized for table sensitivity tags",
+                )
             }
         }
         (
@@ -1977,9 +1993,13 @@ pub fn check_host_op(
                 .union(&src_tt.row_tags.union(&src_tt.order_tags));
             let eff_all = eff_row.union(&src_tt.all_col_tags());
             if !eff_all.is_subset(allows) {
-                flow_err(format!(
-                    "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
-                ))
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!(
+                        "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
+                    ),
+                )
             } else if !check_write_table_cols(&src_tt.cols, dest_cols, &eff_row, dest_row_tags) {
                 err(format!(
                     "WriteTable({db}.{tbl}) column-by-column schema or tag mismatch"
@@ -2166,9 +2186,11 @@ pub fn check_host_op(
                     eff,
                 ))
             } else {
-                flow_err(format!(
-                    "WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"
-                ))
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"),
+                )
             }
         }
         (HostOp::FakeConsole(allows), []) => {

@@ -114,11 +114,11 @@ fn mcp_protocol_lifecycle_and_all_seven_tools() -> TestResult {
 }
 
 #[test]
-fn query_dana_returns_iso_dates_and_numeric_floats() -> TestResult {
+fn query_dana_returns_iso_dates_numeric_floats_and_exact_decimal_strings() -> TestResult {
     let dir = temp_dir("cells");
     fs::write(
         dir.join("fl.csv"),
-        "id,p,d\n1,1.5e3,2025-01-02\n2,2.5e-1,2025-01-03\n",
+        "id,p,d,amt\n1,1.5e3,2025-01-02,12.50\n2,2.5e-1,2025-01-03,0.10\n",
     )
     .map_err(|e| e.to_string())?;
     let server = McpServer::new(McpConfig {
@@ -133,7 +133,9 @@ fn query_dana_returns_iso_dates_and_numeric_floats() -> TestResult {
         "{\"source\":\"fl.csv\",\"pipeline\":\"limit(1)\"}",
     );
     assert!(
-        resp.contains(r#"\"rows\":[{\"id\":1,\"p\":1500.0,\"d\":\"2025-01-02\"}]"#),
+        resp.contains(
+            r#"\"rows\":[{\"id\":1,\"p\":1500.0,\"d\":\"2025-01-02\",\"amt\":\"12.5\"}]"#
+        ),
         "{resp}"
     );
 

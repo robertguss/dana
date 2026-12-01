@@ -968,7 +968,8 @@ fn graduating_a_source_with_a_renamed_header_refuses_and_names_the_header() -> T
     assert!(said.contains("`Order ID`"), "{said}");
 
     let loaded = dana::formats::glob::load_instant_source("hdr.csv", &dir, &Default::default())?;
-    let mut keys = std::io::Cursor::new(b"eq".to_vec());
+    let mut keys = std::io::Cursor::new(b"ejq".to_vec());
+    let mut screen = Vec::new();
     let ejected = dana::cli::peek::run_peek_with_io(
         &loaded,
         &dana::core::syntax::TagSet::empty(),
@@ -976,11 +977,14 @@ fn graduating_a_source_with_a_renamed_header_refuses_and_names_the_header() -> T
         100,
         30,
         &mut keys,
-        &mut Vec::new(),
+        &mut screen,
     );
+    let screen = String::from_utf8_lossy(&screen);
+    let last_frame = screen.rsplit("\x1b[2J").next().unwrap_or_default();
+    assert_eq!(ejected, Ok(None), "{last_frame}");
     assert!(
-        ejected.as_ref().is_err_and(|e| e.contains("`Order ID`")),
-        "{ejected:?}"
+        last_frame.contains("eject blocked") && last_frame.contains("`Order ID`"),
+        "{last_frame}"
     );
 
     for script in ["q.dana", "repl.dana", "peek.dana"] {

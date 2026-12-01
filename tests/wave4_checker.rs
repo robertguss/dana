@@ -678,13 +678,7 @@ fn core_rejections_outside_the_tagged_branch_rule_stay_e0301() -> TestResult {
     );
 
     let mut sink = tier_checked(TAGGED_SINK_SRC)?;
-    for f in &mut sink.exec.funs {
-        for (_, lty) in &mut f.params {
-            if matches!(lty.ty, Ty::Console(_)) {
-                lty.ty = Ty::Console(TagSet::empty());
-            }
-        }
-    }
+    clear_console_allows(&mut sink);
     let rejected = check_program(&sink.exec.try_to_core_program()?)
         .err()
         .ok_or("Core accepted a tagged value at a sink that allows no tags")?;
@@ -692,6 +686,38 @@ fn core_rejections_outside_the_tagged_branch_rule_stay_e0301() -> TestResult {
     assert_eq!(rejected.function.as_deref(), Some("show"));
     assert_eq!(
         lower_program(sink).err().map(|d| d.code()),
+        Some(DiagCode::CoreVerifyError)
+    );
+    Ok(())
+}
+
+fn clear_console_allows(checked: &mut CheckedProgram) {
+    for f in &mut checked.exec.funs {
+        for (_, lty) in &mut f.params {
+            if matches!(lty.ty, Ty::Console(_)) {
+                lty.ty = Ty::Console(TagSet::empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn tagged_column_at_a_table_sink_stays_e0301_in_a_function_with_a_tagged_read() -> TestResult {
+    let prints_tagged_column = PII_MIN_SRC
+        .replace("console: Console)", "console: Console(allows: [pii]))")
+        .replace(
+            "console.print_table(by_region)",
+            "console.print_table(orders)",
+        );
+    let mut leak = tier_checked(&prints_tagged_column)?;
+    clear_console_allows(&mut leak);
+    let rejected = check_program(&leak.exec.try_to_core_program()?)
+        .err()
+        .ok_or("Core printed a tagged column on a console that allows no tags")?;
+    assert_eq!(rejected.kind, CheckErrorKind::Other);
+    assert_eq!(rejected.function.as_deref(), Some("main"));
+    assert_eq!(
+        lower_program(leak).err().map(|d| d.code()),
         Some(DiagCode::CoreVerifyError)
     );
     Ok(())

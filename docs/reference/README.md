@@ -1401,6 +1401,9 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   `rows` or a keyword. A tagged column of any source prints `[REDACTED:<tags>]`.
   `--input-format`, `--sheet`, `--hive` and `--union-by-name` apply to `SOURCE` only; a `--with`
   source is read by its file extension.
+- **`--format json` and `--format jsonl` write typed cells.** An `Int` or `Float` cell is a JSON
+  number, a `Decimal` cell is an exact JSON string (`"12.5"`), and a `Date` or `Timestamp` cell
+  is an ISO 8601 string. The MCP tool `query_dana` returns its rows the same way.
 - **`--graduate OUT.dana` writes the query as a script to keep.** The script declares the
   inferred schema of each source and holds the pipeline in a function `query`. Its `main` reads
   each source by the path as typed, prints the result of `query`, and prints the reason and
@@ -1414,7 +1417,8 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   table, when inference renamed a column header (the message names each header), and when the
   result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
   `dana repl` and the MCP tool `graduate_script` write the same script; `:graduate` uses source
-  values in the example only for a column of at most 2,048 values.
+  values in the example only for a column of at most 2,048 values. When `e` cannot graduate the
+  source, `dana peek` shows the reason on its `state:` line and stays open.
 
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
