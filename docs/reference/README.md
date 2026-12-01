@@ -691,11 +691,11 @@ explicit tag allowlists:
 | --- | --- |
 | `Args` | CLI arguments (`args.first : Text?`, `args.list : List(Text)`) |
 | `Console` / `Console(allows: [...])` | Terminal output (`print`, `error`, `print_table`, `print_chart`, `print_profile`) |
-| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`) |
+| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`, `open_sqlite`); `open_sqlite` requires workspace-relative paths without URI schemes or `..`, opens read-only (`PRAGMA query_only = ON`), and enforces `dana.policy`; `require_verified: true` verifies Ed25519 receipts against `dana.policy` `trust pubkey` |
 | `WriteFiles("prefix/", allows: [...])` | Confined directory writer (`0700` dirs / `0600` atomic temp+rename when `private: true` or non-empty `allows:`; sensitive tags require runtime `--allow-export=...`) |
 | `ReadDB(DbName)` | Typed read-only DB access (`db.table(Schema)`) with automatic SQL pushdown |
 | `WriteTable(DbName, "table_name", allows: [...])` | Typed DB upsert (`try w.upsert(tbl, key: .id)`) with column-by-column `schema.lock` tag verification |
-| `RawReadDB(DbName)` | Capability-gated parameterized read-only raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`); SQLite uses `PRAGMA query_only` and PostgreSQL uses read-only transactions |
+| `RawReadDB(DbName, allows: [...])` | Capability-gated parameterized read-only raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`); when `schema.lock` is active, `allows:` must cover all sensitivity tags on `DbName` and `as: Schema` must cover referenced locked table tags (anti-alias-laundering); SQLite uses `PRAGMA query_only` and PostgreSQL uses `BEGIN READ ONLY` |
 | `HttpsAllow("host", allows: [...])` | Exact-host HTTPS JSON client (no redirects to other hosts; sensitive egress requires `--allow-export=...`) |
 | `LocalHttpAllow("host:port" \| Name, allows: [...])` | Capability-gated plaintext HTTP/1.1 client strictly confined to loopback hosts (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`) or CLI/env-bound service names (`--local-http Name=URL\|ready:FILE` / `DANA_LOCAL_HTTP_<NAME>`) |
 | `LocalSocketAllow("/path.sock" \| Name, allows: [...])` | Capability-gated HTTP/1.1 client over a non-symlinked Unix domain socket (`"/path.sock"` or `--local-socket Name=PATH` / `DANA_LOCAL_SOCKET_<NAME>`) |
@@ -711,6 +711,8 @@ Exact syntax:
 version 1
 
 min_group_size 5
+require attestation
+trust pubkey "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 forbid manual_declassify
 forbid repl_show_sensitive
 forbid local_http
@@ -942,6 +944,13 @@ end
 
 The first argument to `raw_sql` **must** be a compile-time constant string literal (string
 interpolation `#{...}` is a compile error); pass dynamic values strictly via `params: [...]`.
+When `schema.lock` is present, `RawReadDB(DbName, allows: [...])` must declare `allows:`
+covering all sensitivity tags on `DbName`'s locked tables, and `as: SchemaName` must include the
+sensitivity tags of referenced locked tables (blocking SQL alias laundering).
+
+`ReadFiles` also provides `files.open_sqlite("rel/path.sqlite") : Result(ReadDB(SqliteFile), Text)`,
+strictly confined to workspace-relative paths without URI schemes or `..` traversal, opened
+read-only (`PRAGMA query_only = ON`), and checked against `dana.policy`.
 
 ### 8.3 Capability-Gated HTTPS JSON Client (`HttpsAllow`)
 
@@ -1318,8 +1327,9 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 
 ```sh
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
-dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest] [--attest-key FILE] [--ephemeral-dev-key] [--emit-core] [--json] <FILE> [-- ARGS...]
 dana dry-run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]
 dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
 dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -1332,6 +1342,10 @@ dana fake <FILE.dana> [--schema Name] [--rows N] [--seed S] [--format csv|tsv|js
 dana guide [SECTION]
 dana --version | -V
 ```
+
+`dana run --attest` requires `--attest-key FILE` (unless `--ephemeral-dev-key` is explicitly
+passed for local development) and records real read input SHA-256 digests and suppression counts;
+`dana verify` and `require_verified: true` both fail closed unless pinned via `--pubkey` or `trust pubkey "..."` in `dana.policy`.
 
 `dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live

@@ -81,7 +81,8 @@ Dana ships as one self-contained executable, `dana`, with subcommands:
      ownership/Send+Sync guarantees.
 6. **Capability Host Operations (`host`):**
    - All external effects go through explicit capability tokens (`ReadFiles`, `WriteFiles`,
-     `ReadDB`, `WriteTable`, `RawReadDB`, `HttpsAllow`, `Console`, `Clock`).
+     `ReadDB`, `WriteTable`, `RawReadDB`, `HttpsAllow`, `LocalHttpAllow`, `LocalSocketAllow`,
+     `Console`, `Clock`, `Declassify`).
    - Every capability has a deterministic in-memory test double (`DB.in_memory`,
      `Files.in_memory`, `Console.fake`, `Https.fake`).
    - Runtime error formatting and `bad_rows` quarantine records consult sensitivity metadata
@@ -109,7 +110,7 @@ To keep Dana's own supply chain as small and auditable as the user programs it r
   `std`.
 - **Audited C allowlist (maximum 3 external C components):** Only three battle-tested C
   foundations are linked via minimal, strictly audited `extern "C"` shims under `src/ffi/`:
-  1. **SQLite** (single-file public-domain C amalgamation vendored in `third_party/sqlite/`)
+  1. **SQLite 3.47.2** (single-file public-domain C amalgamation vendored and SHA-256 verified in `third_party/sqlite/`, compiled statically in `build.rs` with zero external Rust crates)
   2. **System TLS / OpenSSL** (`libssl` / `libcrypto`) for Postgres TLS and capability-gated HTTPS
   3. **`zlib` / `zstd`** for gzip/zstd streaming, Parquet page compression, and `.xlsx` (ZIP)
 - **No `unsafe` sprawl:** `unsafe` is strictly forbidden outside `src/ffi/` and explicitly
