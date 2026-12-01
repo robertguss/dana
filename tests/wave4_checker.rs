@@ -471,6 +471,10 @@ fn unknown_column_suggests_the_nearest_column_name() -> TestResult {
         let errors = checker_errors(&sales_module(body))?;
         let first = errors.first().ok_or("no checker error")?;
         assert_eq!(first.2, hint, "{body}: {errors:?}");
+        assert!(
+            errors.iter().all(|e| !e.0.contains("Unit")),
+            "{body}: {errors:?}"
+        );
     }
     Ok(())
 }

@@ -4067,6 +4067,9 @@ impl<'a> Checker<'a> {
         rhs: &Expr,
         fallback: Span,
     ) {
+        if !self.diags.is_empty() && (*lty == Ty::Unit || *rty == Ty::Unit) {
+            return;
+        }
         let message = match op {
             BinOp::And | BinOp::Or => {
                 if *lty == Ty::Bool && *rty == Ty::Bool {
