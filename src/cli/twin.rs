@@ -261,13 +261,51 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some(ref pol) = policy
-        && let Some(pol_k) = pol
+    if let Some(ref pol) = policy {
+        if pol.forbid_write_files {
+            eprintln!("dana twin: `dana.policy` sets `forbid write_files`");
+            return 1;
+        }
+        if !pol.allow_export.is_empty() {
+            let abs_out = if out_path.is_absolute() {
+                out_path.clone()
+            } else {
+                cwd.join(&out_path)
+            };
+            let rel = abs_out.strip_prefix(&cwd).unwrap_or(&abs_out);
+            let rel_norm = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let allowed = !rel.is_absolute()
+                && !rel_norm.starts_with("..")
+                && pol.allow_export.iter().any(|(prefix, _)| {
+                    let p = prefix
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_end_matches('/')
+                        .to_string();
+                    p == "*"
+                        || p == "."
+                        || rel_norm == p
+                        || (!p.is_empty() && rel_norm.starts_with(&format!("{p}/")))
+                });
+            if !allowed {
+                eprintln!(
+                    "dana twin: output path `{}` is denied by `dana.policy` `allow export` rules",
+                    out_path.display()
+                );
+                return 1;
+            }
+        }
+        if let Some(pol_k) = pol
             .min_group_size
             .to_i64()
             .and_then(|v| usize::try_from(v).ok())
-    {
-        min_group_size = min_group_size.max(pol_k);
+        {
+            min_group_size = min_group_size.max(pol_k);
+        }
     }
 
     let sources = match load_twin_sources(db_uri.as_deref(), &from_specs, &cwd) {

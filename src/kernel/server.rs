@@ -244,7 +244,7 @@ impl HttpResponse {
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) {
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
@@ -304,7 +304,7 @@ fn handle_sse_events(req: &HttpRequest, rt: &Arc<KernelRuntime>, stream: &mut Tc
         return;
     }
 
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
