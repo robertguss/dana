@@ -11,10 +11,11 @@ default, batteries included, and safe around sensitive data like PII and FERPA r
 > Dana's 0-conflict Bison IELR(1) executable grammar (`make grammar`), Lean 4 formal core with
 > soundness & non-interference proofs (`make formal`), **Zero-Crate Rust** compiler, 2,048-row
 > vectorized columnar VM with pure-UDF bytecode inlining, direct streaming-columnar CSV/TSV &
-> Apache Parquet I/O into `Val::Columnar(Arc<VmTable>)` (`8.9×–9.8×` faster and `6.6×–11.3×` lower
-> peak RSS than `v0.3.0` on W1/W2/W4, outperforming Pandas by `3.4×–5.5×` across all 4 workloads and
-> beating Polars on W2 500k×50k Parquet join (`1.83×`), W3 SQLite pushdown (`3.35×`), and W4 Zstd
-> Parquet + Stats + HTML5 report (`1.95×`)), embedded SQLite (with `--attach` / `?attach=`) + native PostgreSQL v3.0 SQL pushdown
+> Apache Parquet I/O into `Val::Columnar(Arc<VmTable>)` (`12.4×–16.6×` faster and `6.5×–11.3×` lower
+> peak RSS than `v0.3.0` on W1/W2/W4; beating cold DuckDB & Polars on W2 `90.8 ms`, W3
+> `87.8 ms / 15.0 MiB`, and W4 `68.3 ms`, and beating even warm DuckDB `131.4 ms` & Polars `140.9 ms`
+> on W3 SQLite pushdown + FERPA privacy, while trailing streaming DuckDB/Polars on W5 10M-row full-table
+> RAM materialization pre-Step-3), statically vendored SQLite 3.47.2 (`third_party/sqlite/`, with `--attach` / `?attach=`) + native PostgreSQL v3.0 SQL pushdown
 > runtime (`dedupe_by`, `coarsen`, `try_parse_date`, `try_parse_decimal`, calendar/DST ops,
 > `known_not_null` join simplification, materialized parse/timezone CTEs, PG array decoding, and
 > covariant `ReadDB` `schema.lock`), native Excel (`.xlsx`), capability-gated HTTPS + local
@@ -121,7 +122,7 @@ brew update && brew upgrade dana
 
 Or download prebuilt release archives (`x86_64-linux` / `aarch64-macos`) from
 [GitHub Releases](https://github.com/robertguss/dana/releases), or build from source with
-Rust 1.90+ and the system C libraries behind `src/ffi/` (`zlib`, `zstd`, `sqlite3`, `openssl`):
+Rust 1.90+ and the system C libraries behind `src/ffi/` (`zlib`, `zstd`, `openssl`; SQLite 3.47.2 is vendored and statically linked from `third_party/sqlite/`):
 
 ```sh
 # macOS (Apple Silicon / Intel)
@@ -129,7 +130,7 @@ brew install pkg-config openssl@3 zstd
 cargo install --git https://github.com/robertguss/dana --tag v0.7.3
 
 # Ubuntu / Debian
-sudo apt-get install -y pkg-config libssl-dev libsqlite3-dev libzstd-dev zlib1g-dev
+sudo apt-get install -y pkg-config libssl-dev libzstd-dev zlib1g-dev
 cargo install --git https://github.com/robertguss/dana --tag v0.7.3
 ```
 
@@ -169,13 +170,14 @@ dana repl --db Seminary=sqlite:///path/to/seminary.db
   stats, charts, REPL, and CLI reference (embedded into `dana guide`), with every example
   parsed by the [0-conflict Bison IELR(1) grammar](grammar/README.md) (`make grammar`) and
   type-checked under `dana check`.
-- [End-to-End Benchmarks vs. Python](benchmarks/RESULTS.md): reproducible real-world pipeline
-  benchmarks comparing Dana `v0.7.3` against Python stdlib/`sqlite3`, Pandas, and Polars across
-  CSV+UDF ETL (`368.3 ms / 116.9 MiB`, **5.04× faster than Pandas**), 500k×50k columnar Parquet joins
-  (`152.8 ms / 99.2 MiB`, **1.83× faster than Polars**), 250k-row SQLite pushdown + FERPA privacy
-  (`107.8 ms / 22.2 MiB`, **3.35× faster than Polars**), and 200k-row Zstd Parquet stats & HTML5
-  reporting (`125.1 ms / 53.2 MiB`, **1.95× faster than Polars**), with exact cell-for-cell parity
-  assertions and full `v0.3.0 -> v0.7.3` speedup & RSS comparisons.
+- [End-to-End & Warm-Engine Benchmarks](benchmarks/RESULTS.md): reproducible pipeline benchmarks
+  comparing Dana `v0.7.3` against DuckDB, Polars (lazy), Pandas (vectorized NumPy), and Python
+  stdlib/`sqlite3` across W1–W5 (`12.4×–16.6×` faster than `v0.3.0` on W1/W2/W4; beating cold
+  DuckDB & Polars on W2 500k×50k Parquet joins `90.8 ms / 100.6 MiB`, W3 250k SQLite pushdown
+  `87.8 ms / 15.0 MiB` — even faster than warm DuckDB `131.4 ms` and warm Polars `140.9 ms` — and
+  W4 200k Zstd Parquet stats & HTML5 reporting `68.3 ms / 54.3 MiB`; plus honest W5 10M-row
+  1.1 GiB CSV `6956.7 ms / 3121.7 MiB` and Zstd Parquet `2440.9 ms / 3305.4 MiB` scale numbers
+  against streaming DuckDB & Polars), with exact cell-for-cell parity assertions.
 - [AI Learnability Evaluation v0.7](docs/evals/learnability-v0.7-results.md)
   ([Prospective Protocol](docs/evals/learnability-v0.7.md)): blind 4-model / 2-family
   evaluation (`claude-sonnet-5-5`, `claude-haiku-5-5`, `gemini-4-neon`, `gemini-4-argon`)

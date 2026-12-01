@@ -823,3 +823,148 @@ fn bench_w4_parquet_stats_report_vm_and_oracle() -> TestResult {
     assert_eq!(roundtripped.rows.len(), 18);
     Ok(())
 }
+
+// ===========================================================================
+// 6. Benchmark W5: 10M-Row CSV & Zstd Parquet Scale Analytics
+// ===========================================================================
+
+#[test]
+fn bench_w5_scale_10m_analytics_vm_and_oracle() -> TestResult {
+    let prog = compile_file("benchmarks/w5_scale_10m_analytics.dana")
+        .map_err(|e| format!("compile w5 failed:\n{e}"))?;
+    assert_inline_tests_pass(&prog, "w5")?;
+
+    let tmp = TempDir::new("w5")?;
+    let csv_path = tmp.path().join("events.csv");
+    let pq_path = tmp.path().join("events.parquet");
+
+    fs::write(
+        &csv_path,
+        concat!(
+            "event_id,tenant_id,region,service,endpoint,status_code,latency_ms,bytes_sent\n",
+            "1,10,us-east,checkout,/api/v1/checkout/pay,200,12.0,1500\n",
+            "2,11,us-east,checkout,/api/v1/checkout/pay,201,18.0,2500\n",
+            "3,12,us-east,checkout,/api/v1/checkout/pay,503,99.0,9999\n",
+            "4,13,eu-west,search,/api/v1/catalog/search,200,9.5,800\n"
+        ),
+    )?;
+
+    let tv = TableVal {
+        cols: vec![
+            col("event_id", ScalarTy::Int),
+            col("tenant_id", ScalarTy::Int),
+            col("region", ScalarTy::Text),
+            col("service", ScalarTy::Text),
+            col("endpoint", ScalarTy::Text),
+            col("status_code", ScalarTy::Int),
+            col("latency_ms", ScalarTy::Float),
+            col("bytes_sent", ScalarTy::Int),
+        ],
+        rows: vec![
+            TableRow {
+                cells: vec![
+                    Val::Int(BigInt::from(1)),
+                    Val::Int(BigInt::from(10)),
+                    Val::Text("us-east".to_string()),
+                    Val::Text("checkout".to_string()),
+                    Val::Text("/api/v1/checkout/pay".to_string()),
+                    Val::Int(BigInt::from(200)),
+                    Val::Float(Float64::from_f64(12.0)),
+                    Val::Int(BigInt::from(1500)),
+                ],
+                group_meta: None,
+            },
+            TableRow {
+                cells: vec![
+                    Val::Int(BigInt::from(2)),
+                    Val::Int(BigInt::from(11)),
+                    Val::Text("us-east".to_string()),
+                    Val::Text("checkout".to_string()),
+                    Val::Text("/api/v1/checkout/pay".to_string()),
+                    Val::Int(BigInt::from(201)),
+                    Val::Float(Float64::from_f64(18.0)),
+                    Val::Int(BigInt::from(2500)),
+                ],
+                group_meta: None,
+            },
+            TableRow {
+                cells: vec![
+                    Val::Int(BigInt::from(3)),
+                    Val::Int(BigInt::from(12)),
+                    Val::Text("us-east".to_string()),
+                    Val::Text("checkout".to_string()),
+                    Val::Text("/api/v1/checkout/pay".to_string()),
+                    Val::Int(BigInt::from(503)),
+                    Val::Float(Float64::from_f64(99.0)),
+                    Val::Int(BigInt::from(9999)),
+                ],
+                group_meta: None,
+            },
+            TableRow {
+                cells: vec![
+                    Val::Int(BigInt::from(4)),
+                    Val::Int(BigInt::from(13)),
+                    Val::Text("eu-west".to_string()),
+                    Val::Text("search".to_string()),
+                    Val::Text("/api/v1/catalog/search".to_string()),
+                    Val::Int(BigInt::from(200)),
+                    Val::Float(Float64::from_f64(9.5)),
+                    Val::Int(BigInt::from(800)),
+                ],
+                group_meta: None,
+            },
+        ],
+    };
+    write_parquet_table(&pq_path, &tv, ParquetCompression::Zstd)?;
+
+    for (mode, input) in [("csv", &csv_path), ("parquet", &pq_path)] {
+        let vm_dir = tmp.path().join(format!("vm_{mode}"));
+        let oracle_dir = tmp.path().join(format!("or_{mode}"));
+        fs::create_dir_all(&vm_dir)?;
+        fs::create_dir_all(&oracle_dir)?;
+        let args = vec![mode.to_string(), input.to_string_lossy().into_owned()];
+        let vm_cfg_run = RunConfig {
+            args: args.clone(),
+            work_dir: Some(vm_dir.clone()),
+            live_io: true,
+            ..RunConfig::default()
+        };
+        let oracle_cfg_run = RunConfig {
+            args,
+            work_dir: Some(oracle_dir.clone()),
+            live_io: true,
+            ..RunConfig::default()
+        };
+        let vm_engine = VmConfig {
+            batch_size: 2,
+            parallel_threshold_rows: 2,
+            max_threads: Some(2),
+            optimize: true,
+            ..VmConfig::default()
+        };
+        let (vm_code, vm_stdout, _) = assert_run_ok(
+            run_exec_program_vm(&prog, &vm_cfg_run, &vm_engine),
+            &format!("w5 {mode} vm"),
+        )?;
+        let (or_code, or_stdout, _) = assert_run_ok(
+            run_exec_program(&prog, &oracle_cfg_run),
+            &format!("w5 {mode} oracle"),
+        )?;
+        assert_eq!(vm_code, 0);
+        assert_eq!(or_code, 0);
+        assert_eq!(vm_stdout, or_stdout);
+        assert_eq!(vm_stdout, vec!["W5 ok: events=4 groups=2".to_string()]);
+        let vm_csv = fs::read_to_string(vm_dir.join("bench-out/w5_summary.csv"))?;
+        let or_csv = fs::read_to_string(oracle_dir.join("bench-out/w5_summary.csv"))?;
+        assert_eq!(vm_csv, or_csv, "W5 {mode} VM vs oracle CSV mismatch");
+        assert!(
+            vm_csv.contains("us-east,checkout,2,4000,15"),
+            "got:\n{vm_csv}"
+        );
+        assert!(
+            vm_csv.contains("eu-west,search,1,800,9.5"),
+            "got:\n{vm_csv}"
+        );
+    }
+    Ok(())
+}

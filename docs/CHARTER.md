@@ -112,7 +112,7 @@ Dana shares Mo's aesthetic and AI-first discipline:
 - **Offline schema snapshots (`schema.lock`):** Introspect database schemas into a checked-in
   lockfile so the compiler and AI agents verify columns, types, and drift completely offline.
 - **Scoped SQL escape hatch:** A `raw_sql` escape hatch requires an explicit capability
-  (`RawReadDB`) and a declared output `schema`, and remains parameterized-only.
+  (`RawReadDB(DbName, allows: [...])` checked against `schema.lock` tag ceilings) and a declared output `schema`, and remains parameterized-only.
 
 ## 7. Built-In v1 Standard Library (Batteries Included)
 
@@ -158,7 +158,7 @@ Everything required for daily data work ships inside one self-contained binary:
   functions (no UDF cliff).
 - **Zero-Crate Rust host stack:** Built strictly on Rust `std` (`Cargo.toml` contains **zero**
   third-party crates) plus minimal audited `extern "C"` shims to a tiny C allowlist:
-  1. SQLite single-file amalgamation
+  1. SQLite 3.47.2 single-file public-domain C amalgamation (vendored and checksum-verified in `third_party/sqlite/`)
   2. System TLS / OpenSSL
   3. `zlib` / `zstd`
 - **Full verification rigor:**

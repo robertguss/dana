@@ -19,8 +19,8 @@ Zero-Copy Columnar Analytics & Writers (**v0.4, pre-1.0**), and WTS-Readiness: M
 PostgreSQL Interop, Row/Aggregate Stdlib, Atomic `0700`/`0600` Private Exports, CSV Formula
 Sanitization, Deterministic `shuffle`, Row-Level `suppress_small_cells` & `examples/wts/`
 Pilots (**v0.5, pre-1.0**), real-world dogfood hardening (**v0.6**), capability-gated local
-HTTP/UDS networking (**v0.7**), and Wave 0 security/privacy/pushdown hardening through **v0.7.3** —
-are complete. Wave 4 (Five-Minute Depth) closed the first-use defects filed as issues #2–#12 and
+HTTP/UDS networking (**v0.7**), and Wave 0 + Step 1 security/privacy/soundness/supply-chain hardening through **v0.7.3** —
+are complete (`coerce_expr` structural type + recursive container tag soundness, `order_tags` propagation, `RawReadDB` `allows:` `schema.lock` verification, `files.open_sqlite` workspace confinement, pinned Ed25519 attestation, vendored static SQLite 3.47.2 amalgamation in `third_party/sqlite/`, Wave 3 dead-prototype cleanup, LSP/lineage/twin/MCP/kernel hardening, and honest DuckDB/Polars/Pandas/stdlib W1–W5 benchmarks). Wave 4 (Five-Minute Depth) closed the first-use defects filed as issues #2–#12 and
 #14–#18: instant mode (`dana q`, `peek`, `diff`, `trace`, `twin` and the MCP `query_dana` tool)
 loads through the columnar readers, and `dana check` reports whether a program is inside the
 Lean-verified Core IR v0.1 subset. That subset is narrow today: all 13 verified examples compile
@@ -61,14 +61,14 @@ make test-kernel           # run DanaBook kernel e2e suite
 make test-wave0            # run Wave 0 security/privacy/pushdown hardening suite
 make test-wave1            # run Wave 1 UX/REPL/instant-mode/MCP/reports/kernel/CLI suites
 make test-wave2            # run Wave 2 twin/attest/trace/LSP/lineage/schema-clauses suites
-make test-wave3            # run Wave 3 S3-SigV4/quarantine/spill/regex/stats/DP suites
+make test-wave3            # run Wave 3 quarantine/replay & regex/stats suites
 make test-wave4            # run Wave 4 checker/verifier agreement, columnar instant mode, first-touch CLI & twin suites
 make test-diff             # run Lean/oracle/VM/SQL-pushdown differential verification suites (6,000+ cases)
 make fuzz-parsers          # run 13-parser zero-crate fuzzer (--release)
 make fuzz-soak             # run extended differential soak & adversarial privacy red-team suite (--release)
 make soak                  # run 10,000-case extended differential soak (DANA_SOAK_CASES=10000)
 make learnability          # run Phase 5C deterministic AI learnability grading harness
-make bench                 # build release binary and run Dana vs. Python/Pandas/Polars benchmarks
+make bench                 # build release binary and run Dana vs. DuckDB/Polars/Pandas/stdlib W1-W5 benchmarks
 make gate-wave4            # build release binary and run the Wave 4 fresh-user gate on a generated 1 GB CSV (fixtures in /tmp/dana-wave4-gate)
 make keel-qa               # run black-box keel-stack QA suite (requires keel-stack CLIs on PATH)
 make check-all             # run grammar, formal, and oracle checks end-to-end
@@ -83,8 +83,8 @@ make check-v10             # run full v1.0 Waves 0–4 release verification gate
 1. **Zero-Crate Rust:** `Cargo.toml` must contain **zero** external Rust crates
    (`dependencies = {}`, `dev-dependencies = {}`). Never add a crate without explicit
    approval from Robert.
-2. **Audited C Allowlist Only:** External native code is strictly limited to SQLite
-   (single-file amalgamation), system TLS/OpenSSL, and `zlib`/`zstd`, isolated behind
+2. **Audited C Allowlist Only:** External native code is strictly limited to statically linked SQLite 3.47.2
+   (single-file C amalgamation vendored and SHA-256 verified in `third_party/sqlite/`), system TLS/OpenSSL, and `zlib`/`zstd`, isolated behind
    minimal `extern "C"` shims in `src/ffi/`.
 3. **Contain `unsafe`:** Every Rust module outside `src/ffi/` (and explicitly justified,
    benchmarked inner batch loops if ever needed) uses `#![forbid(unsafe_code)]`.
