@@ -2,6 +2,7 @@
 
 > **Status:** Living Master Audit & Vision Capture (Post-`v0.7.3`, Pre-`v1.0` GA)
 > **Parent Context:** [Design Charter v1](../CHARTER.md), [Dana + Mo Ecosystem Vision](ecosystem-vision.md), [Roadmap](../ROADMAP.md)
+> **Follow-Up:** [GOAT Gap Audit](goat-gap-audit.md) (post-Waves 0–3 dogfood findings, issues #2–#12, and the agreed Wave 4 / Wave 5 sequence)
 > **Scope:** (1) Ruthless ground-truth codebase audit at `v0.7.3`; (2) 8 category-defining "so obvious it feels like magic" breakthroughs; (3) 4-wave Dana roadmap for `/plan`; (4) "Rising tide raises all ships" elevation plan across **DanaBook**, **Keel Data Stack**, and **Mo / MoDB / Arvo / Mosh / MoBrowse**.
 
 ---
