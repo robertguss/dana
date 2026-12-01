@@ -13,9 +13,12 @@ use crate::oracle::value::Val;
 use crate::repl::render_table_ty_as_schema;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::parse_module;
+use crate::vm::trace::split_pipeline_stages;
 use crate::vm::{VmConfig, VmTable, eval_exec_entry_vm};
 
 pub(crate) const INSTANT_ENTRY: &str = "__query_entry";
+
+const TABLE_METHODS: [&str; 6] = ["count", "empty?", "profile", "sum", "mean", "stddev"];
 
 pub(crate) struct InstantSource<'a> {
     pub(crate) name: &'a str,
@@ -26,8 +29,12 @@ pub(crate) struct InstantSource<'a> {
 
 impl<'a> InstantSource<'a> {
     pub(crate) fn rows(loaded: &'a LoadedSource) -> Self {
+        Self::named("rows", loaded)
+    }
+
+    pub(crate) fn named(name: &'a str, loaded: &'a LoadedSource) -> Self {
         Self {
-            name: "rows",
+            name,
             schema_name: &loaded.schema_name,
             ty: TableTy {
                 cols: loaded.table.cols.clone(),
@@ -52,35 +59,59 @@ fn build_module(sources: &[InstantSource<'_>], pipeline: &str) -> (String, Range
     for t in custom_tags {
         let _ = writeln!(text, "tag {t}");
     }
+    let mut schema_names: Vec<String> = Vec::new();
     for src in sources {
-        text.push_str(&render_table_ty_as_schema(src.schema_name, &src.ty));
+        let mut name = src.schema_name.to_string();
+        let mut n = 1;
+        while schema_names.contains(&name) {
+            n += 1;
+            name = format!("{}{n}", src.schema_name);
+        }
+        text.push_str(&render_table_ty_as_schema(&name, &src.ty));
         text.push('\n');
+        schema_names.push(name);
     }
     let params: Vec<String> = sources
         .iter()
-        .map(|s| format!("{}: Table({})", s.name, s.schema_name))
+        .zip(&schema_names)
+        .map(|(s, schema)| format!("{}: Table({schema})", s.name))
         .collect();
+    let _ = write!(text, "fn {INSTANT_ENTRY}({})\n  ", params.join(", "));
 
     let trimmed = pipeline.trim();
-    let subject = if trimmed.is_empty() {
-        "rows"
-    } else if trimmed.starts_with("|>") {
-        "rows "
-    } else if trimmed.starts_with("rows") || trimmed.starts_with("(rows") {
-        ""
+    let at = if let Some(at) = trailing_method(trimmed) {
+        let before = trimmed[..at].trim_end();
+        let head = before.strip_suffix("|>").unwrap_or(before).trim_end();
+        let gap = trimmed[head.len()..at].replacen("|>", "", 1);
+        let _ = write!(text, "({}{head}{gap}).", subject(head));
+        at
     } else {
-        "rows |> "
+        text.push_str(subject(trimmed));
+        0
     };
-    let _ = write!(
-        text,
-        "fn {INSTANT_ENTRY}({})\n  {subject}",
-        params.join(", ")
-    );
-    let start = text.len();
-    text.push_str(trimmed);
+    let start = text.len() - at;
+    text.push_str(&trimmed[at..]);
     let end = text.len();
     text.push_str("\nend\n");
     (text, start..end)
+}
+
+fn subject(pipeline: &str) -> &'static str {
+    if pipeline.is_empty() {
+        "rows"
+    } else if pipeline.starts_with("|>") {
+        "rows "
+    } else if pipeline.starts_with("rows") || pipeline.starts_with("(rows") {
+        ""
+    } else {
+        "rows |> "
+    }
+}
+
+fn trailing_method(pipeline: &str) -> Option<usize> {
+    let last = split_pipeline_stages(pipeline).pop()?;
+    let name = pipeline[last.start..last.end].split('(').next()?.trim_end();
+    TABLE_METHODS.contains(&name).then_some(last.start)
 }
 
 struct PipelineSpans {

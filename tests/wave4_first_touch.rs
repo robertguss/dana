@@ -280,3 +280,155 @@ fn error_built_from_a_tagged_value_is_never_printed_raw() -> TestResult {
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const SHIPMENTS: &str = "order_id,carrier\n1,ups\n2,dhl\n3,ups\n";
+
+fn two_source_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = main_exit_dir(tag)?;
+    fs::write(
+        dir.join("orders.csv"),
+        "order_id,customer_id,amount\n1,10,5\n2,11,7\n3,10,9\n",
+    )?;
+    fs::write(
+        dir.join("customers.csv"),
+        "customer_id,tier,email\n10,gold,ann@example.com\n11,silver,bob@example.com\n",
+    )?;
+    for sub in ["archive", "dir/region=West"] {
+        fs::create_dir_all(dir.join(sub))?;
+    }
+    fs::write(dir.join("archive/orders.csv"), SHIPMENTS)?;
+    fs::write(dir.join("dir/region=West/a.csv"), SHIPMENTS)?;
+    Ok(dir)
+}
+
+#[test]
+fn a_trailing_table_method_runs_on_the_whole_pipeline() -> TestResult {
+    let dir = two_source_dir("methods")?;
+    let q = |pipeline: &str| dana(&dir, &["q", "orders.csv", pipeline]);
+
+    assert_eq!(q("|> where(.order_id > 1) |> count()")?, "2\n");
+    assert_eq!(q("|> sum(.amount)")?, "21\n");
+    let profile = q("|> profile()")?;
+    assert!(
+        profile.starts_with("Dataset Profile (3 rows, 3 cols)"),
+        "{profile}"
+    );
+
+    let literal = dana(
+        &dir,
+        &["q", "customers.csv", r#"|> where(.tier != "x |> count()")"#],
+    )?;
+    assert!(
+        literal.contains("gold") && literal.contains("silver"),
+        "{literal}"
+    );
+
+    let tagged = dana(
+        &dir,
+        &[
+            "q",
+            "customers.csv",
+            r#"|> where(.email == "ann@example.com") |> count()"#,
+        ],
+    )?;
+    assert_eq!(tagged, "[REDACTED:pii]\n");
+
+    let not_last = q("|> count() |> limit(1)")
+        .err()
+        .ok_or("`count()` before another stage must fail")?;
+    assert!(
+        not_last.contains("unknown table pipeline verb `count`")
+            && not_last.contains("`.count()` is a `Table` method"),
+        "{not_last}"
+    );
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn with_joins_a_second_source_and_keeps_its_tags() -> TestResult {
+    let dir = two_source_dir("join")?;
+    let joined = dana(
+        &dir,
+        &[
+            "q",
+            "orders.csv",
+            "--with",
+            "customers=customers.csv",
+            "|> join_many_to_one(customers, on: .customer_id) |> limit(3)",
+        ],
+    )?;
+    for cell in ["amount", "tier", "gold", "silver", "[REDACTED:pii]"] {
+        assert!(joined.contains(cell), "missing `{cell}`: {joined}");
+    }
+    assert!(!joined.contains("@example.com"), "{joined}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn with_takes_the_source_after_the_first_equals_and_names_schemas_apart() -> TestResult {
+    let dir = two_source_dir("paths")?;
+    for with in [
+        "--with=s=dir/region=West/a.csv",
+        "--with=s=archive/orders.csv",
+    ] {
+        let out = dana(
+            &dir,
+            &[
+                "q",
+                "orders.csv",
+                with,
+                "|> join_one(s, on: .order_id) |> where(.order_id == 2)",
+            ],
+        )?;
+        assert!(
+            out.contains("carrier") && out.contains("dhl"),
+            "{with}: {out}"
+        );
+    }
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn with_rejects_rows_keywords_and_repeated_names() -> TestResult {
+    let dir = two_source_dir("names")?;
+    for name in ["rows", "where"] {
+        let with = format!("{name}=customers.csv");
+        let (code, stdout, stderr) = main_exit_run(
+            &dir,
+            &["q"],
+            &["orders.csv", "--with", &with, "|> limit(1)"],
+        )?;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("`--with` name `{name}`")),
+            "{name}: {stderr}"
+        );
+    }
+
+    let (code, stdout, stderr) = main_exit_run(
+        &dir,
+        &["q"],
+        &[
+            "orders.csv",
+            "--with",
+            "c=customers.csv",
+            "--with",
+            "c=customers.csv",
+            "|> limit(1)",
+        ],
+    )?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(
+        stderr.contains("`--with` name `c` is given twice"),
+        "{stderr}"
+    );
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

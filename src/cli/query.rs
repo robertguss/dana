@@ -20,7 +20,7 @@ use crate::oracle::cli::parse_comma_tags;
 use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
-use crate::syntax::{format_module, parse_module};
+use crate::syntax::{TokenKind, format_module, lex, parse_module};
 use crate::vm::instant::{InstantSource, compile_instant, eval_instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,7 @@ impl QueryOutputFormat {
 #[derive(Clone, Debug)]
 pub struct QueryRequest {
     pub source_spec: String,
+    pub with_sources: Vec<(String, String)>,
     pub pipeline: String,
     pub format: QueryOutputFormat,
     pub out_file: Option<PathBuf>,
@@ -67,6 +68,7 @@ pub struct QueryOutcome {
 
 pub(crate) fn cmd_query(args: &[String]) -> i32 {
     let mut from_spec: Option<String> = None;
+    let mut with_specs: Vec<String> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut format = QueryOutputFormat::Table;
     let mut out_file: Option<PathBuf> = None;
@@ -80,6 +82,8 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         let arg = args[i].as_str();
         if let Some(v) = arg.strip_prefix("--from=") {
             from_spec = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--with=") {
+            with_specs.push(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--format=") {
             match QueryOutputFormat::parse(v) {
                 Ok(f) => format = f,
@@ -121,6 +125,14 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                         return 2;
                     };
                     from_spec = Some(v.clone());
+                }
+                "--with" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana q: `--with` requires NAME=SOURCE");
+                        return 2;
+                    };
+                    with_specs.push(v.clone());
                 }
                 "--format" => {
                     i += 1;
@@ -201,7 +213,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                 "--union-by-name" => load_opts.union_by_name = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana q [--from SOURCE] [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\""
+                        "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] \"<pipeline>\""
                     );
                     return 0;
                 }
@@ -228,6 +240,21 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
         }
     };
 
+    let with_sources: Vec<(String, String)> =
+        match with_specs.iter().map(|w| parse_with(w)).collect() {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("dana q: {e}");
+                return 2;
+            }
+        };
+    for (i, (name, _)) in with_sources.iter().enumerate() {
+        if with_sources[..i].iter().any(|(prev, _)| prev == name) {
+            eprintln!("dana q: `--with` name `{name}` is given twice");
+            return 2;
+        }
+    }
+
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let policy = match super::load_policy_for_dir(&cwd, policy_path.as_deref()) {
         Ok(p) => p,
@@ -239,6 +266,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
 
     let req = QueryRequest {
         source_spec,
+        with_sources,
         pipeline,
         format,
         out_file,
@@ -274,6 +302,23 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
     }
 }
 
+fn parse_with(raw: &str) -> Result<(String, String), String> {
+    let (name, spec) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("`--with` expects NAME=SOURCE, got `{raw}`"))?;
+    let is_name = lex(FileId(0), name).is_ok_and(|out| {
+        out.tokens
+            .first()
+            .is_some_and(|t| t.kind == TokenKind::Name(name.to_string()))
+    });
+    if name == "rows" || !is_name {
+        return Err(format!(
+            "`--with` name `{name}` must be a lowercase identifier that is not `rows` or a keyword"
+        ));
+    }
+    Ok((name.to_string(), spec.to_string()))
+}
+
 fn parse_infer_fmt(raw: &str) -> Result<InferFormat, String> {
     match raw.to_ascii_lowercase().as_str() {
         "csv" => Ok(InferFormat::Csv),
@@ -299,9 +344,24 @@ pub fn execute_query(
         ));
     }
 
+    if req.graduate_path.is_some() && !req.with_sources.is_empty() {
+        return Err(
+            "`--graduate` cannot write a script for a query that uses `--with`".to_string(),
+        );
+    }
+
     let loaded = load_instant_source(&req.source_spec, base_dir, &req.load_opts)?;
+    let with_loaded = req
+        .with_sources
+        .iter()
+        .map(|(_, spec)| load_instant_source(spec, base_dir, &InstantLoadOpts::default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut sources = vec![InstantSource::rows(&loaded)];
+    for ((name, _), with) in req.with_sources.iter().zip(&with_loaded) {
+        sources.push(InstantSource::named(name, with));
+    }
     let (val, ret_lty, struct_layouts) =
-        eval_pipeline_on_source(&loaded, &req.pipeline, base_dir, policy)?;
+        eval_pipeline_on_sources(&sources, &req.pipeline, base_dir, policy)?;
 
     let graduated = if let Some(ref grad_p) = req.graduate_path {
         let script = generate_graduated_query_script(&loaded, &req.pipeline, grad_p);
@@ -327,8 +387,8 @@ pub fn execute_query(
     })
 }
 
-fn eval_pipeline_on_source(
-    loaded: &LoadedSource,
+fn eval_pipeline_on_sources(
+    sources: &[InstantSource<'_>],
     pipeline: &str,
     base_dir: &Path,
     policy: Option<&Policy>,
@@ -340,20 +400,12 @@ fn eval_pipeline_on_source(
     ),
     String,
 > {
-    let sources = [InstantSource::rows(loaded)];
-    let lowered = compile_instant(
-        &sources,
-        pipeline,
-        0..pipeline.len(),
-        base_dir,
-        policy,
-        None,
-    )?;
+    let lowered = compile_instant(sources, pipeline, 0..pipeline.len(), base_dir, policy, None)?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
         ..RunConfig::default()
     };
-    match eval_instant(&lowered, &sources, &run_cfg) {
+    match eval_instant(&lowered, sources, &run_cfg) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
             Ok((*val, *ret_lty, lowered.exec.struct_layouts))
         }

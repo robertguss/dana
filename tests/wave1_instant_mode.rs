@@ -263,6 +263,7 @@ fn dana_q_runs_pipelines_redacts_all_formats_and_graduates() -> TestResult {
         let outcome = execute_query(
             &QueryRequest {
                 source_spec: csv.display().to_string(),
+                with_sources: Vec::new(),
                 pipeline: "where(.amount >= 150) |> sort_desc(.amount)".to_string(),
                 format: fmt,
                 out_file: None,

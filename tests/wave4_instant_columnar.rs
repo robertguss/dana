@@ -34,6 +34,7 @@ fn fixture_dir(tag: &str) -> Result<PathBuf, String> {
 fn query_stdout(dir: &Path, source: &str, pipeline: &str) -> Result<String, String> {
     let req = QueryRequest {
         source_spec: source.to_string(),
+        with_sources: Vec::new(),
         pipeline: pipeline.to_string(),
         format: QueryOutputFormat::Table,
         out_file: None,

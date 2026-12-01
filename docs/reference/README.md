@@ -1268,6 +1268,27 @@ the tags on the columns.
 - `dana run --json` and `dana dry-run --json` add `formal_tier` to the result of a program that
   compiled.
 
+**Instant queries (`dana q`):** `dana q SOURCE "<pipeline>"` infers a schema for `SOURCE`, binds
+the table as `rows`, and runs the pipeline on it.
+
+```sh
+dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] "<pipeline>"
+dana q orders.csv "|> where(.amount > 100) |> count()"
+dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers, on: .customer_id) |> limit(3)"
+```
+
+- **A table method can end the pipeline.** When the last `|>` stage is `count()`, `sum(.c)`,
+  `mean(.c)`, `stddev(.c)`, `profile()` or `empty?`, `dana q` calls it on the pipeline before
+  it: the first example runs as `(rows |> where(.amount > 100)).count()`. This holds for the
+  last stage of an instant query only. In a module, and in any earlier stage, these stay
+  methods (`tbl.count()`).
+- **`--with NAME=SOURCE` binds another source** as the table `NAME`, so one command can join two
+  files. The flag can repeat. The text is split at the first `=`, so a source path may hold
+  `=` (`--with west=sales/region=West/a.csv`). `NAME` is a lowercase identifier that is not
+  `rows` or a keyword. A tagged column of any source prints `[REDACTED:<tags>]`.
+  `--input-format`, `--sheet`, `--hive` and `--union-by-name` apply to `SOURCE` only; a `--with`
+  source is read by its file extension. `--graduate` rejects a query that uses `--with`.
+
 **Canonical `dana format` & `Decimal` formatting rules:**
 - `dana format` normalizes to 2-space indentation, single trailing LF newline, canonical spaces
   around operators/annotations (`fn f(x: Int) : Int`), and aligned `|>` multi-line pipelines.

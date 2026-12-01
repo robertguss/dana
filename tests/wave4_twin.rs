@@ -88,6 +88,7 @@ fn run_query(spec: &str, pipeline: &str, dir: &Path) -> TestResult {
     execute_query(
         &QueryRequest {
             source_spec: spec.to_string(),
+            with_sources: Vec::new(),
             pipeline: pipeline.to_string(),
             format: QueryOutputFormat::Table,
             out_file: None,
