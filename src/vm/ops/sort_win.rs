@@ -1203,19 +1203,23 @@ pub fn op_crosstab(
     }
 }
 
-/// Convert an arbitrary [`BigInt`] shuffle seed deterministically to `u64`.
+/// Convert an arbitrary [`BigInt`] shuffle seed deterministically to `u64`,
+/// matching Lean `seedFromInt` (two's-complement reduction modulo `2^64`).
 #[must_use]
 pub fn seed_from_bigint(n: &BigInt) -> u64 {
     if let Some(v) = n.to_i64() {
         return v as u64;
     }
-    let s = n.to_string();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    let two_64 = &BigInt::from(u64::MAX) + &BigInt::one();
+    if !n.is_negative() {
+        n.rem_euclid(&two_64).and_then(|r| r.to_u64()).unwrap_or(0)
+    } else {
+        let mag = (-n)
+            .rem_euclid(&two_64)
+            .and_then(|r| r.to_u64())
+            .unwrap_or(0);
+        0u64.wrapping_sub(mag)
     }
-    hash
 }
 
 #[inline]

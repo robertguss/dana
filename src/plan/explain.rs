@@ -1026,14 +1026,7 @@ fn trace_core_provenance(
                 .map(|c| {
                     let clear = by_cols.contains(&c.name) || c.bucketed;
                     let tags = if clear {
-                        TagSet::of_list(
-                            c.tags
-                                .elems()
-                                .iter()
-                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                                .cloned()
-                                .collect(),
-                        )
+                        crate::core::syntax::cell_kept_tags(&c.tags)
                     } else {
                         c.tags.clone()
                     };
@@ -1046,14 +1039,7 @@ fn trace_core_provenance(
                 .collect();
             let out_tt = TableTy {
                 cols: out_cols,
-                row_tags: TagSet::of_list(
-                    tt.row_tags
-                        .elems()
-                        .iter()
-                        .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                        .cloned()
-                        .collect(),
-                ),
+                row_tags: crate::core::syntax::cell_kept_tags(&tt.row_tags),
                 order_tags: tt.order_tags,
                 grouped_by: None,
                 summarized: false,
@@ -1102,12 +1088,28 @@ fn trace_core_provenance(
                 ..TableTy::default()
             })
         }
-        Plan::Pseudonymize { input, col, .. } => {
+        Plan::Pseudonymize {
+            input, col, clears, ..
+        } => {
             let tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
-            let had_pii = tt.find_col(col).is_some_and(|c| c.tags.contains("pii"));
-            if had_pii {
+            let clear_set = TagSet::of_list(clears.clone());
+            let cleared = tt
+                .find_col(col)
+                .map(|c| {
+                    TagSet::of_list(
+                        c.tags
+                            .elems()
+                            .iter()
+                            .filter(|t| clear_set.contains(t))
+                            .cloned()
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            if !cleared.is_empty() {
                 lines.push(format!(
-                    "CLEAR Pseudonymize({col}): cleared [pii] from column `{col}`"
+                    "CLEAR Pseudonymize({col}): cleared {} from column `{col}`",
+                    fmt_tags(&cleared)
                 ));
             }
             let out_cols = tt
@@ -1117,7 +1119,7 @@ fn trace_core_provenance(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: c.tags.remove("pii"),
+                            tags: c.tags.diff(&clear_set),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c
@@ -1219,6 +1221,57 @@ fn trace_core_provenance(
                 order_tags: tt.order_tags,
                 ..TableTy::default()
             })
+        }
+        Plan::DedupeBy { input, .. } => {
+            trace_core_provenance(input, prog, var_tags, table_vars, lines)
+        }
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => {
+            let mut tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
+            if let Ok(cols) = crate::core::check::apply_summary_derives_arc(
+                prog,
+                &crate::core::check::ArcTyEnv::empty(),
+                &tt.cols,
+                derives,
+            ) {
+                tt.cols = cols;
+            }
+            tt.cols.retain(|c| !drops.contains(&c.name));
+            Some(tt)
+        }
+        Plan::Shuffle { input, .. } => {
+            let mut tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
+            tt.order_tags = TagSet::empty();
+            Some(tt)
+        }
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+        } => {
+            let mut tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
+            tt.cols.retain(|c| !cols.contains(&c.name));
+            tt.cols.push(ColSpec {
+                name: names_to.clone(),
+                ty: ScalarTy::Text,
+                tags: TagSet::empty(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            tt.cols.push(ColSpec {
+                name: values_to.clone(),
+                ty: value_ty.clone(),
+                tags: value_tags.clone(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            Some(tt)
         }
         Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
@@ -2408,6 +2461,42 @@ fn fmt_core_plan(plan: &Plan, depth: usize, out: &mut String) {
             ..
         } => {
             let _ = writeln!(out, "PivotWider({names_from} -> {values_from})");
+            fmt_core_plan(input, depth + 1, out);
+        }
+        Plan::DedupeBy { input, keys, .. } => {
+            let _ = writeln!(out, "DedupeBy([{}])", keys.join(", "));
+            fmt_core_plan(input, depth + 1, out);
+        }
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => {
+            let ds: Vec<&str> = derives.iter().map(|(n, _, _)| n.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "SummaryPost(derives=[{}], drops=[{}])",
+                ds.join(", "),
+                drops.join(", ")
+            );
+            fmt_core_plan(input, depth + 1, out);
+        }
+        Plan::Shuffle { input, .. } => {
+            let _ = writeln!(out, "Shuffle");
+            fmt_core_plan(input, depth + 1, out);
+        }
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "PivotLonger([{}] -> ({names_to}, {values_to}))",
+                cols.join(", ")
+            );
             fmt_core_plan(input, depth + 1, out);
         }
         Plan::Crosstab {

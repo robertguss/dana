@@ -191,6 +191,7 @@ impl AggAcc {
         };
         match cop {
             AggOp::Count => Self::Count(0),
+            AggOp::CountIf => Self::CountIf(0),
             AggOp::CountDistinct => {
                 if col_kind == AggColKind::Int {
                     Self::CountDistinctInt(FastSet::default())
@@ -1951,32 +1952,35 @@ pub fn op_suppress_small_cells(
     };
 
     let floor = min_k.to_usize_saturating();
-    let out_cols: Vec<ColSpec> = tbl
-        .cols
-        .iter()
-        .map(|c| {
-            let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
-            ColSpec {
-                name: c.name.clone(),
-                ty: c.ty.clone(),
-                tags: if clear_declassified {
-                    TagSet::of_list(
-                        c.tags
-                            .elems()
-                            .iter()
-                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                            .cloned()
-                            .collect(),
-                    )
-                    .union(pc)
-                } else {
-                    c.tags.clone()
-                },
-                bucketed: c.bucketed,
-                agg_kind: AggKind::Raw,
-            }
-        })
-        .collect();
+    let out_cols: Vec<ColSpec> = if cfg.mode == VmMode::CoreV01 {
+        crate::core::syntax::suppress_small_cells_cols(pc, by_cols, &tbl.cols)
+    } else {
+        tbl.cols
+            .iter()
+            .map(|c| {
+                let clear_declassified = by_cols.contains(&c.name) || c.bucketed;
+                ColSpec {
+                    name: c.name.clone(),
+                    ty: c.ty.clone(),
+                    tags: if clear_declassified {
+                        TagSet::of_list(
+                            c.tags
+                                .elems()
+                                .iter()
+                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+                                .cloned()
+                                .collect(),
+                        )
+                        .union(pc)
+                    } else {
+                        c.tags.clone()
+                    },
+                    bucketed: c.bucketed,
+                    agg_kind: AggKind::Raw,
+                }
+            })
+            .collect()
+    };
 
     let distinct_kind = distinct_idx
         .map(|di| detect_vm_col_kind(&tbl.batches, di))

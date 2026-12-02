@@ -1164,6 +1164,7 @@ pub fn repr_bug_kind(kind: BugKind) -> &'static str {
         BugKind::DecimalOverflow => "DanaCore.BugKind.decimalOverflow",
         BugKind::DivByZero => "DanaCore.BugKind.divByZero",
         BugKind::UnwrapNone => "DanaCore.BugKind.unwrapNone",
+        BugKind::BoundsOutOfRange => "DanaCore.BugKind.boundsOutOfRange",
         BugKind::JoinCardinality => "DanaCore.BugKind.joinCardinality",
         BugKind::PromiseViolation => "DanaCore.BugKind.promiseViolation",
         BugKind::SchemaConstraint => "DanaCore.BugKind.schemaConstraint",

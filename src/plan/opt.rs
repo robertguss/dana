@@ -208,6 +208,9 @@ const fn prim_op_may_stop(op: &PrimOp) -> bool {
     matches!(
         op,
         PrimOp::UnwrapBang
+            | PrimOp::AssertCond(_)
+            | PrimOp::PromiseUnique(_)
+            | PrimOp::ListNth
             | PrimOp::AddInt
             | PrimOp::SubInt
             | PrimOp::MulInt
@@ -224,6 +227,7 @@ const fn prim_op_may_stop(op: &PrimOp) -> bool {
             | PrimOp::TableCount
             | PrimOp::StatsLinReg { .. }
             | PrimOp::StatsTTest { .. }
+            | PrimOp::Ext(_)
     )
 }
 
@@ -347,14 +351,47 @@ fn known_core_plan_cols(plan: &Plan) -> Option<Vec<Ident>> {
         }
         Plan::Filter { input, .. }
         | Plan::Distinct { input, .. }
+        | Plan::DedupeBy { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Limit { input, .. }
         | Plan::GroupBy { input, .. }
         | Plan::SuppressSmallGroups { input, .. }
         | Plan::SuppressSmallCells { input, .. }
+        | Plan::Shuffle { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::Redact { input, .. }
         | Plan::Pseudonymize { input, .. } => known_core_plan_cols(input),
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => {
+            let mut cols = known_core_plan_cols(input)?;
+            for (n, _, _) in derives {
+                if !cols.contains(n) {
+                    cols.push(n.clone());
+                }
+            }
+            cols.retain(|c| !drops.contains(c));
+            Some(cols)
+        }
+        Plan::PivotLonger {
+            input,
+            cols: melt_cols,
+            names_to,
+            values_to,
+            ..
+        } => {
+            let mut cols = known_core_plan_cols(input)?;
+            cols.retain(|c| !melt_cols.contains(c));
+            if !cols.contains(&names_to.clone()) {
+                cols.push(names_to.clone());
+            }
+            if !cols.contains(&values_to.clone()) {
+                cols.push(values_to.clone());
+            }
+            Some(cols)
+        }
         Plan::Union { left, .. } => known_core_plan_cols(left),
         Plan::Window { input, items } => {
             let mut cols = known_core_plan_cols(input)?;
@@ -771,6 +808,45 @@ fn rewrite_core_plan(plan: &Plan, prog: &Program, stats: &mut OptStats) -> Plan 
             static_cols: static_cols.clone(),
             fill: fill.clone(),
         },
+        Plan::DedupeBy {
+            input,
+            keys,
+            order_by,
+            keep,
+        } => Plan::DedupeBy {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            keys: keys.clone(),
+            order_by: order_by.clone(),
+            keep: *keep,
+        },
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => Plan::SummaryPost {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            derives: derives.clone(),
+            drops: drops.clone(),
+        },
+        Plan::Shuffle { input, seed } => Plan::Shuffle {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            seed: Box::new(optimize_core_expr(seed, prog, stats)),
+        },
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+        } => Plan::PivotLonger {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            cols: cols.clone(),
+            names_to: names_to.clone(),
+            values_to: values_to.clone(),
+            value_ty: value_ty.clone(),
+            value_tags: value_tags.clone(),
+        },
         Plan::Crosstab {
             input,
             rows_col,
@@ -793,10 +869,18 @@ fn rewrite_core_plan(plan: &Plan, prog: &Program, stats: &mut OptStats) -> Plan 
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        Plan::Pseudonymize { input, col, secret } => Plan::Pseudonymize {
+        Plan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => Plan::Pseudonymize {
             input: Box::new(rewrite_core_plan(input, prog, stats)),
             col: col.clone(),
             secret: Box::new(optimize_core_expr(secret, prog, stats)),
+            version: version.clone(),
+            clears: clears.clone(),
         },
     }
 }
@@ -1270,6 +1354,49 @@ fn prune_core_plan_derives(
             static_cols: static_cols.clone(),
             fill: fill.clone(),
         },
+        Plan::DedupeBy { input, .. } => Plan::DedupeBy {
+            input: Box::new(prune_core_plan_derives(input, None, stats)),
+            keys: match plan {
+                Plan::DedupeBy { keys, .. } => keys.clone(),
+                _ => Vec::new(),
+            },
+            order_by: match plan {
+                Plan::DedupeBy { order_by, .. } => order_by.clone(),
+                _ => Vec::new(),
+            },
+            keep: match plan {
+                Plan::DedupeBy { keep, .. } => *keep,
+                _ => crate::core::syntax::DedupeKeep::First,
+            },
+        },
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => Plan::SummaryPost {
+            input: Box::new(prune_core_plan_derives(input, None, stats)),
+            derives: derives.clone(),
+            drops: drops.clone(),
+        },
+        Plan::Shuffle { input, seed } => Plan::Shuffle {
+            input: Box::new(prune_core_plan_derives(input, needed, stats)),
+            seed: Box::new((**seed).clone()),
+        },
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+        } => Plan::PivotLonger {
+            input: Box::new(prune_core_plan_derives(input, None, stats)),
+            cols: cols.clone(),
+            names_to: names_to.clone(),
+            values_to: values_to.clone(),
+            value_ty: value_ty.clone(),
+            value_tags: value_tags.clone(),
+        },
         Plan::Crosstab {
             input,
             rows_col,
@@ -1292,10 +1419,18 @@ fn prune_core_plan_derives(
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        Plan::Pseudonymize { input, col, secret } => Plan::Pseudonymize {
+        Plan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => Plan::Pseudonymize {
             input: Box::new(prune_core_plan_derives(input, None, stats)),
             col: col.clone(),
             secret: Box::new((**secret).clone()),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other @ (Plan::SourceExpr(_) | Plan::SourceDB { .. }) => other.clone(),
     }

@@ -4867,6 +4867,10 @@ fn core_plan_has_source_db(plan: &Plan, ctx: &CoreSplitCtx<'_>, filter_db: Optio
             | Plan::Window { input, .. }
             | Plan::FillGaps { input, .. }
             | Plan::PivotWider { input, .. }
+            | Plan::PivotLonger { input, .. }
+            | Plan::DedupeBy { input, .. }
+            | Plan::SummaryPost { input, .. }
+            | Plan::Shuffle { input, .. }
             | Plan::Crosstab { input, .. }
             | Plan::Redact { input, .. }
             | Plan::Pseudonymize { input, .. } => stack.push(input),
@@ -5059,6 +5063,14 @@ fn core_plan_cols_and_uqs_hint(
         Plan::Redact { input, col, .. } | Plan::Pseudonymize { input, col, .. } => {
             let (cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
             uqs.retain(|uk| !uk.contains(col));
+            Some((cols, uqs))
+        }
+        Plan::Shuffle { input, .. } => core_plan_cols_and_uqs_hint(input, ctx),
+        Plan::DedupeBy { input, keys, .. } => {
+            let (cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
+            if !keys.is_empty() {
+                uqs.push(keys.clone());
+            }
             Some((cols, uqs))
         }
         Plan::Summarize { input, aggs, .. } => {
@@ -5328,6 +5340,41 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             values_col: values_col.clone(),
             fill: fill.clone(),
         },
+        Plan::DedupeBy {
+            keys,
+            order_by,
+            keep,
+            ..
+        } => Plan::DedupeBy {
+            input: Box::new(new_input),
+            keys: keys.clone(),
+            order_by: order_by.clone(),
+            keep: *keep,
+        },
+        Plan::SummaryPost { derives, drops, .. } => Plan::SummaryPost {
+            input: Box::new(new_input),
+            derives: derives.clone(),
+            drops: drops.clone(),
+        },
+        Plan::Shuffle { seed, .. } => Plan::Shuffle {
+            input: Box::new(new_input),
+            seed: seed.clone(),
+        },
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => Plan::PivotLonger {
+            input: Box::new(new_input),
+            cols: cols.clone(),
+            names_to: names_to.clone(),
+            values_to: values_to.clone(),
+            value_ty: value_ty.clone(),
+            value_tags: value_tags.clone(),
+        },
         Plan::Redact {
             col, replacement, ..
         } => Plan::Redact {
@@ -5335,10 +5382,18 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        Plan::Pseudonymize { col, secret, .. } => Plan::Pseudonymize {
+        Plan::Pseudonymize {
+            col,
+            secret,
+            version,
+            clears,
+            ..
+        } => Plan::Pseudonymize {
             input: Box::new(new_input),
             col: col.clone(),
             secret: secret.clone(),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other => other.clone(),
     }
@@ -6023,6 +6078,38 @@ fn split_core_node(
             false,
             "crosstab operator requires local VM",
         ),
+        Plan::DedupeBy { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "dedupe_by operator requires local VM",
+        ),
+        Plan::SummaryPost { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "summary post-derives require local VM",
+        ),
+        Plan::Shuffle { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "shuffle operator requires local VM",
+        ),
+        Plan::PivotLonger { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "pivot_longer operator requires local VM",
+        ),
         Plan::Pseudonymize { input, .. } => split_core_local_barrier(
             plan,
             input,
@@ -6224,6 +6311,10 @@ fn core_unary_child(plan: &Plan) -> Option<&Plan> {
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::PivotLonger { input, .. }
+        | Plan::DedupeBy { input, .. }
+        | Plan::SummaryPost { input, .. }
+        | Plan::Shuffle { input, .. }
         | Plan::Crosstab { input, .. }
         | Plan::Redact { input, .. }
         | Plan::Pseudonymize { input, .. } => Some(input),

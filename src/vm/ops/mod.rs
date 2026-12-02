@@ -958,12 +958,15 @@ pub fn op_pseudonymize(
             if i == c_idx {
                 ColSpec {
                     ty: ScalarTy::Text,
-                    tags: if mode == VmMode::CoreV01 {
-                        c.tags.remove("pii").union(pc)
-                    } else {
-                        clears
+                    tags: {
+                        let base = clears
                             .iter()
-                            .fold(c.tags.clone(), |tags, tag| tags.remove(tag))
+                            .fold(c.tags.clone(), |tags, tag| tags.remove(tag));
+                        if mode == VmMode::CoreV01 {
+                            base.union(pc)
+                        } else {
+                            base
+                        }
                     },
                     bucketed: false,
                     agg_kind: if mode == VmMode::CoreV01 {
