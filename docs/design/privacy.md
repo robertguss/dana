@@ -88,11 +88,11 @@ The effective sensitivity of emitting a column `c` from table `T` is always
   value derived from a tagged column keeps its tags: a count, an emptiness test or a lookup
   over rows filtered on a tagged column is tagged, and branching on it elevates `pc`.
 
-The Core IR v0.1 verifier is stricter at this one point: its `Case` rule elevates `pc` by the
-payload's tags as well, so it rejects a program that reads a tagged schema through `try` or
-`case` and then writes untagged output. The compiler runs such a program as `surface-checked`
-and says why. [core-ir.md](core-ir.md) (section 4) states both rules, the exact condition, and
-the Core IR v0.2 follow-up.
+Core IR v1.0 (`core-v1.0-lean-verified`) shares this exact `Case` rule—elevating `pc` by `tags(cond)`
+while keeping payload tags on bound variables—so every valid surface Dana program lowers totally
+into Lean-verified Core IR v1.0 and passes both `dana::core::check_program` and Lean
+`danacore check` without falling back to an unverified surface tier. See [core-ir.md](core-ir.md)
+(section 4) for the Lean theorem statement and invariants.
 
 ### Relational Pipeline Propagation Rules
 
@@ -364,8 +364,7 @@ Being honest about boundaries matters as much as the proof itself:
   therefore depend on a tagged cell: with `email: Text [pii] where . != "alice@x.com"`, a
   program may print whether `bad_rows` is empty. This is accepted. A constraint is a predicate
   the schema's author chooses, and the same author writes the tag. Database reads do not apply
-  constraints. The Core IR v0.1 `Case` rule would cover this flow, because it taints the code
-  after the branch with the payload's tags; the surface rule does not.
+  constraints. Core IR v1.0 shares this same surface `Case` / `try` trust boundary.
 - **Database schema & tag fidelity (`progRespectsDB`)**: stored database tables read via
   `SourceDB` are trusted to match their declared `SourceDB` / `schema.lock` column types and
   sensitivity tags (verified offline against `schema.lock` and at runtime by the DB driver).

@@ -107,7 +107,7 @@ fn check_explain_and_run_report_the_tier_and_the_first_construct_outside_core() 
     let verified = tier_stdout(&dir, &["check", "--json", "verified.dana"])?;
     assert_eq!(
         tier_json_field(&verified, "formal_tier").as_deref(),
-        Some("core-v0.1-lean-verified"),
+        Some("core-v1.0-lean-verified"),
         "{verified}"
     );
     assert!(
@@ -116,7 +116,7 @@ fn check_explain_and_run_report_the_tier_and_the_first_construct_outside_core() 
     );
     assert!(
         verified.starts_with(
-            "[{\"code\":\"tier\",\"severity\":\"info\",\"message\":\"core-v0.1-lean-verified\",\"file\":\"verified.dana\","
+            "[{\"code\":\"tier\",\"severity\":\"info\",\"message\":\"core-v1.0-lean-verified\",\"file\":\"verified.dana\","
         ),
         "{verified}"
     );
@@ -124,29 +124,24 @@ fn check_explain_and_run_report_the_tier_and_the_first_construct_outside_core() 
     let interp = tier_stdout(&dir, &["check", "--json", "interp.dana"])?;
     assert_eq!(
         tier_json_field(&interp, "formal_tier").as_deref(),
-        Some("surface-checked"),
+        Some("core-v1.0-lean-verified"),
         "{interp}"
     );
-    assert!(
-        tier_json_field(&interp, "outside_core_reason")
-            .is_some_and(|r| r.contains("interpolation")),
-        "{interp}"
-    );
+    assert!(interp.contains("\"outside_core_reason\":null"), "{interp}");
 
     assert_eq!(
         tier_stdout(&dir, &["check", "verified.dana", "interp.dana"])?,
-        "verified.dana: core-v0.1-lean-verified\n\
-         interp.dana: surface-checked (outside Core IR v0.1: string interpolation of a non-`Text` value)\n"
+        "verified.dana: core-v1.0-lean-verified\n\
+         interp.dana: core-v1.0-lean-verified\n"
     );
     assert!(
-        tier_stdout(&dir, &["explain", "interp.dana"])?.starts_with(
-            "verification tier: surface-checked (outside Core IR v0.1: string interpolation of a non-`Text` value)\n"
-        )
+        tier_stdout(&dir, &["explain", "interp.dana"])?
+            .starts_with("verification tier: core-v1.0-lean-verified\n")
     );
     let run = tier_stdout(&dir, &["run", "--json", "verified.dana"])?;
     assert_eq!(
         tier_json_field(&run, "formal_tier").as_deref(),
-        Some("core-v0.1-lean-verified"),
+        Some("core-v1.0-lean-verified"),
         "{run}"
     );
     Ok(())
@@ -167,15 +162,14 @@ fn every_example_reports_a_tier_and_surface_checked_ones_say_why() -> TestResult
             let has_reason =
                 tier_json_field(&json, "outside_core_reason").is_some_and(|r| !r.is_empty());
             assert!(
-                (tier == "surface-checked" && has_reason)
-                    || (tier == "core-v0.1-lean-verified" && !has_reason),
+                tier == "core-v1.0-lean-verified" && !has_reason,
                 "{}: {json}",
                 path.display()
             );
             seen += 1;
         }
     }
-    assert!(seen > 0, "no example was checked");
+    assert_eq!(seen, 13, "expected 13 corpus examples");
     Ok(())
 }
 
@@ -646,11 +640,9 @@ fn tagged_read_through_try_or_case_runs_surface_checked_on_both_engines() -> Tes
         let json = tier_stdout(&dir, &["check", "--json", file])?;
         let tier = tier_json_field(&json, "formal_tier");
         let reason = tier_json_field(&json, "outside_core_reason");
-        assert!(
-            matches!(
-                tier.as_deref(),
-                Some("core-v0.1-lean-verified" | "core-v1.0-lean-verified")
-            ),
+        assert_eq!(
+            tier.as_deref(),
+            Some("core-v1.0-lean-verified"),
             "{file}: {json}"
         );
         assert_eq!(reason, None, "{file}: {json}");

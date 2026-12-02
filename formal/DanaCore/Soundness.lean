@@ -24,7 +24,7 @@ def TableSchemaWf (prog : Program) (tt : TableTy) : Bool :=
   distinctIdents (tt.cols.map ColSpec.name) &&
   tt.cols.all (fun c =>
     validScalarTy prog c.ty &&
-    (if c.bucketed then decide (c.ty = .text) else true) &&
+    (if c.bucketed then validBucketedTy c.ty else true) &&
     decide (decide (c.aggKind = .groupKey) = gks.contains c.name)) &&
   match tt.groupedBy with
   | none => true
@@ -277,7 +277,7 @@ theorem distinctIdents_filter (p : ColSpec → Bool) :
 
 theorem resetRawTableSchemaWf {prog : Program} {cols : List ColSpec}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (rt ot : TagSet) :
     TableSchemaWf prog {
       cols := cols.map (fun c => { c with aggKind := .raw })
@@ -298,7 +298,7 @@ theorem resetRawTableSchemaWf {prog : Program} {cols : List ColSpec}
 theorem tableSchemaWf_cols_props {prog : Program} {tt : TableTy}
     (h : TableSchemaWf prog tt = true) :
     distinctIdents (tt.cols.map ColSpec.name) = true ∧
-    ∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) := by
+    ∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) := by
   simp only [TableSchemaWf, Bool.and_eq_true, List.all_eq_true] at h
   refine ⟨h.1.1, fun c hc => ?_⟩
   have h1 := h.1.2 c hc
@@ -518,7 +518,7 @@ theorem checkExtHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool
   | readJsonl _ | openSqlite | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _
   | writeCsv | writeJsonl | writeReportMarkdown | writeChartSvg
   | writeTableUpsert _ _ | rawSqlQuery _ _ _
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -2152,8 +2152,10 @@ private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : Ex
     PrimResultWf prog retLTy.ty (evalExtPrimOpText1 op argVals) := by
   unfold checkExtPrimOpText1 at hchk
   split at hchk <;> try contradiction
-  · split at hchk <;> try contradiction
-    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.text _)
+  · split at hchk
+    · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.text _)
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.text _)
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.text _)
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.text _)
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
@@ -2560,6 +2562,9 @@ private theorem evalExtPrimOpReportMisc_sound {prog : Program} {pc : TagSet} {op
   · -- tableEq
     split at hchk <;> try contradiction
     injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.bool _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
   · -- formatCsv
     injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
   · -- jsonEncode
@@ -3032,6 +3037,12 @@ private theorem evalExtHostOpWritePrivate_sound {prog : Program} {pc : TagSet}
     cases h with
     | real => exact .stopped _ hw
     | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1 with | capWriteFiles _ _ _ => cases h2 with | text _ => cases h3 with | tuple _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw; exact .stopped _ hw
 
 private theorem evalExtHostOpFakeIO_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
@@ -3305,6 +3316,13 @@ private theorem evalExtHostOpNetJson_sound {prog : Program} {pc : TagSet}
     OutcomeWf prog [] retLTy.ty (evalExtHostOpNetJson prog op argVals w) := by
   unfold checkExtHostOpNetJson at hchk
   split at hchk <;> try contradiction
+  · -- httpsGetJsonEx
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
   · -- httpsPostJson
     simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
@@ -3435,7 +3453,7 @@ theorem evalExtHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact evalExtHostOpFilesDb_sound hchk hargs hw
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -4408,12 +4426,12 @@ theorem distinctIdents_replace_or_append (newCol : ColSpec) :
         · simp at hr; exact hcne hr
 
 theorem colProps_replace_or_append {prog : Program} {cols : List ColSpec} {newCol : ColSpec}
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
-    (hnew : validScalarTy prog newCol.ty = true ∧ (newCol.bucketed = true → newCol.ty = .text)) :
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
+    (hnew : validScalarTy prog newCol.ty = true ∧ (newCol.bucketed = true → validBucketedTy newCol.ty = true)) :
     ∀ c ∈ (if (cols.find? (fun x => x.name == newCol.name)).isSome then
         cols.map (fun x => if x.name == newCol.name then newCol else x)
       else cols ++ [newCol]),
-      validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) := by
+      validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) := by
   intro c hc
   split at hc
   · rw [List.mem_map] at hc
@@ -4440,10 +4458,10 @@ theorem lookupColIdx?_none_iff_find?_none (cols : List ColSpec) (name : Ident) :
 theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : List ColSpec}
     {item : DeriveItem}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (happly : applyDeriveItem prog tEnv cols item = .ok nextCols) :
     distinctIdents (nextCols.map ColSpec.name) = true ∧
-    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text)) := by
+    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true)) := by
   cases item with
   | colExpr name re =>
     unfold applyDeriveItem at happly; simp only [bind, Except.bind] at happly
@@ -4454,7 +4472,8 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
       simp only [hre] at happly
       have hsv : validScalarTy prog sTy = true :=
         checkRowExpr_validScalarTy (fun c hc => (hcols c hc).1) hre
-      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+      let bkt := isRowExprCoarsened re && validBucketedTy sTy
+      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := bkt, aggKind := .raw }
       have heq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c)
         else cols ++ [nc]) := by
@@ -4463,7 +4482,10 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
           (simp only [hex, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at happly ⊢; exact happly.symm)
       rw [heq]
       exact ⟨distinctIdents_replace_or_append nc cols huniq,
-        colProps_replace_or_append hcols ⟨hsv, fun hb => by simp [nc] at hb⟩⟩
+        colProps_replace_or_append hcols ⟨hsv, fun hb => by
+          dsimp only [nc, bkt] at hb
+          cases hbt : validBucketedTy sTy <;> simp [hbt] at hb
+          rfl⟩⟩
   | bucketCol name src cuts labels =>
     unfold applyDeriveItem at happly
     cases hs : cols.find? (fun c => c.name == src) with
@@ -4482,7 +4504,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
             (simp only [hex, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at happly ⊢; exact happly.symm)
         rw [heq]
         exact ⟨distinctIdents_replace_or_append nc cols huniq,
-          colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+          colProps_replace_or_append hcols ⟨rfl, fun _ => by change validBucketedTy .text = true; decide⟩⟩
   | coarsenCol name src allow other =>
     unfold applyDeriveItem at happly
     cases hs : cols.find? (fun c => c.name == src) with
@@ -4504,7 +4526,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
             exact h.symm
         rw [heq]
         exact ⟨distinctIdents_replace_or_append nc cols huniq,
-          colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+          colProps_replace_or_append hcols ⟨rfl, fun _ => by change validBucketedTy .text = true; decide⟩⟩
       · simp_all
 
 def deriveItemName : DeriveItem → Ident
@@ -4574,7 +4596,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
       | ok pair =>
         rcases pair with ⟨sTy, rTags⟩
         simp only [hre] at happly
-        refine ⟨{ name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }, rfl, ?_, ?_⟩
+        refine ⟨{ name := name, ty := sTy, tags := rTags, bucketed := isRowExprCoarsened re && validBucketedTy sTy, aggKind := .raw }, rfl, ?_, ?_⟩
         · dsimp only [itemName, deriveItemName]
           split at happly <;> simp_all
         · exact hreSound r re sTy rTags hrCells hre
@@ -4653,7 +4675,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
 
 theorem rawTableSchemaWf_of_props {prog : Program} {cols : List ColSpec} (rt ot : TagSet)
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) :
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) :
     TableSchemaWf prog {
       cols := cols, rowTags := rt, orderTags := ot,
       groupedBy := none, summarized := false, distinctBy := none
@@ -4738,7 +4760,7 @@ theorem evalDeriveItems_sound {prog : Program} {tEnv : TyEnv}
       PrimResultWf prog sTy.toTy (evalRE cols r re)) :
     ∀ (items : List DeriveItem) (curTV : TableVal) (outCols : List ColSpec) (rt ot : TagSet),
       distinctIdents (curTV.cols.map ColSpec.name) = true →
-      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV.rows curTV.cols false false →
       applyDeriveItems prog tEnv curTV.cols items = .ok outCols →
       OutcomeWf prog [] (.table {
@@ -4780,7 +4802,7 @@ theorem evalFilterRows_sound {prog : Program} {tEnv : TyEnv}
     {inCols : List ColSpec} {pred : RowExpr} {pTags : TagSet} (rt ot : TagSet)
     (w : World) (hw : WorldWf prog w)
     (huniq : distinctIdents (inCols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ inCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ inCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (hpred : checkRowExpr prog tEnv inCols pred = .ok (.bool, pTags))
     (hreSound : ∀ r, CellsWf prog r.cells inCols → PrimResultWf prog .bool (evalRE inCols r pred)) :
     ∀ (rs : List TableRow),
@@ -5117,7 +5139,7 @@ theorem applySummaryDeriveStep_props {prog : Program} {env : TyEnv} {gks : List 
     {cols : List ColSpec} {name : Ident} {re : RowExpr} {kind : AggKind} {sTy : ScalarTy} {rTags : TagSet}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
     (hgksFind : ∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
       (decide (c.aggKind = .groupKey) ↔ gks.contains c.name))
     (hnotGk : (decide (kind = .groupKey) ||
       (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome) = false)
@@ -5127,7 +5149,7 @@ theorem applySummaryDeriveStep_props {prog : Program} {env : TyEnv} {gks : List 
       cols.map (fun c => if c.name == name then newCol else c) else cols ++ [newCol]
     distinctIdents (cols1.map ColSpec.name) = true ∧
     (∀ k ∈ gks, (cols1.find? (fun c => c.name == k)).isSome = true) ∧
-    (∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+    (∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
       (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) := by
   intro newCol cols1
   simp only [Bool.or_eq_false_iff] at hnotGk
@@ -5174,7 +5196,7 @@ theorem applySummaryDeriveStep_props {prog : Program} {env : TyEnv} {gks : List 
       · exact List.mem_append.mpr (Or.inl horigIn)
     have hfind1 := list_find?_of_mem_name ColSpec.name huniq1 horigIn1
     rw [horigName] at hfind1; simp [hfind1]
-  have hcols1 : ∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+  have hcols1 : ∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
       (decide (c.aggKind = .groupKey) ↔ gks.contains c.name) := by
     intro c hc
     have hcOr : c = newCol ∨ c ∈ cols := by
@@ -5454,12 +5476,12 @@ theorem applySummaryDerives_props {prog : Program} {env : TyEnv} {gks : List Ide
     ∀ {cols nextCols : List ColSpec} {derives : List (Ident × RowExpr × AggKind)},
       distinctIdents (cols.map ColSpec.name) = true →
       (∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true) →
-      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
         (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) →
       applySummaryDerives prog env cols derives = .ok nextCols →
       distinctIdents (nextCols.map ColSpec.name) = true ∧
       (∀ k ∈ gks, (nextCols.find? (fun c => c.name == k)).isSome = true) ∧
-      (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+      (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
         (decide (c.aggKind = .groupKey) ↔ gks.contains c.name))
   | cols, _, [], huniq, hgksFind, hcols, happly => by
     injection happly with h; subst h; exact ⟨huniq, hgksFind, hcols⟩
@@ -5570,7 +5592,7 @@ theorem evalSummaryPost_sound {prog : Program} {tEnv : TyEnv} {gks : List Ident}
       {cols outCols0 : List ColSpec} {rows : List TableRow} {dkB : Bool},
       distinctIdents (cols.map ColSpec.name) = true →
       (∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true) →
-      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
         (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) →
       RowsWf prog rows cols true dkB →
       applySummaryDerives prog tEnv cols derives = .ok outCols0 →
@@ -6227,11 +6249,11 @@ theorem buildJoinedColsCore_props {prog : Program} {lUpdated rPrepared joinedCol
     {suffixes : Suffixes}
     (hlUniq : distinctIdents (lUpdated.map ColSpec.name) = true)
     (hrUniq : distinctIdents (rPrepared.map ColSpec.name) = true)
-    (hlCProps : ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
-    (hrCProps : ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hlCProps : ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
+    (hrCProps : ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hb : buildJoinedColsCore lUpdated rPrepared suffixes = .ok joinedCols) :
     distinctIdents (joinedCols.map ColSpec.name) = true ∧
-    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     joinedCols.map ColSpec.ty = lUpdated.map ColSpec.ty ++ rPrepared.map ColSpec.ty := by
   unfold buildJoinedColsCore at hb
   dsimp only at hb
@@ -6277,11 +6299,11 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
     {on : JoinOn} {suffixes : Suffixes}
     (hlUniq : distinctIdents (lCols.map ColSpec.name) = true)
     (hrUniq : distinctIdents (rCols.map ColSpec.name) = true)
-    (hlProps : ∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
-    (hrProps : ∀ c ∈ rCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hlProps : ∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
+    (hrProps : ∀ c ∈ rCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (hb : buildJoinedCols kind lCols rCols on suffixes = .ok joinedCols) :
     distinctIdents (joinedCols.map ColSpec.name) = true ∧
-    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     (match kind with
      | .semi | .anti => joinedCols.map ColSpec.ty = lCols.map ColSpec.ty
      | _ =>
@@ -6300,7 +6322,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
         else { lc with aggKind := .raw })
       lUpdated.map ColSpec.name = lCols.map ColSpec.name ∧
       lUpdated.map ColSpec.ty = lCols.map ColSpec.ty ∧
-      ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+      ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
     intro sks
     have hnt : ∀ (cs : List ColSpec),
         (cs.map (fun lc =>
@@ -6338,7 +6360,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
           aggKind := .raw })
       distinctIdents (rPrepared.map ColSpec.name) = true ∧
       rPrepared.map ColSpec.ty = rFiltered.map (fun rc => if isLO then ensureOptionScalar rc.ty else rc.ty) ∧
-      ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+      ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
     intro sks isLO rFiltered rPrepared
     have hnames : rPrepared.map ColSpec.name = rFiltered.map ColSpec.name := by
       dsimp only [rPrepared]; induction rFiltered <;> simp [*]
@@ -6504,12 +6526,12 @@ theorem joinTableRows_sound {prog : Program} (kind : JoinKind)
 theorem mergeUnionCols_props {prog : Program} :
     ∀ {lCols rCols outCols : List ColSpec},
       distinctIdents (lCols.map ColSpec.name) = true →
-      (∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text)) →
+      (∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true)) →
       mergeUnionCols lCols rCols = some outCols →
       outCols.map ColSpec.name = lCols.map ColSpec.name ∧
       outCols.map ColSpec.ty = lCols.map ColSpec.ty ∧
       distinctIdents (outCols.map ColSpec.name) = true ∧
-      (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+      (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
       rCols.map ColSpec.ty = outCols.map ColSpec.ty
   | [], [], _, _, _, hm => by
     unfold mergeUnionCols at hm; injection hm with h'; subst h'
@@ -6643,15 +6665,15 @@ theorem windowFnSpec?_ot_congr {prog : Program} {cols : List ColSpec} {ot1 : Tag
 theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
     {ot1 : TagSet} (ot2 : TagSet) {item : WindowItem}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (happly1 : applyWindowItem cols ot1 item = .ok next1) :
     ∃ next2,
       applyWindowItem cols ot2 item = .ok next2 ∧
       next2.map ColSpec.name = next1.map ColSpec.name ∧
       next2.map ColSpec.ty = next1.map ColSpec.ty ∧
       distinctIdents (next1.map ColSpec.name) = true ∧
-      (∀ c ∈ next1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
-      (∀ c ∈ next2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) := by
+      (∀ c ∈ next1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
+      (∀ c ∈ next2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) := by
   rw [applyWindowItem_eq] at happly1 ⊢
   split at happly1
   · contradiction
@@ -6667,7 +6689,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
       let nc1 : ColSpec := { name := item.name, ty := wTy, tags := ts1, bucketed := false, aggKind := .raw }
       let nc2 : ColSpec := { name := item.name, ty := wTy, tags := ts2, bucketed := false, aggKind := .raw }
       have hncProps1 : ∀ c ∈ (if (cols.find? (fun c => c.name == item.name)).isSome then cols.map (fun c => if c.name == item.name then nc1 else c) else cols ++ [nc1]),
-          validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+          validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
         intro c hc; split at hc
         · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
           split; exact ⟨hwVal, fun h => by simp at h, rfl⟩; exact hcols o ho
@@ -6675,7 +6697,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
           · exact hcols c hl
           · simp at hr; subst hr; exact ⟨hwVal, fun h => by simp at h, rfl⟩
       have hncProps2 : ∀ c ∈ (if (cols.find? (fun c => c.name == item.name)).isSome then cols.map (fun c => if c.name == item.name then nc2 else c) else cols ++ [nc2]),
-          validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+          validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
         intro c hc; split at hc
         · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
           split; exact ⟨hwVal, fun h => by simp at h, rfl⟩; exact hcols o ho
@@ -6707,7 +6729,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
 theorem evalWindowOnTable_sound {prog : Program} {tv : TableVal} {item : WindowItem}
     {nextCols : List ColSpec}
     (huniq : distinctIdents (tv.cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ tv.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcols : ∀ c ∈ tv.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hrows : RowsWf prog tv.rows tv.cols false false)
     (happly : applyWindowItem tv.cols TagSet.empty item = .ok nextCols) :
     ∃ nextTV, evalWindowOnTable tv item nextCols = some nextTV ∧
@@ -6992,12 +7014,12 @@ theorem windowFnSpec?_cols_congr {c1 c2 : List ColSpec} {ot : TagSet} {w : Windo
 theorem evalWindowItems_sound {prog : Program} {ot : TagSet} :
     ∀ (items : List WindowItem) (curTV : TableVal) (outCols : List ColSpec),
       distinctIdents (curTV.cols.map ColSpec.name) = true →
-      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV.rows curTV.cols false false →
       applyWindowItems ot curTV.cols items = .ok outCols →
       ∃ winTV, evalWindowItems curTV items = some winTV ∧
         RowsWf prog winTV.rows outCols false false ∧
-        (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+        (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
   | [], curTV, outCols, _, hcols, hrows, happly => by
     unfold applyWindowItems at happly; injection happly with h'; subst h'
     exact ⟨curTV, rfl, hrows, hcols⟩
@@ -7014,11 +7036,11 @@ theorem evalWindowItems_sound {prog : Program} {ot : TagSet} :
           c2.map ColSpec.name = c1.map ColSpec.name →
           c2.map ColSpec.ty = c1.map ColSpec.ty →
           distinctIdents (c1.map ColSpec.name) = true →
-          (∀ c ∈ c1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
-          (∀ c ∈ c2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+          (∀ c ∈ c1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
+          (∀ c ∈ c2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
           applyWindowItems ot c1 rem = .ok oc1 →
           ∃ oc2, applyWindowItems ot c2 rem = .ok oc2 ∧ oc2.map ColSpec.ty = oc1.map ColSpec.ty ∧
-            (∀ c ∈ oc1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) := by
+            (∀ c ∈ oc1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) := by
         intro rem
         induction rem with
         | nil =>
@@ -8555,7 +8577,7 @@ theorem eval_fuel_sound (prog : Program) :
                     induction tt.cols <;> simp [*]
                   rw [hn]; exact httUniq
                 have hinitProps : ∀ c ∈ tv.cols.map (fun c => { c with aggKind := .raw }),
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   rw [hcolsEq]; intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                   exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
                 have hinitRows : RowsWf prog (tv.rows.map (fun r => { r with groupMeta := none }))
@@ -9240,7 +9262,7 @@ theorem eval_fuel_sound (prog : Program) :
                 have httWf : TableSchemaWf prog tt = true := by simpa [PlanTy.toLTy] using hschema
                 have httInvs : distinctIdents (tt.cols.map ColSpec.name) = true ∧
                     (∀ k ∈ tt.groupedBy.getD [], (tt.cols.find? (fun c => c.name == k)).isSome = true) ∧
-                    (∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧
+                    (∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
                       (decide (c.aggKind = .groupKey) ↔ (tt.groupedBy.getD []).contains c.name)) ∧
                     distinctIdents (tt.groupedBy.getD []) = true := by
                   rcases tableSchemaWf_cols_props httWf with ⟨huniq, hcp⟩
@@ -9413,7 +9435,7 @@ theorem eval_fuel_sound (prog : Program) :
                   cases mode <;> cases c.aggKind <;> try simp
                   all_goals (cases c.bucketed <;> simp)
               have hsupProps : ∀ c ∈ tt.cols.map (supF mode),
-                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                 intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                 rcases httProps o ho with ⟨hv, hb⟩
                 dsimp only [supF]
@@ -9507,7 +9529,7 @@ theorem eval_fuel_sound (prog : Program) :
             | nil => rfl
             | cons c cs ih => simp [suppressSmallCellsCols, suppressSmallCellsCol]
           have houtProps : ∀ c ∈ suppressSmallCellsCols pc byCols tt.cols,
-              validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+              validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
             intro c hc; rw [suppressSmallCellsCols, List.mem_map] at hc
             rcases hc with ⟨o, ho, rfl⟩
             rcases httProps o ho with ⟨hv, hb⟩
@@ -9566,7 +9588,7 @@ theorem eval_fuel_sound (prog : Program) :
                     induction tt.cols <;> simp [*]
                   rw [hn]; exact httUniq
                 have hinitProps : ∀ c ∈ tv.cols.map (fun c => { c with aggKind := .raw }),
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   rw [hcolsEq]; intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                   exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
                 have hinitRows : RowsWf prog (tv.rows.map (fun r => { r with groupMeta := none }))
@@ -9623,7 +9645,7 @@ theorem eval_fuel_sound (prog : Program) :
                   | nil => rfl
                   | cons c cs ih => simp only [List.map_cons, ih, fgF]; split <;> simp
                 have hfgProps : ∀ c ∈ tt.cols.map fgF,
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                   dsimp only [fgF]; split <;> exact ⟨(httProps o ho).1, fun h => by simp at h, rfl⟩
                 apply OutcomeWf.ok _ hw1
@@ -9705,7 +9727,7 @@ theorem eval_fuel_sound (prog : Program) :
                     hfillTy ▸ checkLiteral_sound hfill
                   have houtProps : ∀ c ∈ ((tt.cols.filter (fun c => c.name != namesFrom && c.name != valuesFrom)).map (fun c => { c with aggKind := .raw }) ++
                       staticCols.map (fun sc => { name := sc, ty := vCol.ty, tags := ((nCol.tags.union vCol.tags).union ((tt.rowTags.union nCol.tags).union (TagSet.unionList (((tt.cols.filter (fun c => c.name != namesFrom && c.name != valuesFrom)).map (fun c => { c with aggKind := .raw })).map ColSpec.tags)))).union tt.orderTags, bucketed := false, aggKind := .raw })),
-                      validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                      validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                     intro c hc; rw [List.mem_append] at hc
                     rcases hc with hl | hr
                     · rw [List.mem_map] at hl; rcases hl with ⟨o, hoF, rfl⟩
@@ -9791,7 +9813,7 @@ theorem eval_fuel_sound (prog : Program) :
               have houtProps : ∀ c ∈ ((tt.cols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
                   { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
                   { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]),
-                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                 intro c hc; rw [List.mem_append] at hc
                 rcases hc with hl | hr
                 · rw [List.mem_map] at hl; rcases hl with ⟨o, hoF, rfl⟩
@@ -9875,7 +9897,7 @@ theorem eval_fuel_sound (prog : Program) :
                   | nil => rfl
                   | cons c cs ih => simp only [List.map_cons, ih, redF]; split <;> simp
                 have hredProps : ∀ c ∈ tt.cols.map redF,
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   intro c hc0; rw [List.mem_map] at hc0; rcases hc0 with ⟨o, ho, rfl⟩
                   dsimp only [redF]; split
                   · exact ⟨rfl, fun h => by simp at h, rfl⟩
@@ -9983,7 +10005,7 @@ theorem eval_fuel_sound (prog : Program) :
                       | nil => rfl
                       | cons c cs ih => simp only [List.map_cons, ih, psF]; split <;> simp
                     have hpsProps : ∀ c ∈ tt.cols.map psF,
-                        validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                        validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                       intro c hc0; rw [List.mem_map] at hc0; rcases hc0 with ⟨o, ho, rfl⟩
                       dsimp only [psF]; split
                       · exact ⟨rfl, fun h => by simp at h, rfl⟩

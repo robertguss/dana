@@ -1292,6 +1292,7 @@ inductive ExtHostOp where
   | fakeHttps (host : String) (allows : TagSet)
   | fakeHttpsRequests
   | fakeHttpsBodies
+  | httpsGetJsonEx
   | httpsPostJson
   | httpsPutJson
   | fakeLocalHttp (target : LocalHttpTarget) (allows : TagSet)

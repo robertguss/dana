@@ -1826,6 +1826,7 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
         ]),
         ExtHostOp::FakeHttpsRequests => atom("fake-https-requests"),
         ExtHostOp::FakeHttpsBodies => atom("fake-https-bodies"),
+        ExtHostOp::HttpsGetJsonEx => atom("https-get-json-ex"),
         ExtHostOp::HttpsPostJson => atom("https-post-json"),
         ExtHostOp::HttpsPutJson => atom("https-put-json"),
         ExtHostOp::FakeLocalHttp { target, allows } => SExp::List(vec![
@@ -1899,6 +1900,7 @@ fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
             "write-chart-svg" => Ok(ExtHostOp::WriteChartSvg),
             "fake-https-requests" => Ok(ExtHostOp::FakeHttpsRequests),
             "fake-https-bodies" => Ok(ExtHostOp::FakeHttpsBodies),
+            "https-get-json-ex" => Ok(ExtHostOp::HttpsGetJsonEx),
             "https-post-json" => Ok(ExtHostOp::HttpsPostJson),
             "https-put-json" => Ok(ExtHostOp::HttpsPutJson),
             "fake-local-http-requests" => Ok(ExtHostOp::FakeLocalHttpRequests),

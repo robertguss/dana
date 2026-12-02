@@ -1524,8 +1524,10 @@ private theorem checkExtPrimOpText1_sinksAllowed {prog : Program} {L pc : TagSet
     ltySinksAllowed L lty = true := by
   unfold checkExtPrimOpText1 at hchk
   split at hchk
-  · split at hchk <;> try contradiction
-    injection hchk with h; subst h; rfl
+  · split at hchk
+    · injection hchk with h; subst h; rfl
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rfl
   all_goals first | contradiction | (injection hchk with h; subst h; rfl)
 
 private theorem checkExtPrimOpTimeColl_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
@@ -1787,7 +1789,7 @@ private theorem checkExtHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {in
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact checkExtHostOpFilesDb_sinksAllowed hchk
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -3397,7 +3399,7 @@ private theorem evalExtHostOp_valSafe {prog : Program} {L : TagSet} {op : ExtHos
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact evalExtHostOpFilesDb_valSafe
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -3549,7 +3551,7 @@ private theorem evalExtHostOp_confined {prog : Program} {L pc : TagSet} {inSpec 
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact evalExtHostOpFilesDb_confined hargSinks hchk hpcF
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -4175,7 +4177,7 @@ private theorem evalExtHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : Ex
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact evalExtHostOpFilesDb_noSpecCalls
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -7025,8 +7027,10 @@ private theorem checkExtPrimOpText1_pc_subset_tags {prog : Program} {pc : TagSet
     pc.subset lty.tags = true := by
   unfold checkExtPrimOpText1 at hchk
   split at hchk
-  · split at hchk <;> try contradiction
-    injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht]
+  · split at hchk
+    · injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht]
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht]
   all_goals first | contradiction | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
 
 @[simp] theorem LTy.tags_addTags (extra : TagSet) (l : LTy) :
@@ -7232,7 +7236,7 @@ private theorem checkExtHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {in
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact checkExtHostOpFilesDb_pc_subset_tags hchk
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -9015,16 +9019,27 @@ private theorem evalExtPrimOpText1_ni {prog : Program} {L pc : TagSet} {op : Ext
   unfold checkExtPrimOpText1 at hchk
   split at hchk
   · -- valToText
-    split at hchk <;> try contradiction
-    case isTrue hnoncap =>
+    split at hchk
+    · rename_i sname heq
       injection hchk with hret; subst hret
-      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
-      simp only [Bool.not_eq_true'] at hnoncap
       rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
       simp only [evalExtPrimOpText1, PrimResult.ok.injEq] at hev1 hev2
       subst hev1; subst hev2
-      rw [valEquiv_renderPublicVal_nonCap prog L hd a1 a2 _ hnoncap hlow.1 ha]
-      exact .text _
+      have hwfL := ha.wf_left
+      have hwfR := ha.wf_right
+      rw [heq] at hwfL hwfR
+      cases hwfL; cases hwfR
+      simp [renderPublicVal]; exact .text _
+    · split at hchk <;> try contradiction
+      case isTrue hnoncap =>
+        injection hchk with hret; subst hret
+        simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+        simp only [Bool.not_eq_true'] at hnoncap
+        rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+        simp only [evalExtPrimOpText1, PrimResult.ok.injEq] at hev1 hev2
+        subst hev1; subst hev2
+        rw [valEquiv_renderPublicVal_nonCap prog L hd a1 a2 _ hnoncap hlow.1 ha]
+        exact .text _
   all_goals try contradiction
   all_goals (
     injection hchk with hret; subst hret
@@ -9895,6 +9910,15 @@ private theorem evalExtPrimOpReportMisc_ni {prog : Program} {L pc : TagSet} {op 
           hreset tv1, hreset tv1', hreset tv2, hreset tv2',
           resetGroupMetaTV_eq_of_cells_eq hcEq1 hrEq1, resetGroupMetaTV_eq_of_cells_eq hcEq2 hrEq2]
     rw [hveq]; exact .bool _
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
   -- 4..5. formatCsv, jsonEncode
   · rcases valListEquiv_two hargs with ⟨t1, _, b1, _, rfl, _, ht, hb⟩
     cases ht.wf_left; cases hb.wf_left
@@ -11237,7 +11261,7 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
     rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, x1, x2, b1, b2, rfl, rfl, hc, hp, hx, hb⟩
     cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.2 with | text relPath =>
-    cases hx.payload heffLow.1.2 with | text content =>
+    cases hx.payload heffLow.2 with | text content =>
     cases hb.wf_left; cases hb.wf_right
     dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -11289,8 +11313,8 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
     rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, r1, r2, b1, b2, rfl, rfl, hc, hp, hr, hb⟩
     cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.1.2 with | text relPath =>
-    cases hr.payload heffLow.1.2 with | report hrV =>
-    have hrEq := hrV heffLow.1.1.2
+    cases hr.payload heffLow.2 with | report hrV =>
+    have hrEq := hrV heffLow.1.2
     cases hb.wf_left; cases hb.wf_right
     dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -11342,9 +11366,9 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
     rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, hb⟩
     cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.1.2 with | text relPath =>
-    cases htV.payload heffLow.1.1.2 with | table ht =>
+    cases htV.payload heffLow.1.2 with | table ht =>
     cases hb.wf_left; cases hb.wf_right
-    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.1.2) with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
     have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
     dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -11391,8 +11415,8 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
     rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, _⟩
     cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.1.2 with | text relPath =>
-    cases htV.payload heffLow.1.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.1.2) with ⟨hcolsEq, hcellsEq⟩
+    cases htV.payload heffLow.1.2 with | table ht =>
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
     have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
     dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -11426,7 +11450,37 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
               mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
                 hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
                 rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
-  -- 5. catch-all
+  -- 5. writeXlsx (multi-sheet tuple)
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, s1, s2, b1, b2, rfl, rfl, hc, hp, hsV, _⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases hsV.wf_left; cases hsV.wf_right
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1
+        contradiction
+  -- 6. catch-all
   · contradiction
 
 private theorem evalExtHostOpFakeIO_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
@@ -11668,7 +11722,7 @@ private theorem evalExtHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool
   | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
   | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
     exact evalExtHostOpFilesDb_ni hargSinks hargs hw hwf1 hwf2 hwwf1 hwwf2 hs1 hs2 hchk hev1 hev2
-  | httpsPostJson | httpsPutJson
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
   | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -13116,7 +13170,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
         | exact outcomeDBAndClosureSafe_wrong _ _ _
         | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
         | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe, valListClosureSafe]))
-    | httpsPostJson | httpsPutJson
+    | httpsGetJsonEx | httpsPostJson | httpsPutJson
     | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
     | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
     | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
@@ -15379,7 +15433,7 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
     | error _ => rw [hre] at happly; contradiction
     | ok pair =>
       rcases pair with ⟨sTy, rTags⟩; rw [hre] at happly; simp only [] at happly
-      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := isRowExprCoarsened re && validBucketedTy sTy, aggKind := .raw }
       have hnextEq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c) else cols ++ [nc]) := by
         dsimp only [nc]; split at happly <;> simp_all
@@ -15442,7 +15496,7 @@ theorem evalDeriveItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
       {ot : TagSet} {resTV1 resTV2 : TableVal} {w1' w2' : World},
       curTV1.cols = curCols → curTV2.cols = curCols →
       distinctIdents (curCols.map ColSpec.name) = true →
-      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV1.rows curCols false false →
       RowsWf prog curTV2.rows curCols false false →
       applyDeriveItems prog (envToTyEnv env1) curCols items = .ok outCols →
@@ -17096,8 +17150,8 @@ theorem evalWindowOnTable_ni {prog : Program} {L ot : TagSet}
     {curCols curSpecCols nextCols nextSpecCols : List ColSpec}
     {item : WindowItem}
     (huniq : distinctIdents (curSpecCols.map ColSpec.name) = true)
-    (hcolsSpec : ∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
-    (hcolsCur : ∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcolsSpec : ∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
+    (hcolsCur : ∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hc1 : curTV1.cols = curCols) (hc2 : curTV2.cols = curCols)
     (hn : curCols.map ColSpec.name = curSpecCols.map ColSpec.name)
     (ht : curCols.map ColSpec.ty = curSpecCols.map ColSpec.ty)
@@ -17114,8 +17168,8 @@ theorem evalWindowOnTable_ni {prog : Program} {L ot : TagSet}
     nextTV1.cols = nextCols ∧
     nextTV2.cols = nextCols ∧
     distinctIdents (nextSpecCols.map ColSpec.name) = true ∧
-    (∀ c ∈ nextSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
-    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ nextSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     nextCols.map ColSpec.name = nextSpecCols.map ColSpec.name ∧
     nextCols.map ColSpec.ty = nextSpecCols.map ColSpec.ty ∧
     RowsWf prog nextTV1.rows nextSpecCols false false ∧
@@ -17375,8 +17429,8 @@ theorem evalWindowItems_ni {prog : Program} {L ot : TagSet} :
     ∀ (items : List WindowItem) {curTV1 curTV2 winTV1 winTV2 : TableVal}
       {curCols curSpecCols outSpecCols : List ColSpec},
       distinctIdents (curSpecCols.map ColSpec.name) = true →
-      (∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
-      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       curTV1.cols = curCols → curTV2.cols = curCols →
       curCols.map ColSpec.name = curSpecCols.map ColSpec.name →
       curCols.map ColSpec.ty = curSpecCols.map ColSpec.ty →
@@ -22054,7 +22108,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             rcases tableSchemaWf_cols_props hschIn with ⟨huniqIn, hcolsIn⟩
             let rawCols := tt.cols.map (fun c => { c with aggKind := .raw })
             have hnamesRaw : rawCols.map ColSpec.name = tt.cols.map ColSpec.name := by dsimp only [rawCols]; induction tt.cols <;> simp [*]
-            have hrawProps : ∀ c ∈ rawCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+            have hrawProps : ∀ c ∈ rawCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
               intro c hc; dsimp only [rawCols] at hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
               exact ⟨(hcolsIn o ho).1, (hcolsIn o ho).2, rfl⟩
             have hinitWf1 : RowsWf prog (tv1.rows.map (fun r => { r with groupMeta := none })) rawCols false false :=

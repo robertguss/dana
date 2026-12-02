@@ -60,8 +60,8 @@ use crate::net::{
 };
 use crate::oracle::eval::{PrimResult, eval_literal, eval_prim_op, pseudonymize_token};
 use crate::oracle::value::{
-    Bug, CapHandle, GroupMeta, TableRow, TableVal, Val, render_decimal, render_decimal_i128_into,
-    render_public_val, val_cmp, val_eq, val_list_eq, val_list_lt, val_lt,
+    Bug, CapHandle, EnvEntry, EnvList, GroupMeta, TableRow, TableVal, Val, render_decimal,
+    render_decimal_i128_into, render_public_val, val_cmp, val_eq, val_list_eq, val_list_lt, val_lt,
 };
 use crate::oracle::world::{
     DeclassifyAuditEntry, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState,
@@ -943,18 +943,61 @@ impl<'a> Evaluator<'a> {
                         message: "non-exhaustive `case` match at runtime".to_string(),
                     });
                 }
-                ExecExpr::Lam { .. } => {
-                    return EvalOut::Stopped(Bug {
-                        kind: BugKind::OutsideBoundary,
-                        message: "lambda execution not yet lowered in Slice 2A".to_string(),
-                    });
+                ExecExpr::Lam {
+                    params,
+                    pc: fn_pc,
+                    ret,
+                    body,
+                } => {
+                    let entries: Vec<EnvEntry> = cur_env
+                        .iter()
+                        .map(|(k, v)| EnvEntry {
+                            name: k.clone(),
+                            lty: LTy::public(Ty::Unit),
+                            val: (**v).clone(),
+                        })
+                        .collect();
+                    return EvalOut::Ok(Val::Closure(Box::new(crate::oracle::value::ClosureVal {
+                        params: params.clone(),
+                        fn_pc: fn_pc.clone(),
+                        ret_lty: ret.clone(),
+                        body: Arc::new(Expr::Lit(Literal::Unit)),
+                        exec_body: Some(Arc::new((**body).clone())),
+                        captured_env: EnvList::empty().prepend_entries(entries),
+                    })));
                 }
-                ExecExpr::App { .. } => {
-                    return EvalOut::Stopped(Bug {
-                        kind: BugKind::OutsideBoundary,
-                        message: "higher-order function application not yet supported in Slice 2A"
-                            .to_string(),
-                    });
+                ExecExpr::App { fn_expr, args } => {
+                    let fn_val = match self.eval_expr(fn_expr, cur_env) {
+                        EvalOut::Ok(v) => v,
+                        other => return other,
+                    };
+                    let Val::Closure(ref cl) = fn_val else {
+                        return EvalOut::Failed("App target is not a closure".to_string());
+                    };
+                    let Some(ref exec_body) = cl.exec_body else {
+                        return EvalOut::Failed("closure missing executable body".to_string());
+                    };
+                    if args.len() != cl.params.len() {
+                        return EvalOut::Failed("closure argument arity mismatch".to_string());
+                    }
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        match self.eval_expr(a, cur_env) {
+                            EvalOut::Ok(v) => arg_vals.push(Arc::new(v)),
+                            other => return other,
+                        }
+                    }
+                    if let Some(stop) = self.tick() {
+                        return stop;
+                    }
+                    let mut fenv: RTEnv = HashMap::new();
+                    for entry in cl.captured_env.to_vec().into_iter().rev() {
+                        fenv.insert(entry.name, Arc::new(entry.val));
+                    }
+                    for ((pname, _), aval) in cl.params.iter().zip(arg_vals) {
+                        fenv.insert(pname.clone(), aval);
+                    }
+                    return self.eval_expr(exec_body, &fenv);
                 }
                 ExecExpr::Call { fn_name, args } => {
                     // Iteratively flatten deep left-leaning call chains (`x |> f() |> f() |> ...`)
@@ -2334,7 +2377,7 @@ impl<'a> Evaluator<'a> {
                 [Val::Columnar(vm)] => EvalOut::Ok(Val::Bool(vm.total_rows() == 0)),
                 _ => EvalOut::Failed("TableEmpty requires Table".to_string()),
             },
-            ExecPrimOp::TableFirstBang => match args {
+            ExecPrimOp::TableFirstBang(_) => match args {
                 [Val::Table(tv)] => match tv.rows.first() {
                     Some(r) => EvalOut::Ok(Val::Ctor {
                         type_name: "__TableRow".to_string(),
@@ -2359,7 +2402,7 @@ impl<'a> Evaluator<'a> {
                 },
                 _ => EvalOut::Failed("TableFirstBang requires Table".to_string()),
             },
-            ExecPrimOp::TableRowsToList => match args {
+            ExecPrimOp::TableRowsToList(_) => match args {
                 [Val::Table(tv)] => {
                     let rows = tv
                         .rows
@@ -3011,7 +3054,7 @@ impl<'a> Evaluator<'a> {
                     db: db.clone(),
                 })
             }
-            ExecHostOp::FakeWriteTable { db, table } => {
+            ExecHostOp::FakeWriteTable { db, table, .. } => {
                 let mut rows = Vec::new();
                 if let Some(tv_val) = args.first()
                     && let Some(tv) = tv_val.to_table_val()
@@ -3779,7 +3822,7 @@ impl<'a> Evaluator<'a> {
                 ] => self.eval_read_xlsx(schema, *handle, path, Some(dyn_sheet.as_str())),
                 _ => EvalOut::Failed("read_xlsx expects (ReadFiles, path[, sheet])".to_string()),
             },
-            ExecHostOp::FakeHttps { host } => {
+            ExecHostOp::FakeHttps { host, allows } => {
                 let responses: Vec<(String, String)> = match args {
                     [Val::Map(pairs)] => pairs
                         .iter()
@@ -3801,7 +3844,7 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapHttpsAllow {
                     handle: CapHandle::Fake(idx),
                     host: host.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
             ExecHostOp::FakeHttpsRequests => match args {
@@ -3863,7 +3906,7 @@ impl<'a> Evaluator<'a> {
                     )),
                 }
             }
-            ExecHostOp::FakeLocalHttp { target } => {
+            ExecHostOp::FakeLocalHttp { target, allows } => {
                 let responses = match parse_fake_responses_arg(args) {
                     Ok(r) => r,
                     Err(e) => return EvalOut::Failed(format!("LocalHttp.fake {e}")),
@@ -3877,10 +3920,10 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapLocalHttpAllow {
                     handle: CapHandle::Fake(idx),
                     target: target.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
-            ExecHostOp::FakeLocalSocket { target } => {
+            ExecHostOp::FakeLocalSocket { target, allows } => {
                 let responses = match parse_fake_responses_arg(args) {
                     Ok(r) => r,
                     Err(e) => return EvalOut::Failed(format!("LocalSocket.fake {e}")),
@@ -3894,9 +3937,52 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapLocalSocketAllow {
                     handle: CapHandle::Fake(idx),
                     target: target.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
+            ExecHostOp::RebindFakeHttps { host, allows } => match args {
+                [
+                    Val::CapHttpsAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapHttpsAllow {
+                    handle: *handle,
+                    host: host.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => EvalOut::Failed("RebindFakeHttps requires fake HttpsAllow".to_string()),
+            },
+            ExecHostOp::RebindFakeLocalHttp { target, allows } => match args {
+                [
+                    Val::CapLocalHttpAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapLocalHttpAllow {
+                    handle: *handle,
+                    target: target.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => {
+                    EvalOut::Failed("RebindFakeLocalHttp requires fake LocalHttpAllow".to_string())
+                }
+            },
+            ExecHostOp::RebindFakeLocalSocket { target, allows } => match args {
+                [
+                    Val::CapLocalSocketAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapLocalSocketAllow {
+                    handle: *handle,
+                    target: target.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => EvalOut::Failed(
+                    "RebindFakeLocalSocket requires fake LocalSocketAllow".to_string(),
+                ),
+            },
             ExecHostOp::FakeLocalHttpRequests | ExecHostOp::FakeLocalHttpBodies => {
                 let want_bodies = matches!(op, ExecHostOp::FakeLocalHttpBodies);
                 match args {

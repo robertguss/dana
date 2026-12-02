@@ -1351,28 +1351,22 @@ passed for local development) and records real read input SHA-256 digests and su
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live
 database schema validation during `dana check` is planned for Wave 1.
 
-**Verification tier:** every program that checks is in one of two tiers.
-`core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core
-verifier, the subset covered by the Lean proofs. `surface-checked` means the surface checker
-accepted the program and the Core verifier did not verify it, for one of two reasons: a
-construct is outside Core IR v0.1, or the program branches with `try` or `case` on a value
-that carries tagged columns, such as `try files.read_csv(path, as: S)` where `S` has a `[pii]`
-column. Core IR v0.1 treats the code after that branch as tagged; the surface checker keeps
-the tags on the columns.
+**Verification tier:** every valid Dana program compiles totally to **Core IR v1.0** and is
+verified unconditionally by `core::check_program` (`core-v1.0-lean-verified`), matching the Lean 4
+formal core (`formal/DanaCore/`) across all expressions, relational verbs, privacy rules, loops,
+pattern matches, and extensions—including all 13 verified corpus examples and 6 benchmark programs.
+An internal lowering/checker mismatch fails compilation loudly with `E0301` (`CoreVerifyError`).
 
-- `dana check` prints one line per checked file on stdout. A `surface-checked` line gives the
-  reason:
+- `dana check` prints one line per checked file on stdout:
 
   ```text
-  clean.dana: core-v0.1-lean-verified
-  report.dana: surface-checked (outside Core IR v0.1: a `for` loop)
-  orders.dana: surface-checked (outside Core IR v0.1: a `try` or `case` branch in function `main` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch)
+  clean.dana: core-v1.0-lean-verified
   ```
 
-- `dana check --json` prints one array: the diagnostics, then one record per checked file with
-  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier` and
-  `outside_core_reason` (`null` for a verified program). The array is not empty on a clean
-  check; the exit code says whether the check passed.
+- `dana check --json` prints one array: diagnostics followed by one record per checked file with
+  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier`
+  (`"core-v1.0-lean-verified"`), and `outside_core_reason` (`null`). The array is not empty on a
+  clean check; the exit code says whether the check passed.
 - `dana explain` starts with a `verification tier: ...` line.
 - `dana run --json` and `dana dry-run --json` add `formal_tier` to the result of a program that
   compiled.

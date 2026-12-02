@@ -20,16 +20,18 @@ schema DbGift
   amount: Decimal [financial, donor]
 end
 
+schema AmountMismatch [financial, donor]
+  receipt_no: Text
+  fund_code: Text
+  sheet_amount: Decimal [financial, donor]
+  db_amount: Decimal [financial, donor]
+  delta: Decimal [financial, donor]
+end
+
 struct ReconciliationResult
   matched_count: Int [financial, donor]
   matched_total: Decimal [financial, donor]
-  amount_mismatches: Table(
-    receipt_no: Text,
-    fund_code: Text,
-    sheet_amount: Decimal [financial, donor],
-    db_amount: Decimal [financial, donor],
-    delta: Decimal [financial, donor]
-  )
+  amount_mismatches: Table(AmountMismatch)
   only_in_sheet: Table(receipt_no: Text, fund_code: Text, amount: Decimal [financial, donor])
   only_in_db: Table(receipt_no: Text, fund_code: Text, amount: Decimal [financial, donor])
 end
@@ -47,19 +49,18 @@ fn reconcile(sheet: Table(FinanceSheetGift), db_gifts: Table(DbGift)) : Reconcil
     |> where(.amount_sheet != .amount_db)
     |> derive(delta: .amount_sheet - .amount_db)
     |> select(
-         .receipt_no,
-         fund_code: .fund_code_sheet,
-         sheet_amount: .amount_sheet,
-         db_amount: .amount_db,
-         .delta
-       )
+      .receipt_no,
+      fund_code: .fund_code_sheet,
+      sheet_amount: .amount_sheet,
+      db_amount: .amount_db,
+      .delta
+    )
 
   only_sheet = s |> anti_join(d, on: .receipt_no)
   only_db = d |> anti_join(s, on: .receipt_no)
 
   # Exact Decimal conservation check: every cent in the spreadsheet is accounted for.
-  assert (matched.sum(.amount_sheet) + mismatches.sum(.sheet_amount) + only_sheet.sum(.amount))
-    == s.sum(.amount)
+  assert (matched.sum(.amount_sheet) + mismatches.sum(.sheet_amount) + only_sheet.sum(.amount)) == s.sum(.amount)
 
   ReconciliationResult(
     matched_count: matched.count(),
@@ -118,7 +119,7 @@ test "reconciliation catches amount drift and missing receipts with exact Decima
     | receipt_no | donor_name | fund_code | gift_date  | amount |
     | "R-100"    | "A. Smith" | "GEN"     | 2026-10-01 | 250.00 |
     | "R-101"    | "B. Jones" | "SCHOL"   | 2026-10-02 | 100.50 |
-    | "R-102"    | "C. Lee"   | "GEN"     | 2026-10-03 |  75.25 |
+    | "R-102"    | "C. Lee"   | "GEN"     | 2026-10-03 | 75.25  |
   end
   db_gifts = table
     | receipt_no | donor_id | fund_code | gift_date  | amount |

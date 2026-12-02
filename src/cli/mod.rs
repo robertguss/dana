@@ -1446,7 +1446,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
             }
             None => {
                 eprintln!(
-                    "dana run --emit-core: program uses Phase 2/3 runtime extensions outside Core IR v0.1"
+                    "dana run --emit-core: internal error — Core IR v1.0 program was not materialized"
                 );
                 return 1;
             }
