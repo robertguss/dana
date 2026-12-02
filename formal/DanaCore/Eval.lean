@@ -1557,6 +1557,10 @@ def evalExtPrimOpReportMisc (op : ExtPrimOp) (args : List Val) : PrimResult :=
       .ok (.chart { kind := kind, title := title, colNames := colNames, series := series })
     | _, _ => .wrong
   | .tableEq, [.table tv1, .table tv2] => .ok (.bool (valEq (.table tv1) (.table tv2)))
+  | .tableEq, [.dynTable _ _, .table _]
+  | .tableEq, [.table _, .dynTable _ _]
+  | .tableEq, [.dynTable _ _, .dynTable _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: DynamicTable equality is outside the Lean Core oracle" }
   | .formatCsv, [.table _, .bool _] =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: formatCsv is outside the Lean Core oracle" }
   | .jsonEncode _, [_] =>
@@ -1847,6 +1851,14 @@ def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : W
             let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
             .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
           | none => .ok (.resOk .unit) w
+  | .writeXlsx, [.capWriteFiles h _ allows, .text relPath, .tuple _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet/XLSX encoder" } w
   | _, _ => .wrong
 
 def evalExtHostOpFakeIO (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
@@ -1994,6 +2006,11 @@ def evalExtHostOpFilesDb (prog : Program) (op : ExtHostOp) (args : List Val) (w 
 
 def evalExtHostOpNetJson (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
   match op, args with
+  | .httpsGetJsonEx, [.capHttpsAllow h _ allows, .text _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: HTTPS get_json is outside the Lean Core oracle" } w
   | .httpsPostJson, [.capHttpsAllow h _ allows, .text _, .text _, _]
   | .httpsPutJson, [.capHttpsAllow h _ allows, .text _, .text _, _] =>
     match checkRuntimeExportGate h allows w with
@@ -2042,7 +2059,7 @@ def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World
   | .readCsvEx _ _ _ _ | .readParquetVerified _ | .readXlsx _ _ | .writeCsv | .writeJsonl
   | .writeReportMarkdown | .writeChartSvg | .writeTableUpsert _ _ | .rawSqlQuery _ _ _ =>
     evalExtHostOpFilesDb prog op args w
-  | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
+  | .httpsGetJsonEx | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
   | .localHttpDeleteJson | .localSocketGetJson | .localSocketPostJson | .localSocketPutJson
   | .localSocketDeleteJson | .jsonParseTable _ | .jsonHas | .jsonBoolAt | .jsonTextAt | .jsonIntAt =>
     evalExtHostOpNetJson prog op args w

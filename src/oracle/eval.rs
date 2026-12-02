@@ -1733,6 +1733,16 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::TableEq, [Val::Table(tv1), Val::Table(tv2)]) => PrimResult::Ok(Val::Bool(
             val_eq(&Val::Table(tv1.clone()), &Val::Table(tv2.clone())),
         )),
+        (
+            ExtPrimOp::TableEq,
+            [Val::DynTable { .. }, Val::Table(_)]
+            | [Val::Table(_), Val::DynTable { .. }]
+            | [Val::DynTable { .. }, Val::DynTable { .. }],
+        ) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: DynamicTable equality is outside the Lean Core oracle"
+                .to_string(),
+        }),
         (ExtPrimOp::FormatCsv, [Val::Table(_), Val::Bool(_)]) => PrimResult::Stopped(Bug {
             kind: BugKind::OutsideBoundary,
             message: "outside boundary: formatCsv is outside the Lean Core oracle".to_string(),
@@ -2421,6 +2431,36 @@ fn eval_ext_host_write_private(
                 }
             }
         }
+        (
+            WritePrivateTarget::WriteXlsx,
+            [
+                Val::CapWriteFiles {
+                    handle: h, allows, ..
+                },
+                Val::Text(rel_path),
+                Val::Tuple(_),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*h, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            if !is_safe_relative_path(rel_path) {
+                return Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(format!(
+                        "invalid relative export path '{rel_path}'"
+                    )))),
+                    w,
+                );
+            }
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: outside.to_string(),
+                },
+                w,
+            )
+        }
         _ => Outcome::Wrong,
     }
 }
@@ -2866,6 +2906,23 @@ pub(crate) fn eval_ext_host_op_with_schema(
             },
             w,
         ),
+        (
+            ExtHostOp::HttpsGetJsonEx,
+            [Val::CapHttpsAllow { handle, allows, .. }, Val::Text(_), _],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: "outside boundary: HTTPS get_json is outside the Lean Core oracle"
+                            .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
         (
             ExtHostOp::HttpsPostJson | ExtHostOp::HttpsPutJson,
             [
@@ -4698,6 +4755,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                                     fn_pc: fn_pc.clone(),
                                     ret_lty: ret_lty.clone(),
                                     body: Arc::clone(body),
+                                    exec_body: None,
                                     captured_env: env,
                                 },
                             ))));

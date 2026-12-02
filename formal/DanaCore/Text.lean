@@ -883,6 +883,7 @@ def encodeExtHostOp : ExtHostOp → SExp
   | .fakeHttps h allows => .list [.atom "fake-https-ext", .str h, encodeTagSet allows]
   | .fakeHttpsRequests => .atom "fake-https-requests"
   | .fakeHttpsBodies => .atom "fake-https-bodies"
+  | .httpsGetJsonEx => .atom "https-get-json-ex"
   | .httpsPostJson => .atom "https-post-json"
   | .httpsPutJson => .atom "https-put-json"
   | .fakeLocalHttp tgt allows => .list [.atom "fake-local-http", encodeLocalHttpTarget tgt, encodeTagSet allows]
@@ -949,6 +950,7 @@ def decodeExtHostOp : SExp → Except String ExtHostOp
   | .list [.atom "fake-https-ext", .str h, allows] => .fakeHttps h <$> decodeTagSet allows
   | .atom "fake-https-requests" => .ok .fakeHttpsRequests
   | .atom "fake-https-bodies" => .ok .fakeHttpsBodies
+  | .atom "https-get-json-ex" => .ok .httpsGetJsonEx
   | .atom "https-post-json" => .ok .httpsPostJson
   | .atom "https-put-json" => .ok .httpsPutJson
   | .list [.atom "fake-local-http", tgt, allows] =>

@@ -2197,6 +2197,7 @@ fn eval_core_expr_vm(
                         fn_pc: fn_pc.clone(),
                         ret_lty: ret.clone(),
                         body: Arc::clone(body),
+                        exec_body: None,
                         captured_env: env,
                     }))));
                 }

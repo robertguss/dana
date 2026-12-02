@@ -344,6 +344,7 @@ pub struct ClosureVal {
     pub fn_pc: TagSet,
     pub ret_lty: LTy,
     pub body: Arc<Expr>,
+    pub exec_body: Option<Arc<crate::runtime::ir::ExecExpr>>,
     pub captured_env: EnvList,
 }
 

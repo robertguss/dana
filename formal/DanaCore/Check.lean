@@ -33,10 +33,13 @@ def validScalarTy (prog : Program) : ScalarTy → Bool
   | .data name => (prog.findData? name).isSome
   | .option inner => !inner.isOption && validScalarTy prog inner
 
+def validBucketedTy (ty : ScalarTy) : Bool :=
+  decide (ty = .text) || decide (ty = .float) || decide (ty = .option .float)
+
 def validColSpec (prog : Program) (c : ColSpec) : Bool :=
   validScalarTy prog c.ty &&
   validTagSet prog c.tags &&
-  (if c.bucketed then decide (c.ty = .text) else true)
+  (if c.bucketed then validBucketedTy c.ty else true)
 
 def validTableTy (prog : Program) (tt : TableTy) : Bool :=
   let gks := tt.groupedBy.getD []
@@ -363,8 +366,12 @@ def checkExtPrimOpText1 (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : 
     Except String LTy :=
   match op, args with
   | .valToText, [a] =>
-    if !hasCapOrFnTy a.ty then .ok (.mk .text ((prog.ltyFullTags a).union pc))
-    else .error "valToText cannot inspect capability or closure"
+    match a.ty with
+    | .secret _ =>
+      .ok (.mk .text (((prog.ltyFullTags a).union (TagSet.singleton "secret")).union pc))
+    | _ =>
+      if !hasCapOrFnTy a.ty then .ok (.mk .text ((prog.ltyFullTags a).union pc))
+      else .error "valToText cannot inspect capability or closure"
   | .lowerText, [.mk .text t1]
   | .upperText, [.mk .text t1] =>
     .ok (.mk .text (t1.union pc))
@@ -605,6 +612,12 @@ def checkExtPrimOpReportMisc (prog : Program) (pc : TagSet) (op : ExtPrimOp) (ar
       let eqTags := ((((tt1.fullTags prog.datas).union (tt2.fullTags prog.datas)).union tTs1).union tTs2).union pc
       .ok (.mk .bool eqTags)
     else .error "tableEq schema mismatch"
+  | .tableEq, [.mk (.dynamicTable dt1) tTs1, .mk (.table tt2) tTs2] =>
+    .ok (.mk .bool ((((dt1.union (tt2.fullTags prog.datas)).union tTs1).union tTs2).union pc))
+  | .tableEq, [.mk (.table tt1) tTs1, .mk (.dynamicTable dt2) tTs2] =>
+    .ok (.mk .bool (((((tt1.fullTags prog.datas).union dt2).union tTs1).union tTs2).union pc))
+  | .tableEq, [.mk (.dynamicTable dt1) tTs1, .mk (.dynamicTable dt2) tTs2] =>
+    .ok (.mk .bool ((((dt1.union dt2).union tTs1).union tTs2).union pc))
   | .formatCsv, [.mk (.table tt) tTs, .mk .bool sTs] =>
     .ok (.mk .text ((((tt.fullTags prog.datas).union tTs).union sTs).union pc))
   | .jsonEncode _, [a] =>
@@ -1047,27 +1060,40 @@ def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivate
   match tg, args with
   | .writeFile, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk .text cTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union cTs).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := ctxTs.union cTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for sensitivity tags"
   | .writeReportHtml, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((((pc.union capTs).union pTs).union rTs).union roTs).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
   | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet table tags"
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, privLTy] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
     if hasCapOrFnTy privLTy.ty then
       .error "write option/private flag cannot be a capability or function"
     else
-      let eff := ((((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)).union (prog.ltyFullTags privLTy)
-      if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+      let ctxTs := ((pc.union capTs).union pTs).union (prog.ltyFullTags privLTy)
+      let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+      if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
       else .error s!"WriteFiles(\"{root}\") unauthorized for XLSX table tags"
+  | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.tuple sheets) srcTs, privLTy] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    if hasCapOrFnTy (.tuple sheets) || hasCapOrFnTy privLTy.ty then
+      .error "write sheets/private flag cannot contain a capability or function"
+    else
+      let ctxTs := ((pc.union capTs).union pTs).union (prog.ltyFullTags privLTy)
+      let eff := (ctxTs.union srcTs).union (prog.ltyFullTags (.mk (.tuple sheets) TagSet.empty))
+      if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+      else .error s!"WriteFiles(\"{root}\") unauthorized for XLSX sheets tags"
   | _, _ => .error "ill-typed ExtHostOp"
 
 def checkExtHostOpFakeIO (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
@@ -1119,7 +1145,7 @@ def checkExtHostOpFakeIO (prog : Program) (pc : TagSet) (inSpec : Bool) (op : Ex
     if inSpec then .ok (.mk (.list (.mk .text TagSet.empty)) (capTs.union pc))
     else .error "fakeConsole inspection is only permitted in spec functions"
   | .fakeConsoleTables, [.mk (.console _) capTs] =>
-    if inSpec then .ok (.mk (.list (.mk (.table { cols := [] }) TagSet.empty)) (capTs.union pc))
+    if inSpec then .ok (.mk (.list (.mk (.dynamicTable TagSet.empty) TagSet.empty)) (capTs.union pc))
     else .error "fakeConsoleTables is only permitted in spec functions"
   | _, _ => .error "ill-typed ExtHostOp"
 
@@ -1231,43 +1257,51 @@ def checkExtHostOpFilesDb (prog : Program) (pc : TagSet) (op : ExtHostOp)
     | none => .error s!"unknown schema '{schemaName}' in readXlsx"
   | .writeCsv, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for CSV table tags"
   | .writeCsv, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs, .mk .bool sanTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)).union privTs).union sanTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (((pc.union capTs).union pTs).union privTs).union sanTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for CSV table tags"
   | .writeJsonl, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for JSONL table tags"
   | .writeJsonl, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for JSONL table tags"
   | .writeReportMarkdown, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union rTs).union roTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
   | .writeReportMarkdown, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((((pc.union capTs).union pTs).union rTs).union roTs).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
   | .writeChartSvg, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.chart cTs) coTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union cTs).union coTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union cTs).union coTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
   | .writeChartSvg, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.chart cTs) coTs, .mk .bool privTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((((pc.union capTs).union pTs).union cTs).union coTs).union privTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union cTs).union coTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
   | .writeTableUpsert keyCol allows, [.mk (.writeTable db tbl destCols destRowTags capAllows) capTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeTable db tbl destCols destRowTags capAllows)
@@ -1276,10 +1310,11 @@ def checkExtHostOpFilesDb (prog : Program) (pc : TagSet) (op : ExtHostOp)
     else if (srcTT.findCol? keyCol).isNone then
       .error s!"unknown upsert key column '{keyCol}'"
     else
-      let effRow := ((pc.union capTs).union srcTs).union (srcTT.rowTags.union srcTT.orderTags)
+      let ctxTs := (pc.union capTs).union srcTs
+      let effRow := ctxTs.union (srcTT.rowTags.union srcTT.orderTags)
       let effAll := effRow.union (TagSet.unionList (srcTT.cols.map (prog.colFullTags)))
       if effAll.subset allows && effAll.subset capAllows then
-        .ok (.mk (.result (.data "__UpsertStats") .text) effRow)
+        .ok (.mk (.result (.data "__UpsertStats") .text) ctxTs)
       else .error s!"WriteTable.upsert({db}.{tbl}) unauthorized for source sensitivity tags"
   | .rawSqlQuery reqDb _ outSchema, [.mk (.rawReadDB capDb) capTs, paramsLTy] => do
     checkCapAgainstPolicy prog.policy (.rawReadDB capDb)
@@ -1295,14 +1330,23 @@ def checkExtHostOpFilesDb (prog : Program) (pc : TagSet) (op : ExtHostOp)
 
 def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     (args : List LTy) : Except String LTy :=
+  let nonSecretHdrTags := fun hdrLTy => (prog.ltyFullTags hdrLTy).diff (TagSet.singleton "secret")
   match op, args with
+  | .httpsGetJsonEx, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.httpsAllow host allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in httpsGetJsonEx"
+    else
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error s!"HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
   | .httpsPostJson, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
   | .httpsPutJson, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy] => do
     checkCapAgainstPolicy prog.policy (.httpsAllow host allows)
     if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
       .error "invalid headers or missing __JsonResponse in httpsPostJson/PutJson"
     else
-      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (prog.ltyFullTags hdrLTy)
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
       if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
       else .error s!"HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
   | .localHttpGetJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, hdrLTy]
@@ -1311,7 +1355,7 @@ def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
       .error "invalid headers or missing __JsonResponse in localHttp"
     else
-      let eff := ((pc.union capTs).union urlTs).union (prog.ltyFullTags hdrLTy)
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
       if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
       else .error "LocalHttpAllow unauthorized for request sensitivity tags"
   | .localHttpPostJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
@@ -1320,7 +1364,7 @@ def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
       .error "invalid headers or missing __JsonResponse in localHttp"
     else
-      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (prog.ltyFullTags hdrLTy)
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
       if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
       else .error "LocalHttpAllow unauthorized for request sensitivity tags"
   | .localSocketGetJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, hdrLTy]
@@ -1329,7 +1373,7 @@ def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
       .error "invalid headers or missing __JsonResponse in localSocket"
     else
-      let eff := ((pc.union capTs).union urlTs).union (prog.ltyFullTags hdrLTy)
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
       if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
       else .error "LocalSocketAllow unauthorized for request sensitivity tags"
   | .localSocketPostJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
@@ -1338,7 +1382,7 @@ def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
       .error "invalid headers or missing __JsonResponse in localSocket"
     else
-      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (prog.ltyFullTags hdrLTy)
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
       if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
       else .error "LocalSocketAllow unauthorized for request sensitivity tags"
   | .jsonParseTable schemaName, [.mk (.data "__JsonResponse") rTs, .mk .text fTs, fieldsLTy] =>
@@ -1388,7 +1432,7 @@ def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostO
   | .readCsvEx _ _ _ _ | .readParquetVerified _ | .readXlsx _ _ | .writeCsv | .writeJsonl
   | .writeReportMarkdown | .writeChartSvg | .writeTableUpsert _ _ | .rawSqlQuery _ _ _ =>
     checkExtHostOpFilesDb prog pc op args
-  | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
+  | .httpsGetJsonEx | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
   | .localHttpDeleteJson | .localSocketGetJson | .localSocketPostJson | .localSocketPutJson
   | .localSocketDeleteJson | .jsonParseTable _ | .jsonHas | .jsonBoolAt | .jsonTextAt | .jsonIntAt =>
     checkExtHostOpNetJson prog pc op args 
@@ -1431,13 +1475,15 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
     | none => .error s!"unknown schema '{schemaName}' in readCsv"
   | .writeFile, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk .text cTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((pc.union capTs).union pTs).union cTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := ctxTs.union cTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for sensitivity tags"
   | .writeReportHtml, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union rTs).union roTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
   | .writeTable, [.mk (.writeTable db tbl destCols destRowTags allows) capTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeTable db tbl destCols destRowTags allows)
@@ -1489,8 +1535,9 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
   | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union srcTs).union (srcTT.fullTags prog.datas)
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"
   -- Spec-only fake constructors
   | .fakeConsole allows, [] =>
@@ -1651,12 +1698,36 @@ def isTextTy : ScalarTy → Bool
   | .text | .option .text => true
   | _ => false
 
+def isConstRowExpr : RowExpr → Bool
+  | .lit _ | .constRef _ => true
+  | .prim (.someVal _) [a] => isConstRowExpr a
+  | _ => false
+
+def isRowExprCoarsened : RowExpr → Bool
+  | .prim op args =>
+    match op with
+    | .ext .roundToFloat | .ext .roundToFloatEven => true
+    | .ext .clampInt | .ext .clampFloat | .ext .clampDecimal | .someVal _ =>
+      match args with
+      | a :: _ => isRowExprCoarsened a
+      | [] => false
+    | _ => false
+  | .coalesce optExpr defaultExpr =>
+    isRowExprCoarsened optExpr &&
+    (isRowExprCoarsened defaultExpr || isConstRowExpr defaultExpr)
+  | .ifE _ thenBr elseBr =>
+    let tc := isRowExprCoarsened thenBr
+    let ec := isRowExprCoarsened elseBr
+    (tc && ec) || (tc && isConstRowExpr elseBr) || (ec && isConstRowExpr thenBr)
+  | _ => false
+
 def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item : DeriveItem) :
     Except String (List ColSpec) :=
   match item with
   | .colExpr name expr => do
     let (sTy, rTags) ← checkRowExpr prog env cols expr
-    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+    let bkt := isRowExprCoarsened expr && validBucketedTy sTy
+    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := bkt, aggKind := .raw }
     if (cols.find? (fun c => c.name == name)).isSome then
       .ok (cols.map (fun c => if c.name == name then newCol else c))
     else
@@ -3014,7 +3085,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
               match fill.find? (fun (fn, _) => fn == c.name) with
               | some (_, lit) =>
                 match checkLiteral prog TagSet.empty lit with
-                | .ok lty => decide (lty.ty = c.ty.toTy)
+                | .ok lty => decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)
                 | .error _ => false
               | none => decide (c.ty = ensureOptionScalar c.ty))
             if !fillOk then

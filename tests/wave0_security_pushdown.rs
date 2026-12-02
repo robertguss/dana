@@ -344,8 +344,8 @@ end
     assert!(!col.tags.contains("pii"));
     assert!(!col.tags.contains("custom_id"));
     assert!(
-        checked.exec.try_to_core_program().is_err(),
-        "custom clears must opt out of Core IR v0.1 lowering"
+        checked.exec.try_to_core_program().is_ok(),
+        "Core IR v1.0 must verify custom clears on pseudonymize"
     );
 
     let default_src = r#"

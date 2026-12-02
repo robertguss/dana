@@ -229,7 +229,7 @@ pub fn parse_receipt_json(raw: &str) -> Result<SignedReceipt, String> {
     let formal_tier = pval
         .get("formal_tier")
         .and_then(JsonValue::as_str)
-        .unwrap_or("surface-checked")
+        .unwrap_or("core-v1.0-lean-verified")
         .to_string();
     let suppressed_rows = pval
         .get("suppressed_rows")

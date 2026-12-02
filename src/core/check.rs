@@ -122,10 +122,16 @@ pub fn valid_scalar_ty(prog: &Program, ty: &ScalarTy) -> bool {
 }
 
 #[must_use]
+pub fn valid_bucketed_ty(ty: &ScalarTy) -> bool {
+    matches!(ty, ScalarTy::Text | ScalarTy::Float)
+        || matches!(ty, ScalarTy::Option(inner) if matches!(inner.as_ref(), ScalarTy::Float))
+}
+
+#[must_use]
 pub fn valid_col_spec(prog: &Program, c: &ColSpec) -> bool {
     valid_scalar_ty(prog, &c.ty)
         && valid_tag_set(prog, &c.tags)
-        && (!c.bucketed || c.ty == ScalarTy::Text)
+        && (!c.bucketed || valid_bucketed_ty(&c.ty))
 }
 
 #[must_use]
@@ -1018,7 +1024,10 @@ pub fn check_prim_op(
             if valid_lty(prog, elem_lty) && elems.iter().all(|a| lty_subtype(a, elem_lty)) {
                 Ok(LTy::new(Ty::List(Box::new(elem_lty.clone())), pc.clone()))
             } else {
-                err("listLit element type/tag mismatch")
+                err(format!(
+                    "listLit element type/tag mismatch (valid={}, elem={elem_lty:?}, elems={elems:?})",
+                    valid_lty(prog, elem_lty)
+                ))
             }
         }
         (
@@ -1763,8 +1772,15 @@ fn check_ext_prim_op_arith_and_text(
             t1.union(t2).union(pc),
         )),
         (ExtPrimOp::ValToText, [a]) => {
-            if !has_cap_or_fn_ty(&a.ty) {
-                Ok(LTy::new(Ty::Text, prog.lty_full_tags(a).union(pc)))
+            let is_secret = matches!(a.ty, Ty::Secret(_));
+            if is_secret || !has_cap_or_fn_ty(&a.ty) {
+                let base = prog.lty_full_tags(a);
+                let extra = if is_secret {
+                    base.union(&TagSet::singleton("secret".to_string()))
+                } else {
+                    base
+                };
+                Ok(LTy::new(Ty::Text, extra.union(pc)))
             } else {
                 err("valToText cannot inspect capability or closure")
             }
@@ -2653,6 +2669,61 @@ fn check_ext_prim_op_stats_and_misc(
             }
         }
         (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::DynamicTable(dt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::Table(tt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            dt1.union(&tt2.full_tags(&prog.datas))
+                .union(t_ts1)
+                .union(t_ts2)
+                .union(pc),
+        )),
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::Table(tt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::DynamicTable(dt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            tt1.full_tags(&prog.datas)
+                .union(dt2)
+                .union(t_ts1)
+                .union(t_ts2)
+                .union(pc),
+        )),
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::DynamicTable(dt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::DynamicTable(dt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            dt1.union(dt2).union(t_ts1).union(t_ts2).union(pc),
+        )),
+        (
             ExtPrimOp::FormatCsv,
             [
                 LTy {
@@ -3327,25 +3398,54 @@ pub fn check_cap_against_policy(pol: Option<&Policy>, ty: &Ty) -> Result<(), Che
     }
 }
 
-fn check_write_table_cols(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostCheckMode {
+    Enforce,
+    LoweringShape,
+}
+
+fn check_cap_against_policy_in_mode(
+    mode: HostCheckMode,
+    policy: Option<&Policy>,
+    cap_ty: &Ty,
+) -> Result<(), CheckError> {
+    if mode == HostCheckMode::LoweringShape {
+        Ok(())
+    } else {
+        check_cap_against_policy(policy, cap_ty)
+    }
+}
+
+const fn check_in_spec_in_mode(mode: HostCheckMode, in_spec: bool) -> bool {
+    in_spec || matches!(mode, HostCheckMode::LoweringShape)
+}
+
+fn tags_allowed_in_mode(mode: HostCheckMode, tags: &TagSet, allows: &TagSet) -> bool {
+    mode == HostCheckMode::LoweringShape || tags.is_subset(allows)
+}
+
+fn check_write_table_cols_in_mode(
+    mode: HostCheckMode,
     src_cols: &[ColSpec],
     dest_cols: &[ColSpec],
     eff_row_tags: &TagSet,
     dest_row_tags: &TagSet,
 ) -> bool {
-    if !dest_cols
-        .iter()
-        .all(|dc| eff_row_tags.is_subset(&dest_row_tags.union(&dc.tags)))
+    if mode == HostCheckMode::Enforce
+        && !dest_cols
+            .iter()
+            .all(|dc| eff_row_tags.is_subset(&dest_row_tags.union(&dc.tags)))
     {
         return false;
     }
     if src_cols.len() != dest_cols.len() {
         return false;
     }
-    src_cols
-        .iter()
-        .zip(dest_cols)
-        .all(|(sc, dc)| sc.name == dc.name && sc.ty == dc.ty && sc.tags.is_subset(&dc.tags))
+    src_cols.iter().zip(dest_cols).all(|(sc, dc)| {
+        sc.name == dc.name
+            && sc.ty == dc.ty
+            && (mode == HostCheckMode::LoweringShape || sc.tags.is_subset(&dc.tags))
+    })
 }
 
 pub fn check_host_op(
@@ -3354,6 +3454,27 @@ pub fn check_host_op(
     in_spec: bool,
     op: &HostOp,
     args: &[LTy],
+) -> Result<LTy, CheckError> {
+    check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::Enforce)
+}
+
+pub(crate) fn infer_host_op_lty_for_lowering(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &HostOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::LoweringShape)
+}
+
+fn check_host_op_with_mode(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &HostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     match (op, args) {
         (
@@ -3390,9 +3511,13 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc.union(cap_ts).union(m_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 flow_err("Console sink unauthorized for value or pc sensitivity tags")
@@ -3411,12 +3536,16 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc
                 .union(cap_ts)
                 .union(t_ts)
                 .union(&tt.full_tags(&prog.datas));
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 table_sink_err(
@@ -3483,21 +3612,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(c_ts);
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(c_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 flow_err(format!(
@@ -3522,21 +3653,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(r_ts).union(ro_ts);
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 flow_err(format!(
@@ -3564,14 +3697,14 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             let eff_row = pc
                 .union(cap_ts)
                 .union(src_ts)
                 .union(&src_tt.row_tags.union(&src_tt.order_tags));
             let col_full = TagSet::union_owned(src_tt.cols.iter().map(|c| prog.col_full_tags(c)));
             let eff_all = eff_row.union(&col_full);
-            if !eff_all.is_subset(allows) {
+            if !tags_allowed_in_mode(mode, &eff_all, allows) {
                 table_sink_err(
                     &src_tt.all_col_tags(),
                     allows,
@@ -3579,7 +3712,13 @@ pub fn check_host_op(
                         "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
                     ),
                 )
-            } else if !check_write_table_cols(&src_tt.cols, dest_cols, &eff_row, dest_row_tags) {
+            } else if !check_write_table_cols_in_mode(
+                mode,
+                &src_tt.cols,
+                dest_cols,
+                &eff_row,
+                dest_row_tags,
+            ) {
                 err(format!(
                     "WriteTable({db}.{tbl}) column-by-column schema or tag mismatch"
                 ))
@@ -3607,12 +3746,16 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Declassify(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Declassify(allows.clone()),
+            )?;
             if !valid_tag_set(prog, clear_tags) {
                 err("invalid tag in declassifyApprove")
-            } else if !clear_tags.is_subset(allows) {
+            } else if !tags_allowed_in_mode(mode, clear_tags, allows) {
                 err("declassifyApprove clearTags exceeds Declassify capability allows")
-            } else if !reason_ts.is_empty() {
+            } else if mode == HostCheckMode::Enforce && !reason_ts.is_empty() {
                 err("declassifyApprove audit reason must be public")
             } else if has_cap_or_fn_ty(&val_lty.ty) {
                 err("declassifyApprove cannot operate on closures or capabilities")
@@ -3638,7 +3781,10 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            if req_db == cap_db && valid_table_ty(prog, out_schema) && sql_ts.is_empty() {
+            if req_db == cap_db
+                && valid_table_ty(prog, out_schema)
+                && (mode == HostCheckMode::LoweringShape || sql_ts.is_empty())
+            {
                 let ctx_ts = cap_ts.union(pc);
                 let out_tt = TableTy {
                     row_tags: out_schema.row_tags.union(&ctx_ts),
@@ -3669,7 +3815,8 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::HttpsAllow {
                     host: host.clone(),
@@ -3677,7 +3824,7 @@ pub fn check_host_op(
                 },
             )?;
             let eff = pc.union(cap_ts).union(url_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Text),
@@ -3739,25 +3886,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas));
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 table_sink_err(
@@ -3768,14 +3913,14 @@ pub fn check_host_op(
             }
         }
         (HostOp::FakeConsole(allows), []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(Ty::Console(allows.clone()), pc.clone()))
             } else {
                 err("fakeConsole is only permitted in spec functions (test/example/promise)")
             }
         }
         (HostOp::FakeFiles(allows), []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::WriteFiles {
                         root: "mem://".to_string(),
@@ -3788,14 +3933,14 @@ pub fn check_host_op(
             }
         }
         (HostOp::FakeDB(db), []) => {
-            if in_spec {
+            if check_in_spec_in_mode(mode, in_spec) {
                 Ok(LTy::new(Ty::ReadDB(db.clone()), pc.clone()))
             } else {
                 err("fakeDB is only permitted in spec functions")
             }
         }
         (HostOp::FakeHttps { host, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::HttpsAllow {
                         host: host.clone(),
@@ -3816,7 +3961,9 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            if in_spec && val_ts.is_empty() {
+            if check_in_spec_in_mode(mode, in_spec)
+                && (mode == HostCheckMode::LoweringShape || val_ts.is_empty())
+            {
                 Ok(LTy::new(
                     Ty::Secret(name.clone()),
                     pc.union(&TagSet::singleton("secret")),
@@ -3825,7 +3972,9 @@ pub fn check_host_op(
                 err("fakeSecret is only permitted in spec functions with public fixture text")
             }
         }
-        (HostOp::Ext(ext_op), _) => check_ext_host_op(prog, pc, in_spec, ext_op, args),
+        (HostOp::Ext(ext_op), _) => {
+            check_ext_host_op_with_mode(prog, pc, in_spec, ext_op, args, mode)
+        }
         _ => err("ill-typed HostOp"),
     }
 }
@@ -3835,6 +3984,7 @@ fn check_ext_host_op_write_private(
     pc: &TagSet,
     tg: WritePrivateTarget,
     args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     let ok_unit_res = |eff| {
         Ok(LTy::new(
@@ -3867,16 +4017,18 @@ fn check_ext_host_op_write_private(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(c_ts).union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(c_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for sensitivity tags"
@@ -3904,21 +4056,18 @@ fn check_ext_host_op_write_private(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(r_ts)
-                .union(ro_ts)
-                .union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
@@ -3946,21 +4095,18 @@ fn check_ext_host_op_write_private(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas))
-                .union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
@@ -3987,7 +4133,8 @@ fn check_ext_host_op_write_private(
                 priv_lty,
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
@@ -3997,20 +4144,63 @@ fn check_ext_host_op_write_private(
             if has_cap_or_fn_ty(&priv_lty.ty) {
                 return err("write option/private flag cannot be a capability or function");
             }
-            let eff = pc
+            let ctx_ts = pc
                 .union(cap_ts)
                 .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas))
                 .union(&prog.lty_full_tags(priv_lty));
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
                     allows,
                     format!("WriteFiles(\"{root}\") unauthorized for XLSX table tags"),
                 )
+            }
+        }
+        (
+            WritePrivateTarget::WriteXlsx,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Tuple(sheets),
+                    tags: src_ts,
+                },
+                priv_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let tup_ty = Ty::Tuple(sheets.clone());
+            if has_cap_or_fn_ty(&tup_ty) || has_cap_or_fn_ty(&priv_lty.ty) {
+                return err("write sheets/private flag cannot contain a capability or function");
+            }
+            let sheets_lty = LTy::public(tup_ty);
+            let ctx_ts = pc
+                .union(cap_ts)
+                .union(p_ts)
+                .union(&prog.lty_full_tags(priv_lty));
+            let eff = ctx_ts.union(src_ts).union(&prog.lty_full_tags(&sheets_lty));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for XLSX sheets tags"
+                ))
             }
         }
         _ => err("ill-typed ExtHostOp"),
@@ -4023,7 +4213,9 @@ fn check_ext_host_op_fake_io_and_net(
     in_spec: bool,
     op: &ExtHostOp,
     args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
+    let spec_ok = check_in_spec_in_mode(mode, in_spec);
     match (op, args) {
         (
             ExtHostOp::FakeArgsOf,
@@ -4034,7 +4226,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) if el.ty == Ty::Text => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(Ty::Args, el.tags.union(l_ts).union(pc)))
             } else {
                 err("fakeArgsOf is only permitted in spec functions")
@@ -4058,7 +4250,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) if key.ty == Ty::Text && (val.ty == Ty::Text || val.ty == Ty::Bytes) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::ReadFiles,
                     m_ts.union(&key.tags).union(&val.tags).union(pc),
@@ -4076,14 +4268,14 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(Ty::ReadFiles, m_ts.union(pc)))
             } else {
                 err("fakeFilesInMemory is only permitted in spec functions")
             }
         }
         (ExtHostOp::FakeWriteFiles { root, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::WriteFiles {
                         root: root.clone(),
@@ -4104,7 +4296,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::WriteFiles {
                         root: root.clone(),
@@ -4125,7 +4317,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::Map {
                         key: Box::new(LTy::public(Ty::Text)),
@@ -4146,7 +4338,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::List(Box::new(LTy::public(Ty::Text))),
                     cap_ts.union(pc),
@@ -4156,7 +4348,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeDbInMemory { db, table_names }, tbl_args) => {
-            if in_spec
+            if spec_ok
                 && tbl_args.len() == table_names.len()
                 && tbl_args.iter().all(|a| matches!(a.ty, Ty::Table(_)))
             {
@@ -4176,7 +4368,7 @@ fn check_ext_host_op_fake_io_and_net(
             },
             tbl_args,
         ) => {
-            if in_spec
+            if spec_ok
                 && valid_tag_set(prog, allows)
                 && valid_tag_set(prog, dest_row_tags)
                 && distinct_idents(&dest_cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
@@ -4207,7 +4399,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(Ty::Int, cap_ts.union(pc)))
             } else {
                 err("fakeWriteTable inspection is only permitted in spec functions")
@@ -4222,7 +4414,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::List(Box::new(LTy::public(Ty::Text))),
                     cap_ts.union(pc),
@@ -4240,9 +4432,9 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
-                    Ty::List(Box::new(LTy::public(Ty::Table(TableTy::default())))),
+                    Ty::List(Box::new(LTy::public(Ty::DynamicTable(TagSet::empty())))),
                     cap_ts.union(pc),
                 ))
             } else {
@@ -4250,7 +4442,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeHttps { host, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::HttpsAllow {
                         host: host.clone(),
@@ -4263,7 +4455,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeHttps { host, allows }, [resp_lty]) => {
-            if in_spec && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
                 Ok(LTy::new(
                     Ty::HttpsAllow {
                         host: host.clone(),
@@ -4284,7 +4476,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::List(Box::new(LTy::public(Ty::Text))),
                     cap_ts.union(pc),
@@ -4294,7 +4486,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeLocalHttp { target, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::LocalHttpAllow {
                         target: target.clone(),
@@ -4307,7 +4499,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeLocalHttp { target, allows }, [resp_lty]) => {
-            if in_spec && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
                 Ok(LTy::new(
                     Ty::LocalHttpAllow {
                         target: target.clone(),
@@ -4320,7 +4512,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeLocalSocket { target, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::LocalSocketAllow {
                         target: target.clone(),
@@ -4333,7 +4525,7 @@ fn check_ext_host_op_fake_io_and_net(
             }
         }
         (ExtHostOp::FakeLocalSocket { target, allows }, [resp_lty]) => {
-            if in_spec && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
                 Ok(LTy::new(
                     Ty::LocalSocketAllow {
                         target: target.clone(),
@@ -4363,7 +4555,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::List(Box::new(LTy::public(Ty::Text))),
                     cap_ts.union(pc),
@@ -4381,7 +4573,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec {
+            if spec_ok {
                 Ok(LTy::new(
                     Ty::Secret(name.clone()),
                     s_ts.union(&TagSet::singleton("secret")).union(pc),
@@ -4399,7 +4591,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::HttpsAllow {
                         host: host.clone(),
@@ -4420,7 +4612,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::LocalHttpAllow {
                         target: target.clone(),
@@ -4441,7 +4633,7 @@ fn check_ext_host_op_fake_io_and_net(
                 },
             ],
         ) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if spec_ok && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::LocalSocketAllow {
                         target: target.clone(),
@@ -4462,6 +4654,7 @@ fn check_ext_host_op_files_db_and_net(
     pc: &TagSet,
     op: &ExtHostOp,
     args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     let ok_unit_res = |eff| {
         Ok(LTy::new(
@@ -4495,9 +4688,13 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc.union(cap_ts).union(dt_ts).union(val_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 flow_err("Console.printTable unauthorized for DynamicTable sensitivity tags")
@@ -4516,9 +4713,13 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc.union(cap_ts).union(c_ts).union(val_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 flow_err("Console.printChart unauthorized for Chart sensitivity tags")
@@ -4537,9 +4738,13 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc.union(cap_ts).union(p_ts).union(val_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 flow_err("Console.printProfile unauthorized for Profile sensitivity tags")
@@ -4746,20 +4951,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas));
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
@@ -4793,22 +4996,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas))
-                .union(priv_ts)
-                .union(san_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts).union(san_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
@@ -4834,20 +5033,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas));
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
@@ -4877,21 +5074,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.full_tags(&prog.datas))
-                .union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 table_sink_err(
                     &src_tt.all_col_tags(),
@@ -4917,16 +5111,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(r_ts).union(ro_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
@@ -4954,21 +5150,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(r_ts)
-                .union(ro_ts)
-                .union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
@@ -4992,16 +5185,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(c_ts).union(co_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(c_ts).union(co_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
@@ -5029,21 +5224,18 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(c_ts)
-                .union(co_ts)
-                .union(priv_ts);
-            if eff.is_subset(allows) {
-                ok_unit_res(eff)
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(c_ts).union(co_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
             } else {
                 flow_err(format!(
                     "WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
@@ -5069,26 +5261,26 @@ fn check_ext_host_op_files_db_and_net(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if prog.find_data("__UpsertStats").is_none() {
                 return err("missing __UpsertStats data declaration");
             }
             if src_tt.find_col(key_col).is_none() {
                 return err(format!("unknown upsert key column '{key_col}'"));
             }
-            let eff_row = pc
-                .union(cap_ts)
-                .union(src_ts)
-                .union(&src_tt.row_tags.union(&src_tt.order_tags));
+            let ctx_ts = pc.union(cap_ts).union(src_ts);
+            let eff_row = ctx_ts.union(&src_tt.row_tags.union(&src_tt.order_tags));
             let col_full = TagSet::union_owned(src_tt.cols.iter().map(|c| prog.col_full_tags(c)));
             let eff_all = eff_row.union(&col_full);
-            if eff_all.is_subset(allows) && eff_all.is_subset(cap_allows) {
+            if tags_allowed_in_mode(mode, &eff_all, allows)
+                && tags_allowed_in_mode(mode, &eff_all, cap_allows)
+            {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Data("__UpsertStats".to_string())),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff_row,
+                    ctx_ts,
                 ))
             } else {
                 table_sink_err(
@@ -5114,7 +5306,11 @@ fn check_ext_host_op_files_db_and_net(
                 params_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::RawReadDB(cap_db.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::RawReadDB(cap_db.clone()),
+            )?;
             if req_db != cap_db
                 || !valid_table_ty(prog, out_schema)
                 || has_cap_or_fn_ty(&params_lty.ty)
@@ -5136,6 +5332,36 @@ fn check_ext_host_op_files_db_and_net(
             ))
         }
         (
+            ExtHostOp::HttpsGetJsonEx,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::HttpsAllow { host, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in httpsGetJsonEx");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err(format!(
+                    "HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
+                ))
+            }
+        }
+        (
             ExtHostOp::HttpsPostJson | ExtHostOp::HttpsPutJson,
             [
                 LTy {
@@ -5153,16 +5379,19 @@ fn check_ext_host_op_files_db_and_net(
                 hdr_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
                 return err("invalid headers or missing __JsonResponse in httpsPostJson/PutJson");
             }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
             let eff = pc
                 .union(cap_ts)
                 .union(url_ts)
                 .union(body_ts)
-                .union(&prog.lty_full_tags(hdr_lty));
-            if eff.is_subset(allows) {
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 ok_json_res(eff)
             } else {
                 flow_err(format!(
@@ -5184,15 +5413,15 @@ fn check_ext_host_op_files_db_and_net(
                 hdr_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
                 return err("invalid headers or missing __JsonResponse in localHttp");
             }
-            let eff = pc
-                .union(cap_ts)
-                .union(url_ts)
-                .union(&prog.lty_full_tags(hdr_lty));
-            if eff.is_subset(allows) {
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 ok_json_res(eff)
             } else {
                 flow_err("LocalHttpAllow unauthorized for request sensitivity tags")
@@ -5216,16 +5445,19 @@ fn check_ext_host_op_files_db_and_net(
                 hdr_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
                 return err("invalid headers or missing __JsonResponse in localHttp");
             }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
             let eff = pc
                 .union(cap_ts)
                 .union(url_ts)
                 .union(body_ts)
-                .union(&prog.lty_full_tags(hdr_lty));
-            if eff.is_subset(allows) {
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 ok_json_res(eff)
             } else {
                 flow_err("LocalHttpAllow unauthorized for request sensitivity tags")
@@ -5245,15 +5477,15 @@ fn check_ext_host_op_files_db_and_net(
                 hdr_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
                 return err("invalid headers or missing __JsonResponse in localSocket");
             }
-            let eff = pc
-                .union(cap_ts)
-                .union(url_ts)
-                .union(&prog.lty_full_tags(hdr_lty));
-            if eff.is_subset(allows) {
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 ok_json_res(eff)
             } else {
                 flow_err("LocalSocketAllow unauthorized for request sensitivity tags")
@@ -5277,16 +5509,19 @@ fn check_ext_host_op_files_db_and_net(
                 hdr_lty,
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
                 return err("invalid headers or missing __JsonResponse in localSocket");
             }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
             let eff = pc
                 .union(cap_ts)
                 .union(url_ts)
                 .union(body_ts)
-                .union(&prog.lty_full_tags(hdr_lty));
-            if eff.is_subset(allows) {
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 ok_json_res(eff)
             } else {
                 flow_err("LocalSocketAllow unauthorized for request sensitivity tags")
@@ -5331,13 +5566,7 @@ fn check_ext_host_op_files_db_and_net(
                 LTy::public(Ty::Table(good_tt)),
                 LTy::public(Ty::Table(bad_tt)),
             ]);
-            Ok(LTy::new(
-                Ty::Result {
-                    ok_ty: Box::new(tup),
-                    err_ty: Box::new(Ty::Text),
-                },
-                ctx_ts,
-            ))
+            Ok(LTy::new(tup, ctx_ts))
         }
         (
             ExtHostOp::JsonParseTable(schema_name),
@@ -5371,13 +5600,7 @@ fn check_ext_host_op_files_db_and_net(
                 LTy::public(Ty::Table(good_tt)),
                 LTy::public(Ty::Table(bad_tt)),
             ]);
-            Ok(LTy::new(
-                Ty::Result {
-                    ok_ty: Box::new(tup),
-                    err_ty: Box::new(Ty::Text),
-                },
-                ctx_ts,
-            ))
+            Ok(LTy::new(tup, ctx_ts))
         }
         (
             ExtHostOp::JsonHas | ExtHostOp::JsonBoolAt,
@@ -5422,15 +5645,16 @@ fn check_ext_host_op_files_db_and_net(
     }
 }
 
-fn check_ext_host_op(
+fn check_ext_host_op_with_mode(
     prog: &Program,
     pc: &TagSet,
     in_spec: bool,
     op: &ExtHostOp,
     args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     match op {
-        ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args),
+        ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args, mode),
         ExtHostOp::FakeArgsOf
         | ExtHostOp::ArgsFirst
         | ExtHostOp::FakeFilesInMemory
@@ -5458,7 +5682,7 @@ fn check_ext_host_op(
         | ExtHostOp::RebindFakeHttps { .. }
         | ExtHostOp::RebindFakeLocalHttp { .. }
         | ExtHostOp::RebindFakeLocalSocket { .. } => {
-            check_ext_host_op_fake_io_and_net(prog, pc, in_spec, op, args)
+            check_ext_host_op_fake_io_and_net(prog, pc, in_spec, op, args, mode)
         }
         ExtHostOp::ConsolePrintDynamicTable
         | ExtHostOp::ConsolePrintChart
@@ -5474,6 +5698,7 @@ fn check_ext_host_op(
         | ExtHostOp::WriteChartSvg
         | ExtHostOp::WriteTableUpsert { .. }
         | ExtHostOp::RawSqlQuery { .. }
+        | ExtHostOp::HttpsGetJsonEx
         | ExtHostOp::HttpsPostJson
         | ExtHostOp::HttpsPutJson
         | ExtHostOp::LocalHttpGetJson
@@ -5488,7 +5713,7 @@ fn check_ext_host_op(
         | ExtHostOp::JsonHas
         | ExtHostOp::JsonBoolAt
         | ExtHostOp::JsonTextAt
-        | ExtHostOp::JsonIntAt => check_ext_host_op_files_db_and_net(prog, pc, op, args),
+        | ExtHostOp::JsonIntAt => check_ext_host_op_files_db_and_net(prog, pc, op, args, mode),
     }
 }
 
@@ -5813,6 +6038,51 @@ fn check_agg_item_arc(
     }
 }
 
+fn is_const_core_row_expr(re: &RowExpr) -> bool {
+    match re {
+        RowExpr::Lit(_) | RowExpr::ConstRef(_) => true,
+        RowExpr::Prim {
+            op: PrimOp::SomeVal(_),
+            args,
+        } => args.len() == 1 && is_const_core_row_expr(&args[0]),
+        _ => false,
+    }
+}
+
+fn is_core_row_expr_coarsened(re: &RowExpr) -> bool {
+    match re {
+        RowExpr::Prim { op, args } => match op {
+            PrimOp::Ext(ext) => match ext.as_ref() {
+                ExtPrimOp::RoundToFloat | ExtPrimOp::RoundToFloatEven => true,
+                ExtPrimOp::ClampInt | ExtPrimOp::ClampFloat | ExtPrimOp::ClampDecimal => {
+                    args.first().is_some_and(is_core_row_expr_coarsened)
+                }
+                _ => false,
+            },
+            PrimOp::SomeVal(_) => args.first().is_some_and(is_core_row_expr_coarsened),
+            _ => false,
+        },
+        RowExpr::Coalesce {
+            opt_expr,
+            default_expr,
+        } => {
+            is_core_row_expr_coarsened(opt_expr)
+                && (is_core_row_expr_coarsened(default_expr)
+                    || is_const_core_row_expr(default_expr))
+        }
+        RowExpr::IfE {
+            then_br, else_br, ..
+        } => {
+            let tc = is_core_row_expr_coarsened(then_br);
+            let ec = is_core_row_expr_coarsened(else_br);
+            (tc && ec)
+                || (tc && is_const_core_row_expr(else_br))
+                || (ec && is_const_core_row_expr(then_br))
+        }
+        _ => false,
+    }
+}
+
 pub fn apply_derive_item(
     prog: &Program,
     env: &[(Ident, LTy)],
@@ -5832,11 +6102,12 @@ pub(crate) fn apply_derive_item_arc(
     match item {
         DeriveItem::ColExpr { name, expr } => {
             let (s_ty, r_tags) = check_row_expr_arc(prog, env, cols, expr)?;
+            let is_bucketed = is_core_row_expr_coarsened(expr) && valid_bucketed_ty(&s_ty);
             let new_col = ColSpec {
                 name: name.clone(),
                 ty: s_ty,
                 tags: r_tags,
-                bucketed: false,
+                bucketed: is_bucketed,
                 agg_kind: AggKind::Raw,
             };
             if cols.iter().any(|c| c.name == *name) {
@@ -9941,8 +10212,11 @@ fn check_plan_unary_step(
                     .iter()
                     .filter(|c| c.name != *col && !over.contains(&c.name))
                     .all(|c| match fill.iter().find(|(fn_, _)| *fn_ == c.name) {
-                        Some((_, lit)) => check_literal(prog, &TagSet::empty(), lit)
-                            .is_ok_and(|lty| lty.ty == c.ty.to_ty()),
+                        Some((_, lit)) => {
+                            check_literal(prog, &TagSet::empty(), lit).is_ok_and(|lty| {
+                                lty.ty == c.ty.to_ty() || lty.ty == base_of_scalar(&c.ty).to_ty()
+                            })
+                        }
                         None => c.ty == ensure_option_scalar(&c.ty),
                     });
                 if !fill_ok {
@@ -10445,7 +10719,10 @@ fn check_fun_decl(prog: &Program, f: &FunDecl) -> Result<(), CheckError> {
     if lty_subtype(&body_lty, &f.ret) {
         Ok(())
     } else {
-        err(format!("function '{}' body return LTy mismatch", f.name))
+        err(format!(
+            "function '{}' body return LTy mismatch (body={body_lty:?}, expected={:?})",
+            f.name, f.ret
+        ))
     }
 }
 

@@ -89,7 +89,7 @@ test-wave4:
 	cargo test --test wave4_checker --test wave4_instant_columnar --test wave4_first_touch --test wave4_twin
 
 test-diff:
-	cargo test --test differential_vm --test differential_sql --test differential_lean
+	cargo test --test differential_vm --test differential_sql --test differential_lean --test differential_surface_e2e
 
 fuzz-parsers:
 	cargo test --release --test fuzz_parsers -- --nocapture

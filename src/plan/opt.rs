@@ -3056,7 +3056,7 @@ const fn exec_prim_op_may_stop(op: &ExecPrimOp) -> bool {
         | ExecPrimOp::AtMidnightInTz
         | ExecPrimOp::MakeDuration
         | ExecPrimOp::ListFirstBang
-        | ExecPrimOp::TableFirstBang
+        | ExecPrimOp::TableFirstBang(_)
         | ExecPrimOp::OptSubInt
         | ExecPrimOp::OptSubDec
         | ExecPrimOp::TableColSum(_)

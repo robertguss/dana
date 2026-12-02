@@ -1833,6 +1833,7 @@ pub enum ExtHostOp {
     },
     FakeHttpsRequests,
     FakeHttpsBodies,
+    HttpsGetJsonEx,
     HttpsPostJson,
     HttpsPutJson,
     FakeLocalHttp {
