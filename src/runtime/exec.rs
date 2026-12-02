@@ -4240,6 +4240,38 @@ impl<'a> Evaluator<'a> {
                 ));
                 EvalOut::Ok(strip_declassify_tags(v, allows))
             }
+            (HostOp::Ext(ext_op), args) => {
+                let moved_w = std::mem::take(&mut self.ew.world);
+                match crate::oracle::eval::eval_ext_host_op_with_schema(
+                    |s| self.prog.find_schema(s).is_some(),
+                    ext_op,
+                    args,
+                    moved_w,
+                ) {
+                    crate::oracle::world::Outcome::Ok(v, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Ok(v)
+                    }
+                    crate::oracle::world::Outcome::Stopped(b, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Stopped(b)
+                    }
+                    crate::oracle::world::Outcome::Failed(m, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Failed(m)
+                    }
+                    crate::oracle::world::Outcome::Jumped(_, _, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Failed("unexpected jump in core ext host op".to_string())
+                    }
+                    crate::oracle::world::Outcome::OutOfFuel => {
+                        EvalOut::Failed("out of fuel in core ext host op".to_string())
+                    }
+                    crate::oracle::world::Outcome::Wrong => {
+                        EvalOut::Failed(format!("unsupported core ext host op `{ext_op:?}`"))
+                    }
+                }
+            }
             (HostOp::WriteTable | HostOp::RawSqlQuery { .. }, _) => EvalOut::Stopped(Bug {
                 kind: BugKind::OutsideBoundary,
                 message: format!("host operation `{op:?}` requires Phase 3/4 runtime drivers"),
@@ -6980,7 +7012,7 @@ pub(crate) fn infer_exec_agg_output_ty(
         ExecAggOp::Core(op) => op,
     };
     match core {
-        AggOp::Count | AggOp::CountDistinct => ScalarTy::Int,
+        AggOp::Count | AggOp::CountDistinct | AggOp::CountIf => ScalarTy::Int,
         AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
         AggOp::Mean => {
             if matches!(base_ty, Some(ScalarTy::Decimal)) {
@@ -7013,6 +7045,13 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
     };
     match op {
         AggOp::Count => EvalOut::Ok(Val::Int(BigInt::from(row_count))),
+        AggOp::CountIf => {
+            let cnt = vals
+                .iter()
+                .filter(|v| matches!(unwrap_opt_ref(v), Some(Val::Bool(true))))
+                .count();
+            EvalOut::Ok(Val::Int(BigInt::from(cnt)))
+        }
         AggOp::CountDistinct => {
             let mut seen: Vec<&Val> = Vec::new();
             for v in vals {
@@ -8808,23 +8847,7 @@ fn ensure_private_dir_chain(work_dir: Option<&Path>, full_rel: &str) -> io::Resu
 }
 
 fn strip_declassify_tags(val: &Val, allows: &TagSet) -> Val {
-    match val {
-        Val::Table(tv) => {
-            let mut out = tv.clone();
-            for col in &mut out.cols {
-                col.tags = col.tags.diff(allows);
-            }
-            Val::Table(out)
-        }
-        Val::Columnar(vm) => {
-            let mut out = (**vm).clone();
-            for col in &mut out.cols {
-                col.tags = col.tags.diff(allows);
-            }
-            Val::Columnar(Arc::new(out))
-        }
-        other => other.clone(),
-    }
+    crate::oracle::eval::strip_tags_from_val(allows, val)
 }
 
 fn write_file_maybe_private(

@@ -320,6 +320,24 @@ def encodeTyList : List LTy → List SExp
   | [] => []
   | _ => [] -- replaced below
 
+def encodeLocalHttpTarget : LocalHttpTarget → SExp
+  | .pinned s => .list [.atom "pinned", .str s]
+  | .named n => .list [.atom "named", encodeIdent n]
+
+def decodeLocalHttpTarget : SExp → Except String LocalHttpTarget
+  | .list [.atom "pinned", .str s] => .ok (.pinned s)
+  | .list [.atom "named", n] => .named <$> decodeIdent n
+  | _ => .error "expected LocalHttpTarget"
+
+def encodeLocalSocketTarget : LocalSocketTarget → SExp
+  | .pinned s => .list [.atom "pinned", .str s]
+  | .named n => .list [.atom "named", encodeIdent n]
+
+def decodeLocalSocketTarget : SExp → Except String LocalSocketTarget
+  | .list [.atom "pinned", .str s] => .ok (.pinned s)
+  | .list [.atom "named", n] => .named <$> decodeIdent n
+  | _ => .error "expected LocalSocketTarget"
+
 mutual
 def encodeTy : Ty → SExp
   | .unit => .list [.atom "unit"]
@@ -357,6 +375,8 @@ def encodeTy : Ty → SExp
       .list (cols.map encodeColSpec), encodeTagSet rt, encodeTagSet allows]
   | .rawReadDB db => .list [.atom "raw-read-db", encodeIdent db]
   | .httpsAllow host allows => .list [.atom "https-allow", .str host, encodeTagSet allows]
+  | .localHttpAllow tgt allows => .list [.atom "local-http-allow", encodeLocalHttpTarget tgt, encodeTagSet allows]
+  | .localSocketAllow tgt allows => .list [.atom "local-socket-allow", encodeLocalSocketTarget tgt, encodeTagSet allows]
   | .secret name => .list [.atom "secret", .str name]
   | .declassify allows => .list [.atom "declassify", encodeTagSet allows]
 
@@ -406,6 +426,10 @@ partial def decodeTy : SExp → Except String Ty
       mapDecode decodeColSpec cs <*> decodeTagSet rt <*> decodeTagSet allows
   | .list [.atom "raw-read-db", db] => .rawReadDB <$> decodeIdent db
   | .list [.atom "https-allow", .str host, allows] => .httpsAllow host <$> decodeTagSet allows
+  | .list [.atom "local-http-allow", tgt, allows] =>
+    .localHttpAllow <$> decodeLocalHttpTarget tgt <*> decodeTagSet allows
+  | .list [.atom "local-socket-allow", tgt, allows] =>
+    .localSocketAllow <$> decodeLocalSocketTarget tgt <*> decodeTagSet allows
   | .list [.atom "secret", .str name] => .ok (.secret name)
   | .list [.atom "declassify", allows] => .declassify <$> decodeTagSet allows
   | _ => .error "invalid Ty S-expression"
@@ -463,6 +487,234 @@ def decodeChartKind : SExp → Except String ChartKind
   | .atom "histogram" => .ok .histogram
   | .atom "heatmap" => .ok .heatmap
   | _ => .error "invalid chart kind"
+
+def encodeOutlierMethod : OutlierMethod → SExp
+  | .zScore => .atom "z-score"
+  | .iqr => .atom "iqr"
+
+def decodeOutlierMethod : SExp → Except String OutlierMethod
+  | .atom "z-score" => .ok .zScore
+  | .atom "iqr" => .ok .iqr
+  | _ => .error "invalid OutlierMethod"
+
+def encodeWritePrivateTarget : WritePrivateTarget → SExp
+  | .writeFile => .atom "write-file"
+  | .writeReportHtml => .atom "write-report-html"
+  | .writeParquet => .atom "write-parquet"
+  | .writeXlsx => .atom "write-xlsx"
+
+def decodeWritePrivateTarget : SExp → Except String WritePrivateTarget
+  | .atom "write-file" => .ok .writeFile
+  | .atom "write-report-html" => .ok .writeReportHtml
+  | .atom "write-parquet" => .ok .writeParquet
+  | .atom "write-xlsx" => .ok .writeXlsx
+  | _ => .error "invalid WritePrivateTarget"
+
+def encodeDedupeKeep : DedupeKeep → SExp
+  | .first => .atom "first"
+  | .last => .atom "last"
+
+def decodeDedupeKeep : SExp → Except String DedupeKeep
+  | .atom "first" => .ok .first
+  | .atom "last" => .ok .last
+  | _ => .error "invalid DedupeKeep"
+
+def encodeExtPrimOp : ExtPrimOp → SExp
+  | .addFloat => .atom "add-float"
+  | .subFloat => .atom "sub-float"
+  | .mulFloat => .atom "mul-float"
+  | .divFloat => .atom "div-float"
+  | .negFloat => .atom "neg-float"
+  | .absFloat => .atom "abs-float"
+  | .absDecimal => .atom "abs-decimal"
+  | .absInt => .atom "abs-int"
+  | .roundFloat => .atom "round-float"
+  | .roundFloatEven => .atom "round-float-even"
+  | .roundDecimal => .atom "round-decimal"
+  | .roundDecimalEven => .atom "round-decimal-even"
+  | .ceilFloat => .atom "ceil-float"
+  | .floorFloat => .atom "floor-float"
+  | .truncFloat => .atom "trunc-float"
+  | .ceilDecimal => .atom "ceil-decimal"
+  | .floorDecimal => .atom "floor-decimal"
+  | .truncDecimal => .atom "trunc-decimal"
+  | .intToFloat => .atom "int-to-float"
+  | .decToFloat => .atom "dec-to-float"
+  | .valToText => .atom "val-to-text"
+  | .lowerText => .atom "lower-text"
+  | .upperText => .atom "upper-text"
+  | .textLen => .atom "text-len"
+  | .sliceText => .atom "slice-text"
+  | .startsWithText => .atom "starts-with-text"
+  | .endsWithText => .atom "ends-with-text"
+  | .regexMatch => .atom "regex-match"
+  | .regexExtract => .atom "regex-extract"
+  | .regexReplace => .atom "regex-replace"
+  | .jsonGet => .atom "json-get"
+  | .tryParseDate => .atom "try-parse-date"
+  | .tryParseInt => .atom "try-parse-int"
+  | .tryParseDecimal => .atom "try-parse-decimal"
+  | .tryParseFloat => .atom "try-parse-float"
+  | .inList => .atom "in-list"
+  | .isVariant c => .list [.atom "is-variant", encodeIdent c]
+  | .clampInt => .atom "clamp-int"
+  | .clampFloat => .atom "clamp-float"
+  | .clampDecimal => .atom "clamp-decimal"
+  | .roundToFloat => .atom "round-to-float"
+  | .roundToFloatEven => .atom "round-to-float-even"
+  | .dateTruncUnit u => .list [.atom "date-trunc-unit", .str u]
+  | .dateTruncDuration => .atom "date-trunc-duration"
+  | .monthsBetween => .atom "months-between"
+  | .inTz => .atom "in-tz"
+  | .dateInTz => .atom "date-in-tz"
+  | .addDays => .atom "add-days"
+  | .daysBetween => .atom "days-between"
+  | .dateYear => .atom "date-year"
+  | .atMidnightInTz => .atom "at-midnight-in-tz"
+  | .makeDuration => .atom "make-duration"
+  | .listFirst => .atom "list-first"
+  | .listFirstBang => .atom "list-first-bang"
+  | .tableEmpty => .atom "table-empty"
+  | .tableFirstBang rt => .list [.atom "table-first-bang", encodeIdent rt]
+  | .tableRowsToList rt => .list [.atom "table-rows-to-list", encodeIdent rt]
+  | .tableColSum c => .list [.atom "table-col-sum", encodeIdent c]
+  | .tableColMean c => .list [.atom "table-col-mean", encodeIdent c]
+  | .tableColStddev c => .list [.atom "table-col-stddev", encodeIdent c]
+  | .tableBuildDynamic s => .list [.atom "table-build-dynamic", encodeTableTy s]
+  | .tableCoerce s => .list [.atom "table-coerce", encodeTableTy s]
+  | .recordField tn fn idx => .list [.atom "record-field", encodeIdent tn, encodeIdent fn, encodeNat idx]
+  | .statsWelchTTest col => .list [.atom "stats-welch-ttest", encodeIdent col]
+  | .statsCorrSpearman cx cy => .list [.atom "stats-corr-spearman", encodeIdent cx, encodeIdent cy]
+  | .linearModelPredict => .atom "linear-model-predict"
+  | .statsChiSquareIndependence cx cy => .list [.atom "stats-chi-square-independence", encodeIdent cx, encodeIdent cy]
+  | .statsChiSquareGof obs exp => .list [.atom "stats-chi-square-gof", encodeIdent obs, encodeIdent exp]
+  | .statsOutliers col m fc fts =>
+    .list [.atom "stats-outliers", encodeIdent col, encodeOutlierMethod m, encodeIdent fc, encodeTagSet fts]
+  | .tableProfileEx rt cts =>
+    .list [.atom "table-profile-ex", encodeTagSet rt,
+      .list (cts.map (fun (c, ts) => .list [encodeIdent c, encodeTagSet ts]))]
+  | .chartMakeEx k xc yc cc vc hTitle hTrend hBins =>
+    .list [.atom "chart-make-ex", encodeChartKind k,
+      encodeOpt encodeIdent xc, encodeOpt encodeIdent yc, encodeOpt encodeIdent cc, encodeOpt encodeIdent vc,
+      encodeBool hTitle, encodeBool hTrend, encodeBool hBins]
+  | .optSubInt => .atom "opt-sub-int"
+  | .optSubDec => .atom "opt-sub-dec"
+  | .optSubFloat => .atom "opt-sub-float"
+  | .tableEq => .atom "table-eq"
+  | .formatCsv => .atom "format-csv"
+  | .jsonEncode rf => .list [.atom "json-encode", encodeOpt (fun xs => .list (xs.map encodeIdent)) rf]
+  | .listJoin => .atom "list-join"
+  | .promiseAll => .atom "promise-all"
+  | .reportAddHeading lvl => .list [.atom "report-add-heading", encodeNat lvl]
+  | .reportAddMarkdown => .atom "report-add-markdown"
+  | .reportAddKpiRow => .atom "report-add-kpi-row"
+  | .reportAddCallout k => .list [.atom "report-add-callout", .str k]
+  | .reportAddProfile => .atom "report-add-profile"
+  | .reportAddTabs => .atom "report-add-tabs"
+
+def decodeExtPrimOp : SExp → Except String ExtPrimOp
+  | .atom "add-float" => .ok .addFloat
+  | .atom "sub-float" => .ok .subFloat
+  | .atom "mul-float" => .ok .mulFloat
+  | .atom "div-float" => .ok .divFloat
+  | .atom "neg-float" => .ok .negFloat
+  | .atom "abs-float" => .ok .absFloat
+  | .atom "abs-decimal" => .ok .absDecimal
+  | .atom "abs-int" => .ok .absInt
+  | .atom "round-float" => .ok .roundFloat
+  | .atom "round-float-even" => .ok .roundFloatEven
+  | .atom "round-decimal" => .ok .roundDecimal
+  | .atom "round-decimal-even" => .ok .roundDecimalEven
+  | .atom "ceil-float" => .ok .ceilFloat
+  | .atom "floor-float" => .ok .floorFloat
+  | .atom "trunc-float" => .ok .truncFloat
+  | .atom "ceil-decimal" => .ok .ceilDecimal
+  | .atom "floor-decimal" => .ok .floorDecimal
+  | .atom "trunc-decimal" => .ok .truncDecimal
+  | .atom "int-to-float" => .ok .intToFloat
+  | .atom "dec-to-float" => .ok .decToFloat
+  | .atom "val-to-text" => .ok .valToText
+  | .atom "lower-text" => .ok .lowerText
+  | .atom "upper-text" => .ok .upperText
+  | .atom "text-len" => .ok .textLen
+  | .atom "slice-text" => .ok .sliceText
+  | .atom "starts-with-text" => .ok .startsWithText
+  | .atom "ends-with-text" => .ok .endsWithText
+  | .atom "regex-match" => .ok .regexMatch
+  | .atom "regex-extract" => .ok .regexExtract
+  | .atom "regex-replace" => .ok .regexReplace
+  | .atom "json-get" => .ok .jsonGet
+  | .atom "try-parse-date" => .ok .tryParseDate
+  | .atom "try-parse-int" => .ok .tryParseInt
+  | .atom "try-parse-decimal" => .ok .tryParseDecimal
+  | .atom "try-parse-float" => .ok .tryParseFloat
+  | .atom "in-list" => .ok .inList
+  | .list [.atom "is-variant", c] => .isVariant <$> decodeIdent c
+  | .atom "clamp-int" => .ok .clampInt
+  | .atom "clamp-float" => .ok .clampFloat
+  | .atom "clamp-decimal" => .ok .clampDecimal
+  | .atom "round-to-float" => .ok .roundToFloat
+  | .atom "round-to-float-even" => .ok .roundToFloatEven
+  | .list [.atom "date-trunc-unit", .str u] => .ok (.dateTruncUnit u)
+  | .atom "date-trunc-duration" => .ok .dateTruncDuration
+  | .atom "months-between" => .ok .monthsBetween
+  | .atom "in-tz" => .ok .inTz
+  | .atom "date-in-tz" => .ok .dateInTz
+  | .atom "add-days" => .ok .addDays
+  | .atom "days-between" => .ok .daysBetween
+  | .atom "date-year" => .ok .dateYear
+  | .atom "at-midnight-in-tz" => .ok .atMidnightInTz
+  | .atom "make-duration" => .ok .makeDuration
+  | .atom "list-first" => .ok .listFirst
+  | .atom "list-first-bang" => .ok .listFirstBang
+  | .atom "table-empty" => .ok .tableEmpty
+  | .list [.atom "table-first-bang", rt] => .tableFirstBang <$> decodeIdent rt
+  | .list [.atom "table-rows-to-list", rt] => .tableRowsToList <$> decodeIdent rt
+  | .list [.atom "table-col-sum", c] => .tableColSum <$> decodeIdent c
+  | .list [.atom "table-col-mean", c] => .tableColMean <$> decodeIdent c
+  | .list [.atom "table-col-stddev", c] => .tableColStddev <$> decodeIdent c
+  | .list [.atom "table-build-dynamic", s] => .tableBuildDynamic <$> decodeTableTy s
+  | .list [.atom "table-coerce", s] => .tableCoerce <$> decodeTableTy s
+  | .list [.atom "record-field", tn, fn, idx] =>
+    .recordField <$> decodeIdent tn <*> decodeIdent fn <*> decodeNat idx
+  | .list [.atom "stats-welch-ttest", col] => .statsWelchTTest <$> decodeIdent col
+  | .list [.atom "stats-corr-spearman", cx, cy] =>
+    .statsCorrSpearman <$> decodeIdent cx <*> decodeIdent cy
+  | .atom "linear-model-predict" => .ok .linearModelPredict
+  | .list [.atom "stats-chi-square-independence", cx, cy] =>
+    .statsChiSquareIndependence <$> decodeIdent cx <*> decodeIdent cy
+  | .list [.atom "stats-chi-square-gof", obs, exp] =>
+    .statsChiSquareGof <$> decodeIdent obs <*> decodeIdent exp
+  | .list [.atom "stats-outliers", col, m, fc, fts] =>
+    .statsOutliers <$> decodeIdent col <*> decodeOutlierMethod m <*> decodeIdent fc <*> decodeTagSet fts
+  | .list [.atom "table-profile-ex", rt, .list cts] => do
+    let rowTags ← decodeTagSet rt
+    let colTags ← mapDecode (fun
+      | .list [c, ts] => Prod.mk <$> decodeIdent c <*> decodeTagSet ts
+      | _ => .error "expected (col, tags) pair") cts
+    .ok (.tableProfileEx rowTags colTags)
+  | .list [.atom "chart-make-ex", k, xc, yc, cc, vc, hTitle, hTrend, hBins] =>
+    .chartMakeEx <$> decodeChartKind k <*> decodeOpt decodeIdent xc <*> decodeOpt decodeIdent yc <*>
+      decodeOpt decodeIdent cc <*> decodeOpt decodeIdent vc <*>
+      decodeBool hTitle <*> decodeBool hTrend <*> decodeBool hBins
+  | .atom "opt-sub-int" => .ok .optSubInt
+  | .atom "opt-sub-dec" => .ok .optSubDec
+  | .atom "opt-sub-float" => .ok .optSubFloat
+  | .atom "table-eq" => .ok .tableEq
+  | .atom "format-csv" => .ok .formatCsv
+  | .list [.atom "json-encode", rf] =>
+    .jsonEncode <$> decodeOpt (fun
+      | .list xs => mapDecode decodeIdent xs
+      | _ => .error "expected ident list in json-encode") rf
+  | .atom "list-join" => .ok .listJoin
+  | .atom "promise-all" => .ok .promiseAll
+  | .list [.atom "report-add-heading", lvl] => .reportAddHeading <$> decodeNat lvl
+  | .atom "report-add-markdown" => .ok .reportAddMarkdown
+  | .atom "report-add-kpi-row" => .ok .reportAddKpiRow
+  | .list [.atom "report-add-callout", .str k] => .ok (.reportAddCallout k)
+  | .atom "report-add-profile" => .ok .reportAddProfile
+  | .atom "report-add-tabs" => .ok .reportAddTabs
+  | _ => .error "invalid ExtPrimOp"
 
 def encodePrimOp : PrimOp → SExp
   | .someVal t => .list [.atom "some-val", encodeTy t]
@@ -523,6 +775,11 @@ def encodePrimOp : PrimOp → SExp
   | .reportAddSummary => .atom "report-add-summary"
   | .reportAddChart => .atom "report-add-chart"
   | .reportAddTable => .atom "report-add-table"
+  | .upcastLTy tgt => .list [.atom "upcast-lty", encodeLTy tgt]
+  | .assertCond msg => .list [.atom "assert-cond", .str msg]
+  | .promiseUnique cols => .list [.atom "promise-unique", .list (cols.map encodeIdent)]
+  | .listNth => .atom "list-nth"
+  | .ext op => .list [.atom "ext", encodeExtPrimOp op]
 
 def decodePrimOp : SExp → Except String PrimOp
   | .list [.atom "some-val", t] => .someVal <$> decodeTy t
@@ -583,7 +840,145 @@ def decodePrimOp : SExp → Except String PrimOp
   | .atom "report-add-summary" => .ok .reportAddSummary
   | .atom "report-add-chart" => .ok .reportAddChart
   | .atom "report-add-table" => .ok .reportAddTable
+  | .list [.atom "upcast-lty", tgt] => .upcastLTy <$> decodeLTy tgt
+  | .list [.atom "assert-cond", .str msg] => .ok (.assertCond msg)
+  | .list [.atom "promise-unique", .list cols] => .promiseUnique <$> mapDecode decodeIdent cols
+  | .atom "list-nth" => .ok .listNth
+  | .list [.atom "ext", op] => .ext <$> decodeExtPrimOp op
   | _ => .error "invalid PrimOp"
+
+def encodeExtHostOp : ExtHostOp → SExp
+  | .writePrivate tgt => .list [.atom "write-private", encodeWritePrivateTarget tgt]
+  | .fakeArgsOf => .atom "fake-args-of"
+  | .argsFirst => .atom "args-first"
+  | .fakeFilesInMemory => .atom "fake-files-in-memory"
+  | .fakeWriteFiles r allows => .list [.atom "fake-write-files", .str r, encodeTagSet allows]
+  | .fakeFilesMakeWriter r allows => .list [.atom "fake-files-make-writer", .str r, encodeTagSet allows]
+  | .fakeWriteFilesMap => .atom "fake-write-files-map"
+  | .fakeWriteFilesPaths => .atom "fake-write-files-paths"
+  | .fakeDbInMemory db tbls => .list [.atom "fake-db-in-memory", encodeIdent db, .list (tbls.map encodeIdent)]
+  | .fakeWriteTable db tbl cols rt allows =>
+    .list [.atom "fake-write-table", encodeIdent db, encodeIdent tbl,
+      .list (cols.map encodeColSpec), encodeTagSet rt, encodeTagSet allows]
+  | .fakeWriteTableUpsertCount => .atom "fake-write-table-upsert-count"
+  | .fakeWriteTableRowCount => .atom "fake-write-table-row-count"
+  | .fakeConsoleLines => .atom "fake-console-lines"
+  | .fakeConsoleErrors => .atom "fake-console-errors"
+  | .fakeConsoleTables => .atom "fake-console-tables"
+  | .consolePrintDynamicTable => .atom "console-print-dynamic-table"
+  | .consolePrintChart => .atom "console-print-chart"
+  | .consolePrintProfile => .atom "console-print-profile"
+  | .readJsonl s => .list [.atom "read-jsonl", encodeIdent s]
+  | .openSqlite => .atom "open-sqlite"
+  | .readCsvEx s errOnBad coerceInt reqVer =>
+    .list [.atom "read-csv-ex", encodeIdent s, encodeBool errOnBad, encodeBool coerceInt, encodeBool reqVer]
+  | .readParquetVerified s => .list [.atom "read-parquet-verified", encodeIdent s]
+  | .readXlsx s sheet => .list [.atom "read-xlsx", encodeIdent s, encodeOpt SExp.str sheet]
+  | .writeCsv => .atom "write-csv"
+  | .writeJsonl => .atom "write-jsonl"
+  | .writeReportMarkdown => .atom "write-report-markdown"
+  | .writeChartSvg => .atom "write-chart-svg"
+  | .writeTableUpsert kc allows => .list [.atom "write-table-upsert", encodeIdent kc, encodeTagSet allows]
+  | .rawSqlQuery db sql s => .list [.atom "raw-sql-query", encodeIdent db, .str sql, encodeTableTy s]
+  | .fakeHttps h allows => .list [.atom "fake-https-ext", .str h, encodeTagSet allows]
+  | .fakeHttpsRequests => .atom "fake-https-requests"
+  | .fakeHttpsBodies => .atom "fake-https-bodies"
+  | .httpsPostJson => .atom "https-post-json"
+  | .httpsPutJson => .atom "https-put-json"
+  | .fakeLocalHttp tgt allows => .list [.atom "fake-local-http", encodeLocalHttpTarget tgt, encodeTagSet allows]
+  | .fakeLocalSocket tgt allows => .list [.atom "fake-local-socket", encodeLocalSocketTarget tgt, encodeTagSet allows]
+  | .fakeLocalHttpRequests => .atom "fake-local-http-requests"
+  | .fakeLocalHttpBodies => .atom "fake-local-http-bodies"
+  | .fakeLocalSocketRequests => .atom "fake-local-socket-requests"
+  | .fakeLocalSocketBodies => .atom "fake-local-socket-bodies"
+  | .localHttpGetJson => .atom "local-http-get-json"
+  | .localHttpPostJson => .atom "local-http-post-json"
+  | .localHttpPutJson => .atom "local-http-put-json"
+  | .localHttpDeleteJson => .atom "local-http-delete-json"
+  | .localSocketGetJson => .atom "local-socket-get-json"
+  | .localSocketPostJson => .atom "local-socket-post-json"
+  | .localSocketPutJson => .atom "local-socket-put-json"
+  | .localSocketDeleteJson => .atom "local-socket-delete-json"
+  | .jsonParseTable s => .list [.atom "json-parse-table", encodeIdent s]
+  | .jsonHas => .atom "json-has"
+  | .jsonBoolAt => .atom "json-bool-at"
+  | .jsonTextAt => .atom "json-text-at"
+  | .jsonIntAt => .atom "json-int-at"
+  | .rebindFakeSecret name => .list [.atom "rebind-fake-secret", .str name]
+  | .rebindFakeHttps h allows => .list [.atom "rebind-fake-https", .str h, encodeTagSet allows]
+  | .rebindFakeLocalHttp tgt allows => .list [.atom "rebind-fake-local-http", encodeLocalHttpTarget tgt, encodeTagSet allows]
+  | .rebindFakeLocalSocket tgt allows => .list [.atom "rebind-fake-local-socket", encodeLocalSocketTarget tgt, encodeTagSet allows]
+
+def decodeExtHostOp : SExp → Except String ExtHostOp
+  | .list [.atom "write-private", tgt] => .writePrivate <$> decodeWritePrivateTarget tgt
+  | .atom "fake-args-of" => .ok .fakeArgsOf
+  | .atom "args-first" => .ok .argsFirst
+  | .atom "fake-files-in-memory" => .ok .fakeFilesInMemory
+  | .list [.atom "fake-write-files", .str r, allows] => .fakeWriteFiles r <$> decodeTagSet allows
+  | .list [.atom "fake-files-make-writer", .str r, allows] => .fakeFilesMakeWriter r <$> decodeTagSet allows
+  | .atom "fake-write-files-map" => .ok .fakeWriteFilesMap
+  | .atom "fake-write-files-paths" => .ok .fakeWriteFilesPaths
+  | .list [.atom "fake-db-in-memory", db, .list tbls] =>
+    .fakeDbInMemory <$> decodeIdent db <*> mapDecode decodeIdent tbls
+  | .list [.atom "fake-write-table", db, tbl, .list cs, rt, allows] =>
+    .fakeWriteTable <$> decodeIdent db <*> decodeIdent tbl <*>
+      mapDecode decodeColSpec cs <*> decodeTagSet rt <*> decodeTagSet allows
+  | .atom "fake-write-table-upsert-count" => .ok .fakeWriteTableUpsertCount
+  | .atom "fake-write-table-row-count" => .ok .fakeWriteTableRowCount
+  | .atom "fake-console-lines" => .ok .fakeConsoleLines
+  | .atom "fake-console-errors" => .ok .fakeConsoleErrors
+  | .atom "fake-console-tables" => .ok .fakeConsoleTables
+  | .atom "console-print-dynamic-table" => .ok .consolePrintDynamicTable
+  | .atom "console-print-chart" => .ok .consolePrintChart
+  | .atom "console-print-profile" => .ok .consolePrintProfile
+  | .list [.atom "read-jsonl", s] => .readJsonl <$> decodeIdent s
+  | .atom "open-sqlite" => .ok .openSqlite
+  | .list [.atom "read-csv-ex", s, errOnBad, coerceInt, reqVer] =>
+    .readCsvEx <$> decodeIdent s <*> decodeBool errOnBad <*> decodeBool coerceInt <*> decodeBool reqVer
+  | .list [.atom "read-parquet-verified", s] => .readParquetVerified <$> decodeIdent s
+  | .list [.atom "read-xlsx", s, sheet] =>
+    .readXlsx <$> decodeIdent s <*> decodeOpt (fun | .str x => .ok x | _ => .error "expected sheet string") sheet
+  | .atom "write-csv" => .ok .writeCsv
+  | .atom "write-jsonl" => .ok .writeJsonl
+  | .atom "write-report-markdown" => .ok .writeReportMarkdown
+  | .atom "write-chart-svg" => .ok .writeChartSvg
+  | .list [.atom "write-table-upsert", kc, allows] =>
+    .writeTableUpsert <$> decodeIdent kc <*> decodeTagSet allows
+  | .list [.atom "raw-sql-query", db, .str sql, s] =>
+    .rawSqlQuery <$> decodeIdent db <*> pure sql <*> decodeTableTy s
+  | .list [.atom "fake-https-ext", .str h, allows] => .fakeHttps h <$> decodeTagSet allows
+  | .atom "fake-https-requests" => .ok .fakeHttpsRequests
+  | .atom "fake-https-bodies" => .ok .fakeHttpsBodies
+  | .atom "https-post-json" => .ok .httpsPostJson
+  | .atom "https-put-json" => .ok .httpsPutJson
+  | .list [.atom "fake-local-http", tgt, allows] =>
+    .fakeLocalHttp <$> decodeLocalHttpTarget tgt <*> decodeTagSet allows
+  | .list [.atom "fake-local-socket", tgt, allows] =>
+    .fakeLocalSocket <$> decodeLocalSocketTarget tgt <*> decodeTagSet allows
+  | .atom "fake-local-http-requests" => .ok .fakeLocalHttpRequests
+  | .atom "fake-local-http-bodies" => .ok .fakeLocalHttpBodies
+  | .atom "fake-local-socket-requests" => .ok .fakeLocalSocketRequests
+  | .atom "fake-local-socket-bodies" => .ok .fakeLocalSocketBodies
+  | .atom "local-http-get-json" => .ok .localHttpGetJson
+  | .atom "local-http-post-json" => .ok .localHttpPostJson
+  | .atom "local-http-put-json" => .ok .localHttpPutJson
+  | .atom "local-http-delete-json" => .ok .localHttpDeleteJson
+  | .atom "local-socket-get-json" => .ok .localSocketGetJson
+  | .atom "local-socket-post-json" => .ok .localSocketPostJson
+  | .atom "local-socket-put-json" => .ok .localSocketPutJson
+  | .atom "local-socket-delete-json" => .ok .localSocketDeleteJson
+  | .list [.atom "json-parse-table", s] => .jsonParseTable <$> decodeIdent s
+  | .atom "json-has" => .ok .jsonHas
+  | .atom "json-bool-at" => .ok .jsonBoolAt
+  | .atom "json-text-at" => .ok .jsonTextAt
+  | .atom "json-int-at" => .ok .jsonIntAt
+  | .list [.atom "rebind-fake-secret", .str name] => .ok (.rebindFakeSecret name)
+  | .list [.atom "rebind-fake-https", .str h, allows] => .rebindFakeHttps h <$> decodeTagSet allows
+  | .list [.atom "rebind-fake-local-http", tgt, allows] =>
+    .rebindFakeLocalHttp <$> decodeLocalHttpTarget tgt <*> decodeTagSet allows
+  | .list [.atom "rebind-fake-local-socket", tgt, allows] =>
+    .rebindFakeLocalSocket <$> decodeLocalSocketTarget tgt <*> decodeTagSet allows
+  | _ => .error "invalid ExtHostOp"
 
 def encodeHostOp : HostOp → SExp
   | .argsGet => .atom "args-get"
@@ -606,6 +1001,7 @@ def encodeHostOp : HostOp → SExp
   | .fakeDB db => .list [.atom "fake-db", encodeIdent db]
   | .fakeHttps host allows => .list [.atom "fake-https", .str host, encodeTagSet allows]
   | .fakeSecret name => .list [.atom "fake-secret", .str name]
+  | .ext op => .list [.atom "ext", encodeExtHostOp op]
 
 def decodeHostOp : SExp → Except String HostOp
   | .atom "args-get" => .ok .argsGet
@@ -628,6 +1024,7 @@ def decodeHostOp : SExp → Except String HostOp
   | .list [.atom "fake-db", db] => .fakeDB <$> decodeIdent db
   | .list [.atom "fake-https", .str host, allows] => .fakeHttps host <$> decodeTagSet allows
   | .list [.atom "fake-secret", .str name] => .ok (.fakeSecret name)
+  | .list [.atom "ext", op] => .ext <$> decodeExtHostOp op
   | _ => .error "invalid HostOp"
 
 def encodeBugKind : BugKind → SExp
@@ -635,6 +1032,7 @@ def encodeBugKind : BugKind → SExp
   | .decimalOverflow => .atom "decimal-overflow"
   | .divByZero => .atom "div-by-zero"
   | .unwrapNone => .atom "unwrap-none"
+  | .boundsOutOfRange => .atom "bounds-out-of-range"
   | .joinCardinality => .atom "join-cardinality"
   | .promiseViolation => .atom "promise-violation"
   | .schemaConstraint => .atom "schema-constraint"
@@ -647,6 +1045,7 @@ def decodeBugKind : SExp → Except String BugKind
   | .atom "decimal-overflow" => .ok .decimalOverflow
   | .atom "div-by-zero" => .ok .divByZero
   | .atom "unwrap-none" => .ok .unwrapNone
+  | .atom "bounds-out-of-range" => .ok .boundsOutOfRange
   | .atom "join-cardinality" => .ok .joinCardinality
   | .atom "promise-violation" => .ok .promiseViolation
   | .atom "schema-constraint" => .ok .schemaConstraint
@@ -750,6 +1149,7 @@ def decodeJoinOn : SExp → Except String JoinOn
 
 def encodeAggOp : AggOp → SExp
   | .count => .atom "count"
+  | .countIf => .atom "count-if"
   | .countDistinct => .atom "count-distinct"
   | .sum => .atom "sum"
   | .mean => .atom "mean"
@@ -764,6 +1164,7 @@ def encodeAggOp : AggOp → SExp
 
 def decodeAggOp : SExp → Except String AggOp
   | .atom "count" => .ok .count
+  | .atom "count-if" => .ok .countIf
   | .atom "count-distinct" => .ok .countDistinct
   | .atom "sum" => .ok .sum
   | .atom "mean" => .ok .mean
@@ -882,6 +1283,10 @@ def encodePlan : Plan → SExp
   | .derive p items => .list [.atom "derive", encodePlan p, .list (items.map encodeDeriveItem)]
   | .filter p re => .list [.atom "filter", encodePlan p, encodeRowExpr re]
   | .distinct p cs => .list [.atom "distinct", encodePlan p, .list (cs.map encodeIdent)]
+  | .dedupeBy p ks obs keep =>
+    .list [.atom "dedupe-by", encodePlan p, .list (ks.map encodeIdent),
+      .list (obs.map (fun (c, d) => .list [encodeIdent c, encodeSortDir d])),
+      encodeDedupeKeep keep]
   | .sort p ks =>
     .list [.atom "sort", encodePlan p,
       .list (ks.map (fun (c, d) => .list [encodeIdent c, encodeSortDir d]))]
@@ -893,9 +1298,15 @@ def encodePlan : Plan → SExp
   | .groupBy p ks => .list [.atom "group-by", encodePlan p, .list (ks.map encodeIdent)]
   | .summarize p aggs dk =>
     .list [.atom "summarize", encodePlan p, .list (aggs.map encodeAggItem), encodeOpt encodeIdent dk]
+  | .summaryPost p derives drops =>
+    .list [.atom "summary-post", encodePlan p,
+      .list (derives.map (fun (n, re, ak) => .list [encodeIdent n, encodeRowExpr re, encodeAggKind ak])),
+      .list (drops.map encodeIdent)]
   | .suppressSmallGroups p k db m =>
     .list [.atom "suppress-small-groups", encodePlan p, encodeNat k,
       encodeOpt encodeIdent db, encodeSuppressMode m]
+  | .shuffle p seed =>
+    .list [.atom "shuffle", encodePlan p, encodeExpr seed]
   | .suppressSmallCells p byCols k db =>
     .list [.atom "suppress-small-cells", encodePlan p, .list (byCols.map encodeIdent),
       encodeNat k, encodeOpt encodeIdent db]
@@ -907,11 +1318,19 @@ def encodePlan : Plan → SExp
   | .pivotWider p nf vf scs fill =>
     .list [.atom "pivot-wider", encodePlan p, encodeIdent nf, encodeIdent vf,
       .list (scs.map encodeIdent), encodeLiteral fill]
+  | .pivotLonger p cs nt vt vty vts =>
+    .list [.atom "pivot-longer", encodePlan p, .list (cs.map encodeIdent),
+      encodeIdent nt, encodeIdent vt, encodeScalarTy vty, encodeTagSet vts]
   | .crosstab p r c v fill =>
     .list [.atom "crosstab", encodePlan p, encodeIdent r, encodeIdent c,
       encodeIdent v, encodeLiteral fill]
   | .redact p c rep => .list [.atom "redact", encodePlan p, encodeIdent c, .str rep]
-  | .pseudonymize p c sec => .list [.atom "pseudonymize", encodePlan p, encodeIdent c, encodeExpr sec]
+  | .pseudonymize p c sec ver clears =>
+    if ver.isNone && clears == ["pii"] then
+      .list [.atom "pseudonymize", encodePlan p, encodeIdent c, encodeExpr sec]
+    else
+      .list [.atom "pseudonymize-v1", encodePlan p, encodeIdent c, encodeExpr sec,
+        encodeOpt SExp.str ver, .list (clears.map encodeIdent)]
 end
 
 mutual
@@ -984,6 +1403,14 @@ partial def decodePlan : SExp → Except String Plan
     .filter <$> decodePlan p <*> decodeRowExpr re
   | .list [.atom "distinct", p, .list cs] =>
     .distinct <$> decodePlan p <*> mapDecode decodeIdent cs
+  | .list [.atom "dedupe-by", p, .list ks, .list obs, keep] => do
+    let plan ← decodePlan p
+    let keys ← mapDecode decodeIdent ks
+    let orderBy ← mapDecode (fun
+      | .list [c, d] => Prod.mk <$> decodeIdent c <*> decodeSortDir d
+      | _ => .error "expected dedupe order-by key") obs
+    let k ← decodeDedupeKeep keep
+    .ok (.dedupeBy plan keys orderBy k)
   | .list [.atom "sort", p, .list ks] => do
     let plan ← decodePlan p
     let keys ← mapDecode (fun
@@ -1005,9 +1432,22 @@ partial def decodePlan : SExp → Except String Plan
     .groupBy <$> decodePlan p <*> mapDecode decodeIdent ks
   | .list [.atom "summarize", p, .list aggs, dk] =>
     .summarize <$> decodePlan p <*> mapDecode decodeAggItem aggs <*> decodeOpt decodeIdent dk
+  | .list [.atom "summary-post", p, .list derives, .list drops] => do
+    let plan ← decodePlan p
+    let ds ← mapDecode (fun
+      | .list [n, re, ak] => do
+        let name ← decodeIdent n
+        let rowE ← decodeRowExpr re
+        let aggK ← decodeAggKind ak
+        .ok (name, rowE, aggK)
+      | _ => .error "expected summary-post derive item") derives
+    let dr ← mapDecode decodeIdent drops
+    .ok (.summaryPost plan ds dr)
   | .list [.atom "suppress-small-groups", p, k, db, m] =>
     .suppressSmallGroups <$> decodePlan p <*> decodeNat k <*>
       decodeOpt decodeIdent db <*> decodeSuppressMode m
+  | .list [.atom "shuffle", p, seed] =>
+    .shuffle <$> decodePlan p <*> decodeExpr seed
   | .list [.atom "suppress-small-cells", p, .list byCols, k, db] =>
     .suppressSmallCells <$> decodePlan p <*> mapDecode decodeIdent byCols <*>
       decodeNat k <*> decodeOpt decodeIdent db
@@ -1025,29 +1465,64 @@ partial def decodePlan : SExp → Except String Plan
   | .list [.atom "pivot-wider", p, nf, vf, .list scs, fill] =>
     .pivotWider <$> decodePlan p <*> decodeIdent nf <*> decodeIdent vf <*>
       mapDecode decodeIdent scs <*> decodeLiteral fill
+  | .list [.atom "pivot-longer", p, .list cs, nt, vt, vty, vts] =>
+    .pivotLonger <$> decodePlan p <*> mapDecode decodeIdent cs <*>
+      decodeIdent nt <*> decodeIdent vt <*> decodeScalarTy vty <*> decodeTagSet vts
   | .list [.atom "crosstab", p, r, c, v, fill] =>
     .crosstab <$> decodePlan p <*> decodeIdent r <*> decodeIdent c <*>
       decodeIdent v <*> decodeLiteral fill
   | .list [.atom "redact", p, c, .str rep] =>
     .redact <$> decodePlan p <*> decodeIdent c <*> pure rep
-  | .list [.atom "pseudonymize", p, c, sec] =>
-    .pseudonymize <$> decodePlan p <*> decodeIdent c <*> decodeExpr sec
+  | .list [.atom "pseudonymize", p, c, sec] => do
+    let plan ← decodePlan p
+    let col ← decodeIdent c
+    let s ← decodeExpr sec
+    .ok (.pseudonymize plan col s none ["pii"])
+  | .list [.atom "pseudonymize-v1", p, c, sec, ver, .list cls] => do
+    let plan ← decodePlan p
+    let col ← decodeIdent c
+    let s ← decodeExpr sec
+    let v ← decodeOpt (fun | .str x => .ok x | _ => .error "expected version string") ver
+    let clears ← mapDecode decodeIdent cls
+    .ok (.pseudonymize plan col s v clears)
   | _ => .error "invalid Plan S-expression"
 end
 
 /-! ## Policy, Top-Level Declarations, Metadata Validation & `Program` Wire Codec -/
 
 def encodePolicy (p : Policy) : SExp :=
-  .list [
-    .atom "policy",
-    encodeNat p.minGroupSize,
-    encodeBool p.forbidManualDeclassify,
-    encodeBool p.forbidReplSensitive,
-    encodeTagSet p.allowConsole,
-    .list (p.allowExport.map (fun (r, ts) => .list [.str r, encodeTagSet ts])),
-    .list (p.allowHttps.map (fun (h, ts) => .list [.str h, encodeTagSet ts])),
-    .list (p.allowWrite.map (fun w => .list [encodeIdent w.db, encodeIdent w.table, encodeTagSet w.tags]))
-  ]
+  if p.isLegacyCompatible then
+    .list [
+      .atom "policy",
+      encodeNat p.minGroupSize,
+      encodeBool p.forbidManualDeclassify,
+      encodeBool p.forbidReplSensitive,
+      encodeTagSet p.allowConsole,
+      .list (p.allowExport.map (fun (r, ts) => .list [.str r, encodeTagSet ts])),
+      .list (p.allowHttps.map (fun (h, ts) => .list [.str h, encodeTagSet ts])),
+      .list (p.allowWrite.map (fun w => .list [encodeIdent w.db, encodeIdent w.table, encodeTagSet w.tags]))
+    ]
+  else
+    .list [
+      .atom "policy-v1",
+      encodeNat p.minGroupSize,
+      encodeBool p.forbidManualDeclassify,
+      encodeBool p.forbidReplSensitive,
+      encodeBool p.forbidLocalHttp,
+      encodeBool p.forbidLocalSocket,
+      encodeBool p.forbidRawSql,
+      encodeBool p.forbidHttps,
+      encodeBool p.forbidWriteFiles,
+      encodeBool p.forbidSecret,
+      encodeBool p.requireAttestation,
+      .list (p.trustedPubkeys.map SExp.str),
+      encodeTagSet p.allowConsole,
+      .list (p.allowExport.map (fun (r, ts) => .list [.str r, encodeTagSet ts])),
+      .list (p.allowHttps.map (fun (h, ts) => .list [.str h, encodeTagSet ts])),
+      .list (p.allowLocalHttp.map (fun (h, ts) => .list [.str h, encodeTagSet ts])),
+      .list (p.allowLocalSocket.map (fun (s, ts) => .list [.str s, encodeTagSet ts])),
+      .list (p.allowWrite.map (fun w => .list [encodeIdent w.db, encodeIdent w.table, encodeTagSet w.tags]))
+    ]
 
 def decodePolicy : SExp → Except String Policy
   | .list [.atom "policy", mg, fmd, frs, ac, .list ae, .list ah, .list aw] => do
@@ -1065,6 +1540,45 @@ def decodePolicy : SExp → Except String Policy
       | .list [db, tbl, ts] => PolicyWriteRule.mk <$> decodeIdent db <*> decodeIdent tbl <*> decodeTagSet ts
       | _ => .error "invalid allow-write rule") aw
     .ok { minGroupSize, forbidManualDeclassify, forbidReplSensitive, allowConsole, allowExport, allowHttps, allowWrite }
+  | .list [
+      .atom "policy-v1", mg, fmd, frs, flh, fls, frq, fht, fwf, fsc, rat,
+      .list tp, ac, .list ae, .list ah, .list alh, .list als, .list aw
+    ] => do
+    let minGroupSize ← decodeNat mg
+    let forbidManualDeclassify ← decodeBool fmd
+    let forbidReplSensitive ← decodeBool frs
+    let forbidLocalHttp ← decodeBool flh
+    let forbidLocalSocket ← decodeBool fls
+    let forbidRawSql ← decodeBool frq
+    let forbidHttps ← decodeBool fht
+    let forbidWriteFiles ← decodeBool fwf
+    let forbidSecret ← decodeBool fsc
+    let requireAttestation ← decodeBool rat
+    let trustedPubkeys ← mapDecode (fun
+      | .str k => .ok k
+      | _ => .error "invalid trusted pubkey string") tp
+    let allowConsole ← decodeTagSet ac
+    let allowExport ← mapDecode (fun
+      | .list [.str r, ts] => Prod.mk r <$> decodeTagSet ts
+      | _ => .error "invalid allow-export rule") ae
+    let allowHttps ← mapDecode (fun
+      | .list [.str h, ts] => Prod.mk h <$> decodeTagSet ts
+      | _ => .error "invalid allow-https rule") ah
+    let allowLocalHttp ← mapDecode (fun
+      | .list [.str h, ts] => Prod.mk h <$> decodeTagSet ts
+      | _ => .error "invalid allow-local-http rule") alh
+    let allowLocalSocket ← mapDecode (fun
+      | .list [.str s, ts] => Prod.mk s <$> decodeTagSet ts
+      | _ => .error "invalid allow-local-socket rule") als
+    let allowWrite ← mapDecode (fun
+      | .list [db, tbl, ts] => PolicyWriteRule.mk <$> decodeIdent db <*> decodeIdent tbl <*> decodeTagSet ts
+      | _ => .error "invalid allow-write rule") aw
+    .ok {
+      minGroupSize, forbidManualDeclassify, forbidReplSensitive,
+      forbidLocalHttp, forbidLocalSocket, forbidRawSql, forbidHttps,
+      forbidWriteFiles, forbidSecret, requireAttestation, trustedPubkeys,
+      allowConsole, allowExport, allowHttps, allowLocalHttp, allowLocalSocket, allowWrite
+    }
   | _ => .error "expected (policy ...)"
 
 def encodeDataDecl (d : DataDecl) : SExp :=
@@ -1196,7 +1710,7 @@ def printProgram (prog : Program) : String :=
   ]
   printSExp sexp ++ "\n"
 
-/-- Parse a canonical `(dana-core 0.1 ...)` wire document into a `Program`.
+/-- Parse a canonical `(dana-core 1.0 ...)` or `(dana-core 0.1 ...)` wire document into a `Program`.
     Immediately rejects unknown versions, raw control characters, and malformed metadata. -/
 def parseProgram (wire : String) : Except String Program := do
   let sexp ← parseCanonicalSExp wire
@@ -1210,8 +1724,8 @@ def parseProgram (wire : String) : Except String Program := do
       .list (.atom "funs" :: funItems),
       entrySExp,
       metaSExp] =>
-    if ver != "0.1" then
-      .error s!"unsupported dana-core wire version '{ver}' (expected 0.1)"
+    if ver != "0.1" && ver != "1.0" then
+      .error s!"unsupported dana-core wire version '{ver}' (expected 0.1 or 1.0)"
     else do
       let tags ← mapDecode decodeIdent tagItems
       let policy ← decodeOpt decodePolicy polSExp
@@ -1221,8 +1735,10 @@ def parseProgram (wire : String) : Except String Program := do
       let funs ← mapDecode decodeFunDecl funItems
       let entry ← decodeOpt decodeIdent entrySExp
       let metadata ← decodeMetadata metaSExp
+      let parsedVer : CoreVersion :=
+        if ver == "0.1" then { major := 0, minor := 1 } else { major := 1, minor := 0 }
       let prog : Program := {
-        version := { major := 0, minor := 1 }
+        version := parsedVer
         tags, policy, datas, schemas, consts, funs, entry, metadata
       }
       if printProgram prog != wire then
@@ -1230,10 +1746,10 @@ def parseProgram (wire : String) : Except String Program := do
       else
         .ok prog
   | .list (.atom "dana-core" :: .atom ver :: _) =>
-    if ver != "0.1" then
-      .error s!"unsupported dana-core wire version '{ver}' (expected 0.1)"
-    else .error "malformed (dana-core 0.1 ...) payload structure"
-  | _ => .error "expected top-level (dana-core 0.1 ...)"
+    if ver != "0.1" && ver != "1.0" then
+      .error s!"unsupported dana-core wire version '{ver}' (expected 0.1 or 1.0)"
+    else .error s!"malformed (dana-core {ver} ...) payload structure"
+  | _ => .error "expected top-level (dana-core 1.0 ...)"
 
 /-! ## Canonical Observable `Report` Wire Printer -/
 

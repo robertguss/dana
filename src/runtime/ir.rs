@@ -429,11 +429,7 @@ impl ExecDeriveItem {
 }
 
 /// Tie-breaking rule for first-class [`ExecPlan::DedupeBy`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DedupeKeep {
-    First,
-    Last,
-}
+pub use crate::core::syntax::DedupeKeep;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExecPlan {
@@ -2895,6 +2891,8 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                         input,
                         col: col.clone(),
                         secret,
+                        version: None,
+                        clears: vec!["pii".to_string()],
                     });
                 }
             },

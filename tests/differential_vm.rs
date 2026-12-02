@@ -1110,6 +1110,10 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                 let op = agg_pool[rng.gen_range(agg_pool.len())];
                 let arg = match op {
                     AggOp::Count => None,
+                    AggOp::CountIf => Some(RowExpr::Prim {
+                        op: PrimOp::Gt,
+                        args: vec![RowExpr::Col("x".into()), RowExpr::Lit(Literal::int(0))],
+                    }),
                     AggOp::CountDistinct | AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => {
                         let col_name = ["x", "d", "f", "opt"][rng.gen_range(4)];
                         Some(RowExpr::Col(col_name.into()))
@@ -1652,6 +1656,8 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                     input: Box::new(Plan::SourceExpr(Box::new(tbl))),
                     col: "email".into(),
                     secret: Box::new(Expr::Var("sec".into())),
+                    version: None,
+                    clears: vec!["pii".into()],
                 }
             };
             let plan = Plan::Sort {
@@ -3145,6 +3151,8 @@ fn build_triple_parity_corpus() -> Vec<(&'static str, Program, Option<&'static s
                             input: Box::new(Plan::SourceExpr(Box::new(tbl))),
                             col: "email".into(),
                             secret: Box::new(Expr::Var("salt".into())),
+                            version: None,
+                            clears: vec!["pii".into()],
                         }),
                     ),
                 }],

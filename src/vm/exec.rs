@@ -1894,6 +1894,74 @@ fn eval_core_plan_to_table(
             )
             .map_err(VmStep::boxed_op_err)
         }
+        Plan::DedupeBy {
+            input,
+            keys,
+            order_by,
+            keep,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_dedupe_by(t, keys, order_by, *keep, cfg).map_err(VmStep::boxed_op_err)
+        }
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => {
+            let Ok(PlanTy::Table(out_tt)) =
+                check_plan_arc(prog, env.as_arc_ty_env(), pc, true, plan, false)
+            else {
+                return Err(Box::new(VmStep::Wrong));
+            };
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            let tv = t.into_table_val();
+            match crate::oracle::eval::eval_summary_post(
+                fuel_next, prog, env, tv.cols, tv.rows, derives, drops,
+            ) {
+                crate::oracle::eval::EvalStep::Ok(v) => {
+                    let Some(res_tv) = v.into_table() else {
+                        return Err(Box::new(VmStep::Wrong));
+                    };
+                    Ok(VmTable::from_table_val(
+                        &TableVal {
+                            cols: out_tt.cols,
+                            rows: res_tv.rows,
+                        },
+                        cfg.batch_size,
+                    ))
+                }
+                crate::oracle::eval::EvalStep::Stopped(b) => Err(Box::new(VmStep::Stopped(b))),
+                crate::oracle::eval::EvalStep::OutOfFuel => Err(Box::new(VmStep::OutOfFuel)),
+                crate::oracle::eval::EvalStep::Failed(m) => Err(Box::new(VmStep::Failed(m))),
+                crate::oracle::eval::EvalStep::Jumped(l, vs) => {
+                    Err(Box::new(VmStep::Jumped(l, vs)))
+                }
+                crate::oracle::eval::EvalStep::Wrong => Err(Box::new(VmStep::Wrong)),
+            }
+        }
+        Plan::Shuffle { input, seed } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            let seed_val = match eval_core_expr_vm(fuel_next, prog, env, pc, world, seed, cfg) {
+                VmStep::Ok(v) => v,
+                other => return Err(Box::new(other)),
+            };
+            let Val::Int(ref n) = seed_val else {
+                return Err(Box::new(VmStep::Wrong));
+            };
+            Ok(op_shuffle(t, seed_from_bigint(n), cfg))
+        }
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_pivot_longer(t, cols, names_to, values_to, value_ty, value_tags, cfg)
+                .map_err(VmStep::boxed_op_err)
+        }
         Plan::Redact {
             input,
             col,
@@ -1902,7 +1970,18 @@ fn eval_core_plan_to_table(
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
             op_redact(t, col, replacement, pc, cfg).map_err(VmStep::boxed_op_err)
         }
-        Plan::Pseudonymize { input, col, secret } => {
+        Plan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => {
+            let Ok(PlanTy::Table(out_tt)) =
+                check_plan_arc(prog, env.as_arc_ty_env(), pc, true, plan, false)
+            else {
+                return Err(Box::new(VmStep::Wrong));
+            };
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
             let sec_val = match eval_core_expr_vm(fuel_next, prog, env, pc, world, secret, cfg) {
                 VmStep::Ok(v) => v,
@@ -1915,7 +1994,7 @@ fn eval_core_plan_to_table(
             else {
                 return Err(Box::new(VmStep::Wrong));
             };
-            let key_mat = match h {
+            let base_key = match h {
                 CapHandle::Real => world
                     .real_secrets
                     .iter()
@@ -1927,7 +2006,19 @@ fn eval_core_plan_to_table(
                     .cloned()
                     .unwrap_or_else(|| s_name.clone()),
             };
-            op_pseudonymize(t, col, &key_mat, None, &[], pc, cfg).map_err(VmStep::boxed_op_err)
+            let key_mat = match version {
+                None => base_key,
+                Some(v) => format!("{v}:{base_key}"),
+            };
+            let mut out = op_pseudonymize(t, col, &key_mat, None, clears, pc, cfg)
+                .map_err(VmStep::boxed_op_err)?;
+            out.cols = out_tt.cols.clone();
+            for b in &mut out.batches {
+                for (c, spec) in b.cols.iter_mut().zip(&out_tt.cols) {
+                    c.spec = spec.clone();
+                }
+            }
+            Ok(out)
         }
         Plan::Crosstab { .. } => Err(Box::new(VmStep::Wrong)),
     }
@@ -2085,7 +2176,7 @@ fn eval_core_expr_vm(
                     else {
                         return VmStep::Wrong;
                     };
-                    let arm_pc = pc.union(&scrut_lty.effective_tags());
+                    let arm_pc = pc.union(&scrut_lty.tags);
                     frames.push(Frame::CaseScrut {
                         fuel_next,
                         env: env.clone(),
@@ -2280,7 +2371,7 @@ fn eval_core_expr_vm(
                         else {
                             return VmStep::Wrong;
                         };
-                        let eff_tags = d_lty.effective_tags().union(&pc);
+                        let eff_tags = prog.lty_full_tags(&d_lty).union(&pc);
                         frames.push(Frame::StopDetail {
                             kind: *kind,
                             eff_tags,
@@ -2605,7 +2696,7 @@ fn match_core_case_val(
     scrut_lty: &LTy,
     arm_pc: &TagSet,
 ) -> Option<(Ident, Vec<(LTy, Val)>)> {
-    let s_tags = scrut_lty.effective_tags().union(arm_pc);
+    let s_tags = scrut_lty.tags.union(arm_pc);
     match (&scrut_lty.ty, scrut_val) {
         (Ty::Bool, Val::Bool(true)) => Some(("true".to_string(), Vec::new())),
         (Ty::Bool, Val::Bool(false)) => Some(("false".to_string(), Vec::new())),
@@ -2884,7 +2975,30 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                 tags: allows.clone(),
                 reason: reason.clone(),
             });
-            VmStep::Ok(v.clone())
+            VmStep::Ok(crate::oracle::eval::strip_tags_from_val(allows, v))
+        }
+        (HostOp::Ext(ext_op), args) => {
+            let moved_w = std::mem::take(w);
+            match crate::oracle::eval::eval_ext_host_op(prog, ext_op, args, moved_w) {
+                crate::oracle::world::Outcome::Ok(v, next_w) => {
+                    *w = next_w;
+                    VmStep::Ok(v)
+                }
+                crate::oracle::world::Outcome::Stopped(b, next_w) => {
+                    *w = next_w;
+                    VmStep::Stopped(b)
+                }
+                crate::oracle::world::Outcome::Failed(m, next_w) => {
+                    *w = next_w;
+                    VmStep::Failed(m)
+                }
+                crate::oracle::world::Outcome::Jumped(l, vs, next_w) => {
+                    *w = next_w;
+                    VmStep::Jumped(l, vs)
+                }
+                crate::oracle::world::Outcome::OutOfFuel => VmStep::OutOfFuel,
+                crate::oracle::world::Outcome::Wrong => VmStep::Wrong,
+            }
         }
         (HostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), Val::Text(_)]) => {
             VmStep::Stopped(Bug {

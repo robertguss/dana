@@ -214,11 +214,18 @@ fn core_rejection_is_e0301_naming_the_function_with_its_span() -> TestResult {
     let tagged_try = tier_checked(TIER_TAGGED_TRY_SRC)?
         .exec
         .try_to_core_program()?;
-    let rejected = check_program(&tagged_try)
+    check_program(&tagged_try).map_err(|e| {
+        format!("Core 1.0 should accept try/case on Result carrying tagged table columns: {e}")
+    })?;
+
+    // Actual flow taint (branching on a scalar [pii] flag before a public jump/sink) stays rejected.
+    let mut scalar_flow = tier_checked(TAGGED_SINK_SRC)?;
+    clear_console_allows(&mut scalar_flow);
+    let rejected = check_program(&scalar_flow.exec.try_to_core_program()?)
         .err()
-        .ok_or("Core accepted a jump out of a branch on a tagged payload")?;
+        .ok_or("Core accepted a scalar [pii] value printed to an untagged console")?;
     assert_eq!(rejected.kind, CheckErrorKind::Flow);
-    assert_eq!(rejected.function.as_deref(), Some("main"));
+    assert_eq!(rejected.function.as_deref(), Some("show"));
     Ok(())
 }
 
@@ -621,10 +628,10 @@ fn tagged_read_through_try_or_case_runs_surface_checked_on_both_engines() -> Tes
          Ok(parsed): parsed\n    Error(failure):\n      return Error(failure)\n  end",
     );
     assert_ne!(case_src, PII_MIN_SRC);
-    for (file, src, verified) in [
-        ("pii_min.dana", PII_MIN_SRC.to_string(), false),
-        ("pii_case.dana", case_src, false),
-        ("no_pii.dana", PII_MIN_SRC.replace(" [pii]", ""), true),
+    for (file, src) in [
+        ("pii_min.dana", PII_MIN_SRC.to_string()),
+        ("pii_case.dana", case_src),
+        ("no_pii.dana", PII_MIN_SRC.replace(" [pii]", "")),
     ] {
         fs::write(dir.join(file), src)?;
         for args in [&["run", file][..], &["run", "--oracle", file]] {
@@ -639,21 +646,14 @@ fn tagged_read_through_try_or_case_runs_surface_checked_on_both_engines() -> Tes
         let json = tier_stdout(&dir, &["check", "--json", file])?;
         let tier = tier_json_field(&json, "formal_tier");
         let reason = tier_json_field(&json, "outside_core_reason");
-        if verified {
-            assert_eq!(
+        assert!(
+            matches!(
                 tier.as_deref(),
-                Some("core-v0.1-lean-verified"),
-                "{file}: {json}"
-            );
-            assert_eq!(reason, None, "{file}: {json}");
-        } else {
-            assert_eq!(tier.as_deref(), Some("surface-checked"), "{file}: {json}");
-            assert!(
-                reason.is_some_and(|r| r
-                    .contains("branch in function `main` on a value that carries tagged columns")),
-                "{file}: {json}"
-            );
-        }
+                Some("core-v0.1-lean-verified" | "core-v1.0-lean-verified")
+            ),
+            "{file}: {json}"
+        );
+        assert_eq!(reason, None, "{file}: {json}");
     }
     fs::remove_dir_all(&dir)?;
     Ok(())

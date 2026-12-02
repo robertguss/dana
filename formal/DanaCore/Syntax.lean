@@ -1,6 +1,6 @@
 /-
   DanaCore/Syntax.lean
-  Dana Core IR v0.1 — Sensitivity algebra, types, expressions, pure relational
+  Dana Core IR v1.0 — Sensitivity algebra, types, expressions, pure relational
   plans, policies, programs, and lossless compiler metadata.
 -/
 
@@ -543,6 +543,26 @@ end TableTy
 
 /-! ## Monomorphic Value & Capability Types (`Ty` and `LTy`) -/
 
+inductive LocalHttpTarget where
+  | pinned (authority : String)
+  | named (name : Ident)
+  deriving DecidableEq, Repr, Inhabited
+
+namespace LocalHttpTarget
+def policyKey : LocalHttpTarget → String
+  | .pinned s | .named s => s
+end LocalHttpTarget
+
+inductive LocalSocketTarget where
+  | pinned (path : String)
+  | named (name : Ident)
+  deriving DecidableEq, Repr, Inhabited
+
+namespace LocalSocketTarget
+def policyKey : LocalSocketTarget → String
+  | .pinned s | .named s => s
+end LocalSocketTarget
+
 mutual
 inductive Ty where
   -- Primitives
@@ -587,6 +607,8 @@ inductive Ty where
       (destRowTags : TagSet) (allows : TagSet)
   | rawReadDB (db : Ident)
   | httpsAllow (host : String) (allows : TagSet)
+  | localHttpAllow (target : LocalHttpTarget) (allows : TagSet)
+  | localSocketAllow (target : LocalSocketTarget) (allows : TagSet)
   | secret (name : String)
   | declassify (allows : TagSet)
   deriving Repr
@@ -643,6 +665,8 @@ def beqTy : Ty → Ty → Bool
     decide (art = brt) && decide (aa = ba)
   | .rawReadDB a1, .rawReadDB b1 => decide (a1 = b1)
   | .httpsAllow ah aa, .httpsAllow bh ba => decide (ah = bh) && decide (aa = ba)
+  | .localHttpAllow atgt aa, .localHttpAllow btgt ba => decide (atgt = btgt) && decide (aa = ba)
+  | .localSocketAllow atgt aa, .localSocketAllow btgt ba => decide (atgt = btgt) && decide (aa = ba)
   | .secret a1, .secret b1 => decide (a1 = b1)
   | .declassify a1, .declassify b1 => decide (a1 = b1)
   | _, _ => false
@@ -669,7 +693,7 @@ theorem beqTy_refl : ∀ (a : Ty), beqTy a a = true
   | .data _ | .table _ | .dynamicTable _ | .chart _ | .report _ | .profile _
   | .console _ | .readDB _ | .rawReadDB _ | .secret _ | .declassify _ => by simp [beqTy]
   | .fn ap _ ar => by simp [beqTy, beqLTyList_refl ap, beqLTy_refl ar]
-  | .writeFiles _ _ | .httpsAllow _ _ => by simp [beqTy]
+  | .writeFiles _ _ | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _ => by simp [beqTy]
   | .writeTable _ _ _ _ _ => by simp [beqTy]
 
 theorem beqLTy_refl : ∀ (a : LTy), beqLTy a a = true
@@ -725,6 +749,10 @@ theorem beqTy_eq : ∀ {a b : Ty}, beqTy a b = true → a = b
     rw [h1, h2, h3, h4, h5]
   | .rawReadDB a1, .rawReadDB b1, h => by simp [beqTy] at h; subst h; rfl
   | .httpsAllow ah aa, .httpsAllow bh ba, h => by
+    simp [beqTy] at h; rw [h.1, h.2]
+  | .localHttpAllow atgt aa, .localHttpAllow btgt ba, h => by
+    simp [beqTy] at h; rw [h.1, h.2]
+  | .localSocketAllow atgt aa, .localSocketAllow btgt ba, h => by
     simp [beqTy] at h; rw [h.1, h.2]
   | .secret a1, .secret b1, h => by simp [beqTy] at h; subst h; rfl
   | .declassify a1, .declassify b1, h => by simp [beqTy] at h; subst h; rfl
@@ -830,6 +858,8 @@ def Ty.allTags : Ty → TagSet
   | .writeFiles _ allows => allows
   | .writeTable _ _ _ _ allows => allows
   | .httpsAllow _ allows => allows
+  | .localHttpAllow _ allows => allows
+  | .localSocketAllow _ allows => allows
   | .declassify allows => allows
 
 def LTy.allTags : LTy → TagSet
@@ -854,6 +884,141 @@ def LTy.effectiveTags : LTy → TagSet
   | .mk (.secret _) ts => (TagSet.singleton "secret").union ts
   | .mk ty ts => ty.allTags.union ts
 
+mutual
+def hasCapOrFnTy : Ty → Bool
+  | .option inner => hasCapOrFnTy inner
+  | .result okTy errTy => hasCapOrFnTy okTy || hasCapOrFnTy errTy
+  | .tuple elems => hasCapOrFnLTyList elems
+  | .list elem => hasCapOrFnLTy elem
+  | .map k v => hasCapOrFnLTy k || hasCapOrFnLTy v
+  | .fn _ _ _
+  | .args | .clock | .console _ | .readFiles | .writeFiles _ _
+  | .readDB _ | .writeTable _ _ _ _ _ | .rawReadDB _
+  | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _
+  | .secret _ | .declassify _ => true
+  | _ => false
+
+def hasCapOrFnLTy : LTy → Bool
+  | .mk ty _ => hasCapOrFnTy ty
+
+def hasCapOrFnLTyList : List LTy → Bool
+  | [] => false
+  | l :: ls => hasCapOrFnLTy l || hasCapOrFnLTyList ls
+end
+
+def stripTagsFromColSpec (clear : TagSet) (c : ColSpec) : ColSpec :=
+  { c with tags := c.tags.diff clear }
+
+def stripTagsFromTableTy (clear : TagSet) (tt : TableTy) : TableTy :=
+  { tt with
+    cols := tt.cols.map (stripTagsFromColSpec clear)
+    rowTags := tt.rowTags.diff clear
+    orderTags := tt.orderTags.diff clear }
+
+mutual
+def stripTagsFromTy (clear : TagSet) : Ty → Ty
+  | .option inner => .option (stripTagsFromTy clear inner)
+  | .result okTy errTy => .result (stripTagsFromTy clear okTy) (stripTagsFromTy clear errTy)
+  | .tuple elems => .tuple (stripTagsFromLTyList clear elems)
+  | .list elem => .list (stripTagsFromLTy clear elem)
+  | .map k v => .map (stripTagsFromLTy clear k) (stripTagsFromLTy clear v)
+  | .table tt => .table (stripTagsFromTableTy clear tt)
+  | .dynamicTable ts => .dynamicTable (ts.diff clear)
+  | .chart ts => .chart (ts.diff clear)
+  | .report ts => .report (ts.diff clear)
+  | .profile ts => .profile (ts.diff clear)
+  | t => t
+
+def stripTagsFromLTy (clear : TagSet) : LTy → LTy
+  | .mk ty ts => .mk (stripTagsFromTy clear ty) (ts.diff clear)
+
+def stripTagsFromLTyList (clear : TagSet) : List LTy → List LTy
+  | [] => []
+  | l :: ls => stripTagsFromLTy clear l :: stripTagsFromLTyList clear ls
+end
+
+def ScalarTy.dataNames : ScalarTy → List Ident
+  | .data n => [n]
+  | .option inner => inner.dataNames
+  | _ => []
+
+def TableTy.dataNames (tt : TableTy) : List Ident :=
+  tt.cols.flatMap (fun c => c.ty.dataNames)
+
+mutual
+def tyDataNames : Ty → List Ident
+  | .option inner => tyDataNames inner
+  | .result okTy errTy => tyDataNames okTy ++ tyDataNames errTy
+  | .tuple elems => ltyListDataNames elems
+  | .list elem => ltyDataNames elem
+  | .map k v => ltyDataNames k ++ ltyDataNames v
+  | .data n => [n]
+  | .table tt => tt.dataNames
+  | .fn params _ ret => ltyListDataNames params ++ ltyDataNames ret
+  | _ => []
+
+def ltyDataNames : LTy → List Ident
+  | .mk ty _ => tyDataNames ty
+
+def ltyListDataNames : List LTy → List Ident
+  | [] => []
+  | l :: ls => ltyDataNames l ++ ltyListDataNames ls
+end
+
+def colSpecTagSubtype (c1 c2 : ColSpec) : Bool :=
+  decide (c1.name = c2.name) &&
+  decide (c1.ty = c2.ty) &&
+  decide (c1.bucketed = c2.bucketed) &&
+  decide (c1.aggKind = c2.aggKind) &&
+  c1.tags.subset c2.tags
+
+def tableTyTagSubtype (t1 t2 : TableTy) : Bool :=
+  decide (t1.cols.length = t2.cols.length) &&
+  (List.zip t1.cols t2.cols).all (fun (c1, c2) => colSpecTagSubtype c1 c2) &&
+  t1.rowTags.subset t2.rowTags &&
+  t1.orderTags.subset t2.orderTags &&
+  decide (t1.groupedBy = t2.groupedBy) &&
+  decide (t1.summarized = t2.summarized) &&
+  decide (t1.distinctBy = t2.distinctBy) &&
+  !t2.summarized &&
+  t2.cols.all (fun c => decide (c.aggKind != .groupKey) || c.tags.subset t2.rowTags)
+
+mutual
+def tyTagSubtype : Ty → Ty → Bool
+  | .unit, .unit => true
+  | .bool, .bool => true
+  | .int, .int => true
+  | .decimal, .decimal => true
+  | .float, .float => true
+  | .text, .text => true
+  | .bytes, .bytes => true
+  | .date, .date => true
+  | .timestamp, .timestamp => true
+  | .duration, .duration => true
+  | .linearModel, .linearModel => true
+  | .statTest, .statTest => true
+  | .data a1, .data b1 => decide (a1 = b1)
+  | .option a1, .option b1 => tyTagSubtype a1 b1
+  | .result ok1 err1, .result ok2 err2 => tyTagSubtype ok1 ok2 && tyTagSubtype err1 err2
+  | .tuple as1, .tuple bs1 => ltyListTagSubtype as1 bs1
+  | .list a1, .list b1 => ltyTagSubtype a1 b1
+  | .map ak av, .map bk bv => ltyTagSubtype ak bk && ltyTagSubtype av bv
+  | .table t1, .table t2 => tableTyTagSubtype t1 t2
+  | .dynamicTable a1, .dynamicTable b1 => a1.subset b1
+  | .chart a1, .chart b1 => a1.subset b1
+  | .report a1, .report b1 => a1.subset b1
+  | .profile a1, .profile b1 => a1.subset b1
+  | _, _ => false
+
+def ltyTagSubtype : LTy → LTy → Bool
+  | .mk aty atags, .mk bty btags => tyTagSubtype aty bty && atags.subset btags
+
+def ltyListTagSubtype : List LTy → List LTy → Bool
+  | [], [] => true
+  | a :: as1, b :: bs1 => ltyTagSubtype a b && ltyListTagSubtype as1 bs1
+  | _, _ => false
+end
+
 /-! ## Numeric Bounds, IEEE-754 Float64 Bits & Literals -/
 
 def int64Min : Int := -9223372036854775808
@@ -876,6 +1041,8 @@ structure Float64 where
 
 namespace Float64
 def zero : Float64 := ⟨0⟩
+def canonicalNaNBits : UInt64 := 0x7ff8000000000000
+def canonicalNaN : Float64 := ⟨canonicalNaNBits⟩
 def isNaN (f : Float64) : Bool :=
   let exp := (f.bits >>> 52) &&& 0x7FF
   let mant := f.bits &&& 0x000FFFFFFFFFFFFF
@@ -905,6 +1072,110 @@ inductive ChartKind where
   | histogram
   | heatmap
   deriving DecidableEq, Repr, Inhabited
+
+inductive OutlierMethod where
+  | zScore
+  | iqr
+  deriving DecidableEq, Repr, Inhabited
+
+inductive ExtPrimOp where
+  -- Float scalar arithmetic & math
+  | addFloat
+  | subFloat
+  | mulFloat
+  | divFloat
+  | negFloat
+  | absFloat
+  | absDecimal
+  | absInt
+  | roundFloat
+  | roundFloatEven
+  | roundDecimal
+  | roundDecimalEven
+  | ceilFloat
+  | floorFloat
+  | truncFloat
+  | ceilDecimal
+  | floorDecimal
+  | truncDecimal
+  | intToFloat
+  | decToFloat
+  -- Formatting / string interpolation conversions
+  | valToText
+  -- Text transforms & predicates
+  | lowerText
+  | upperText
+  | textLen
+  | sliceText
+  | startsWithText
+  | endsWithText
+  | regexMatch
+  | regexExtract
+  | regexReplace
+  | jsonGet
+  -- Safe text parsing (Text -> T?)
+  | tryParseDate
+  | tryParseInt
+  | tryParseDecimal
+  | tryParseFloat
+  -- Membership & variant predicates
+  | inList
+  | isVariant (ctorName : Ident)
+  -- Numeric clamping & step rounding
+  | clampInt
+  | clampFloat
+  | clampDecimal
+  | roundToFloat
+  | roundToFloatEven
+  -- Temporal ops
+  | dateTruncUnit (unit : String)
+  | dateTruncDuration
+  | monthsBetween
+  | inTz
+  | dateInTz
+  | addDays
+  | daysBetween
+  | dateYear
+  | atMidnightInTz
+  | makeDuration
+  -- Collection & table helpers
+  | listFirst
+  | listFirstBang
+  | tableEmpty
+  | tableFirstBang (rowType : Ident)
+  | tableRowsToList (rowType : Ident)
+  | tableColSum (col : Ident)
+  | tableColMean (col : Ident)
+  | tableColStddev (col : Ident)
+  | tableBuildDynamic (schema : TableTy)
+  | tableCoerce (schema : TableTy)
+  | recordField (typeName : Ident) (fieldName : Ident) (fieldIdx : Nat)
+  -- Extended statistics, privacy-aware profile, charts, optional sub, table eq, JSON/CSV, reports
+  | statsWelchTTest (col : Ident)
+  | statsCorrSpearman (colX : Ident) (colY : Ident)
+  | linearModelPredict
+  | statsChiSquareIndependence (colX : Ident) (colY : Ident)
+  | statsChiSquareGof (observed : Ident) (expected : Ident)
+  | statsOutliers (col : Ident) (method : OutlierMethod) (flagCol : Ident) (flagTags : TagSet)
+  | tableProfileEx (rowTags : TagSet) (colTags : List (Ident × TagSet))
+  | chartMakeEx (kind : ChartKind) (xCol : Option Ident) (yCol : Option Ident)
+      (colorCol : Option Ident) (valueCol : Option Ident)
+      (hasTitleExpr : Bool) (hasTrendlineExpr : Bool) (hasBinsExpr : Bool)
+  | optSubInt
+  | optSubDec
+  | optSubFloat
+  | tableEq
+  | formatCsv
+  | jsonEncode (rowFields : Option (List Ident))
+  | listJoin
+  | promiseAll
+  | reportAddHeading (level : Nat)
+  | reportAddMarkdown
+  | reportAddKpiRow
+  | reportAddCallout (kind : String)
+  | reportAddProfile
+  | reportAddTabs
+  deriving DecidableEq, Repr
 
 inductive PrimOp where
   -- Unified Option & Result
@@ -971,6 +1242,81 @@ inductive PrimOp where
   | reportAddSummary
   | reportAddChart
   | reportAddTable
+  -- Core IR v1.0 first-class primitives & extensions
+  | upcastLTy (target : LTy)
+  | assertCond (message : String)
+  | promiseUnique (cols : List Ident)
+  | listNth
+  | ext (op : ExtPrimOp)
+  deriving DecidableEq, Repr
+
+inductive WritePrivateTarget where
+  | writeFile
+  | writeReportHtml
+  | writeParquet
+  | writeXlsx
+  deriving DecidableEq, Repr, Inhabited
+
+inductive ExtHostOp where
+  | writePrivate (target : WritePrivateTarget)
+  | fakeArgsOf
+  | argsFirst
+  | fakeFilesInMemory
+  | fakeWriteFiles (root : String) (allows : TagSet)
+  | fakeFilesMakeWriter (root : String) (allows : TagSet)
+  | fakeWriteFilesMap
+  | fakeWriteFilesPaths
+  | fakeDbInMemory (db : Ident) (tableNames : List Ident)
+  | fakeWriteTable (db : Ident) (table : Ident) (destCols : List ColSpec)
+      (destRowTags : TagSet) (allows : TagSet)
+  | fakeWriteTableUpsertCount
+  | fakeWriteTableRowCount
+  | fakeConsoleLines
+  | fakeConsoleErrors
+  | fakeConsoleTables
+  | consolePrintDynamicTable
+  | consolePrintChart
+  | consolePrintProfile
+  | readJsonl (schema : Ident)
+  | openSqlite
+  | readCsvEx (schema : Ident) (errorOnBadRows : Bool) (coerceIntegralFloats : Bool)
+      (requireVerified : Bool)
+  | readParquetVerified (schema : Ident)
+  | readXlsx (schema : Ident) (sheet : Option String)
+  | writeCsv
+  | writeJsonl
+  | writeReportMarkdown
+  | writeChartSvg
+  | writeTableUpsert (keyCol : Ident) (allows : TagSet)
+  | rawSqlQuery (db : Ident) (sql : String) (outSchema : TableTy)
+  | fakeHttps (host : String) (allows : TagSet)
+  | fakeHttpsRequests
+  | fakeHttpsBodies
+  | httpsPostJson
+  | httpsPutJson
+  | fakeLocalHttp (target : LocalHttpTarget) (allows : TagSet)
+  | fakeLocalSocket (target : LocalSocketTarget) (allows : TagSet)
+  | fakeLocalHttpRequests
+  | fakeLocalHttpBodies
+  | fakeLocalSocketRequests
+  | fakeLocalSocketBodies
+  | localHttpGetJson
+  | localHttpPostJson
+  | localHttpPutJson
+  | localHttpDeleteJson
+  | localSocketGetJson
+  | localSocketPostJson
+  | localSocketPutJson
+  | localSocketDeleteJson
+  | jsonParseTable (schema : Ident)
+  | jsonHas
+  | jsonBoolAt
+  | jsonTextAt
+  | jsonIntAt
+  | rebindFakeSecret (name : String)
+  | rebindFakeHttps (host : String) (allows : TagSet)
+  | rebindFakeLocalHttp (target : LocalHttpTarget) (allows : TagSet)
+  | rebindFakeLocalSocket (target : LocalSocketTarget) (allows : TagSet)
   deriving DecidableEq, Repr
 
 inductive HostOp where
@@ -997,6 +1343,8 @@ inductive HostOp where
   | fakeDB (db : Ident)
   | fakeHttps (host : String) (allows : TagSet)
   | fakeSecret (name : String)
+  -- Core IR v1.0 host extensions
+  | ext (op : ExtHostOp)
   deriving DecidableEq, Repr
 
 inductive BugKind where
@@ -1004,6 +1352,7 @@ inductive BugKind where
   | decimalOverflow
   | divByZero
   | unwrapNone
+  | boundsOutOfRange
   | joinCardinality
   | promiseViolation
   | schemaConstraint
@@ -1037,6 +1386,7 @@ inductive JoinOn where
 inductive AggOp where
   -- Blending aggregates (cleared by `SuppressSmallGroups` when k >= min_group_size)
   | count
+  | countIf
   | countDistinct
   | sum
   | mean
@@ -1053,7 +1403,7 @@ inductive AggOp where
 
 namespace AggOp
 def isBlending : AggOp → Bool
-  | .count | .countDistinct | .sum | .mean
+  | .count | .countIf | .countDistinct | .sum | .mean
   | .stddev | .variance => true
   | .median | .percentile _ | .min | .max | .first | .last => false
 
@@ -1114,6 +1464,11 @@ structure RowLit where
 
 abbrev Suffixes := Option (String × String)
 
+inductive DedupeKeep where
+  | first
+  | last
+  deriving DecidableEq, Repr, Inhabited
+
 mutual
 inductive CaseArm where
   | mk (ctor : Ident) (binders : List Ident) (body : Expr)
@@ -1151,23 +1506,29 @@ inductive Plan where
   | derive (input : Plan) (items : List DeriveItem)
   | filter (input : Plan) (pred : RowExpr)
   | distinct (input : Plan) (cols : List Ident)
+  | dedupeBy (input : Plan) (keys : List Ident) (orderBy : List (Ident × SortDir)) (keep : DedupeKeep)
   | sort (input : Plan) (keys : List (Ident × SortDir))
   | limit (input : Plan) (n : Nat)
   | join (kind : JoinKind) (left : Plan) (right : Plan) (on : JoinOn) (suffixes : Suffixes)
   | union (left : Plan) (right : Plan)
   | groupBy (input : Plan) (keys : List Ident)
   | summarize (input : Plan) (aggs : List AggItem) (distinctKey : Option Ident)
+  | summaryPost (input : Plan) (derives : List (Ident × RowExpr × AggKind)) (drops : List Ident)
   | suppressSmallGroups (input : Plan) (minK : Nat) (distinctBy : Option Ident) (mode : SuppressMode)
+  | shuffle (input : Plan) (seed : Expr)
   | suppressSmallCells (input : Plan) (byCols : List Ident) (minK : Nat) (distinctBy : Option Ident)
   | window (input : Plan) (items : List WindowItem)
   | fillGaps (input : Plan) (col : Ident) (stepMicros : Int) (over : List Ident)
       (fill : List (Ident × Literal))
   | pivotWider (input : Plan) (namesFrom : Ident) (valuesFrom : Ident)
       (staticCols : List Ident) (fill : Literal)
+  | pivotLonger (input : Plan) (cols : List Ident) (namesTo : Ident) (valuesTo : Ident)
+      (valueTy : ScalarTy) (valueTags : TagSet)
   | crosstab (input : Plan) (rowsCol : Ident) (colsCol : Ident)
       (valuesCol : Ident) (fill : Literal)
   | redact (input : Plan) (col : Ident) (replacement : String)
   | pseudonymize (input : Plan) (col : Ident) (secret : Expr)
+      (version : Option String) (clears : List Tag)
   deriving BEq, Repr
 end
 
@@ -1187,11 +1548,35 @@ structure Policy where
   minGroupSize           : Nat := 5
   forbidManualDeclassify : Bool := false
   forbidReplSensitive    : Bool := false
+  forbidLocalHttp        : Bool := false
+  forbidLocalSocket      : Bool := false
+  forbidRawSql           : Bool := false
+  forbidHttps            : Bool := false
+  forbidWriteFiles       : Bool := false
+  forbidSecret           : Bool := false
+  requireAttestation     : Bool := false
+  trustedPubkeys         : List String := []
   allowConsole           : TagSet := TagSet.empty
   allowExport            : List (String × TagSet) := []
   allowHttps             : List (String × TagSet) := []
+  allowLocalHttp         : List (String × TagSet) := []
+  allowLocalSocket       : List (String × TagSet) := []
   allowWrite             : List PolicyWriteRule := []
   deriving DecidableEq, Repr, Inhabited
+
+namespace Policy
+def isLegacyCompatible (p : Policy) : Bool :=
+  !p.forbidLocalHttp &&
+  !p.forbidLocalSocket &&
+  !p.forbidRawSql &&
+  !p.forbidHttps &&
+  !p.forbidWriteFiles &&
+  !p.forbidSecret &&
+  !p.requireAttestation &&
+  p.trustedPubkeys.isEmpty &&
+  p.allowLocalHttp.isEmpty &&
+  p.allowLocalSocket.isEmpty
+end Policy
 
 structure CtorDecl where
   name   : Ident
@@ -1202,6 +1587,85 @@ structure DataDecl where
   name  : Ident
   ctors : List CtorDecl
   deriving DecidableEq, Repr, Inhabited
+
+def lookupDataTagBound (bounds : List (Ident × TagSet)) (dName : Ident) : TagSet :=
+  match bounds.find? (fun p => p.1 == dName) with
+  | some (_, ts) => ts
+  | none => TagSet.empty
+
+def DataDecl.directTagBound (d : DataDecl) : TagSet :=
+  TagSet.unionList (d.ctors.map (fun c => TagSet.unionList (c.fields.map LTy.allTags)))
+
+def dataTagBoundsInit (datas : List DataDecl) : List (Ident × TagSet) :=
+  datas.map (fun d => (d.name, d.directTagBound))
+
+def dataTagBoundsStep (datas : List DataDecl) (cur : List (Ident × TagSet)) :
+    List (Ident × TagSet) :=
+  datas.map (fun d =>
+    let childTags := TagSet.unionList (d.ctors.flatMap (fun c =>
+      c.fields.flatMap (fun f => (tyDataNames f.ty).map (lookupDataTagBound cur))))
+    (d.name, (lookupDataTagBound cur d.name).union childTags))
+
+def dataTagBoundsIter (datas : List DataDecl) : Nat → List (Ident × TagSet) →
+    List (Ident × TagSet)
+  | 0, acc => acc
+  | n + 1, acc => dataTagBoundsIter datas n (dataTagBoundsStep datas acc)
+
+def datasTagBound (datas : List DataDecl) (dName : Ident) : TagSet :=
+  lookupDataTagBound (dataTagBoundsIter datas datas.length (dataTagBoundsInit datas)) dName
+
+def isDataFieldTagClosed (datas : List DataDecl) (dName : Ident) (f : LTy) : Bool :=
+  let bound := datasTagBound datas dName
+  f.allTags.subset bound &&
+  (tyDataNames f.ty).all (fun n => (datasTagBound datas n).subset bound)
+
+def isDatasTagClosed (datas : List DataDecl) : Bool :=
+  datas.all (fun d => d.ctors.all (fun c => c.fields.all (isDataFieldTagClosed datas d.name)))
+
+def ScalarTy.fullTags (datas : List DataDecl) : ScalarTy → TagSet
+  | .data n => datasTagBound datas n
+  | .option inner => inner.fullTags datas
+  | _ => TagSet.empty
+
+def ColSpec.fullTags (datas : List DataDecl) (c : ColSpec) : TagSet :=
+  c.tags.union (c.ty.fullTags datas)
+
+def TableTy.fullTags (datas : List DataDecl) (tt : TableTy) : TagSet :=
+  (tt.rowTags.union tt.orderTags).union (TagSet.unionList (tt.cols.map (ColSpec.fullTags datas)))
+
+mutual
+def Ty.fullTags (datas : List DataDecl) : Ty → TagSet
+  | .unit | .bool | .int | .decimal | .float | .text | .bytes => TagSet.empty
+  | .date | .timestamp | .duration => TagSet.empty
+  | .option inner => inner.fullTags datas
+  | .result okTy errTy => (okTy.fullTags datas).union (errTy.fullTags datas)
+  | .tuple elems => LTy.fullTagsList datas elems
+  | .list elem => elem.fullTags datas
+  | .map k v => (k.fullTags datas).union (v.fullTags datas)
+  | .data n => datasTagBound datas n
+  | .table tt => tt.fullTags datas
+  | .dynamicTable ts | .chart ts | .report ts | .profile ts => ts
+  | .linearModel | .statTest => TagSet.empty
+  | .fn params pc ret => (LTy.fullTagsList datas params).union (pc.union (ret.fullTags datas))
+  | .args | .clock | .readFiles | .readDB _ | .rawReadDB _ => TagSet.empty
+  | .secret _ => TagSet.singleton "secret"
+  | .console allows => allows
+  | .writeFiles _ allows => allows
+  | .writeTable _ _ _ _ allows => allows
+  | .httpsAllow _ allows => allows
+  | .localHttpAllow _ allows => allows
+  | .localSocketAllow _ allows => allows
+  | .declassify allows => allows
+
+def LTy.fullTags (datas : List DataDecl) : LTy → TagSet
+  | .mk ty ts => (ty.fullTags datas).union ts
+
+def LTy.fullTagsList (datas : List DataDecl) : List LTy → TagSet
+  | [] => TagSet.empty
+  | l :: ls => (l.fullTags datas).union (LTy.fullTagsList datas ls)
+end
+
+@[simp] theorem ScalarTy.fullTags_empty_or_subset : True := trivial
 
 structure SchemaDecl where
   name   : Ident
@@ -1257,12 +1721,12 @@ structure CompilerMetadata where
   deriving DecidableEq, Repr, Inhabited
 
 structure CoreVersion where
-  major : Nat := 0
-  minor : Nat := 1
+  major : Nat := 1
+  minor : Nat := 0
   deriving DecidableEq, Repr, Inhabited
 
 structure Program where
-  version  : CoreVersion := { major := 0, minor := 1 }
+  version  : CoreVersion := { major := 1, minor := 0 }
   tags     : List Tag := []
   policy   : Option Policy := none
   datas    : List DataDecl := []
@@ -1291,6 +1755,21 @@ def minGroupFloor (prog : Program) : Nat :=
   match prog.policy with
   | none => 5
   | some p => Nat.max 5 p.minGroupSize
+
+def dataTagBound (prog : Program) (dName : Ident) : TagSet :=
+  datasTagBound prog.datas dName
+
+def isDataTagClosed (prog : Program) : Bool :=
+  isDatasTagClosed prog.datas
+
+def tyFullTags (prog : Program) (ty : Ty) : TagSet :=
+  ty.fullTags prog.datas
+
+def ltyFullTags (prog : Program) (lty : LTy) : TagSet :=
+  lty.fullTags prog.datas
+
+def colFullTags (prog : Program) (c : ColSpec) : TagSet :=
+  c.fullTags prog.datas
 
 end Program
 
