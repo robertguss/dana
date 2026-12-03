@@ -3,7 +3,7 @@
 //! - `syntax`: lexer, parser (100% Bison IELR(1) parity), Surface AST, and canonical formatter
 //! - `check`: `dana.policy` parser, module resolver, structural Table + privacy/capability checker
 //! - `lower`: surface-to-execution IR & Core IR v0.1 verifier bridge
-//! - `ffi`: audited RAII FFI wrappers around allowlisted system `zlib`, `libzstd`, `sqlite3`, and OpenSSL TLS
+//! - `ffi`: audited RAII FFI wrappers around vendored static SQLite and allowlisted system `zlib`, `libzstd`, and OpenSSL TLS
 //! - `db`: SQLite and native PostgreSQL v3.0 drivers, offline `schema.lock`, and privacy-redacted dry-run diffs
 //! - `formats`: built-in calendar/TZif temporal math, HMAC-SHA256, streaming CSV/TSV, JSON/JSONL, PKZIP, XLSX, Parquet, schema inference & fake data generation
 //! - `net`: capability-gated HTTP/1.1 clients (`HttpsAllow` over TLS, `LocalHttpAllow`, `LocalSocketAllow`) & `JsonResponse` helpers

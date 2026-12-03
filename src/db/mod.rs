@@ -296,12 +296,14 @@ fn parse_sqlite_uri(rest: &str) -> Result<SqliteUri, DbError> {
     } else {
         path_part
     };
-    let decoded_path = percent_decode(raw_path)?;
-    if decoded_path.is_empty() {
+    let mut path = percent_decode(raw_path)?;
+    if path.is_empty() {
         return Err(DbError::InvalidUri(
             "empty sqlite database path".to_string(),
         ));
     }
+    // The decoded Dana path can itself be a SQLite file URI. Forward its native options.
+    let file_uri = path.starts_with("file:");
     let mut read_only = false;
     let mut attachments = Vec::new();
     if let Some(q) = query_part {
@@ -332,10 +334,14 @@ fn parse_sqlite_uri(rest: &str) -> Result<SqliteUri, DbError> {
                 }
                 attachments.push((schema.to_string(), attach_path.to_string()));
             }
+            if file_uri && key != "attach" && key != "read_only" {
+                path.push(if path.contains('?') { '&' } else { '?' });
+                path.push_str(pair);
+            }
         }
     }
     Ok(SqliteUri {
-        path: decoded_path,
+        path,
         read_only,
         attachments,
     })
