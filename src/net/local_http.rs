@@ -331,7 +331,7 @@ pub fn resolve_local_socket_path_and_query(url_or_path: &str) -> Result<String, 
 
 /// Perform a post-DNS anti-SSRF check ensuring EVERY resolved `SocketAddr::ip().is_loopback()`,
 /// then connect directly to the verified address with configured timeouts.
-fn connect_loopback_tcp(
+pub(crate) fn connect_loopback_tcp(
     authority: &ParsedLoopbackAuthority,
     timeout: Duration,
 ) -> Result<TcpStream, HttpsError> {

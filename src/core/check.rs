@@ -232,6 +232,11 @@ pub fn valid_ty(prog: &Program, ty: &Ty) -> bool {
                     return false;
                 }
             }
+            Ty::S3Allow { target, allows } => {
+                if !valid_tag_set(prog, allows) || crate::net::s3::Scope::parse(target).is_err() {
+                    return false;
+                }
+            }
             Ty::WriteTable {
                 dest_cols,
                 dest_row_tags,
@@ -318,6 +323,7 @@ pub fn is_equatable_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::Declassify(_) => return false,
@@ -3309,7 +3315,43 @@ fn policy_allows_write(p: &Policy, db: &str, tbl: &str, allows: &TagSet) -> bool
             .any(|r| r.db == db && r.table == tbl && allows.is_subset(&r.tags))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum S3Operation {
+    List,
+    ReadParquet,
+}
+
+pub(crate) fn s3_policy_allows(
+    policy: Option<&Policy>,
+    target: &str,
+    allows: &TagSet,
+    op: S3Operation,
+) -> bool {
+    policy.is_some_and(|p| {
+        let rules = match op {
+            S3Operation::List => &p.allow_s3_list,
+            S3Operation::ReadParquet => &p.allow_s3_read,
+        };
+        s3_rules_allow(rules, target, allows)
+    })
+}
+
+fn s3_rules_allow(rules: &[(String, TagSet)], target: &str, allows: &TagSet) -> bool {
+    rules
+        .iter()
+        .any(|(root, tags)| target.starts_with(root) && allows.is_subset(tags))
+}
+
 pub fn check_cap_against_policy(pol: Option<&Policy>, ty: &Ty) -> Result<(), CheckError> {
+    if let Ty::S3Allow { target, allows } = ty {
+        if pol.is_some_and(|p| {
+            s3_rules_allow(&p.allow_s3_list, target, allows)
+                || s3_rules_allow(&p.allow_s3_read, target, allows)
+        }) {
+            return Ok(());
+        }
+        return err("S3Allow capability exceeds dana.policy");
+    }
     let Some(p) = pol else {
         return Ok(());
     };
@@ -5656,6 +5698,82 @@ fn check_ext_host_op_files_db_and_net(
     }
 }
 
+fn check_s3_op(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &ExtHostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    match (op, args) {
+        (ExtHostOp::FakeS3 { target, allows }, [objects])
+            if check_in_spec_in_mode(mode, in_spec)
+                && crate::net::s3::Scope::parse(target).is_ok()
+                && valid_tag_set(prog, allows)
+                && (objects.ty == Ty::Unit
+                    || matches!(&objects.ty,
+                    Ty::Map { key, val } if key.ty == Ty::Text && val.ty == Ty::Text)) =>
+        {
+            Ok(LTy::new(
+                Ty::S3Allow {
+                    target: target.clone(),
+                    allows: allows.clone(),
+                },
+                prog.lty_full_tags(objects).union(pc),
+            ))
+        }
+        (
+            ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_),
+            [
+                LTy {
+                    ty: Ty::S3Allow { target, allows },
+                    tags: cap,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path,
+                },
+            ],
+        ) => {
+            let operation = if matches!(op, ExtHostOp::S3List) {
+                S3Operation::List
+            } else {
+                S3Operation::ReadParquet
+            };
+            if mode == HostCheckMode::Enforce
+                && !in_spec
+                && !s3_policy_allows(prog.policy.as_ref(), target, allows, operation)
+            {
+                return err("S3 operation exceeds dana.policy");
+            }
+            let effect = pc.union(cap).union(path);
+            if !effect.is_subset(allows) {
+                return flow_err("S3Allow unauthorized for request sensitivity tags");
+            }
+            let ok_ty = match op {
+                ExtHostOp::S3List => Ty::List(Box::new(LTy::public(Ty::Text))),
+                ExtHostOp::S3ReadParquet(table) if valid_table_ty(prog, table) => {
+                    Ty::Table(TableTy {
+                        row_tags: table.row_tags.union(&effect),
+                        order_tags: table.order_tags.union(&effect),
+                        ..table.clone()
+                    })
+                }
+                _ => return err("invalid schema in S3 read_parquet"),
+            };
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(ok_ty),
+                    err_ty: Box::new(Ty::Text),
+                },
+                effect,
+            ))
+        }
+        _ => err("ill-typed S3 operation or S3.fake outside spec"),
+    }
+}
+
 fn check_ext_host_op_with_mode(
     prog: &Program,
     pc: &TagSet,
@@ -5665,6 +5783,9 @@ fn check_ext_host_op_with_mode(
     mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     match op {
+        ExtHostOp::FakeS3 { .. } | ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_) => {
+            check_s3_op(prog, pc, in_spec, op, args, mode)
+        }
         ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args, mode),
         ExtHostOp::FakeArgsOf
         | ExtHostOp::ArgsFirst
@@ -10678,6 +10799,7 @@ pub fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::Declassify(_)
@@ -10751,6 +10873,12 @@ fn check_policy_wf(prog: &Program) -> Result<(), CheckError> {
         && p.allow_local_socket
             .iter()
             .all(|(_, ts)| valid_tag_set(prog, ts))
+        && p.allow_s3_list
+            .iter()
+            .chain(&p.allow_s3_read)
+            .all(|(target, ts)| {
+                crate::net::s3::Scope::parse(target).is_ok() && valid_tag_set(prog, ts)
+            })
         && p.allow_write.iter().all(|r| valid_tag_set(prog, &r.tags))
     {
         Ok(())

@@ -1451,6 +1451,7 @@ impl KernelEngine {
             "WriteTable",
             "HttpsAllow",
             "LocalHttpAllow",
+            "S3Allow",
             "LocalSocketAllow",
             "Declassify",
         ] {
@@ -2497,6 +2498,7 @@ fn is_builtin_symbol(sym: &str) -> bool {
                 | "WriteTable"
                 | "HttpsAllow"
                 | "LocalHttpAllow"
+                | "S3Allow"
                 | "LocalSocketAllow"
                 | "Declassify"
                 | "Some"

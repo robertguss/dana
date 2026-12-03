@@ -51,7 +51,7 @@ Key design rules:
   may precede it).
 - **Explicit capabilities, zero ambient authority.** `main` receives every I/O capability as a
   typed parameter (`Args`, `ReadFiles`, `WriteFiles(...)`, `ReadDB(...)`, `WriteTable(...)`,
-  `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `Console`,
+  `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `S3Allow(...)`, `Console`,
   `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
 - **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
@@ -699,6 +699,7 @@ explicit tag allowlists:
 | `HttpsAllow("host", allows: [...])` | Exact-host HTTPS JSON client (no redirects to other hosts; sensitive egress requires `--allow-export=...`) |
 | `LocalHttpAllow("host:port" \| Name, allows: [...])` | Capability-gated plaintext HTTP/1.1 client strictly confined to loopback hosts (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`) or CLI/env-bound service names (`--local-http Name=URL\|ready:FILE` / `DANA_LOCAL_HTTP_<NAME>`) |
 | `LocalSocketAllow("/path.sock" \| Name, allows: [...])` | Capability-gated HTTP/1.1 client over a non-symlinked Unix domain socket (`"/path.sock"` or `--local-socket Name=PATH` / `DANA_LOCAL_SOCKET_<NAME>`) |
+| `S3Allow("bucket/prefix/", allows: [...])` | Read-only S3 capability scoped to a bucket and key prefix |
 | `Secret("env_name")` | Key material from uppercase env var `ENV_NAME` or `--secret-file env_name=PATH` (e.g. `FERPA_SALT=...` for `Secret("ferpa_salt")`); allowed in `pseudonymize`, `HttpsAllow`, `LocalHttpAllow`, and `LocalSocketAllow` `headers:` |
 | `Declassify(allows: [...])` | Explicit manual declassification capability; `dec.approve(value, reason: "...")` clears permitted tags and emits an audited `[AUDIT:declassify ...]` stderr entry |
 
@@ -730,6 +731,7 @@ allow local_http   "127.0.0.1:8091"    tags []
 allow local_http   FeedApi             tags []
 allow local_socket "/run/mo.sock"      tags []
 allow local_socket MoAdmin             tags []
+allow s3           "reports/team/"     ops [list, read_parquet] tags []
 allow write        Seminary.students   tags [pii, ferpa]
 ```
 
@@ -739,7 +741,7 @@ allow write        Seminary.students   tags [pii, ferpa]
 A sink capability's `allows:` tags must be a subset of a matching `allow` rule for the same
 prefix/host/database table. `allows: []` is a subset of every tag rule, but it does **not** bypass
 prefix/host/table matching; when a policy section is empty, public-only `allows: []` capabilities
-remain permitted by default.
+remain permitted by default. `S3Allow` always requires a matching `allow s3` rule for the operation being used.
 
 ### 7.4 Safe-by-Default Runtime Redaction
 
@@ -747,7 +749,7 @@ remain permitted by default.
   public while tagging `raw_value: Text` and `raw_line: Text` with the schema's tags.
 - Runtime errors, `dana dry-run` diffs, `table.profile()`, and `dana repl` automatically render
   unauthorized sensitive values as `[REDACTED:<sorted,tags>]`.
-- Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, or `LocalSocketAllow`
+- Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, `LocalSocketAllow`, or `S3Allow`
   requires **both** compile-time `allows: [...]` (permitted by `dana.policy`) **and** runtime
   `--allow-export=tag1,tag2`.
 
@@ -1114,6 +1116,31 @@ test "LocalHttp.fake and LocalSocket.fake run offline cleanly"
   assert admin.requests.size == 1
 end
 ```
+
+### 8.5 Amazon S3
+
+`S3Allow("bucket/prefix/", allows: [...])` requires a lower-case DNS bucket name and a
+slash-terminated prefix. `s3.list()` returns a `Result(List(Text), Text)` containing object URIs.
+An optional path narrows the listing. `s3.read_parquet("file.parquet", as: Schema)` returns
+`Result(Table(Schema), Text)`. Both calls accept relative keys or full `s3://bucket/key` URIs
+within the capability prefix. The schema selects the columns to fetch. Dana requests the
+object length and ETag, then reads the trailer, footer and selected column chunks using
+conditional HTTP ranges.
+
+Use `allow s3 "bucket/prefix/" tags [...]` in `dana.policy` to allow both operations, or put
+`ops [list]` or `ops [read_parquet]` before `tags` to allow just one. A policy rule may cover a
+parent prefix. The request key and control-flow tags must fit the capability's `allows:`
+tags. Sensitive requests also require runtime `--allow-export` authorization.
+
+Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` for temporary
+credentials. Dana uses `AWS_REGION` or `AWS_DEFAULT_REGION` and defaults to `us-east-1`.
+`DANA_S3_ENDPOINT` overrides the regional AWS origin. Set `DANA_S3_ADDRESSING=path` for
+path-style endpoints. Virtual-hosted addressing is the default. HTTPS verifies the
+certificate and hostname. Plain HTTP requires a loopback endpoint.
+
+`dana dry-run` suppresses live S3 requests. Specs can use
+`S3.fake("bucket/prefix/", objects: {"file.parquet": "...hex bytes..."})` to exercise the same
+list and projected Parquet calls offline. `objects:` and `allows:` are optional.
 
 ---
 

@@ -3198,6 +3198,11 @@ fn build_core_entry_cap(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -3213,6 +3218,7 @@ fn check_core_entry_export_gate(params: &[(Ident, LTy)], w: &World) -> Option<Bu
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }));

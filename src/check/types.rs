@@ -959,6 +959,15 @@ impl<'a> Checker<'a> {
                 let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
                 Ty::LocalHttpAllow { target, allows }
             }
+            "S3Allow" => {
+                let literal = match args.first() {
+                    Some(ast::TypeArg::Text { value, .. }) => Some(value.as_str()),
+                    _ => None,
+                };
+                let target = self.s3_target(literal, span);
+                let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
+                Ty::S3Allow { target, allows }
+            }
             "LocalSocketAllow" => {
                 let target = match args.first() {
                     Some(ast::TypeArg::Text {
@@ -1137,6 +1146,18 @@ impl<'a> Checker<'a> {
             summarized: false,
             distinct_by: None,
         })
+    }
+
+    fn s3_target(&mut self, literal: Option<&str>, span: Span) -> String {
+        match literal {
+            Some(target) if crate::net::s3::Scope::parse(target).is_ok() => target.to_owned(),
+            _ => {
+                self.diags.push(Diagnostic::error(DiagCode::CapabilityError,
+                    "S3Allow requires a literal DNS bucket and clean slash-terminated prefix (bucket/prefix/)")
+                    .with_span(span));
+                String::new()
+            }
+        }
     }
 
     fn extract_allows_arg(&mut self, args: &[ast::TypeArg], span: Span) -> TagSet {
@@ -10562,6 +10583,37 @@ impl<'a> Checker<'a> {
                     LTy::public(Ty::LocalHttpAllow { target, allows }),
                 )
             }
+            ("S3", "fake") => {
+                self.require_spec_scope(scope, span, "S3.fake");
+                let literal = match args.first() {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::Text { value, .. },
+                        ..
+                    })) => Some(value.as_str()),
+                    _ => None,
+                };
+                let target = self.s3_target(literal, span);
+                let allows = self.extract_fake_allows_list(args);
+                let map_ty = Ty::Map {
+                    key: Box::new(LTy::public(Ty::Text)),
+                    val: Box::new(LTy::public(Ty::Text)),
+                };
+                let (objects, object_ty) = named_expr_arg(args, "objects").map_or_else(
+                    || (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit)),
+                    |e| self.check_expr(e, env, Some(&map_ty), pc, scope, ret_ctx),
+                );
+                let tags = self.whole_value_tags(&object_ty).union(pc);
+                (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeS3 {
+                            target: target.clone(),
+                            allows: allows.clone(),
+                        },
+                        args: vec![objects],
+                    },
+                    LTy::new(Ty::S3Allow { target, allows }, tags),
+                )
+            }
             ("LocalSocket", "fake") => {
                 self.require_spec_scope(scope, span, "`LocalSocket.fake(...)`");
                 let target = match args.first() {
@@ -12771,6 +12823,138 @@ impl<'a> Checker<'a> {
                         args: vec![rex, params_ex],
                     },
                     LTy::new(res_ty, taint),
+                );
+            }
+            (Ty::S3Allow { target, allows }, method @ ("list" | "read_parquet")) => {
+                let invalid = (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                let mut args = args.iter();
+                let path = match args.next() {
+                    Some(CallArg::Positional(path)) => Some(path),
+                    None if method == "list" => None,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "S3.read_parquet requires an object path and as: SchemaName",
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    }
+                };
+                let (op, mut ok_ty) = if method == "list" && args.len() == 0 {
+                    (
+                        ExecHostOp::S3List,
+                        Ty::List(Box::new(LTy::public(Ty::Text))),
+                    )
+                } else if method == "read_parquet" && args.len() == 1 {
+                    let Some(schema_name) = named_cap_arg(args.as_slice(), "as") else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::SchemaError,
+                                "S3.read_parquet requires as: SchemaName",
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    };
+                    let Some(schema) = self.schemas.get(&schema_name) else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::SchemaError,
+                                format!("unknown schema `{schema_name}`"),
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    };
+                    let table = schema.decl.schema.clone();
+                    (
+                        ExecHostOp::S3ReadParquet {
+                            schema: schema_name,
+                            table: table.clone(),
+                        },
+                        Ty::Table(table),
+                    )
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::TypeError, "invalid S3 argument list")
+                            .with_span(span),
+                    );
+                    return invalid;
+                };
+                let operation = if method == "list" {
+                    crate::core::check::S3Operation::List
+                } else {
+                    crate::core::check::S3Operation::ReadParquet
+                };
+                if matches!(scope, LocalScopeKind::Normal)
+                    && !crate::core::check::s3_policy_allows(
+                        self.resolved.policy.as_ref(),
+                        target,
+                        allows,
+                        operation,
+                    )
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "S3 operation exceeds dana.policy",
+                        )
+                        .with_span(span),
+                    );
+                }
+                if let Some(Expr {
+                    kind: ExprKind::Text { value, .. },
+                    ..
+                }) = path
+                    && crate::net::s3::Scope::parse(target)
+                        .and_then(|s| s.key(value))
+                        .is_err()
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::CapabilityError,
+                            "S3 path is invalid or outside the capability prefix",
+                        )
+                        .with_span(span),
+                    );
+                }
+                let (path, path_ty) = path.map_or_else(
+                    || {
+                        (
+                            ExecExpr::Lit(Literal::Text(String::new())),
+                            LTy::public(Ty::Text),
+                        )
+                    },
+                    |e| self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx),
+                );
+                let tags = pc.union(&rlty.tags).union(&path_ty.tags);
+                if !tags.is_subset(allows) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "S3Allow unauthorized for request sensitivity tags",
+                        )
+                        .with_span(span),
+                    );
+                }
+                if let Ty::Table(table) = &mut ok_ty {
+                    table.row_tags = table.row_tags.union(&tags);
+                    table.order_tags = table.order_tags.union(&tags);
+                }
+                return (
+                    ExecExpr::Host {
+                        op,
+                        args: vec![rex, path],
+                    },
+                    LTy::new(
+                        Ty::Result {
+                            ok_ty: Box::new(ok_ty),
+                            err_ty: Box::new(Ty::Text),
+                        },
+                        tags,
+                    ),
                 );
             }
             (Ty::HttpsAllow { host, allows }, method @ ("get_json" | "post_json" | "put_json")) => {
@@ -18557,6 +18741,7 @@ fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::Declassify(_)

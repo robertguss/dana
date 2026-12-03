@@ -2505,6 +2505,15 @@ pub(crate) fn eval_ext_host_op_with_schema(
 ) -> Outcome {
     use crate::core::syntax::ExtHostOp;
     match (op, args) {
+        (ExtHostOp::FakeS3 { .. } | ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_), _) => {
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: S3 I/O is outside the Lean Core oracle".into(),
+                },
+                w,
+            )
+        }
         (ExtHostOp::WritePrivate(tg), _) => eval_ext_host_write_private(*tg, args, w),
         (ExtHostOp::FakeArgsOf, [Val::List(_)]) => Outcome::Stopped(
             Bug {
@@ -6875,6 +6884,11 @@ fn build_entry_cap_val(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -6890,6 +6904,7 @@ fn entry_cap_required_export_tags(ty: &Ty) -> TagSet {
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }

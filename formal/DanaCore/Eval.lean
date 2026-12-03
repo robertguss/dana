@@ -106,6 +106,7 @@ inductive Val where
   | capRawReadDB (db : Ident)
   | capHttpsAllow (h : CapHandle) (host : String) (allows : TagSet)
   | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet)
   | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet)
   | capSecret (h : CapHandle) (name : String)
   | capDeclassify (allows : TagSet)
@@ -2063,6 +2064,8 @@ def evalExtHostOpNetJson (prog : Program) (op : ExtHostOp) (args : List Val) (w 
 
 def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
   match op with
+  | .fakeS3 _ _ | .s3List | .s3ReadParquet _ =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: S3 I/O is outside the Lean Core oracle" } w
   | .writePrivate tg => evalExtHostOpWritePrivate tg args w
   | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
@@ -3749,6 +3752,7 @@ def buildEntryCapVal (prog : Program) (ty : Ty) : Option Val :=
   | .rawReadDB db => some (.capRawReadDB db)
   | .httpsAllow host allows => some (.capHttpsAllow .real host allows)
   | .localHttpAllow tgt allows => some (.capLocalHttpAllow .real tgt allows)
+  | .s3Allow tgt allows => some (.capS3Allow .real tgt allows)
   | .localSocketAllow tgt allows => some (.capLocalSocketAllow .real tgt allows)
   | .secret name => some (.capSecret .real name)
   | .declassify allows => some (.capDeclassify allows)
@@ -3769,6 +3773,7 @@ def entryCapRequiredExportTags (ty : Ty) : TagSet :=
   | .writeFiles _ allows
   | .httpsAllow _ allows
   | .localHttpAllow _ allows
+  | .s3Allow _ allows => allows
   | .localSocketAllow _ allows => allows
   | _ => TagSet.empty
 

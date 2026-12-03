@@ -376,6 +376,7 @@ def encodeTy : Ty → SExp
   | .rawReadDB db => .list [.atom "raw-read-db", encodeIdent db]
   | .httpsAllow host allows => .list [.atom "https-allow", .str host, encodeTagSet allows]
   | .localHttpAllow tgt allows => .list [.atom "local-http-allow", encodeLocalHttpTarget tgt, encodeTagSet allows]
+  | .s3Allow tgt allows => .list [.atom "s3-allow", .str tgt, encodeTagSet allows]
   | .localSocketAllow tgt allows => .list [.atom "local-socket-allow", encodeLocalSocketTarget tgt, encodeTagSet allows]
   | .secret name => .list [.atom "secret", .str name]
   | .declassify allows => .list [.atom "declassify", encodeTagSet allows]
@@ -428,6 +429,7 @@ partial def decodeTy : SExp → Except String Ty
   | .list [.atom "https-allow", .str host, allows] => .httpsAllow host <$> decodeTagSet allows
   | .list [.atom "local-http-allow", tgt, allows] =>
     .localHttpAllow <$> decodeLocalHttpTarget tgt <*> decodeTagSet allows
+  | .list [.atom "s3-allow", .str tgt, allows] => .s3Allow tgt <$> decodeTagSet allows
   | .list [.atom "local-socket-allow", tgt, allows] =>
     .localSocketAllow <$> decodeLocalSocketTarget tgt <*> decodeTagSet allows
   | .list [.atom "secret", .str name] => .ok (.secret name)
@@ -898,6 +900,9 @@ def encodeExtHostOp : ExtHostOp → SExp
   | .localHttpPostJson => .atom "local-http-post-json"
   | .localHttpPutJson => .atom "local-http-put-json"
   | .localHttpDeleteJson => .atom "local-http-delete-json"
+  | .fakeS3 tgt allows => .list [.atom "fake-s3", .str tgt, encodeTagSet allows]
+  | .s3List => .atom "s3-list"
+  | .s3ReadParquet table => .list [.atom "s3-read-parquet", encodeTableTy table]
   | .localSocketGetJson => .atom "local-socket-get-json"
   | .localSocketPostJson => .atom "local-socket-post-json"
   | .localSocketPutJson => .atom "local-socket-put-json"
@@ -967,6 +972,9 @@ def decodeExtHostOp : SExp → Except String ExtHostOp
   | .atom "local-http-post-json" => .ok .localHttpPostJson
   | .atom "local-http-put-json" => .ok .localHttpPutJson
   | .atom "local-http-delete-json" => .ok .localHttpDeleteJson
+  | .list [.atom "fake-s3", .str tgt, allows] => .fakeS3 tgt <$> decodeTagSet allows
+  | .atom "s3-list" => .ok .s3List
+  | .list [.atom "s3-read-parquet", table] => .s3ReadParquet <$> decodeTableTy table
   | .atom "local-socket-get-json" => .ok .localSocketGetJson
   | .atom "local-socket-post-json" => .ok .localSocketPostJson
   | .atom "local-socket-put-json" => .ok .localSocketPutJson
@@ -1498,7 +1506,7 @@ end
 
 /-! ## Policy, Top-Level Declarations, Metadata Validation & `Program` Wire Codec -/
 
-def encodePolicy (p : Policy) : SExp :=
+def encodeBasePolicy (p : Policy) : SExp :=
   if p.isLegacyCompatible then
     .list [
       .atom "policy",
@@ -1532,7 +1540,14 @@ def encodePolicy (p : Policy) : SExp :=
       .list (p.allowWrite.map (fun w => .list [encodeIdent w.db, encodeIdent w.table, encodeTagSet w.tags]))
     ]
 
-def decodePolicy : SExp → Except String Policy
+def encodePolicy (p : Policy) : SExp :=
+  let base := encodeBasePolicy p
+  if p.allowS3List.isEmpty && p.allowS3Read.isEmpty then base
+  else
+    let encodeRules := fun rules => .list (rules.map (fun (root, ts) => .list [.str root, encodeTagSet ts]))
+    .list [.atom "policy-s3", base, encodeRules p.allowS3List, encodeRules p.allowS3Read]
+
+def decodeBasePolicy : SExp → Except String Policy
   | .list [.atom "policy", mg, fmd, frs, ac, .list ae, .list ah, .list aw] => do
     let minGroupSize ← decodeNat mg
     let forbidManualDeclassify ← decodeBool fmd
@@ -1588,6 +1603,17 @@ def decodePolicy : SExp → Except String Policy
       allowConsole, allowExport, allowHttps, allowLocalHttp, allowLocalSocket, allowWrite
     }
   | _ => .error "expected (policy ...)"
+
+def decodePolicy : SExp → Except String Policy
+  | .list [.atom "policy-s3", base, .list ls, .list rs] => do
+    let policy ← decodeBasePolicy base
+    let decodeRules := mapDecode (fun
+      | .list [.str root, ts] => Prod.mk root <$> decodeTagSet ts
+      | _ => .error "invalid allow-s3 rule")
+    let allowS3List ← decodeRules ls
+    let allowS3Read ← decodeRules rs
+    pure { policy with allowS3List, allowS3Read }
+  | base => decodeBasePolicy base
 
 def encodeDataDecl (d : DataDecl) : SExp :=
   .list [.atom "data-decl", encodeIdent d.name,

@@ -864,6 +864,7 @@ fn collect_ast_privacy(module: &Module, out: &mut ScriptPrivacySummary) {
                                 | "Console"
                                 | "HttpsAllow"
                                 | "LocalHttpAllow"
+                                | "S3Allow"
                                 | "LocalSocketAllow"
                         )
                     {

@@ -121,6 +121,8 @@ inductive ValWf (prog : Program) : Val → Ty → Prop where
       ValWf prog (.capHttpsAllow h host allows) (.httpsAllow host allows)
   | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet) :
       ValWf prog (.capLocalHttpAllow h target allows) (.localHttpAllow target allows)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet) :
+      ValWf prog (.capS3Allow h target allows) (.s3Allow target allows)
   | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet) :
       ValWf prog (.capLocalSocketAllow h target allows) (.localSocketAllow target allows)
   | capSecret (h : CapHandle) (name : String) :
@@ -508,11 +510,27 @@ private theorem checkExtHostOpFakeNet_inSpec_mono {prog : Program} {pc : TagSet}
       | (simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h; contradiction)
   · exact h
 
+private theorem checkExtHostOpS3_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (h : checkExtHostOpS3 prog pc inSpec op args = .ok lty) :
+    checkExtHostOpS3 prog pc true op args = .ok lty := by
+  cases inSpec
+  · unfold checkExtHostOpS3 at h ⊢
+    split at h <;> try contradiction
+    all_goals simp only [Bool.false_or] at h
+    all_goals try contradiction
+    all_goals split at h
+    all_goals try contradiction
+    all_goals rename_i hcond
+    all_goals simp_all
+  · exact h
+
 theorem checkExtHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : ExtHostOp} {args : List LTy} {lty : LTy}
     (h : checkExtHostOp prog pc inSpec op args = .ok lty) :
     checkExtHostOp prog pc true op args = .ok lty := by
   cases op with
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact checkExtHostOpS3_inSpec_mono h
   | writePrivate _
   | consolePrintDynamicTable | consolePrintChart | consolePrintProfile
   | readJsonl _ | openSqlite | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _
@@ -1299,6 +1317,7 @@ theorem stripTagsFromVal_wf {prog : Program} (clear : TagSet) :
   | _, _, .capRawReadDB _ => .capRawReadDB _
   | _, _, .capHttpsAllow _ _ _ => .capHttpsAllow _ _ _
   | _, _, .capLocalHttpAllow _ _ _ => .capLocalHttpAllow _ _ _
+  | _, _, .capS3Allow _ _ _ => .capS3Allow _ _ _
   | _, _, .capLocalSocketAllow _ _ _ => .capLocalSocketAllow _ _ _
   | _, _, .capSecret _ _ => .capSecret _ _
   | _, _, .capDeclassify _ => .capDeclassify _
@@ -1420,6 +1439,7 @@ theorem retagValToTy_wf {prog : Program} :
     | capRawReadDB _ => cases t2 <;> simp [tyTagSubtype] at hsub
     | capHttpsAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
     | capLocalHttpAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capS3Allow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
     | capLocalSocketAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
     | capSecret _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
     | capDeclassify _ => cases t2 <;> simp [tyTagSubtype] at hsub
@@ -3442,6 +3462,7 @@ theorem evalExtHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     OutcomeWf prog [] retLTy.ty (evalExtHostOp prog op argVals w) := by
   have _ := hprog
   cases op with
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact .stopped _ hw
   | writePrivate tg => exact evalExtHostOpWritePrivate_sound hchk hargs hw
   | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
@@ -10115,6 +10136,7 @@ theorem mkEntryEnv_sound (prog : Program) :
       · exact ⟨_, rfl, .capLocalSocketAllow .real _ _⟩
       · exact ⟨_, rfl, .capSecret .real _⟩
       · exact ⟨_, rfl, .capDeclassify _⟩
+      · exact ⟨_, rfl, .capS3Allow .real _ _⟩
     rcases hbuild with ⟨cv, hcvEq, hcvWf⟩
     rcases mkEntryEnv_sound prog rest (fun q hq => hall q (.tail _ hq)) with ⟨tlEnv, htlEq, htlWf, htlTy⟩
     refine ⟨{ name := pName, lty := pLTy, val := cv } :: tlEnv,

@@ -536,6 +536,10 @@ pub enum Ty {
         target: LocalSocketTarget,
         allows: TagSet,
     },
+    S3Allow {
+        target: String,
+        allows: TagSet,
+    },
     Secret(String),
     Declassify(TagSet),
 }
@@ -620,6 +624,10 @@ impl Clone for Ty {
                             allows: allows.clone(),
                         })
                     }
+                    Self::S3Allow { target, allows } => vals.push(Self::S3Allow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    }),
                     Self::Option(inner) => {
                         tasks.push(Task::Build(Build::Option));
                         tasks.push(Task::Ty(inner));
@@ -906,6 +914,20 @@ impl PartialEq for Ty {
                         return false;
                     }
                 }
+                (
+                    Self::S3Allow {
+                        target: t1,
+                        allows: a1,
+                    },
+                    Self::S3Allow {
+                        target: t2,
+                        allows: a2,
+                    },
+                ) => {
+                    if t1 != t2 || a1 != a2 {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -987,6 +1009,10 @@ impl Hash for Ty {
                     allows.hash(state);
                 }
                 Self::LocalSocketAllow { target, allows } => {
+                    target.hash(state);
+                    allows.hash(state);
+                }
+                Self::S3Allow { target, allows } => {
                     target.hash(state);
                     allows.hash(state);
                 }
@@ -1076,6 +1102,7 @@ impl Ty {
             | Self::WriteTable { allows, .. }
             | Self::HttpsAllow { allows, .. }
             | Self::LocalHttpAllow { allows, .. }
+            | Self::S3Allow { allows, .. }
             | Self::LocalSocketAllow { allows, .. } => allows.clone(),
             Self::Secret(_) => TagSet::singleton("secret"),
             Self::Fn { params, pc, ret } => TagSet::union_owned(params.iter().map(LTy::all_tags))
@@ -1144,6 +1171,7 @@ impl Ty {
                 | Self::WriteTable { allows, .. }
                 | Self::HttpsAllow { allows, .. }
                 | Self::LocalHttpAllow { allows, .. }
+                | Self::S3Allow { allows, .. }
                 | Self::LocalSocketAllow { allows, .. } => {
                     acc = acc.union(allows);
                 }
@@ -1230,6 +1258,7 @@ pub fn has_cap_or_fn_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::Declassify(_) => return true,
@@ -1853,6 +1882,12 @@ pub enum ExtHostOp {
     LocalHttpPostJson,
     LocalHttpPutJson,
     LocalHttpDeleteJson,
+    FakeS3 {
+        target: String,
+        allows: TagSet,
+    },
+    S3List,
+    S3ReadParquet(TableTy),
     LocalSocketGetJson,
     LocalSocketPostJson,
     LocalSocketPutJson,
@@ -2321,6 +2356,8 @@ pub struct Policy {
     pub allow_export: Vec<(String, TagSet)>,
     pub allow_https: Vec<(String, TagSet)>,
     pub allow_local_http: Vec<(String, TagSet)>,
+    pub allow_s3_list: Vec<(String, TagSet)>,
+    pub allow_s3_read: Vec<(String, TagSet)>,
     pub allow_local_socket: Vec<(String, TagSet)>,
     pub allow_write: Vec<PolicyWriteRule>,
 }
@@ -2343,6 +2380,8 @@ impl Default for Policy {
             allow_export: Vec::new(),
             allow_https: Vec::new(),
             allow_local_http: Vec::new(),
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
             allow_local_socket: Vec::new(),
             allow_write: Vec::new(),
         }
@@ -2361,6 +2400,8 @@ impl Policy {
             && !self.require_attestation
             && self.trusted_pubkeys.is_empty()
             && self.allow_local_http.is_empty()
+            && self.allow_s3_list.is_empty()
+            && self.allow_s3_read.is_empty()
             && self.allow_local_socket.is_empty()
     }
 }

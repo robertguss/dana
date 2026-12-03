@@ -611,6 +611,7 @@ inductive Ty where
   | localSocketAllow (target : LocalSocketTarget) (allows : TagSet)
   | secret (name : String)
   | declassify (allows : TagSet)
+  | s3Allow (target : String) (allows : TagSet)
   deriving Repr
 
 inductive LTy where
@@ -666,6 +667,7 @@ def beqTy : Ty → Ty → Bool
   | .rawReadDB a1, .rawReadDB b1 => decide (a1 = b1)
   | .httpsAllow ah aa, .httpsAllow bh ba => decide (ah = bh) && decide (aa = ba)
   | .localHttpAllow atgt aa, .localHttpAllow btgt ba => decide (atgt = btgt) && decide (aa = ba)
+  | .s3Allow atgt aa, .s3Allow btgt ba => decide (atgt = btgt) && decide (aa = ba)
   | .localSocketAllow atgt aa, .localSocketAllow btgt ba => decide (atgt = btgt) && decide (aa = ba)
   | .secret a1, .secret b1 => decide (a1 = b1)
   | .declassify a1, .declassify b1 => decide (a1 = b1)
@@ -693,7 +695,7 @@ theorem beqTy_refl : ∀ (a : Ty), beqTy a a = true
   | .data _ | .table _ | .dynamicTable _ | .chart _ | .report _ | .profile _
   | .console _ | .readDB _ | .rawReadDB _ | .secret _ | .declassify _ => by simp [beqTy]
   | .fn ap _ ar => by simp [beqTy, beqLTyList_refl ap, beqLTy_refl ar]
-  | .writeFiles _ _ | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _ => by simp [beqTy]
+  | .writeFiles _ _ | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _ | .s3Allow _ _ => by simp [beqTy]
   | .writeTable _ _ _ _ _ => by simp [beqTy]
 
 theorem beqLTy_refl : ∀ (a : LTy), beqLTy a a = true
@@ -751,6 +753,8 @@ theorem beqTy_eq : ∀ {a b : Ty}, beqTy a b = true → a = b
   | .httpsAllow ah aa, .httpsAllow bh ba, h => by
     simp [beqTy] at h; rw [h.1, h.2]
   | .localHttpAllow atgt aa, .localHttpAllow btgt ba, h => by
+    simp [beqTy] at h; rw [h.1, h.2]
+  | .s3Allow atgt aa, .s3Allow btgt ba, h => by
     simp [beqTy] at h; rw [h.1, h.2]
   | .localSocketAllow atgt aa, .localSocketAllow btgt ba, h => by
     simp [beqTy] at h; rw [h.1, h.2]
@@ -859,6 +863,7 @@ def Ty.allTags : Ty → TagSet
   | .writeTable _ _ _ _ allows => allows
   | .httpsAllow _ allows => allows
   | .localHttpAllow _ allows => allows
+  | .s3Allow _ allows => allows
   | .localSocketAllow _ allows => allows
   | .declassify allows => allows
 
@@ -894,7 +899,7 @@ def hasCapOrFnTy : Ty → Bool
   | .fn _ _ _
   | .args | .clock | .console _ | .readFiles | .writeFiles _ _
   | .readDB _ | .writeTable _ _ _ _ _ | .rawReadDB _
-  | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _
+  | .httpsAllow _ _ | .localHttpAllow _ _ | .localSocketAllow _ _ | .s3Allow _ _
   | .secret _ | .declassify _ => true
   | _ => false
 
@@ -1319,6 +1324,9 @@ inductive ExtHostOp where
   | rebindFakeHttps (host : String) (allows : TagSet)
   | rebindFakeLocalHttp (target : LocalHttpTarget) (allows : TagSet)
   | rebindFakeLocalSocket (target : LocalSocketTarget) (allows : TagSet)
+  | fakeS3 (target : String) (allows : TagSet)
+  | s3List
+  | s3ReadParquet (table : TableTy)
   deriving DecidableEq, Repr
 
 inductive HostOp where
@@ -1564,6 +1572,8 @@ structure Policy where
   allowExport            : List (String × TagSet) := []
   allowHttps             : List (String × TagSet) := []
   allowLocalHttp         : List (String × TagSet) := []
+  allowS3List            : List (String × TagSet) := []
+  allowS3Read            : List (String × TagSet) := []
   allowLocalSocket       : List (String × TagSet) := []
   allowWrite             : List PolicyWriteRule := []
   deriving DecidableEq, Repr, Inhabited
@@ -1579,6 +1589,8 @@ def isLegacyCompatible (p : Policy) : Bool :=
   !p.requireAttestation &&
   p.trustedPubkeys.isEmpty &&
   p.allowLocalHttp.isEmpty &&
+  p.allowS3List.isEmpty &&
+  p.allowS3Read.isEmpty &&
   p.allowLocalSocket.isEmpty
 end Policy
 
@@ -1658,6 +1670,7 @@ def Ty.fullTags (datas : List DataDecl) : Ty → TagSet
   | .writeTable _ _ _ _ allows => allows
   | .httpsAllow _ allows => allows
   | .localHttpAllow _ allows => allows
+  | .s3Allow _ allows => allows
   | .localSocketAllow _ allows => allows
   | .declassify allows => allows
 

@@ -294,7 +294,7 @@ pub(crate) fn build_http_request_head(
     Ok(req)
 }
 
-pub(crate) fn write_http_request<W: Write>(
+pub(crate) fn write_http_request<W: Write + ?Sized>(
     stream: &mut W,
     head: &str,
     body: Option<&[u8]>,
@@ -382,6 +382,21 @@ pub fn parse_http_response_from_reader<R: Read>(
     stream: R,
     cfg: &HttpsConfig,
 ) -> Result<HttpsResponse, HttpsError> {
+    parse_http_response(stream, cfg, HttpResponseKind::Success)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HttpResponseKind {
+    Success,
+    Head,
+    Range,
+}
+
+pub(crate) fn parse_http_response<R: Read>(
+    stream: R,
+    cfg: &HttpsConfig,
+    kind: HttpResponseKind,
+) -> Result<HttpsResponse, HttpsError> {
     let mut reader = BufReader::new(stream);
     let mut header_budget = MAX_HTTPS_HEADER_BYTES;
 
@@ -411,6 +426,27 @@ pub fn parse_http_response_from_reader<R: Read>(
         return Err(HttpsError::new(format!(
             "HTTPS GET failed with HTTP status {status}"
         )));
+    }
+
+    match kind {
+        HttpResponseKind::Head => {
+            return Ok(HttpsResponse {
+                status,
+                headers: resp_headers,
+                body: Vec::new(),
+            });
+        }
+        HttpResponseKind::Range
+            if status != 206
+                || resp_headers.iter().any(|(k, v)| {
+                    k == "content-encoding" && !v.eq_ignore_ascii_case("identity")
+                }) =>
+        {
+            return Err(HttpsError::new(
+                "S3 expected an unencoded HTTP 206 range response",
+            ));
+        }
+        HttpResponseKind::Success | HttpResponseKind::Range => {}
     }
 
     let is_chunked = resp_headers.iter().any(|(k, v)| {
@@ -449,8 +485,6 @@ pub fn parse_http_response_from_reader<R: Read>(
                 cfg.max_response_bytes
             )));
         }
-        // Stream lazily via `take(len)` so truncated responses claiming a huge `Content-Length`
-        // never eagerly preallocate `len` bytes before observing EOF.
         let mut buf = Vec::with_capacity(len.min(64 * 1024));
         reader
             .by_ref()

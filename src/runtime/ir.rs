@@ -322,6 +322,15 @@ pub enum ExecHostOp {
     LocalHttpPostJson,
     LocalHttpPutJson,
     LocalHttpDeleteJson,
+    FakeS3 {
+        target: String,
+        allows: TagSet,
+    },
+    S3List,
+    S3ReadParquet {
+        schema: Ident,
+        table: TableTy,
+    },
     LocalSocketGetJson,
     LocalSocketPostJson,
     LocalSocketPutJson,

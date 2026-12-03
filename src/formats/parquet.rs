@@ -2359,8 +2359,31 @@ where
     read_parquet_with_schema(&mut Cursor::new(bytes), schema, check_constraint)
 }
 
+pub(crate) struct ParquetInput<R> {
+    pub(crate) reader: R,
+    pub(crate) tail_only: bool,
+}
+
 pub(crate) fn read_parquet_with_schema<F>(
     reader: &mut (impl Read + Seek),
+    schema: &TableTy,
+    check_constraint: F,
+) -> Result<TableVal, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_source_with_schema(
+        &mut ParquetInput {
+            reader,
+            tail_only: false,
+        },
+        schema,
+        check_constraint,
+    )
+}
+
+pub(crate) fn read_parquet_source_with_schema<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
     schema: &TableTy,
     mut check_constraint: F,
 ) -> Result<TableVal, String>
@@ -2539,21 +2562,31 @@ fn infer_parquet_inferred_ty(se: &SchemaElement) -> Result<InferredTy, String> {
 }
 
 fn read_parquet_footer(bytes: &[u8]) -> Result<FileMetaData, String> {
-    read_footer(&mut Cursor::new(bytes)).map(|(metadata, _)| metadata)
+    read_footer(&mut ParquetInput {
+        reader: Cursor::new(bytes),
+        tail_only: false,
+    })
+    .map(|(metadata, _)| metadata)
 }
 
-fn read_footer(reader: &mut (impl Read + Seek)) -> Result<(FileMetaData, u64), String> {
+fn read_footer(input: &mut ParquetInput<impl Read + Seek>) -> Result<(FileMetaData, u64), String> {
+    let reader = &mut input.reader;
     let len = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     if len < 12 {
         return Err("Parquet file too short (minimum 12 bytes)".to_string());
     }
-    let mut magic = [0; 4];
-    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if !input.tail_only {
+        let mut magic = [0; 4];
+        reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != PARQUET_MAGIC {
+            return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
+        }
+    }
     let mut trailer = [0; 8];
     reader.seek(SeekFrom::End(-8)).map_err(|e| e.to_string())?;
     reader.read_exact(&mut trailer).map_err(|e| e.to_string())?;
-    if &magic != PARQUET_MAGIC || &trailer[4..] != PARQUET_MAGIC {
+    if &trailer[4..] != PARQUET_MAGIC {
         return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
     }
     let size = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as usize;
@@ -2561,18 +2594,26 @@ fn read_footer(reader: &mut (impl Read + Seek)) -> Result<(FileMetaData, u64), S
         return Err(format!("invalid Parquet footer length ({size})"));
     }
     let start = len - 8 - size as u64;
-    let bytes = read_region(reader, start, size)?;
+    let bytes = read_region(input, start, size)?;
     Ok((read_file_metadata(&mut ThriftReader::new(&bytes))?, start))
 }
 
 fn read_region(
-    reader: &mut (impl Read + Seek),
+    input: &mut ParquetInput<impl Read + Seek>,
     offset: u64,
     size: usize,
 ) -> Result<Vec<u8>, String> {
+    let reader = &mut input.reader;
     reader
         .seek(SeekFrom::Start(offset))
         .map_err(|e| e.to_string())?;
+    if input.tail_only {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        bytes.resize(size, 0);
+        reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        return Ok(bytes);
+    }
     let mut bytes = Vec::with_capacity(size.min(64 * 1024));
     reader
         .take(size as u64)
@@ -2585,7 +2626,7 @@ fn read_region(
 }
 
 fn read_chunk(
-    reader: &mut (impl Read + Seek),
+    reader: &mut ParquetInput<impl Read + Seek>,
     footer_start: u64,
     meta: &ColumnMetaData,
     col: &ColSpec,
@@ -2730,7 +2771,10 @@ fn read_parquet_untyped(
     reader: &mut (impl Read + Seek),
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
-    let (fm, _) = read_footer(reader)?;
+    let (fm, _) = read_footer(&mut ParquetInput {
+        reader: &mut *reader,
+        tail_only: false,
+    })?;
     let (mut inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
     let stats_non_null = parquet_stats_non_null_counts(&fm, raw_schema.cols.len());
     let mut trackers: Vec<InferredColumnTracker> = inferred_cols
@@ -2767,7 +2811,11 @@ pub(crate) fn read_parquet_file_columnar_untyped(
     schema_name: &str,
     row_cap: RowCap<'_>,
 ) -> Result<(InferredSchema, VmTable), String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file = ParquetInput {
+        reader: file,
+        tail_only: false,
+    };
     let (fm, _) = read_footer(&mut file)?;
     let (inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
     let mut inferred = InferredSchema {
@@ -2842,7 +2890,7 @@ pub fn read_parquet_file_untyped(
 }
 
 fn decode_column_chunk(
-    reader: &mut (impl Read + Seek),
+    reader: &mut ParquetInput<impl Read + Seek>,
     footer_start: u64,
     meta: &ColumnMetaData,
     col: &ColSpec,
@@ -4237,7 +4285,7 @@ impl TypedColChunk {
 }
 
 fn decode_column_chunk_typed(
-    reader: &mut (impl Read + Seek),
+    reader: &mut ParquetInput<impl Read + Seek>,
     footer_start: u64,
     meta: &ColumnMetaData,
     col: &ColSpec,
@@ -4538,6 +4586,54 @@ pub fn read_parquet_from_reader<F>(
 where
     F: FnMut(usize, &Val) -> bool,
 {
+    read_parquet_source_to_vm(
+        &mut ParquetInput {
+            reader,
+            tail_only: false,
+        },
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        pruning,
+    )
+}
+
+pub fn read_parquet_from_s3<F>(
+    reader: &mut crate::net::s3::RangeReader<'_>,
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+    pruning: &[ParquetPruning<'_>],
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_source_to_vm(
+        &mut ParquetInput {
+            reader,
+            tail_only: true,
+        },
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        pruning,
+    )
+}
+
+pub(crate) fn read_parquet_source_to_vm<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+    pruning: &[ParquetPruning<'_>],
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
     read_parquet_row_groups(
         reader,
         schema,
@@ -4549,7 +4645,7 @@ where
 }
 
 fn read_parquet_row_groups<F>(
-    reader: &mut (impl Read + Seek),
+    reader: &mut ParquetInput<impl Read + Seek>,
     schema: &TableTy,
     batch_size: usize,
     fast_constraints: &[FastColConstraint],

@@ -779,6 +779,11 @@ fn encode_ty_iter(init: EncodeTyTask<'_>) -> SExp {
                     encode_local_socket_target(target),
                     encode_tag_set(allows),
                 ])),
+                Ty::S3Allow { target, allows } => vals.push(SExp::List(vec![
+                    atom("s3-allow"),
+                    SExp::Str(target.clone()),
+                    encode_tag_set(allows),
+                ])),
                 Ty::Secret(name) => {
                     vals.push(SExp::List(vec![atom("secret"), SExp::Str(name.clone())]));
                 }
@@ -976,6 +981,10 @@ fn decode_ty_iter(init: DecodeTyTask<'_>) -> Result<DecodedTyVal, WireError> {
                         })),
                         "local-socket-allow" => vals.push(DecodedTyVal::Ty(Ty::LocalSocketAllow {
                             target: decode_local_socket_target(a)?,
+                            allows: decode_tag_set(b)?,
+                        })),
+                        "s3-allow" => vals.push(DecodedTyVal::Ty(Ty::S3Allow {
+                            target: decode_str_only(a)?,
                             allows: decode_tag_set(b)?,
                         })),
                         _ => return err("invalid Ty S-expression"),
@@ -1849,6 +1858,15 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
         ExtHostOp::LocalHttpPostJson => atom("local-http-post-json"),
         ExtHostOp::LocalHttpPutJson => atom("local-http-put-json"),
         ExtHostOp::LocalHttpDeleteJson => atom("local-http-delete-json"),
+        ExtHostOp::FakeS3 { target, allows } => SExp::List(vec![
+            atom("fake-s3"),
+            SExp::Str(target.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::S3List => atom("s3-list"),
+        ExtHostOp::S3ReadParquet(tt) => {
+            SExp::List(vec![atom("s3-read-parquet"), encode_table_ty(tt)])
+        }
         ExtHostOp::LocalSocketGetJson => atom("local-socket-get-json"),
         ExtHostOp::LocalSocketPostJson => atom("local-socket-post-json"),
         ExtHostOp::LocalSocketPutJson => atom("local-socket-put-json"),
@@ -1913,6 +1931,7 @@ fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
             "local-http-post-json" => Ok(ExtHostOp::LocalHttpPostJson),
             "local-http-put-json" => Ok(ExtHostOp::LocalHttpPutJson),
             "local-http-delete-json" => Ok(ExtHostOp::LocalHttpDeleteJson),
+            "s3-list" => Ok(ExtHostOp::S3List),
             "local-socket-get-json" => Ok(ExtHostOp::LocalSocketGetJson),
             "local-socket-post-json" => Ok(ExtHostOp::LocalSocketPostJson),
             "local-socket-put-json" => Ok(ExtHostOp::LocalSocketPutJson),
@@ -1927,6 +1946,7 @@ fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
             [SExp::Atom(t), x] => match t.as_str() {
                 "write-private" => Ok(ExtHostOp::WritePrivate(decode_write_private_target(x)?)),
                 "read-jsonl" => Ok(ExtHostOp::ReadJsonl(decode_ident(x)?)),
+                "s3-read-parquet" => Ok(ExtHostOp::S3ReadParquet(decode_table_ty(x)?)),
                 "read-parquet-verified" => Ok(ExtHostOp::ReadParquetVerified(decode_ident(x)?)),
                 "json-parse-table" => Ok(ExtHostOp::JsonParseTable(decode_ident(x)?)),
                 "rebind-fake-secret" => Ok(ExtHostOp::RebindFakeSecret(decode_str_only(x)?)),
@@ -1959,6 +1979,10 @@ fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
                 }),
                 "fake-local-http" => Ok(ExtHostOp::FakeLocalHttp {
                     target: decode_local_http_target(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-s3" => Ok(ExtHostOp::FakeS3 {
+                    target: decode_str_only(a)?,
                     allows: decode_tag_set(b)?,
                 }),
                 "fake-local-socket" => Ok(ExtHostOp::FakeLocalSocket {
@@ -4168,6 +4192,20 @@ fn decode_write_rules(sexp: &SExp) -> Result<Vec<PolicyWriteRule>, WireError> {
 }
 
 fn encode_policy(p: &Policy) -> SExp {
+    let base = encode_base_policy(p);
+    if p.allow_s3_list.is_empty() && p.allow_s3_read.is_empty() {
+        base
+    } else {
+        SExp::List(vec![
+            atom("policy-s3"),
+            base,
+            encode_tag_rule_pairs(&p.allow_s3_list),
+            encode_tag_rule_pairs(&p.allow_s3_read),
+        ])
+    }
+}
+
+fn encode_base_policy(p: &Policy) -> SExp {
     if p.is_legacy_compatible() {
         SExp::List(vec![
             atom("policy"),
@@ -4204,6 +4242,18 @@ fn encode_policy(p: &Policy) -> SExp {
 }
 
 fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
+    if let [SExp::Atom(t), base, list, read] = as_list(s)?
+        && t == "policy-s3"
+    {
+        let mut policy = decode_base_policy(base)?;
+        policy.allow_s3_list = decode_tag_rule_pairs(list, "allow-s3-list")?;
+        policy.allow_s3_read = decode_tag_rule_pairs(read, "allow-s3-read")?;
+        return Ok(policy);
+    }
+    decode_base_policy(s)
+}
+
+fn decode_base_policy(s: &SExp) -> Result<Policy, WireError> {
     match as_list(s)? {
         [SExp::Atom(t), mg, fmd, frs, ac, ae, ah, aw] if t == "policy" => Ok(Policy {
             min_group_size: decode_big_nat(mg)?,
@@ -4222,6 +4272,8 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
             allow_https: decode_tag_rule_pairs(ah, "allow-https")?,
             allow_local_http: Vec::new(),
             allow_local_socket: Vec::new(),
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
             allow_write: decode_write_rules(aw)?,
         }),
         [
@@ -4260,6 +4312,8 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
             allow_https: decode_tag_rule_pairs(ah, "allow-https")?,
             allow_local_http: decode_tag_rule_pairs(alh, "allow-local-http")?,
             allow_local_socket: decode_tag_rule_pairs(als, "allow-local-socket")?,
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
             allow_write: decode_write_rules(aw)?,
         }),
         _ => err("expected (policy ...)"),
