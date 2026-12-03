@@ -3839,7 +3839,7 @@ fn check_host_op_with_mode(
             }
         }
         (
-            HostOp::ReadParquet(out_schema),
+            HostOp::ReadParquet(out_schema) | HostOp::ReadArrow(out_schema),
             [
                 LTy {
                     ty: Ty::ReadFiles,
@@ -3866,11 +3866,15 @@ fn check_host_op_with_mode(
                     ctx_ts,
                 ))
             } else {
-                err("invalid schema in readParquet")
+                err(if matches!(op, HostOp::ReadArrow(_)) {
+                    "invalid schema in readArrow"
+                } else {
+                    "invalid schema in readParquet"
+                })
             }
         }
         (
-            HostOp::WriteParquet | HostOp::WriteXlsx,
+            HostOp::WriteParquet | HostOp::WriteArrow | HostOp::WriteXlsx,
             [
                 LTy {
                     ty: Ty::WriteFiles { root, allows },
@@ -4075,7 +4079,7 @@ fn check_ext_host_op_write_private(
             }
         }
         (
-            WritePrivateTarget::WriteParquet,
+            format @ (WritePrivateTarget::WriteParquet | WritePrivateTarget::WriteArrow),
             [
                 LTy {
                     ty: Ty::WriteFiles { root, allows },
@@ -4111,7 +4115,14 @@ fn check_ext_host_op_write_private(
                 table_sink_err(
                     &src_tt.all_col_tags(),
                     allows,
-                    format!("WriteFiles(\"{root}\") unauthorized for Parquet table tags"),
+                    format!(
+                        "WriteFiles(\"{root}\") unauthorized for {} table tags",
+                        if format == WritePrivateTarget::WriteArrow {
+                            "Arrow"
+                        } else {
+                            "Parquet"
+                        }
+                    ),
                 )
             }
         }

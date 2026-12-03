@@ -1254,6 +1254,7 @@ inductive WritePrivateTarget where
   | writeFile
   | writeReportHtml
   | writeParquet
+  | writeArrow
   | writeXlsx
   deriving DecidableEq, Repr, Inhabited
 
@@ -1336,7 +1337,9 @@ inductive HostOp where
   | rawSqlQuery (db : Ident) (outSchema : TableTy)
   | httpsGetJson
   | readParquet (schema : TableTy)
+  | readArrow (schema : TableTy)
   | writeParquet
+  | writeArrow
   | writeXlsx
   -- Spec-only (`test` / `example` / `promise`) fake capability constructors
   | fakeConsole (allows : TagSet)

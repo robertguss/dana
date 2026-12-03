@@ -1195,6 +1195,7 @@ fn encode_write_private_target(tg: WritePrivateTarget) -> SExp {
         WritePrivateTarget::WriteFile => atom("write-file"),
         WritePrivateTarget::WriteReportHtml => atom("write-report-html"),
         WritePrivateTarget::WriteParquet => atom("write-parquet"),
+        WritePrivateTarget::WriteArrow => atom("write-arrow"),
         WritePrivateTarget::WriteXlsx => atom("write-xlsx"),
     }
 }
@@ -1205,6 +1206,7 @@ fn decode_write_private_target(s: &SExp) -> Result<WritePrivateTarget, WireError
             "write-file" => Ok(WritePrivateTarget::WriteFile),
             "write-report-html" => Ok(WritePrivateTarget::WriteReportHtml),
             "write-parquet" => Ok(WritePrivateTarget::WriteParquet),
+            "write-arrow" => Ok(WritePrivateTarget::WriteArrow),
             "write-xlsx" => Ok(WritePrivateTarget::WriteXlsx),
             _ => err("invalid WritePrivateTarget"),
         },
@@ -2024,7 +2026,9 @@ fn encode_host_op(op: &HostOp) -> SExp {
         ]),
         HostOp::HttpsGetJson => atom("https-get-json"),
         HostOp::ReadParquet(s) => SExp::List(vec![atom("read-parquet"), encode_table_ty(s)]),
+        HostOp::ReadArrow(s) => SExp::List(vec![atom("read-arrow"), encode_table_ty(s)]),
         HostOp::WriteParquet => atom("write-parquet"),
+        HostOp::WriteArrow => atom("write-arrow"),
         HostOp::WriteXlsx => atom("write-xlsx"),
         HostOp::FakeConsole(allows) => {
             SExp::List(vec![atom("fake-console"), encode_tag_set(allows)])
@@ -2054,6 +2058,7 @@ fn decode_host_op(s: &SExp) -> Result<HostOp, WireError> {
             "write-table-op" => Ok(HostOp::WriteTable),
             "https-get-json" => Ok(HostOp::HttpsGetJson),
             "write-parquet" => Ok(HostOp::WriteParquet),
+            "write-arrow" => Ok(HostOp::WriteArrow),
             "write-xlsx" => Ok(HostOp::WriteXlsx),
             _ => err("invalid HostOp"),
         },
@@ -2062,6 +2067,7 @@ fn decode_host_op(s: &SExp) -> Result<HostOp, WireError> {
                 "read-csv" => Ok(HostOp::ReadCsv(decode_ident(x)?)),
                 "declassify-approve" => Ok(HostOp::DeclassifyApprove(decode_tag_set(x)?)),
                 "read-parquet" => Ok(HostOp::ReadParquet(decode_table_ty(x)?)),
+                "read-arrow" => Ok(HostOp::ReadArrow(decode_table_ty(x)?)),
                 "fake-console" => Ok(HostOp::FakeConsole(decode_tag_set(x)?)),
                 "fake-files" => Ok(HostOp::FakeFiles(decode_tag_set(x)?)),
                 "fake-db" => Ok(HostOp::FakeDB(decode_ident(x)?)),

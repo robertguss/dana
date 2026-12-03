@@ -11768,7 +11768,7 @@ impl<'a> Checker<'a> {
                     LTy::new(res_ty, out_tags),
                 );
             }
-            (Ty::ReadFiles, "read_parquet") => {
+            (Ty::ReadFiles, "read_parquet" | "read_arrow") => {
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
@@ -11777,7 +11777,7 @@ impl<'a> Checker<'a> {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::SchemaError,
-                            "`read_parquet` requires `as: SchemaName`",
+                            format!("`{}` requires `as: SchemaName`", member.name),
                         )
                         .with_span(span),
                     );
@@ -11815,7 +11815,21 @@ impl<'a> Checker<'a> {
                     ok_ty: Box::new(Ty::Table(cs.decl.schema.clone())),
                     err_ty: Box::new(Ty::Text),
                 };
-                let hop = if require_verified {
+                let hop = if member.name == "read_arrow" {
+                    if require_verified {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`read_arrow` does not accept `require_verified: true`",
+                            )
+                            .with_span(span),
+                        );
+                    }
+                    ExecHostOp::ReadArrow {
+                        schema: schema_name,
+                        table: cs.decl.schema,
+                    }
+                } else if require_verified {
                     ExecHostOp::ReadParquetVerified(schema_name)
                 } else {
                     ExecHostOp::Core(HostOp::ReadParquet(cs.decl.schema))
@@ -11830,8 +11844,9 @@ impl<'a> Checker<'a> {
             }
             (
                 Ty::WriteFiles { root, allows },
-                "write_html" | "write_markdown" | "write_svg" | "write_parquet" | "write_xlsx"
-                | "write_csv" | "write_jsonl" | "write_text" | "write_file",
+                "write_html" | "write_markdown" | "write_svg" | "write_parquet" | "write_arrow"
+                | "write_private" | "write_xlsx" | "write_csv" | "write_jsonl" | "write_text"
+                | "write_file",
             ) => {
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     self.diags.push(
@@ -11858,6 +11873,7 @@ impl<'a> Checker<'a> {
 
                 let mut payload_expr: Option<&Expr> = None;
                 let mut is_xlsx_sheets_arg = false;
+                let mut arrow_format = false;
                 let mut private_expr: Option<&Expr> = None;
                 let mut sanitize_expr: Option<&Expr> = None;
                 for extra in args.iter().skip(1) {
@@ -11879,6 +11895,27 @@ impl<'a> Checker<'a> {
                             }
                         }
                         CallArg::Named { name, value, .. } => match name.name.as_str() {
+                            "format" if member.name == "write_private" => {
+                                if !arrow_format
+                                    && matches!(&value.kind, ExprKind::Atom(name) if name == "arrow")
+                                {
+                                    arrow_format = true;
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`out.write_private` requires one `format: :arrow` argument",
+                                    ).with_span(value.span));
+                                }
+                            }
+                            "private" if member.name == "write_private" => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`out.write_private` always writes a private file",
+                                    )
+                                    .with_span(value.span),
+                                );
+                            }
                             "sheets" if member.name == "write_xlsx" => {
                                 if payload_expr.is_some() {
                                     self.diags.push(
@@ -11947,6 +11984,16 @@ impl<'a> Checker<'a> {
                     }
                 }
 
+                let is_arrow = matches!(member.name.as_str(), "write_arrow" | "write_private");
+                if member.name == "write_private" && !arrow_format {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`out.write_private` requires `format: :arrow`",
+                        )
+                        .with_span(span),
+                    );
+                }
                 let (pay_ex, pay_tags) = if let Some(pe) = payload_expr {
                     if is_xlsx_sheets_arg && let ExprKind::Map(entries) = &pe.kind {
                         if entries.is_empty() {
@@ -12050,12 +12097,19 @@ impl<'a> Checker<'a> {
                                 .with_span(pe.span),
                             );
                         }
+                        if is_arrow && !matches!(lty.ty, Ty::Table(_)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!("`out.{}` requires a Table payload", member.name),
+                                )
+                                .with_span(pe.span),
+                            );
+                        }
                         let tags = self.whole_value_tags(&lty);
-                        let coerced = if member.name == "write_parquet"
+                        let coerced = if (member.name == "write_parquet" || is_arrow)
                             && let Ty::Table(ref tt) = lty.ty
                         {
-                            // Materialize exact static column types (including derived/summarized
-                            // columns) even when the table has 0 rows at runtime.
                             let raw_tt = TableTy {
                                 cols: tt
                                     .cols
@@ -12166,10 +12220,16 @@ impl<'a> Checker<'a> {
                         let core_op = match other {
                             "write_html" => HostOp::WriteReportHtml,
                             "write_parquet" => HostOp::WriteParquet,
+                            "write_arrow" | "write_private" => HostOp::WriteArrow,
                             "write_xlsx" => HostOp::WriteXlsx,
                             _ => HostOp::WriteFile,
                         };
-                        if has_explicit_private || is_xlsx_sheets_arg {
+                        if member.name == "write_private" {
+                            (
+                                ExecHostOp::WritePrivate { inner: core_op },
+                                vec![rex, pex, pay_ex, ExecExpr::Lit(Literal::Bool(true))],
+                            )
+                        } else if has_explicit_private || is_xlsx_sheets_arg {
                             (
                                 ExecHostOp::WritePrivate { inner: core_op },
                                 vec![rex, pex, pay_ex, priv_ex],

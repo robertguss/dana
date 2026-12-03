@@ -3029,6 +3029,14 @@ private theorem evalExtHostOpWritePrivate_sound {prog : Program} {pc : TagSet}
     | real => exact .stopped _ hw
     | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
   · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | table _ _ _ => cases h4 with | bool _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .stopped _ hw
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
     split at hchk <;> try contradiction
     injection hchk with hret; subst hret
     rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
@@ -3653,7 +3661,30 @@ theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     cases h with
     | real => exact .stopped _ hw
     | fake _ => exact .ok (.resErr (.text _)) hw
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩
+    cases hv1 with | capReadFiles h => cases hv2 with | text _ =>
+    cases h with
+    | real => exact .stopped _ hw
+    | fake _ => exact .ok (.resErr (.text _)) hw
   -- 14..15. writeParquet, writeXlsx
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_three hargs with ⟨_, _, _, rfl, hv1, hv2, hv3⟩
+    cases hv1 with | capWriteFiles h _ _ => cases hv2 with | text _ => cases hv3 with | table _ _ _ =>
+    dsimp only [evalHostOp]
+    split
+    · exact .stopped _ hw
+    · split
+      · exact .ok (.resErr (.text _)) hw
+      · cases h with
+        | real => exact .stopped _ hw
+        | fake id =>
+          dsimp only
+          cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
     split at hchk <;> try contradiction

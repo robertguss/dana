@@ -529,6 +529,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             let tg = match inner {
                 HostOp::WriteReportHtml => WritePrivateTarget::WriteReportHtml,
                 HostOp::WriteParquet => WritePrivateTarget::WriteParquet,
+                HostOp::WriteArrow => WritePrivateTarget::WriteArrow,
                 HostOp::WriteXlsx => WritePrivateTarget::WriteXlsx,
                 _ => WritePrivateTarget::WriteFile,
             };
@@ -586,6 +587,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             require_verified: *require_verified,
         }),
         ExecHostOp::ReadParquetVerified(s) => ext(ExtHostOp::ReadParquetVerified(s.clone())),
+        ExecHostOp::ReadArrow { table, .. } => HostOp::ReadArrow(table.clone()),
         ExecHostOp::ReadXlsx { schema, sheet } => ext(ExtHostOp::ReadXlsx {
             schema: schema.clone(),
             sheet: sheet.clone(),

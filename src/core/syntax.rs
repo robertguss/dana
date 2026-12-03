@@ -1763,6 +1763,7 @@ pub enum WritePrivateTarget {
     WriteFile,
     WriteReportHtml,
     WriteParquet,
+    WriteArrow,
     WriteXlsx,
 }
 
@@ -1891,7 +1892,9 @@ pub enum HostOp {
     RawSqlQuery { db: Ident, out_schema: TableTy },
     HttpsGetJson,
     ReadParquet(TableTy),
+    ReadArrow(TableTy),
     WriteParquet,
+    WriteArrow,
     WriteXlsx,
     FakeConsole(TagSet),
     FakeFiles(TagSet),

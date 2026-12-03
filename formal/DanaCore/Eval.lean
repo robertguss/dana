@@ -1851,6 +1851,24 @@ def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : W
             let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
             .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
           | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
   | .writeXlsx, [.capWriteFiles h _ allows, .text relPath, .tuple _, _] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -2200,6 +2218,12 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
       .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet decoder" } w
     | .fake _ =>
       .ok (.resErr (.text "in-memory Parquet fixture not found")) w
+  | .readArrow _, [.capReadFiles h, .text _] =>
+    match h with
+    | .real =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC decoder" } w
+    | .fake _ =>
+      .ok (.resErr (.text "in-memory Arrow IPC fixture not found")) w
   | .writeParquet, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -2210,6 +2234,24 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
         match h with
         | .real =>
           .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
         | .fake id =>
           let fullPath := joinConfinedPath root relPath
           let reprContent := renderTableText srcTV

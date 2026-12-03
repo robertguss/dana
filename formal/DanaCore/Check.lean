@@ -1076,6 +1076,12 @@ def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivate
     let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
     if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet table tags"
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Arrow table tags"
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, privLTy] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
     if hasCapOrFnTy privLTy.ty then
@@ -1532,7 +1538,16 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
         orderTags := outSchema.orderTags.union ctxTs }
       .ok (.mk (.result (.table outTT) .text) ctxTs)
     else .error "invalid schema in readParquet"
+  | .readArrow outSchema, [.mk .readFiles capTs, .mk .text pathTs] =>
+    if validTableTy prog outSchema then
+      let ctxTs := (pc.union capTs).union pathTs
+      let outTT := { outSchema with
+        rowTags := outSchema.rowTags.union ctxTs
+        orderTags := outSchema.orderTags.union ctxTs }
+      .ok (.mk (.result (.table outTT) .text) ctxTs)
+    else .error "invalid schema in readArrow"
   | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
     let ctxTs := (pc.union capTs).union pTs

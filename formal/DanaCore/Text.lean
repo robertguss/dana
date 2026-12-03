@@ -501,12 +501,14 @@ def encodeWritePrivateTarget : WritePrivateTarget → SExp
   | .writeFile => .atom "write-file"
   | .writeReportHtml => .atom "write-report-html"
   | .writeParquet => .atom "write-parquet"
+  | .writeArrow => .atom "write-arrow"
   | .writeXlsx => .atom "write-xlsx"
 
 def decodeWritePrivateTarget : SExp → Except String WritePrivateTarget
   | .atom "write-file" => .ok .writeFile
   | .atom "write-report-html" => .ok .writeReportHtml
   | .atom "write-parquet" => .ok .writeParquet
+  | .atom "write-arrow" => .ok .writeArrow
   | .atom "write-xlsx" => .ok .writeXlsx
   | _ => .error "invalid WritePrivateTarget"
 
@@ -996,7 +998,9 @@ def encodeHostOp : HostOp → SExp
   | .rawSqlQuery db s => .list [.atom "raw-sql-query", encodeIdent db, encodeTableTy s]
   | .httpsGetJson => .atom "https-get-json"
   | .readParquet s => .list [.atom "read-parquet", encodeTableTy s]
+  | .readArrow s => .list [.atom "read-arrow", encodeTableTy s]
   | .writeParquet => .atom "write-parquet"
+  | .writeArrow => .atom "write-arrow"
   | .writeXlsx => .atom "write-xlsx"
   | .fakeConsole allows => .list [.atom "fake-console", encodeTagSet allows]
   | .fakeFiles allows => .list [.atom "fake-files", encodeTagSet allows]
@@ -1019,7 +1023,9 @@ def decodeHostOp : SExp → Except String HostOp
   | .list [.atom "raw-sql-query", db, s] => .rawSqlQuery <$> decodeIdent db <*> decodeTableTy s
   | .atom "https-get-json" => .ok .httpsGetJson
   | .list [.atom "read-parquet", s] => .readParquet <$> decodeTableTy s
+  | .list [.atom "read-arrow", s] => .readArrow <$> decodeTableTy s
   | .atom "write-parquet" => .ok .writeParquet
+  | .atom "write-arrow" => .ok .writeArrow
   | .atom "write-xlsx" => .ok .writeXlsx
   | .list [.atom "fake-console", allows] => .fakeConsole <$> decodeTagSet allows
   | .list [.atom "fake-files", allows] => .fakeFiles <$> decodeTagSet allows

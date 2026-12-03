@@ -11402,6 +11402,53 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
               mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
                 hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
                 rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, hb⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    cases hb.wf_left; cases hb.wf_right
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   -- 4. writeXlsx
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
@@ -12254,7 +12301,69 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
         unfold evalHostOp at hev1 hev2
         rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
         exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨c1, c2, p1, p2, rfl, rfl, hc, hp⟩
+    cases hc.wf_left with | capReadFiles h1 =>
+    cases hp.wf_left
+    cases hc.wf_right with | capReadFiles h2 =>
+    cases hp.wf_right
+    cases h1 with
+    | real => unfold evalHostOp at hev1; contradiction
+    | fake _ =>
+      cases h2 with
+      | real => unfold evalHostOp at hev2; contradiction
+      | fake _ =>
+        unfold evalHostOp at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
   -- 14..15. writeParquet, writeXlsx
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_three hargs with ⟨c1, c2, p1, p2, t1, t2, rfl, rfl, hc, hp, htV⟩
+    cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalHostOp] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+                hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
     split at hchk <;> try contradiction
@@ -13187,7 +13296,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
   | fakeConsole _ | fakeFiles _ | fakeDB _ | fakeHttps _ _ | fakeSecret _ =>
     simp [hostOpSafeForNI] at hsafe
   | consolePrint | consoleError | consolePrintTable | readCsv _ | writeFile
-  | writeReportHtml | rawSqlQuery _ _ | httpsGetJson | readParquet _ | writeParquet | writeXlsx =>
+  | writeReportHtml | rawSqlQuery _ _ | httpsGetJson | readParquet _ | readArrow _ | writeParquet | writeArrow | writeXlsx =>
     all_goals (unfold evalHostOp)
     all_goals (try ((try simp only []); split; all_goals try contradiction))
     all_goals (try ((try simp only []); split; all_goals try contradiction))

@@ -255,6 +255,10 @@ pub enum ExecHostOp {
     },
     /// `files.read_parquet(path, as: Schema, require_verified: true)` verifying Ed25519 receipt.
     ReadParquetVerified(Ident),
+    ReadArrow {
+        schema: Ident,
+        table: TableTy,
+    },
     /// `files.read_xlsx(path, sheet: ..., as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadXlsx {
         schema: Ident,
