@@ -18,6 +18,7 @@ const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 pub(crate) const SQLITE_AUTH: c_int = 23;
 const SQLITE_DENY: c_int = 1;
+const SQLITE_PRAGMA: c_int = 19;
 const SQLITE_READ: c_int = 20;
 const SQLITE_SELECT: c_int = 21;
 const SQLITE_FUNCTION: c_int = 31;
@@ -77,6 +78,41 @@ extern "C" fn authorize_read_only(
         SQLITE_READ | SQLITE_SELECT | SQLITE_FUNCTION | SQLITE_RECURSIVE => SQLITE_OK,
         _ => SQLITE_DENY,
     }
+}
+
+extern "C" fn authorize_notebook_read(
+    ctx: *mut c_void,
+    action: c_int,
+    first: *const c_char,
+    second: *const c_char,
+    db: *const c_char,
+    trigger: *const c_char,
+) -> c_int {
+    if action != SQLITE_PRAGMA {
+        return authorize_read_only(ctx, action, first, second, db, trigger);
+    }
+    if first.is_null() {
+        return SQLITE_DENY;
+    }
+    // SAFETY: SQLite only calls this authorizer with live, NUL-terminated
+    // argument strings (or null for an absent argument).
+    let pragma = unsafe { CStr::from_ptr(first) }.to_bytes();
+    let allowed = [
+        b"table_info".as_slice(),
+        b"table_xinfo",
+        b"table_list",
+        b"index_info",
+        b"index_xinfo",
+        b"index_list",
+        b"foreign_key_list",
+    ]
+    .iter()
+    .any(|name| pragma.eq_ignore_ascii_case(name))
+        || (second.is_null()
+            && [b"query_only".as_slice(), b"database_list"]
+                .iter()
+                .any(|name| pragma.eq_ignore_ascii_case(name)));
+    if allowed { SQLITE_OK } else { SQLITE_DENY }
 }
 
 unsafe extern "C" {
@@ -238,7 +274,14 @@ impl SqliteConn {
     }
 
     pub(crate) fn set_read_authorizer(&self, enabled: bool) -> Result<(), SqliteFfiError> {
-        let callback: Option<SqliteAuthorizer> = enabled.then_some(authorize_read_only);
+        self.set_authorizer(enabled.then_some(authorize_read_only))
+    }
+
+    pub(crate) fn set_notebook_read_authorizer(&self) -> Result<(), SqliteFfiError> {
+        self.set_authorizer(Some(authorize_notebook_read))
+    }
+
+    fn set_authorizer(&self, callback: Option<SqliteAuthorizer>) -> Result<(), SqliteFfiError> {
         // SAFETY: The connection is live and the callback references no context.
         let rc = unsafe { sqlite3_set_authorizer(self.db, callback, ptr::null_mut()) };
         if rc == SQLITE_OK {
@@ -312,6 +355,11 @@ impl SqliteConn {
     /// Returns [`SqliteFfiError`] if SQLite fails to allocate the in-memory database.
     pub fn open_in_memory() -> Result<Self, SqliteFfiError> {
         Self::open(":memory:", SqliteOpenMode::ReadWriteCreate)
+    }
+
+    pub(crate) fn open_notebook_memory() -> Result<Self, SqliteFfiError> {
+        // Enable URI parsing for ATTACH so its read-only mode cannot be ignored.
+        Self::open_with_flags(":memory:", SqliteOpenMode::ReadWriteCreate, SQLITE_OPEN_URI)
     }
 
     /// Configure the busy timeout in milliseconds.

@@ -23,7 +23,7 @@ use crate::db::schema_lock::{
     LockedCol, LockedTable, SCHEMA_LOCK_VERSION, SchemaLock, SchemaLockFile, merge_schema_lock,
 };
 use crate::db::{DbUri, SqlDialect, open_connection, parse_attach_spec};
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteValueType, StepResult};
+use crate::ffi::{SqliteValueType, StepResult};
 use crate::formats::compress::strip_compression_ext;
 use crate::formats::infer::{
     InferFormat, InferredSchema, InferredTy, classify_text_cell, default_schema_name_from_path,
@@ -1192,78 +1192,71 @@ impl KernelEngine {
                 (pg_cols, vals, scalar_tys, nulls)
             }
             DbUri::Sqlite(sqlite_uri) => {
-                let conn = if sqlite_uri.path == ":memory:" {
-                    SqliteConn::open_in_memory().map_err(|e| e.message)?
-                } else {
-                    SqliteConn::open(&sqlite_uri.path, SqliteOpenMode::ReadOnly)
-                        .map_err(|e| e.message)?
+                use crate::db::sqlite::{
+                    attach_notebook_database, open_notebook_connection, with_notebook_read_snapshot,
                 };
-                let _ = conn.busy_timeout(5_000);
+                let conn = open_notebook_connection(&sqlite_uri.path).map_err(|e| e.to_string())?;
                 for (schema_alias, path) in &sqlite_uri.attachments {
-                    let escaped = path.replace('\'', "''");
-                    conn.execute_batch(&format!(
-                        "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                        schema_alias.replace('"', "\"\"")
-                    ))
-                    .map_err(|e| e.message)?;
+                    attach_notebook_database(&conn, schema_alias, path)
+                        .map_err(|e| e.to_string())?;
                 }
                 for (filter, schema_alias, path) in &self.sqlite_attachments {
                     if filter.is_none() || filter.as_deref() == Some(db_name) {
-                        let escaped = path.replace('\'', "''");
-                        conn.execute_batch(&format!(
-                            "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                            schema_alias.replace('"', "\"\"")
-                        ))
-                        .map_err(|e| e.message)?;
+                        attach_notebook_database(&conn, schema_alias, path)
+                            .map_err(|e| e.to_string())?;
                     }
                 }
 
-                let mut stmt = conn.prepare(sql).map_err(|e| e.message)?;
-                let ncols = stmt.column_count();
-                let mut raw_col_names = Vec::with_capacity(ncols);
-                for ci in 0..ncols {
-                    raw_col_names.push(stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}")));
-                }
-
-                let mut raw_rows: Vec<Vec<Val>> = Vec::new();
-                let mut col_types: Vec<Option<ScalarTy>> = vec![None; ncols];
-                let mut has_null: Vec<bool> = vec![false; ncols];
-
-                while stmt.step().map_err(|e| e.message)? == StepResult::Row {
-                    let mut row = Vec::with_capacity(ncols);
+                with_notebook_read_snapshot(&conn, || {
+                    let mut stmt = conn.prepare(sql)?;
+                    let ncols = stmt.column_count();
+                    let mut raw_col_names = Vec::with_capacity(ncols);
                     for ci in 0..ncols {
-                        let v = match stmt.column_type(ci) {
-                            SqliteValueType::Null => {
-                                has_null[ci] = true;
-                                Val::OptNone
-                            }
-                            SqliteValueType::Integer => {
-                                if col_types[ci].is_none() {
-                                    col_types[ci] = Some(ScalarTy::Int);
-                                }
-                                Val::Int(BigInt::from(stmt.column_int64(ci)))
-                            }
-                            SqliteValueType::Float => {
-                                col_types[ci] = Some(ScalarTy::Float);
-                                Val::Float(Float64::from_f64(stmt.column_double(ci)))
-                            }
-                            SqliteValueType::Text => {
-                                col_types[ci] = Some(ScalarTy::Text);
-                                let s = stmt.column_text(ci).map_err(|e| e.message)?;
-                                Val::Text(s)
-                            }
-                            SqliteValueType::Blob => {
-                                if col_types[ci].is_none() {
-                                    col_types[ci] = Some(ScalarTy::Bytes);
-                                }
-                                Val::Bytes(stmt.column_blob(ci))
-                            }
-                        };
-                        row.push(v);
+                        raw_col_names
+                            .push(stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}")));
                     }
-                    raw_rows.push(row);
-                }
-                (raw_col_names, raw_rows, col_types, has_null)
+
+                    let mut raw_rows: Vec<Vec<Val>> = Vec::new();
+                    let mut col_types: Vec<Option<ScalarTy>> = vec![None; ncols];
+                    let mut has_null: Vec<bool> = vec![false; ncols];
+
+                    while stmt.step()? == StepResult::Row {
+                        let mut row = Vec::with_capacity(ncols);
+                        for ci in 0..ncols {
+                            let v = match stmt.column_type(ci) {
+                                SqliteValueType::Null => {
+                                    has_null[ci] = true;
+                                    Val::OptNone
+                                }
+                                SqliteValueType::Integer => {
+                                    if col_types[ci].is_none() {
+                                        col_types[ci] = Some(ScalarTy::Int);
+                                    }
+                                    Val::Int(BigInt::from(stmt.column_int64(ci)))
+                                }
+                                SqliteValueType::Float => {
+                                    col_types[ci] = Some(ScalarTy::Float);
+                                    Val::Float(Float64::from_f64(stmt.column_double(ci)))
+                                }
+                                SqliteValueType::Text => {
+                                    col_types[ci] = Some(ScalarTy::Text);
+                                    let s = stmt.column_text(ci)?;
+                                    Val::Text(s)
+                                }
+                                SqliteValueType::Blob => {
+                                    if col_types[ci].is_none() {
+                                        col_types[ci] = Some(ScalarTy::Bytes);
+                                    }
+                                    Val::Bytes(stmt.column_blob(ci))
+                                }
+                            };
+                            row.push(v);
+                        }
+                        raw_rows.push(row);
+                    }
+                    Ok((raw_col_names, raw_rows, col_types, has_null))
+                })
+                .map_err(|e| e.message)?
             }
         };
         let ncols = raw_col_names.len();
@@ -1390,7 +1383,7 @@ impl KernelEngine {
             db_bindings: db_map,
             sqlite_attachments: self.sqlite_attachments.clone(),
             schema_lock: self.schema_lock.clone(),
-            dry_run: dry_run || true,
+            dry_run,
             ..RunConfig::default()
         }
     }
@@ -3192,4 +3185,25 @@ fn parse_modb_describe(body: &JsonValue) -> Vec<SourceTableMeta> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_run_config_preserves_dry_run_flag() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("dana_kernel_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let engine = KernelEngine::new(KernelConfig {
+            work_dir: dir.clone(),
+            ..KernelConfig::default()
+        })
+        .map_err(|e| e.to_string())?;
+        assert!(!engine.make_run_config(false).dry_run);
+        assert!(engine.make_run_config(true).dry_run);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

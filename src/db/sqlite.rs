@@ -25,9 +25,50 @@ use super::schema_lock::{LockedCol, LockedDb, LockedTable};
 use super::{
     ColumnarBatchBuilder, DbConnection, DbError, SqlDialect, SqlParam, SqliteUri, UpsertDiff,
     compute_upsert_diff, decimal_from_i64, format_decimal_canonical, make_table_row,
-    parse_decimal_from_f64, parse_iso_timestamp_flexible, quote_sql_ident, quote_sql_table_ref,
-    validate_sqlite_attach_schema,
+    parse_decimal_from_f64, parse_iso_timestamp_flexible, percent_encode, quote_sql_ident,
+    quote_sql_table_ref, validate_sqlite_attach_schema,
 };
+
+pub(crate) fn open_notebook_connection(path: &str) -> Result<SqliteConn, DbError> {
+    let conn = if path == ":memory:" {
+        SqliteConn::open_notebook_memory()
+    } else {
+        SqliteConn::open(&readonly_file_uri(path), SqliteOpenMode::ReadOnly)
+    }
+    .map_err(map_conn_err)?;
+    conn.busy_timeout(5_000).map_err(map_conn_err)?;
+    Ok(conn)
+}
+
+fn readonly_file_uri(path: &str) -> String {
+    format!("file:{}?mode=ro", percent_encode(path, true))
+}
+
+pub(crate) fn attach_notebook_database(
+    conn: &SqliteConn,
+    schema: &str,
+    path: &str,
+) -> Result<(), DbError> {
+    let sql = format!("ATTACH DATABASE ? AS {}", quote_sql_ident(schema));
+    let mut stmt = conn.prepare(&sql).map_err(map_conn_err)?;
+    bind_params(&mut stmt, &[SqlParam::Text(readonly_file_uri(path))])?;
+    while stmt.step().map_err(map_conn_err)? == StepResult::Row {}
+    Ok(())
+}
+
+pub(crate) fn with_notebook_read_snapshot<T>(
+    conn: &SqliteConn,
+    query: impl FnOnce() -> Result<T, SqliteFfiError>,
+) -> Result<T, SqliteFfiError> {
+    conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")?;
+    let result = conn.set_notebook_read_authorizer().and_then(|()| query());
+    let clear = conn.set_read_authorizer(false);
+    let rollback = conn.execute_batch("ROLLBACK;");
+    let value = result?;
+    clear?;
+    rollback?;
+    Ok(value)
+}
 
 /// Safe SQLite driver implementing [`DbConnection`].
 #[derive(Debug)]

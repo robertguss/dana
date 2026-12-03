@@ -1,10 +1,14 @@
 //! CLI entrypoint for `dana twin` — aggregate-only multi-table synthetic twins.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
+use crate::core::check::policy_allows_export;
+use crate::core::syntax::{Policy, TagSet};
 use crate::formats::twin::{
     FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts, extract_multi_table_profile,
-    load_twin_sources, synthesize_twin,
+    load_twin_sources, synthesize_twin_checked,
 };
 
 pub(crate) fn cmd_twin(args: &[String]) -> i32 {
@@ -253,7 +257,13 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
         (None, _) => (TwinOutputFormat::Sqlite, false),
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = match std::env::current_dir().and_then(fs::canonicalize) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("dana twin: cannot resolve working directory: {e}");
+            return 1;
+        }
+    };
     let policy = match super::load_policy_for_dir(&cwd, policy_path.as_deref()) {
         Ok(p) => p,
         Err(d) => {
@@ -261,13 +271,18 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some(ref pol) = policy
-        && let Some(pol_k) = pol
+    if let Some(ref pol) = policy {
+        if pol.forbid_write_files {
+            eprintln!("dana twin: `dana.policy` sets `forbid write_files`");
+            return 1;
+        }
+        if let Some(pol_k) = pol
             .min_group_size
             .to_i64()
             .and_then(|v| usize::try_from(v).ok())
-    {
-        min_group_size = min_group_size.max(pol_k);
+        {
+            min_group_size = min_group_size.max(pol_k);
+        }
     }
 
     let sources = match load_twin_sources(db_uri.as_deref(), &from_specs, &cwd) {
@@ -278,16 +293,21 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
         }
     };
 
-    let profile = extract_multi_table_profile(
+    let profile = match extract_multi_table_profile(
         &sources,
         &TwinExtractOpts {
             min_group_size,
             epsilon,
-            seed,
             explicit_fks: fks,
         },
-    );
-    match synthesize_twin(
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("dana twin: {e}");
+            return 1;
+        }
+    };
+    match synthesize_twin_checked(
         &profile,
         &out_path,
         &TwinSynthOpts {
@@ -296,6 +316,13 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             scale,
             format,
             single_file,
+        },
+        |dst| {
+            if let Some(pol) = &policy {
+                check_twin_export(pol, &cwd, dst)
+            } else {
+                Ok(dst.to_path_buf())
+            }
         },
     ) {
         Ok(res) => {
@@ -312,6 +339,54 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn check_twin_export(policy: &Policy, cwd: &Path, dst: &Path) -> Result<PathBuf, String> {
+    let denied = || {
+        format!(
+            "output path `{}` is denied by `dana.policy` `allow export` rules",
+            dst.display()
+        )
+    };
+    let rel = if dst.is_absolute() {
+        dst.strip_prefix(cwd).map_err(|_| denied())?
+    } else {
+        dst
+    };
+    let allowed = |path: &Path| {
+        // Normalize `.` and OS separators, but never reinterpret a literal backslash on Unix.
+        let parts = path
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir)
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>();
+        parts.is_some_and(|p| policy_allows_export(policy, &p.join("/"), &TagSet::empty()))
+    };
+    if !allowed(rel) {
+        return Err(denied());
+    }
+    let mut physical = cwd.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for part in parent.components() {
+            physical.push(part);
+            match fs::symlink_metadata(&physical) {
+                Ok(meta) if meta.is_symlink() => {
+                    physical = fs::canonicalize(&physical).map_err(|_| denied())?;
+                    if !physical.starts_with(cwd) {
+                        return Err(denied());
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err(denied()),
+            }
+        }
+    }
+    physical.push(rel.file_name().ok_or_else(denied)?);
+    if !physical.strip_prefix(cwd).is_ok_and(allowed) {
+        return Err(denied());
+    }
+    Ok(physical)
 }
 
 fn parse_fk_spec(raw: &str) -> Result<FkSpec, String> {

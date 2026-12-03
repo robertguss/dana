@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::base::suggest::nearest;
-use crate::base::{DiagCode, Diagnostic, SourceMap, Span};
+use crate::base::{DiagCode, Diagnostic, FileId, SourceMap, Span};
 use crate::check::resolve::{ModuleOrigin, ResolvedProgram, check_tag_declared};
 use crate::core::bigint::BigInt;
 use crate::core::check::{
@@ -18,6 +18,7 @@ use crate::formats::time::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, parse_decimal_bigint,
     parse_iso_date, parse_iso_timestamp,
 };
+use crate::plan::pushdown::{exec_pipeline_child, exec_pipeline_nodes};
 use crate::runtime::ir::*;
 use crate::syntax::ast::{self, BinOp, CallArg, Expr, ExprKind, Stmt, StmtKind, TopItem, UnaryOp};
 
@@ -60,6 +61,108 @@ pub fn check_resolved_with_lock(
     let mut checker = Checker::new(resolved, sm, schema_lock);
     checker.check_all()?;
     Ok(checker.finish())
+}
+
+/// Editor-only semantic facts. Ordinary checks do not collect these snapshots.
+#[derive(Debug)]
+pub(crate) struct ToolingObservations {
+    file: FileId,
+    collect_plans: bool,
+    pub stages: HashMap<Span, ToolingStage>,
+    pub plans: Vec<ToolingPlan>,
+    pub suppression_fixes: HashMap<Span, u64>,
+}
+
+impl ToolingObservations {
+    pub(crate) fn new(file: FileId, collect_plans: bool) -> Self {
+        Self {
+            file,
+            collect_plans,
+            stages: HashMap::new(),
+            plans: Vec::new(),
+            suppression_fixes: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ToolingStage {
+    pub verb: String,
+    pub input: TableTy,
+    pub input_tags: TagSet,
+    pub output_tags: Option<TagSet>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ToolingPlan {
+    pub plan: ExecPlan,
+    pub scope: HashMap<Ident, LTy>,
+    /// Source stage for each plan node in preorder, visiting the primary input first.
+    pub stages: Vec<Option<Span>>,
+    anchor: usize,
+    pub extent: Span,
+}
+
+pub(crate) fn check_resolved_for_tooling(
+    resolved: &ResolvedProgram,
+    sm: &SourceMap,
+    schema_lock: Option<&SchemaLockFile>,
+    observations: &mut ToolingObservations,
+) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    let mut checker = Checker::new(resolved, sm, schema_lock);
+    checker.tooling = Some(observations);
+    checker.check_all()?;
+    Ok(checker.finish())
+}
+
+/// The root of a lowered plan is moved when it becomes a new stage's input, but the box
+/// it owns on its primary input remains in place. Use that box's address as an identity
+/// while combining plans from the same source expression, never as a pointer.
+fn pipeline_anchor(plan: &ExecPlan) -> usize {
+    match plan {
+        ExecPlan::SourceExpr(expr) | ExecPlan::SourceDB { cap: expr, .. } => {
+            std::ptr::from_ref(expr.as_ref()).addr()
+        }
+        _ => exec_pipeline_child(plan).map_or(0, |child| std::ptr::from_ref(child).addr()),
+    }
+}
+
+/// Track lowering that emits multiple nodes for one surface stage, e.g. named projections.
+/// A filter commuting through an immediate GroupBy transfers that stage to the new root.
+fn append_tooling_stage(
+    spine: &mut Vec<Option<Span>>,
+    prev: Option<(usize, bool)>,
+    output: &ExecPlan,
+    stage: Span,
+) -> bool {
+    let mut added = 0;
+    let mut current = output;
+    loop {
+        if let Some((anchor, was_group_by)) = prev
+            && pipeline_anchor(current) == anchor
+        {
+            if was_group_by
+                && matches!(output, ExecPlan::GroupBy { .. })
+                && matches!(current, ExecPlan::Filter { .. })
+                && added == 1
+            {
+                let group_stage = spine.pop().flatten();
+                spine.extend([Some(stage), group_stage]);
+            } else {
+                spine.extend(std::iter::repeat_n(Some(stage), added));
+            }
+            return added != 0;
+        }
+        let Some(child) = exec_pipeline_child(current) else {
+            if prev.is_none() {
+                spine.extend(std::iter::repeat_n(Some(stage), added));
+                return added != 0;
+            }
+            return false;
+        };
+        added += 1;
+        current = child;
+    }
 }
 
 /// Convenience helper: resolve and check a single in-memory parsed module.
@@ -191,6 +294,7 @@ struct Checker<'a> {
     resolved: &'a ResolvedProgram,
     sm: &'a SourceMap,
     schema_lock: Option<&'a SchemaLockFile>,
+    tooling: Option<&'a mut ToolingObservations>,
     diags: Vec<Diagnostic>,
     committed_diags: Vec<Diagnostic>,
     schemas: HashMap<Ident, CompiledSchema>,
@@ -244,6 +348,7 @@ impl<'a> Checker<'a> {
             resolved,
             sm,
             schema_lock,
+            tooling: None,
             diags: Vec::new(),
             committed_diags: Vec::new(),
             schemas: HashMap::new(),
@@ -4953,7 +5058,20 @@ impl<'a> Checker<'a> {
             base = llhs.as_ref();
         }
 
+        let observe = self.tooling.as_ref().is_some_and(|m| m.file == span.file);
+        let collect_plans = observe && self.tooling.as_ref().is_some_and(|m| m.collect_plans);
+        let plan_mark = self.tooling.as_ref().map_or(0, |m| m.plans.len());
+        let mut spine = Vec::new();
+        let mut valid_prefix = true;
+        let base_errors = if observe {
+            self.diags.len() + self.committed_diags.len()
+        } else {
+            0
+        };
         let (mut cur_ex, mut cur_lty) = self.check_expr(base, env, None, pc, scope, ret_ctx);
+        if observe {
+            valid_prefix = base_errors == self.diags.len() + self.committed_diags.len();
+        }
         while let Some((stage_rhs, stage_span, lhs_span)) = stages.pop() {
             let ExprKind::Call { callee, args } = &stage_rhs.kind else {
                 let mut diag = Diagnostic::error(
@@ -4989,6 +5107,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.diags.push(diag);
+                valid_prefix = false;
                 continue;
             };
             let ExprKind::Ident(verb) = &callee.kind else {
@@ -4999,6 +5118,7 @@ impl<'a> Checker<'a> {
                     )
                     .with_span(callee.span),
                 );
+                valid_prefix = false;
                 continue;
             };
 
@@ -5025,6 +5145,39 @@ impl<'a> Checker<'a> {
             // Table pipeline verbs and chart constructors.
             if let Ty::Table(in_tt) = &cur_lty.ty {
                 let in_tt = in_tt.clone();
+                let observed = observe && valid_prefix;
+                let terminal =
+                    collect_plans && (verb.starts_with("chart_") || verb == "format_csv");
+                if terminal && !spine.is_empty() {
+                    self.save_tooling_plan(&cur_ex, &mut spine, env, lhs_span, plan_mark);
+                }
+                let previous = if collect_plans && !terminal && valid_prefix {
+                    match &cur_ex {
+                        ExecExpr::Rel(plan) => Some((
+                            pipeline_anchor(plan),
+                            matches!(plan.as_ref(), ExecPlan::GroupBy { .. }),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let errors_before = if observed {
+                    self.diags.len() + self.committed_diags.len()
+                } else {
+                    0
+                };
+                if observed && let Some(tooling) = self.tooling.as_mut() {
+                    tooling.stages.insert(
+                        stage_rhs.span,
+                        ToolingStage {
+                            verb: verb.clone(),
+                            input: in_tt.clone(),
+                            input_tags: cur_lty.effective_tags(),
+                            output_tags: None,
+                        },
+                    );
+                }
                 let (next_ex, next_lty) = if verb.starts_with("chart_") {
                     self.check_chart_verb(
                         cur_ex,
@@ -5054,19 +5207,126 @@ impl<'a> Checker<'a> {
                         ret_ctx,
                     )
                 };
+                if observed {
+                    valid_prefix = errors_before == self.diags.len() + self.committed_diags.len();
+                    if valid_prefix {
+                        if let Some(observation) = self
+                            .tooling
+                            .as_mut()
+                            .and_then(|m| m.stages.get_mut(&stage_rhs.span))
+                        {
+                            observation.output_tags = Some(next_lty.effective_tags());
+                        }
+                        if collect_plans
+                            && !terminal
+                            && let ExecExpr::Rel(plan) = &next_ex
+                            && !append_tooling_stage(&mut spine, previous, plan, stage_rhs.span)
+                        {
+                            spine.clear();
+                        }
+                    }
+                }
                 cur_ex = next_ex;
                 cur_lty = next_lty;
                 continue;
             }
 
             // Generic pipe `x |> f(a, b)` -> `f(x, a, b)` reusing the already-checked `(cur_ex, cur_lty)`!
+            let errors_before = if observe {
+                self.diags.len() + self.committed_diags.len()
+            } else {
+                0
+            };
             let (next_ex, next_lty) = self.check_pipe_generic_call(
                 callee, verb, cur_ex, cur_lty, lhs_span, args, stage_span, env, pc, scope, ret_ctx,
             );
+            if observe && errors_before != self.diags.len() + self.committed_diags.len() {
+                valid_prefix = false;
+            }
             cur_ex = next_ex;
             cur_lty = next_lty;
         }
+        if collect_plans && valid_prefix && !spine.is_empty() {
+            self.save_tooling_plan(&cur_ex, &mut spine, env, span, plan_mark);
+        }
         (cur_ex, cur_lty)
+    }
+
+    fn save_tooling_plan(
+        &mut self,
+        expr: &ExecExpr,
+        spine: &mut Vec<Option<Span>>,
+        env: &HashMap<Ident, VarBinding>,
+        extent: Span,
+        plan_mark: usize,
+    ) {
+        let spine = std::mem::take(spine);
+        if let (Some(tooling), ExecExpr::Rel(plan)) = (self.tooling.as_mut(), expr)
+            && let Some(nodes) = exec_pipeline_nodes(plan)
+        {
+            let indices: HashMap<_, _> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, node)| (std::ptr::from_ref(*node).addr(), i))
+                .collect();
+            let anchors: HashMap<_, _> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, node)| (pipeline_anchor(node), i))
+                .collect();
+            let mut stages = vec![None; nodes.len()];
+            let mut current = plan.as_ref();
+            for stage in spine.into_iter().rev() {
+                stages[indices[&std::ptr::from_ref(current).addr()]] = stage;
+                let Some(child) = exec_pipeline_child(current) else {
+                    break;
+                };
+                current = child;
+            }
+            // An already observed parenthesized input or join/union argument is now a
+            // subtree of this plan. Retire its snapshot so it is not split out of context.
+            let mut nested_plans = tooling.plans.split_off(plan_mark);
+            nested_plans.retain(|nested| {
+                if nested.extent.start < extent.start
+                    || nested.extent.end > extent.end
+                    || nested.extent == extent
+                {
+                    return true;
+                }
+                let Some(&start) = anchors.get(&nested.anchor) else {
+                    return true;
+                };
+                if start + nested.stages.len() > stages.len() {
+                    return true;
+                }
+                let commuted_group = matches!(nested.plan, ExecPlan::GroupBy { .. })
+                    && matches!(nodes[start], ExecPlan::Filter { .. })
+                    && start > 0
+                    && matches!(nodes[start - 1], ExecPlan::GroupBy { .. });
+                for (i, stage) in nested.stages.iter().copied().enumerate() {
+                    if stage.is_some() {
+                        let target = if commuted_group && i == 0 {
+                            start - 1
+                        } else {
+                            start + i
+                        };
+                        stages[target] = stage;
+                    }
+                }
+                false
+            });
+            tooling.plans.extend(nested_plans);
+            tooling.plans.push(ToolingPlan {
+                plan: plan.as_ref().clone(),
+                scope: env
+                    .iter()
+                    .map(|(name, binding)| (name.clone(), binding.lty.clone()))
+                    .collect(),
+                stages,
+                anchor: pipeline_anchor(plan),
+                extent,
+            });
+        }
     }
 
     #[expect(
@@ -11437,6 +11697,22 @@ impl<'a> Checker<'a> {
                 let (aex, alty) = self.check_expr(arg0, env, None, pc, scope, ret_ctx);
                 let eff_tags = self.whole_value_tags(&alty).union(pc);
                 if !eff_tags.is_subset(allows) {
+                    if member.name == "print_table"
+                        && let Ty::Table(table) = &alty.ty
+                        && table.summarized
+                        && let Some(tooling) = self.tooling.as_mut()
+                        && tooling.collect_plans
+                        && tooling.file == arg0.span.file
+                    {
+                        let floor = self
+                            .resolved
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.min_group_size.to_u64())
+                            .unwrap_or(5)
+                            .max(5);
+                        tooling.suppression_fixes.insert(arg0.span, floor);
+                    }
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::PrivacyError,

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::core::bigint::BigInt;
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
-use crate::db::{open_connection, quote_sql_ident};
+use crate::db::schema_lock::{SchemaLockFile, discover_schema_lock, load_schema_lock};
+use crate::db::{SqlDialect, open_connection, percent_encode, quote_sql_ident};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::infer::{
     InferFormat, InferredColumn, InferredSchema, InferredTy, RowCap, classify_text_cell,
@@ -277,6 +278,16 @@ pub fn load_instant_source_capped(
     opts: &InstantLoadOpts,
     row_cap: RowCap<'_>,
 ) -> Result<LoadedSource, String> {
+    load_instant_source_with_lock(spec, base_dir, opts, row_cap, None)
+}
+
+pub(crate) fn load_instant_source_with_lock(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+    row_cap: RowCap<'_>,
+    lock: Option<&SchemaLockFile>,
+) -> Result<LoadedSource, String> {
     if spec == "-" {
         let bytes = match &opts.stdin_bytes {
             Some(b) => b.clone(),
@@ -309,7 +320,7 @@ pub fn load_instant_source_capped(
     }
 
     if let Some((db_spec, table_name)) = split_db_table_spec(spec) {
-        return load_db_table_source(spec, db_spec, table_name, base_dir);
+        return load_db_table_source(spec, db_spec, table_name, base_dir, lock);
     }
 
     if has_glob_meta(spec) {
@@ -630,11 +641,16 @@ fn coerce_scalar(v: &Val, target: &ScalarTy) -> Val {
     }
 }
 
+fn same_db_identifier(a: &str, b: &str, dialect: SqlDialect) -> bool {
+    a == b || (dialect == SqlDialect::Sqlite && a.eq_ignore_ascii_case(b))
+}
+
 fn load_db_table_source(
     spec: &str,
     db_spec: &str,
     table_name: &str,
     base_dir: &Path,
+    supplied_lock: Option<&SchemaLockFile>,
 ) -> Result<LoadedSource, String> {
     let lower = db_spec.to_ascii_lowercase();
     let (uri, kind) = if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
@@ -648,7 +664,10 @@ fn load_db_table_source(
     } else {
         let raw_path = db_spec.strip_prefix("sqlite://").unwrap_or(db_spec);
         let db_path = resolve_path(raw_path, base_dir);
-        let uri = format!("sqlite://{}?mode=ro", db_path.display());
+        let uri = format!(
+            "sqlite://{}?mode=ro",
+            percent_encode(&db_path.to_string_lossy(), true)
+        );
         (
             uri,
             SourceKind::SqliteTable {
@@ -658,12 +677,33 @@ fn load_db_table_source(
         )
     };
 
+    let discovered;
+    let lock = if supplied_lock.is_some() {
+        supplied_lock
+    } else {
+        let source_dir = match &kind {
+            SourceKind::SqliteTable { db_path, .. } => db_path.parent().unwrap_or(base_dir),
+            _ => base_dir,
+        };
+        let find = |dir: &Path| {
+            discover_schema_lock(dir)
+                .map_err(|e| format!("cannot discover schema.lock from `{}`: {e}", dir.display()))
+        };
+        let path = match find(source_dir)? {
+            None if source_dir != base_dir => find(base_dir)?,
+            path => path,
+        };
+        discovered = path.as_deref().map(load_schema_lock).transpose()?;
+        discovered.as_ref()
+    };
+
     let mut conn = open_connection(&uri).map_err(|e| e.to_string())?;
     let locked = conn.introspect_schema("Db").map_err(|e| e.to_string())?;
+    let dialect = locked.dialect;
     let tbl = locked
         .tables
         .iter()
-        .find(|t| t.name == table_name || t.name.eq_ignore_ascii_case(table_name))
+        .find(|t| same_db_identifier(&t.name, table_name, dialect))
         .ok_or_else(|| {
             let names: Vec<&str> = locked.tables.iter().map(|t| t.name.as_str()).collect();
             format!(
@@ -674,6 +714,15 @@ fn load_db_table_source(
 
     let mut expected_cols = Vec::with_capacity(tbl.cols.len());
     let mut select_list = Vec::with_capacity(tbl.cols.len());
+    // A direct URI does not always identify a logical lock database. If multiple
+    // entries could apply, retain their union rather than dropping a declared tag.
+    let locked_tables: Vec<_> = lock
+        .into_iter()
+        .flat_map(|lock| &lock.dbs)
+        .filter(|db| db.dialect == dialect)
+        .flat_map(|db| &db.tables)
+        .filter(|t| same_db_identifier(&t.name, &tbl.name, dialect))
+        .collect();
     for c in &tbl.cols {
         let base_ty = c.ty.clone();
         let scalar = if c.nullable {
@@ -684,7 +733,11 @@ fn load_db_table_source(
         expected_cols.push(ColSpec {
             name: sanitize_col_name(&c.name, expected_cols.len()),
             ty: scalar,
-            tags: TagSet::empty(),
+            tags: locked_tables
+                .iter()
+                .flat_map(|table| &table.cols)
+                .filter(|col| same_db_identifier(&col.name, &c.name, dialect))
+                .fold(TagSet::empty(), |tags, col| tags.union(&col.tags)),
             bucketed: false,
             agg_kind: AggKind::Raw,
         });
@@ -697,7 +750,7 @@ fn load_db_table_source(
     let sql = format!(
         "SELECT {} FROM {}",
         select_list.join(", "),
-        quote_sql_ident(&tbl.name)
+        conn.resolve_table_sql_ref(&tbl.name)
     );
     let mut tv = conn
         .query_rows(&sql, &[], &expected)
@@ -720,18 +773,19 @@ fn load_db_table_source(
             }
         }
         let scan = scanner.finish();
-        let tags: Vec<String> = scan
-            .tag_names(DEFAULT_PII_CONFIDENCE)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        col.tags = TagSet::of_list(tags.clone());
+        let inferred_tags = TagSet::of_list(
+            scan.tag_names(DEFAULT_PII_CONFIDENCE)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        col.tags = expected.cols[ci].tags.union(&inferred_tags);
         let mut ic = InferredColumn::new(col.name.clone());
         ic.ty = scalar_to_inferred(&col.ty);
         ic.nullable = col.ty.is_option();
         ic.non_null_count = non_null;
-        ic.pii_hint = !tags.is_empty();
-        ic.tags = tags;
+        ic.pii_hint = !col.tags.is_empty();
+        ic.tags = col.tags.elems().to_vec();
         ic.pii_findings = scan.findings;
         inf_cols.push(ic);
     }

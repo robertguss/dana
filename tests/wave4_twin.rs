@@ -32,10 +32,10 @@ fn fresh_dir(tag: &str) -> Result<PathBuf, String> {
 
 fn profile_of(spec: &str, dir: &Path) -> Result<TwinProfile, String> {
     let loaded = load_instant_source(spec, dir, &InstantLoadOpts::default())?;
-    Ok(extract_multi_table_profile(
+    extract_multi_table_profile(
         &[("orders".to_string(), loaded.table)],
         &TwinExtractOpts::default(),
-    ))
+    )
 }
 
 fn typed_source_and_sqlite_twin(tag: &str) -> Result<TypedTwin, String> {
@@ -420,10 +420,7 @@ fn parent_and_child_profile(dir: &Path, sources: [&str; 2]) -> Result<TwinProfil
         let loaded = load_instant_source(spec, dir, &InstantLoadOpts::default())?;
         tables.push((name.to_string(), loaded.table));
     }
-    Ok(extract_multi_table_profile(
-        &tables,
-        &TwinExtractOpts::default(),
-    ))
+    extract_multi_table_profile(&tables, &TwinExtractOpts::default())
 }
 
 fn int_column(spec: &str, dir: &Path, name: &str) -> Result<Vec<i64>, String> {
@@ -814,7 +811,247 @@ fn tagged_text_and_free_text_of_many_shapes_take_no_shape() -> TestResult {
 }
 
 #[test]
-fn epsilon_moves_the_date_and_timestamp_bounds_off_the_true_ones() -> TestResult {
+fn twin_policy_checks_the_manifest_and_every_bundle_member_before_writing() -> TestResult {
+    let dir = fresh_dir("export_policy")?;
+    let write = |name: &str, body: &str| fs::write(dir.join(name), body).map_err(|e| e.to_string());
+    write("orders.csv", "id,item\n1,a\n2,b\n")?;
+    write("customers.csv", "id,name\n1,a\n2,b\n")?;
+    let twin = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dana"))
+            .current_dir(&dir)
+            .arg("twin")
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let denied = |args: &[&str]| -> TestResult {
+        let out = twin(args)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("denied"),
+            "{stderr}"
+        );
+        Ok(())
+    };
+
+    write(
+        "dana.policy",
+        "version 1\nallow export \"output.csv\" tags []\n",
+    )?;
+    denied(&["orders.csv", "--out", "output.csv"])?;
+    assert!(!dir.join("output.csv").exists() && !dir.join("output.twin-manifest.json").exists());
+
+    write(
+        "dana.policy",
+        "version 1\nallow export \"bundle/orders.csv\" tags []\nallow export \"bundle/twin-manifest.json\" tags []\n",
+    )?;
+    denied(&[
+        "orders.csv",
+        "customers.csv",
+        "--format",
+        "csv",
+        "--out",
+        "bundle",
+    ])?;
+    assert!(!dir.join("bundle").exists());
+
+    write(
+        "dana.policy",
+        "version 1\nallow export \"allowed/\" tags []\n",
+    )?;
+    let traversal = twin(&["orders.csv", "--out", "allowed/../escape.csv"])?;
+    assert!(!traversal.status.success());
+    assert!(!dir.join("allowed").exists() && !dir.join("escape.csv").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = fresh_dir("export_outside")?;
+        fs::create_dir(dir.join("allowed")).map_err(|e| e.to_string())?;
+        symlink(&outside, dir.join("allowed/link")).map_err(|e| e.to_string())?;
+        denied(&["orders.csv", "--out", "allowed/link/uncreated/escape.csv"])?;
+        assert!(!outside.join("uncreated").exists());
+        // Resolve parent symlinks even when their target stays inside cwd.
+        fs::create_dir(dir.join("unlisted")).map_err(|e| e.to_string())?;
+        symlink("../unlisted", dir.join("allowed/internal")).map_err(|e| e.to_string())?;
+        denied(&["orders.csv", "--out", "allowed/internal/escape.csv"])?;
+        assert!(!dir.join("unlisted/escape.csv").exists());
+        fs::create_dir(dir.join("allowed/real")).map_err(|e| e.to_string())?;
+        symlink("real", dir.join("allowed/alias")).map_err(|e| e.to_string())?;
+        let out = twin(&["orders.csv", "--out", "allowed/alias/ok.csv"])?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dir.join("allowed/real/ok.csv").is_file());
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    // An exact rule for each artifact (without an exact rule for the directory) is enough.
+    write(
+        "dana.policy",
+        "version 1\nallow export \"bundle/orders.csv\" tags []\nallow export \"bundle/customers.csv\" tags []\nallow export \"bundle/twin-manifest.json\" tags []\n",
+    )?;
+    let out = twin(&[
+        "orders.csv",
+        "customers.csv",
+        "--format",
+        "csv",
+        "--out",
+        "bundle",
+    ])?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn twin_staging_keeps_existing_modes_preserves_old_partial_names_and_cleans_up() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = fresh_dir("private_staging")?;
+    let io = |e: std::io::Error| e.to_string();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).map_err(io)?;
+    fs::write(dir.join("source.csv"), "id,item\n1,a\n2,b\n").map_err(io)?;
+    fs::write(dir.join("sentinel"), b"leave me alone").map_err(io)?;
+    let profile = profile_of("source.csv", &dir)?;
+    let mode =
+        |path: &Path| Ok::<_, String>(fs::metadata(path).map_err(io)?.permissions().mode() & 0o777);
+    for (format, filename) in [
+        (TwinOutputFormat::Sqlite, "test.sqlite"),
+        (TwinOutputFormat::Csv, "test.csv"),
+        (TwinOutputFormat::Parquet, "test.parquet"),
+    ] {
+        let old_partial = dir.join(format!("{filename}.partial"));
+        symlink(dir.join("sentinel"), &old_partial).map_err(io)?;
+        let out = dir.join(filename);
+        let result = synthesize_twin(
+            &profile,
+            &out,
+            &TwinSynthOpts {
+                format,
+                single_file: true,
+                ..TwinSynthOpts::default()
+            },
+        )?;
+        assert_eq!(mode(&out)?, 0o600);
+        assert_eq!(mode(&result.manifest_path)?, 0o600);
+        assert!(fs::symlink_metadata(old_partial).map_err(io)?.is_symlink());
+        assert_eq!(
+            fs::read(dir.join("sentinel")).map_err(io)?,
+            b"leave me alone"
+        );
+    }
+
+    let csv_bundle = TwinSynthOpts {
+        format: TwinOutputFormat::Csv,
+        ..TwinSynthOpts::default()
+    };
+    synthesize_twin(&profile, &dir, &csv_bundle)?;
+    assert_eq!(mode(&dir)?, 0o755);
+    let nested = dir.join("parent/child");
+    synthesize_twin(&profile, &nested, &csv_bundle)?;
+    assert_eq!(mode(&dir.join("parent"))?, 0o700);
+    assert_eq!(mode(&nested)?, 0o700);
+
+    let mut invalid = profile;
+    invalid.tables[0].cols[1].name = invalid.tables[0].cols[0].name.clone();
+    let failed = dir.join("invalid.sqlite");
+    assert!(synthesize_twin(&invalid, &failed, &TwinSynthOpts::default()).is_err());
+    assert!(!failed.exists() && !failed.with_extension("twin-manifest.json").exists());
+    assert!(
+        fs::read_dir(&dir)
+            .map_err(io)?
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".dana-twin-"))
+    );
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn twin_rejects_unsafe_bundle_names_and_destination_collisions() -> TestResult {
+    let dir = fresh_dir("bundle_names")?;
+    let source = dir.join("source.csv");
+    fs::write(&source, "id,item\n1,a\n2,b\n").map_err(|e| e.to_string())?;
+    let profile = profile_of("source.csv", &dir)?;
+    let out = dir.join("bundle");
+    let opts = TwinSynthOpts {
+        format: TwinOutputFormat::Csv,
+        ..TwinSynthOpts::default()
+    };
+    for name in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "foo/bar",
+        r"foo\bar",
+        "foo\0bar",
+    ] {
+        let mut profile = profile.clone();
+        profile.tables[0].name = name.to_string();
+        assert!(synthesize_twin(&profile, &out, &opts).is_err(), "{name:?}");
+        assert!(!out.exists());
+    }
+    let mut duplicates = profile.clone();
+    duplicates.tables.push(duplicates.tables[0].clone());
+    assert!(synthesize_twin(&duplicates, &out, &opts).is_err());
+    duplicates.tables[1].name = "Orders".to_string();
+    assert!(synthesize_twin(&duplicates, &out, &opts).is_err());
+    assert!(!out.exists());
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn twin_numeric_noise_rejects_unrepresentable_scales_and_extreme_floats() -> TestResult {
+    let dir = fresh_dir("noise_overflow")?;
+    let source = dir.join("source.csv");
+    fs::write(
+        &source,
+        "metric\n-1.7976931348623157e308\n1.7976931348623157e308\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let table = load_instant_source("source.csv", &dir, &InstantLoadOpts::default())?.table;
+    assert_eq!(table.cols[0].ty, ScalarTy::Float);
+    let err = extract_multi_table_profile(
+        &[("extreme".to_string(), table)],
+        &TwinExtractOpts {
+            epsilon: Some(1.0),
+            ..TwinExtractOpts::default()
+        },
+    )
+    .expect_err("extreme finite values must fail cleanly instead of overflowing");
+    assert!(err.contains("supported finite range"), "{err}");
+
+    fs::write(&source, "metric\n1.25e1\n2.5e1\n").map_err(|e| e.to_string())?;
+    for epsilon in [1e-320, f64::MAX] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dana"))
+            .current_dir(&dir)
+            .args(["twin", "source.csv", "--out", "output.csv"])
+            .arg(format!("--epsilon={epsilon:e}"))
+            .output()
+            .map_err(|e| e.to_string())?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("supported") && !err.contains("panicked"),
+            "{err}"
+        );
+        assert!(!dir.join("output.csv").exists());
+    }
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn epsilon_keeps_noisy_temporal_bounds_ordered_and_serializable() -> TestResult {
     let dir = fresh_dir("temporal_noise")?;
     let (first_day, first_instant) = (18_000_i64, 1_700_000_000_000_000_i64);
     let mut csv = String::from("event_id,happened_on,logged_at\n");
@@ -840,7 +1077,7 @@ fn epsilon_moves_the_date_and_timestamp_bounds_off_the_true_ones() -> TestResult
                 epsilon,
                 ..TwinExtractOpts::default()
             },
-        );
+        )?;
         let of = |col: usize| match profile.tables[0].cols[col].marginal {
             ColMarginal::Temporal {
                 min_val, max_val, ..
@@ -854,12 +1091,26 @@ fn epsilon_moves_the_date_and_timestamp_bounds_off_the_true_ones() -> TestResult
         (first_instant, first_instant + 39 * 86_400_000_000),
     ];
     assert_eq!(bounds(None)?, exact);
-    for ((min_val, max_val), (true_min, true_max)) in bounds(Some(1.0))?.into_iter().zip(exact) {
+    // Use large noise to exercise crossing and clipping of the two independent
+    // draws. Exact extrema are valid outcomes; no test should exclude them.
+    let first_iso_day = dana::formats::time::days_from_civil(0, 1, 1);
+    let after_last_iso_day = dana::formats::time::days_from_civil(9999, 12, 31) + 1;
+    let day_us = 86_400_000_000;
+    let mut moved = false;
+    for _ in 0..8 {
+        let [date, timestamp] = bounds(Some(1e-10))?;
+        moved |= [date, timestamp] != exact;
+        assert!(first_iso_day <= date.0 && date.0 <= date.1 && date.1 < after_last_iso_day);
         assert!(
-            min_val != true_min && max_val != true_max && min_val <= max_val,
-            "noisy ({min_val}, {max_val}) against true ({true_min}, {true_max})"
+            first_iso_day * day_us <= timestamp.0
+                && timestamp.0 <= timestamp.1
+                && timestamp.1 < after_last_iso_day * day_us
         );
     }
+    assert!(
+        moved,
+        "repeated high-noise extractions stayed at the exact bounds"
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -171,7 +171,7 @@ fn lineage_index_and_modb_schema_sync() -> TestResult {
             && mmd.contains("has_many .customer_id")
     );
     let ol = render_lineage(&idx, LineageFormat::OpenLineage);
-    assert!(ol.contains("OpenLineage.json") && ol.contains("\"Customer\""));
+    assert!(ol.contains("OpenLineage.json") && !ol.contains("\"name\":\"Customer\""));
     let ij = render_index_json(&idx);
     assert!(ij.contains("\"keys\":[[\"id\"]]") && ij.contains("\"belongs_to\""));
 

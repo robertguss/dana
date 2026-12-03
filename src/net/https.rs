@@ -413,11 +413,28 @@ pub fn parse_http_response_from_reader<R: Read>(
         )));
     }
 
-    let is_chunked = resp_headers.iter().any(|(k, v)| {
-        k == "transfer-encoding"
-            && v.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-    });
+    let mut transfer_codings = resp_headers
+        .iter()
+        .filter(|(k, _)| k == "transfer-encoding")
+        .flat_map(|(_, v)| v.split(',').map(str::trim));
+    let is_chunked = match transfer_codings.next() {
+        None => false,
+        Some(coding)
+            if coding.eq_ignore_ascii_case("chunked") && transfer_codings.next().is_none() =>
+        {
+            true
+        }
+        Some(_) => return Err(HttpsError::new("unsupported HTTP Transfer-Encoding")),
+    };
+    if is_chunked
+        && resp_headers
+            .iter()
+            .any(|(name, _)| name == "content-length")
+    {
+        return Err(HttpsError::new(
+            "HTTP response contains both Transfer-Encoding and Content-Length",
+        ));
+    }
     let content_length: Option<usize> = if is_chunked {
         None
     } else {

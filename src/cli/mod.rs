@@ -3674,7 +3674,6 @@ fn load_schema_lock_for(
     let chosen = match explicit {
         Some(p) => Some(p.to_path_buf()),
         None => {
-            let mut found = None;
             let start_dir = script_path.parent().and_then(|d| {
                 if d.as_os_str().is_empty() {
                     std::env::current_dir().ok()
@@ -3682,19 +3681,15 @@ fn load_schema_lock_for(
                     Some(d.to_path_buf())
                 }
             });
-            if let Some(dir) = start_dir {
-                for anc in dir.ancestors() {
-                    let candidate = anc.join("schema.lock");
-                    if candidate.is_file() {
-                        found = Some(candidate);
-                        break;
-                    }
-                    if anc.join(".git").exists() {
-                        break;
-                    }
-                }
+            match start_dir {
+                Some(dir) => crate::db::schema_lock::discover_schema_lock(&dir).map_err(|e| {
+                    Diagnostic::error(
+                        DiagCode::IoError,
+                        format!("cannot discover schema.lock from `{}`: {e}", dir.display()),
+                    )
+                })?,
+                None => None,
             }
-            found
         }
     };
     let Some(p) = chosen else {

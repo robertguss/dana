@@ -7,7 +7,7 @@ use crate::base::{Diagnostic, FileId, Severity, SourceMap, Span, render_diagnost
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::syntax::{BUILT_IN_TAGS, Policy, TableTy};
 use crate::db::schema_lock::SchemaLockFile;
-use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source_capped};
+use crate::formats::glob::{InstantLoadOpts, LoadedSource, load_instant_source_with_lock};
 use crate::lower::{LoweredProgram, lower_program};
 use crate::oracle::value::Val;
 use crate::repl::render_table_ty_as_schema;
@@ -246,19 +246,25 @@ pub(crate) fn load_rows_for(
     policy: Option<&Policy>,
     schema_lock: Option<&SchemaLockFile>,
 ) -> Result<LoadedSource, String> {
-    load_instant_source_capped(spec, base_dir, opts, &|sample| {
-        let rows = InstantSource {
-            name: ROWS,
-            schema_name: &sample.name,
-            ty: sample.to_tagged_table_ty(),
-            table: Arc::new(VmTable::empty()),
-        };
-        let stage = 0..pipeline.len();
-        compile_instant(&[rows], pipeline, stage, base_dir, policy, schema_lock)
-            .ok()
-            .as_ref()
-            .and_then(limit_row_cap)
-    })
+    load_instant_source_with_lock(
+        spec,
+        base_dir,
+        opts,
+        &|sample| {
+            let rows = InstantSource {
+                name: ROWS,
+                schema_name: &sample.name,
+                ty: sample.to_tagged_table_ty(),
+                table: Arc::new(VmTable::empty()),
+            };
+            let stage = 0..pipeline.len();
+            compile_instant(&[rows], pipeline, stage, base_dir, policy, schema_lock)
+                .ok()
+                .as_ref()
+                .and_then(limit_row_cap)
+        },
+        schema_lock,
+    )
 }
 
 pub(crate) fn eval_instant(

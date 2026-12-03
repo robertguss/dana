@@ -61,13 +61,13 @@ fn kernel_cors_chunked_interrupt_sse_dirty_cache_and_sql_dag() -> TestResult {
     let port = handle.port();
     let tok = handle.token().to_string();
 
-    // 1. CORS OPTIONS preflight works without Bearer token
+    // 1. OPTIONS preflight works without wildcard CORS headers
     let opt_resp = raw_http(
         port,
         "OPTIONS /v1/cells/run HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     )?;
     assert!(opt_resp.starts_with("HTTP/1.1 204"));
-    assert!(opt_resp.contains("Access-Control-Allow-Origin: *"));
+    assert!(!opt_resp.contains("Access-Control-Allow-Origin: *"));
 
     // 2. Chunked Transfer-Encoding request body works cleanly
     let chunk_body = r#"{"cells":[{"id":"a","kind":"code","source":"x = 10"},{"id":"b","kind":"code","source":"y = 20"},{"id":"c","kind":"code","source":"z = x + y"}],"run":true}"#;
@@ -78,7 +78,7 @@ fn kernel_cors_chunked_interrupt_sse_dirty_cache_and_sql_dag() -> TestResult {
     );
     let chunk_resp = raw_http(port, &chunked_req)?;
     assert!(chunk_resp.starts_with("HTTP/1.1 200"));
-    assert!(chunk_resp.contains("Access-Control-Allow-Origin: *"));
+    assert!(!chunk_resp.contains("Access-Control-Allow-Origin: *"));
     // Batch upsert must run shared downstream cell `c` exactly ONCE!
     assert!(
         chunk_resp.contains("\"executed\":[\"a\",\"b\",\"c\"]")
