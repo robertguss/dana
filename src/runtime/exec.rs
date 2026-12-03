@@ -8457,7 +8457,7 @@ fn coerce_vm_column_data(
             }
             Some(Column {
                 spec: spec.clone(),
-                data: ColumnData::Float(out),
+                data: ColumnData::Float(out.into()),
                 validity,
             })
         }

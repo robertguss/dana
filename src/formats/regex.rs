@@ -5,13 +5,15 @@
 
 use crate::formats::json::{JsonValue, parse_json, to_json_compact};
 
+const MAX_NFA_INSTS: usize = 16_384;
+
 #[derive(Clone, Debug)]
 enum Inst {
     Char(char),
     Any,
     Class {
         negated: bool,
-        ranges: Vec<(char, char)>,
+        ranges: Vec<(u32, u32)>,
     },
     AnchorStart,
     AnchorEnd,
@@ -19,6 +21,24 @@ enum Inst {
     Jump(usize),
     Save(usize),
     Match,
+}
+
+impl Inst {
+    fn consumes(&self, ch: Option<char>) -> bool {
+        let Some(ch) = ch else {
+            return false;
+        };
+        match self {
+            Self::Char(expected) => ch == *expected,
+            Self::Any => ch != '\n',
+            Self::Class { negated, ranges } => {
+                let ch = ch as u32;
+                let i = ranges.partition_point(|&(_, hi)| hi < ch);
+                ranges.get(i).is_some_and(|&(lo, _)| lo <= ch) ^ *negated
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,10 +54,11 @@ impl Regex {
     /// Returns an error string on syntax errors or excessive pattern complexity.
     pub fn compile(pattern: &str) -> Result<Self, String> {
         let mut p = RegexParser {
-            chars: pattern.chars().collect(),
+            chars: pattern.chars().take(2049).collect(),
             pos: 0,
             prog: Vec::new(),
             num_groups: 0,
+            depth: 0,
         };
         if p.chars.len() > 2048 {
             return Err("regex pattern exceeds 2048-character limit".to_string());
@@ -53,6 +74,7 @@ impl Regex {
         }
         p.emit(Inst::Save(1));
         p.emit(Inst::Match);
+        check_nfa_size(p.prog.len())?;
         Ok(Self {
             prog: p.prog,
             num_groups: p.num_groups,
@@ -62,13 +84,13 @@ impl Regex {
     /// Return `true` if the pattern matches anywhere in `text` (honoring `^`/`$` anchors).
     #[must_use]
     pub fn is_match(&self, text: &str) -> bool {
-        self.find_captures(text).is_some()
+        self.find_captures(text, 0, &mut 0).is_some()
     }
 
     /// Find the leftmost-first match byte span `(start, end)` in `text`.
     #[must_use]
     pub fn find(&self, text: &str) -> Option<(usize, usize)> {
-        let caps = self.find_captures(text)?;
+        let caps = self.find_captures(text, 0, &mut 0)?;
         Some((caps[0]?, caps[1]?))
     }
 
@@ -78,7 +100,7 @@ impl Regex {
         if group > self.num_groups {
             return None;
         }
-        let caps = self.find_captures(text)?;
+        let caps = self.find_captures(text, 0, &mut 0)?;
         let s = caps.get(group * 2).copied().flatten()?;
         let e = caps.get(group * 2 + 1).copied().flatten()?;
         text.get(s..e).map(str::to_string)
@@ -88,43 +110,119 @@ impl Regex {
     #[must_use]
     pub fn replace_all(&self, text: &str, replacement: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        let mut offset = 0usize;
-        while offset <= text.len() {
-            let slice = &text[offset..];
-            let Some((s, e)) = self.find(slice) else {
-                out.push_str(slice);
+        let mut offset = 0;
+        let mut scanned = 0;
+        let mut ends = None;
+        loop {
+            let next = if scanned > text.len().saturating_mul(2) {
+                let (base, ends) =
+                    ends.get_or_insert_with(|| (offset, self.replacement_ends(text, offset)));
+                ends[offset - *base..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, end)| end.map(|end| (offset + i, end)))
+            } else {
+                self.find_captures(text, offset, &mut scanned)
+                    .and_then(|slots| Some((slots[0]?, slots[1]?)))
+            };
+            let Some((start, end)) = next else {
                 break;
             };
-            out.push_str(&slice[..s]);
+            out.push_str(&text[offset..start]);
             out.push_str(replacement);
-            if e == 0 {
-                if let Some(ch) = slice.chars().next() {
-                    out.push(ch);
-                    offset += ch.len_utf8();
-                } else {
-                    break;
-                }
-            } else {
-                offset += e;
+            offset = end;
+            if start == end {
+                let Some(ch) = text[end..].chars().next() else {
+                    return out;
+                };
+                out.push(ch);
+                offset += ch.len_utf8();
             }
         }
+        out.push_str(&text[offset..]);
         out
     }
 
-    fn find_captures(&self, text: &str) -> Option<Vec<Option<usize>>> {
+    fn replacement_ends(&self, text: &str, offset: usize) -> Vec<Option<usize>> {
+        let len = self.prog.len();
+        let mut ends = vec![None; text.len() - offset + 1];
+        let mut next = vec![None; len];
+        let mut direct = vec![None; len];
+        let mut visited = vec![0; len];
+        let mut stack = Vec::new();
+        let mut generation = 0usize;
+        let chars = std::iter::once((text.len(), None)).chain(
+            text[offset..]
+                .char_indices()
+                .rev()
+                .map(|(i, c)| (offset + i, Some(c))),
+        );
+        for (byte, ch) in chars {
+            for (pc, inst) in self.prog.iter().enumerate() {
+                direct[pc] = match inst {
+                    Inst::Match => Some(byte),
+                    Inst::Char(_) | Inst::Any | Inst::Class { .. } if inst.consumes(ch) => {
+                        next[pc + 1]
+                    }
+                    _ => None,
+                };
+            }
+            for (pc, result) in next.iter_mut().enumerate() {
+                generation = generation.wrapping_add(1);
+                if generation == 0 {
+                    visited.fill(0);
+                    generation = 1;
+                }
+                stack.clear();
+                stack.push(pc);
+                *result = None;
+                while let Some(i) = stack.pop() {
+                    if visited[i] == generation {
+                        continue;
+                    }
+                    visited[i] = generation;
+                    match &self.prog[i] {
+                        Inst::Jump(dest) => stack.push(*dest),
+                        Inst::Split(a, b) => {
+                            stack.push(*b);
+                            stack.push(*a);
+                        }
+                        Inst::Save(_) => stack.push(i + 1),
+                        Inst::AnchorStart if byte == 0 => stack.push(i + 1),
+                        Inst::AnchorEnd if byte == text.len() => stack.push(i + 1),
+                        _ => {
+                            if direct[i].is_some() {
+                                *result = direct[i];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ends[byte - offset] = next[0];
+        }
+        ends
+    }
+
+    fn find_captures(
+        &self,
+        text: &str,
+        offset: usize,
+        scanned: &mut usize,
+    ) -> Option<Vec<Option<usize>>> {
         let n_slots = (self.num_groups + 1) * 2;
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let chars = text[offset..]
+            .char_indices()
+            .map(|(byte, ch)| (offset + byte, Some(ch)))
+            .chain(std::iter::once((text.len(), None)));
         let n_inst = self.prog.len();
         let mut cur: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut visited = vec![0usize; n_inst];
         let mut step_gen = 0usize;
         let mut best: Option<Vec<Option<usize>>> = None;
 
-        for ci in 0..=chars.len() {
-            let (byte_pos, cur_char) = match chars.get(ci) {
-                Some(&(b, ch)) => (b, Some(ch)),
-                None => (text.len(), None),
-            };
+        for (byte_pos, cur_char) in chars {
+            *scanned = scanned.saturating_add(1);
             step_gen += 1;
             if best.is_none() {
                 for &(pc, _) in &cur {
@@ -151,50 +249,17 @@ impl Regex {
                         best = Some(slots);
                         break;
                     }
-                    Inst::Char(expected) => {
-                        if cur_char == Some(*expected) {
-                            self.add_thread(
-                                pc + 1,
-                                slots,
-                                next_byte,
-                                next_byte == 0,
-                                next_byte == text.len(),
-                                &mut next_threads,
-                                &mut visited,
-                                step_gen,
-                            );
-                        }
-                    }
-                    Inst::Any => {
-                        if cur_char.is_some_and(|ch| ch != '\n') {
-                            self.add_thread(
-                                pc + 1,
-                                slots,
-                                next_byte,
-                                next_byte == 0,
-                                next_byte == text.len(),
-                                &mut next_threads,
-                                &mut visited,
-                                step_gen,
-                            );
-                        }
-                    }
-                    Inst::Class { negated, ranges } => {
-                        if let Some(ch) = cur_char {
-                            let in_set = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
-                            if in_set ^ *negated {
-                                self.add_thread(
-                                    pc + 1,
-                                    slots,
-                                    next_byte,
-                                    next_byte == 0,
-                                    next_byte == text.len(),
-                                    &mut next_threads,
-                                    &mut visited,
-                                    step_gen,
-                                );
-                            }
-                        }
+                    inst if inst.consumes(cur_char) => {
+                        self.add_thread(
+                            pc + 1,
+                            slots,
+                            next_byte,
+                            next_byte == 0,
+                            next_byte == text.len(),
+                            &mut next_threads,
+                            &mut visited,
+                            step_gen,
+                        );
                     }
                     _ => {}
                 }
@@ -256,7 +321,73 @@ impl Regex {
     }
 }
 
+fn check_nfa_size(len: usize) -> Result<(), String> {
+    if len > MAX_NFA_INSTS {
+        Err(format!("regex exceeds {MAX_NFA_INSTS} NFA instructions"))
+    } else {
+        Ok(())
+    }
+}
+
+fn class_ranges(name: &str) -> Option<&'static [(char, char)]> {
+    Some(match name {
+        "digit" => &[('0', '9')],
+        "word" => &[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+        "space" => &[('\t', '\r'), (' ', ' ')],
+        "alnum" => &[('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => &[('A', 'Z'), ('a', 'z')],
+        "ascii" => &[('\0', '\x7f')],
+        "blank" => &[('\t', '\t'), (' ', ' ')],
+        "cntrl" => &[('\0', '\x1f'), ('\x7f', '\x7f')],
+        "graph" => &[('!', '~')],
+        "lower" => &[('a', 'z')],
+        "print" => &[(' ', '~')],
+        "punct" => &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "upper" => &[('A', 'Z')],
+        "xdigit" => &[('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return None,
+    })
+}
+
+fn shorthand(ch: char) -> Option<(&'static str, bool)> {
+    Some((
+        match ch.to_ascii_lowercase() {
+            'd' => "digit",
+            'w' => "word",
+            's' => "space",
+            _ => return None,
+        },
+        ch.is_ascii_uppercase(),
+    ))
+}
+
+fn append_class_ranges(out: &mut Vec<(u32, u32)>, ranges: &[(char, char)], negated: bool) {
+    if !negated {
+        out.extend(ranges.iter().map(|&(lo, hi)| (lo as u32, hi as u32)));
+        return;
+    }
+    let mut start = 0;
+    for &(lo, hi) in ranges {
+        let lo = lo as u32;
+        if start < lo {
+            out.push((start, lo - 1));
+        }
+        start = hi as u32 + 1;
+    }
+    out.push((start, char::MAX as u32));
+}
+
+fn escaped_literal(ch: char) -> char {
+    match ch {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        ch => ch,
+    }
+}
+
 struct RegexParser {
+    depth: usize,
     chars: Vec<char>,
     pos: usize,
     prog: Vec<Inst>,
@@ -316,6 +447,7 @@ impl RegexParser {
                 break;
             }
             self.parse_quantified()?;
+            check_nfa_size(self.prog.len())?;
         }
         Ok(())
     }
@@ -353,6 +485,17 @@ impl RegexParser {
             }
             Some('{') => {
                 let (min_n, max_n) = self.parse_brace_quantifier()?;
+                let expanded = match max_n {
+                    Some(max) => atom_insts
+                        .len()
+                        .saturating_mul(max)
+                        .saturating_add(max - min_n),
+                    None => atom_insts
+                        .len()
+                        .saturating_mul(min_n.saturating_add(1))
+                        .saturating_add(2),
+                };
+                check_nfa_size(self.prog.len().saturating_add(expanded))?;
                 for _ in 0..min_n {
                     self.append_relocated(&atom_insts, atom_start);
                 }
@@ -437,7 +580,12 @@ impl RegexParser {
                 if let Some(g) = grp {
                     self.emit(Inst::Save(g * 2));
                 }
+                if self.depth >= 128 {
+                    return Err("regex group nesting exceeds 128".to_string());
+                }
+                self.depth += 1;
                 self.parse_alt()?;
+                self.depth -= 1;
                 if self.peek() != Some(')') {
                     return Err("unclosed `(` in regex".to_string());
                 }
@@ -456,36 +604,18 @@ impl RegexParser {
                     return Err("trailing `\\` in regex".to_string());
                 };
                 self.pos += 1;
-                match esc {
-                    'd' => self.emit(Inst::Class {
-                        negated: false,
-                        ranges: vec![('0', '9')],
-                    }),
-                    'D' => self.emit(Inst::Class {
-                        negated: true,
-                        ranges: vec![('0', '9')],
-                    }),
-                    'w' => self.emit(Inst::Class {
-                        negated: false,
-                        ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                    }),
-                    'W' => self.emit(Inst::Class {
-                        negated: true,
-                        ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                    }),
-                    's' => self.emit(Inst::Class {
-                        negated: false,
-                        ranges: vec![(' ', ' '), ('\t', '\r')],
-                    }),
-                    'S' => self.emit(Inst::Class {
-                        negated: true,
-                        ranges: vec![(' ', ' '), ('\t', '\r')],
-                    }),
-                    'n' => self.emit(Inst::Char('\n')),
-                    't' => self.emit(Inst::Char('\t')),
-                    'r' => self.emit(Inst::Char('\r')),
-                    lit => self.emit(Inst::Char(lit)),
-                };
+                if let Some((name, negated)) = shorthand(esc)
+                    && let Some(ranges) = class_ranges(name)
+                {
+                    let mut out = Vec::new();
+                    append_class_ranges(&mut out, ranges, false);
+                    self.emit(Inst::Class {
+                        negated,
+                        ranges: out,
+                    });
+                } else {
+                    self.emit(Inst::Char(escaped_literal(esc)));
+                }
             }
             '*' | '+' | '?' => {
                 return Err(format!(
@@ -501,55 +631,84 @@ impl RegexParser {
         Ok(())
     }
 
-    fn parse_char_class(&mut self) -> Result<(bool, Vec<(char, char)>), String> {
-        self.pos += 1; // '['
-        let negated = if self.peek() == Some('^') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
+    fn parse_char_class(&mut self) -> Result<(bool, Vec<(u32, u32)>), String> {
+        self.pos += 1;
+        let negated = self.peek() == Some('^');
+        self.pos += usize::from(negated);
         let mut ranges = Vec::new();
         while let Some(ch) = self.peek() {
             if ch == ']' && !ranges.is_empty() {
                 self.pos += 1;
-                return Ok((negated, ranges));
+                ranges.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (lo, hi) in ranges {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1 + 1
+                    {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                }
+                return Ok((negated, merged));
             }
-            let lo = self.read_class_char()?;
+            let Some(lo) = self.read_class_atom(&mut ranges)? else {
+                continue;
+            };
             if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
                 self.pos += 1;
-                let hi = self.read_class_char()?;
-                ranges.push((lo.min(hi), lo.max(hi)));
+                let hi = self
+                    .read_class_atom(&mut ranges)?
+                    .ok_or_else(|| "regex class range requires literal endpoints".to_string())?;
+                ranges.push((lo.min(hi) as u32, lo.max(hi) as u32));
             } else {
-                ranges.push((lo, lo));
+                ranges.push((lo as u32, lo as u32));
             }
         }
         Err("unclosed `[` character class in regex".to_string())
     }
 
-    fn read_class_char(&mut self) -> Result<char, String> {
-        let Some(ch) = self.peek() else {
-            return Err("unexpected end of regex class".to_string());
-        };
+    fn read_class_atom(&mut self, ranges: &mut Vec<(u32, u32)>) -> Result<Option<char>, String> {
+        let ch = self
+            .peek()
+            .ok_or_else(|| "unexpected end of regex class".to_string())?;
         self.pos += 1;
-        if ch == '\\' {
-            let Some(e) = self.peek() else {
-                return Err("trailing escape in regex class".to_string());
-            };
+        if ch == '[' && self.peek() == Some(':') {
             self.pos += 1;
-            Ok(match e {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                other => other,
-            })
-        } else {
-            Ok(ch)
+            let negated = self.peek() == Some('^');
+            self.pos += usize::from(negated);
+            let start = self.pos;
+            while self.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                self.pos += 1;
+            }
+            if self.peek() != Some(':') || self.chars.get(self.pos + 1) != Some(&']') {
+                return Err("invalid POSIX regex class".to_string());
+            }
+            let name: String = self.chars[start..self.pos].iter().collect();
+            let set =
+                class_ranges(&name).ok_or_else(|| format!("unknown POSIX regex class `{name}`"))?;
+            self.pos += 2;
+            append_class_ranges(ranges, set, negated);
+            return Ok(None);
         }
+        if ch != '\\' {
+            return Ok(Some(ch));
+        }
+        let esc = self
+            .peek()
+            .ok_or_else(|| "trailing escape in regex class".to_string())?;
+        self.pos += 1;
+        if let Some((name, negated)) = shorthand(esc)
+            && let Some(set) = class_ranges(name)
+        {
+            append_class_ranges(ranges, set, negated);
+            return Ok(None);
+        }
+        Ok(Some(escaped_literal(esc)))
     }
 
     fn parse_brace_quantifier(&mut self) -> Result<(usize, Option<usize>), String> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let start = self.pos;
         while self.peek().is_some_and(|c| c != '}') {
             self.pos += 1;
@@ -571,19 +730,22 @@ impl RegexParser {
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| format!("invalid regex quantifier `{{{inner}}}`"))?;
-                if h < lo || h > 128 {
+                if h < lo || h > MAX_NFA_INSTS {
                     return Err(format!("regex quantifier bounds invalid: `{{{inner}}}`"));
                 }
                 Some(h)
             };
-            Ok((lo.min(128), hi))
+            if lo > MAX_NFA_INSTS {
+                return Err(format!("regex quantifier exceeds {MAX_NFA_INSTS}"));
+            }
+            Ok((lo, hi))
         } else {
             let n = inner
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| format!("invalid regex quantifier `{{{inner}}}`"))?;
-            if n > 128 {
-                return Err("regex quantifier exceeds 128".to_string());
+            if n > MAX_NFA_INSTS {
+                return Err(format!("regex quantifier exceeds {MAX_NFA_INSTS}"));
             }
             Ok((n, Some(n)))
         }

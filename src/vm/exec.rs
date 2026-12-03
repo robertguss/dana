@@ -45,7 +45,7 @@ use crate::vm::ops::agg::{
 use crate::vm::ops::join::op_hash_join;
 use crate::vm::ops::sort_win::{
     op_crosstab, op_dedupe_by, op_distinct, op_fill_gaps, op_pivot_longer, op_pivot_wider,
-    op_shuffle, op_sort, op_window, seed_from_bigint,
+    op_shuffle, op_sort, op_sort_limit, op_window, seed_from_bigint,
 };
 use crate::vm::ops::{
     OpErr, OpExecConfig, VmMode, VmTable, op_derive_bucket, op_derive_coarsen, op_derive_col_expr,
@@ -700,7 +700,14 @@ fn eval_exec_plan_to_table(
                 keep,
                 ..
             } => op_dedupe_by(cur, keys, order_by, *keep, cfg)?,
-            ExecPlan::Sort { keys, .. } => op_sort(cur, keys, cfg),
+            ExecPlan::Sort { keys, .. } => match unary_stack.last() {
+                Some(ExecPlan::Limit { n, .. }) => {
+                    let lim = n.to_u64().unwrap_or(0) as usize;
+                    unary_stack.pop();
+                    op_sort_limit(cur, keys, lim, cfg)
+                }
+                _ => op_sort(cur, keys, cfg),
+            },
             ExecPlan::Limit { n, .. } => {
                 let lim = n.to_u64().unwrap_or(0) as usize;
                 op_limit(cur, lim, cfg.mode)
@@ -1194,6 +1201,20 @@ fn eval_core_plan_direct(
             Ok(op_sort(t, keys, cfg))
         }
         Plan::Limit { input, n } => {
+            if let Plan::Sort { input, keys } = input.as_ref() {
+                let t = eval_core_plan_direct(
+                    fuel,
+                    prog,
+                    env,
+                    pc,
+                    world,
+                    input,
+                    cfg,
+                    source_var,
+                    source_slot,
+                )?;
+                return Ok(op_sort_limit(t, keys, n.to_usize_saturating(), cfg));
+            }
             let t = eval_core_plan_direct(
                 fuel,
                 prog,
@@ -1752,8 +1773,15 @@ fn eval_core_plan_to_table(
             Ok(op_sort(t, keys, cfg))
         }
         Plan::Limit { input, n } => {
+            let limit = n.to_usize_saturating();
+            if let Plan::Sort { input, keys } = input.as_ref()
+                && let Some(sort_fuel) = fuel_next.checked_sub(1)
+            {
+                let t = eval_core_plan_to_table(sort_fuel, prog, env, pc, world, input, cfg)?;
+                return Ok(op_sort_limit(t, keys, limit, cfg));
+            }
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
-            Ok(op_limit(t, n.to_usize_saturating(), cfg.mode))
+            Ok(op_limit(t, limit, cfg.mode))
         }
         Plan::Join {
             kind,

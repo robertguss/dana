@@ -17,8 +17,8 @@ pub mod sort_win;
 pub use sort_win::op_dedupe_by;
 
 use crate::core::syntax::{AggKind, ColSpec, Literal, ScalarTy, TagSet};
-use crate::formats::crypto::hmac_sha256_pseudonym_versioned;
-use crate::oracle::eval::{eval_literal, pseudonymize_token};
+use crate::formats::crypto::{hmac_pseudonym_cell, hmac_sha256_pseudonym_versioned};
+use crate::oracle::eval::{eval_literal, fnv1a64, pseudonymize_token};
 use crate::oracle::value::{Bug, TableVal, Val, val_lt};
 use crate::runtime::ir::PseudonymizeMode;
 use crate::vm::batch::{Batch, Column, ColumnData, batches_to_table, table_to_batches};
@@ -654,7 +654,10 @@ pub fn op_derive_bucket(
             }
             let new_col = Column {
                 spec: target_spec.clone(),
-                data: ColumnData::Text { offsets, data },
+                data: ColumnData::Text {
+                    offsets: offsets.into(),
+                    data: data.into(),
+                },
                 validity: None,
             };
             if mode == VmMode::CoreV01 {
@@ -763,7 +766,10 @@ pub fn op_derive_coarsen(
             }
             let new_col = Column {
                 spec: target_spec.clone(),
-                data: ColumnData::Text { offsets, data },
+                data: ColumnData::Text {
+                    offsets: offsets.into(),
+                    data: data.into(),
+                },
                 validity: None,
             };
             if mode == VmMode::CoreV01 {
@@ -915,7 +921,10 @@ pub fn op_redact(
             }
             batch.cols[c_idx] = Column {
                 spec: new_spec.clone(),
-                data: ColumnData::Text { offsets, data },
+                data: ColumnData::Text {
+                    offsets: offsets.into(),
+                    data: data.into(),
+                },
                 validity: None,
             };
             if mode == VmMode::CoreV01 {
@@ -1004,13 +1013,47 @@ pub fn op_pseudonymize(
             clear_group_meta_if_core(&mut batch, mode);
             let mut offsets = Vec::with_capacity(batch.len + 1);
             let mut data = Vec::with_capacity(batch.len * 36);
+            let column = &batch.cols[c_idx];
+            let mut scratch = String::new();
             offsets.push(0);
             for r in 0..batch.len {
-                let v = batch.cols[c_idx].get_val(r);
                 let tok = match pmode {
-                    PseudonymizeMode::CoreV01Fnv1a => pseudonymize_token(key_material, &v),
+                    PseudonymizeMode::CoreV01Fnv1a => {
+                        if matches!(column.data, ColumnData::Generic(_)) {
+                            pseudonymize_token(key_material, &column.get_val(r))
+                        } else {
+                            scratch.clear();
+                            scratch.push_str(key_material);
+                            scratch.push(':');
+                            if column.is_null(r) {
+                                scratch.push_str("none");
+                            } else {
+                                if column.validity.is_some() {
+                                    scratch.push_str("some(");
+                                }
+                                render_pseudonym_cell(&mut scratch, &column.data, r);
+                                if column.validity.is_some() {
+                                    scratch.push(')');
+                                }
+                            }
+                            format!("ps_{:016x}", fnv1a64(&scratch))
+                        }
+                    }
                     PseudonymizeMode::HmacSha256 => {
-                        hmac_sha256_pseudonym_versioned(key_material.as_bytes(), &v, key_version)
+                        let key = key_material.as_bytes();
+                        if column.is_null(r) {
+                            hmac_pseudonym_cell(key, "", b"none", key_version)
+                        } else if let Some(text) = column.data.text_at(r) {
+                            hmac_pseudonym_cell(key, "text:", text.as_bytes(), key_version)
+                        } else if let Some(bytes) = column.data.bytes_at(r) {
+                            hmac_pseudonym_cell(key, "bytes:", bytes, key_version)
+                        } else if matches!(column.data, ColumnData::Generic(_)) {
+                            hmac_sha256_pseudonym_versioned(key, &column.get_val(r), key_version)
+                        } else {
+                            scratch.clear();
+                            render_pseudonym_cell(&mut scratch, &column.data, r);
+                            hmac_pseudonym_cell(key, "val:", scratch.as_bytes(), key_version)
+                        }
                     }
                 };
                 data.extend_from_slice(tok.as_bytes());
@@ -1018,7 +1061,10 @@ pub fn op_pseudonymize(
             }
             batch.cols[c_idx] = Column {
                 spec: new_spec.clone(),
-                data: ColumnData::Text { offsets, data },
+                data: ColumnData::Text {
+                    offsets: offsets.into(),
+                    data: data.into(),
+                },
                 validity: None,
             };
             if mode == VmMode::CoreV01 {
@@ -1034,6 +1080,39 @@ pub fn op_pseudonymize(
         cols: out_cols,
         batches,
     })
+}
+
+fn render_pseudonym_cell(out: &mut String, data: &ColumnData, row: usize) {
+    use std::fmt::Write as _;
+    match data {
+        ColumnData::Unit(_) => out.push_str("Unit"),
+        ColumnData::Bool(v) => out.push_str(if v[row] == 0 { "false" } else { "true" }),
+        ColumnData::Int(v) => {
+            let _ = write!(out, "{}", v[row]);
+        }
+        ColumnData::Decimal(v) => crate::oracle::value::render_decimal_i128_into(out, v[row]),
+        ColumnData::Float(v) => {
+            let _ = write!(out, "float64({})", v[row]);
+        }
+        ColumnData::Text { .. } => out.push_str(data.text_at(row).unwrap_or_default()),
+        ColumnData::Bytes { .. } => {
+            let _ = write!(
+                out,
+                "bytes({})",
+                data.bytes_at(row).unwrap_or_default().len()
+            );
+        }
+        ColumnData::Date(v) => {
+            let _ = write!(out, "date({})", v[row]);
+        }
+        ColumnData::Timestamp(v) => {
+            let _ = write!(out, "timestamp({})", v[row]);
+        }
+        ColumnData::Duration(v) => {
+            let _ = write!(out, "duration({})", v[row]);
+        }
+        ColumnData::Generic(v) => out.push_str(&crate::oracle::value::render_public_val(&v[row])),
+    }
 }
 
 /// Columnar `GroupBy` metadata tagger (marks `AggKind::GroupKey` in `CoreV01`).

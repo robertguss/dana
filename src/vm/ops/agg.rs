@@ -1770,128 +1770,186 @@ pub fn op_suppress_small_groups(
         })
         .collect();
 
-    let orig_cols = tbl.cols.clone();
-    let tv = tbl.into_table_val();
-
-    match suppress_mode {
-        SuppressMode::Drop => {
-            let orig_len = tv.rows.len();
-            let kept: Vec<TableRow> = tv
-                .rows
-                .into_iter()
-                .filter(|r| {
-                    BigInt::from(suppress_group_size(distinct_by, r.group_meta, vm_mode)) >= *min_k
-                })
-                .map(|r| TableRow {
-                    cells: r.cells,
-                    group_meta: None,
-                })
-                .collect();
-            crate::runtime::record_thread_suppressed_rows(orig_len.saturating_sub(kept.len()));
-            VmTable {
-                batches: rows_to_batches(&out_cols, &kept, cfg.batch_size),
-                cols: out_cols,
-            }
-        }
-        SuppressMode::MaskComplementary => {
-            let key_idxs: Vec<usize> = orig_cols
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.agg_kind == AggKind::GroupKey)
-                .map(|(i, _)| i)
-                .collect();
-
-            let mut has_small = false;
-            let mut small_sum = BigInt::ZERO;
-            for r in &tv.rows {
-                let sz = BigInt::from(suppress_group_size(distinct_by, r.group_meta, vm_mode));
-                if sz < *min_k {
-                    has_small = true;
-                    small_sum = &small_sum + &sz;
-                }
-            }
-
-            let comp_key: Option<Vec<Val>> = if has_small && small_sum < *min_k {
-                let mut valid: Vec<&TableRow> = tv
-                    .rows
-                    .iter()
-                    .filter(|r| {
-                        BigInt::from(suppress_group_size(distinct_by, r.group_meta, vm_mode))
-                            >= *min_k
-                    })
-                    .collect();
-                valid.sort_by(|a, b| {
-                    let sa = suppress_group_size(distinct_by, a.group_meta, vm_mode);
-                    let sb = suppress_group_size(distinct_by, b.group_meta, vm_mode);
-                    sa.cmp(&sb).then_with(|| {
-                        let ka: Vec<Val> = key_idxs.iter().map(|&i| a.cells[i].clone()).collect();
-                        let kb: Vec<Val> = key_idxs.iter().map(|&i| b.cells[i].clone()).collect();
-                        if val_list_lt(&ka, &kb) {
-                            Ordering::Less
-                        } else if val_list_lt(&kb, &ka) {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Equal
-                        }
-                    })
-                });
-                valid
-                    .first()
-                    .map(|r| key_idxs.iter().map(|&i| r.cells[i].clone()).collect())
+    use crate::vm::key::{compare_rows, row_coords};
+    let size = |batch: &Batch, row: usize| {
+        let meta = batch
+            .group_meta
+            .as_ref()
+            .and_then(|meta| meta.get(row))
+            .copied();
+        BigInt::from(suppress_group_size(distinct_by, meta, vm_mode))
+    };
+    if suppress_mode == SuppressMode::Drop {
+        return retain_suppression_rows(tbl, out_cols, |batch, row| size(batch, row) >= *min_k);
+    }
+    let keys: Vec<_> = tbl
+        .cols
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| col.agg_kind == AggKind::GroupKey)
+        .map(|(i, _)| (i, crate::core::syntax::SortDir::Asc))
+        .collect();
+    let boxed_keys = tbl
+        .batches
+        .iter()
+        .filter(|batch| !batch.is_empty())
+        .any(|batch| {
+            keys.iter()
+                .any(|&(col, _)| matches!(batch.cols[col].data, ColumnData::Generic(_)))
+        });
+    let key_values = |(b, row): (u32, u16)| {
+        keys.iter()
+            .map(|&(col, _)| tbl.batches[b as usize].cols[col].get_val(usize::from(row)))
+            .collect::<Vec<_>>()
+    };
+    let key_order = |a, b| {
+        if boxed_keys {
+            let (a, b) = (key_values(a), key_values(b));
+            if val_list_lt(&a, &b) {
+                Ordering::Less
+            } else if val_list_lt(&b, &a) {
+                Ordering::Greater
             } else {
-                None
-            };
-
-            let mut masked_count = 0usize;
-            let out_rows: Vec<TableRow> = tv
-                .rows
-                .iter()
-                .map(|r| {
-                    let sz = BigInt::from(suppress_group_size(distinct_by, r.group_meta, vm_mode));
-                    let rk: Vec<Val> = key_idxs.iter().map(|&i| r.cells[i].clone()).collect();
-                    let should_mask =
-                        sz < *min_k || comp_key.as_ref().is_some_and(|ck| val_list_eq(&rk, ck));
-                    if should_mask {
-                        masked_count += 1;
-                    }
-                    let cells = orig_cols
-                        .iter()
-                        .zip(&r.cells)
-                        .map(|(c, v)| {
-                            if matches!(c.agg_kind, AggKind::Blending | AggKind::NonBlending) {
-                                if should_mask {
-                                    Val::OptNone
-                                } else if vm_mode == VmMode::CoreV01 {
-                                    if c.ty.is_option() {
-                                        v.clone()
-                                    } else {
-                                        Val::OptSome(Box::new(v.clone()))
-                                    }
-                                } else {
-                                    match v {
-                                        Val::OptNone | Val::OptSome(_) => v.clone(),
-                                        other => Val::OptSome(Box::new(other.clone())),
-                                    }
-                                }
-                            } else {
-                                v.clone()
-                            }
-                        })
-                        .collect();
-                    TableRow {
-                        cells,
-                        group_meta: None,
-                    }
-                })
-                .collect();
-
-            crate::runtime::record_thread_suppressed_rows(masked_count);
-            VmTable {
-                batches: rows_to_batches(&out_cols, &out_rows, cfg.batch_size),
-                cols: out_cols,
+                Ordering::Equal
             }
+        } else {
+            compare_rows(&tbl.batches, &keys, a, b)
+        }
+    };
+    let mut small_sum = BigInt::ZERO;
+    let mut has_small = false;
+    let mut best = None;
+    for coord @ (b, row) in row_coords(&tbl.batches) {
+        let n = size(&tbl.batches[b as usize], usize::from(row));
+        if n < *min_k {
+            has_small = true;
+            small_sum = &small_sum + &n;
+        } else if best.as_ref().is_none_or(|(other, count)| {
+            n.cmp(count).then_with(|| key_order(coord, *other)).is_lt()
+        }) {
+            best = Some((coord, n));
         }
     }
+    let complementary = best
+        .filter(|_| has_small && small_sum < *min_k)
+        .map(|(coord, _)| coord);
+    let masks: Vec<Vec<bool>> = tbl
+        .batches
+        .iter()
+        .enumerate()
+        .map(|(batch_idx, batch)| {
+            let mut mask = vec![false; batch.len];
+            for row in batch.active_indices() {
+                let row = usize::from(row);
+                mask[row] = size(batch, row) < *min_k
+                    || complementary.is_some_and(|(b, r)| {
+                        if boxed_keys {
+                            return val_list_eq(
+                                &key_values((batch_idx as u32, row as u16)),
+                                &key_values((b, r)),
+                            );
+                        }
+                        keys.iter().all(|&(col, _)| {
+                            eq_col_cells(
+                                &batch.cols[col],
+                                row,
+                                &tbl.batches[b as usize].cols[col],
+                                usize::from(r),
+                            )
+                        })
+                    });
+            }
+            mask
+        })
+        .collect();
+    let mut masked = 0;
+    let batches = tbl
+        .batches
+        .into_iter()
+        .zip(masks)
+        .map(|(mut batch, mask)| {
+            masked += batch
+                .active_indices()
+                .iter()
+                .filter(|&&r| mask[usize::from(r)])
+                .count();
+            batch.group_meta = None;
+            for (column, spec) in batch.cols.iter_mut().zip(&out_cols) {
+                if matches!(
+                    column.spec.agg_kind,
+                    AggKind::Blending | AggKind::NonBlending
+                ) {
+                    if matches!(column.data, ColumnData::Generic(_)) {
+                        let values: Vec<_> = mask
+                            .iter()
+                            .enumerate()
+                            .map(|(row, &hidden)| {
+                                if hidden {
+                                    return Val::OptNone;
+                                }
+                                let v = column.get_val(row);
+                                if (vm_mode == VmMode::CoreV01 && column.spec.ty.is_option())
+                                    || (vm_mode == VmMode::ExecSurface
+                                        && matches!(v, Val::OptNone | Val::OptSome(_)))
+                                {
+                                    v
+                                } else {
+                                    Val::OptSome(Box::new(v))
+                                }
+                            })
+                            .collect();
+                        *column = Column::from_vals(spec.clone(), &values);
+                    } else {
+                        column.validity = Some(
+                            mask.iter()
+                                .enumerate()
+                                .map(|(row, hidden)| !hidden && !column.is_null(row))
+                                .collect(),
+                        );
+                        column.data = column.data.mask_rows(&mask);
+                    }
+                }
+                column.spec = spec.clone();
+            }
+            batch.compact()
+        })
+        .collect();
+    crate::runtime::record_thread_suppressed_rows(masked);
+    VmTable {
+        cols: out_cols,
+        batches,
+    }
+}
+
+fn retain_suppression_rows(
+    tbl: VmTable,
+    cols: Vec<ColSpec>,
+    mut keep: impl FnMut(&Batch, usize) -> bool,
+) -> VmTable {
+    let mut dropped = 0;
+    let batches = tbl
+        .batches
+        .into_iter()
+        .filter_map(|mut batch| {
+            let active = batch.active_len();
+            let mut rows = batch.active_indices();
+            rows.retain(|&row| keep(&batch, usize::from(row)));
+            dropped += active - rows.len();
+            if rows.is_empty() {
+                return None;
+            }
+            if rows.len() < active {
+                batch.selection = Some(rows);
+            }
+            batch.group_meta = None;
+            for (column, spec) in batch.cols.iter_mut().zip(&cols) {
+                column.spec = spec.clone();
+            }
+            Some(batch.compact())
+        })
+        .collect();
+    crate::runtime::record_thread_suppressed_rows(dropped);
+    VmTable { cols, batches }
 }
 
 fn detect_vm_col_kind(batches: &[Batch], col_idx: usize) -> AggColKind {
@@ -2038,29 +2096,17 @@ pub fn op_suppress_small_cells(
         }
     }
 
-    let rows = tbl.to_table_val().rows;
-    let orig_len = rows.len();
-    let mut kept_rows = Vec::new();
-    for (idx, mut row) in rows.into_iter().enumerate() {
-        let Some(&gid) = row_groups.get(idx) else {
-            continue;
-        };
-        let sz = if distinct_idx.is_some() {
-            group_distinct[gid].len()
-        } else {
-            group_counts[gid]
-        };
-        if sz >= floor {
-            row.group_meta = None;
-            kept_rows.push(row);
-        }
-    }
-    crate::runtime::record_thread_suppressed_rows(orig_len.saturating_sub(kept_rows.len()));
-
-    Ok(VmTable {
-        batches: rows_to_batches(&out_cols, &kept_rows, cfg.batch_size),
-        cols: out_cols,
-    })
+    let mut groups = row_groups.into_iter();
+    Ok(retain_suppression_rows(tbl, out_cols, |_, _| {
+        groups.next().is_some_and(|gid| {
+            let size = if distinct_idx.is_some() {
+                group_distinct[gid].len()
+            } else {
+                group_counts[gid]
+            };
+            size >= floor
+        })
+    }))
 }
 
 const _: (i128, fn(&Val, &Val) -> bool) = (DEC_SCALE, val_eq);

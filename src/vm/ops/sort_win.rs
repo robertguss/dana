@@ -2,9 +2,9 @@
 //! (all 6 `WindowFn`s), `FillGaps`, `PivotWider`, and `Crosstab`.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use crate::core::bigint::{BigInt, INT64_MAX};
+use crate::core::bigint::BigInt;
 use crate::core::check::apply_window_item;
 use crate::core::syntax::{
     AggKind, BugKind, ColSpec, Float64, Ident, Literal, ScalarTy, SortDir, TagSet, WindowFn,
@@ -13,98 +13,162 @@ use crate::core::syntax::{
 use crate::oracle::eval::eval_literal;
 use crate::oracle::value::{
     Bug, TableRow, Val, render_decimal, render_public_val, unwrap_numeric_float, val_cmp, val_eq,
-    val_list_cmp, val_lt, val_to_float,
+    val_list_cmp,
 };
 use crate::runtime::ir::DedupeKeep;
-use crate::vm::batch::{Batch, rows_to_batches};
-use crate::vm::key::{KeyTuple, cmp_col_cells, eq_col_cells, hash_row_key};
+use crate::vm::batch::{Batch, Column, ColumnData, rows_to_batches};
+use crate::vm::key::{
+    KeyTuple, RowCoord, cmp_col_cells, compare_rows, eq_col_cells, hash_row_key, row_coords,
+};
 use crate::vm::ops::{OpErr, OpExecConfig, VmMode, VmTable};
 
 /// Stable deterministic `Sort` over columnar batches using zero-allocation columnar
 /// key comparisons (`cmp_col_cells`) on `(batch_idx, row_idx)` coordinates!
 #[must_use]
 pub fn op_sort(tbl: VmTable, keys: &[(Ident, SortDir)], cfg: &OpExecConfig) -> VmTable {
-    let mode = cfg.mode;
-    let out_cols: Vec<ColSpec> = if mode == VmMode::CoreV01 {
-        tbl.cols
-            .iter()
-            .map(|c| ColSpec {
-                agg_kind: AggKind::Raw,
-                ..c.clone()
-            })
-            .collect()
-    } else {
-        tbl.cols.clone()
-    };
+    sort_rows(tbl, keys, None, cfg)
+}
 
-    let key_specs: Vec<(usize, SortDir)> = keys
-        .iter()
-        .filter_map(|(k, d)| tbl.find_col_idx(k).map(|i| (i, *d)))
-        .collect();
+#[must_use]
+pub fn op_sort_limit(
+    tbl: VmTable,
+    keys: &[(Ident, SortDir)],
+    limit: usize,
+    cfg: &OpExecConfig,
+) -> VmTable {
+    sort_rows(tbl, keys, Some(limit), cfg)
+}
 
-    let total_rows = tbl.total_rows();
-    if total_rows <= 1 || key_specs.is_empty() {
-        let batches = tbl
-            .batches
-            .into_iter()
-            .map(|mut b| {
-                if mode == VmMode::CoreV01 {
-                    b.group_meta = None;
-                    for (c, spec) in b.cols.iter_mut().zip(&out_cols) {
-                        c.spec = spec.clone();
-                    }
-                }
-                b
-            })
-            .collect();
-        return VmTable {
-            cols: out_cols,
-            batches,
-        };
+struct RankedRow<'a> {
+    coord: RowCoord,
+    ordinal: usize,
+    compare: &'a dyn Fn(RowCoord, RowCoord) -> Ordering,
+}
+
+impl Ord for RankedRow<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.compare)(self.coord, other.coord).then_with(|| self.ordinal.cmp(&other.ordinal))
     }
+}
 
-    let mut coords: Vec<(u32, u16)> = Vec::with_capacity(total_rows);
-    for (bi, b) in tbl.batches.iter().enumerate() {
-        for &r_u16 in &b.active_indices() {
-            coords.push((bi as u32, r_u16));
+impl PartialOrd for RankedRow<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedRow<'_> {}
+
+fn sort_rows(
+    mut tbl: VmTable,
+    keys: &[(Ident, SortDir)],
+    limit: Option<usize>,
+    cfg: &OpExecConfig,
+) -> VmTable {
+    let core = cfg.mode == VmMode::CoreV01;
+    if core {
+        for col in &mut tbl.cols {
+            col.agg_kind = AggKind::Raw;
         }
     }
-
-    // Rust's `slice::sort_by` is guaranteed stable (drift/timsort), matching `insertion_sort_by`!
-    coords.sort_by(|&(ba, ra), &(bb, rb)| {
-        let batch_a = &tbl.batches[ba as usize];
-        let batch_b = &tbl.batches[bb as usize];
-        let ria = usize::from(ra);
-        let rib = usize::from(rb);
-        for &(ci, dir) in &key_specs {
-            let ord = crate::vm::key::cmp_col_cells(&batch_a.cols[ci], ria, &batch_b.cols[ci], rib);
-            let directed = match dir {
-                SortDir::Asc => ord,
-                SortDir::Desc => ord.reverse(),
-            };
-            if directed != Ordering::Equal {
-                return directed;
+    let keys: Vec<_> = keys
+        .iter()
+        .filter_map(|(name, dir)| tbl.find_col_idx(name).map(|i| (i, *dir)))
+        .collect();
+    let total = tbl.total_rows();
+    if total <= 1 || keys.is_empty() || limit == Some(0) {
+        if core {
+            for batch in &mut tbl.batches {
+                batch.group_meta = None;
+                for (col, spec) in batch.cols.iter_mut().zip(&tbl.cols) {
+                    col.spec = spec.clone();
+                }
             }
         }
-        Ordering::Equal
-    });
-
-    let mut out_rows = Vec::with_capacity(total_rows);
-    for (bi, r_u16) in coords {
-        let b = &tbl.batches[bi as usize];
-        let ri = usize::from(r_u16);
-        let cells = b.cols.iter().map(|c| c.get_val(ri)).collect();
-        let group_meta = if mode == VmMode::CoreV01 {
-            None
-        } else {
-            b.group_meta.as_ref().and_then(|gm| gm.get(ri).copied())
+        return match limit {
+            Some(n) => super::op_limit(tbl, n, cfg.mode),
+            None => tbl,
         };
-        out_rows.push(TableRow { cells, group_meta });
     }
+    let cmp = |a, b| compare_rows(&tbl.batches, &keys, a, b);
+    let coords = if let Some(limit) = limit.filter(|&limit| limit < total) {
+        let mut heap = BinaryHeap::with_capacity(limit);
+        for (ordinal, coord) in row_coords(&tbl.batches).enumerate() {
+            let row = RankedRow {
+                coord,
+                ordinal,
+                compare: &cmp,
+            };
+            if heap.len() < limit {
+                heap.push(row);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && row < *worst
+            {
+                *worst = row;
+            }
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|row| row.coord)
+            .collect()
+    } else {
+        let mut coords: Vec<_> = row_coords(&tbl.batches).collect();
+        coords.sort_by(|&a, &b| cmp(a, b));
+        coords
+    };
+    let batches = gather_rows(&tbl, &tbl.cols, &coords, !core, cfg.batch_size);
     VmTable {
-        batches: rows_to_batches(&out_cols, &out_rows, cfg.batch_size),
-        cols: out_cols,
+        cols: tbl.cols,
+        batches,
     }
+}
+
+pub(super) fn gather_rows(
+    tbl: &VmTable,
+    cols: &[ColSpec],
+    coords: &[RowCoord],
+    keep_meta: bool,
+    batch_size: usize,
+) -> Vec<Batch> {
+    let has_meta = keep_meta
+        && coords
+            .iter()
+            .any(|&(b, _)| tbl.batches[b as usize].group_meta.is_some());
+    coords
+        .chunks(batch_size.clamp(1, usize::from(u16::MAX)))
+        .map(|chunk| {
+            let rows = chunk
+                .iter()
+                .map(|&(b, r)| (&tbl.batches[b as usize], usize::from(r)));
+            Batch {
+                cols: cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, spec)| {
+                        Column::gather(spec.clone(), rows.clone().map(|(b, r)| (&b.cols[i], r)))
+                    })
+                    .collect(),
+                len: chunk.len(),
+                selection: None,
+                group_meta: has_meta.then(|| {
+                    rows.map(|(b, r)| {
+                        b.group_meta
+                            .as_ref()
+                            .and_then(|m| m.get(r))
+                            .copied()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+                }),
+            }
+        })
+        .collect()
 }
 
 /// O(N) Hash `Distinct` preserving first-seen row order with zero-allocation key probes.
@@ -297,15 +361,6 @@ pub fn op_dedupe_by(
     })
 }
 
-fn clamp_int64_usize(n: usize) -> BigInt {
-    let i = BigInt::from(n);
-    if i.in_int64_range() {
-        i
-    } else {
-        BigInt::from(INT64_MAX)
-    }
-}
-
 fn default_val_for_scalar(ty: &ScalarTy) -> Val {
     match ty {
         ScalarTy::Unit => Val::Unit,
@@ -335,6 +390,33 @@ fn unwrap_opt_ref(v: &Val) -> Option<&Val> {
     }
 }
 
+enum WindowOutput {
+    Int(Vec<i64>),
+    Rolling(Vec<Option<u64>>),
+    Values(Vec<Val>),
+}
+
+impl WindowOutput {
+    fn column(&self, spec: ColSpec, range: std::ops::Range<usize>) -> Column {
+        match self {
+            Self::Int(values) => Column {
+                spec,
+                data: ColumnData::Int(values[range].iter().copied().collect()),
+                validity: None,
+            },
+            Self::Rolling(values) => {
+                let values = &values[range];
+                Column {
+                    spec,
+                    data: ColumnData::Float(values.iter().map(|v| v.unwrap_or(0)).collect()),
+                    validity: Some(values.iter().map(Option::is_some).collect()),
+                }
+            }
+            Self::Values(values) => Column::from_vals(spec, &values[range]),
+        }
+    }
+}
+
 /// O(N log N) Hash-Partitioned `Window` supporting all 6 `WindowFn`s
 /// (`RowNumber`, `Rank`, `Lag`, `Lead`, `RunningSum`, `RollingMean`).
 pub fn op_window(
@@ -344,21 +426,23 @@ pub fn op_window(
     cfg: &OpExecConfig,
 ) -> Result<VmTable, OpErr> {
     let mode = cfg.mode;
-    let mut tv = tbl.into_table_val();
+    let mut tbl = tbl;
+    tbl.batches = tbl.batches.into_iter().map(Batch::compact).collect();
+    let coords: Vec<_> = row_coords(&tbl.batches).collect();
     if mode == VmMode::CoreV01 {
-        for c in &mut tv.cols {
+        for c in &mut tbl.cols {
             c.agg_kind = AggKind::Raw;
         }
-        for r in &mut tv.rows {
-            r.group_meta = None;
+        for batch in &mut tbl.batches {
+            batch.group_meta = None;
         }
     }
 
     for item in items {
         let next_cols = if mode == VmMode::CoreV01 {
-            apply_window_item(&tv.cols, &TagSet::empty(), item).map_err(|_| OpErr::Wrong)?
+            apply_window_item(&tbl.cols, &TagSet::empty(), item).map_err(|_| OpErr::Wrong)?
         } else {
-            let mut cs = tv.cols.clone();
+            let mut cs = tbl.cols.clone();
             cs.push(ColSpec {
                 name: item.name.clone(),
                 ty: ScalarTy::Unit,
@@ -374,7 +458,7 @@ pub fn op_window(
             .map(|c| c.ty.clone())
             .unwrap_or(ScalarTy::Unit);
         let existing_idx = if mode == VmMode::CoreV01 {
-            tv.cols.iter().position(|c| c.name == item.name)
+            tbl.cols.iter().position(|c| c.name == item.name)
         } else {
             None
         };
@@ -383,7 +467,7 @@ pub fn op_window(
             .over
             .iter()
             .map(|c| {
-                tv.cols.iter().position(|cs| cs.name == *c).ok_or_else(|| {
+                tbl.cols.iter().position(|cs| cs.name == *c).ok_or_else(|| {
                     if mode == VmMode::CoreV01 {
                         OpErr::Wrong
                     } else {
@@ -395,50 +479,67 @@ pub fn op_window(
         let order_specs: Vec<(usize, SortDir)> = item
             .order
             .iter()
-            .filter_map(|(c, d)| tv.cols.iter().position(|cs| cs.name == *c).map(|i| (i, *d)))
+            .filter_map(|(c, d)| {
+                tbl.cols
+                    .iter()
+                    .position(|cs| cs.name == *c)
+                    .map(|i| (i, *d))
+            })
             .collect();
 
-        // Hash-partition row indices by `over` keys in O(N)!
-        let mut part_map: HashMap<KeyTuple, usize> = HashMap::new();
+        let cell = |idx: usize, col: usize| {
+            let (b, row) = coords[idx];
+            (&tbl.batches[b as usize].cols[col], usize::from(row))
+        };
+        let value = |idx, col| {
+            let (c, row) = cell(idx, col);
+            c.get_val(row)
+        };
+        let cmp = |a, b, col| {
+            let (ca, ra) = cell(a, col);
+            let (cb, rb) = cell(b, col);
+            cmp_col_cells(ca, ra, cb, rb)
+        };
+        let mut part_map: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut parts: Vec<Vec<usize>> = Vec::new();
-        for (ridx, row) in tv.rows.iter().enumerate() {
-            let kv: Vec<Val> = over_idxs.iter().map(|&i| row.cells[i].clone()).collect();
-            let kt = KeyTuple::new(kv);
-            if let Some(&p) = part_map.get(&kt) {
-                parts[p].push(ridx);
+        for (idx, &(b, row)) in coords.iter().enumerate() {
+            let cols = &tbl.batches[b as usize].cols;
+            let row = usize::from(row);
+            let candidates = part_map
+                .entry(hash_row_key(cols, &over_idxs, row))
+                .or_default();
+            if let Some(part) = candidates.iter().copied().find(|&p| {
+                over_idxs.iter().all(|&col| {
+                    let (other, other_row) = cell(parts[p][0], col);
+                    eq_col_cells(&cols[col], row, other, other_row)
+                })
+            }) {
+                parts[part].push(idx);
             } else {
-                let p = parts.len();
-                part_map.insert(kt, p);
-                parts.push(vec![ridx]);
+                candidates.push(parts.len());
+                parts.push(vec![idx]);
             }
         }
-
-        let mut results = vec![Val::OptNone; tv.rows.len()];
+        let result_len = coords.len();
+        let mut results = match item.win_fn {
+            WindowFn::RowNumber | WindowFn::Rank { .. } => WindowOutput::Int(vec![0; result_len]),
+            WindowFn::RollingMean { .. } => WindowOutput::Rolling(vec![None; result_len]),
+            _ => WindowOutput::Values(vec![Val::OptNone; result_len]),
+        };
         for mut ridxs in parts {
             if !order_specs.is_empty() {
-                ridxs.sort_by(|&ia, &ib| {
-                    for &(cidx, dir) in &order_specs {
-                        let o = val_cmp(&tv.rows[ia].cells[cidx], &tv.rows[ib].cells[cidx]);
-                        let d = match dir {
-                            SortDir::Asc => o,
-                            SortDir::Desc => o.reverse(),
-                        };
-                        if d != Ordering::Equal {
-                            return d;
-                        }
-                    }
-                    Ordering::Equal
+                ridxs.sort_by(|&a, &b| {
+                    compare_rows(&tbl.batches, &order_specs, coords[a], coords[b])
                 });
             }
-
-            match &item.win_fn {
-                WindowFn::RowNumber => {
+            match (&item.win_fn, &mut results) {
+                (WindowFn::RowNumber, WindowOutput::Int(out)) => {
                     for (pos, &ridx) in ridxs.iter().enumerate() {
-                        results[ridx] = Val::Int(clamp_int64_usize(pos + 1));
+                        out[ridx] = i64::try_from(pos + 1).unwrap_or(i64::MAX);
                     }
                 }
-                WindowFn::Rank { col } => {
-                    let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
+                (WindowFn::Rank { col }, WindowOutput::Int(out)) => {
+                    let Some(cidx) = tbl.cols.iter().position(|c| c.name == *col) else {
                         return Err(if mode == VmMode::CoreV01 {
                             OpErr::Wrong
                         } else {
@@ -447,33 +548,26 @@ pub fn op_window(
                     };
                     let sorted_input = ridxs
                         .windows(2)
-                        .all(|w| !val_lt(&tv.rows[w[1]].cells[cidx], &tv.rows[w[0]].cells[cidx]));
+                        .all(|w| cmp(w[1], w[0], cidx) != Ordering::Less);
                     if sorted_input {
                         let mut cur_rank = 1usize;
                         for (pos, &ridx) in ridxs.iter().enumerate() {
                             if pos > 0 {
                                 let prev_idx = ridxs[pos - 1];
-                                if val_lt(
-                                    &tv.rows[prev_idx].cells[cidx],
-                                    &tv.rows[ridx].cells[cidx],
-                                ) {
+                                if cmp(prev_idx, ridx, cidx) == Ordering::Less {
                                     cur_rank = pos + 1;
                                 }
                             }
-                            results[ridx] = Val::Int(clamp_int64_usize(cur_rank));
+                            out[ridx] = i64::try_from(cur_rank).unwrap_or(i64::MAX);
                         }
                     } else {
-                        let mut values: Vec<Val> = ridxs
-                            .iter()
-                            .map(|&ridx| tv.rows[ridx].cells[cidx].clone())
-                            .collect();
-                        values.sort_by(val_cmp);
-                        values.dedup_by(|a, b| val_cmp(a, b) == Ordering::Equal);
+                        let mut values = ridxs.clone();
+                        values.sort_unstable_by(|&a, &b| cmp(a, b, cidx));
+                        values.dedup_by(|a, b| cmp(*a, *b, cidx) == Ordering::Equal);
                         let mut bit = vec![0usize; values.len() + 1];
                         for &ridx in &ridxs {
-                            let cur = &tv.rows[ridx].cells[cidx];
                             let idx = values
-                                .binary_search_by(|probe| val_cmp(probe, cur))
+                                .binary_search_by(|&probe| cmp(probe, ridx, cidx))
                                 .unwrap_or(0);
                             let mut strictly_less = 0usize;
                             let mut bit_idx = idx;
@@ -481,7 +575,7 @@ pub fn op_window(
                                 strictly_less += bit[bit_idx];
                                 bit_idx -= bit_idx.isolate_lowest_one();
                             }
-                            results[ridx] = Val::Int(clamp_int64_usize(strictly_less + 1));
+                            out[ridx] = i64::try_from(strictly_less + 1).unwrap_or(i64::MAX);
                             let mut update_idx = idx + 1;
                             while update_idx < bit.len() {
                                 bit[update_idx] += 1;
@@ -490,24 +584,24 @@ pub fn op_window(
                         }
                     }
                 }
-                WindowFn::Lag { col, offset } => {
-                    let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
+                (WindowFn::Lag { col, offset }, WindowOutput::Values(out)) => {
+                    let Some(cidx) = tbl.cols.iter().position(|c| c.name == *col) else {
                         return Err(if mode == VmMode::CoreV01 {
                             OpErr::Wrong
                         } else {
                             OpErr::Failed(format!("lag: missing col `{col}`"))
                         });
                     };
-                    let col_is_opt = tv.cols[cidx].ty.is_option();
+                    let col_is_opt = tbl.cols[cidx].ty.is_option();
                     let off_opt = if mode == VmMode::CoreV01 {
                         offset.to_usize()
                     } else {
                         Some(offset.to_u64().unwrap_or(1) as usize)
                     };
                     for (pos, &ridx) in ridxs.iter().enumerate() {
-                        results[ridx] = match off_opt {
+                        out[ridx] = match off_opt {
                             Some(off) if pos >= off => {
-                                let prev = tv.rows[ridxs[pos - off]].cells[cidx].clone();
+                                let prev = value(ridxs[pos - off], cidx);
                                 if mode == VmMode::CoreV01 {
                                     if col_is_opt {
                                         prev
@@ -525,24 +619,24 @@ pub fn op_window(
                         };
                     }
                 }
-                WindowFn::Lead { col, offset } => {
-                    let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
+                (WindowFn::Lead { col, offset }, WindowOutput::Values(out)) => {
+                    let Some(cidx) = tbl.cols.iter().position(|c| c.name == *col) else {
                         return Err(if mode == VmMode::CoreV01 {
                             OpErr::Wrong
                         } else {
                             OpErr::Failed(format!("lead: missing col `{col}`"))
                         });
                     };
-                    let col_is_opt = tv.cols[cidx].ty.is_option();
+                    let col_is_opt = tbl.cols[cidx].ty.is_option();
                     let off_opt = if mode == VmMode::CoreV01 {
                         offset.to_usize()
                     } else {
                         Some(offset.to_u64().unwrap_or(1) as usize)
                     };
                     for (pos, &ridx) in ridxs.iter().enumerate() {
-                        results[ridx] = match off_opt.and_then(|off| pos.checked_add(off)) {
+                        out[ridx] = match off_opt.and_then(|off| pos.checked_add(off)) {
                             Some(next_pos) if next_pos < ridxs.len() => {
-                                let next_v = tv.rows[ridxs[next_pos]].cells[cidx].clone();
+                                let next_v = value(ridxs[next_pos], cidx);
                                 if mode == VmMode::CoreV01 {
                                     if col_is_opt {
                                         next_v
@@ -560,8 +654,8 @@ pub fn op_window(
                         };
                     }
                 }
-                WindowFn::RunningSum { col } => {
-                    let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
+                (WindowFn::RunningSum { col }, WindowOutput::Values(out)) => {
+                    let Some(cidx) = tbl.cols.iter().position(|c| c.name == *col) else {
                         return Err(if mode == VmMode::CoreV01 {
                             OpErr::Wrong
                         } else {
@@ -569,21 +663,25 @@ pub fn op_window(
                         });
                     };
                     if mode == VmMode::CoreV01 {
-                        // Exact parity with `Eval.lean` / `src/oracle/eval.rs:1578-1589`.
-                        let mut prefix_non_null: Vec<Val> = Vec::with_capacity(ridxs.len());
+                        let unit = if target_ty == ScalarTy::Float {
+                            float_quantum(ridxs.iter().filter_map(|&idx| {
+                                let (col, row) = cell(idx, cidx);
+                                window_float(col, row, mode)
+                            }))
+                        } else {
+                            1.0
+                        };
+                        let mut acc = CoreRunningSum::new(&target_ty, unit);
                         for &ridx in &ridxs {
-                            if let Some(iv) = unwrap_opt_ref(&tv.rows[ridx].cells[cidx]) {
-                                prefix_non_null.push(iv.clone());
-                            }
-                            let val = compute_core_running_sum(&target_ty, &prefix_non_null);
-                            results[ridx] = val;
+                            let (column, row) = cell(ridx, cidx);
+                            out[ridx] = acc.push(column, row);
                         }
                     } else {
                         let mut acc_int: Option<BigInt> = None;
                         let mut acc_dec: Option<BigInt> = None;
                         let mut acc_flt: Option<f64> = None;
                         for &ridx in &ridxs {
-                            if let Some(iv) = unwrap_opt_ref(&tv.rows[ridx].cells[cidx]) {
+                            if let Some(iv) = unwrap_opt_ref(&value(ridx, cidx)) {
                                 match iv {
                                     Val::Int(n) => {
                                         let next =
@@ -617,7 +715,7 @@ pub fn op_window(
                                     }
                                 }
                             }
-                            results[ridx] = if let Some(ref i) = acc_int {
+                            out[ridx] = if let Some(ref i) = acc_int {
                                 Val::Int(i.clone())
                             } else if let Some(ref d) = acc_dec {
                                 Val::Decimal(d.clone())
@@ -629,8 +727,8 @@ pub fn op_window(
                         }
                     }
                 }
-                WindowFn::RollingMean { col, window_size } => {
-                    let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
+                (WindowFn::RollingMean { col, window_size }, WindowOutput::Rolling(out)) => {
+                    let Some(cidx) = tbl.cols.iter().position(|c| c.name == *col) else {
                         return Err(if mode == VmMode::CoreV01 {
                             OpErr::Wrong
                         } else {
@@ -642,99 +740,267 @@ pub fn op_window(
                     } else {
                         window_size.to_u64().unwrap_or(1).max(1) as usize
                     };
+                    let values: Vec<_> = ridxs
+                        .iter()
+                        .map(|&idx| {
+                            let (col, row) = cell(idx, cidx);
+                            window_float(col, row, mode)
+                        })
+                        .collect();
+                    let unit = float_quantum(values.iter().copied().flatten());
+                    let mut count = 0;
+                    let mut exact = 0i128;
+                    let mut magnitude = 0i128;
+                    let mut inexact = 0;
                     for (pos, &ridx) in ridxs.iter().enumerate() {
-                        let end = pos + 1;
-                        let start = end.saturating_sub(w_sz);
-                        let floats: Vec<f64> = ridxs[start..end]
-                            .iter()
-                            .filter_map(|&i| {
-                                if mode == VmMode::CoreV01 {
-                                    unwrap_numeric_float(&tv.rows[i].cells[cidx])
-                                } else {
-                                    unwrap_opt_ref(&tv.rows[i].cells[cidx])
-                                        .and_then(val_to_f64_exec)
-                                }
-                            })
-                            .collect();
-                        results[ridx] = if floats.is_empty() {
-                            Val::OptNone
-                        } else {
-                            let total = floats.iter().copied().fold(0.0_f64, |acc, x| acc + x);
-                            Val::OptSome(Box::new(Val::Float(Float64::from_f64(
-                                total / (floats.len() as f64),
-                            ))))
-                        };
+                        if let Some(x) = values[pos] {
+                            count += 1;
+                            if let Some(i) = exact_float_units(x, unit) {
+                                exact += i;
+                                magnitude += i.abs();
+                            } else {
+                                inexact += 1;
+                            }
+                        }
+                        if let Some(old) = pos.checked_sub(w_sz)
+                            && let Some(x) = values[old]
+                        {
+                            count -= 1;
+                            if let Some(i) = exact_float_units(x, unit) {
+                                exact -= i;
+                                magnitude -= i.abs();
+                            } else {
+                                inexact -= 1;
+                            }
+                        }
+                        if count != 0 {
+                            let total = if inexact == 0 && magnitude <= MAX_EXACT_FLOAT_INT {
+                                exact as f64 * unit
+                            } else {
+                                values[(pos + 1).saturating_sub(w_sz)..=pos]
+                                    .iter()
+                                    .flatten()
+                                    .fold(0.0, |a, x| a + x)
+                            };
+                            out[ridx] = Some(Float64::from_f64(total / count as f64).bits);
+                        }
                     }
                 }
+                _ => return Err(OpErr::Wrong),
             }
         }
 
-        match existing_idx {
-            Some(idx) => {
-                for (row, val) in tv.rows.iter_mut().zip(results) {
-                    row.cells[idx] = val;
-                }
-            }
-            None => {
-                for (row, val) in tv.rows.iter_mut().zip(results) {
-                    row.cells.push(val);
-                }
+        let target_idx = existing_idx.unwrap_or(tbl.cols.len());
+        let spec = next_cols[target_idx].clone();
+        let mut start = 0;
+        for batch in &mut tbl.batches {
+            let end = start + batch.len;
+            let column = results.column(spec.clone(), start..end);
+            start = end;
+            if let Some(idx) = existing_idx {
+                batch.cols[idx] = column;
+            } else {
+                batch.cols.push(column);
             }
         }
-        tv.cols = next_cols;
+        tbl.cols = next_cols;
     }
 
-    let out_cols = final_out_cols.unwrap_or(tv.cols);
-    Ok(VmTable {
-        batches: rows_to_batches(&out_cols, &tv.rows, cfg.batch_size),
-        cols: out_cols,
-    })
+    if let Some(cols) = final_out_cols {
+        tbl.cols = cols;
+    }
+    for batch in &mut tbl.batches {
+        for (column, spec) in batch.cols.iter_mut().zip(&tbl.cols) {
+            column.spec = spec.clone();
+        }
+    }
+    Ok(tbl)
 }
 
-fn compute_core_running_sum(target_ty: &ScalarTy, prefix_non_null: &[Val]) -> Val {
-    let mut sorted = prefix_non_null.to_vec();
-    sorted.sort_by(val_cmp);
-    match target_ty {
-        ScalarTy::Int => {
-            let mut acc = 0i64;
-            for v in sorted.iter().rev() {
-                let Val::Int(n) = v else {
-                    return default_val_for_scalar(target_ty);
-                };
-                let Some(x) = n.to_i64() else {
-                    return default_val_for_scalar(target_ty);
-                };
-                match x.checked_add(acc) {
-                    Some(next) => acc = next,
-                    None => return default_val_for_scalar(target_ty),
+const MAX_EXACT_FLOAT_INT: i128 = 1 << 53;
+
+fn float_quantum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut exponent = 970;
+    for x in values {
+        if x == 0.0 || !x.is_finite() {
+            continue;
+        }
+        let bits = x.abs().to_bits();
+        let biased = (bits >> 52) as i32;
+        let fraction = bits & ((1 << 52) - 1);
+        let (significand, scale) = if biased == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1 << 52), biased - 1075)
+        };
+        exponent = exponent.min(scale + significand.trailing_zeros() as i32);
+    }
+    if exponent >= -1022 {
+        f64::from_bits(((exponent + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1 << (exponent + 1074))
+    }
+}
+
+fn exact_float_units(x: f64, unit: f64) -> Option<i128> {
+    let scaled = x / unit;
+    (scaled.abs() <= MAX_EXACT_FLOAT_INT as f64 && scaled.fract() == 0.0).then_some(scaled as i128)
+}
+
+fn window_float(col: &Column, row: usize, mode: VmMode) -> Option<f64> {
+    if col.is_null(row) {
+        return None;
+    }
+    match &col.data {
+        ColumnData::Int(values) => Some(values[row] as f64),
+        ColumnData::Float(values) => Some(f64::from_bits(values[row])),
+        ColumnData::Decimal(values) if mode == VmMode::ExecSurface => {
+            crate::oracle::value::render_decimal(&BigInt::from(values[row]))
+                .parse()
+                .ok()
+        }
+        ColumnData::Decimal(values) => {
+            Some(BigInt::from(values[row]).to_f64() / crate::core::bigint::DEC_SCALE as f64)
+        }
+        _ => {
+            let val = col.get_val(row);
+            if mode == VmMode::CoreV01 {
+                unwrap_numeric_float(&val)
+            } else {
+                unwrap_opt_ref(&val).and_then(val_to_f64_exec)
+            }
+        }
+    }
+}
+
+enum CoreRunningSum {
+    Integer {
+        decimal: bool,
+        positive: BigInt,
+        total: BigInt,
+        invalid: bool,
+    },
+    Float {
+        pending: Vec<f64>,
+        rounded: Option<std::collections::BTreeMap<u64, (f64, usize)>>,
+        unit: f64,
+        exact: i128,
+        magnitude: i128,
+    },
+    Other(ScalarTy),
+}
+
+impl CoreRunningSum {
+    fn new(ty: &ScalarTy, unit: f64) -> Self {
+        match ty {
+            ScalarTy::Int | ScalarTy::Decimal => Self::Integer {
+                decimal: *ty == ScalarTy::Decimal,
+                positive: BigInt::ZERO,
+                total: BigInt::ZERO,
+                invalid: false,
+            },
+            ScalarTy::Float => Self::Float {
+                pending: Vec::new(),
+                rounded: None,
+                unit,
+                exact: 0,
+                magnitude: 0,
+            },
+            ty => Self::Other(ty.clone()),
+        }
+    }
+
+    fn push(&mut self, col: &Column, row: usize) -> Val {
+        match self {
+            Self::Integer {
+                decimal,
+                positive,
+                total,
+                invalid,
+            } => {
+                if !col.is_null(row) && !*invalid {
+                    let value = match &col.data {
+                        ColumnData::Int(v) if !*decimal => Some(BigInt::from(v[row])),
+                        ColumnData::Decimal(v) if *decimal => Some(BigInt::from(v[row])),
+                        _ => match unwrap_opt_ref(&col.get_val(row)) {
+                            Some(Val::Int(n)) if !*decimal && n.in_int64_range() => Some(n.clone()),
+                            Some(Val::Decimal(n)) if *decimal && n.in_decimal_range() => {
+                                Some(n.clone())
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some(value) = value {
+                        if value > BigInt::ZERO {
+                            *positive = &*positive + &value;
+                        }
+                        *total = &*total + &value;
+                    } else {
+                        *invalid = true;
+                    }
+                }
+                if *decimal {
+                    Val::Decimal(
+                        if !*invalid && positive.in_decimal_range() && total.in_decimal_range() {
+                            total.clone()
+                        } else {
+                            BigInt::ZERO
+                        },
+                    )
+                } else {
+                    Val::Int(
+                        if !*invalid && positive.in_int64_range() && total.in_int64_range() {
+                            total.clone()
+                        } else {
+                            BigInt::ZERO
+                        },
+                    )
                 }
             }
-            Val::Int(BigInt::from(acc))
-        }
-        ScalarTy::Decimal => {
-            let mut acc = 0i128;
-            for v in sorted.iter().rev() {
-                let Val::Decimal(d) = v else {
-                    return default_val_for_scalar(target_ty);
-                };
-                let Some(x) = d.to_i128() else {
-                    return default_val_for_scalar(target_ty);
-                };
-                match crate::vm::decimal::dec_add(x, acc) {
-                    Some(next) => acc = next,
-                    None => return default_val_for_scalar(target_ty),
+            Self::Float {
+                pending,
+                rounded,
+                unit,
+                exact,
+                magnitude,
+            } => {
+                if let Some(x) = window_float(col, row, VmMode::CoreV01) {
+                    let insert = |values: &mut std::collections::BTreeMap<u64, (f64, usize)>, x| {
+                        let key = crate::oracle::value::float_order_key(Float64::from_f64(x));
+                        values.entry(key).or_insert((x, 0)).1 += 1;
+                    };
+                    if let Some(values) = rounded {
+                        insert(values, x);
+                    } else {
+                        pending.push(x);
+                        if let Some(i) = exact_float_units(x, *unit)
+                            && *magnitude + i.abs() <= MAX_EXACT_FLOAT_INT
+                        {
+                            *exact += i;
+                            *magnitude += i.abs();
+                        } else {
+                            let mut values = std::collections::BTreeMap::new();
+                            for value in std::mem::take(pending) {
+                                insert(&mut values, value);
+                            }
+                            *rounded = Some(values);
+                        }
+                    }
                 }
+                let sum = if let Some(values) = rounded {
+                    values.values().fold(0.0, |mut a, &(x, n)| {
+                        for _ in 0..n {
+                            a += x;
+                        }
+                        a
+                    })
+                } else {
+                    *exact as f64 * *unit
+                };
+                Val::Float(Float64::from_f64(sum))
             }
-            Val::Decimal(BigInt::from(acc))
+            Self::Other(ty) => default_val_for_scalar(ty),
         }
-        ScalarTy::Float => {
-            let total = sorted.iter().fold(0.0_f64, |acc, v| match val_to_float(v) {
-                Some(x) => acc + x,
-                None => acc,
-            });
-            Val::Float(Float64::from_f64(total))
-        }
-        _ => default_val_for_scalar(target_ty),
     }
 }
 
@@ -1251,13 +1517,10 @@ pub fn op_shuffle(tbl: VmTable, seed: u64, cfg: &OpExecConfig) -> VmTable {
             ..c.clone()
         })
         .collect();
-    let mut rows = tbl.to_table_val().rows;
-    for r in &mut rows {
-        r.group_meta = None;
-    }
-    fisher_yates_shuffle(&mut rows, seed);
+    let mut coords: Vec<_> = row_coords(&tbl.batches).collect();
+    fisher_yates_shuffle(&mut coords, seed);
     VmTable {
-        batches: rows_to_batches(&out_cols, &rows, cfg.batch_size),
+        batches: gather_rows(&tbl, &out_cols, &coords, false, cfg.batch_size),
         cols: out_cols,
     }
 }

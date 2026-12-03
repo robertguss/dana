@@ -20,7 +20,7 @@ use crate::formats::time::{
 use crate::oracle::value::{
     TableRow, TableVal, Val, redact_tags, render_decimal, render_public_val, val_eq,
 };
-use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{Batch, Column, MutableColumnData, NullBitmapBuilder};
 use crate::vm::ops::VmTable;
 
 use self::postgres::PostgresDriver;
@@ -1168,14 +1168,14 @@ enum ColBuf {
 }
 
 impl ColBuf {
-    fn new_for_scalar(ty: &ScalarTy, cap: usize) -> (Self, Option<NullBitmap>) {
+    fn new_for_scalar(ty: &ScalarTy, cap: usize) -> (Self, Option<NullBitmapBuilder>) {
         match ty {
             ScalarTy::Option(inner) if !inner.is_option() => {
                 let buf = Self::new_leaf(inner, cap);
                 if matches!(buf, Self::Generic(_)) {
                     (buf, None)
                 } else {
-                    (buf, Some(NullBitmap::with_capacity(cap)))
+                    (buf, Some(NullBitmapBuilder::with_capacity(cap)))
                 }
             }
             other => (Self::new_leaf(other, cap), None),
@@ -1280,19 +1280,19 @@ impl ColBuf {
         Ok(())
     }
 
-    fn into_column_data(self) -> ColumnData {
+    fn into_column_data(self) -> MutableColumnData {
         match self {
-            Self::Unit(n) => ColumnData::Unit(n),
-            Self::Bool(v) => ColumnData::Bool(v),
-            Self::Int(v) => ColumnData::Int(v),
-            Self::Decimal(v) => ColumnData::Decimal(v),
-            Self::Float(v) => ColumnData::Float(v),
-            Self::Text { offsets, data } => ColumnData::Text { offsets, data },
-            Self::Bytes { offsets, data } => ColumnData::Bytes { offsets, data },
-            Self::Date(v) => ColumnData::Date(v),
-            Self::Timestamp(v) => ColumnData::Timestamp(v),
-            Self::Duration(v) => ColumnData::Duration(v),
-            Self::Generic(v) => ColumnData::Generic(v),
+            Self::Unit(n) => MutableColumnData::Unit(n),
+            Self::Bool(v) => MutableColumnData::Bool(v),
+            Self::Int(v) => MutableColumnData::Int(v),
+            Self::Decimal(v) => MutableColumnData::Decimal(v),
+            Self::Float(v) => MutableColumnData::Float(v),
+            Self::Text { offsets, data } => MutableColumnData::Text { offsets, data },
+            Self::Bytes { offsets, data } => MutableColumnData::Bytes { offsets, data },
+            Self::Date(v) => MutableColumnData::Date(v),
+            Self::Timestamp(v) => MutableColumnData::Timestamp(v),
+            Self::Duration(v) => MutableColumnData::Duration(v),
+            Self::Generic(v) => MutableColumnData::Generic(v),
         }
     }
 }
@@ -1301,7 +1301,7 @@ impl ColBuf {
 pub(crate) struct ColumnarBatchBuilder {
     specs: Vec<ColSpec>,
     batch_size: usize,
-    bufs: Vec<(ColBuf, Option<NullBitmap>)>,
+    bufs: Vec<(ColBuf, Option<NullBitmapBuilder>)>,
     cur_len: usize,
     batches: Vec<Batch>,
 }
@@ -1374,8 +1374,8 @@ impl ColumnarBatchBuilder {
             .zip(finished)
             .map(|(spec, (buf, validity))| Column {
                 spec,
-                data: buf.into_column_data(),
-                validity,
+                data: buf.into_column_data().freeze(),
+                validity: validity.map(NullBitmapBuilder::finish),
             })
             .collect();
         self.batches.push(Batch {

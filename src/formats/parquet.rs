@@ -24,7 +24,9 @@ use crate::formats::infer::{
     sanitize_col_name,
 };
 use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, unwrap_numeric_float};
-use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{
+    BATCH_SIZE, Batch, Column, ColumnData, MutableColumnData, NullBitmapBuilder,
+};
 use crate::vm::ops::VmTable;
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
@@ -3234,15 +3236,15 @@ fn decode_typed_dict(
     let mut builder = TypedColChunk::new(inner_ty, false, dict_count);
     builder.append_plain_non_null(payload, phys_type, se, col, dict_count)?;
     match builder.data {
-        ColumnData::Bool(v) => Ok(TypedDict::Bool(v)),
-        ColumnData::Int(v) => Ok(TypedDict::Int(v)),
-        ColumnData::Float(v) => Ok(TypedDict::Float(v)),
-        ColumnData::Decimal(v) => Ok(TypedDict::Decimal(v)),
-        ColumnData::Text { offsets, data } => Ok(TypedDict::Text { offsets, data }),
-        ColumnData::Bytes { offsets, data } => Ok(TypedDict::Bytes { offsets, data }),
-        ColumnData::Date(v) => Ok(TypedDict::Date(v)),
-        ColumnData::Timestamp(v) => Ok(TypedDict::Timestamp(v)),
-        ColumnData::Duration(v) => Ok(TypedDict::Duration(v)),
+        MutableColumnData::Bool(v) => Ok(TypedDict::Bool(v)),
+        MutableColumnData::Int(v) => Ok(TypedDict::Int(v)),
+        MutableColumnData::Float(v) => Ok(TypedDict::Float(v)),
+        MutableColumnData::Decimal(v) => Ok(TypedDict::Decimal(v)),
+        MutableColumnData::Text { offsets, data } => Ok(TypedDict::Text { offsets, data }),
+        MutableColumnData::Bytes { offsets, data } => Ok(TypedDict::Bytes { offsets, data }),
+        MutableColumnData::Date(v) => Ok(TypedDict::Date(v)),
+        MutableColumnData::Timestamp(v) => Ok(TypedDict::Timestamp(v)),
+        MutableColumnData::Duration(v) => Ok(TypedDict::Duration(v)),
         _ => Err(format!(
             "unsupported dictionary type `{:?}` for column `{}`",
             col.ty, col.name
@@ -3251,22 +3253,22 @@ fn decode_typed_dict(
 }
 
 struct TypedColChunk {
-    data: ColumnData,
-    validity: Option<NullBitmap>,
+    data: MutableColumnData,
+    validity: Option<NullBitmapBuilder>,
 }
 
 impl TypedColChunk {
     fn new(inner_ty: &ScalarTy, is_optional: bool, cap: usize) -> Self {
         let cap_clamped = cap.min(1_048_576);
         let data = match inner_ty {
-            ScalarTy::Bool => ColumnData::Bool(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Int => ColumnData::Int(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Float => ColumnData::Float(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Decimal => ColumnData::Decimal(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Bool => MutableColumnData::Bool(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Int => MutableColumnData::Int(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Float => MutableColumnData::Float(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Decimal => MutableColumnData::Decimal(Vec::with_capacity(cap_clamped)),
             ScalarTy::Text => {
                 let mut offsets = Vec::with_capacity(cap_clamped + 1);
                 offsets.push(0);
-                ColumnData::Text {
+                MutableColumnData::Text {
                     offsets,
                     data: Vec::with_capacity(cap_clamped.saturating_mul(8)),
                 }
@@ -3274,18 +3276,18 @@ impl TypedColChunk {
             ScalarTy::Bytes => {
                 let mut offsets = Vec::with_capacity(cap_clamped + 1);
                 offsets.push(0);
-                ColumnData::Bytes {
+                MutableColumnData::Bytes {
                     offsets,
                     data: Vec::with_capacity(cap_clamped.saturating_mul(8)),
                 }
             }
-            ScalarTy::Date => ColumnData::Date(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Timestamp => ColumnData::Timestamp(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Duration => ColumnData::Duration(Vec::with_capacity(cap_clamped)),
-            _ => ColumnData::Generic(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Date => MutableColumnData::Date(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Timestamp => MutableColumnData::Timestamp(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Duration => MutableColumnData::Duration(Vec::with_capacity(cap_clamped)),
+            _ => MutableColumnData::Generic(Vec::with_capacity(cap_clamped)),
         };
-        let validity = if is_optional && !matches!(data, ColumnData::Generic(_)) {
-            Some(NullBitmap::with_capacity(cap_clamped))
+        let validity = if is_optional && !matches!(data, MutableColumnData::Generic(_)) {
+            Some(NullBitmapBuilder::with_capacity(cap_clamped))
         } else {
             None
         };
@@ -3293,7 +3295,20 @@ impl TypedColChunk {
     }
 
     fn len(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            MutableColumnData::Unit(n) => *n,
+            MutableColumnData::Bool(v) => v.len(),
+            MutableColumnData::Int(v)
+            | MutableColumnData::Date(v)
+            | MutableColumnData::Timestamp(v)
+            | MutableColumnData::Duration(v) => v.len(),
+            MutableColumnData::Decimal(v) => v.len(),
+            MutableColumnData::Float(v) => v.len(),
+            MutableColumnData::Text { offsets, .. } | MutableColumnData::Bytes { offsets, .. } => {
+                offsets.len().saturating_sub(1)
+            }
+            MutableColumnData::Generic(v) => v.len(),
+        }
     }
 
     fn push_nulls(&mut self, count: usize) {
@@ -3303,19 +3318,20 @@ impl TypedColChunk {
             }
         }
         match &mut self.data {
-            ColumnData::Unit(n) => *n += count,
-            ColumnData::Bool(v) => v.resize(v.len() + count, 0),
-            ColumnData::Int(v)
-            | ColumnData::Date(v)
-            | ColumnData::Timestamp(v)
-            | ColumnData::Duration(v) => v.resize(v.len() + count, 0),
-            ColumnData::Decimal(v) => v.resize(v.len() + count, 0),
-            ColumnData::Float(v) => v.resize(v.len() + count, 0),
-            ColumnData::Text { offsets, data } | ColumnData::Bytes { offsets, data } => {
+            MutableColumnData::Unit(n) => *n += count,
+            MutableColumnData::Bool(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Int(v)
+            | MutableColumnData::Date(v)
+            | MutableColumnData::Timestamp(v)
+            | MutableColumnData::Duration(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Decimal(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Float(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Text { offsets, data }
+            | MutableColumnData::Bytes { offsets, data } => {
                 let end = data.len();
                 offsets.resize(offsets.len() + count, end);
             }
-            ColumnData::Generic(v) => v.resize(v.len() + count, Val::OptNone),
+            MutableColumnData::Generic(v) => v.resize(v.len() + count, Val::OptNone),
         }
     }
 
@@ -3344,7 +3360,7 @@ impl TypedColChunk {
             ));
         }
         match (&mut self.data, phys_type) {
-            (ColumnData::Bool(out), PT_BOOLEAN) => {
+            (MutableColumnData::Bool(out), PT_BOOLEAN) => {
                 let need = count.div_ceil(8);
                 if need > payload.len() {
                     return Err("truncated Parquet BOOLEAN PLAIN payload".to_string());
@@ -3354,7 +3370,8 @@ impl TypedColChunk {
                     out.push((payload[i >> 3] >> (i & 7)) & 1);
                 }
             }
-            (ColumnData::Int(out), PT_INT64) | (ColumnData::Duration(out), PT_INT64) => {
+            (MutableColumnData::Int(out), PT_INT64)
+            | (MutableColumnData::Duration(out), PT_INT64) => {
                 let need = count
                     .checked_mul(8)
                     .ok_or_else(|| "Parquet INT64 byte size overflow".to_string())?;
@@ -3366,7 +3383,7 @@ impl TypedColChunk {
                     out.push(i64::from_le_bytes(ch));
                 }
             }
-            (ColumnData::Int(out), PT_INT32) | (ColumnData::Date(out), PT_INT32) => {
+            (MutableColumnData::Int(out), PT_INT32) | (MutableColumnData::Date(out), PT_INT32) => {
                 let need = count
                     .checked_mul(4)
                     .ok_or_else(|| "Parquet INT32 byte size overflow".to_string())?;
@@ -3378,7 +3395,7 @@ impl TypedColChunk {
                     out.push(i64::from(i32::from_le_bytes(ch)));
                 }
             }
-            (ColumnData::Timestamp(out), PT_INT64) => {
+            (MutableColumnData::Timestamp(out), PT_INT64) => {
                 let unit = parquet_timestamp_unit(se).ok_or_else(|| {
                     format!(
                         "Parquet column `{}` missing TIMESTAMP unit metadata",
@@ -3397,7 +3414,7 @@ impl TypedColChunk {
                     out.push(convert_timestamp_unit(raw, unit)?);
                 }
             }
-            (ColumnData::Float(out), PT_DOUBLE) => {
+            (MutableColumnData::Float(out), PT_DOUBLE) => {
                 let need = count
                     .checked_mul(8)
                     .ok_or_else(|| "Parquet DOUBLE byte size overflow".to_string())?;
@@ -3410,7 +3427,7 @@ impl TypedColChunk {
                     out.push(Float64::from_f64(f).bits);
                 }
             }
-            (ColumnData::Float(out), PT_FLOAT) => {
+            (MutableColumnData::Float(out), PT_FLOAT) => {
                 let need = count
                     .checked_mul(4)
                     .ok_or_else(|| "Parquet FLOAT byte size overflow".to_string())?;
@@ -3423,7 +3440,7 @@ impl TypedColChunk {
                     out.push(Float64::from_f64(f64::from(f)).bits);
                 }
             }
-            (ColumnData::Decimal(out), pt) => {
+            (MutableColumnData::Decimal(out), pt) => {
                 let src_scale = parquet_decimal_scale(se).ok_or_else(|| {
                     format!(
                         "Parquet column `{}` missing DECIMAL scale metadata",
@@ -3511,7 +3528,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Text { offsets, data }, PT_BYTE_ARRAY) => {
+            (MutableColumnData::Text { offsets, data }, PT_BYTE_ARRAY) => {
                 offsets.reserve(count);
                 let mut pos = 0usize;
                 for _ in 0..count {
@@ -3540,7 +3557,7 @@ impl TypedColChunk {
                     pos = end;
                 }
             }
-            (ColumnData::Bytes { offsets, data }, PT_BYTE_ARRAY) => {
+            (MutableColumnData::Bytes { offsets, data }, PT_BYTE_ARRAY) => {
                 offsets.reserve(count);
                 let mut pos = 0usize;
                 for _ in 0..count {
@@ -3565,7 +3582,7 @@ impl TypedColChunk {
                     pos = end;
                 }
             }
-            (ColumnData::Bytes { offsets, data }, PT_FIXED_LEN_BYTE_ARRAY) => {
+            (MutableColumnData::Bytes { offsets, data }, PT_FIXED_LEN_BYTE_ARRAY) => {
                 let flen = usize::try_from(
                     se.type_length
                         .ok_or_else(|| "FIXED_LEN_BYTE_ARRAY missing `type_length`".to_string())?,
@@ -3602,7 +3619,7 @@ impl TypedColChunk {
     fn append_dict_non_null(&mut self, dict: &TypedDict, indices: &[u32]) -> Result<(), String> {
         let dlen = dict.len();
         match (&mut self.data, dict) {
-            (ColumnData::Bool(out), TypedDict::Bool(dv)) => {
+            (MutableColumnData::Bool(out), TypedDict::Bool(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3611,10 +3628,10 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Int(out), TypedDict::Int(dv))
-            | (ColumnData::Date(out), TypedDict::Date(dv))
-            | (ColumnData::Timestamp(out), TypedDict::Timestamp(dv))
-            | (ColumnData::Duration(out), TypedDict::Duration(dv)) => {
+            (MutableColumnData::Int(out), TypedDict::Int(dv))
+            | (MutableColumnData::Date(out), TypedDict::Date(dv))
+            | (MutableColumnData::Timestamp(out), TypedDict::Timestamp(dv))
+            | (MutableColumnData::Duration(out), TypedDict::Duration(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3623,7 +3640,7 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Float(out), TypedDict::Float(dv)) => {
+            (MutableColumnData::Float(out), TypedDict::Float(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3632,7 +3649,7 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Decimal(out), TypedDict::Decimal(dv)) => {
+            (MutableColumnData::Decimal(out), TypedDict::Decimal(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3642,14 +3659,14 @@ impl TypedColChunk {
                 }
             }
             (
-                ColumnData::Text { offsets, data },
+                MutableColumnData::Text { offsets, data },
                 TypedDict::Text {
                     offsets: doff,
                     data: ddata,
                 },
             )
             | (
-                ColumnData::Bytes { offsets, data },
+                MutableColumnData::Bytes { offsets, data },
                 TypedDict::Bytes {
                     offsets: doff,
                     data: ddata,
@@ -3674,7 +3691,11 @@ impl TypedColChunk {
         Ok(())
     }
 
-    fn append_mixed_from_temp(&mut self, levels: &[u8], temp: &ColumnData) -> Result<(), String> {
+    fn append_mixed_from_temp(
+        &mut self,
+        levels: &[u8],
+        temp: &MutableColumnData,
+    ) -> Result<(), String> {
         let mut val_idx = 0usize;
         if let Some(bm) = &mut self.validity {
             for &lvl in levels {
@@ -3682,7 +3703,7 @@ impl TypedColChunk {
             }
         }
         match (&mut self.data, temp) {
-            (ColumnData::Bool(out), ColumnData::Bool(src)) => {
+            (MutableColumnData::Bool(out), MutableColumnData::Bool(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3696,10 +3717,10 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Int(out), ColumnData::Int(src))
-            | (ColumnData::Date(out), ColumnData::Date(src))
-            | (ColumnData::Timestamp(out), ColumnData::Timestamp(src))
-            | (ColumnData::Duration(out), ColumnData::Duration(src)) => {
+            (MutableColumnData::Int(out), MutableColumnData::Int(src))
+            | (MutableColumnData::Date(out), MutableColumnData::Date(src))
+            | (MutableColumnData::Timestamp(out), MutableColumnData::Timestamp(src))
+            | (MutableColumnData::Duration(out), MutableColumnData::Duration(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3713,7 +3734,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Float(out), ColumnData::Float(src)) => {
+            (MutableColumnData::Float(out), MutableColumnData::Float(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3727,7 +3748,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Decimal(out), ColumnData::Decimal(src)) => {
+            (MutableColumnData::Decimal(out), MutableColumnData::Decimal(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3742,15 +3763,15 @@ impl TypedColChunk {
                 }
             }
             (
-                ColumnData::Text { offsets, data },
-                ColumnData::Text {
+                MutableColumnData::Text { offsets, data },
+                MutableColumnData::Text {
                     offsets: soff,
                     data: sdata,
                 },
             )
             | (
-                ColumnData::Bytes { offsets, data },
-                ColumnData::Bytes {
+                MutableColumnData::Bytes { offsets, data },
+                MutableColumnData::Bytes {
                     offsets: soff,
                     data: sdata,
                 },
@@ -4072,8 +4093,8 @@ fn decode_column_chunk_typed(
     }
     Ok(Column {
         spec: col.clone(),
-        data: chunk.data,
-        validity: chunk.validity,
+        data: chunk.data.freeze(),
+        validity: chunk.validity.map(NullBitmapBuilder::finish),
     })
 }
 
