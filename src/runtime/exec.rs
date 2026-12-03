@@ -2455,6 +2455,10 @@ impl<'a> Evaluator<'a> {
                 }),
                 _ => EvalOut::Failed("RebindFakeSecret requires fake Secret capability".to_string()),
             },
+            ExecPrimOp::SurfaceTypeCoerce => match args {
+                [value] => EvalOut::Ok(value.clone()),
+                _ => EvalOut::Failed("surface type coercion requires one argument".to_string()),
+            },
             ExecPrimOp::FormatCsv => match args {
                 [Val::Table(tv), Val::Bool(san)] => {
                     EvalOut::Ok(Val::Text(format_csv_table_with_options(tv, b',', *san)))
@@ -7719,7 +7723,7 @@ fn eval_window(mut tv: TableVal, items: &[WindowItem]) -> EvalOut {
 }
 
 fn eval_fill_gaps(
-    tv: TableVal,
+    mut tv: TableVal,
     col: &str,
     step_micros: i64,
     over: &[Ident],
@@ -7728,7 +7732,14 @@ fn eval_fill_gaps(
     let Some(t_idx) = tv.cols.iter().position(|c| c.name == col) else {
         return EvalOut::Failed(format!("fill_gaps: missing col `{col}`"));
     };
-    if step_micros <= 0 || tv.rows.is_empty() {
+    let is_date = tv.cols[t_idx].ty == ScalarTy::Date;
+    let step = if is_date {
+        step_micros / crate::formats::time::MICROS_PER_DAY
+    } else {
+        step_micros
+    };
+    tv.cols = fill_gaps_output_cols(&tv.cols, col, over, fill);
+    if step <= 0 || tv.rows.is_empty() {
         return EvalOut::Ok(Val::Table(tv));
     }
     let over_idxs: Vec<usize> = over
@@ -7766,7 +7777,6 @@ fn eval_fill_gaps(
             }
             continue;
         };
-        let is_date = matches!(grows[0].cells[t_idx], Val::Date(_));
         let mut cur = min_t;
         while cur <= max_t {
             let t_val = if is_date {
@@ -7794,13 +7804,22 @@ fn eval_fill_gaps(
                     group_meta: None,
                 });
             }
-            match cur.checked_add(step_micros) {
+            match cur.checked_add(step) {
                 Some(n) => cur = n,
                 None => break,
             }
         }
     }
 
+    for row in &mut out_rows {
+        for (cell, col) in row.cells.iter_mut().zip(&tv.cols) {
+            if matches!(col.ty, ScalarTy::Option(_))
+                && !matches!(cell, Val::OptNone | Val::OptSome(_))
+            {
+                *cell = Val::OptSome(Box::new(std::mem::replace(cell, Val::OptNone)));
+            }
+        }
+    }
     EvalOut::Ok(Val::Table(TableVal {
         cols: tv.cols,
         rows: out_rows,

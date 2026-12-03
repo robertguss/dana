@@ -460,6 +460,8 @@ pub enum Ty {
         allows: TagSet,
     },
     Secret(String),
+    /// Surface-only, unnamed capability produced by `Secret.fake`.
+    FakeSecret,
     Declassify(TagSet),
 }
 
@@ -511,6 +513,7 @@ impl Clone for Ty {
                     Self::ReadDB(s) => vals.push(Self::ReadDB(s.clone())),
                     Self::RawReadDB(s) => vals.push(Self::RawReadDB(s.clone())),
                     Self::Secret(s) => vals.push(Self::Secret(s.clone())),
+                    Self::FakeSecret => vals.push(Self::FakeSecret),
                     Self::Declassify(ts) => vals.push(Self::Declassify(ts.clone())),
                     Self::WriteFiles { root, allows } => vals.push(Self::WriteFiles {
                         root: root.clone(),
@@ -715,6 +718,7 @@ impl PartialEq for Ty {
                         return false;
                     }
                 }
+                (Self::FakeSecret, Self::FakeSecret) => {}
                 (Self::Table(x), Self::Table(y)) => {
                     if x != y {
                         return false;
@@ -1000,7 +1004,7 @@ impl Ty {
             | Self::HttpsAllow { allows, .. }
             | Self::LocalHttpAllow { allows, .. }
             | Self::LocalSocketAllow { allows, .. } => allows.clone(),
-            Self::Secret(_) => TagSet::singleton("secret"),
+            Self::Secret(_) | Self::FakeSecret => TagSet::singleton("secret"),
             Self::Fn { params, pc, ret } => TagSet::union_owned(params.iter().map(LTy::all_tags))
                 .union(&pc.union(&ret.all_tags())),
         }
@@ -1048,7 +1052,7 @@ impl LTy {
             Ty::Chart(ct) => ct.union(&self.tags),
             Ty::Report(rt) => rt.union(&self.tags),
             Ty::Profile(pt) => pt.union(&self.tags),
-            Ty::Secret(_) => TagSet::singleton("secret").union(&self.tags),
+            Ty::Secret(_) | Ty::FakeSecret => TagSet::singleton("secret").union(&self.tags),
             ty => ty.all_tags().union(&self.tags),
         }
     }

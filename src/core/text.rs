@@ -747,6 +747,7 @@ fn encode_ty_iter(init: EncodeTyTask<'_>) -> SExp {
                 Ty::Secret(name) => {
                     vals.push(SExp::List(vec![atom("secret"), SExp::Str(name.clone())]));
                 }
+                Ty::FakeSecret => vals.push(SExp::List(vec![atom("surface-fake-secret")])),
                 Ty::Declassify(allows) => {
                     vals.push(SExp::List(vec![atom("declassify"), encode_tag_set(allows)]));
                 }
