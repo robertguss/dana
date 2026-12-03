@@ -364,6 +364,8 @@ fn rewrite_pg_sql_to_sqlite(sql: &str) -> String {
         .replace(r#"COLLATE "C""#, "COLLATE BINARY")
         .replace("BTRIM(", "TRIM(")
         .replace("CHR(", "CHAR(")
+        .replace("LEAST(", "MIN(")
+        .replace("GREATEST(", "MAX(")
         .replace(
             "~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'",
             "GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
@@ -374,12 +376,21 @@ fn rewrite_pg_sql_to_sqlite(sql: &str) -> String {
     while i < sql.len() {
         if sql[i..].starts_with("SUBSTRING(")
             && let Some((args_end, rewritten)) =
-                rewrite_substring_call(&sql[i + "SUBSTRING(".len()..])
+                rewrite_pg_arguments(&sql[i + "SUBSTRING(".len()..], &[" FROM ", " FOR "])
         {
             step1.push_str("SUBSTR(");
             step1.push_str(&rewritten);
             step1.push(')');
             i += "SUBSTRING(".len() + args_end + 1;
+            continue;
+        }
+        if sql[i..].starts_with('(')
+            && let Some((args_end, rewritten)) = rewrite_pg_arguments(&sql[i + 1..], &[" ^@ "])
+        {
+            step1.push_str("(INSTR(");
+            step1.push_str(&rewritten);
+            step1.push_str(") = 1)");
+            i += args_end + 2;
             continue;
         }
         let Some(ch) = sql[i..].chars().next() else {
@@ -427,13 +438,11 @@ fn rewrite_pg_sql_to_sqlite(sql: &str) -> String {
     out
 }
 
-fn rewrite_substring_call(rest: &str) -> Option<(usize, String)> {
-    let mut depth = 0i32;
+fn rewrite_pg_arguments(rest: &str, separators: &[&str]) -> Option<(usize, String)> {
+    let mut depth = 0;
     let mut in_single = false;
     let mut in_double = false;
-    let mut from_pos = None;
-    let mut for_pos = None;
-    let mut close_pos = None;
+    let mut bounds = Vec::with_capacity(separators.len());
 
     for (idx, ch) in rest.char_indices() {
         if ch == '\'' && !in_double {
@@ -443,34 +452,32 @@ fn rewrite_substring_call(rest: &str) -> Option<(usize, String)> {
         } else if !in_single && !in_double {
             match ch {
                 '(' => depth += 1,
-                ')' => {
-                    if depth == 0 {
-                        close_pos = Some(idx);
-                        break;
+                ')' if depth == 0 => {
+                    if bounds.len() != separators.len() {
+                        return None;
                     }
-                    depth -= 1;
+                    let mut start = 0;
+                    let mut args = Vec::with_capacity(bounds.len() + 1);
+                    for (end, sep_len) in bounds {
+                        args.push(rewrite_pg_sql_to_sqlite(&rest[start..end]));
+                        start = end + sep_len;
+                    }
+                    args.push(rewrite_pg_sql_to_sqlite(&rest[start..idx]));
+                    return Some((idx, args.join(", ")));
                 }
+                ')' => depth -= 1,
                 _ if depth == 0 => {
-                    if from_pos.is_none() && rest[idx..].starts_with(" FROM ") {
-                        from_pos = Some(idx);
-                    } else if from_pos.is_some()
-                        && for_pos.is_none()
-                        && rest[idx..].starts_with(" FOR ")
+                    if let Some(sep) = separators.get(bounds.len())
+                        && rest[idx..].starts_with(sep)
                     {
-                        for_pos = Some(idx);
+                        bounds.push((idx, sep.len()));
                     }
                 }
                 _ => {}
             }
         }
     }
-
-    let (cp, fr, fo) = (close_pos?, from_pos?, for_pos?);
-    let inner = &rest[..cp];
-    let s_part = rewrite_pg_sql_to_sqlite(&inner[..fr]);
-    let start_part = rewrite_pg_sql_to_sqlite(&inner[fr + 6..fo]);
-    let len_part = rewrite_pg_sql_to_sqlite(&inner[fo + 5..]);
-    Some((cp, format!("{s_part}, {start_part}, {len_part}")))
+    None
 }
 
 fn pg_copy_unescape(raw: &[u8]) -> Result<Vec<u8>, String> {
