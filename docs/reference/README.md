@@ -1402,7 +1402,7 @@ An internal lowering/checker mismatch fails compilation loudly with `E0301` (`Co
 the table as `rows`, and runs the pipeline on it.
 
 ```sh
-dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
+dana q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
 dana q orders.csv
 dana q orders.csv "|> where(.amount > 100) |> count()"
 dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers, on: .customer_id) |> limit(3)"

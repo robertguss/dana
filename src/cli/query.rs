@@ -27,7 +27,7 @@ use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, lex};
 use crate::vm::instant::{InstantSource, ROWS, compile_instant, load_rows_for};
 
-const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
+const QUERY_USAGE: &str = "usage: dana q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryOutputFormat {

@@ -9,7 +9,7 @@ use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::ffi::{ZstdReader, zstd_compress_block, zstd_decompress_block};
 use crate::formats::parquet::lz4_block_into;
 use crate::oracle::value::Val;
-use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData, NullBitmapBuilder};
 use crate::vm::ops::VmTable;
 
 const MAGIC: &[u8; 6] = b"ARROW1";
@@ -977,7 +977,7 @@ impl Array<'_, '_> {
                         }
                         out.push(n);
                     }
-                    Some(ColumnData::Decimal(out))
+                    Some(ColumnData::Decimal(out.into()))
                 }
                 Type::Bytes { offsets, utf8 } => {
                     let mut positions = Vec::with_capacity(self.rows + 1);
@@ -1006,13 +1006,13 @@ impl Array<'_, '_> {
                     }
                     Some(if utf8 {
                         ColumnData::Text {
-                            offsets: positions,
-                            data,
+                            offsets: positions.into(),
+                            data: data.into(),
                         }
                     } else {
                         ColumnData::Bytes {
-                            offsets: positions,
-                            data,
+                            offsets: positions.into(),
+                            data: data.into(),
                         }
                     })
                 }
@@ -1020,11 +1020,11 @@ impl Array<'_, '_> {
             };
             if let Some(data) = data {
                 let validity = optional.then(|| {
-                    let mut bitmap = NullBitmap::with_capacity(self.rows);
+                    let mut bitmap = NullBitmapBuilder::with_capacity(self.rows);
                     for i in 0..self.rows {
                         bitmap.push(self.valid(i));
                     }
-                    bitmap
+                    bitmap.finish()
                 });
                 return Ok(Column {
                     spec: spec.clone(),
