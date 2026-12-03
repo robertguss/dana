@@ -10,7 +10,6 @@ pub mod sqlite;
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
-use std::path::PathBuf;
 
 use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN, DEC_SCALE};
 use crate::core::syntax::{ColSpec, Float64, Ident, ScalarTy, TableTy, TagSet};
@@ -297,12 +296,14 @@ fn parse_sqlite_uri(rest: &str) -> Result<SqliteUri, DbError> {
     } else {
         path_part
     };
-    let decoded_path = percent_decode(raw_path)?;
-    if decoded_path.is_empty() {
+    let mut path = percent_decode(raw_path)?;
+    if path.is_empty() {
         return Err(DbError::InvalidUri(
             "empty sqlite database path".to_string(),
         ));
     }
+    // The decoded Dana path can itself be a SQLite file URI. Forward its native options.
+    let file_uri = path.starts_with("file:");
     let mut read_only = false;
     let mut attachments = Vec::new();
     if let Some(q) = query_part {
@@ -333,10 +334,14 @@ fn parse_sqlite_uri(rest: &str) -> Result<SqliteUri, DbError> {
                 }
                 attachments.push((schema.to_string(), attach_path.to_string()));
             }
+            if file_uri && key != "attach" && key != "read_only" {
+                path.push(if path.contains('?') { '&' } else { '?' });
+                path.push_str(pair);
+            }
         }
     }
     Ok(SqliteUri {
-        path: decoded_path,
+        path,
         read_only,
         attachments,
     })
@@ -669,6 +674,10 @@ fn render_val_with_export_gate(val: &Val, tags: &TagSet, allow_export: &TagSet) 
 pub trait DbConnection {
     fn dialect(&self) -> SqlDialect;
 
+    fn is_usable(&self) -> bool {
+        true
+    }
+
     /// Execute a parameterized query and materialize rows matching `expected_schema`.
     ///
     /// # Errors
@@ -771,7 +780,6 @@ pub trait DbConnection {
 #[derive(Default)]
 pub struct DbRegistry {
     bindings: HashMap<String, String>,
-    readonly_sqlite_files: HashMap<String, PathBuf>,
     connections: HashMap<String, Box<dyn DbConnection>>,
     sqlite_attachments: Vec<(Option<String>, String, String)>,
 }
@@ -799,17 +807,22 @@ impl DbRegistry {
     pub fn register(&mut self, db_name: impl Into<String>, uri: impl Into<String>) {
         let name = db_name.into();
         self.connections.remove(&name);
-        self.readonly_sqlite_files.remove(&name);
         self.bindings.insert(name, uri.into());
     }
 
-    /// Bind a logical database name to an already-confined read-only SQLite file path without
-    /// URI query re-parsing.
-    pub fn register_readonly_sqlite_file(&mut self, db_name: impl Into<String>, path: PathBuf) {
+    /// Open a confined file immediately, without applying named database attachments.
+    pub(crate) fn open_confined_sqlite_file(
+        &mut self,
+        db_name: impl Into<String>,
+        path: &std::path::Path,
+    ) -> Result<(), DbError> {
         let name = db_name.into();
-        self.connections.remove(&name);
-        self.bindings.remove(&name);
-        self.readonly_sqlite_files.insert(name, path);
+        let path = path.to_str().ok_or_else(|| {
+            DbError::InvalidUri("confined SQLite file path is not valid UTF-8".to_string())
+        })?;
+        let conn = SqliteDriver::open_confined(path)?;
+        self.connections.insert(name, Box::new(conn));
+        Ok(())
     }
 
     /// Register a SQLite `ATTACH DATABASE` mapping (globally when `db_name` is `None`,
@@ -853,17 +866,29 @@ impl DbRegistry {
     /// # Errors
     /// Returns [`DbError`] if the URI is missing/invalid or the driver fails to connect.
     pub fn open(&mut self, db_name: &str) -> Result<&mut (dyn DbConnection + 'static), DbError> {
+        self.open_with_mode(db_name, false)
+    }
+
+    pub(crate) fn open_with_mode(
+        &mut self,
+        db_name: &str,
+        dry_run: bool,
+    ) -> Result<&mut (dyn DbConnection + 'static), DbError> {
+        if self
+            .connections
+            .get(db_name)
+            .is_some_and(|conn| !conn.is_usable())
+        {
+            self.connections.remove(db_name);
+        }
         if !self.connections.contains_key(db_name) {
-            let mut conn = if let Some(sqlite_path) = self.readonly_sqlite_files.get(db_name) {
-                let uri = SqliteUri {
-                    path: sqlite_path.to_string_lossy().into_owned(),
-                    read_only: true,
-                    attachments: Vec::new(),
-                };
-                Box::new(SqliteDriver::open(&uri)?)
-            } else {
-                let uri = self.resolve_uri(db_name)?;
-                open_connection(&uri)?
+            let uri = self.resolve_uri(db_name)?;
+            let mut conn: Box<dyn DbConnection> = match DbUri::parse(&uri)? {
+                DbUri::Sqlite(mut sqlite) => {
+                    sqlite.read_only |= dry_run && sqlite.path != ":memory:";
+                    Box::new(SqliteDriver::open(&sqlite)?)
+                }
+                DbUri::Postgres(postgres) => Box::new(PostgresDriver::connect(&postgres)?),
             };
             if conn.dialect() == SqlDialect::Sqlite {
                 for (filter, schema, path) in &self.sqlite_attachments {

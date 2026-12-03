@@ -179,7 +179,10 @@ fn glob_hive_union_by_name_stdin_and_sqlite_loading() -> TestResult {
 
     let open_sqlite_src = format!(
         "module OpenSqliteDemo\n\nschema Customer\n  id: Int\n  note: Text [pii]\n  spend: Int\nend\n\nfn main(files: ReadFiles, console: Console) : Unit\n  db = files.open_sqlite({:?})\n  rows = db.table(Customer, from: \"customers\") |> where(.spend >= 200) |> select(.id, .spend)\n  console.print(\"count=#{{rows.count()}}\")\nend\n",
-        db_path.display().to_string()
+        db_path
+            .file_name()
+            .ok_or("missing SQLite filename")?
+            .to_string_lossy()
     );
     let mut sm = SourceMap::new();
     let fid = sm.add_file("open_sqlite.dana".to_string(), open_sqlite_src.clone());

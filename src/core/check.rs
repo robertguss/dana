@@ -165,6 +165,7 @@ pub fn valid_ty(prog: &Program, ty: &Ty) -> bool {
             | Ty::ReadDB(_)
             | Ty::RawReadDB(_)
             | Ty::Secret(_) => {}
+            Ty::FakeSecret => return false,
             Ty::Option(inner) => {
                 if inner.is_option() {
                     return false;
@@ -312,6 +313,7 @@ pub fn is_equatable_ty(ty: &Ty) -> bool {
             | Ty::LocalHttpAllow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
+            | Ty::FakeSecret
             | Ty::Declassify(_) => return false,
         }
     }
@@ -1593,6 +1595,10 @@ pub fn is_safe_relative_path(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.split('/').any(|seg| seg == "..")
+}
+
+pub(crate) fn is_plain_sqlite_path(path: &str) -> bool {
+    is_safe_relative_path(path) && !path.trim().is_empty() && !path.contains(['\0', ':', '?'])
 }
 
 #[must_use]
@@ -4408,6 +4414,7 @@ fn check_ir_iter(
     prog: &Program,
     in_spec: bool,
     init: CheckTask<'_>,
+    surface_ctor_labels: bool,
 ) -> Result<CheckedIr, CheckError> {
     let mut tasks = vec![init];
     let mut vals: Vec<CheckedIr> = Vec::new();
@@ -5342,7 +5349,15 @@ fn check_ir_iter(
                 {
                     return err(format!("constructor '{ctor_name}' field type mismatch"));
                 }
-                let extra_arg_tags = TagSet::union_owned(arg_ltys.iter().map(LTy::effective_tags));
+                let extra_arg_tags =
+                    TagSet::union_owned(arg_ltys.iter().zip(&c_decl.fields).map(|(arg, field)| {
+                        let tags = arg.effective_tags();
+                        if surface_ctor_labels {
+                            tags.diff(&field.effective_tags())
+                        } else {
+                            tags
+                        }
+                    }));
                 vals.push(CheckedIr::LTy(LTy::new(
                     Ty::Data(type_name.clone()),
                     extra_arg_tags.union(&pc),
@@ -5586,6 +5601,7 @@ pub fn check_expr(
             expr,
             verified_nfj: false,
         },
+        false,
     )
     .map(CheckedIr::into_lty)
 }
@@ -5598,6 +5614,18 @@ pub(crate) fn check_expr_arc(
     expr: &Expr,
     verified_nfj: bool,
 ) -> Result<LTy, CheckError> {
+    check_expr_arc_with_ctor_labels(prog, env, pc, in_spec, expr, verified_nfj, false)
+}
+
+fn check_expr_arc_with_ctor_labels(
+    prog: &Program,
+    env: &ArcTyEnv,
+    pc: &TagSet,
+    in_spec: bool,
+    expr: &Expr,
+    verified_nfj: bool,
+    surface_ctor_labels: bool,
+) -> Result<LTy, CheckError> {
     check_ir_iter(
         prog,
         in_spec,
@@ -5608,6 +5636,7 @@ pub(crate) fn check_expr_arc(
             expr,
             verified_nfj,
         },
+        surface_ctor_labels,
     )
     .map(CheckedIr::into_lty)
 }
@@ -5640,6 +5669,7 @@ pub(crate) fn check_plan_arc(
             plan,
             verified_nfj,
         },
+        false,
     )
     .map(CheckedIr::into_plan_ty)
 }
@@ -6605,7 +6635,11 @@ pub fn is_capability_ty(ty: &Ty) -> bool {
     )
 }
 
-fn check_fun_decl(prog: &Program, f: &FunDecl) -> Result<(), CheckError> {
+fn check_fun_decl(
+    prog: &Program,
+    f: &FunDecl,
+    surface_ctor_labels: bool,
+) -> Result<(), CheckError> {
     let p_names: Vec<Ident> = f.params.iter().map(|(n, _)| n.clone()).collect();
     if !distinct_idents(&p_names) {
         return err(format!(
@@ -6647,7 +6681,15 @@ fn check_fun_decl(prog: &Program, f: &FunDecl) -> Result<(), CheckError> {
     }
     let body_env: TyEnv = f.params.iter().rev().cloned().collect();
     let arc_env = ArcTyEnv::from_slice(&body_env);
-    let body_lty = check_expr_arc(prog, &arc_env, &f.pc, f.kind.is_spec(), &f.body, true)?;
+    let body_lty = check_expr_arc_with_ctor_labels(
+        prog,
+        &arc_env,
+        &f.pc,
+        f.kind.is_spec(),
+        &f.body,
+        true,
+        surface_ctor_labels,
+    )?;
     if lty_subtype(&body_lty, &f.ret) {
         Ok(())
     } else {
@@ -6680,10 +6722,16 @@ fn check_policy_wf(prog: &Program) -> Result<(), CheckError> {
 /// Complete decidable static checker for Dana Core IR v0.1 programs.
 /// Note: `prog.metadata` is intentionally never inspected.
 pub fn check_program(prog: &Program) -> Result<(), CheckError> {
-    with_large_stack(|| check_program_inner(prog))
+    with_large_stack(|| check_program_inner(prog, false))
 }
 
-fn check_program_inner(prog: &Program) -> Result<(), CheckError> {
+/// Diagnose a known surface/Core constructor label discrepancy. A success here
+/// is not Core verification and must never be used to issue a certificate.
+pub(crate) fn check_surface_ctor_labels(prog: &Program) -> Result<(), CheckError> {
+    with_large_stack(|| check_program_inner(prog, true))
+}
+
+fn check_program_inner(prog: &Program, surface_ctor_labels: bool) -> Result<(), CheckError> {
     if prog.version.major != 0 || prog.version.minor != 1 {
         return err(format!(
             "unsupported Dana Core version {}.{}",
@@ -6707,7 +6755,7 @@ fn check_program_inner(prog: &Program) -> Result<(), CheckError> {
         return err("duplicate function names");
     }
     for f in &prog.funs {
-        check_fun_decl(prog, f).map_err(|e| CheckError {
+        check_fun_decl(prog, f, surface_ctor_labels).map_err(|e| CheckError {
             function: Some(f.name.clone()),
             ..e
         })?;

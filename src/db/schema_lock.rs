@@ -207,6 +207,14 @@ impl Default for SchemaLock {
 }
 
 impl SchemaLock {
+    pub(crate) fn has_sensitive_columns(&self) -> bool {
+        self.dbs.iter().any(|db| {
+            db.tables
+                .iter()
+                .any(|t| t.cols.iter().any(|c| !c.tags.is_empty()))
+        })
+    }
+
     #[must_use]
     pub fn find_db(&self, name: &str) -> Option<&LockedDb> {
         self.dbs.iter().find(|d| d.name == name)

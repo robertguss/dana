@@ -2135,6 +2135,53 @@ end
 }
 
 #[test]
+fn bound_xlsx_sheet_map_roundtrips_both_sheets() -> TestResult {
+    let tmp = TempDir::new("bound_xlsx_sheets")?;
+    let src = r##"module Workbook
+schema Item
+  id: Int
+end
+
+fn main(files: ReadFiles, out: WriteFiles("exports/"), console: Console) : Int
+  a = table
+    | id |
+    | 1  |
+  end
+  b = table
+    | id |
+    | 2  |
+  end
+  sheets = {"First": a, "Second": b}
+  try out.write_xlsx("book.xlsx", sheets: sheets)
+  (first, _) = try files.read_xlsx("exports/book.xlsx", as: Item, sheet: "First")
+  (second, _) = try files.read_xlsx("exports/book.xlsx", as: Item, sheet: "Second")
+  console.print("#{first.first!.id},#{second.first!.id}")
+  0
+end
+"##;
+    let prog = compile_source(src, None)?;
+    let cfg = RunConfig {
+        work_dir: Some(tmp.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    for run in [
+        run_exec_program_vm(&prog, &cfg, &VmConfig::default()),
+        run_exec_program(&prog, &cfg),
+    ] {
+        match run {
+            RunResult::Ok {
+                exit_code, stdout, ..
+            } => {
+                assert_eq!(exit_code, 0);
+                assert_eq!(stdout, ["1,2"]);
+            }
+            other => return Err(format!("workbook roundtrip failed: {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn https_post_json_put_json_fake_dry_run_privacy_and_loopback_tls() -> TestResult {
     // 1. Offline `Https.fake` test exercising `post_json` (`Text`) and `put_json` (`Table`)
     let fake_src = r#"

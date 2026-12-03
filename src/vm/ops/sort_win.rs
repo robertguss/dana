@@ -15,7 +15,7 @@ use crate::oracle::value::{
     Bug, TableRow, Val, render_decimal, render_public_val, unwrap_numeric_float, val_cmp, val_eq,
     val_list_cmp, val_lt, val_to_float,
 };
-use crate::runtime::ir::DedupeKeep;
+use crate::runtime::ir::{DedupeKeep, fill_gaps_output_cols};
 use crate::vm::batch::{Batch, rows_to_batches};
 use crate::vm::key::{KeyTuple, cmp_col_cells, eq_col_cells, hash_row_key};
 use crate::vm::ops::{OpErr, OpExecConfig, VmMode, VmTable};
@@ -770,11 +770,16 @@ pub fn op_fill_gaps(
         return Ok(sorted);
     }
 
-    let step = step_micros.to_i64().unwrap_or(1);
-    let tv = tbl.into_table_val();
+    let mut step = step_micros.to_i64().unwrap_or(1);
+    let mut tv = tbl.into_table_val();
     let Some(t_idx) = tv.cols.iter().position(|c| c.name == col) else {
         return Err(OpErr::Failed(format!("fill_gaps: missing col `{col}`")));
     };
+    let is_date = tv.cols[t_idx].ty == ScalarTy::Date;
+    if is_date {
+        step /= crate::formats::time::MICROS_PER_DAY;
+    }
+    tv.cols = fill_gaps_output_cols(&tv.cols, col, over, fill);
     if step <= 0 || tv.rows.is_empty() {
         return Ok(VmTable {
             batches: rows_to_batches(&tv.cols, &tv.rows, cfg.batch_size),
@@ -820,7 +825,6 @@ pub fn op_fill_gaps(
             }
             continue;
         };
-        let is_date = matches!(grows[0].cells[t_idx], Val::Date(_));
         let mut by_t: HashMap<i64, &TableRow> = HashMap::with_capacity(grows.len());
         for r in &grows {
             let tv_i = match &r.cells[t_idx] {
@@ -865,6 +869,15 @@ pub fn op_fill_gaps(
         }
     }
 
+    for row in &mut out_rows {
+        for (cell, col) in row.cells.iter_mut().zip(&tv.cols) {
+            if matches!(col.ty, ScalarTy::Option(_))
+                && !matches!(cell, Val::OptNone | Val::OptSome(_))
+            {
+                *cell = Val::OptSome(Box::new(std::mem::replace(cell, Val::OptNone)));
+            }
+        }
+    }
     Ok(VmTable {
         batches: rows_to_batches(&tv.cols, &out_rows, cfg.batch_size),
         cols: tv.cols,

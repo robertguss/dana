@@ -61,7 +61,7 @@ make test-kernel           # run DanaBook kernel e2e suite
 make test-wave0            # run Wave 0 security/privacy/pushdown hardening suite
 make test-wave1            # run Wave 1 UX/REPL/instant-mode/MCP/reports/kernel/CLI suites
 make test-wave2            # run Wave 2 twin/attest/trace/LSP/lineage/schema-clauses suites
-make test-wave3            # run Wave 3 S3-SigV4/quarantine/spill/regex/stats/DP suites
+make test-wave3            # run Wave 3 quarantine/replay and regex/JSON suites
 make test-wave4            # run Wave 4 checker/verifier agreement, columnar instant mode, first-touch CLI & twin suites
 make test-diff             # run Lean/oracle/VM/SQL-pushdown differential verification suites (6,000+ cases)
 make fuzz-parsers          # run 13-parser zero-crate fuzzer (--release)

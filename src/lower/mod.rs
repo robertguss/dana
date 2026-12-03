@@ -51,11 +51,19 @@ pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnost
         Ok(core_prog) => match check_program(&core_prog) {
             Ok(()) => (Some(core_prog), None),
             Err(err) => {
-                match tagged_payload_branch_reason(&err, &checked.tagged_payload_branch_fns)
-                    .or_else(|| tagged_ctor_reason(&err, &checked.tagged_ctor_fns))
+                if let Some(reason) =
+                    tagged_payload_branch_reason(&err, &checked.tagged_payload_branch_fns)
                 {
-                    Some(reason) => (None, Some(reason)),
-                    None => return Err(core_defect(&err, &checked.spans)),
+                    (None, Some(reason))
+                } else if let Some(reason) = tagged_ctor_reason(&err, &checked.tagged_ctor_fns) {
+                    // The whole program must pass with only the constructor rule
+                    // changed. Do not classify an unrelated failure by function name.
+                    if let Err(other) = crate::core::check::check_surface_ctor_labels(&core_prog) {
+                        return Err(core_defect(&other, &checked.spans));
+                    }
+                    (None, Some(reason))
+                } else {
+                    return Err(core_defect(&err, &checked.spans));
                 }
             }
         },
