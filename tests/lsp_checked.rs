@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
-#![expect(
+#![allow(
     clippy::expect_used,
+    reason = "older Clippy versions do not apply allow-expect-in-tests to test helpers"
+)]
+#![expect(
     clippy::panic,
     reason = "test assertions fail with the returned protocol values"
 )]
