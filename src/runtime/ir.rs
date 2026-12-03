@@ -108,6 +108,10 @@ pub enum ExecPrimOp {
     TableBuildDynamic(TableTy),
     /// Coerce a table literal/value into a target `TableTy` (promoting `T` -> `Option(T)` and tags).
     TableCoerce(TableTy),
+    /// Rebind a spec-only `Secret.fake(...)` capability handle to the expected named `Secret` type.
+    RebindFakeSecret(Ident),
+    /// A checked type widening with no runtime representation change.
+    SurfaceTypeCoerce,
     /// Access named field on `Val::Ctor`, `Val::LinearModel`, `Val::StatTest`, or `TableRow` map/tuple.
     RecordField {
         type_name: Ident,
@@ -2252,11 +2256,43 @@ impl ExecProgram {
     }
 }
 
+pub(crate) const TY_UNRESOLVED_EMPTY: &str = "__Empty$";
+
+pub(crate) fn fill_gaps_output_cols(
+    cols: &[ColSpec],
+    time_col: &str,
+    over: &[Ident],
+    fill: &[(Ident, Literal)],
+) -> Vec<ColSpec> {
+    cols.iter()
+        .cloned()
+        .map(|mut c| {
+            c.agg_kind = AggKind::Raw;
+            c.bucketed = false;
+            if c.name != time_col
+                && !over.contains(&c.name)
+                && !fill.iter().any(|(k, _)| *k == c.name)
+            {
+                c.ty = crate::core::check::ensure_option_scalar(&c.ty);
+            }
+            c
+        })
+        .collect()
+}
+
 fn ty_uses_phase7_local_cap(ty: &Ty) -> bool {
+    ty_contains(ty, |t| {
+        matches!(t, Ty::LocalHttpAllow { .. } | Ty::LocalSocketAllow { .. })
+    })
+}
+
+fn ty_contains(ty: &Ty, matches_ty: impl Fn(&Ty) -> bool) -> bool {
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
+        if matches_ty(cur) {
+            return true;
+        }
         match cur {
-            Ty::LocalHttpAllow { .. } | Ty::LocalSocketAllow { .. } => return true,
             Ty::Option(inner) => stack.push(inner),
             Ty::Result { ok_ty, err_ty } => {
                 stack.push(ok_ty);
@@ -2317,9 +2353,6 @@ enum BuildPlanOp<'a> {
     Summarize(&'a [ExecAggItem], &'a Option<Ident>),
     SuppressSmallGroups(&'a BigInt, &'a Option<Ident>, SuppressMode),
     SuppressSmallCells(&'a [Ident], &'a BigInt, &'a Option<Ident>),
-    Window(&'a [WindowItem]),
-    FillGaps(&'a Ident, &'a BigInt, &'a [Ident], &'a [(Ident, Literal)]),
-    PivotWider(&'a Ident, &'a Ident, &'a [Ident], &'a Literal),
     Crosstab(&'a Ident, &'a Ident, &'a Ident, &'a Literal),
     Redact(&'a Ident, &'a str),
     Pseudonymize(&'a Ident),
@@ -2368,6 +2401,8 @@ fn extension_name(op: &dyn std::fmt::Debug) -> String {
 fn prim_outside_core(op: &ExecPrimOp) -> String {
     match op {
         ExecPrimOp::ValToText => "string interpolation of a non-`Text` value".to_string(),
+        ExecPrimOp::RebindFakeSecret(_) => "spec `Secret.fake` variable coercion".to_string(),
+        ExecPrimOp::SurfaceTypeCoerce => "a surface-only type coercion".to_string(),
         _ => extension_name(op),
     }
 }
@@ -2580,40 +2615,11 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                     )));
                     tasks.push(ConvTask::Plan(input));
                 }
-                ExecPlan::Window { input, items } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::Window(items)));
-                    tasks.push(ConvTask::Plan(input));
-                }
-                ExecPlan::FillGaps {
-                    input,
-                    col,
-                    step_micros,
-                    over,
-                    fill,
-                } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::FillGaps(
-                        col,
-                        step_micros,
-                        over,
-                        fill,
-                    )));
-                    tasks.push(ConvTask::Plan(input));
-                }
-                ExecPlan::PivotWider {
-                    input,
-                    names_from,
-                    values_from,
-                    static_cols,
-                    fill,
-                } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::PivotWider(
-                        names_from,
-                        values_from,
-                        static_cols,
-                        fill,
-                    )));
-                    tasks.push(ConvTask::Plan(input));
-                }
+                // The executable operators and Core v0.1 differ in ordering, gap
+                // insertion, or sensitivity propagation. Do not attest equivalence.
+                ExecPlan::Window { .. } => return Err("`window`".to_string()),
+                ExecPlan::FillGaps { .. } => return Err("`fill_gaps`".to_string()),
+                ExecPlan::PivotWider { .. } => return Err("`pivot_wider`".to_string()),
                 ExecPlan::PivotLonger { .. } => return Err("`pivot_longer`".to_string()),
                 ExecPlan::Shuffle { .. } => return Err("`shuffle`".to_string()),
                 ExecPlan::SuppressSmallCells {
@@ -2838,33 +2844,6 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                         distinct_by: distinct_by.clone(),
                     });
                 }
-                BuildPlanOp::Window(items) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::Window {
-                        input,
-                        items: items.to_vec(),
-                    });
-                }
-                BuildPlanOp::FillGaps(col, step_micros, over, fill) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::FillGaps {
-                        input,
-                        col: col.clone(),
-                        step_micros: step_micros.clone(),
-                        over: over.to_vec(),
-                        fill: fill.to_vec(),
-                    });
-                }
-                BuildPlanOp::PivotWider(names_from, values_from, static_cols, fill) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::PivotWider {
-                        input,
-                        names_from: names_from.clone(),
-                        values_from: values_from.clone(),
-                        static_cols: static_cols.to_vec(),
-                        fill: fill.clone(),
-                    });
-                }
                 BuildPlanOp::Crosstab(rows_col, cols_col, values_col, fill) => {
                     let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Crosstab {
@@ -2907,6 +2886,15 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                     bound,
                     body,
                 } => {
+                    if ty_contains(&lty.ty, |t| matches!(t, Ty::FakeSecret)) {
+                        return Err("an unnamed `Secret.fake` capability".to_string());
+                    }
+                    if ty_contains(
+                        &lty.ty,
+                        |t| matches!(t, Ty::Data(n) if n == TY_UNRESOLVED_EMPTY),
+                    ) {
+                        return Err("a polymorphic empty binding".to_string());
+                    }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::LetE(name, lty)));
                     tasks.push(ConvTask::Expr(body));
                     tasks.push(ConvTask::Expr(bound));
@@ -3207,9 +3195,9 @@ fn is_const_row_expr(re: &ExecRowExpr) -> bool {
 }
 
 /// Returns `true` when a derived row expression is provably coarsened (via `.round_to(...)`,
-/// an already `bucketed` source column, or `.clamp`/optional/`if`/`??` wrappers around them).
+/// or `.clamp`/optional/`if`/`??` wrappers around them).
 #[must_use]
-pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, cols: &[ColSpec]) -> bool {
+pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, _cols: &[ColSpec]) -> bool {
     match re {
         ExecRowExpr::Prim {
             op: ExecPrimOp::RoundToFloat | ExecPrimOp::RoundToFloatEven,
@@ -3224,24 +3212,20 @@ pub fn is_exec_row_expr_coarsened(re: &ExecRowExpr, cols: &[ColSpec]) -> bool {
             args,
         } => args
             .first()
-            .is_some_and(|a| is_exec_row_expr_coarsened(a, cols)),
-        ExecRowExpr::Col(name) => cols
-            .iter()
-            .find(|c| c.name == *name)
-            .is_some_and(|c| c.bucketed),
+            .is_some_and(|a| is_exec_row_expr_coarsened(a, _cols)),
         ExecRowExpr::Coalesce {
             opt_expr,
             default_expr,
         } => {
-            is_exec_row_expr_coarsened(opt_expr, cols)
-                && (is_exec_row_expr_coarsened(default_expr, cols)
+            is_exec_row_expr_coarsened(opt_expr, _cols)
+                && (is_exec_row_expr_coarsened(default_expr, _cols)
                     || is_const_row_expr(default_expr))
         }
         ExecRowExpr::IfE {
             then_br, else_br, ..
         } => {
-            let tc = is_exec_row_expr_coarsened(then_br, cols);
-            let ec = is_exec_row_expr_coarsened(else_br, cols);
+            let tc = is_exec_row_expr_coarsened(then_br, _cols);
+            let ec = is_exec_row_expr_coarsened(else_br, _cols);
             (tc && ec) || (tc && is_const_row_expr(else_br)) || (ec && is_const_row_expr(then_br))
         }
         _ => false,

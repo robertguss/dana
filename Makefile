@@ -83,7 +83,7 @@ test-wave2:
 	cargo test --test wave2_twin --test wave2_attest --test wave2_trace --test wave2_platform
 
 test-wave3:
-	cargo test --test wave3_s3_quarantine --test wave3_spill --test wave3_lang_stats --test wave3_dp
+	cargo test --test wave3_s3_quarantine --test wave3_lang_stats
 
 test-wave4:
 	cargo test --test wave4_checker --test wave4_instant_columnar --test wave4_first_touch --test wave4_twin

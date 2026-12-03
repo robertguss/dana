@@ -178,7 +178,16 @@ branch. Every other Core rejection is still the internal error `E0301`: a type o
 rejection, a tagged column at a table sink, and a flow rejection in a function with no record.
 A scalar sink cannot be told apart this way, because the label of a scalar value includes the
 `pc`: in a function with a record, a Core rejection at `Console.print` or `WriteFile` is
-downgraded whether or not the branch caused it. A program that passes the Core
+downgraded whether or not the branch caused it. Separately, for a function
+that constructs a value with tagged fields, the compiler can diagnose a known
+disagreement about the constructor's outer label. It does so only if checking
+the entire program with the surface constructor-label rule succeeds. That
+diagnostic never certifies the program.
+
+Executable `fill_gaps`, `pivot_wider`, and `window` remain surface-checked
+because their executable and Core v0.1 rules are not equivalent. The compiler
+also reports surface-only type coercions explicitly rather than passing them to
+the Core checker as if it supported them. A program that passes the Core
 verifier stays `core-v0.1-lean-verified`. The Core verifier stops at its first rejection, so a
 downgraded program gets no Core checking past that point; the surface checker is its guard, as
 it is for every program outside Core IR v0.1.
