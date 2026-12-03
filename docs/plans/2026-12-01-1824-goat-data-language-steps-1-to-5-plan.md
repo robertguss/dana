@@ -204,8 +204,9 @@ Extends Dana's static tag & schema engine so fan-out double counting, unit/curre
 Every step runs the full verification stack before advancing:
 
 ```sh
-# 1. Grammar (0 Bison shift/reduce & reduce/reduce conflicts under gcc and clang)
-make grammar
+# 1. Grammar (0 Bison shift/reduce & reduce/reduce conflicts under GCC and Clang)
+make grammar CC=gcc
+make clean
 make grammar CC=clang
 
 # 2. Lean 4 Formal Core (zero `sorry`, zero custom axioms, `danacore` CLI smoke)
@@ -216,6 +217,7 @@ make oracle
 
 # 4. Differential Equivalence (Lean danacore == Rust Oracle == Vectorized VM == SQLite/Postgres Pushdown)
 make test-diff
+# Starting in Step 2, once the test target exists:
 cargo test --test differential_surface_e2e
 
 # 5. Parser Fuzzing, Adversarial Privacy Red-Team Soak & Learnability Harness
