@@ -24,7 +24,7 @@ pub mod twin;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Cursor, IsTerminal};
+use std::io::{self, BufWriter, Cursor, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::attest::{
@@ -94,7 +94,7 @@ COMMANDS:
       Start a safe read-only, privacy-redacted interactive REPL (or run a one-liner via `--eval`).
   peek <SOURCE> [--policy FILE] [--show-sensitive TAGS] [--sheet NAME] [--hive|--no-hive] [--union-by-name] [--eject-out FILE.dana]
       Launch the zero-boilerplate interactive TUI data explorer with auto-PII masking and `e` Eject Button.
-  q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]
+  q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]
       Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
   diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
@@ -1580,12 +1580,29 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     inputs: collected.inputs.clone(),
                     created_at_unix: unix_timestamp_now(),
                 };
-                if let Err(e) = attest_artifact_file_with_privacy(
+                let result = attest_artifact_file_with_privacy(
                     &artifact,
                     payload,
                     &keypair,
                     entry.is_private,
-                ) {
+                )
+                .and_then(|receipt| {
+                    let mut magic = [0; 6];
+                    if File::open(&artifact)
+                        .and_then(|mut file| file.read_exact(&mut magic))
+                        .is_ok()
+                        && &magic == b"ARROW1"
+                    {
+                        crate::runtime::exec::write_arrow_signature(
+                            &artifact,
+                            &receipt,
+                            entry.is_private,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
                     eprintln!(
                         "{cmd_name} --attest: failed to attest `{}`: {e}",
                         artifact.display()

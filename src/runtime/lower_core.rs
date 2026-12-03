@@ -119,6 +119,10 @@ fn lower_ty(ty: &Ty) -> Ty {
             target: target.clone(),
             allows: clean_fake_allows(allows),
         },
+        Ty::S3Allow { target, allows } => Ty::S3Allow {
+            target: target.clone(),
+            allows: clean_fake_allows(allows),
+        },
         Ty::Fn { params, pc, ret } => Ty::Fn {
             params: params.iter().map(lower_lty).collect(),
             pc: pc.clone(),
@@ -529,6 +533,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             let tg = match inner {
                 HostOp::WriteReportHtml => WritePrivateTarget::WriteReportHtml,
                 HostOp::WriteParquet => WritePrivateTarget::WriteParquet,
+                HostOp::WriteArrow => WritePrivateTarget::WriteArrow,
                 HostOp::WriteXlsx => WritePrivateTarget::WriteXlsx,
                 _ => WritePrivateTarget::WriteFile,
             };
@@ -586,6 +591,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             require_verified: *require_verified,
         }),
         ExecHostOp::ReadParquetVerified(s) => ext(ExtHostOp::ReadParquetVerified(s.clone())),
+        ExecHostOp::ReadArrow { table, .. } => HostOp::ReadArrow(table.clone()),
         ExecHostOp::ReadXlsx { schema, sheet } => ext(ExtHostOp::ReadXlsx {
             schema: schema.clone(),
             sheet: sheet.clone(),
@@ -645,6 +651,14 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
         ExecHostOp::LocalHttpPostJson => ext(ExtHostOp::LocalHttpPostJson),
         ExecHostOp::LocalHttpPutJson => ext(ExtHostOp::LocalHttpPutJson),
         ExecHostOp::LocalHttpDeleteJson => ext(ExtHostOp::LocalHttpDeleteJson),
+        ExecHostOp::FakeS3 { target, allows } => ext(ExtHostOp::FakeS3 {
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
+        ExecHostOp::S3List => ext(ExtHostOp::S3List),
+        ExecHostOp::S3ReadParquet { table, .. } => {
+            ext(ExtHostOp::S3ReadParquet(lower_table_ty(table)))
+        }
         ExecHostOp::LocalSocketGetJson => ext(ExtHostOp::LocalSocketGetJson),
         ExecHostOp::LocalSocketPostJson => ext(ExtHostOp::LocalSocketPostJson),
         ExecHostOp::LocalSocketPutJson => ext(ExtHostOp::LocalSocketPutJson),
@@ -4879,6 +4893,9 @@ fn exec_program_to_core_inner(exec: &ExecProgram) -> Result<Program, String> {
             push_custom(ts);
         }
         for (_, ts) in &p.allow_local_http {
+            push_custom(ts);
+        }
+        for (_, ts) in p.allow_s3_list.iter().chain(&p.allow_s3_read) {
             push_custom(ts);
         }
         for (_, ts) in &p.allow_local_socket {

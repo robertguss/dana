@@ -2,6 +2,7 @@
 //! streaming CSV/TSV & JSON/JSONL quarantine codecs, PKZIP, OOXML Excel (`.xlsx`), Apache Parquet,
 //! schema inference, and synthetic data generation.
 
+pub mod arrow_ipc;
 pub mod compress;
 pub mod constraint;
 pub mod crypto;

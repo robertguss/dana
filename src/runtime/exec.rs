@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasherDefault;
-use std::io::{self, BufWriter, Cursor, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +20,10 @@ use crate::core::check::{check_cap_against_policy, is_safe_relative_path, join_c
 use crate::core::syntax::*;
 use crate::db::schema_lock::{SchemaLockFile, to_snake_case};
 use crate::db::{DbError, DbRegistry, DbUri, SqlDialect, SqlParam, quote_sql_ident};
+use crate::formats::arrow_ipc::{
+    ArrowCompression, ArrowFraming, read_arrow_bytes, read_arrow_file, read_arrow_stream,
+    write_arrow, write_arrow_bytes,
+};
 use crate::formats::compress::{
     AutoDecodeReader, AutoEncodeWriter, CompressionKind, detect_compression_path,
     open_auto_decoded_file, strip_compression_ext,
@@ -40,7 +44,7 @@ use crate::formats::json::{
     write_jsonl_vm_table,
 };
 use crate::formats::parquet::{
-    ParquetCompression, read_parquet_bytes_to_vm_table, read_parquet_bytes_with_schema,
+    ParquetCompression, ParquetInput, read_parquet_source_to_vm, read_parquet_source_with_schema,
     write_parquet_bytes, write_parquet_vm_table_bytes,
 };
 use crate::formats::time::{
@@ -216,6 +220,7 @@ struct ExecWorld {
     world: World,
     fake_args: Vec<Vec<String>>,
     fake_console_tables: Vec<Vec<TableVal>>,
+    fake_s3: Vec<Vec<(String, Vec<u8>)>>,
     fake_binary_files: HashMap<usize, Vec<(String, Vec<u8>)>>,
     fake_written_files: HashMap<usize, Vec<FakeWrittenFileEntry>>,
     fake_write_tables: Vec<FakeWriteTableState>,
@@ -266,6 +271,7 @@ impl ExecWorld {
             memory_limit: cfg.memory_limit,
             fake_args: Vec::new(),
             fake_console_tables: Vec::new(),
+            fake_s3: Vec::new(),
             fake_binary_files: HashMap::new(),
             fake_written_files: HashMap::new(),
             fake_write_tables: Vec::new(),
@@ -599,6 +605,11 @@ fn real_cap_for_ty(ty: &Ty) -> Val {
             allows: allows.clone(),
         },
         Ty::LocalSocketAllow { target, allows } => Val::CapLocalSocketAllow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        },
+        Ty::S3Allow { target, allows } => Val::CapS3Allow {
             handle: CapHandle::Real,
             target: target.clone(),
             allows: allows.clone(),
@@ -2934,6 +2945,46 @@ impl<'a> Evaluator<'a> {
                     None => EvalOut::Ok(Val::OptNone),
                 }
             }
+            ExecHostOp::FakeS3 { target, allows } => {
+                let scope = match crate::net::s3::Scope::parse(target) {
+                    Ok(scope) => scope,
+                    Err(error) => return EvalOut::Failed(error.message),
+                };
+                let mut objects = Vec::new();
+                match args {
+                    [Val::Unit] => {}
+                    [Val::Map(entries)] => {
+                        for (key, value) in entries {
+                            let (Val::Text(path), Val::Text(hex)) = (key, value) else {
+                                return EvalOut::Failed("S3.fake requires Map(Text, Text)".into());
+                            };
+                            let key = match scope.key(path) {
+                                Ok(key) if !key.is_empty() => key,
+                                _ => return EvalOut::Failed("invalid S3.fake object key".into()),
+                            };
+                            if objects.iter().any(|(existing, _)| existing == &key) {
+                                return EvalOut::Failed("duplicate S3.fake object key".into());
+                            }
+                            let Some(bytes) = decode_s3_fixture(hex) else {
+                                return EvalOut::Failed(
+                                    "S3.fake object data must be hexadecimal pairs".into(),
+                                );
+                            };
+                            objects.push((key, bytes));
+                        }
+                        objects.sort_by(|a, b| a.0.cmp(&b.0));
+                    }
+                    _ => return EvalOut::Failed("S3.fake requires Map(Text, Text)".into()),
+                }
+                let id = self.ew.fake_s3.len();
+                self.ew.fake_s3.push(objects);
+                EvalOut::Ok(Val::CapS3Allow {
+                    handle: CapHandle::Fake(id),
+                    target: target.clone(),
+                    allows: allows.clone(),
+                })
+            }
+            ExecHostOp::S3List | ExecHostOp::S3ReadParquet { .. } => self.eval_s3(op, args),
             ExecHostOp::FakeFilesInMemory => match args {
                 [Val::Map(pairs)] => {
                     let mut text_files = Vec::new();
@@ -3792,6 +3843,12 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => EvalOut::Failed("read_csv expects (ReadFiles, path)".to_string()),
             },
+            ExecHostOp::ReadArrow { schema, table } => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    self.eval_read_arrow(table, Some(schema), *handle, path)
+                }
+                _ => EvalOut::Failed("read_arrow expects (ReadFiles, path)".to_string()),
+            },
             ExecHostOp::ReadParquetVerified(schema_name) => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
                     if *handle == CapHandle::Real {
@@ -4282,6 +4339,7 @@ impl<'a> Evaluator<'a> {
                 HostOp::WriteFile
                 | HostOp::WriteReportHtml
                 | HostOp::WriteParquet
+                | HostOp::WriteArrow
                 | HostOp::WriteXlsx,
                 [cap, path, payload],
             ) => self.eval_core_write_host(op.clone(), cap, path, payload, false),
@@ -4304,6 +4362,9 @@ impl<'a> Evaluator<'a> {
                     handle: CapHandle::Fake(idx),
                     name: name.clone(),
                 })
+            }
+            (HostOp::ReadArrow(schema), [Val::CapReadFiles(handle), Val::Text(path)]) => {
+                self.eval_read_arrow(schema, None, *handle, path)
             }
             (HostOp::ReadParquet(schema_tt), [Val::CapReadFiles(handle), Val::Text(path)]) => {
                 self.eval_read_parquet(schema_tt, *handle, path)
@@ -5095,6 +5156,18 @@ impl<'a> Evaluator<'a> {
                     Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
                 }
             }
+            (HostOp::WriteArrow, Val::Table(_) | Val::Columnar(_)) => {
+                let table;
+                let vm = match payload {
+                    Val::Columnar(vm) => vm.as_ref(),
+                    Val::Table(tv) => {
+                        table = VmTable::from_table_val(tv, crate::vm::batch::BATCH_SIZE);
+                        &table
+                    }
+                    _ => return EvalOut::Failed("write_arrow expects a Table".to_string()),
+                };
+                self.write_arrow_output(*handle, &full_rel, vm, is_private)
+            }
             (HostOp::WriteXlsx, payload) => {
                 let sheets: Vec<(String, TableVal)> = match payload {
                     Val::Table(tv) => vec![("Sheet1".to_string(), tv.clone())],
@@ -5402,32 +5475,258 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_read_parquet(&mut self, schema_tt: &TableTy, handle: CapHandle, path: &str) -> EvalOut {
-        let bytes = match self.read_file_bytes(handle, path) {
-            Ok(b) => b,
+    fn open_binary_input(&self, path: &str) -> Result<File, String> {
+        if !self.ew.live_io {
+            return Err(format!("file I/O disabled in spec mode: {path}"));
+        }
+        let resolved = self
+            .ew
+            .work_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."))
+            .join(path);
+        let mut file = File::open(&resolved).map_err(|e| format!("{path}: {e}"))?;
+        if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+            let digest = hash_attested_input(&mut file).map_err(|e| format!("{path}: {e}"))?;
+            file.rewind().map_err(|e| format!("{path}: {e}"))?;
+            record_thread_input_digest(path, digest);
+        }
+        Ok(file)
+    }
+
+    fn eval_read_arrow(
+        &mut self,
+        schema: &TableTy,
+        schema_name: Option<&str>,
+        handle: CapHandle,
+        path: &str,
+    ) -> EvalOut {
+        let result = if handle == CapHandle::Real {
+            self.open_binary_input(path).and_then(|file| {
+                let mut reader = BufReader::new(file);
+                if reader
+                    .fill_buf()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(b"ARROW1")
+                {
+                    read_arrow_file(&mut reader, Some(schema))
+                } else {
+                    read_arrow_stream(&mut reader, Some(schema))
+                }
+            })
+        } else {
+            self.read_file_bytes(handle, path)
+                .and_then(|bytes| read_arrow_bytes(&bytes, Some(schema)))
+        };
+        let table = match result {
+            Ok(table) => table,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
-        let constraints: Vec<Option<ExecRowExpr>> = self
-            .prog
-            .schemas
-            .iter()
-            .find(|cs| cs.decl.schema == *schema_tt)
-            .or_else(|| {
-                self.prog.schemas.iter().find(|cs| {
-                    cs.decl.schema.cols.len() == schema_tt.cols.len()
-                        && cs
-                            .decl
-                            .schema
-                            .cols
-                            .iter()
-                            .zip(&schema_tt.cols)
-                            .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+        if let Some(schema_name) = schema_name
+            && let Some(decl) = self.prog.find_schema(schema_name)
+            && decl.constraints.iter().any(Option::is_some)
+        {
+            let constraints = decl.constraints.clone();
+            let cols = build_constraint_self_cols(schema);
+            let env = RTEnv::new();
+            let mut global_row = 0;
+            for batch in &table.batches {
+                for row in 0..batch.len {
+                    global_row += 1;
+                    for (ci, col) in batch.cols.iter().enumerate() {
+                        if constraints[ci].is_some()
+                            && let Some(val) = unwrap_opt_cell(&col.get_val(row))
+                            && !self.eval_schema_constraint(&cols, &constraints, ci, val, &env)
+                        {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "Arrow row {global_row} column `{}` failed schema `where` constraint",
+                                col.spec.name
+                            )))));
+                        }
+                    }
+                }
+            }
+        }
+        let val = if self.vm_cfg.is_some() {
+            Val::Columnar(Arc::new(table))
+        } else {
+            Val::Table(table.into_table_val())
+        };
+        EvalOut::Ok(Val::ResOk(Box::new(val)))
+    }
+
+    fn write_arrow_output(
+        &mut self,
+        handle: CapHandle,
+        path: &str,
+        table: &VmTable,
+        private: bool,
+    ) -> EvalOut {
+        if handle == CapHandle::Real && self.ew.dry_run {
+            self.ew
+                .world
+                .stdout
+                .push(format!("[DRY-RUN] would write Arrow IPC \"{path}\""));
+            return EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)));
+        }
+        if handle == CapHandle::Real && self.ew.live_io {
+            let result =
+                write_file_maybe_private(self.ew.work_dir.as_deref(), path, private, |file| {
+                    let mut writer = BufWriter::new(file);
+                    write_arrow(
+                        &mut writer,
+                        table,
+                        ArrowFraming::File,
+                        ArrowCompression::Uncompressed,
+                    )
+                    .map_err(io::Error::other)?;
+                    writer.flush()
+                });
+            return match result {
+                Ok(()) => EvalOut::Ok(Val::ResOk(Box::new(Val::Unit))),
+                Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string())))),
+            };
+        }
+        match write_arrow_bytes(table, ArrowFraming::File, ArrowCompression::Uncompressed) {
+            Ok(bytes) => self.write_confined_bytes(handle, path, bytes, private),
+            Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+        }
+    }
+
+    fn eval_s3(&mut self, op: &ExecHostOp, args: &[Val]) -> EvalOut {
+        let [
+            Val::CapS3Allow {
+                handle,
+                target,
+                allows,
+            },
+            Val::Text(path),
+        ] = args
+        else {
+            return EvalOut::Failed("invalid S3 arguments".into());
+        };
+        let error = |message: String| EvalOut::Ok(Val::ResErr(Box::new(Val::Text(message))));
+        let list = |keys: Vec<String>| {
+            EvalOut::Ok(Val::ResOk(Box::new(Val::List(
+                keys.into_iter().map(Val::Text).collect(),
+            ))))
+        };
+        let scope = match crate::net::s3::Scope::parse(target) {
+            Ok(scope) => scope,
+            Err(e) => return error(e.message),
+        };
+        let key = match scope.key(path) {
+            Ok(key) => key,
+            Err(e) => return error(e.message),
+        };
+        let schema = match op {
+            ExecHostOp::S3List => None,
+            ExecHostOp::S3ReadParquet { schema, table } => Some((schema.as_str(), table)),
+            _ => return EvalOut::Failed("invalid S3 operation".into()),
+        };
+        if let CapHandle::Fake(id) = handle {
+            let Some(objects) = self.ew.fake_s3.get(*id) else {
+                return EvalOut::Failed("invalid S3.fake handle".into());
+            };
+            return if let Some((name, table)) = schema {
+                let Some((_, bytes)) = objects.iter().find(|(name, _)| name == &key) else {
+                    return error("S3.fake object not found".into());
+                };
+                self.eval_read_parquet_from(table, Some(name), Cursor::new(bytes.clone()), true)
+            } else {
+                list(
+                    objects
+                        .iter()
+                        .filter(|(name, _)| name.starts_with(&key))
+                        .map(|(name, _)| scope.uri(name))
+                        .collect(),
+                )
+            };
+        }
+        let operation = if schema.is_some() {
+            crate::core::check::S3Operation::ReadParquet
+        } else {
+            crate::core::check::S3Operation::List
+        };
+        if !crate::core::check::s3_policy_allows(
+            self.prog.policy.as_ref(),
+            target,
+            allows,
+            operation,
+        ) {
+            return EvalOut::Stopped(Bug {
+                kind: BugKind::ExportGateDenied,
+                message: "S3 operation exceeds dana.policy".into(),
+            });
+        }
+        if let Some(bug) = self.check_export_gate(*handle, allows, "S3Allow") {
+            return EvalOut::Stopped(bug);
+        }
+        if self.ew.dry_run || !self.ew.live_io {
+            return error("live S3 I/O disabled in dry-run or spec mode".into());
+        }
+        let client = match crate::net::s3::Client::from_env() {
+            Ok(client) => client,
+            Err(e) => return error(e.message),
+        };
+        match schema {
+            Some((name, table)) => match client.open(scope, path) {
+                Ok(reader) => self.eval_read_parquet_from(table, Some(name), reader, true),
+                Err(e) => error(e.message),
+            },
+            None => client
+                .list(scope, path)
+                .map_or_else(|e| error(e.message), list),
+        }
+    }
+
+    fn eval_read_parquet(&mut self, schema_tt: &TableTy, handle: CapHandle, path: &str) -> EvalOut {
+        if handle != CapHandle::Real {
+            return match self.read_file_bytes(handle, path) {
+                Ok(bytes) => {
+                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                }
+                Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+            };
+        }
+        match self.open_binary_input(path) {
+            Ok(reader) => self.eval_read_parquet_from(schema_tt, None, reader, false),
+            Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+        }
+    }
+
+    fn eval_read_parquet_from(
+        &mut self,
+        schema_tt: &TableTy,
+        schema_name: Option<&str>,
+        reader: impl Read + Seek,
+        tail_only: bool,
+    ) -> EvalOut {
+        let mut reader = ParquetInput { reader, tail_only };
+        let schema = if let Some(name) = schema_name {
+            self.prog.find_schema(name)
+        } else {
+            self.prog
+                .schemas
+                .iter()
+                .find(|cs| cs.decl.schema == *schema_tt)
+                .or_else(|| {
+                    self.prog.schemas.iter().find(|cs| {
+                        cs.decl.schema.cols.len() == schema_tt.cols.len()
+                            && cs
+                                .decl
+                                .schema
+                                .cols
+                                .iter()
+                                .zip(&schema_tt.cols)
+                                .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                    })
                 })
-            })
-            .map_or_else(
-                || vec![None; schema_tt.cols.len()],
-                |cs| cs.constraints.clone(),
-            );
+        };
+        let constraints = schema.map_or_else(
+            || vec![None; schema_tt.cols.len()],
+            |cs| cs.constraints.clone(),
+        );
         let self_cols = build_constraint_self_cols(schema_tt);
         let empty_env = RTEnv::new();
         if let Some(vm_cfg) = self.vm_cfg {
@@ -5440,20 +5739,21 @@ impl<'a> Evaluator<'a> {
                     })
                 })
                 .collect();
-            return match read_parquet_bytes_to_vm_table(
-                &bytes,
+            return match read_parquet_source_to_vm(
+                &mut reader,
                 schema_tt,
                 vm_cfg.batch_size,
                 &fast_constraints,
                 |ci, val| {
                     self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
                 },
+                &[],
             ) {
                 Ok(vm_tbl) => EvalOut::Ok(Val::ResOk(Box::new(Val::Columnar(Arc::new(vm_tbl))))),
                 Err(msg) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(msg)))),
             };
         }
-        match read_parquet_bytes_with_schema(&bytes, schema_tt, |ci, val| {
+        match read_parquet_source_with_schema(&mut reader, schema_tt, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
@@ -9140,31 +9440,35 @@ fn record_thread_written_path(path: PathBuf, is_private: bool) {
 }
 
 fn record_thread_input_file(display_path: &str, disk_path: &Path) {
-    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
-    if !should_hash {
-        return;
+    if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some())
+        && let Ok(mut file) = File::open(disk_path)
+        && let Ok(digest) = hash_attested_input(&mut file)
+    {
+        record_thread_input_digest(display_path, digest);
     }
-    let Some(digest) = crate::attest::sha256_file_hex(disk_path) else {
-        return;
-    };
-    ATTEST_WRITTEN_PATHS.with(|slot| {
-        if let Some(ref sink) = *slot.borrow()
-            && let Ok(mut guard) = sink.lock()
-        {
-            let entry = (display_path.to_string(), digest);
-            if !guard.inputs.contains(&entry) {
-                guard.inputs.push(entry);
-            }
+}
+
+fn hash_attested_input(reader: &mut impl Read) -> io::Result<String> {
+    let mut hasher = crate::formats::crypto::Sha256::new();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(crate::formats::crypto::to_hex_lower(&hasher.finalize())),
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-    });
+    }
 }
 
 fn record_thread_input_bytes(display_path: &str, bytes: &[u8]) {
-    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
-    if !should_hash {
-        return;
+    if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+        let digest = crate::formats::crypto::to_hex_lower(&crate::formats::crypto::sha256(bytes));
+        record_thread_input_digest(display_path, digest);
     }
-    let digest = crate::formats::crypto::to_hex_lower(&crate::formats::crypto::sha256(bytes));
+}
+
+fn record_thread_input_digest(display_path: &str, digest: String) {
     ATTEST_WRITTEN_PATHS.with(|slot| {
         if let Some(ref sink) = *slot.borrow()
             && let Ok(mut guard) = sink.lock()
@@ -9190,6 +9494,24 @@ pub fn record_thread_suppressed_rows(count: usize) {
             guard.suppressed_rows = guard.suppressed_rows.saturating_add(count);
         }
     });
+}
+
+pub(crate) fn write_arrow_signature(
+    path: &Path,
+    receipt: &crate::attest::SignedReceipt,
+    private: bool,
+) -> io::Result<()> {
+    let bytes = format!("{}\n", crate::attest::receipt_to_json(receipt));
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".sig");
+    let sidecar = PathBuf::from(name);
+    let relative = sidecar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("invalid Arrow signature path"))?;
+    write_file_maybe_private_inner(&sidecar, sidecar.parent(), relative, private, |file| {
+        file.write_all(bytes.as_bytes())
+    })
 }
 
 fn write_file_maybe_private_inner(
@@ -9457,6 +9779,21 @@ fn extract_http_headers(
             "`{cap_label}.{method}` `headers:` must be a Map(Text, Text)"
         )),
     }
+}
+
+fn decode_s3_fixture(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[hi, lo]| {
+            let hi = char::from(hi).to_digit(16)?;
+            let lo = char::from(lo).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
 }
 
 fn encode_http_json_body(body_val: &Val, cap_label: &str, method: &str) -> Result<String, String> {

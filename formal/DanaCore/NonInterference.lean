@@ -887,6 +887,7 @@ def tySinksAllowed (L : TagSet) : Ty → Bool
   | .writeTable _ _ _ _ allows
   | .httpsAllow _ allows
   | .localHttpAllow _ allows
+  | .s3Allow _ allows
   | .localSocketAllow _ allows => allows.subset L
   | _ => true
 
@@ -928,6 +929,7 @@ def extHostOpSafeForNI (_L : TagSet) : ExtHostOp → Bool
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount
   | .fakeConsoleLines | .fakeConsoleErrors | .fakeConsoleTables
   | .fakeHttps _ _ | .fakeHttpsRequests | .fakeHttpsBodies
+  | .fakeS3 _ _ => false
   | .fakeLocalHttp _ _ | .fakeLocalSocket _ _
   | .fakeLocalHttpRequests | .fakeLocalHttpBodies
   | .fakeLocalSocketRequests | .fakeLocalSocketBodies
@@ -1794,6 +1796,13 @@ private theorem checkExtHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {in
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact checkExtHostOpNetJson_sinksAllowed hchk
+  | fakeS3 _ _ => simp [extHostOpSafeForNI] at hsafe
+  | s3List | s3ReadParquet _ =>
+    unfold checkExtHostOpS3 at hchk
+    repeat' (split at hchk <;> (try dsimp only at hchk) <;> try contradiction)
+    all_goals injection hchk with h
+    all_goals subst lty
+    all_goals rfl
 
 mutual
 private theorem stripTagsFromTy_sinksAllowed (L clear : TagSet) :
@@ -3404,6 +3413,7 @@ private theorem evalExtHostOp_valSafe {prog : Program} {L : TagSet} {op : ExtHos
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact evalExtHostOpNetJson_valSafe
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => trivial
 
 private theorem evalHostOp_valSafe {prog : Program} {L : TagSet} {op : HostOp}
     {args : List Val} {w : World}
@@ -3556,6 +3566,7 @@ private theorem evalExtHostOp_confined {prog : Program} {L pc : TagSet} {inSpec 
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact evalExtHostOpNetJson_confined
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeWorldEq_stopped _ _
 
 theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : Bool}
     {op : HostOp} {argLTys : List LTy} {args : List Val} {lty : LTy} {w : World}
@@ -4182,6 +4193,7 @@ private theorem evalExtHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : Ex
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact evalExtHostOpNetJson_noSpecCalls
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeNoSpecCalls_stopped _ _ _
 
 private theorem evalHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : HostOp}
     {args : List Val} {w : World}
@@ -5886,6 +5898,8 @@ inductive ValPayloadEquiv (prog : Program) (L : TagSet) : Val → Val → Ty →
       ValPayloadEquiv prog L (.capHttpsAllow h host allows) (.capHttpsAllow h host allows) (.httpsAllow host allows)
   | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet) :
       ValPayloadEquiv prog L (.capLocalHttpAllow h target allows) (.capLocalHttpAllow h target allows) (.localHttpAllow target allows)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet) :
+      ValPayloadEquiv prog L (.capS3Allow h target allows) (.capS3Allow h target allows) (.s3Allow target allows)
   | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet) :
       ValPayloadEquiv prog L (.capLocalSocketAllow h target allows) (.capLocalSocketAllow h target allows) (.localSocketAllow target allows)
   | capSecret (h : CapHandle) (name : String) :
@@ -6133,7 +6147,7 @@ private def valTagIdx : Val → Nat
   | .capArgs => 26 | .capClock => 27 | .capConsole _ _ => 28 | .capReadFiles _ => 29
   | .capWriteFiles _ _ _ => 30 | .capReadDB _ _ => 31 | .capWriteTable _ _ _ => 32
   | .capRawReadDB _ => 33 | .capHttpsAllow _ _ _ => 34 | .capSecret _ _ => 35
-  | .capDeclassify _ => 36 | .capLocalHttpAllow _ _ _ => 37 | .capLocalSocketAllow _ _ _ => 38
+  | .capDeclassify _ => 36 | .capLocalHttpAllow _ _ _ => 37 | .capLocalSocketAllow _ _ _ => 38 | .capS3Allow _ _ _ => 39
 
 private theorem valTagIdx_stripGroupMeta (v : Val) : valTagIdx (stripGroupMeta v) = valTagIdx v := by
   cases v <;> (try cases ‹TableVal›) <;> rfl
@@ -7241,6 +7255,16 @@ private theorem checkExtHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {in
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact checkExtHostOpNetJson_pc_subset_tags hchk
+  | fakeS3 _ _ | s3List | s3ReadParquet _ =>
+    unfold checkExtHostOpS3 at hchk
+    split at hchk <;> try contradiction
+    try dsimp only at hchk
+    repeat' (split at hchk <;> try contradiction)
+    all_goals injection hchk with h
+    all_goals subst lty
+    all_goals first
+      | exact TagSet.subset_union_right _ _
+      | exact TagSet.subset_trans (TagSet.subset_union_left _ _) (TagSet.subset_union_left _ _)
 
 theorem checkHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : HostOp} {args : List LTy} {lty : LTy}
@@ -8224,6 +8248,7 @@ private theorem valPayloadEquiv_renderPublicVal_nonCap (prog : Program) (L : Tag
   | _, _, _, hnc, _, .capRawReadDB _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capHttpsAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capLocalHttpAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capS3Allow _ _ _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capLocalSocketAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capSecret _ _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capDeclassify _ => by simp [hasCapOrFnTy] at hnc
@@ -8443,6 +8468,7 @@ private theorem valPayloadEquiv_retagValToTy (prog : Program) (L : TagSet) :
   | _, _, _, _, hnc, _, .capRawReadDB _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capHttpsAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capLocalHttpAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capS3Allow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capLocalSocketAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capSecret _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capDeclassify _, _, _ => by simp [hasCapOrFnTy] at hnc
@@ -8569,7 +8595,7 @@ private theorem evalInList_stripGroupMeta :
   | .closure _ _ _ _ _, xs | .capArgs, xs | .capClock, xs | .capConsole _ _, xs
   | .capReadFiles _, xs | .capWriteFiles _ _ _, xs | .capReadDB _ _, xs
   | .capWriteTable _ _ _, xs | .capRawReadDB _, xs | .capHttpsAllow _ _ _, xs
-  | .capLocalHttpAllow _ _ _, xs | .capLocalSocketAllow _ _ _, xs
+  | .capLocalHttpAllow _ _ _, xs | .capLocalSocketAllow _ _ _, xs | .capS3Allow _ _ _, xs
   | .capSecret _ _, xs | .capDeclassify _, xs => by
     rw [evalInList_nonOpt (stripGroupMeta_ne_optNone _ (by intro h; cases h))
           (stripGroupMeta_ne_optSome _ (fun _ h => by cases h)),
@@ -8855,7 +8881,7 @@ private theorem projectColCells_gather_sortable {prog : Program} {L : TagSet}
         | statTest _ _ | closure _ _ _ _ _ | capArgs | capClock | capConsole _ _
         | capReadFiles _ | capWriteFiles _ _ _ | capReadDB _ _ | capWriteTable _ _ _
         | capRawReadDB _ | capHttpsAllow _ _ _ | capLocalHttpAllow _ _ _
-        | capLocalSocketAllow _ _ _ | capSecret _ _ | capDeclassify _ =>
+        | capLocalSocketAllow _ _ _ | capS3Allow _ _ _ | capSecret _ _ | capDeclassify _ =>
           simp only [List.filterMap_cons, List.mem_cons] at hu
           rcases hu with rfl | hrest
           · exact hheadSort
@@ -11131,6 +11157,7 @@ private theorem valPayloadEquiv_stripTagsFromVal (prog : Program) (L clear : Tag
   | _, _, _, hnc, .capRawReadDB _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capHttpsAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capLocalHttpAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capS3Allow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capLocalSocketAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capSecret _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capDeclassify _, _, _ => by simp [hasCapOrFnTy] at hnc
@@ -11355,6 +11382,53 @@ private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
                 hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
                 rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   -- 3. writeParquet
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, hb⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    cases hb.wf_left; cases hb.wf_right
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
     split at hchk <;> try contradiction
@@ -11727,6 +11801,7 @@ private theorem evalExtHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     all_goals exact absurd hev1 evalExtHostOpNetJson_not_ok
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => contradiction
 
 set_option maxHeartbeats 400000 in
 theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
@@ -12254,7 +12329,69 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
         unfold evalHostOp at hev1 hev2
         rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
         exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨c1, c2, p1, p2, rfl, rfl, hc, hp⟩
+    cases hc.wf_left with | capReadFiles h1 =>
+    cases hp.wf_left
+    cases hc.wf_right with | capReadFiles h2 =>
+    cases hp.wf_right
+    cases h1 with
+    | real => unfold evalHostOp at hev1; contradiction
+    | fake _ =>
+      cases h2 with
+      | real => unfold evalHostOp at hev2; contradiction
+      | fake _ =>
+        unfold evalHostOp at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
   -- 14..15. writeParquet, writeXlsx
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_three hargs with ⟨c1, c2, p1, p2, t1, t2, rfl, rfl, hc, hp, htV⟩
+    cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalHostOp] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+                hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
     split at hchk <;> try contradiction
@@ -12517,7 +12654,7 @@ theorem valClosureSafe_imp_noSpecCalls {prog : Program} {L : TagSet} {w : World}
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
   | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
-  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _
+  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => rfl
   termination_by v => sizeOf v
 
@@ -12561,7 +12698,7 @@ theorem valClosureSafe_congr {prog : Program} {L : TagSet} {w1 w2 : World} (hw :
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
   | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
-  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _
+  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => trivial
   termination_by v => sizeOf v
 
@@ -13170,6 +13307,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
         | exact outcomeDBAndClosureSafe_wrong _ _ _
         | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
         | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe, valListClosureSafe]))
+    | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeDBAndClosureSafe_stopped _ _ _ _
     | httpsGetJsonEx | httpsPostJson | httpsPutJson
     | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
     | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
@@ -13187,7 +13325,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
   | fakeConsole _ | fakeFiles _ | fakeDB _ | fakeHttps _ _ | fakeSecret _ =>
     simp [hostOpSafeForNI] at hsafe
   | consolePrint | consoleError | consolePrintTable | readCsv _ | writeFile
-  | writeReportHtml | rawSqlQuery _ _ | httpsGetJson | readParquet _ | writeParquet | writeXlsx =>
+  | writeReportHtml | rawSqlQuery _ _ | httpsGetJson | readParquet _ | readArrow _ | writeParquet | writeArrow | writeXlsx =>
     all_goals (unfold evalHostOp)
     all_goals (try ((try simp only []); split; all_goals try contradiction))
     all_goals (try ((try simp only []); split; all_goals try contradiction))
@@ -22537,6 +22675,7 @@ theorem mkEntryEnv_equiv (prog : Program) (L : TagSet) :
       · exact ⟨_, rfl, .capLocalSocketAllow .real _ _, rfl, .capLocalSocketAllow .real _ _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capSecret .real _, rfl, .capSecret .real _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capDeclassify _, rfl, .capDeclassify _, fun _ => trivial⟩
+      · exact ⟨_, rfl, .capS3Allow .real _ _, rfl, .capS3Allow .real _ _, fun _ => trivial⟩
     rcases hbuild with ⟨cv, hcvEq, hcvWf, hcvSafe, hcvPay, hcvCl⟩
     rcases mkEntryEnv_equiv prog L rest (fun q hq => hall q (.tail _ hq)) with
       ⟨tlEnv, htlEq, htlEquiv, htlTy, htlCl⟩

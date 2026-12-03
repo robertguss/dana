@@ -432,6 +432,11 @@ pub enum Val {
         target: LocalSocketTarget,
         allows: TagSet,
     },
+    CapS3Allow {
+        handle: CapHandle,
+        target: String,
+        allows: TagSet,
+    },
     CapSecret {
         handle: CapHandle,
         name: String,
@@ -703,6 +708,7 @@ fn val_rank(v: &Val) -> u8 {
         | Val::CapRawReadDB(_)
         | Val::CapHttpsAllow { .. }
         | Val::CapLocalHttpAllow { .. }
+        | Val::CapS3Allow { .. }
         | Val::CapLocalSocketAllow { .. }
         | Val::CapSecret { .. }
         | Val::CapDeclassify(_) => 25,
@@ -1450,6 +1456,7 @@ pub fn render_public_val(val: &Val) -> String {
                 | Val::CapRawReadDB(_)
                 | Val::CapHttpsAllow { .. }
                 | Val::CapLocalHttpAllow { .. }
+                | Val::CapS3Allow { .. }
                 | Val::CapLocalSocketAllow { .. }
                 | Val::CapSecret { .. }
                 | Val::CapDeclassify(_) => out.push_str("<value>"),

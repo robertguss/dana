@@ -53,6 +53,22 @@ def validTableTy (prog : Program) (tt : TableTy) : Bool :=
   | none => true
   | some ks => distinctIdents ks && ks.all (fun k => (tt.findCol? k).isSome)
 
+def validS3Target (target : String) : Bool :=
+  match target.splitOn "/" with
+  | bucket :: rest@(_ :: _) =>
+    let dnsChar := fun (c : Char) => (c >= 'a' && c <= 'z') || c.isDigit
+    let dnsLabel := fun (label : String) =>
+      (label.toList.head?.any dnsChar) && (label.toList.getLast?.any dnsChar) &&
+      label.toList.all (fun c => dnsChar c || c == '-')
+    let root := String.intercalate "/" rest
+    bucket.length >= 3 && bucket.length <= 63 &&
+    (bucket.splitOn ".").all dnsLabel &&
+    (root.isEmpty || root.endsWith "/") && !root.startsWith "/" &&
+    !root.toList.any (fun c => c.toNat < 32 || (c.toNat >= 127 && c.toNat <= 159) || c == '\\') &&
+    (root.splitOn "://").length == 1 &&
+    !rest.any (fun p => p == "." || p == "..")
+  | _ => false
+
 mutual
 def validTy (prog : Program) : Ty → Bool
   | .unit | .bool | .int | .decimal | .float | .text | .bytes
@@ -69,6 +85,7 @@ def validTy (prog : Program) : Ty → Bool
   | .console ts | .declassify ts => validTagSet prog ts
   | .writeFiles _ ts | .httpsAllow _ ts
   | .localHttpAllow _ ts | .localSocketAllow _ ts => validTagSet prog ts
+  | .s3Allow target ts => validS3Target target && validTagSet prog ts
   | .writeTable _ _ cols rt allows =>
     distinctIdents (cols.map ColSpec.name) &&
     cols.all (validColSpec prog) &&
@@ -1001,6 +1018,9 @@ def policyAllowsLocalSocket (p : Policy) (target : LocalSocketTarget) (allows : 
   ((allows.isEmpty && p.allowLocalSocket.isEmpty) ||
     p.allowLocalSocket.any (fun (t, polTags) => t == key && allows.subset polTags))
 
+def s3RulesAllow (rules : List (String × TagSet)) (target : String) (allows : TagSet) : Bool :=
+  rules.any (fun (root, ts) => target.startsWith root && allows.subset ts)
+
 def policyAllowsWrite (p : Policy) (db : Ident) (tbl : Ident) (allows : TagSet) : Bool :=
   (allows.isEmpty && p.allowWrite.isEmpty) ||
   p.allowWrite.any (fun r => r.db == db && r.table == tbl && allows.subset r.tags)
@@ -1008,9 +1028,14 @@ def policyAllowsWrite (p : Policy) (db : Ident) (tbl : Ident) (allows : TagSet) 
 /-- Verify a capability type against optional repository `dana.policy` upper bound. -/
 def checkCapAgainstPolicy (pol? : Option Policy) (ty : Ty) : Except String Unit :=
   match pol? with
-  | none => .ok ()
+  | none => match ty with
+    | .s3Allow _ _ => .error "S3Allow capability exceeds dana.policy"
+    | _ => .ok ()
   | some p =>
     match ty with
+    | .s3Allow target allows =>
+      if s3RulesAllow p.allowS3List target allows || s3RulesAllow p.allowS3Read target allows then .ok ()
+      else .error "S3Allow capability exceeds dana.policy"
     | .declassify _ =>
       if p.forbidManualDeclassify then
         .error "dana.policy forbids manual Declassify capabilities"
@@ -1076,6 +1101,12 @@ def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivate
     let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
     if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet table tags"
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Arrow table tags"
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, privLTy] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
     if hasCapOrFnTy privLTy.ty then
@@ -1415,9 +1446,38 @@ def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
     .ok (.mk .int ((rTs.union fTs).union pc))
   | _, _ => .error "ill-typed ExtHostOp"
 
+def checkExtHostOpS3 (prog : Program) (pc : TagSet) (inSpec : Bool)
+    (op : ExtHostOp) (args : List LTy) : Except String LTy :=
+  match op, args with
+  | .fakeS3 target allows, [objects] =>
+    if inSpec && validS3Target target && validTagSet prog allows &&
+        (match objects.ty with
+        | .unit => true
+        | .map k v => k.ty == .text && v.ty == .text
+        | _ => false) then
+      .ok (.mk (.s3Allow target allows) ((prog.ltyFullTags objects).union pc))
+    else .error "ill-typed S3 operation or S3.fake outside spec"
+  | .s3List, [.mk (.s3Allow target allows) cap, .mk .text path] =>
+    let eff := (pc.union cap).union path
+    if (inSpec || prog.policy.any (fun p => s3RulesAllow p.allowS3List target allows)) &&
+        eff.subset allows then
+      .ok (.mk (.result (.list (.mk .text TagSet.empty)) .text) eff)
+    else .error "S3 operation exceeds dana.policy or request sensitivity tags"
+  | .s3ReadParquet table, [.mk (.s3Allow target allows) cap, .mk .text path] =>
+    let eff := (pc.union cap).union path
+    if (inSpec || prog.policy.any (fun p => s3RulesAllow p.allowS3Read target allows)) &&
+        eff.subset allows && validTableTy prog table then
+      let projected := { table with
+        rowTags := table.rowTags.union eff
+        orderTags := table.orderTags.union eff }
+      .ok (.mk (.result (.table projected) .text) eff)
+    else .error "S3 operation exceeds dana.policy or request sensitivity tags"
+  | _, _ => .error "ill-typed S3 operation or S3.fake outside spec"
+
 def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
     (args : List LTy) : Except String LTy :=
   match op with
+  | .fakeS3 _ _ | .s3List | .s3ReadParquet _ => checkExtHostOpS3 prog pc inSpec op args
   | .writePrivate tg => checkExtHostOpWritePrivate prog pc tg args
   | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
@@ -1532,7 +1592,16 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
         orderTags := outSchema.orderTags.union ctxTs }
       .ok (.mk (.result (.table outTT) .text) ctxTs)
     else .error "invalid schema in readParquet"
+  | .readArrow outSchema, [.mk .readFiles capTs, .mk .text pathTs] =>
+    if validTableTy prog outSchema then
+      let ctxTs := (pc.union capTs).union pathTs
+      let outTT := { outSchema with
+        rowTags := outSchema.rowTags.union ctxTs
+        orderTags := outSchema.orderTags.union ctxTs }
+      .ok (.mk (.result (.table outTT) .text) ctxTs)
+    else .error "invalid schema in readArrow"
   | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
     let ctxTs := (pc.union capTs).union pTs
@@ -3329,7 +3398,7 @@ end
 def isCapabilityTy : Ty → Bool
   | .args | .clock | .console _ | .readFiles | .writeFiles _ _
   | .readDB _ | .writeTable _ _ _ _ _ | .rawReadDB _ | .httpsAllow _ _
-  | .localHttpAllow _ _ | .localSocketAllow _ _
+  | .localHttpAllow _ _ | .localSocketAllow _ _ | .s3Allow _ _
   | .secret _ | .declassify _ => true
   | _ => false
 
@@ -3376,6 +3445,8 @@ def checkPolicyWf (prog : Program) : Except String Unit :=
        p.allowHttps.all (fun (_, ts) => validTagSet prog ts) &&
        p.allowLocalHttp.all (fun (_, ts) => validTagSet prog ts) &&
        p.allowLocalSocket.all (fun (_, ts) => validTagSet prog ts) &&
+       p.allowS3List.all (fun (target, ts) => validS3Target target && validTagSet prog ts) &&
+       p.allowS3Read.all (fun (target, ts) => validS3Target target && validTagSet prog ts) &&
        p.allowWrite.all (fun r => validTagSet prog r.tags) then
       .ok ()
     else .error "invalid tags or min_group_size in Policy"

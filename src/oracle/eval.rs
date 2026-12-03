@@ -2120,23 +2120,35 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 }
             }
         },
-        (HostOp::ReadParquet(_), [Val::CapReadFiles(h), Val::Text(_)]) => match *h {
-            CapHandle::Real => Outcome::Stopped(
-                Bug {
-                    kind: BugKind::OutsideBoundary,
-                    message: "outside boundary: binary Parquet decoder".to_string(),
-                },
-                w,
-            ),
-            CapHandle::Fake(_) => Outcome::Ok(
-                Val::ResErr(Box::new(Val::Text(
-                    "in-memory Parquet fixture not found".to_string(),
-                ))),
-                w,
-            ),
-        },
+        (HostOp::ReadParquet(_) | HostOp::ReadArrow(_), [Val::CapReadFiles(h), Val::Text(_)]) => {
+            match *h {
+                CapHandle::Real => Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: if matches!(op, HostOp::ReadArrow(_)) {
+                            "outside boundary: binary Arrow IPC decoder"
+                        } else {
+                            "outside boundary: binary Parquet decoder"
+                        }
+                        .to_string(),
+                    },
+                    w,
+                ),
+                CapHandle::Fake(_) => Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(
+                        if matches!(op, HostOp::ReadArrow(_)) {
+                            "in-memory Arrow IPC fixture not found"
+                        } else {
+                            "in-memory Parquet fixture not found"
+                        }
+                        .to_string(),
+                    ))),
+                    w,
+                ),
+            }
+        }
         (
-            HostOp::WriteParquet,
+            HostOp::WriteParquet | HostOp::WriteArrow,
             [
                 Val::CapWriteFiles {
                     handle: h,
@@ -2162,7 +2174,12 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 CapHandle::Real => Outcome::Stopped(
                     Bug {
                         kind: BugKind::OutsideBoundary,
-                        message: "outside boundary: binary Parquet encoder".to_string(),
+                        message: if matches!(op, HostOp::WriteArrow) {
+                            "outside boundary: binary Arrow IPC encoder"
+                        } else {
+                            "outside boundary: binary Parquet encoder"
+                        }
+                        .to_string(),
                     },
                     w,
                 ),
@@ -2303,7 +2320,11 @@ fn eval_ext_host_write_private(
     mut w: World,
 ) -> Outcome {
     use crate::core::syntax::WritePrivateTarget;
-    let outside = "outside boundary: binary Parquet/XLSX encoder";
+    let outside = if tg == WritePrivateTarget::WriteArrow {
+        "outside boundary: binary Arrow IPC encoder"
+    } else {
+        "outside boundary: binary Parquet/XLSX encoder"
+    };
     match (tg, args) {
         (
             WritePrivateTarget::WriteFile,
@@ -2377,7 +2398,7 @@ fn eval_ext_host_write_private(
             Outcome::Ok(Val::ResOk(Box::new(Val::Unit)), w)
         }
         (
-            WritePrivateTarget::WriteParquet,
+            WritePrivateTarget::WriteParquet | WritePrivateTarget::WriteArrow,
             [
                 Val::CapWriteFiles {
                     handle: h,
@@ -2484,6 +2505,15 @@ pub(crate) fn eval_ext_host_op_with_schema(
 ) -> Outcome {
     use crate::core::syntax::ExtHostOp;
     match (op, args) {
+        (ExtHostOp::FakeS3 { .. } | ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_), _) => {
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: S3 I/O is outside the Lean Core oracle".into(),
+                },
+                w,
+            )
+        }
         (ExtHostOp::WritePrivate(tg), _) => eval_ext_host_write_private(*tg, args, w),
         (ExtHostOp::FakeArgsOf, [Val::List(_)]) => Outcome::Stopped(
             Bug {
@@ -6854,6 +6884,11 @@ fn build_entry_cap_val(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -6869,6 +6904,7 @@ fn entry_cap_required_export_tags(ty: &Ty) -> TagSet {
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }

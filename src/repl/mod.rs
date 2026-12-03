@@ -1368,6 +1368,7 @@ impl ReplSession {
             "WriteTable",
             "HttpsAllow",
             "LocalHttpAllow",
+            "S3Allow",
             "LocalSocketAllow",
             "Declassify",
         ] {
@@ -2119,6 +2120,7 @@ fn format_ty_human(ty: &Ty) -> String {
         Ty::LocalSocketAllow { target, .. } => {
             format!("LocalSocketAllow({})", target.display_label())
         }
+        Ty::S3Allow { target, .. } => format!("S3Allow(\"{target}\")"),
         Ty::Secret(name) => format!("Secret(\"{name}\")"),
         Ty::Declassify(allows) => fmt_cap_allows("Declassify", allows),
     }

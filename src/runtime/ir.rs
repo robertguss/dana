@@ -255,6 +255,10 @@ pub enum ExecHostOp {
     },
     /// `files.read_parquet(path, as: Schema, require_verified: true)` verifying Ed25519 receipt.
     ReadParquetVerified(Ident),
+    ReadArrow {
+        schema: Ident,
+        table: TableTy,
+    },
     /// `files.read_xlsx(path, sheet: ..., as: Schema)` -> `Result((Table(S), Table(BadRow(S))), Text)`.
     ReadXlsx {
         schema: Ident,
@@ -318,6 +322,15 @@ pub enum ExecHostOp {
     LocalHttpPostJson,
     LocalHttpPutJson,
     LocalHttpDeleteJson,
+    FakeS3 {
+        target: String,
+        allows: TagSet,
+    },
+    S3List,
+    S3ReadParquet {
+        schema: Ident,
+        table: TableTy,
+    },
     LocalSocketGetJson,
     LocalSocketPostJson,
     LocalSocketPutJson,

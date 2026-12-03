@@ -8,6 +8,7 @@ use crate::base::FileId;
 use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::core::syntax::{LTy, Policy, ScalarTy, TableTy, TagSet, Ty};
 use crate::ffi::tty::is_stdin_tty;
+use crate::formats::arrow_ipc::{ArrowCompression, ArrowFraming, write_arrow_bytes};
 use crate::formats::csv::{format_csv_table, push_csv_escaped};
 use crate::formats::glob::{
     InstantLoadOpts, expand_glob, has_glob_meta, load_instant_source, split_db_table_spec,
@@ -26,7 +27,7 @@ use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, lex};
 use crate::vm::instant::{InstantSource, ROWS, compile_instant, load_rows_for};
 
-const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
+const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryOutputFormat {
@@ -35,6 +36,7 @@ pub enum QueryOutputFormat {
     Jsonl,
     Json,
     Parquet,
+    Arrow,
 }
 
 impl QueryOutputFormat {
@@ -45,8 +47,9 @@ impl QueryOutputFormat {
             "jsonl" | "ndjson" => Ok(Self::Jsonl),
             "json" => Ok(Self::Json),
             "parquet" => Ok(Self::Parquet),
+            "arrow" => Ok(Self::Arrow),
             other => Err(format!(
-                "unsupported format `{other}` (expected table, csv, jsonl, json, or parquet)"
+                "unsupported format `{other}` (expected table, csv, jsonl, json, parquet, or arrow)"
             )),
         }
     }
@@ -162,7 +165,7 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                 "--format" => {
                     i += 1;
                     let Some(v) = args.get(i) else {
-                        eprintln!("dana q: `--format` requires table|csv|jsonl|json|parquet");
+                        eprintln!("dana q: `--format` requires table|csv|jsonl|json|parquet|arrow");
                         return 2;
                     };
                     match QueryOutputFormat::parse(v) {
@@ -302,6 +305,13 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
                 };
                 if let Err(e) = write_res {
                     eprintln!("dana q: failed to write `{}`: {e}", out_p.display());
+                    return 1;
+                }
+            } else if req.format == QueryOutputFormat::Arrow
+                && let Some(bytes) = outcome.bytes
+            {
+                if let Err(e) = std::io::Write::write_all(&mut std::io::stdout().lock(), &bytes) {
+                    eprintln!("dana q: failed to write Arrow IPC output: {e}");
                     return 1;
                 }
             } else if !outcome.stdout.is_empty() {
@@ -540,6 +550,9 @@ fn format_query_output(
                 out.push('\n');
                 Ok((out, None))
             }
+            QueryOutputFormat::Arrow => {
+                Err("cannot write non-table result as Arrow IPC".to_string())
+            }
             QueryOutputFormat::Parquet => {
                 Err("cannot write non-table result as Parquet".to_string())
             }
@@ -568,6 +581,13 @@ fn format_query_output(
                     ..ParquetWriteOptions::default()
                 },
             )?;
+            Ok((String::new(), Some(bytes)))
+        }
+        QueryOutputFormat::Arrow => {
+            let table =
+                crate::vm::ops::VmTable::from_table_val(&safe_tv, crate::vm::batch::BATCH_SIZE);
+            let bytes =
+                write_arrow_bytes(&table, ArrowFraming::File, ArrowCompression::Uncompressed)?;
             Ok((String::new(), Some(bytes)))
         }
         QueryOutputFormat::Table => unreachable!(),

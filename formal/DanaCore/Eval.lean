@@ -106,6 +106,7 @@ inductive Val where
   | capRawReadDB (db : Ident)
   | capHttpsAllow (h : CapHandle) (host : String) (allows : TagSet)
   | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet)
   | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet)
   | capSecret (h : CapHandle) (name : String)
   | capDeclassify (allows : TagSet)
@@ -1851,6 +1852,24 @@ def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : W
             let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
             .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
           | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
   | .writeXlsx, [.capWriteFiles h _ allows, .text relPath, .tuple _, _] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -2045,6 +2064,8 @@ def evalExtHostOpNetJson (prog : Program) (op : ExtHostOp) (args : List Val) (w 
 
 def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
   match op with
+  | .fakeS3 _ _ | .s3List | .s3ReadParquet _ =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: S3 I/O is outside the Lean Core oracle" } w
   | .writePrivate tg => evalExtHostOpWritePrivate tg args w
   | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
@@ -2200,6 +2221,12 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
       .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet decoder" } w
     | .fake _ =>
       .ok (.resErr (.text "in-memory Parquet fixture not found")) w
+  | .readArrow _, [.capReadFiles h, .text _] =>
+    match h with
+    | .real =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC decoder" } w
+    | .fake _ =>
+      .ok (.resErr (.text "in-memory Arrow IPC fixture not found")) w
   | .writeParquet, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -2210,6 +2237,24 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
         match h with
         | .real =>
           .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
         | .fake id =>
           let fullPath := joinConfinedPath root relPath
           let reprContent := renderTableText srcTV
@@ -3707,6 +3752,7 @@ def buildEntryCapVal (prog : Program) (ty : Ty) : Option Val :=
   | .rawReadDB db => some (.capRawReadDB db)
   | .httpsAllow host allows => some (.capHttpsAllow .real host allows)
   | .localHttpAllow tgt allows => some (.capLocalHttpAllow .real tgt allows)
+  | .s3Allow tgt allows => some (.capS3Allow .real tgt allows)
   | .localSocketAllow tgt allows => some (.capLocalSocketAllow .real tgt allows)
   | .secret name => some (.capSecret .real name)
   | .declassify allows => some (.capDeclassify allows)
@@ -3727,6 +3773,7 @@ def entryCapRequiredExportTags (ty : Ty) : TagSet :=
   | .writeFiles _ allows
   | .httpsAllow _ allows
   | .localHttpAllow _ allows
+  | .s3Allow _ allows => allows
   | .localSocketAllow _ allows => allows
   | _ => TagSet.empty
 

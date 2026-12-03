@@ -3075,17 +3075,29 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                 }
             }
         },
-        (HostOp::ReadParquet(_), [Val::CapReadFiles(h), Val::Text(_)]) => match *h {
-            CapHandle::Real => VmStep::Stopped(Bug {
-                kind: BugKind::OutsideBoundary,
-                message: "outside boundary: binary Parquet decoder".to_string(),
-            }),
-            CapHandle::Fake(_) => VmStep::Ok(Val::ResErr(Box::new(Val::Text(
-                "in-memory Parquet fixture not found".to_string(),
-            )))),
-        },
+        (HostOp::ReadParquet(_) | HostOp::ReadArrow(_), [Val::CapReadFiles(h), Val::Text(_)]) => {
+            match *h {
+                CapHandle::Real => VmStep::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: if matches!(op, HostOp::ReadArrow(_)) {
+                        "outside boundary: binary Arrow IPC decoder"
+                    } else {
+                        "outside boundary: binary Parquet decoder"
+                    }
+                    .to_string(),
+                }),
+                CapHandle::Fake(_) => VmStep::Ok(Val::ResErr(Box::new(Val::Text(
+                    if matches!(op, HostOp::ReadArrow(_)) {
+                        "in-memory Arrow IPC fixture not found"
+                    } else {
+                        "in-memory Parquet fixture not found"
+                    }
+                    .to_string(),
+                )))),
+            }
+        }
         (
-            HostOp::WriteParquet | HostOp::WriteXlsx,
+            HostOp::WriteParquet | HostOp::WriteArrow | HostOp::WriteXlsx,
             [
                 Val::CapWriteFiles {
                     handle: h,
@@ -3109,6 +3121,8 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                     kind: BugKind::OutsideBoundary,
                     message: if matches!(op, HostOp::WriteParquet) {
                         "outside boundary: binary Parquet encoder".to_string()
+                    } else if matches!(op, HostOp::WriteArrow) {
+                        "outside boundary: binary Arrow IPC encoder".to_string()
                     } else {
                         "outside boundary: binary XLSX encoder".to_string()
                     },
@@ -3215,6 +3229,11 @@ fn build_core_entry_cap(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -3230,6 +3249,7 @@ fn check_core_entry_export_gate(params: &[(Ident, LTy)], w: &World) -> Option<Bu
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }));
