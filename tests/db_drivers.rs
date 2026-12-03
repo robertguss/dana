@@ -566,6 +566,57 @@ fn sqlite_introspect_transactional_upsert_and_redacted_dry_run() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn sqlite_preserves_float_text_without_rounding_the_value() -> TestResult {
+    let db = SqliteConn::open_in_memory()?;
+    let mut stmt = db.prepare("SELECT ?")?;
+    let value = 1.234_567_890_123_456_7_f64;
+    stmt.bind_double(1, value)?;
+    assert_eq!(stmt.step()?, StepResult::Row);
+    assert_eq!(stmt.column_double(0).to_bits(), value.to_bits());
+    assert_eq!(stmt.column_text(0)?, "1.23456789012346");
+    Ok(())
+}
+
+#[test]
+fn sqlite_upsert_rolls_back_a_failed_deferred_foreign_key_commit() -> TestResult {
+    let mut db = SqliteDriver::open_in_memory()?;
+    db.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY)", &[])?;
+    db.execute(
+        "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL \
+         REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)",
+        &[],
+    )?;
+    db.execute("INSERT INTO parents VALUES (1)", &[])?;
+
+    let cols = vec![
+        col("id", ScalarTy::Int, &[]),
+        col("parent_id", ScalarTy::Int, &[]),
+    ];
+    let incoming = |id: i64, parent: i64| TableVal {
+        cols: cols.clone(),
+        rows: vec![TableRow {
+            cells: vec![Val::Int(id.into()), Val::Int(parent.into())],
+            group_meta: None,
+        }],
+    };
+    let result = db.upsert_table("children", "id", &incoming(1, 999), false);
+    assert!(matches!(result, Err(DbError::Query(message)) if message.contains("FOREIGN KEY")));
+
+    let schema = table_ty(cols.clone());
+    assert!(
+        db.query_rows("SELECT id, parent_id FROM children", &[], &schema)?
+            .rows
+            .is_empty()
+    );
+    let diff = db.upsert_table("children", "id", &incoming(2, 1), false)?;
+    assert_eq!(diff.inserted, 1);
+    let after = db.query_rows("SELECT id, parent_id FROM children", &[], &schema)?;
+    assert_eq!(after.rows.len(), 1);
+    assert!(val_eq(&after.rows[0].cells[0], &Val::Int(2.into())));
+    Ok(())
+}
+
 // ===========================================================================
 // 3. OpenSSL TLS Integration Tests (VerifyFull, VerifyCa, Untrusted Rejection)
 // ===========================================================================
@@ -1328,7 +1379,10 @@ fn execute_pg_on_sqlite(
     pg_sql: &str,
     params: &[(i16, Option<Vec<u8>>)],
 ) -> Result<(), String> {
-    let trimmed = pg_sql.trim();
+    let trimmed = match pg_sql.trim() {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ" => "BEGIN",
+        sql => sql,
+    };
     let requested_schemas: Vec<String> = params
         .iter()
         .filter_map(|(_, bytes_opt)| {
@@ -1988,6 +2042,47 @@ fn postgres_live_server_opt_in() -> TestResult {
     ));
 
     let _locked = conn.introspect_schema("LivePG")?;
+    conn.execute(
+        "CREATE TEMP TABLE dana_live_parent (id bigint PRIMARY KEY)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO dana_live_parent VALUES (1)", &[])?;
+    conn.execute(
+        "CREATE TEMP TABLE dana_live_child (id bigint PRIMARY KEY, \
+         parent_id bigint REFERENCES dana_live_parent(id) DEFERRABLE INITIALLY DEFERRED, \
+         payload bytea)",
+        &[],
+    )?;
+    let cols = vec![
+        col("id", ScalarTy::Int, &[]),
+        col("parent_id", ScalarTy::Int, &[]),
+        col("payload", ScalarTy::Option(Box::new(ScalarTy::Bytes)), &[]),
+    ];
+    let payload = Val::OptSome(Box::new(Val::Bytes(vec![0, 9, 92, 255])));
+    let incoming = |parent_id: i64| TableVal {
+        cols: cols.clone(),
+        rows: vec![TableRow {
+            cells: vec![
+                Val::Int(1.into()),
+                Val::Int(parent_id.into()),
+                payload.clone(),
+            ],
+            group_meta: None,
+        }],
+    };
+    let invalid = conn.upsert_table("dana_live_child", "id", &incoming(99), false);
+    assert!(
+        matches!(invalid, Err(DbError::Query(ref msg)) if msg.contains("23503")),
+        "{invalid:?}"
+    );
+    let diff = conn.upsert_table("dana_live_child", "id", &incoming(1), false)?;
+    assert_eq!(diff.inserted, 1);
+    let stored = conn.query_rows(
+        "SELECT id, parent_id, payload FROM dana_live_child",
+        &[],
+        &table_ty(cols),
+    )?;
+    assert!(val_eq(&stored.rows[0].cells[2], &payload));
     Ok(())
 }
 

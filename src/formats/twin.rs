@@ -1691,7 +1691,7 @@ fn write_twin_sqlite(
     generator: &mut TwinGenerator<'_>,
 ) -> Result<Vec<usize>, String> {
     let _ = fs::remove_file(partial);
-    let conn = SqliteConn::open(&partial.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
+    let conn = SqliteConn::open_path(&partial.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
         .map_err(|e| e.to_string())?;
     conn.execute_batch("BEGIN TRANSACTION;")
         .map_err(|e| e.to_string())?;

@@ -110,6 +110,8 @@ pub enum ExecPrimOp {
     TableCoerce(TableTy),
     /// Rebind a spec-only `Secret.fake(...)` capability handle to the expected named `Secret` type.
     RebindFakeSecret(Ident),
+    /// A checked type widening with no runtime representation change.
+    SurfaceTypeCoerce,
     /// Access named field on `Val::Ctor`, `Val::LinearModel`, `Val::StatTest`, or `TableRow` map/tuple.
     RecordField {
         type_name: Ident,
@@ -2204,14 +2206,17 @@ impl ExecProgram {
             });
         }
         if let Some(p) = &self.policy
+            && (p.require_attestation || !p.trusted_pubkeys.is_empty())
+        {
+            return Err("an attestation rule in `dana.policy`".to_string());
+        }
+        if let Some(p) = &self.policy
             && (p.forbid_local_http
                 || p.forbid_local_socket
                 || p.forbid_raw_sql
                 || p.forbid_https
                 || p.forbid_write_files
                 || p.forbid_secret
-                || p.require_attestation
-                || !p.trusted_pubkeys.is_empty()
                 || !p.allow_local_http.is_empty()
                 || !p.allow_local_socket.is_empty())
         {
@@ -2256,11 +2261,43 @@ impl ExecProgram {
     }
 }
 
+pub(crate) const TY_UNRESOLVED_EMPTY: &str = "__Empty$";
+
+pub(crate) fn fill_gaps_output_cols(
+    cols: &[ColSpec],
+    time_col: &str,
+    over: &[Ident],
+    fill: &[(Ident, Literal)],
+) -> Vec<ColSpec> {
+    cols.iter()
+        .cloned()
+        .map(|mut c| {
+            c.agg_kind = AggKind::Raw;
+            c.bucketed = false;
+            if c.name != time_col
+                && !over.contains(&c.name)
+                && !fill.iter().any(|(k, _)| *k == c.name)
+            {
+                c.ty = crate::core::check::ensure_option_scalar(&c.ty);
+            }
+            c
+        })
+        .collect()
+}
+
 fn ty_uses_phase7_local_cap(ty: &Ty) -> bool {
+    ty_contains(ty, |t| {
+        matches!(t, Ty::LocalHttpAllow { .. } | Ty::LocalSocketAllow { .. })
+    })
+}
+
+fn ty_contains(ty: &Ty, matches_ty: impl Fn(&Ty) -> bool) -> bool {
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
+        if matches_ty(cur) {
+            return true;
+        }
         match cur {
-            Ty::LocalHttpAllow { .. } | Ty::LocalSocketAllow { .. } => return true,
             Ty::Option(inner) => stack.push(inner),
             Ty::Result { ok_ty, err_ty } => {
                 stack.push(ok_ty);
@@ -2321,9 +2358,6 @@ enum BuildPlanOp<'a> {
     Summarize(&'a [ExecAggItem], &'a Option<Ident>),
     SuppressSmallGroups(&'a BigInt, &'a Option<Ident>, SuppressMode),
     SuppressSmallCells(&'a [Ident], &'a BigInt, &'a Option<Ident>),
-    Window(&'a [WindowItem]),
-    FillGaps(&'a Ident, &'a BigInt, &'a [Ident], &'a [(Ident, Literal)]),
-    PivotWider(&'a Ident, &'a Ident, &'a [Ident], &'a Literal),
     Crosstab(&'a Ident, &'a Ident, &'a Ident, &'a Literal),
     Redact(&'a Ident, &'a str),
     Pseudonymize(&'a Ident),
@@ -2373,6 +2407,7 @@ fn prim_outside_core(op: &ExecPrimOp) -> String {
     match op {
         ExecPrimOp::ValToText => "string interpolation of a non-`Text` value".to_string(),
         ExecPrimOp::RebindFakeSecret(_) => "spec `Secret.fake` variable coercion".to_string(),
+        ExecPrimOp::SurfaceTypeCoerce => "a surface-only type coercion".to_string(),
         _ => extension_name(op),
     }
 }
@@ -2585,40 +2620,11 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                     )));
                     tasks.push(ConvTask::Plan(input));
                 }
-                ExecPlan::Window { input, items } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::Window(items)));
-                    tasks.push(ConvTask::Plan(input));
-                }
-                ExecPlan::FillGaps {
-                    input,
-                    col,
-                    step_micros,
-                    over,
-                    fill,
-                } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::FillGaps(
-                        col,
-                        step_micros,
-                        over,
-                        fill,
-                    )));
-                    tasks.push(ConvTask::Plan(input));
-                }
-                ExecPlan::PivotWider {
-                    input,
-                    names_from,
-                    values_from,
-                    static_cols,
-                    fill,
-                } => {
-                    tasks.push(ConvTask::BuildPlan(BuildPlanOp::PivotWider(
-                        names_from,
-                        values_from,
-                        static_cols,
-                        fill,
-                    )));
-                    tasks.push(ConvTask::Plan(input));
-                }
+                // The executable operators and Core v0.1 differ in ordering, gap
+                // insertion, or sensitivity propagation. Do not attest equivalence.
+                ExecPlan::Window { .. } => return Err("`window`".to_string()),
+                ExecPlan::FillGaps { .. } => return Err("`fill_gaps`".to_string()),
+                ExecPlan::PivotWider { .. } => return Err("`pivot_wider`".to_string()),
                 ExecPlan::PivotLonger { .. } => return Err("`pivot_longer`".to_string()),
                 ExecPlan::Shuffle { .. } => return Err("`shuffle`".to_string()),
                 ExecPlan::SuppressSmallCells {
@@ -2843,33 +2849,6 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                         distinct_by: distinct_by.clone(),
                     });
                 }
-                BuildPlanOp::Window(items) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::Window {
-                        input,
-                        items: items.to_vec(),
-                    });
-                }
-                BuildPlanOp::FillGaps(col, step_micros, over, fill) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::FillGaps {
-                        input,
-                        col: col.clone(),
-                        step_micros: step_micros.clone(),
-                        over: over.to_vec(),
-                        fill: fill.to_vec(),
-                    });
-                }
-                BuildPlanOp::PivotWider(names_from, values_from, static_cols, fill) => {
-                    let input = Box::new(pop_one(&mut plans)?);
-                    plans.push(Plan::PivotWider {
-                        input,
-                        names_from: names_from.clone(),
-                        values_from: values_from.clone(),
-                        static_cols: static_cols.to_vec(),
-                        fill: fill.clone(),
-                    });
-                }
                 BuildPlanOp::Crosstab(rows_col, cols_col, values_col, fill) => {
                     let input = Box::new(pop_one(&mut plans)?);
                     plans.push(Plan::Crosstab {
@@ -2912,6 +2891,15 @@ fn try_exec_expr_to_core(root: &ExecExpr) -> Result<Expr, String> {
                     bound,
                     body,
                 } => {
+                    if ty_contains(&lty.ty, |t| matches!(t, Ty::FakeSecret)) {
+                        return Err("an unnamed `Secret.fake` capability".to_string());
+                    }
+                    if ty_contains(
+                        &lty.ty,
+                        |t| matches!(t, Ty::Data(n) if n == TY_UNRESOLVED_EMPTY),
+                    ) {
+                        return Err("a polymorphic empty binding".to_string());
+                    }
                     tasks.push(ConvTask::BuildExpr(BuildExprOp::LetE(name, lty)));
                     tasks.push(ConvTask::Expr(body));
                     tasks.push(ConvTask::Expr(bound));

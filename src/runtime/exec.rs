@@ -6,14 +6,13 @@
 //! - Isolated `dana test` fake capabilities (`Args.of`, `Files.in_memory`, `DB.in_memory`, `Console.fake`, `Secret.fake`).
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::hash::BuildHasherDefault;
-use std::io::{self, BufWriter, Cursor, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN, DEC_SCALE, INT64_MAX, INT64_MIN};
 use crate::core::check::{check_cap_against_policy, is_safe_relative_path, join_confined_path};
@@ -22,12 +21,12 @@ use crate::db::schema_lock::{SchemaLockFile, to_snake_case};
 use crate::db::{DbError, DbRegistry, DbUri, SqlDialect, SqlParam, quote_sql_ident};
 use crate::formats::compress::{
     AutoDecodeReader, AutoEncodeWriter, CompressionKind, detect_compression_path,
-    open_auto_decoded_file, strip_compression_ext,
+    strip_compression_ext,
 };
 use crate::formats::constraint::FastColConstraint;
 use crate::formats::crypto::{
-    MIN_PSEUDONYM_KEY_BYTES, hmac_sha256_pseudonym_versioned, split_secret_key_version,
-    zeroize_string,
+    MIN_PSEUDONYM_KEY_BYTES, Sha256, hmac_sha256_pseudonym_versioned, sha256,
+    split_secret_key_version, to_hex_lower, zeroize_string,
 };
 use crate::formats::csv::{
     CsvReadOptions, format_csv_table_with_options, format_csv_vm_table_with_options,
@@ -74,21 +73,22 @@ use crate::vm::ops::VmTable;
 use crate::vm::ops::sort_win::{fisher_yates_shuffle, seed_from_bigint};
 
 const DEFAULT_FUEL: usize = 500_000;
-static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Record of a real filesystem file written during an attested run (`dana run --attest`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct AttestWrittenFile {
     pub path: PathBuf,
     pub is_private: bool,
+    pub(crate) staged: crate::attest::StagedWrite,
 }
 
 /// Telemetry collected during an attested run (`dana run --attest`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct AttestCollector {
     pub written: Vec<AttestWrittenFile>,
     pub inputs: Vec<(String, String)>,
     pub suppressed_rows: usize,
+    pub has_untracked_inputs: bool,
 }
 
 /// Configuration for running an [`ExecProgram`].
@@ -230,6 +230,7 @@ struct ExecWorld {
     schema_lock: Option<SchemaLockFile>,
     dry_run: bool,
     https_ca_cert: Option<std::path::PathBuf>,
+    _attest_scope: AttestScope,
 }
 
 impl ExecWorld {
@@ -255,9 +256,7 @@ impl ExecWorld {
             .https_ca_cert
             .clone()
             .or_else(|| std::env::var_os("DANA_HTTPS_CA_CERT").map(std::path::PathBuf::from));
-        ATTEST_WRITTEN_PATHS.with(|slot| {
-            *slot.borrow_mut() = cfg.attest_sink.clone();
-        });
+        let previous = ATTEST_WRITTEN_PATHS.with(|slot| slot.replace(cfg.attest_sink.clone()));
         Self {
             world,
             fake_args: Vec::new(),
@@ -279,6 +278,7 @@ impl ExecWorld {
             schema_lock: cfg.schema_lock.clone(),
             dry_run: cfg.dry_run,
             https_ca_cert,
+            _attest_scope: AttestScope(previous),
         }
     }
 }
@@ -797,10 +797,11 @@ impl crate::vm::exec::ExecPlanBridge for Evaluator<'_> {
                 handle: CapHandle::Real,
                 db,
             } => {
+                record_untracked_input();
                 let conn = self
                     .ew
                     .db_registry
-                    .open(db)
+                    .open_with_mode(db, self.ew.dry_run)
                     .map_err(|e| crate::vm::OpErr::Stopped(map_db_err_to_bug(e)))?;
                 Ok(Some((db.clone(), conn.dialect())))
             }
@@ -2470,6 +2471,10 @@ impl<'a> Evaluator<'a> {
                 }),
                 _ => EvalOut::Failed("RebindFakeSecret requires fake Secret capability".to_string()),
             },
+            ExecPrimOp::SurfaceTypeCoerce => match args {
+                [value] => EvalOut::Ok(value.clone()),
+                _ => EvalOut::Failed("surface type coercion requires one argument".to_string()),
+            },
             ExecPrimOp::FormatCsv => match args {
                 [Val::Table(tv), Val::Bool(san)] => {
                     EvalOut::Ok(Val::Text(format_csv_table_with_options(tv, b',', *san)))
@@ -3171,20 +3176,23 @@ impl<'a> Evaluator<'a> {
             }
             ExecHostOp::OpenSqlite => {
                 if let [Val::CapReadFiles(CapHandle::Real), Val::Text(raw_path)] = args {
+                    if self
+                        .ew
+                        .schema_lock
+                        .as_ref()
+                        .is_some_and(SchemaLockFile::has_sensitive_columns)
+                    {
+                        return EvalOut::Stopped(Bug {
+                            kind: BugKind::ExportGateDenied,
+                            message: "files.open_sqlite requires a named ReadDB for sensitive schema.lock data".to_string(),
+                        });
+                    }
                     if !self.ew.live_io {
                         return EvalOut::Failed(format!(
                             "file I/O disabled in spec mode: {raw_path}"
                         ));
                     }
-                    if raw_path.trim().is_empty()
-                        || raw_path.contains('\0')
-                        || raw_path.contains("://")
-                        || raw_path.starts_with("sqlite:")
-                        || raw_path.starts_with("file:")
-                        || Path::new(raw_path)
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
+                    if !crate::core::check::is_plain_sqlite_path(raw_path) {
                         return EvalOut::Stopped(Bug {
                             kind: BugKind::ExportGateDenied,
                             message: format!("unsafe open_sqlite path `{raw_path}`"),
@@ -3201,11 +3209,7 @@ impl<'a> Evaluator<'a> {
                             }
                         },
                     };
-                    let candidate = if Path::new(raw_path).is_absolute() {
-                        PathBuf::from(raw_path)
-                    } else {
-                        base_dir.join(raw_path)
-                    };
+                    let candidate = base_dir.join(raw_path);
                     let canon_base = match std::fs::canonicalize(&base_dir) {
                         Ok(p) => p,
                         Err(e) => {
@@ -3231,9 +3235,14 @@ impl<'a> Evaluator<'a> {
                         });
                     }
                     let db_key = format!("__sqlite_file_{}", canon_target.display());
-                    self.ew
+                    if let Err(err) = self
+                        .ew
                         .db_registry
-                        .register_readonly_sqlite_file(db_key.clone(), canon_target);
+                        .open_confined_sqlite_file(db_key.clone(), &canon_target)
+                    {
+                        return EvalOut::Stopped(map_db_err_to_bug(err));
+                    }
+                    record_untracked_input();
                     EvalOut::Ok(Val::CapReadDB {
                         handle: CapHandle::Real,
                         db: db_key,
@@ -3608,7 +3617,7 @@ impl<'a> Evaluator<'a> {
                             )))
                         }
                     } else {
-                        match self.ew.db_registry.open(db) {
+                        match self.ew.db_registry.open_with_mode(db, dry_run) {
                             Ok(c) => c.upsert_table(&effective_table, key_col, tv, dry_run),
                             Err(e) => Err(e),
                         }
@@ -3671,23 +3680,29 @@ impl<'a> Evaluator<'a> {
                             );
                         }
                     };
+                    let query_error = |err: DbError| {
+                        let message = if out_schema.row_tags.is_empty() {
+                            err.to_string()
+                        } else {
+                            "sensitive raw SQL query failed (details redacted)".to_string()
+                        };
+                        EvalOut::Ok(Val::ResErr(Box::new(Val::Text(message))))
+                    };
                     let mut sql_params = Vec::with_capacity(raw_params.len());
                     for p in raw_params {
                         match SqlParam::from_val(p) {
                             Ok(sp) => sql_params.push(sp),
-                            Err(e) => {
-                                return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(
-                                    e.to_string(),
-                                ))));
-                            }
+                            Err(e) => return query_error(e),
                         }
                     }
                     let target_db = if cap_db.is_empty() { db } else { cap_db };
-                    let conn = match self.ew.db_registry.open(target_db) {
+                    let conn = match self
+                        .ew
+                        .db_registry
+                        .open_with_mode(target_db, self.ew.dry_run)
+                    {
                         Ok(c) => c,
-                        Err(e) => {
-                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string()))));
-                        }
+                        Err(e) => return query_error(e),
                     };
                     match conn.query_batches_readonly(
                         sql,
@@ -3696,15 +3711,20 @@ impl<'a> Evaluator<'a> {
                         crate::vm::batch::DEFAULT_BATCH_SIZE,
                     ) {
                         Ok(vt) => {
+                            record_untracked_input();
                             if self.ew.dry_run {
+                                let rows = if out_schema.row_tags.is_empty() {
+                                    format!("{} rows", vt.total_rows())
+                                } else {
+                                    "row count redacted".to_string()
+                                };
                                 self.ew.world.stdout.push(format!(
-                                    "[DRY-RUN] RawReadDB({target_db}).raw_sql: read-only query ({} rows)",
-                                    vt.total_rows()
+                                    "[DRY-RUN] RawReadDB({target_db}).raw_sql: read-only query ({rows})"
                                 ));
                             }
                             EvalOut::Ok(Val::ResOk(Box::new(Val::Columnar(Arc::new(vt)))))
                         }
-                        Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string())))),
+                        Err(e) => query_error(e),
                     }
                 } else {
                     EvalOut::Failed("RawReadDB.raw_sql expects (RawReadDB, params)".to_string())
@@ -3716,55 +3736,22 @@ impl<'a> Evaluator<'a> {
                 coerce_integral_floats,
                 require_verified,
             } => match args {
-                [Val::CapReadFiles(handle), Val::Text(path)] => {
-                    if *require_verified && *handle == CapHandle::Real {
-                        let resolved = match &self.ew.work_dir {
-                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                            _ => PathBuf::from(path),
-                        };
-                        let trusted = self
-                            .prog
-                            .policy
-                            .as_ref()
-                            .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
-                        if let Err(e) = crate::attest::verify_artifact_trusted(&resolved, trusted) {
-                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
-                                "attestation verification failed: {e}"
-                            )))));
-                        }
-                    }
-                    self.eval_read_csv_with_opts(
-                        schema,
-                        *handle,
-                        path,
-                        *error_on_bad_rows,
-                        *coerce_integral_floats,
-                    )
-                }
+                [Val::CapReadFiles(handle), Val::Text(path)] => self.eval_read_csv_with_opts(
+                    schema,
+                    *handle,
+                    path,
+                    *error_on_bad_rows,
+                    *coerce_integral_floats,
+                    *require_verified,
+                ),
                 _ => EvalOut::Failed("read_csv expects (ReadFiles, path)".to_string()),
             },
             ExecHostOp::ReadParquetVerified(schema_name) => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
-                    if *handle == CapHandle::Real {
-                        let resolved = match &self.ew.work_dir {
-                            Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                            _ => PathBuf::from(path),
-                        };
-                        let trusted = self
-                            .prog
-                            .policy
-                            .as_ref()
-                            .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
-                        if let Err(e) = crate::attest::verify_artifact_trusted(&resolved, trusted) {
-                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
-                                "attestation verification failed: {e}"
-                            )))));
-                        }
-                    }
                     let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
                         return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
                     };
-                    self.eval_read_parquet(&cs.decl.schema, *handle, path)
+                    self.eval_read_parquet(&cs.decl.schema, *handle, path, true)
                 }
                 _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
             },
@@ -4184,7 +4171,7 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::Unit)
             }
             (HostOp::ReadCsv(schema_name), [Val::CapReadFiles(handle), Val::Text(path)]) => {
-                self.eval_read_csv_with_opts(schema_name, *handle, path, false, false)
+                self.eval_read_csv_with_opts(schema_name, *handle, path, false, false, false)
             }
             (
                 HostOp::WriteFile
@@ -4214,7 +4201,7 @@ impl<'a> Evaluator<'a> {
                 })
             }
             (HostOp::ReadParquet(schema_tt), [Val::CapReadFiles(handle), Val::Text(path)]) => {
-                self.eval_read_parquet(schema_tt, *handle, path)
+                self.eval_read_parquet(schema_tt, *handle, path, false)
             }
             (
                 HostOp::HttpsGetJson,
@@ -4429,6 +4416,65 @@ impl<'a> Evaluator<'a> {
         EvalOut::Ok(Val::Unit)
     }
 
+    fn resolve_input_path(&self, path: &str) -> PathBuf {
+        match &self.ew.work_dir {
+            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+            _ => PathBuf::from(path),
+        }
+    }
+
+    fn resolve_read_path(&self, path: &str) -> PathBuf {
+        let resolved = self.resolve_input_path(path);
+        let Some(name) = resolved.file_name() else {
+            return resolved;
+        };
+        let parent = resolved
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ATTEST_WRITTEN_PATHS
+            .with(|slot| {
+                let slot = slot.borrow();
+                let sink = slot.as_ref()?;
+                let target = parent.canonicalize().ok()?.join(name);
+                let guard = sink.lock().ok()?;
+                guard
+                    .written
+                    .iter()
+                    .find(|w| w.staged.target == target)
+                    .map(|w| w.staged.path().to_path_buf())
+            })
+            .unwrap_or(resolved)
+    }
+
+    fn read_verified_input(&self, path: &str) -> Result<Vec<u8>, String> {
+        if !self.ew.live_io {
+            return Err(format!("file I/O disabled in spec mode: {path}"));
+        }
+        if self.resolve_read_path(path) != self.resolve_input_path(path) {
+            return Err("an output staged by the current run is not yet attested".to_string());
+        }
+        let trusted = self
+            .prog
+            .policy
+            .as_ref()
+            .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
+        crate::attest::load_verified_artifact(&self.resolve_input_path(path), trusted)
+            .map(|(_, bytes)| bytes)
+            .map_err(|err| format!("attestation verification failed: {err}"))
+    }
+
+    fn open_input(&self, path: &str, require_verified: bool) -> Result<Box<dyn Read>, String> {
+        if require_verified {
+            self.read_verified_input(path)
+                .map(|bytes| Box::new(Cursor::new(bytes)) as Box<dyn Read>)
+        } else {
+            File::open(self.resolve_read_path(path))
+                .map(|file| Box::new(file) as Box<dyn Read>)
+                .map_err(|err| format!("{path}: {err}"))
+        }
+    }
+
     fn eval_read_csv_with_opts(
         &mut self,
         schema_name: &str,
@@ -4436,6 +4482,7 @@ impl<'a> Evaluator<'a> {
         path: &str,
         error_on_bad_rows: bool,
         coerce_integral_floats: bool,
+        require_verified: bool,
     ) -> EvalOut {
         let Some(cs) = self.prog.find_schema(schema_name) else {
             return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
@@ -4528,38 +4575,28 @@ impl<'a> Evaluator<'a> {
                             "file I/O disabled in spec mode: {path}"
                         )))));
                     }
-                    let resolved = match &self.ew.work_dir {
-                        Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                        _ => std::path::PathBuf::from(path),
-                    };
-                    let reader = match open_auto_decoded_file(&resolved) {
-                        Ok(r) => {
-                            record_thread_input_file(path, &resolved);
-                            r
-                        }
-                        Err(e) => {
-                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
-                                "{path}: {e}"
-                            )))));
-                        }
-                    };
-                    read_csv_stream_to_vm_table_with_options(
-                        reader,
-                        &schema_tt,
-                        delimiter,
-                        vm_cfg.batch_size,
-                        opts,
-                        &fast_constraints,
-                        |ci, val| {
-                            self.eval_schema_constraint(
-                                &self_cols,
-                                &constraints,
-                                ci,
-                                val,
-                                &empty_env,
+                    match self.open_input(path, require_verified) {
+                        Ok(input) => decode_input(path, input, |reader| {
+                            read_csv_stream_to_vm_table_with_options(
+                                reader,
+                                &schema_tt,
+                                delimiter,
+                                vm_cfg.batch_size,
+                                opts,
+                                &fast_constraints,
+                                |ci, val| {
+                                    self.eval_schema_constraint(
+                                        &self_cols,
+                                        &constraints,
+                                        ci,
+                                        val,
+                                        &empty_env,
+                                    )
+                                },
                             )
-                        },
-                    )
+                        }),
+                        Err(err) => Err(err),
+                    }
                 }
             };
             return match parsed {
@@ -4612,24 +4649,26 @@ impl<'a> Evaluator<'a> {
                         "file I/O disabled in spec mode: {path}"
                     )))));
                 }
-                let resolved = match &self.ew.work_dir {
-                    Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                    _ => std::path::PathBuf::from(path),
-                };
-                let reader = match open_auto_decoded_file(&resolved) {
-                    Ok(r) => {
-                        record_thread_input_file(path, &resolved);
-                        r
-                    }
-                    Err(e) => {
-                        return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
-                            "{path}: {e}"
-                        )))));
-                    }
-                };
-                read_csv_stream_with_options(reader, &schema_tt, delimiter, opts, |ci, val| {
-                    self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
-                })
+                match self.open_input(path, require_verified) {
+                    Ok(input) => decode_input(path, input, |reader| {
+                        read_csv_stream_with_options(
+                            reader,
+                            &schema_tt,
+                            delimiter,
+                            opts,
+                            |ci, val| {
+                                self.eval_schema_constraint(
+                                    &self_cols,
+                                    &constraints,
+                                    ci,
+                                    val,
+                                    &empty_env,
+                                )
+                            },
+                        )
+                    }),
+                    Err(err) => Err(err),
+                }
             }
         };
         match parsed {
@@ -4691,24 +4730,20 @@ impl<'a> Evaluator<'a> {
                         "file I/O disabled in spec mode: {path}"
                     )))));
                 }
-                let resolved = match &self.ew.work_dir {
-                    Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                    _ => std::path::PathBuf::from(path),
-                };
-                let reader = match open_auto_decoded_file(&resolved) {
-                    Ok(r) => {
-                        record_thread_input_file(path, &resolved);
-                        r
-                    }
-                    Err(e) => {
-                        return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
-                            "{path}: {e}"
-                        )))));
-                    }
-                };
-                read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
-                    self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
-                })
+                match self.open_input(path, false) {
+                    Ok(input) => decode_input(path, input, |reader| {
+                        read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
+                            self.eval_schema_constraint(
+                                &self_cols,
+                                &constraints,
+                                ci,
+                                val,
+                                &empty_env,
+                            )
+                        })
+                    }),
+                    Err(err) => Err(err),
+                }
             }
         };
         match parsed {
@@ -5066,11 +5101,8 @@ impl<'a> Evaluator<'a> {
                 if !self.ew.live_io {
                     return Err(format!("file I/O disabled in spec mode: {path}"));
                 }
-                let resolved = match &self.ew.work_dir {
-                    Some(base) if !Path::new(path).is_absolute() => base.join(path),
-                    _ => std::path::PathBuf::from(path),
-                };
-                let bytes = fs::read(&resolved).map_err(|e| format!("{path}: {e}"))?;
+                let bytes =
+                    fs::read(self.resolve_read_path(path)).map_err(|e| format!("{path}: {e}"))?;
                 record_thread_input_bytes(path, &bytes);
                 Ok(bytes)
             }
@@ -5117,8 +5149,20 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_read_parquet(&mut self, schema_tt: &TableTy, handle: CapHandle, path: &str) -> EvalOut {
-        let bytes = match self.read_file_bytes(handle, path) {
+    fn eval_read_parquet(
+        &mut self,
+        schema_tt: &TableTy,
+        handle: CapHandle,
+        path: &str,
+        require_verified: bool,
+    ) -> EvalOut {
+        let input = if require_verified && handle == CapHandle::Real {
+            self.read_verified_input(path)
+                .inspect(|bytes| record_thread_input_bytes(path, bytes))
+        } else {
+            self.read_file_bytes(handle, path)
+        };
+        let bytes = match input {
             Ok(b) => b,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
@@ -6150,7 +6194,7 @@ impl<'a> Evaluator<'a> {
                             .and_then(|l| l.find_db(db))
                             .and_then(|d| d.resolve_table(table_name).ok())
                             .map_or_else(|| table_name.clone(), |t| t.name.clone());
-                        let conn = match self.ew.db_registry.open(db) {
+                        let conn = match self.ew.db_registry.open_with_mode(db, self.ew.dry_run) {
                             Ok(c) => c,
                             Err(e) => return EvalOut::Stopped(map_db_err_to_bug(e)),
                         };
@@ -7813,7 +7857,7 @@ fn eval_window(mut tv: TableVal, items: &[WindowItem]) -> EvalOut {
 }
 
 fn eval_fill_gaps(
-    tv: TableVal,
+    mut tv: TableVal,
     col: &str,
     step_micros: i64,
     over: &[Ident],
@@ -7822,7 +7866,14 @@ fn eval_fill_gaps(
     let Some(t_idx) = tv.cols.iter().position(|c| c.name == col) else {
         return EvalOut::Failed(format!("fill_gaps: missing col `{col}`"));
     };
-    if step_micros <= 0 || tv.rows.is_empty() {
+    let is_date = tv.cols[t_idx].ty == ScalarTy::Date;
+    let step = if is_date {
+        step_micros / crate::formats::time::MICROS_PER_DAY
+    } else {
+        step_micros
+    };
+    tv.cols = fill_gaps_output_cols(&tv.cols, col, over, fill);
+    if step <= 0 || tv.rows.is_empty() {
         return EvalOut::Ok(Val::Table(tv));
     }
     let over_idxs: Vec<usize> = over
@@ -7860,7 +7911,6 @@ fn eval_fill_gaps(
             }
             continue;
         };
-        let is_date = matches!(grows[0].cells[t_idx], Val::Date(_));
         let mut cur = min_t;
         while cur <= max_t {
             let t_val = if is_date {
@@ -7888,13 +7938,22 @@ fn eval_fill_gaps(
                     group_meta: None,
                 });
             }
-            match cur.checked_add(step_micros) {
+            match cur.checked_add(step) {
                 Some(n) => cur = n,
                 None => break,
             }
         }
     }
 
+    for row in &mut out_rows {
+        for (cell, col) in row.cells.iter_mut().zip(&tv.cols) {
+            if matches!(col.ty, ScalarTy::Option(_))
+                && !matches!(cell, Val::OptNone | Val::OptSome(_))
+            {
+                *cell = Val::OptSome(Box::new(std::mem::replace(cell, Val::OptNone)));
+            }
+        }
+    }
     EvalOut::Ok(Val::Table(TableVal {
         cols: tv.cols,
         rows: out_rows,
@@ -8837,11 +8896,55 @@ fn write_file_maybe_private(
         Some(base) => base.join(full_rel),
         None => PathBuf::from(full_rel),
     };
-    let result = write_file_maybe_private_inner(&out_path, work_dir, full_rel, private, writer);
-    if result.is_ok() {
-        record_thread_written_path(out_path, private);
+    let sink = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().clone());
+    let Some(sink) = sink else {
+        return write_file_maybe_private_inner(&out_path, work_dir, full_rel, private, writer);
+    };
+    if full_rel
+        .to_ascii_lowercase()
+        .ends_with(".dana-receipt.json")
+    {
+        return Err(io::Error::other(
+            "the .dana-receipt.json suffix is reserved for attestation",
+        ));
     }
-    result
+    if private {
+        #[cfg(unix)]
+        ensure_private_dir_chain(work_dir, full_rel)?;
+    } else if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let staged = crate::attest::StagedWrite::new(&out_path, private, writer)?;
+    let mut guard = sink
+        .lock()
+        .map_err(|_| io::Error::other("attestation collector unavailable"))?;
+    let entry = AttestWrittenFile {
+        path: out_path,
+        is_private: private,
+        staged,
+    };
+    if let Some(previous) = guard
+        .written
+        .iter_mut()
+        .find(|w| w.staged.target == entry.staged.target)
+    {
+        *previous = AttestWrittenFile {
+            is_private: previous.is_private || entry.is_private,
+            ..entry
+        };
+    } else {
+        guard.written.push(entry);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct AttestScope(Option<Arc<std::sync::Mutex<AttestCollector>>>);
+
+impl Drop for AttestScope {
+    fn drop(&mut self) {
+        ATTEST_WRITTEN_PATHS.with(|slot| slot.replace(self.0.take()));
+    }
 }
 
 std::thread_local! {
@@ -8849,28 +8952,52 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn record_thread_written_path(path: PathBuf, is_private: bool) {
-    ATTEST_WRITTEN_PATHS.with(|slot| {
-        if let Some(ref sink) = *slot.borrow()
-            && let Ok(mut guard) = sink.lock()
-        {
-            if let Some(existing) = guard.written.iter_mut().find(|w| w.path == path) {
-                existing.is_private |= is_private;
-            } else {
-                guard.written.push(AttestWrittenFile { path, is_private });
-            }
-        }
-    });
+struct DigestingReader<R> {
+    inner: R,
+    sha: Sha256,
+    eof: bool,
 }
 
-fn record_thread_input_file(display_path: &str, disk_path: &Path) {
-    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
-    if !should_hash {
-        return;
+impl<R: Read> Read for DigestingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.sha.update(&buf[..n]);
+        self.eof = n == 0;
+        Ok(n)
     }
-    let Some(digest) = crate::attest::sha256_file_hex(disk_path) else {
-        return;
+}
+
+fn decode_input<T>(
+    path: &str,
+    mut input: impl Read,
+    parse: impl FnOnce(AutoDecodeReader<&mut dyn Read>) -> Result<T, String>,
+) -> Result<T, String> {
+    if !ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+        let reader = AutoDecodeReader::new(&mut input as &mut dyn Read)
+            .map_err(|err| format!("{path}: {err}"))?;
+        return parse(reader);
+    }
+    let mut input = DigestingReader {
+        inner: input,
+        sha: Sha256::new(),
+        eof: false,
     };
+    let parsed = AutoDecodeReader::new(&mut input as &mut dyn Read)
+        .map_err(|err| format!("{path}: {err}"))
+        .and_then(parse);
+    // Decoder EOF may precede raw EOF. Finish the digest on the same handle.
+    io::copy(&mut input, &mut io::sink()).map_err(|err| {
+        record_untracked_input();
+        format!("{path}: failed to finish attestation digest: {err}")
+    })?;
+    record_thread_input_digest(path, to_hex_lower(&input.sha.finalize()));
+    parsed
+}
+
+fn record_thread_input_digest(display_path: &str, digest: String) {
     ATTEST_WRITTEN_PATHS.with(|slot| {
         if let Some(ref sink) = *slot.borrow()
             && let Ok(mut guard) = sink.lock()
@@ -8884,19 +9011,17 @@ fn record_thread_input_file(display_path: &str, disk_path: &Path) {
 }
 
 fn record_thread_input_bytes(display_path: &str, bytes: &[u8]) {
-    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
-    if !should_hash {
-        return;
+    if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+        record_thread_input_digest(display_path, to_hex_lower(&sha256(bytes)));
     }
-    let digest = crate::formats::crypto::to_hex_lower(&crate::formats::crypto::sha256(bytes));
+}
+
+fn record_untracked_input() {
     ATTEST_WRITTEN_PATHS.with(|slot| {
         if let Some(ref sink) = *slot.borrow()
             && let Ok(mut guard) = sink.lock()
         {
-            let entry = (display_path.to_string(), digest);
-            if !guard.inputs.contains(&entry) {
-                guard.inputs.push(entry);
-            }
+            guard.has_untracked_inputs = true;
         }
     });
 }
@@ -8937,78 +9062,7 @@ fn write_file_maybe_private_inner(
 
     #[cfg(unix)]
     ensure_private_dir_chain(work_dir, full_rel)?;
-    #[cfg(not(unix))]
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "private: true owner-only permissions (0700/0600) are not enforced on this platform",
-        ));
-    }
-
-    let parent_dir = match out_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let file_name = out_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dana_out");
-    let pid = std::process::id();
-    let mut tmp_opt: Option<(PathBuf, File)> = None;
-    let mut last_err: Option<io::Error> = None;
-    for _ in 0..16 {
-        let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent_dir.join(format!(".{file_name}.dana-tmp.{pid}.{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(f) => {
-                tmp_opt = Some((candidate, f));
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                last_err = Some(e);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let Some((tmp_path, mut file)) = tmp_opt else {
-        return Err(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "failed to allocate temporary private output file",
-            )
-        }));
-    };
-
-    let write_res: io::Result<()> = (|| {
-        writer(&mut file)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(file);
-
-    #[cfg(unix)]
-    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp_path, out_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    crate::attest::StagedWrite::new(out_path, true, writer)?.publish()
 }
 
 fn unwrap_opt_cell(mut v: &Val) -> Option<&Val> {

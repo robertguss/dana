@@ -1,4 +1,4 @@
-//! Safe RAII wrapper around the vendored static SQLite 3.47.2 C amalgamation (`third_party/sqlite`).
+//! Safe RAII wrapper around the vendored static SQLite C amalgamation (`third_party/sqlite`).
 //!
 //! All raw `sqlite3*` and `sqlite3_stmt*` pointers are strictly confined to this module,
 //! documented with explicit `// SAFETY:` invariants, and released deterministically via `Drop`.
@@ -16,11 +16,20 @@ use std::slice;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+pub(crate) const SQLITE_AUTH: c_int = 23;
+const SQLITE_DENY: c_int = 1;
+const SQLITE_READ: c_int = 20;
+const SQLITE_SELECT: c_int = 21;
+const SQLITE_FUNCTION: c_int = 31;
+const SQLITE_RECURSIVE: c_int = 33;
 
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
+const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
+const SQLITE_DBCONFIG_FP_DIGITS: c_int = 1023;
 
 const SQLITE_INTEGER: c_int = 1;
 const SQLITE_FLOAT: c_int = 2;
@@ -47,6 +56,29 @@ struct Sqlite3Stmt {
     _opaque: [u8; 0],
 }
 
+type SqliteAuthorizer = extern "C" fn(
+    *mut c_void,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+) -> c_int;
+
+extern "C" fn authorize_read_only(
+    _: *mut c_void,
+    action: c_int,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    match action {
+        SQLITE_READ | SQLITE_SELECT | SQLITE_FUNCTION | SQLITE_RECURSIVE => SQLITE_OK,
+        _ => SQLITE_DENY,
+    }
+}
+
 unsafe extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,
@@ -55,6 +87,12 @@ unsafe extern "C" {
         z_vfs: *const c_char,
     ) -> c_int;
     fn sqlite3_close_v2(db: *mut Sqlite3) -> c_int;
+    fn sqlite3_db_config(db: *mut Sqlite3, op: c_int, ...) -> c_int;
+    fn sqlite3_set_authorizer(
+        db: *mut Sqlite3,
+        callback: Option<SqliteAuthorizer>,
+        auth_context: *mut c_void,
+    ) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut Sqlite3,
         z_sql: *const c_char,
@@ -169,7 +207,7 @@ impl fmt::Debug for SqliteConn {
 }
 
 impl SqliteConn {
-    /// Return the linked vendored `sqlite3` version string (e.g. `"3.47.2"`).
+    /// Return the linked vendored `sqlite3` version string.
     #[must_use]
     pub fn libversion() -> String {
         // SAFETY: `sqlite3_libversion` returns a static NUL-terminated ASCII version string.
@@ -178,11 +216,46 @@ impl SqliteConn {
             .into_owned()
     }
 
-    /// Open a SQLite database at `path` (or `":memory:"`) with a 5,000 ms busy timeout.
+    /// Open a SQLite database by path, `file:` URI, or `":memory:"`, with a 5,000 ms busy timeout.
     ///
     /// # Errors
     /// Returns [`SqliteFfiError`] if `path` contains an interior NUL byte or SQLite cannot open it.
     pub fn open(path: &str, mode: SqliteOpenMode) -> Result<Self, SqliteFfiError> {
+        let uri_flag = if path.starts_with("file:") {
+            SQLITE_OPEN_URI
+        } else {
+            0
+        };
+        Self::open_with_flags(path, mode, uri_flag)
+    }
+
+    pub(crate) fn open_path(path: &str, mode: SqliteOpenMode) -> Result<Self, SqliteFfiError> {
+        Self::open_with_flags(path, mode, 0)
+    }
+
+    pub(crate) fn open_confined(path: &str) -> Result<Self, SqliteFfiError> {
+        Self::open_with_flags(path, SqliteOpenMode::ReadOnly, SQLITE_OPEN_NOFOLLOW)
+    }
+
+    pub(crate) fn set_read_authorizer(&self, enabled: bool) -> Result<(), SqliteFfiError> {
+        let callback: Option<SqliteAuthorizer> = enabled.then_some(authorize_read_only);
+        // SAFETY: The connection is live and the callback references no context.
+        let rc = unsafe { sqlite3_set_authorizer(self.db, callback, ptr::null_mut()) };
+        if rc == SQLITE_OK {
+            Ok(())
+        } else {
+            Err(SqliteFfiError::new(
+                rc,
+                "could not configure SQLite query authorization",
+            ))
+        }
+    }
+
+    fn open_with_flags(
+        path: &str,
+        mode: SqliteOpenMode,
+        extra_flags: c_int,
+    ) -> Result<Self, SqliteFfiError> {
         let c_path = CString::new(path)
             .map_err(|_| SqliteFfiError::new(-1, "sqlite path contains interior NUL byte"))?;
         let flags = match mode {
@@ -190,7 +263,7 @@ impl SqliteConn {
                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
             }
             SqliteOpenMode::ReadOnly => SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
-        };
+        } | extra_flags;
         let mut db: *mut Sqlite3 = ptr::null_mut();
         // SAFETY: `c_path` is a valid NUL-terminated C string, `db` is a valid out-pointer,
         // and `ptr::null()` selects the default VFS.
@@ -216,6 +289,19 @@ impl SqliteConn {
             ));
         }
         let conn = Self { db };
+        // SAFETY: `db` is live and FP_DIGITS takes a C int and an optional int output pointer.
+        // Preserve SQLite's pre-3.52 text conversion without changing stored Float values.
+        let rc = unsafe {
+            sqlite3_db_config(
+                db,
+                SQLITE_DBCONFIG_FP_DIGITS,
+                15 as c_int,
+                ptr::null_mut::<c_int>(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(conn.last_error(rc));
+        }
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT_MS)?;
         Ok(conn)
     }

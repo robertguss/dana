@@ -144,7 +144,6 @@ const MAX_LOOP_FIXPOINT_ITERS: usize = 64;
 const TY_UPSERT_STATS: &str = "__UpsertStats";
 const TY_JSON_RESPONSE: &str = "__JsonResponse";
 const TY_IN_MEMORY_FILES: &str = "__InMemoryFiles";
-const TY_FAKE_SECRET: &str = "__FakeSecret";
 const TAG_FAKE_NET_DEFAULT: &str = "__fake_net_default";
 const TY_TABLE_ROW_PREFIX: &str = "__TableRow$";
 const TY_UNRESOLVED_LIST_ELEM: &str = "__UnresolvedElem";
@@ -864,9 +863,8 @@ impl<'a> Checker<'a> {
                             Diagnostic::error(
                                 DiagCode::PrivacyError,
                                 format!(
-                                    "`RawReadDB({db})` accesses `schema.lock` database `{db}` whose locked tables carry sensitivity tags {:?}; declare `RawReadDB({db}, allows: {:?})`",
-                                    db_tags.elems(),
-                                    db_tags.elems()
+                                    "`RawReadDB({db})` accesses `schema.lock` database `{db}` with sensitivity tags; declare `RawReadDB({db}, allows: [{}])`",
+                                    db_tags.elems().join(", ")
                                 ),
                             )
                             .with_span(span),
@@ -3582,16 +3580,7 @@ impl<'a> Checker<'a> {
                 LTy::public(Ty::Text),
             ),
             ExprKind::Bool(b) => (ExecExpr::Lit(Literal::Bool(*b)), LTy::public(Ty::Bool)),
-            ExprKind::None => {
-                let inner = match expected {
-                    Some(Ty::Option(t)) => t.as_ref().clone(),
-                    _ => Ty::Unit,
-                };
-                (
-                    ExecExpr::Lit(Literal::NoneLit(inner.clone())),
-                    LTy::public(Ty::Option(Box::new(inner))),
-                )
-            }
+            ExprKind::None => check_none_literal(expected),
             ExprKind::Ident(name) => {
                 if let Some(b) = env.get(name) {
                     (ExecExpr::Var(name.clone()), b.lty.clone())
@@ -3615,14 +3604,7 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 }
                 if name == "None" && !self.ctor_to_enum.contains_key("None") {
-                    let inner = match expected {
-                        Some(Ty::Option(t)) => t.as_ref().clone(),
-                        _ => Ty::Unit,
-                    };
-                    return (
-                        ExecExpr::Lit(Literal::NoneLit(inner.clone())),
-                        LTy::public(Ty::Option(Box::new(inner))),
-                    );
+                    return check_none_literal(expected);
                 }
                 if let Some((enum_name, idx)) = self.ctor_to_enum.get(name).cloned()
                     && self.enum_ctor_visible(name)
@@ -3728,12 +3710,12 @@ impl<'a> Checker<'a> {
                             {
                                 LTy::new(lty.ty, prev.tags.union(&lty.tags))
                             } else if let (Ty::Option(p_in), Ty::Option(c_in)) = (&prev.ty, &lty.ty)
-                                && matches!(p_in.as_ref(), Ty::Unit)
+                                && is_unresolved_empty(p_in)
                             {
                                 LTy::new(Ty::Option(c_in.clone()), prev.tags.union(&lty.tags))
                             } else if let (Ty::Option(_p_in), Ty::Option(c_in)) =
                                 (&prev.ty, &lty.ty)
-                                && matches!(c_in.as_ref(), Ty::Unit)
+                                && is_unresolved_empty(c_in)
                             {
                                 LTy::new(prev.ty, prev.tags.union(&lty.tags))
                             } else if self.types_compat_no_diag(&lty.ty, &prev.ty) {
@@ -3797,12 +3779,17 @@ impl<'a> Checker<'a> {
                 };
                 if entries.is_empty() {
                     let k_lty = exp_k.unwrap_or_else(|| LTy::public(Ty::Text));
-                    let v_lty = exp_v.unwrap_or_else(|| LTy::public(Ty::Unit));
+                    let v_lty =
+                        exp_v.unwrap_or_else(|| LTy::public(Ty::Data(TY_UNRESOLVED_EMPTY.into())));
                     return (
                         ExecExpr::Prim {
                             op: ExecPrimOp::Core(PrimOp::MapLit {
                                 key_lty: k_lty.clone(),
-                                val_lty: v_lty.clone(),
+                                val_lty: if is_unresolved_empty(&v_lty.ty) {
+                                    LTy::public(Ty::Unit)
+                                } else {
+                                    v_lty.clone()
+                                },
                             }),
                             args: Vec::new(),
                         },
@@ -4651,20 +4638,18 @@ impl<'a> Checker<'a> {
                 (ex, LTy::new(Ty::Bool, tags))
             }
             BinOp::Eq | BinOp::Ne => {
-                // Refine untyped `none` (`Option(Unit)`) against concrete `Option(T)` on either side.
-                if matches!(&llty.ty, Ty::Option(li) if matches!(li.as_ref(), Ty::Unit))
-                    && matches!(&lex, ExecExpr::Lit(Literal::NoneLit(Ty::Unit)))
-                    && let Ty::Option(ri) = &rlty.ty
-                    && !matches!(ri.as_ref(), Ty::Unit)
+                // Refine polymorphic `none` against a concrete option on either side.
+                if matches!(&llty.ty, Ty::Option(li) if is_unresolved_empty(li))
+                    && matches!(&rlty.ty, Ty::Option(ri) if !is_unresolved_empty(ri))
                 {
-                    lex = ExecExpr::Lit(Literal::NoneLit(ri.as_ref().clone()));
+                    let target = LTy::new(rlty.ty.clone(), llty.tags.clone());
+                    lex = self.coerce_expr(lex, &llty, &target, span, "comparison operand");
                     llty.ty = rlty.ty.clone();
-                } else if matches!(&rlty.ty, Ty::Option(ri) if matches!(ri.as_ref(), Ty::Unit))
-                    && matches!(&rex, ExecExpr::Lit(Literal::NoneLit(Ty::Unit)))
-                    && let Ty::Option(li) = &llty.ty
-                    && !matches!(li.as_ref(), Ty::Unit)
+                } else if matches!(&rlty.ty, Ty::Option(ri) if is_unresolved_empty(ri))
+                    && matches!(&llty.ty, Ty::Option(li) if !is_unresolved_empty(li))
                 {
-                    rex = ExecExpr::Lit(Literal::NoneLit(li.as_ref().clone()));
+                    let target = LTy::new(llty.ty.clone(), rlty.tags.clone());
+                    rex = self.coerce_expr(rex, &rlty, &target, rhs.span, "comparison operand");
                     rlty.ty = llty.ty.clone();
                 }
 
@@ -6076,6 +6061,17 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                if !args.is_empty()
+                    && (cols.len() != args.len() || !crate::core::check::distinct_idents(&cols))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`distinct` expects distinct column references",
+                        )
+                        .with_span(span),
+                    );
+                }
                 let key_count = if args.is_empty() {
                     in_tt.cols.len()
                 } else {
@@ -6465,7 +6461,7 @@ impl<'a> Checker<'a> {
                 }
                 let secret_ex = if let Some(ke) = key_expr {
                     let (sex, slty) = self.check_expr(ke, env, None, pc, scope, ret_ctx);
-                    if !matches!(slty.ty, Ty::Secret(_)) {
+                    if !matches!(slty.ty, Ty::Secret(_) | Ty::FakeSecret) {
                         self.diags.push(
                             Diagnostic::error(
                                 DiagCode::CapabilityError,
@@ -8283,7 +8279,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let mut ctx_tags = in_tt.order_tags.clone();
+        let mut ctx_tags = in_tt.row_tags.union(&in_tt.order_tags);
         for c in &over {
             if let Some(cs) = in_tt.find_col(c) {
                 ctx_tags = ctx_tags.union(&cs.tags);
@@ -8545,7 +8541,12 @@ impl<'a> Checker<'a> {
                 String::new()
             }
         };
-        let mut step_micros: i64 = MICROS_PER_MINUTE;
+        let time_col = in_tt.find_col(&col);
+        let mut step_micros = if time_col.is_some_and(|c| c.ty == ScalarTy::Date) {
+            MICROS_PER_DAY
+        } else {
+            MICROS_PER_MINUTE
+        };
         let mut over = Vec::new();
         let mut fill = Vec::new();
 
@@ -8557,13 +8558,34 @@ impl<'a> Checker<'a> {
                 "every" => {
                     if let Some(us) = eval_const_duration_micros(value) {
                         step_micros = us;
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`fill_gaps` expects a constant duration for `every:`",
+                            )
+                            .with_span(value.span),
+                        );
                     }
                 }
                 "over" => {
                     if let ExprKind::List(items) = &value.kind {
                         for it in items {
                             if let ExprKind::DotField(m) = &it.kind {
-                                over.push(m.name.clone());
+                                if m.name != col
+                                    && !over.contains(&m.name)
+                                    && in_tt.find_col(&m.name).is_some()
+                                {
+                                    over.push(m.name.clone());
+                                } else {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            DiagCode::TypeError,
+                                            "`fill_gaps` partition keys must exist, be distinct, and exclude the time column",
+                                        )
+                                        .with_span(it.span),
+                                    );
+                                }
                             }
                         }
                     }
@@ -8580,7 +8602,7 @@ impl<'a> Checker<'a> {
                                 ScalarTy::Option(inner) => inner.to_ty(),
                                 other => other.to_ty(),
                             });
-                            let (ve, _) = self.check_expr(
+                            let (ve, lty) = self.check_expr(
                                 v,
                                 &HashMap::new(),
                                 target_ty.as_ref(),
@@ -8588,8 +8610,21 @@ impl<'a> Checker<'a> {
                                 LocalScopeKind::Normal,
                                 None,
                             );
-                            if let Some(l) = ve.into_lit() {
-                                fill.push((cname, l));
+                            if let (Some(target), Some(lit)) = (&target_ty, ve.into_lit())
+                                && (lty.ty == *target
+                                    || in_tt
+                                        .find_col(&cname)
+                                        .is_some_and(|c| c.ty.to_ty() == lty.ty))
+                            {
+                                fill.push((cname, lit));
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        format!("`fill_gaps` needs a type-matching literal for `.{cname}`"),
+                                    )
+                                    .with_span(v.span),
+                                );
                             }
                         }
                     }
@@ -8598,11 +8633,32 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Columns NOT in `col`, `over`, or `fill` become `Option(T)` for synthesized gap rows,
-        // and inherit `new_row_tags` + previous `order_tags` matching Core IR `FillGaps`.
-        let time_tags = in_tt
-            .find_col(&col)
-            .map_or_else(TagSet::empty, |c| c.tags.clone());
+        // Unfilled non-key columns become nullable. The executable operator
+        // visits groups in input order and picks the first row in each bucket.
+        if !col.is_empty()
+            && !time_col.is_some_and(|c| matches!(c.ty, ScalarTy::Date | ScalarTy::Timestamp))
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    "`fill_gaps` requires an existing `Date` or `Timestamp` column",
+                )
+                .with_span(span),
+            );
+        }
+        if step_micros <= 0
+            || (time_col.is_some_and(|c| c.ty == ScalarTy::Date)
+                && step_micros % MICROS_PER_DAY != 0)
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    "`fill_gaps` needs a positive step (whole days for a `Date` column)",
+                )
+                .with_span(span),
+            );
+        }
+        let time_tags = time_col.map_or_else(TagSet::empty, |c| c.tags.clone());
         let over_tags = TagSet::union_list(
             over.iter()
                 .filter_map(|k| in_tt.find_col(k).map(|c| &c.tags)),
@@ -8612,16 +8668,10 @@ impl<'a> Checker<'a> {
         let mut out_tt = in_tt;
         clear_table_grouping(&mut out_tt);
         out_tt.row_tags = new_row_tags.clone();
-        out_tt.order_tags = TagSet::empty();
+        out_tt.order_tags = prev_order_tags.union(&over_tags);
+        out_tt.cols = fill_gaps_output_cols(&out_tt.cols, &col, &over, &fill);
         for c in &mut out_tt.cols {
-            let is_key = c.name == col || over.contains(&c.name);
-            let is_filled = fill.iter().any(|(fnm, _)| *fnm == c.name);
-            c.agg_kind = AggKind::Raw;
-            c.bucketed = false;
-            if !is_key {
-                if !is_filled {
-                    c.ty = ensure_option_scalar(&c.ty);
-                }
+            if c.name != col && !over.contains(&c.name) {
                 c.tags = c.tags.union(&new_row_tags).union(&prev_order_tags);
             }
         }
@@ -8736,7 +8786,7 @@ impl<'a> Checker<'a> {
         let out_tt = TableTy {
             cols: out_cols,
             row_tags: new_row_tags,
-            order_tags: TagSet::empty(),
+            order_tags: in_tt.order_tags,
             grouped_by: None,
             summarized: false,
             distinct_by: None,
@@ -9191,8 +9241,13 @@ impl<'a> Checker<'a> {
             &suffixes,
         ) {
             Ok(cols) => cols,
-            Err(_) => {
-                // Recovery layout when a join column collision diagnostic was emitted above.
+            Err(error) => {
+                if suffixes.is_some() {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::TypeError, error.to_string()).with_span(span),
+                    );
+                }
+                // Recovery layout after a join column collision diagnostic.
                 match kind {
                     JoinKind::Semi | JoinKind::Anti => left_tt.cols.clone(),
                     _ => {
@@ -9444,7 +9499,7 @@ impl<'a> Checker<'a> {
                         self.check_expr(index, env, key_hint.as_ref(), pc, scope, ret_ctx);
                     match &cur_lty.ty {
                         Ty::Map { key, val } => {
-                            if ilty.ty != key.ty {
+                            let iex = if !self.types_compat_no_diag(&ilty.ty, &key.ty) {
                                 self.diags.push(
                                     Diagnostic::error(
                                         DiagCode::TypeError,
@@ -9455,7 +9510,12 @@ impl<'a> Checker<'a> {
                                     )
                                     .with_span(index.span),
                                 );
-                            }
+                                iex
+                            } else if ilty.ty != key.ty {
+                                surface_type_coerce(iex)
+                            } else {
+                                iex
+                            };
                             (
                                 ExecExpr::Prim {
                                     op: ExecPrimOp::Core(PrimOp::MapGet),
@@ -10464,10 +10524,10 @@ impl<'a> Checker<'a> {
                 };
                 (
                     ExecExpr::Host {
-                        op: ExecHostOp::Core(HostOp::FakeSecret(TY_FAKE_SECRET.to_string())),
+                        op: ExecHostOp::Core(HostOp::FakeSecret(String::new())),
                         args: vec![sex],
                     },
-                    LTy::public(Ty::Secret(TY_FAKE_SECRET.to_string())),
+                    LTy::public(Ty::FakeSecret),
                 )
             }
             ("Https", "fake") => {
@@ -11420,6 +11480,18 @@ impl<'a> Checker<'a> {
                 );
             }
             (Ty::ReadFiles, "open_sqlite") => {
+                if self
+                    .schema_lock
+                    .is_some_and(SchemaLockFile::has_sensitive_columns)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "`files.open_sqlite` cannot identify a database in a sensitive `schema.lock`; use a named `ReadDB` binding",
+                        )
+                        .with_span(span),
+                    );
+                }
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     self.diags.push(
                         Diagnostic::error(
@@ -11460,20 +11532,13 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Text { value, .. },
                     ..
                 } = path_e
-                    && (value.trim().is_empty()
-                        || value.contains('\0')
-                        || value.contains("://")
-                        || value.starts_with("sqlite:")
-                        || value.starts_with("file:")
-                        || std::path::Path::new(value)
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir)))
+                    && !crate::core::check::is_plain_sqlite_path(value)
                 {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::CapabilityError,
                             format!(
-                                "`files.open_sqlite` path `{value}` must be a plain file path without URI schemes or `..` traversal"
+                                "`files.open_sqlite` path `{value}` must be a plain workspace-relative path without URI schemes or `..` traversal"
                             ),
                         )
                         .with_span(path_e.span),
@@ -12014,11 +12079,18 @@ impl<'a> Checker<'a> {
                                 )
                                 .with_span(pe.span),
                             );
-                        } else if member.name == "write_xlsx" && !matches!(lty.ty, Ty::Table(_)) {
+                        } else if member.name == "write_xlsx"
+                            && if is_xlsx_sheets_arg {
+                                !matches!(&lty.ty, Ty::Map { key, val }
+                                    if key.ty == Ty::Text && matches!(val.ty, Ty::Table(_)))
+                            } else {
+                                !matches!(lty.ty, Ty::Table(_))
+                            }
+                        {
                             self.diags.push(
                                 Diagnostic::error(
                                     DiagCode::TypeError,
-                                    "`out.write_xlsx` requires a `Table` or `sheets: { ... }` map of `Table`s",
+                                    "`out.write_xlsx` requires a `Table` or `sheets:` with a `Map(Text, Table)`",
                                 )
                                 .with_span(pe.span),
                             );
@@ -12577,73 +12649,33 @@ impl<'a> Checker<'a> {
                     ExecExpr::Tuple(Vec::new())
                 };
 
-                let mut locked_query_tags = TagSet::empty();
-                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
-                    for locked_tbl in &locked_db.tables {
-                        if !sql_mentions_locked_table(&sql, &locked_tbl.name) {
-                            continue;
-                        }
-                        for locked_col in &locked_tbl.cols {
-                            if locked_col.tags.is_empty() {
-                                continue;
-                            }
-                            let Some(out_col) = cs
-                                .decl
-                                .schema
-                                .cols
+                // SQL is opaque to the checker. Views and subqueries can make any
+                // locked column affect any result column or the row count.
+                let locked_query_tags = self.schema_lock.and_then(|l| l.find_db(db)).map_or_else(
+                    TagSet::empty,
+                    |locked| {
+                        TagSet::union_list(
+                            locked
+                                .tables
                                 .iter()
-                                .find(|c| c.name.eq_ignore_ascii_case(&locked_col.name))
-                            else {
-                                continue;
-                            };
-                            if !locked_col.tags.is_subset(&out_col.tags) {
-                                let missing = locked_col.tags.diff(&out_col.tags);
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        DiagCode::PrivacyError,
-                                        format!(
-                                            "`RawReadDB.raw_sql` column `{}` from locked table `{}` requires sensitivity tags {:?}, but output schema `{schema_name}` provides {:?} (missing {:?})",
-                                            locked_col.name,
-                                            locked_tbl.name,
-                                            locked_col.tags.elems(),
-                                            out_col.tags.elems(),
-                                            missing.elems()
-                                        ),
-                                    )
-                                    .with_span(span),
-                                );
-                            }
-                        }
-                    }
-
-                    let mentioned: Vec<_> = locked_db
-                        .tables
-                        .iter()
-                        .filter(|t| sql_mentions_locked_table(&sql, &t.name))
-                        .collect();
-                    let candidates: Vec<_> = if mentioned.is_empty() {
-                        locked_db.tables.iter().collect()
-                    } else {
-                        mentioned
-                    };
-                    let out_total_tags = cs.decl.schema.total_tags();
-                    for locked_tbl in candidates {
-                        let tbl_tags = TagSet::union_list(locked_tbl.cols.iter().map(|c| &c.tags));
-                        locked_query_tags = locked_query_tags.union(&tbl_tags);
-                        if !tbl_tags.is_subset(&out_total_tags) {
-                            let missing = tbl_tags.diff(&out_total_tags);
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::PrivacyError,
-                                    format!(
-                                        "`RawReadDB.raw_sql` on locked table `{}` in `schema.lock` accesses sensitivity tags {:?}, which are missing from output schema `{schema_name}` (prevents SQL alias laundering)",
-                                        locked_tbl.name,
-                                        missing.elems()
-                                    ),
-                                )
-                                .with_span(span),
-                            );
-                        }
+                                .flat_map(|t| t.cols.iter().map(|c| &c.tags)),
+                        )
+                    },
+                );
+                for col in &cs.decl.schema.cols {
+                    let missing = locked_query_tags.diff(&col.tags);
+                    if !missing.is_empty() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::PrivacyError,
+                                format!(
+                                    "`RawReadDB.raw_sql` output column `{}` in `{schema_name}` requires `schema.lock` database tags [{}]",
+                                    col.name,
+                                    missing.elems().join(", ")
+                                ),
+                            )
+                            .with_span(span),
+                        );
                     }
                 }
                 let taint = param_tags.union(pc);
@@ -14072,6 +14104,13 @@ impl<'a> Checker<'a> {
         let mut arms: Vec<(ExecExpr, ExecExpr, LTy, Span)> = Vec::with_capacity(1 + else_ifs.len());
 
         let (c0, cl0) = self.check_expr(cond, env, Some(&Ty::Bool), &cur_pc, scope, ret_ctx);
+        let c0 = self.coerce_expr(
+            c0,
+            &cl0,
+            &LTy::new(Ty::Bool, cl0.tags.clone()),
+            cond.span,
+            "`if` condition",
+        );
         cur_pc = cur_pc.union(&cl0.tags);
         let (t0, tl0) = self.check_expr(then_expr, env, expected, &cur_pc, scope, ret_ctx);
         let target_ty = expected.cloned().unwrap_or_else(|| tl0.ty.clone());
@@ -14080,6 +14119,13 @@ impl<'a> Checker<'a> {
 
         for (ec, et) in else_ifs {
             let (cex, clty) = self.check_expr(ec, env, Some(&Ty::Bool), &cur_pc, scope, ret_ctx);
+            let cex = self.coerce_expr(
+                cex,
+                &clty,
+                &LTy::new(Ty::Bool, clty.tags.clone()),
+                ec.span,
+                "`else if` condition",
+            );
             cur_pc = cur_pc.union(&clty.tags);
             let (tex, tlty) = self.check_expr(et, env, Some(&target_ty), &cur_pc, scope, ret_ctx);
             all_tags = all_tags.union(&cur_pc).union(&tlty.tags);
@@ -14155,6 +14201,13 @@ impl<'a> Checker<'a> {
             Vec::with_capacity(1 + else_ifs.len());
 
         let (c0, cl0) = self.check_expr(cond, env, Some(&Ty::Bool), &cur_pc, scope, ret_ctx);
+        let c0 = self.coerce_expr(
+            c0,
+            &cl0,
+            &LTy::new(Ty::Bool, cl0.tags.clone()),
+            cond.span,
+            "`if` condition",
+        );
         cur_pc = cur_pc.union(&cl0.tags);
         let mut then_env = env.clone();
         let (t0, tl0) = self.check_block_inner(
@@ -14185,6 +14238,13 @@ impl<'a> Checker<'a> {
         for ei in else_ifs {
             let (cex, clty) =
                 self.check_expr(&ei.cond, env, Some(&Ty::Bool), &cur_pc, scope, ret_ctx);
+            let cex = self.coerce_expr(
+                cex,
+                &clty,
+                &LTy::new(Ty::Bool, clty.tags.clone()),
+                ei.cond.span,
+                "`else if` condition",
+            );
             cur_pc = cur_pc.union(&clty.tags);
             let mut ei_env = env.clone();
             let (bex, blty) = self.check_block_inner(
@@ -14247,7 +14307,10 @@ impl<'a> Checker<'a> {
             )
         };
 
-        let resolved_ty = out_ty.unwrap_or(Ty::Unit);
+        let resolved_ty = match (branch_expected, out_ty) {
+            (Some(ty @ Ty::Option(_)), Some(_)) => ty.clone(),
+            (_, out_ty) => out_ty.unwrap_or(Ty::Unit),
+        };
         // When returning a state tuple across branches in Core IR, ensure every non-diverging
         // branch tuple carries identical merged element `LTy.tags` so `t_lty.ty == e_lty.ty`.
         if !state_vars.is_empty() {
@@ -14262,6 +14325,7 @@ impl<'a> Checker<'a> {
                     state_vars,
                     &merged_val_lty,
                     &merged_var_ltys,
+                    cond.span,
                 );
             }
             while let Some((cex, mut tex, tlty, div, eidx, arm_pc)) = arms.pop() {
@@ -14274,6 +14338,7 @@ impl<'a> Checker<'a> {
                         state_vars,
                         &merged_val_lty,
                         &merged_var_ltys,
+                        cond.span,
                     );
                 }
                 acc_else = ExecExpr::IfE {
@@ -14349,16 +14414,17 @@ impl<'a> Checker<'a> {
         state_vars: &[Ident],
         merged_val_lty: &LTy,
         merged_var_ltys: &[LTy],
+        span: Span,
     ) -> ExecExpr {
         let actual_val_lty = br_val_lty.add_tags(branch_pc);
-        let mut needs_widen = actual_val_lty.tags != merged_val_lty.tags;
+        let mut needs_widen = actual_val_lty != *merged_val_lty;
         let mut br_tup_ltys = Vec::with_capacity(1 + state_vars.len());
         br_tup_ltys.push(actual_val_lty);
         for (v, target_lty) in state_vars.iter().zip(merged_var_ltys) {
             let cur_lty = br_env
                 .get(v)
                 .map_or_else(|| target_lty.clone(), |b| b.lty.add_tags(branch_pc));
-            if cur_lty.tags != target_lty.tags {
+            if cur_lty != *target_lty {
                 needs_widen = true;
             }
             br_tup_ltys.push(cur_lty);
@@ -14379,14 +14445,19 @@ impl<'a> Checker<'a> {
                 .map(|(n, _)| ExecExpr::Var(n.clone()))
                 .collect(),
         );
-        for (idx, (el_name, target_lty)) in proj_names.into_iter().enumerate().rev() {
+        for (idx, ((el_name, target_lty), actual_lty)) in
+            proj_names.into_iter().zip(&br_tup_ltys).enumerate().rev()
+        {
+            let projection = ExecExpr::Proj {
+                tup: Box::new(ExecExpr::Var(tup_tmp.clone())),
+                idx: BigInt::from(idx),
+            };
+            let bound =
+                self.coerce_expr(projection, actual_lty, &target_lty, span, "branch result");
             body = ExecExpr::LetE {
                 name: el_name,
                 lty: target_lty,
-                bound: Box::new(ExecExpr::Proj {
-                    tup: Box::new(ExecExpr::Var(tup_tmp.clone())),
-                    idx: BigInt::from(idx),
-                }),
+                bound: Box::new(bound),
                 body: Box::new(body),
             };
         }
@@ -14561,6 +14632,7 @@ impl<'a> Checker<'a> {
                             state_vars,
                             &merged_val_lty,
                             &merged_var_ltys,
+                            span,
                         );
                     }
                     ExecCaseArm {
@@ -16795,30 +16867,41 @@ impl<'a> Checker<'a> {
         // - Width subtyping: `src_tt` may carry extra columns; every column required by `dst_tt`
         //   must be present with compatible scalar type (`T <: T?`, literal `Decimal -> Float`)
         //   and `sc.tags ⊆ dc.tags`.
-        // - Row-tag & order-tag privacy: `src_tt.row_tags ∪ src_tt.order_tags ∪ actual.tags ⊆ allowed_table_tags`.
+        // A sensitive schema.lock can introduce arbitrary SQL row sensitivity.
+        // It must survive typed boundaries, even when a column has the same tag.
         if let (Ty::Table(src_tt), Ty::Table(dst_tt)) = (&actual.ty, &expected.ty) {
             let allowed_table_tags = dst_tt.total_tags().union(&expected.tags);
-            if !actual.tags.is_subset(&allowed_table_tags) {
+            let allowed_outer = dst_tt.row_tags.union(&expected.tags);
+            let allowed_rows = if !src_tt.row_tags.is_empty()
+                && self
+                    .schema_lock
+                    .is_some_and(SchemaLockFile::has_sensitive_columns)
+            {
+                &allowed_outer
+            } else {
+                &allowed_table_tags
+            };
+            if !actual.tags.is_subset(&allowed_outer) {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::PrivacyError,
                         format!(
                             "{context}: table sensitivity tags {:?} exceed target {:?}",
                             actual.tags.elems(),
-                            allowed_table_tags.elems()
+                            allowed_outer.elems()
                         ),
                     )
                     .with_span(span),
                 );
             }
-            if !src_tt.row_tags.is_subset(&allowed_table_tags) {
+            if !src_tt.row_tags.is_subset(allowed_rows) {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::PrivacyError,
                         format!(
                             "{context}: table carries row sensitivity tags {:?} not permitted by expected schema {:?}",
                             src_tt.row_tags.elems(),
-                            allowed_table_tags.elems()
+                            allowed_rows.elems()
                         ),
                     )
                     .with_span(span),
@@ -16919,9 +17002,7 @@ impl<'a> Checker<'a> {
         );
 
         // Spec-only `Secret.fake(...)` coercion to a named `Secret("...")` parameter.
-        if let (Ty::Secret(src_name), Ty::Secret(dst_name)) = (&actual.ty, &expected.ty)
-            && src_name == TY_FAKE_SECRET
-        {
+        if let (Ty::FakeSecret, Ty::Secret(dst_name)) = (&actual.ty, &expected.ty) {
             if let ExecExpr::Host {
                 op: ExecHostOp::Core(HostOp::FakeSecret(_)),
                 ref args,
@@ -16954,74 +17035,52 @@ impl<'a> Checker<'a> {
                 args: Vec::new(),
             };
         }
-        if let Ty::Map { key, val } = &expected.ty
-            && matches!(
-                expr,
-                ExecExpr::Prim {
-                    op: ExecPrimOp::Core(PrimOp::MapLit { .. }),
-                    ref args
-                } if args.is_empty()
-            )
+        if let (Ty::Map { val: src_val, .. }, Ty::Map { key, val }) = (&actual.ty, &expected.ty)
+            && is_unresolved_empty(&src_val.ty)
         {
-            return ExecExpr::Prim {
-                op: ExecPrimOp::Core(PrimOp::MapLit {
-                    key_lty: key.as_ref().clone(),
-                    val_lty: val.as_ref().clone(),
-                }),
-                args: Vec::new(),
+            return if matches!(&expr, ExecExpr::Prim {
+                op: ExecPrimOp::Core(PrimOp::MapLit { .. }), args
+            } if args.is_empty())
+            {
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::MapLit {
+                        key_lty: key.as_ref().clone(),
+                        val_lty: val.as_ref().clone(),
+                    }),
+                    args: Vec::new(),
+                }
+            } else {
+                surface_type_coerce(expr)
             };
         }
         if let Ty::Option(inner) = &expected.ty {
-            if matches!(expr, ExecExpr::Lit(Literal::NoneLit(Ty::Unit)))
-                && matches!(&actual.ty, Ty::Option(a_in) if matches!(a_in.as_ref(), Ty::Unit))
-            {
-                return ExecExpr::Lit(Literal::NoneLit(inner.as_ref().clone()));
+            if matches!(&actual.ty, Ty::Option(a_in) if is_unresolved_empty(a_in)) {
+                return if matches!(expr, ExecExpr::Lit(Literal::NoneLit(_))) {
+                    ExecExpr::Lit(Literal::NoneLit(inner.as_ref().clone()))
+                } else {
+                    surface_type_coerce(expr)
+                };
             }
             if self.types_compat_no_diag(&actual.ty, inner) {
-                return ExecExpr::Prim {
+                let promoted = ExecExpr::Prim {
                     op: ExecPrimOp::Core(PrimOp::SomeVal(actual.ty.clone())),
                     args: vec![expr],
                 };
-            }
-        }
-
-        // Reproject tuple elements when inner `LTy.tags` widened while keeping structural types compatible.
-        if let (Ty::Tuple(s_elems), Ty::Tuple(d_elems)) = (&actual.ty, &expected.ty)
-            && s_elems.len() == d_elems.len()
-            && s_elems != d_elems
-            && s_elems
-                .iter()
-                .zip(d_elems)
-                .all(|(s, d)| self.types_compat_no_diag(&s.ty, &d.ty))
-        {
-            let tmp = self.fresh("tup_c");
-            let mut body_elems = Vec::with_capacity(d_elems.len());
-            for (idx, (s_el, d_el)) in s_elems.iter().zip(d_elems).enumerate() {
-                let proj = ExecExpr::Proj {
-                    tup: Box::new(ExecExpr::Var(tmp.clone())),
-                    idx: BigInt::from(idx),
+                return if actual.ty == **inner {
+                    promoted
+                } else {
+                    surface_type_coerce(promoted)
                 };
-                let coerced_el = self.coerce_expr(
-                    proj,
-                    &LTy::new(s_el.ty.clone(), s_el.tags.union(&actual.tags)),
-                    &LTy::new(d_el.ty.clone(), d_el.tags.union(&allowed_outer)),
-                    span,
-                    context,
-                );
-                body_elems.push(coerced_el);
             }
-            return ExecExpr::LetE {
-                name: tmp,
-                lty: actual.clone(),
-                bound: Box::new(expr),
-                body: Box::new(ExecExpr::Tuple(body_elems)),
-            };
         }
 
         // Structural type mismatch check (suppress only cascading Unit noise after an earlier error).
-        if !self.types_compat_no_diag(&actual.ty, &expected.ty)
-            && !((actual.ty == Ty::Unit || expected.ty == Ty::Unit) && !self.diags.is_empty())
-        {
+        if self.types_compat_no_diag(&actual.ty, &expected.ty) {
+            // Core v0.1 accepts widening the outer label, not labels inside a type.
+            if actual.ty != expected.ty {
+                return surface_type_coerce(expr);
+            }
+        } else if !((actual.ty == Ty::Unit || expected.ty == Ty::Unit) && !self.diags.is_empty()) {
             self.diags.push(
                 Diagnostic::error(
                     DiagCode::TypeError,
@@ -17113,8 +17172,25 @@ impl<'a> Checker<'a> {
                 emit(&mut self.diags, &st.union(amb_src), &dt.union(amb_dst));
             }
             (Ty::Table(st), Ty::Table(dt)) => {
-                let allowed = dt.total_tags().union(amb_dst);
-                emit(&mut self.diags, &st.total_tags().union(amb_src), &allowed);
+                emit(
+                    &mut self.diags,
+                    &st.row_tags.union(amb_src),
+                    &dt.row_tags.union(amb_dst),
+                );
+                emit(
+                    &mut self.diags,
+                    &st.order_tags.union(amb_src),
+                    &dt.order_tags.union(&dt.row_tags).union(amb_dst),
+                );
+                for sc in &st.cols {
+                    if let Some(dc) = dt.find_col(&sc.name) {
+                        emit(
+                            &mut self.diags,
+                            &sc.tags.union(amb_src),
+                            &dc.tags.union(amb_dst),
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -17153,7 +17229,6 @@ impl<'a> Checker<'a> {
             | (Ty::Chart(_), Ty::Chart(_))
             | (Ty::Report(_), Ty::Report(_))
             | (Ty::Profile(_), Ty::Profile(_)) => true,
-            (Ty::Secret(a), Ty::Secret(_)) if a == TY_FAKE_SECRET => true,
             (
                 Ty::HttpsAllow {
                     host: ha,
@@ -17274,12 +17349,9 @@ fn merge_loop_mut_vars(
     let mut changed = false;
     for name in state_names {
         if let (Some(wb), Some(bb)) = (working.get_mut(name), body.get(name)) {
-            let merged_tags = wb.lty.tags.union(&bb.lty.tags);
-            if is_unresolved_list(&wb.lty.ty) && !is_unresolved_list(&bb.lty.ty) {
-                wb.lty = LTy::new(bb.lty.ty.clone(), merged_tags);
-                changed = true;
-            } else if merged_tags != wb.lty.tags {
-                wb.lty.tags = merged_tags;
+            let merged = merge_state_lty(&wb.lty, &bb.lty);
+            if merged != wb.lty {
+                wb.lty = merged;
                 changed = true;
             }
         }
@@ -17312,23 +17384,11 @@ fn merge_branch_mut_vars(
         let Some(ob) = outer.get_mut(name) else {
             continue;
         };
-        let mut merged_tags = ob.lty.tags.union(branch_pc);
-        let mut refined_ty: Option<Ty> = None;
+        ob.lty.tags = ob.lty.tags.union(branch_pc);
         for benv in branch_envs {
             if let Some(bb) = benv.get(name) {
-                merged_tags = merged_tags.union(&bb.lty.tags);
-                if is_unresolved_list(&ob.lty.ty)
-                    && !is_unresolved_list(&bb.lty.ty)
-                    && refined_ty.is_none()
-                {
-                    refined_ty = Some(bb.lty.ty.clone());
-                }
+                ob.lty = merge_state_lty(&ob.lty, &bb.lty);
             }
-        }
-        if let Some(rt) = refined_ty {
-            ob.lty = LTy::new(rt, merged_tags);
-        } else {
-            ob.lty.tags = merged_tags;
         }
     }
 }
@@ -17492,17 +17552,21 @@ fn compute_merged_var_ltys(
             lty.tags = lty.tags.union(branch_pc);
             for benv in branch_envs {
                 if let Some(bb) = benv.get(name) {
-                    let merged_tags = lty.tags.union(&bb.lty.tags);
-                    if is_unresolved_list(&lty.ty) && !is_unresolved_list(&bb.lty.ty) {
-                        lty = LTy::new(bb.lty.ty.clone(), merged_tags);
-                    } else {
-                        lty.tags = merged_tags;
-                    }
+                    lty = merge_state_lty(&lty, &bb.lty);
                 }
             }
             lty
         })
         .collect()
+}
+
+fn merge_state_lty(a: &LTy, b: &LTy) -> LTy {
+    let ty = if is_unresolved_list(&a.ty) && matches!(b.ty, Ty::List(_)) {
+        b.ty.clone()
+    } else {
+        union_ty_tags(&a.ty, &b.ty)
+    };
+    LTy::new(ty, a.tags.union(&b.tags))
 }
 
 /// Iteratively check whether `expr` contains any `ExecExpr::Jump` node.
@@ -18040,6 +18104,9 @@ fn strip_tags_from_ty(ty: &Ty, allows: &TagSet) -> Ty {
 }
 
 fn union_ty_tags(a: &Ty, b: &Ty) -> Ty {
+    if a == b {
+        return a.clone();
+    }
     match (a, b) {
         (Ty::Option(sa), Ty::Option(sb)) => Ty::Option(Box::new(union_ty_tags(sa, sb))),
         (
@@ -18087,7 +18154,11 @@ fn union_ty_tags(a: &Ty, b: &Ty) -> Ty {
                 .map(|(ca, cb)| ColSpec {
                     tags: ca.tags.union(&cb.tags),
                     bucketed: ca.bucketed && cb.bucketed,
-                    agg_kind: AggKind::Raw,
+                    agg_kind: if ca.agg_kind == cb.agg_kind {
+                        ca.agg_kind
+                    } else {
+                        AggKind::Raw
+                    },
                     ..ca.clone()
                 })
                 .collect();
@@ -18095,9 +18166,17 @@ fn union_ty_tags(a: &Ty, b: &Ty) -> Ty {
                 cols,
                 row_tags: ta.row_tags.union(&tb.row_tags),
                 order_tags: ta.order_tags.union(&tb.order_tags),
-                grouped_by: None,
-                summarized: false,
-                distinct_by: None,
+                grouped_by: if ta.grouped_by == tb.grouped_by {
+                    ta.grouped_by.clone()
+                } else {
+                    None
+                },
+                summarized: ta.summarized && tb.summarized && ta.grouped_by == tb.grouped_by,
+                distinct_by: if ta.distinct_by == tb.distinct_by {
+                    ta.distinct_by.clone()
+                } else {
+                    None
+                },
             })
         }
         _ => a.clone(),
@@ -18341,34 +18420,9 @@ fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::LocalHttpAllow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
+            | Ty::FakeSecret
             | Ty::Declassify(_)
     )
-}
-
-fn sql_mentions_locked_table(sql: &str, table: &str) -> bool {
-    let table_ci = table.to_ascii_lowercase();
-    let bare = table
-        .rsplit('.')
-        .next()
-        .unwrap_or(table)
-        .to_ascii_lowercase();
-    let sql_ci = sql.to_ascii_lowercase();
-    if [table_ci.as_str(), bare.as_str()].iter().any(|name| {
-        sql_ci.contains(&format!("\"{name}\""))
-            || sql_ci.contains(&format!("`{name}`"))
-            || sql_ci.contains(&format!("[{name}]"))
-    }) {
-        return true;
-    }
-    sql.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_ascii_lowercase)
-        .any(|tok| {
-            tok == table_ci
-                || tok == bare
-                || tok.ends_with(&format!(".{table_ci}"))
-                || tok.ends_with(&format!(".{bare}"))
-        })
 }
 
 fn is_unresolved_list(ty: &Ty) -> bool {
@@ -18376,6 +18430,28 @@ fn is_unresolved_list(ty: &Ty) -> bool {
         ty,
         Ty::List(el) if matches!(&el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM)
     )
+}
+
+fn is_unresolved_empty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Data(name) if name == TY_UNRESOLVED_EMPTY)
+}
+
+fn check_none_literal(expected: Option<&Ty>) -> (ExecExpr, LTy) {
+    let (literal_ty, inner) = match expected {
+        Some(Ty::Option(ty)) => (ty.as_ref().clone(), ty.clone()),
+        _ => (Ty::Unit, Box::new(Ty::Data(TY_UNRESOLVED_EMPTY.into()))),
+    };
+    (
+        ExecExpr::Lit(Literal::NoneLit(literal_ty)),
+        LTy::public(Ty::Option(inner)),
+    )
+}
+
+fn surface_type_coerce(expr: ExecExpr) -> ExecExpr {
+    ExecExpr::Prim {
+        op: ExecPrimOp::SurfaceTypeCoerce,
+        args: vec![expr],
+    }
 }
 
 fn option_inner(ty: &Ty) -> &Ty {

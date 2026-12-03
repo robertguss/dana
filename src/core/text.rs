@@ -747,6 +747,7 @@ fn encode_ty_iter(init: EncodeTyTask<'_>) -> SExp {
                 Ty::Secret(name) => {
                     vals.push(SExp::List(vec![atom("secret"), SExp::Str(name.clone())]));
                 }
+                Ty::FakeSecret => vals.push(SExp::List(vec![atom("surface-fake-secret")])),
                 Ty::Declassify(allows) => {
                     vals.push(SExp::List(vec![atom("declassify"), encode_tag_set(allows)]));
                 }
@@ -3311,16 +3312,6 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
             };
             Ok((decode_str_only(h)?, decode_tag_set(ts)?))
         })?,
-        forbid_local_http: false,
-        forbid_local_socket: false,
-        forbid_raw_sql: false,
-        forbid_https: false,
-        forbid_write_files: false,
-        forbid_secret: false,
-        require_attestation: false,
-        trusted_pubkeys: Vec::new(),
-        allow_local_http: Vec::new(),
-        allow_local_socket: Vec::new(),
         allow_write: map_decode(as_list(aw)?, |rule| {
             let [db, tbl, ts] = as_list(rule)? else {
                 return err("invalid allow-write rule");
@@ -3331,6 +3322,7 @@ fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
                 tags: decode_tag_set(ts)?,
             })
         })?,
+        ..Policy::default()
     })
 }
 
