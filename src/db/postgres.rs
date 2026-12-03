@@ -10,6 +10,7 @@
 //! - `information_schema` introspection into [`LockedDb`]
 //! - Transactional parameterized `upsert_table` and strictly read-only `dry_run` diffs.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -22,8 +23,8 @@ use crate::core::syntax::{Float64, ScalarTy, TableTy, TagSet};
 use crate::ffi::tls::{TlsClientConfig, TlsStream};
 use crate::formats::crypto::{hmac_sha256, sha256, to_hex_lower};
 use crate::formats::time::{
-    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, format_iso_date,
-    format_iso_timestamp, parse_decimal_bigint_strict, parse_iso_date,
+    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, days_from_civil,
+    format_iso_date, format_iso_timestamp, parse_decimal_bigint_strict, parse_iso_date,
 };
 use crate::oracle::value::{TableVal, Val};
 use crate::vm::key::SingleKey;
@@ -31,8 +32,8 @@ use crate::vm::ops::VmTable;
 
 use super::schema_lock::{LockedCol, LockedDb, LockedTable};
 use super::{
-    ColumnarBatchBuilder, DbConnection, DbError, PostgresUri, SqlDialect, SqlParam, SslMode,
-    UpsertDiff, compute_upsert_diff, format_decimal_canonical, hex_nibble, make_table_row,
+    BatchCell, ColumnarBatchBuilder, DbConnection, DbError, PostgresUri, SqlDialect, SqlParam,
+    SslMode, UpsertDiff, compute_upsert_diff, format_decimal_canonical, hex_nibble, make_table_row,
     parse_iso_timestamp_flexible, quote_sql_ident, quote_sql_table_ref,
 };
 
@@ -41,6 +42,8 @@ const PG_SSL_REQUEST_CODE: i32 = 80_877_103;
 /// Days between Unix epoch (`1970-01-01`) and PostgreSQL epoch (`2000-01-01`).
 const PG_EPOCH_DAYS: i64 = 10_957;
 const PG_EPOCH_MICROS: i64 = PG_EPOCH_DAYS * MICROS_PER_DAY;
+const PG_MIN_ISO_DAY: i64 = days_from_civil(1, 1, 1);
+const PG_MAX_ISO_DAY: i64 = days_from_civil(9999, 12, 31);
 const MAX_WIRE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const PG_FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 
@@ -177,7 +180,7 @@ impl PostgresDriver {
         self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
         let mut col_names: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        let res = self.run_extended_query(sql, &[], |fields, cells| {
+        let res = self.run_extended_query(sql, &[], None, |fields, cells| {
             if col_names.is_empty() {
                 col_names = fields.iter().map(|f| f.name.clone()).collect();
             }
@@ -242,7 +245,7 @@ impl PostgresDriver {
              WHERE tc.constraint_type = 'PRIMARY KEY' \
                AND tc.table_schema IN ({in_list})"
         );
-        self.run_extended_query(&pk_sql, &schema_params, |_fields, cells| {
+        self.run_extended_query(&pk_sql, &schema_params, None, |_fields, cells| {
             if cells.len() >= 3
                 && let (Some(s), Some(t), Some(c)) = (cells[0], cells[1], cells[2])
             {
@@ -263,7 +266,7 @@ impl PostgresDriver {
              WHERE table_schema IN ({in_list}) \
              ORDER BY table_schema, table_name, ordinal_position"
         );
-        self.run_extended_query(&cols_sql, &schema_params, |_fields, cells| {
+        self.run_extended_query(&cols_sql, &schema_params, None, |_fields, cells| {
             if cells.len() < 6 {
                 return Err(DbError::SchemaDrift(
                     "information_schema.columns returned fewer than 6 columns".to_string(),
@@ -568,28 +571,42 @@ impl PostgresDriver {
         &mut self,
         sql: &str,
         params: &[SqlParam],
-        mut on_row: F,
+        batch_schema: Option<&TableTy>,
+        on_row: F,
     ) -> Result<(Vec<PgFieldDesc>, u64), DbError>
     where
         F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), DbError>,
     {
         let mut wire = Vec::new();
-        // 1. Parse ('P'): unnamed statement, SQL, 0 explicit param OIDs (server infers types).
         {
             let mut p = Vec::with_capacity(sql.len() + 4);
-            p.push(0); // unnamed statement ""
+            p.push(0);
             push_cstr(&mut p, sql)?;
             p.extend_from_slice(&0i16.to_be_bytes());
             append_tagged(&mut wire, b'P', &p)?;
         }
-        // 2. Bind ('B'): unnamed portal & statement, typed text/binary param encodings.
+        let result_formats = if let Some(schema) = batch_schema {
+            append_tagged(&mut wire, b'D', &[b'S', 0])?;
+            append_tagged(&mut wire, b'S', &[])?;
+            let (fields, _) = self.exchange_query(&wire, |_, _| Ok(()))?;
+            if !fields.is_empty() {
+                validate_pg_schema(&fields, schema)?;
+            }
+            wire.clear();
+            fields
+                .iter()
+                .zip(&schema.cols)
+                .map(|(field, spec)| i16::from(pg_binary_supported(field.type_oid, &spec.ty)))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         {
             let mut b = Vec::new();
-            b.push(0); // portal ""
-            b.push(0); // stmt ""
+            b.push(0);
+            b.push(0);
             let n_params = i16::try_from(params.len())
                 .map_err(|_| DbError::Query("too many SQL parameters (> i16::MAX)".to_string()))?;
-            // Parameter format codes: 1 (binary) for Bytes, 0 (text) for all other types.
             b.extend_from_slice(&n_params.to_be_bytes());
             for param in params {
                 let fmt: i16 = if matches!(param, SqlParam::Bytes(_)) {
@@ -599,7 +616,6 @@ impl PostgresDriver {
                 };
                 b.extend_from_slice(&fmt.to_be_bytes());
             }
-            // Parameter values.
             b.extend_from_slice(&n_params.to_be_bytes());
             for param in params {
                 match encode_pg_param(param) {
@@ -613,27 +629,38 @@ impl PostgresDriver {
                     }
                 }
             }
-            // Result format codes: 1 code = 0 (text format for all columns).
-            b.extend_from_slice(&1i16.to_be_bytes());
-            b.extend_from_slice(&0i16.to_be_bytes());
+            let format_count = i16::try_from(result_formats.len())
+                .map_err(|_| DbError::Protocol("too many result columns".to_string()))?;
+            b.extend_from_slice(&format_count.to_be_bytes());
+            for format in result_formats {
+                b.extend_from_slice(&format.to_be_bytes());
+            }
             append_tagged(&mut wire, b'B', &b)?;
         }
-        // 3. Describe ('D') portal "".
         {
             append_tagged(&mut wire, b'D', &[b'P', 0])?;
         }
-        // 4. Execute ('E') portal "", max_rows = 0 (all rows).
         {
             let mut e = Vec::with_capacity(5);
             e.push(0);
             e.extend_from_slice(&0i32.to_be_bytes());
             append_tagged(&mut wire, b'E', &e)?;
         }
-        // 5. Sync ('S').
         append_tagged(&mut wire, b'S', &[])?;
 
+        self.exchange_query(&wire, on_row)
+    }
+
+    fn exchange_query<F>(
+        &mut self,
+        wire: &[u8],
+        mut on_row: F,
+    ) -> Result<(Vec<PgFieldDesc>, u64), DbError>
+    where
+        F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), DbError>,
+    {
         self.transport
-            .write_all(&wire)
+            .write_all(wire)
             .map_err(|e| DbError::Io(format!("postgres extended query write failed: {e}")))?;
         self.transport
             .flush()
@@ -646,9 +673,7 @@ impl PostgresDriver {
         loop {
             let (tag, body) = self.read_message()?;
             match tag {
-                b'1' | b'2' | b'3' | b'n' | b'I' | b'N' | b'A' => {
-                    // ParseComplete, BindComplete, CloseComplete, NoData, EmptyQueryResponse, Notice, Notification
-                }
+                b'1' | b'2' | b'3' | b'n' | b't' | b'I' | b'N' | b'A' => {}
                 b'S' => {
                     if let Some((k, v)) = parse_param_status(&body) {
                         self.server_params.insert(k, v);
@@ -676,7 +701,6 @@ impl PostgresDriver {
                     }
                 }
                 b'Z' => {
-                    // ReadyForQuery: protocol stream is now cleanly synchronized.
                     if let Some(e) = deferred_err {
                         return Err(e);
                     }
@@ -824,7 +848,7 @@ impl DbConnection for PostgresDriver {
         let mut rows = Vec::new();
         let mut checked_header = false;
 
-        let (fields, _) = self.run_extended_query(sql, params, |fields, raw_cells| {
+        let (fields, _) = self.run_extended_query(sql, params, None, |fields, raw_cells| {
             if !checked_header {
                 validate_pg_schema(fields, expected_schema)?;
                 checked_header = true;
@@ -854,14 +878,45 @@ impl DbConnection for PostgresDriver {
         let mut builder = ColumnarBatchBuilder::new(expected_schema.cols.clone(), batch_size);
         let mut checked_header = false;
 
-        let (fields, _) = self.run_extended_query(sql, params, |fields, raw_cells| {
-            if !checked_header {
-                validate_pg_schema(fields, expected_schema)?;
-                checked_header = true;
-            }
-            let cells = decode_pg_row(fields, raw_cells, expected_schema)?;
-            builder.push_row(cells)
-        })?;
+        let (fields, _) =
+            self.run_extended_query(sql, params, Some(expected_schema), |fields, raw_cells| {
+                if !checked_header {
+                    validate_pg_schema(fields, expected_schema)?;
+                    checked_header = true;
+                }
+                if raw_cells.len() != fields.len() {
+                    return Err(DbError::Protocol(
+                        "DataRow column count differs from RowDescription".to_string(),
+                    ));
+                }
+                builder.push_decoded_row(
+                    fields.iter().zip(raw_cells).zip(&expected_schema.cols).map(
+                        |((field, raw), spec)| {
+                            if field.format_code == 0 {
+                                return decode_pg_cell(field, *raw, &spec.name, &spec.ty)
+                                    .map(BatchCell::Value);
+                            }
+                            let (base, nullable) = match &spec.ty {
+                                ScalarTy::Option(inner) => (inner.as_ref(), true),
+                                ty => (ty, false),
+                            };
+                            match raw {
+                                Some(bytes) => decode_binary_batch_cell(
+                                    field.type_oid,
+                                    bytes,
+                                    &spec.name,
+                                    base,
+                                ),
+                                None if nullable => Ok(BatchCell::Null),
+                                None => Err(DbError::SchemaDrift(format!(
+                                    "unexpected NULL in column `{}`",
+                                    spec.name
+                                ))),
+                            }
+                        },
+                    ),
+                )
+            })?;
 
         if !checked_header && !fields.is_empty() {
             validate_pg_schema(&fields, expected_schema)?;
@@ -1055,7 +1110,7 @@ impl DbConnection for PostgresDriver {
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlParam]) -> Result<u64, DbError> {
-        let (_, affected) = self.run_extended_query(sql, params, |_, _| Ok(()))?;
+        let (_, affected) = self.run_extended_query(sql, params, None, |_, _| Ok(()))?;
         Ok(affected)
     }
 }
@@ -1677,6 +1732,137 @@ fn decode_pg_cell(
     }
 }
 
+fn pg_binary_supported(type_oid: u32, ty: &ScalarTy) -> bool {
+    let base = match ty {
+        ScalarTy::Option(inner) => inner.as_ref(),
+        ty => ty,
+    };
+    matches!(
+        (type_oid, base),
+        (oid::BOOL, ScalarTy::Bool)
+            | (oid::INT2 | oid::INT4 | oid::INT8, ScalarTy::Int)
+            | (oid::FLOAT4 | oid::FLOAT8, ScalarTy::Float)
+            | (oid::NUMERIC, ScalarTy::Decimal)
+            | (oid::TEXT | oid::VARCHAR | oid::UUID, ScalarTy::Text)
+            | (oid::DATE, ScalarTy::Date)
+            | (oid::TIMESTAMP | oid::TIMESTAMPTZ, ScalarTy::Timestamp)
+            | (oid::BYTEA, ScalarTy::Bytes)
+    )
+}
+
+fn decode_binary_batch_cell<'a>(
+    type_oid: u32,
+    bytes: &'a [u8],
+    col_name: &str,
+    ty: &ScalarTy,
+) -> Result<BatchCell<'a>, DbError> {
+    let invalid = || DbError::TypeConversion(format!("column `{col_name}` invalid binary {ty:?}"));
+    let cell = match (type_oid, ty, bytes) {
+        (oid::BOOL, ScalarTy::Bool, [value @ (0 | 1)]) => BatchCell::Bool(*value != 0),
+        (oid::INT2, ScalarTy::Int, [a, b]) => {
+            BatchCell::Int(i64::from(i16::from_be_bytes([*a, *b])))
+        }
+        (oid::INT4, ScalarTy::Int, bytes) => BatchCell::Int(i64::from(i32::from_be_bytes(
+            bytes.try_into().map_err(|_| invalid())?,
+        ))),
+        (oid::INT8, ScalarTy::Int, bytes) => {
+            BatchCell::Int(i64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))
+        }
+        (oid::FLOAT4, ScalarTy::Float, bytes) => BatchCell::Float(Float64::from_f64(f64::from(
+            f32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?),
+        ))),
+        (oid::FLOAT8, ScalarTy::Float, bytes) => BatchCell::Float(Float64::from_f64(
+            f64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?),
+        )),
+        (oid::NUMERIC, ScalarTy::Decimal, bytes) => {
+            BatchCell::Decimal(decode_binary_numeric(bytes).ok_or_else(invalid)?)
+        }
+        (oid::TEXT | oid::VARCHAR, ScalarTy::Text, bytes) => BatchCell::Text(Cow::Borrowed(
+            std::str::from_utf8(bytes).map_err(|_| invalid())?,
+        )),
+        (oid::UUID, ScalarTy::Text, bytes) if bytes.len() == 16 => {
+            let hex = to_hex_lower(bytes);
+            BatchCell::Text(Cow::Owned(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            )))
+        }
+        (oid::DATE, ScalarTy::Date, bytes) => {
+            let days = i32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?);
+            if matches!(days, i32::MIN | i32::MAX) {
+                return Err(invalid());
+            }
+            let days = i64::from(days) + PG_EPOCH_DAYS;
+            if !(PG_MIN_ISO_DAY..=PG_MAX_ISO_DAY).contains(&days) {
+                return Err(invalid());
+            }
+            BatchCell::Int(days)
+        }
+        (oid::TIMESTAMP | oid::TIMESTAMPTZ, ScalarTy::Timestamp, bytes) => {
+            let micros = i64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?);
+            if matches!(micros, i64::MIN | i64::MAX) {
+                return Err(invalid());
+            }
+            let micros = micros.checked_add(PG_EPOCH_MICROS).ok_or_else(invalid)?;
+            if !(PG_MIN_ISO_DAY..=PG_MAX_ISO_DAY).contains(&micros.div_euclid(MICROS_PER_DAY)) {
+                return Err(invalid());
+            }
+            BatchCell::Int(micros)
+        }
+        (oid::BYTEA, ScalarTy::Bytes, bytes) => BatchCell::Bytes(bytes),
+        _ => return Err(invalid()),
+    };
+    Ok(cell)
+}
+
+fn decode_binary_numeric(bytes: &[u8]) -> Option<i128> {
+    let [n1, n2, w1, w2, s1, s2, d1, d2, digits @ ..] = bytes else {
+        return None;
+    };
+    let count = usize::from(u16::from_be_bytes([*n1, *n2]));
+    let weight = i32::from(i16::from_be_bytes([*w1, *w2]));
+    let negative = match u16::from_be_bytes([*s1, *s2]) {
+        0x0000 => false,
+        0x4000 => true,
+        _ => return None,
+    };
+    let scale = i32::from(u16::from_be_bytes([*d1, *d2]));
+    if digits.len() != count * 2 || scale > 18 {
+        return None;
+    }
+    let mut scaled = 0i128;
+    for (i, pair) in digits.as_chunks::<2>().0.iter().enumerate() {
+        let digit = i128::from(u16::from_be_bytes([pair[0], pair[1]]));
+        if digit >= 10_000 {
+            return None;
+        }
+        if digit == 0 {
+            continue;
+        }
+        let exponent = 4 * (weight - i32::try_from(i).ok()?);
+        let display_exponent = exponent + scale;
+        if display_exponent < 0 {
+            let divisor = 10i128.checked_pow(display_exponent.unsigned_abs())?;
+            if digit % divisor != 0 {
+                return None;
+            }
+        }
+        let scaled_exponent = exponent + 18;
+        let term = if scaled_exponent >= 0 {
+            digit.checked_mul(10i128.checked_pow(scaled_exponent.unsigned_abs())?)?
+        } else {
+            let divisor = 10i128.checked_pow(scaled_exponent.unsigned_abs())?;
+            digit / divisor
+        };
+        scaled = scaled.checked_add(term)?;
+    }
+    Some(if negative { -scaled } else { scaled })
+}
+
 fn decode_pg_binary(
     type_oid: u32,
     bytes: &[u8],
@@ -1828,7 +2014,7 @@ fn decode_pg_binary(
 }
 
 fn decode_pg_text(
-    _type_oid: u32,
+    type_oid: u32,
     bytes: &[u8],
     col_name: &str,
     ty: &ScalarTy,
@@ -1856,7 +2042,12 @@ fn decode_pg_text(
             Ok(Val::Decimal(d))
         }
         ScalarTy::Float => {
-            let f: f64 = s.trim().parse().map_err(|_| {
+            let value = if type_oid == oid::FLOAT4 {
+                s.trim().parse::<f32>().map(f64::from)
+            } else {
+                s.trim().parse::<f64>()
+            };
+            let f = value.map_err(|_| {
                 DbError::TypeConversion(format!("column `{col_name}` invalid Float `{s}`"))
             })?;
             Ok(Val::Float(Float64::from_f64(f)))

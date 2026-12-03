@@ -1297,6 +1297,17 @@ impl ColBuf {
     }
 }
 
+enum BatchCell<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(crate::core::syntax::Float64),
+    Decimal(i128),
+    Text(std::borrow::Cow<'a, str>),
+    Bytes(&'a [u8]),
+    Value(Val),
+}
+
 /// Streaming columnar builder that packs incoming decoded rows directly into fixed-size [`Batch`]es.
 pub(crate) struct ColumnarBatchBuilder {
     specs: Vec<ColSpec>,
@@ -1323,6 +1334,13 @@ impl ColumnarBatchBuilder {
     }
 
     pub(crate) fn push_row(&mut self, cells: Vec<Val>) -> Result<(), DbError> {
+        self.push_decoded_row(cells.into_iter().map(|value| Ok(BatchCell::Value(value))))
+    }
+
+    fn push_decoded_row<'a>(
+        &mut self,
+        cells: impl ExactSizeIterator<Item = Result<BatchCell<'a>, DbError>>,
+    ) -> Result<(), DbError> {
         if cells.len() != self.specs.len() {
             return Err(DbError::SchemaDrift(format!(
                 "expected {} columns, got {}",
@@ -1330,24 +1348,40 @@ impl ColumnarBatchBuilder {
                 cells.len()
             )));
         }
-        for ((buf, validity), val) in self.bufs.iter_mut().zip(&cells) {
+        for ((buf, validity), cell) in self.bufs.iter_mut().zip(cells) {
+            let cell = cell?;
+            let optional = validity.is_some();
             if let Some(bm) = validity {
-                match val {
-                    Val::OptNone => {
+                match cell {
+                    BatchCell::Null | BatchCell::Value(Val::OptNone) => {
                         bm.push(false);
                         buf.push_null();
+                        continue;
                     }
-                    Val::OptSome(inner) => {
-                        bm.push(true);
-                        buf.push_non_null(inner.as_ref())?;
-                    }
-                    other => {
-                        bm.push(true);
-                        buf.push_non_null(other)?;
-                    }
+                    _ => bm.push(true),
                 }
-            } else {
-                buf.push_non_null(val)?;
+            }
+            match (buf, cell) {
+                (ColBuf::Bool(out), BatchCell::Bool(value)) => out.push(u8::from(value)),
+                (
+                    ColBuf::Int(out) | ColBuf::Date(out) | ColBuf::Timestamp(out),
+                    BatchCell::Int(value),
+                ) => out.push(value),
+                (ColBuf::Float(out), BatchCell::Float(value)) => out.push(value.bits),
+                (ColBuf::Decimal(out), BatchCell::Decimal(value)) => out.push(value),
+                (ColBuf::Text { offsets, data }, BatchCell::Text(value)) => {
+                    data.extend_from_slice(value.as_bytes());
+                    offsets.push(data.len());
+                }
+                (ColBuf::Bytes { offsets, data }, BatchCell::Bytes(value)) => {
+                    data.extend_from_slice(value);
+                    offsets.push(data.len());
+                }
+                (buf, BatchCell::Value(Val::OptSome(ref inner))) if optional => {
+                    buf.push_non_null(inner)?;
+                }
+                (buf, BatchCell::Value(value)) => buf.push_non_null(&value)?,
+                _ => return Err(DbError::SchemaDrift("mismatched columnar cell".to_string())),
             }
         }
         self.cur_len += 1;
