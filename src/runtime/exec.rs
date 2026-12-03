@@ -6985,7 +6985,6 @@ impl<'a> Evaluator<'a> {
             .collect();
         let dk_idx = distinct_key.and_then(|k| tv.cols.iter().position(|c| c.name == k));
 
-        // Partition rows into groups preserving first-seen key order.
         let mut groups: Vec<(Vec<Val>, Vec<&TableRow>)> = Vec::new();
         if gkeys.is_empty() {
             if !tv.rows.is_empty() || !aggs.is_empty() {
@@ -7001,6 +7000,16 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+
+        let mut key_order: Vec<usize> = (0..gidxs.len()).collect();
+        key_order.sort_unstable_by_key(|&slot| gidxs[slot]);
+        groups.sort_by(|a, b| {
+            key_order
+                .iter()
+                .map(|&slot| val_cmp(&a.0[slot], &b.0[slot]))
+                .find(|&ord| ord != std::cmp::Ordering::Equal)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let mut out_cols: Vec<ColSpec> = gidxs
             .iter()

@@ -1109,10 +1109,11 @@ pub fn op_hash_aggregate(
         };
         g_idxs.push(ci);
     }
+    let mut key_order: Vec<usize> = (0..g_idxs.len()).collect();
+    key_order.sort_unstable_by_key(|&slot| g_idxs[slot]);
     let dk_idx = distinct_key.and_then(|dk| tbl.find_col_idx(dk));
     let total_rows = tbl.total_rows();
 
-    // Empty-input ungrouped aggregation produces 1 summary row (matching both oracle & exec.rs).
     if total_rows == 0 && group_keys.is_empty() {
         if mode == VmMode::ExecSurface && aggs.is_empty() {
             return Ok(VmTable {
@@ -1144,7 +1145,6 @@ pub fn op_hash_aggregate(
         });
     }
 
-    // Stage 1: Evaluate all aggregate argument expressions per batch (parallel!).
     let evaluated = parallel_map_batches(
         tbl.batches,
         total_rows,
@@ -1153,14 +1153,12 @@ pub fn op_hash_aggregate(
         |b| eval_batch_agg_args(b, aggs, host),
     )?;
 
-    // Check if ANY batch had an argument evaluation error. If so, fall back to exact
-    // deterministic group-sorted / first-seen per-row stop resolution so the reported
-    // `Bug` matches the oracle 100% identically even across unsorted groups!
     let any_arg_err = evaluated
         .iter()
         .any(|eb| eb.arg_errors.iter().any(Option::is_some));
     if any_arg_err {
-        return resolve_agg_with_arg_errors(&evaluated, &g_idxs, aggs, host, mode);
+        g_idxs.sort_unstable();
+        return resolve_agg_with_arg_errors(&evaluated, &g_idxs, aggs, host, VmMode::CoreV01);
     }
 
     let arg_col_kinds = detect_agg_col_kinds(&evaluated, aggs.len());
@@ -1168,7 +1166,6 @@ pub fn op_hash_aggregate(
         detect_batch_col_kind(&evaluated, ci)
     });
 
-    // Check if we can use the fast streaming ungrouped path (0 group keys).
     if group_keys.is_empty() {
         let mut accs: Vec<AggAcc> = aggs
             .iter()
@@ -1231,7 +1228,6 @@ pub fn op_hash_aggregate(
         });
     }
 
-    // Stage 2: Grouped Hash Aggregation with Radix Partitioning for Parallel Multi-Core Execution!
     let n_threads = resolve_thread_count(cfg.max_threads);
     let use_parallel =
         n_threads > 1 && total_rows >= cfg.parallel_threshold_rows && evaluated.len() >= 2;
@@ -1242,8 +1238,6 @@ pub fn op_hash_aggregate(
     };
     let part_mask = num_parts - 1;
 
-    // Partition `(batch_idx, row_u16, global_row_order, key_hash)` into `num_parts` radix buckets.
-    // Note: each bucket preserves exact global row order (so `First` / `Last` / float sum are 100% deterministic!).
     let cap_per_part = (total_rows / num_parts).saturating_add(64);
     let mut part_rows: Vec<Vec<(u32, u16, usize, u64)>> = (0..num_parts)
         .map(|_| Vec::with_capacity(cap_per_part))
@@ -1260,7 +1254,6 @@ pub fn op_hash_aggregate(
         }
     }
 
-    // Stage 3: Aggregate each radix partition independently (in parallel via `std::thread::scope`!).
     let part_results: Vec<PartAggResult> = parallel_map_ref(
         &part_rows,
         total_rows,
@@ -1270,7 +1263,7 @@ pub fn op_hash_aggregate(
             Ok(aggregate_partition(
                 rows_in_part,
                 &evaluated,
-                &g_idxs,
+                (&g_idxs, &key_order),
                 dk_idx,
                 dk_kind,
                 aggs,
@@ -1280,7 +1273,6 @@ pub fn op_hash_aggregate(
         },
     )?;
 
-    // Merge partition outputs & pick earliest deterministic stop if any partition overflowed.
     let mut earliest_err: Option<(KeyTuple, usize, OpErr)> = None;
     let mut all_groups: Vec<(KeyTuple, usize, TableRow)> = Vec::new();
     for pr in part_results {
@@ -1289,12 +1281,8 @@ pub fn op_hash_aggregate(
             Err((ekey, eorder, err)) => {
                 let replace = match &earliest_err {
                     None => true,
-                    Some((prev_key, prev_ord, _)) => {
-                        if mode == VmMode::CoreV01 {
-                            val_list_cmp(&ekey.vals, &prev_key.vals) == Ordering::Less
-                        } else {
-                            eorder < *prev_ord
-                        }
+                    Some((prev_key, _, _)) => {
+                        compare_group_keys(&ekey, prev_key, &key_order) == Ordering::Less
                     }
                 };
                 if replace {
@@ -1307,20 +1295,21 @@ pub fn op_hash_aggregate(
         return Err(err);
     }
 
-    // Deterministic output group ordering:
-    // - `CoreV01`: sorted ascending by group key (`val_list_cmp`, matching `Eval.lean`)
-    // - `ExecSurface`: first-seen order (`first_seen_order`, matching `src/runtime/exec.rs`).
-    if mode == VmMode::CoreV01 {
-        all_groups.sort_by(|a, b| val_list_cmp(&a.0.vals, &b.0.vals));
-    } else {
-        all_groups.sort_by_key(|g| g.1);
-    }
+    all_groups.sort_by(|a, b| compare_group_keys(&a.0, &b.0, &key_order));
 
     let out_rows: Vec<TableRow> = all_groups.into_iter().map(|(_, _, r)| r).collect();
     Ok(VmTable {
         batches: rows_to_batches(&out_cols, &out_rows, cfg.batch_size),
         cols: out_cols,
     })
+}
+
+fn compare_group_keys(left: &KeyTuple, right: &KeyTuple, key_order: &[usize]) -> Ordering {
+    key_order
+        .iter()
+        .map(|&slot| val_cmp(&left.vals[slot], &right.vals[slot]))
+        .find(|&order| order != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
 }
 
 #[expect(
@@ -1330,15 +1319,13 @@ pub fn op_hash_aggregate(
 fn aggregate_partition(
     rows_in_part: &[(u32, u16, usize, u64)],
     evaluated: &[EvalBatchAggInputs],
-    g_idxs: &[usize],
+    (g_idxs, key_order): (&[usize], &[usize]),
     dk_idx: Option<usize>,
     dk_kind: AggColKind,
     aggs: &[CompiledAgg],
     arg_col_kinds: &[AggColKind],
     mode: VmMode,
 ) -> PartAggResult {
-    // Zero-allocation group lookup: hash -> candidate group indices compared directly via
-    // `eq_col_cells` against each group's stored exemplar `(exemplar_bi, exemplar_ri)`.
     let mut group_buckets: FastMap<u64, Vec<usize>> = FastMap::default();
     let mut groups: Vec<GroupState> = Vec::new();
 
@@ -1406,13 +1393,8 @@ fn aggregate_partition(
         }
     }
 
-    // Sort groups inside this partition by canonical order BEFORE finalizing so if multiple
-    // groups in this partition overflow, we return the earliest group's error!
-    if mode == VmMode::CoreV01 {
-        groups.sort_by(|a, b| val_list_cmp(&a.key.vals, &b.key.vals));
-    }
+    groups.sort_by(|a, b| compare_group_keys(&a.key, &b.key, key_order));
 
-    // Check if any group needs exact overflow-fallback values for `SumInt`/`SumDec`.
     let any_need_fb = groups.iter().any(|g| {
         g.accs.iter().any(|acc| {
             matches!(
