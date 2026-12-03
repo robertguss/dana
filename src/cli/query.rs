@@ -397,6 +397,15 @@ pub fn execute_query(
             base_dir,
             policy,
         )
+        .or_else(|| {
+            crate::vm::instant::stream_csv_sort(
+                &req.source_spec,
+                &req.pipeline,
+                &req.load_opts,
+                base_dir,
+                policy,
+            )
+        })
     {
         let result = result?;
         let (stdout, bytes) = format_query_output(

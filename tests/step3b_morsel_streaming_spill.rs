@@ -218,6 +218,12 @@ fn encrypted_frames_have_private_modes_detect_tampering_and_unlink() -> io::Resu
                 .map(|err| err.kind()),
             Some(io::ErrorKind::InvalidData)
         );
+        let (empty_id, mut empty) = store.create_run()?;
+        store.write_frame(&mut empty, &[])?;
+        empty.flush()?;
+        let mut empty = store.open_run(empty_id)?;
+        assert_eq!(store.read_frame(&mut empty)?, Some(Vec::new()));
+        assert_eq!(store.read_frame(&mut empty)?, None);
     }
     assert!(!path.exists());
     assert!(no_spills(&fixture.0)?);

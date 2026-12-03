@@ -464,75 +464,148 @@ pub(crate) fn sort_with_budget(
             None => op_sort(table, keys, cfg),
         });
     }
-    external_sort(table, keys, limit.unwrap_or(usize::MAX), cfg)
-        .map_err(|e| OpErr::Failed(format!("sort spill: {e}")))
+    let result = (|| {
+        let mut sorter = ExternalSorter::new(table.cols, keys, limit, *cfg, budget.unwrap_or(0));
+        sorter.push(table.batches)?;
+        sorter.finish()
+    })();
+    result.map_err(|e: io::Error| OpErr::Failed(format!("sort spill: {e}")))
 }
 
-fn external_sort(
-    table: VmTable,
-    keys: &[(String, SortDir)],
+#[derive(Debug)]
+pub(crate) struct ExternalSorter {
+    store: Option<SpillStore>,
+    pending: Vec<Batch>,
+    budget: MemoryBudget,
+    cols: Vec<ColSpec>,
+    keys: Vec<(String, SortDir)>,
+    runs: Vec<usize>,
     limit: usize,
-    cfg: &OpExecConfig,
-) -> io::Result<VmTable> {
-    const MERGE_WIDTH: usize = 8;
-    let indices = keys
-        .iter()
-        .filter_map(|(name, dir)| table.find_col_idx(name).map(|idx| (idx, *dir)))
-        .collect::<Vec<_>>();
-    let mut store = SpillStore::new(&std::env::temp_dir())?;
-    let mut runs = Vec::new();
-    let cols = table.cols;
-    for batch in table.batches.into_iter().filter(|b| !b.is_empty()) {
-        let sorted = op_sort(
+    cfg: OpExecConfig,
+}
+
+impl ExternalSorter {
+    pub(crate) fn new(
+        cols: Vec<ColSpec>,
+        keys: &[(String, SortDir)],
+        limit: Option<usize>,
+        cfg: OpExecConfig,
+        budget: usize,
+    ) -> Self {
+        Self {
+            store: None,
+            pending: Vec::new(),
+            budget: MemoryBudget::new(budget),
+            cols,
+            keys: keys.to_vec(),
+            runs: Vec::new(),
+            limit: limit.unwrap_or(usize::MAX),
+            cfg,
+        }
+    }
+
+    pub(crate) fn push(&mut self, batches: Vec<Batch>) -> io::Result<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        for batch in batches.into_iter().filter(|b| !b.is_empty()) {
+            if self.store.is_none() && self.budget.reserve(batch_bytes(&batch)) {
+                self.pending.push(batch);
+                continue;
+            }
+            if self.store.is_none() {
+                self.store = Some(SpillStore::new(&std::env::temp_dir())?);
+                for buffered in std::mem::take(&mut self.pending) {
+                    self.spill_batch(buffered)?;
+                }
+            }
+            self.spill_batch(batch)?;
+        }
+        Ok(())
+    }
+
+    fn spill_batch(&mut self, batch: Batch) -> io::Result<()> {
+        let store = self.store.as_mut().ok_or_else(invalid_frame)?;
+        let sorted = op_sort_limit(
             VmTable {
-                cols: cols.clone(),
+                cols: self.cols.clone(),
                 batches: vec![batch],
             },
-            keys,
-            cfg,
+            &self.keys,
+            self.limit,
+            &self.cfg,
         );
         let (id, mut writer) = store.create_run()?;
         for batch in sorted.batches {
             store.write_frame(&mut writer, &encode_batch(&batch)?)?;
         }
         writer.flush()?;
-        runs.push(id);
+        self.runs.push(id);
+        Ok(())
     }
-    while runs.len() > MERGE_WIDTH {
-        let mut merged = Vec::with_capacity(runs.len().div_ceil(MERGE_WIDTH));
-        for chunk in runs.chunks(MERGE_WIDTH) {
-            let (id, mut writer) = store.create_run()?;
-            merge_runs(
-                &store,
-                chunk,
-                &cols,
-                &indices,
-                cfg.batch_size,
-                limit,
-                |batch| store.write_frame(&mut writer, &encode_batch(&batch)?),
-            )?;
-            writer.flush()?;
-            merged.push(id);
-            for &run in chunk {
-                store.remove_run(run)?;
+
+    pub(crate) fn finish(mut self) -> io::Result<VmTable> {
+        const MERGE_WIDTH: usize = 8;
+        let Some(mut store) = self.store.take() else {
+            return Ok(op_sort_limit(
+                VmTable {
+                    cols: self.cols,
+                    batches: self.pending,
+                },
+                &self.keys,
+                self.limit,
+                &self.cfg,
+            ));
+        };
+        let indices = self
+            .keys
+            .iter()
+            .filter_map(|(name, dir)| {
+                self.cols
+                    .iter()
+                    .position(|col| &col.name == name)
+                    .map(|idx| (idx, *dir))
+            })
+            .collect::<Vec<_>>();
+        while self.runs.len() > MERGE_WIDTH {
+            let mut merged = Vec::with_capacity(self.runs.len().div_ceil(MERGE_WIDTH));
+            for chunk in self.runs.chunks(MERGE_WIDTH) {
+                let (id, mut writer) = store.create_run()?;
+                merge_runs(
+                    &store,
+                    chunk,
+                    &self.cols,
+                    &indices,
+                    self.cfg.batch_size,
+                    self.limit,
+                    |batch| store.write_frame(&mut writer, &encode_batch(&batch)?),
+                )?;
+                writer.flush()?;
+                merged.push(id);
+                for &run in chunk {
+                    store.remove_run(run)?;
+                }
             }
+            self.runs = merged;
         }
-        runs = merged;
+        let mut batches = Vec::new();
+        merge_runs(
+            &store,
+            &self.runs,
+            &self.cols,
+            &indices,
+            self.cfg.batch_size,
+            self.limit,
+            |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+        )?;
+        Ok(VmTable {
+            cols: self.cols,
+            batches,
+        })
     }
-    let mut batches = Vec::new();
-    merge_runs(
-        &store,
-        &runs,
-        &cols,
-        &indices,
-        cfg.batch_size,
-        limit,
-        |batch| {
-            batches.push(batch);
-            Ok(())
-        },
-    )?;
-    Ok(VmTable { cols, batches })
 }
 
 const PARTITIONS: usize = 16;
