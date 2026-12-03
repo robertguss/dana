@@ -369,3 +369,42 @@ fn filter_derive_and_projection_feed_streaming_count() -> io::Result<()> {
     assert_eq!(String::from_utf8_lossy(&scalar.stdout).trim(), "3");
     Ok(())
 }
+
+#[test]
+fn spill_round_trips_nullable_scalar_columns_and_grouped_rows() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.0.join("cells.csv"),
+        "id,region,active,price,placed,at,note\n4,north,true,4.01,2025-02-01,2025-02-01T12:00:00Z,\n2,south,false,2.02,2025-02-02,2025-02-02T12:00:00Z,keep\n1,south,true,1.03,2025-02-03,2025-02-03T12:00:00Z,check\n3,north,,3.04,2025-02-04,2025-02-04T12:00:00Z,write\n5,south,true,1.01,2025-02-05,2025-02-05T12:00:00Z,keep\n6,south,false,1.01,2025-02-05,2025-02-05T12:00:00Z,\n7,south,true,1.01,2025-02-05,2025-02-05T12:00:00Z,check\n",
+    )?;
+    for pipe in [
+        "|> sort_by(.id)",
+        "|> group_by(.region) |> summarize(n: count()) |> sort_by(.region)",
+    ] {
+        let reference = fixture.cli(&["q", "cells.csv", pipe, "--format", "csv"])?;
+        assert!(
+            reference.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        for budget in ["1", "1MiB"] {
+            let actual = fixture.cli(&[
+                "q",
+                "cells.csv",
+                pipe,
+                "--format",
+                "csv",
+                "--memory-limit",
+                budget,
+            ])?;
+            assert!(
+                actual.status.success(),
+                "{}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert_eq!(reference.stdout, actual.stdout);
+        }
+    }
+    assert!(no_spills(&fixture.0)?);
+    Ok(())
+}
