@@ -24,7 +24,7 @@ use crate::oracle::value::{TableRow, TableVal, Val, redact_tags};
 use crate::repl::format_repl_value;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{TokenKind, lex};
-use crate::vm::instant::{InstantSource, ROWS, compile_instant, eval_instant, load_rows_for};
+use crate::vm::instant::{InstantSource, ROWS, compile_instant, load_rows_for};
 
 const QUERY_USAGE: &str = "usage: dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]";
 
@@ -85,7 +85,27 @@ pub(crate) fn cmd_query(args: &[String]) -> i32 {
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(v) = arg.strip_prefix("--from=") {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        if matches!(flag, "--threads" | "--memory-limit") {
+            let raw = if let Some((_, value)) = arg.split_once('=') {
+                Some(value)
+            } else {
+                i += 1;
+                args.get(i).map(String::as_str)
+            };
+            let result = match (flag, raw) {
+                ("--threads", Some(raw)) => super::parse_positive_usize_flag("dana q", flag, raw)
+                    .map(|n| load_opts.max_threads = Some(n)),
+                ("--memory-limit", Some(raw)) => {
+                    super::parse_memory_limit(raw).map(|n| load_opts.memory_limit = Some(n))
+                }
+                _ => Err("missing flag value".to_string()),
+            };
+            if let Err(e) = result {
+                eprintln!("dana q: {flag}: {e}");
+                return 2;
+            }
+        } else if let Some(v) = arg.strip_prefix("--from=") {
             from_spec = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--with=") {
             with_specs.push(v.to_string());
@@ -368,6 +388,31 @@ pub fn execute_query(
         ));
     }
 
+    if req.graduate_path.is_none()
+        && req.with_sources.is_empty()
+        && let Some(result) = crate::vm::instant::stream_csv_counts(
+            &req.source_spec,
+            &req.pipeline,
+            &req.load_opts,
+            base_dir,
+            policy,
+        )
+    {
+        let result = result?;
+        let (stdout, bytes) = format_query_output(
+            &result.value,
+            &result.ty,
+            req.format,
+            &req.allowed_show,
+            &Default::default(),
+        )?;
+        return Ok(QueryOutcome {
+            stdout,
+            bytes,
+            graduated: None,
+        });
+    }
+
     let loaded = if req.graduate_path.is_none() && req.with_sources.is_empty() {
         load_rows_for(
             &req.pipeline,
@@ -390,7 +435,7 @@ pub fn execute_query(
         sources.push(InstantSource::named(name, with));
     }
     let (val, ret_lty, struct_layouts) =
-        eval_pipeline_on_sources(&sources, &req.pipeline, base_dir, policy)?;
+        eval_pipeline_on_sources(&sources, &req.pipeline, base_dir, policy, &req.load_opts)?;
 
     let graduated = if let Some(ref grad_p) = req.graduate_path {
         let mut grad_sources = vec![GraduateSource::from_loaded(
@@ -429,6 +474,7 @@ fn eval_pipeline_on_sources(
     pipeline: &str,
     base_dir: &Path,
     policy: Option<&Policy>,
+    opts: &InstantLoadOpts,
 ) -> Result<
     (
         Val,
@@ -440,9 +486,15 @@ fn eval_pipeline_on_sources(
     let lowered = compile_instant(sources, pipeline, 0..pipeline.len(), base_dir, policy, None)?;
     let run_cfg = RunConfig {
         work_dir: Some(base_dir.to_path_buf()),
+        memory_limit: opts.memory_limit,
         ..RunConfig::default()
     };
-    match eval_instant(&lowered, sources, &run_cfg) {
+    match crate::vm::instant::eval_instant_with_threads(
+        &lowered,
+        sources,
+        &run_cfg,
+        opts.max_threads,
+    ) {
         EvalProgramResult::Ok { val, ret_lty, .. } => {
             Ok((*val, *ret_lty, lowered.exec.struct_layouts))
         }

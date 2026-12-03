@@ -604,3 +604,93 @@ pub fn render_trace_json(report: &TraceReport) -> String {
     ]);
     format!("{}\n", to_json_compact(&obj))
 }
+
+pub(crate) fn trace_csv_counts(
+    spec: &str,
+    pipeline: &str,
+    base_dir: &Path,
+    policy: Option<&Policy>,
+    opts: &TraceOpts,
+) -> Option<Result<TraceReport, String>> {
+    use crate::formats::glob::InstantLoadOpts;
+    use crate::vm::instant::stream_csv_counts;
+
+    if opts.why_dropped.is_some() || opts.blame_null.is_some() {
+        return None;
+    }
+    let started = Instant::now();
+    let load_opts = InstantLoadOpts::default();
+    let result = match stream_csv_counts(spec, pipeline, &load_opts, base_dir, policy)? {
+        Ok(result) => result,
+        Err(e) => return Some(Err(e)),
+    };
+    let table = result.value.into_vm_table(BATCH_SIZE)?;
+    let (path, _) = crate::formats::glob::instant_csv_file(spec, base_dir, &load_opts)?;
+    let schema_name = crate::formats::infer::default_schema_name_from_path(&path);
+    let ranges = split_pipeline_stages(pipeline);
+    let mut rows = result.stage_rows;
+    rows.resize(rows.len().max(1), 0);
+    if rows.len() == ranges.len().saturating_sub(1) {
+        rows.push(rows.last().copied().unwrap_or(0));
+    }
+    if rows.len() != ranges.len() {
+        return None;
+    }
+    rows.push(table.total_rows());
+    let mut hash = to_hex_lower(&sha256(
+        format!("{spec}|{}|{:?}", rows[0], result.source).as_bytes(),
+    ));
+    let mut stages = vec![StageTrace {
+        stage: 0,
+        operator: format!("Source({spec})"),
+        rows_in: rows[0],
+        rows_out: rows[0],
+        delta_rows: 0,
+        elapsed_us: 0,
+        cache_hit: false,
+        engine: "LOAD".to_string(),
+        privacy_state: describe_table_privacy(&result.source),
+        stage_hash: hash.clone(),
+    }];
+    for (index, span) in ranges.iter().enumerate() {
+        let source = InstantSource {
+            name: ROWS,
+            schema_name: &schema_name,
+            ty: result.source.clone(),
+            table: Arc::new(VmTable::empty()),
+        };
+        let lowered =
+            compile_instant(&[source], pipeline, 0..span.end, base_dir, policy, None).ok()?;
+        let Ty::Table(schema) = &lowered
+            .exec
+            .find_fun(crate::vm::instant::INSTANT_ENTRY)?
+            .ret
+            .ty
+        else {
+            return None;
+        };
+        let operator = pipeline[span.clone()].trim();
+        hash = to_hex_lower(&sha256(format!("{hash}|{operator}").as_bytes()));
+        stages.push(StageTrace {
+            stage: index + 1,
+            operator: operator.to_string(),
+            rows_in: rows[index],
+            rows_out: rows[index + 1],
+            delta_rows: rows[index + 1] as isize - rows[index] as isize,
+            elapsed_us: 0,
+            cache_hit: false,
+            engine: "VM".to_string(),
+            privacy_state: describe_table_privacy(schema),
+            stage_hash: hash.clone(),
+        });
+    }
+    Some(Ok(TraceReport {
+        source: spec.to_string(),
+        stages,
+        total_elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        why_dropped: Vec::new(),
+        null_blame: Vec::new(),
+        final_rows: table.total_rows(),
+        final_cols: table.cols.len(),
+    }))
+}

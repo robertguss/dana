@@ -25,6 +25,8 @@ use crate::vm::ops::VmTable;
 
 #[derive(Clone, Debug, Default)]
 pub struct InstantLoadOpts {
+    pub max_threads: Option<usize>,
+    pub memory_limit: Option<usize>,
     pub format: Option<InferFormat>,
     pub sheet: Option<String>,
     pub hive_partitioning: Option<bool>,
@@ -382,6 +384,25 @@ enum FileKind {
     Parquet,
     Xlsx,
     Jsonl,
+}
+
+pub(crate) fn instant_csv_file(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+) -> Option<(PathBuf, u8)> {
+    if spec == "-"
+        || split_db_table_spec(spec).is_some()
+        || has_glob_meta(spec)
+        || opts.hive_partitioning == Some(true)
+    {
+        return None;
+    }
+    let path = resolve_path(spec, base_dir);
+    match file_kind(&path, opts.format) {
+        FileKind::Delimited(delimiter) => Some((path, delimiter)),
+        FileKind::Parquet | FileKind::Xlsx | FileKind::Jsonl => None,
+    }
 }
 
 fn file_kind(path: &Path, format: Option<InferFormat>) -> FileKind {
@@ -832,4 +853,96 @@ pub fn table_sensitivity_summary(cols: &[ColSpec]) -> Vec<String> {
         }
     }
     tags.into_keys().collect()
+}
+
+pub(crate) fn load_csv_preview(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+    preview_rows: usize,
+) -> Option<Result<(LoadedSource, usize), String>> {
+    use crate::formats::csv::{CsvScanOptions, scan_csv_chunks};
+    use crate::formats::infer::{INSTANT_SAMPLE_ROWS, TAG_SCAN_VALUES, infer_csv_sample};
+    use crate::vm::morsel::MorselPool;
+
+    let (path, delimiter) = instant_csv_file(spec, base_dir, opts)?;
+    let schema_name = default_schema_name_from_path(&path);
+    let open = || open_auto_decoded_file(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut inferred = infer_csv_sample(
+        open().ok()?,
+        &schema_name,
+        delimiter,
+        INSTANT_SAMPLE_ROWS,
+        TAG_SCAN_VALUES,
+    )
+    .ok()??;
+    let pool = match MorselPool::new(opts.max_threads) {
+        Ok(pool) => pool,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    for _ in 0..2 {
+        let schema = inferred.to_tagged_table_ty();
+        let projection: Vec<_> = schema.cols.iter().map(|col| col.name.clone()).collect();
+        let types: Vec<_> = inferred.cols.iter().map(|c| (c.ty, c.nullable)).collect();
+        let mut new_types = types.clone();
+        let mut count = 0;
+        let mut remaining = preview_rows;
+        let mut batches = Vec::new();
+        let reader = open().ok()?;
+        let result = scan_csv_chunks(
+            reader,
+            &schema,
+            &projection,
+            CsvScanOptions {
+                delimiter,
+                batch_size: BATCH_SIZE,
+                read: Default::default(),
+                collect_bad: false,
+            },
+            &pool,
+            Some(types.clone()),
+            move |table, _, changed| (table, changed),
+            |(table, changed)| {
+                if let Some(changed) = changed {
+                    for ((ty, nullable), (worker_ty, worker_nullable)) in
+                        new_types.iter_mut().zip(changed)
+                    {
+                        *ty = ty.join(worker_ty);
+                        *nullable |= worker_nullable;
+                    }
+                }
+                count += table.total_rows();
+                if remaining > 0 {
+                    let preview = table.slice_first(remaining);
+                    remaining -= preview.total_rows();
+                    batches.extend(preview.batches);
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            return Some(Err(e));
+        }
+        if types == new_types {
+            let table = Arc::new(VmTable {
+                cols: schema.cols,
+                batches,
+            });
+            return Some(Ok((
+                LoadedSource {
+                    spec: spec.to_string(),
+                    kind: SourceKind::SingleFile(path),
+                    schema_name,
+                    inferred,
+                    table,
+                },
+                count,
+            )));
+        }
+        for (col, (ty, nullable)) in inferred.cols.iter_mut().zip(new_types) {
+            col.ty = ty;
+            col.nullable = nullable;
+        }
+    }
+    None
 }

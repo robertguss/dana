@@ -94,6 +94,7 @@ pub struct AttestCollector {
 /// Configuration for running an [`ExecProgram`].
 #[derive(Clone, Debug)]
 pub struct RunConfig {
+    pub memory_limit: Option<usize>,
     pub args: Vec<String>,
     pub allow_export: TagSet,
     pub work_dir: Option<std::path::PathBuf>,
@@ -124,6 +125,7 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             args: Vec::new(),
+            memory_limit: None,
             allow_export: TagSet::empty(),
             work_dir: None,
             live_io: true,
@@ -210,6 +212,7 @@ type FakeWrittenFileEntry = (String, Vec<u8>, Option<String>);
 
 #[derive(Debug)]
 struct ExecWorld {
+    memory_limit: Option<usize>,
     world: World,
     fake_args: Vec<Vec<String>>,
     fake_console_tables: Vec<Vec<TableVal>>,
@@ -260,6 +263,7 @@ impl ExecWorld {
         });
         Self {
             world,
+            memory_limit: cfg.memory_limit,
             fake_args: Vec::new(),
             fake_console_tables: Vec::new(),
             fake_binary_files: HashMap::new(),
@@ -808,6 +812,10 @@ impl crate::vm::exec::ExecPlanBridge for Evaluator<'_> {
         }
     }
 
+    fn memory_limit(&self) -> Option<usize> {
+        self.ew.memory_limit
+    }
+
     fn schema_lock(&self) -> Option<&SchemaLockFile> {
         self.ew.schema_lock.as_ref()
     }
@@ -859,7 +867,6 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_expr(&mut self, expr: &ExecExpr, env: &RTEnv) -> EvalOut {
-        // Tail-iterate `LetE` chains so long sequential blocks run in O(1) call stack.
         let mut cur_expr = expr;
         let mut owned_env: Option<RTEnv> = None;
         loop {
@@ -871,6 +878,9 @@ impl<'a> Evaluator<'a> {
                 ExecExpr::LetE {
                     name, bound, body, ..
                 } => {
+                    if let Some(result) = self.try_csv_count_sink(name, bound, body, cur_env) {
+                        return result;
+                    }
                     let val = match self.eval_expr(bound, cur_env) {
                         EvalOut::Ok(v) => v,
                         other => return other,
@@ -1000,8 +1010,6 @@ impl<'a> Evaluator<'a> {
                     return self.eval_expr(exec_body, &fenv);
                 }
                 ExecExpr::Call { fn_name, args } => {
-                    // Iteratively flatten deep left-leaning call chains (`x |> f() |> f() |> ...`)
-                    // so 200,000-stage generic pipe chains run in O(1) call stack.
                     if let Some(ExecExpr::Call { .. }) = args.first() {
                         let mut chain: Vec<(&str, &[ExecExpr])> = Vec::new();
                         chain.push((fn_name.as_str(), &args[1..]));
@@ -1244,8 +1252,6 @@ impl<'a> Evaluator<'a> {
                     {
                         return self.eval_exec_prim(op, std::slice::from_ref(val.as_ref()));
                     }
-                    // Iteratively flatten deep left-leaning primitive chains (`1 + 1 + ...`)
-                    // so 200,000-term arithmetic/field chains run in O(1) call stack.
                     if let Some(ExecExpr::Prim { .. }) = args.first() {
                         let mut chain: Vec<(&ExecPrimOp, &[ExecExpr])> = Vec::new();
                         chain.push((op, &args[1..]));
@@ -4545,6 +4551,164 @@ impl<'a> Evaluator<'a> {
             }
         }
         EvalOut::Ok(Val::Unit)
+    }
+
+    fn try_csv_count_sink(
+        &mut self,
+        tuple: &str,
+        bound: &ExecExpr,
+        body: &ExecExpr,
+        env: &RTEnv,
+    ) -> Option<EvalOut> {
+        use crate::formats::csv::CsvScanOptions;
+        use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts};
+
+        let cfg = self.vm_cfg?;
+        const SUCCESS_STEPS: usize = 15;
+        const ERROR_STEPS: usize = 4;
+        if !cfg.optimize || !self.ew.live_io || self.fuel < SUCCESS_STEPS {
+            return None;
+        }
+        let ExecExpr::CaseE { scrut, arms } = bound else {
+            return None;
+        };
+        let ExecExpr::Host {
+            op: ExecHostOp::Core(HostOp::ReadCsv(schema_name)),
+            args,
+        } = scrut.as_ref()
+        else {
+            return None;
+        };
+        let [ExecExpr::Var(files), path_expr] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(env.get(files)?.as_ref(), Val::CapReadFiles(CapHandle::Real)) {
+            return None;
+        }
+        let path = match path_expr {
+            ExecExpr::Lit(Literal::Text(path)) => path,
+            ExecExpr::Var(name) => match env.get(name)?.as_ref() {
+                Val::Text(path) => path,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let schema = self.prog.find_schema(schema_name)?;
+        if schema.constraints.iter().any(Option::is_some) {
+            return None;
+        }
+        let projection_at = |expr: &ExecExpr, at| {
+            matches!(expr, ExecExpr::Proj { tup, idx }
+                if idx.to_usize() == Some(at) && matches!(tup.as_ref(), ExecExpr::Var(name) if name == tuple))
+        };
+        let ExecExpr::LetE {
+            name: good,
+            bound,
+            body,
+            ..
+        } = body
+        else {
+            return None;
+        };
+        if !projection_at(bound, 0) {
+            return None;
+        }
+        let ExecExpr::LetE { bound, body, .. } = body.as_ref() else {
+            return None;
+        };
+        if !projection_at(bound, 1) {
+            return None;
+        }
+        let ExecExpr::LetE {
+            bound, body: tail, ..
+        } = body.as_ref()
+        else {
+            return None;
+        };
+        if !matches!(tail.as_ref(), ExecExpr::Lit(_)) {
+            return None;
+        }
+        let ExecExpr::Host {
+            op: ExecHostOp::Core(HostOp::ConsolePrintTable),
+            args,
+        } = bound.as_ref()
+        else {
+            return None;
+        };
+        let [ExecExpr::Var(console), ExecExpr::Rel(plan)] = args.as_slice() else {
+            return None;
+        };
+        let cap = env.get(console)?.clone();
+        if !matches!(cap.as_ref(), Val::CapConsole { .. }) {
+            return None;
+        }
+        let (count, leaf) = CountPlan::from_plan(plan, good)?;
+        if !matches!(leaf, ExecPlan::SourceExpr(_)) {
+            return None;
+        }
+        let [ok, err] = arms.as_slice() else {
+            return None;
+        };
+        if !matches!((&ok.pattern, &ok.body),
+            (ExecPattern::Ctor { ctor, args }, ExecExpr::Var(var))
+            if ctor == "Ok" && matches!(args.as_slice(), [ExecPattern::Bind(name)] if name == var))
+            || !matches!(&err.pattern, ExecPattern::Ctor { ctor, args }
+                if ctor == "Error" && matches!(args.as_slice(), [ExecPattern::Bind(_)]))
+        {
+            return None;
+        }
+        let resolved = match &self.ew.work_dir {
+            Some(base) if !Path::new(path).is_absolute() => base.join(path),
+            _ => PathBuf::from(path),
+        };
+        let read = || {
+            let reader = open_auto_decoded_file(&resolved).map_err(|e| format!("{path}: {e}"))?;
+            record_thread_input_file(path, &resolved);
+            let pool = MorselPool::new(cfg.max_threads).map_err(|e| e.to_string())?;
+            let scan = CountScan {
+                schema: &schema.decl.schema,
+                projection: &count.keys,
+                options: CsvScanOptions {
+                    delimiter: if strip_compression_ext(path).ends_with(".tsv") {
+                        b'\t'
+                    } else {
+                        b','
+                    },
+                    batch_size: cfg.batch_size,
+                    read: CsvReadOptions::default(),
+                    collect_bad: false,
+                },
+                pool: &pool,
+                inferred: None,
+                memory_limit: self.ew.memory_limit,
+                output_schema: &schema.decl.schema,
+            };
+            scan_counts(reader, scan, &count, |table, _| Ok(table)).map(|out| out.table)
+        };
+        match read() {
+            Ok(summary) => {
+                self.fuel -= SUCCESS_STEPS;
+                match self.eval_core_host(
+                    &HostOp::ConsolePrintTable,
+                    &[cap.as_ref().clone(), Val::Columnar(Arc::new(summary))],
+                ) {
+                    EvalOut::Ok(_) => Some(self.eval_expr(tail, env)),
+                    other => Some(other),
+                }
+            }
+            Err(message) => {
+                self.fuel -= ERROR_STEPS;
+                let mut val = Val::ResErr(Box::new(Val::Text(message)));
+                let bindings = match_pattern_take(&err.pattern, &mut val)?;
+                let mut extended = env.clone();
+                extended.extend(
+                    bindings
+                        .into_iter()
+                        .map(|(name, val)| (name, Arc::new(val))),
+                );
+                Some(self.eval_expr(&err.body, &extended))
+            }
+        }
     }
 
     fn eval_read_csv_with_opts(

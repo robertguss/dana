@@ -152,6 +152,28 @@ pub(crate) fn cmd_peek(args: &[String]) -> i32 {
         return 1;
     }
 
+    if !(is_stdin_tty() && is_stdout_tty())
+        && let Some(preview) = crate::formats::glob::load_csv_preview(&spec, &cwd, &opts, 2048)
+    {
+        return match preview {
+            Ok((source, total_rows)) => {
+                let rendered = render_peek_snapshot(
+                    &source,
+                    &PeekViewState::default(),
+                    &allowed_show,
+                    total_rows,
+                    25,
+                );
+                print!("{rendered}");
+                0
+            }
+            Err(e) => {
+                eprintln!("dana peek: {e}");
+                1
+            }
+        };
+    }
+
     let loaded = match load_instant_source(&spec, &cwd, &opts) {
         Ok(s) => s,
         Err(e) => {
@@ -190,7 +212,13 @@ pub(crate) fn cmd_peek(args: &[String]) -> i32 {
         }
     }
 
-    let summary = render_peek_snapshot(&loaded, &PeekViewState::default(), &allowed_show, 100, 25);
+    let summary = render_peek_snapshot(
+        &loaded,
+        &PeekViewState::default(),
+        &allowed_show,
+        loaded.table.total_rows(),
+        25,
+    );
     print!("{summary}");
     0
 }
@@ -218,7 +246,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
     source: &LoadedSource,
     allowed_show: &TagSet,
     eject_out: Option<&Path>,
-    term_cols: u16,
+    _term_cols: u16,
     term_rows: u16,
     reader: &mut R,
     out: &mut W,
@@ -234,7 +262,7 @@ pub fn run_peek_with_io<R: Read, W: Write>(
             source,
             &state,
             allowed_show,
-            usize::from(term_cols.max(40)),
+            source.table.total_rows(),
             page_rows,
         );
         write!(out, "\x1b[2J\x1b[H{frame}").map_err(|e| e.to_string())?;
@@ -384,7 +412,7 @@ fn render_peek_snapshot(
     source: &LoadedSource,
     state: &PeekViewState,
     allowed_show: &TagSet,
-    _width: usize,
+    total_rows: usize,
     max_rows: usize,
 ) -> String {
     let mut out = String::new();
@@ -400,7 +428,7 @@ fn render_peek_snapshot(
         out,
         "dana peek | {} | {} rows x {} cols | {} | keys: j/k h/l /filter s:sort c:group p:profile e:eject q:quit",
         source.spec,
-        table.total_rows(),
+        total_rows,
         cols.len(),
         sens_label
     );
