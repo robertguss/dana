@@ -608,13 +608,11 @@ impl DbConnection for SqliteDriver {
                 while upsert_stmt.step().map_err(map_query_err)? == StepResult::Row {}
             }
             Ok(())
-        })();
+        })()
+        .and_then(|()| self.execute("COMMIT", &[]).map(|_| ()));
 
         match tx_res {
-            Ok(()) => {
-                self.execute("COMMIT", &[])?;
-                Ok(diff)
-            }
+            Ok(()) => Ok(diff),
             Err(e) => {
                 let _ = self.execute("ROLLBACK", &[]);
                 Err(e)

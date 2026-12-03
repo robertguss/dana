@@ -1,5 +1,5 @@
 //! Build script for linking allowlisted native C dependencies (`zlib`, `libzstd`,
-//! OpenSSL 3) and compiling the vendored static SQLite 3.47.2 C amalgamation.
+//! OpenSSL 3) and compiling the vendored static SQLite C amalgamation.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -21,8 +21,7 @@ fn run() -> Result<(), String> {
     println!("cargo:rerun-if-changed=third_party/sqlite/SHA256SUMS");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=HOMEBREW_PREFIX");
-    println!("cargo:rerun-if-env-changed=CC");
-    println!("cargo:rerun-if-env-changed=AR");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
     link_system_lib(
         "zlib",
@@ -47,6 +46,38 @@ fn run() -> Result<(), String> {
         "libssl-dev / openssl",
     );
     Ok(())
+}
+
+fn target_tool(tool: &str, target: &str) -> Option<String> {
+    let keys = [
+        format!("{tool}_{target}"),
+        format!("{tool}_{}", target.replace('-', "_")),
+        tool.to_string(),
+    ];
+    for key in &keys {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    keys.iter().find_map(|key| std::env::var(key).ok())
+}
+
+fn macos_deployment_target(target: &str) -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .args(["--print", "deployment-target", "--target", target])
+        .output()
+        .map_err(|e| format!("failed to query rustc's deployment target for {target}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustc could not determine the deployment target for {target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .strip_prefix("MACOSX_DEPLOYMENT_TARGET=")
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("unexpected rustc deployment-target output for {target}"))
 }
 
 fn compile_vendored_sqlite() -> Result<(), String> {
@@ -107,24 +138,50 @@ fn compile_vendored_sqlite() -> Result<(), String> {
 
     let out_dir =
         PathBuf::from(std::env::var_os("OUT_DIR").ok_or_else(|| "OUT_DIR is not set".to_string())?);
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let host = std::env::var("HOST").map_err(|_| "HOST is not set".to_string())?;
+    let target = std::env::var("TARGET").map_err(|_| "TARGET is not set".to_string())?;
+    let macos_arch = match target.as_str() {
+        "aarch64-apple-darwin" => Some("arm64"),
+        "x86_64-apple-darwin" => Some("x86_64"),
+        _ => None,
+    };
+    let macos_to_macos = host.ends_with("-apple-darwin") && macos_arch.is_some();
+    let cc = target_tool("CC", &target)
+        .or_else(|| (host == target || macos_to_macos).then(|| "cc".to_string()))
+        .ok_or_else(|| {
+            format!(
+                "set CC_{} to a C compiler for {target}",
+                target.replace('-', "_")
+            )
+        })?;
+    let ar = target_tool("AR", &target).unwrap_or_else(|| "ar".to_string());
+    let deployment_target = if macos_arch.is_some() {
+        macos_deployment_target(&target)?
+    } else {
+        String::new()
+    };
 
-    let c_flags = [
+    let mut c_flags = vec![
         "-c",
         "-O2",
         "-fPIC",
         "-DSQLITE_THREADSAFE=1",
         "-DSQLITE_ENABLE_MATH_FUNCTIONS",
+        "-DSQLITE_ENABLE_FTS5",
+        "-DSQLITE_ENABLE_RTREE",
         "-DSQLITE_OMIT_LOAD_EXTENSION",
         "-DSQLITE_OMIT_DEPRECATED",
         "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
         "-DSQLITE_DQS=0",
         "-Ithird_party/sqlite",
     ];
+    if host != target
+        && let Some(arch) = macos_arch
+    {
+        c_flags.extend(["-arch", arch]);
+    }
     let stamp_body = format!(
-        "cc={cc}\nar={ar}\ntarget={target}\nflags={}\n{sums_text}",
+        "cc={cc}\nar={ar}\ntarget={target}\ndeployment_target={deployment_target}\nflags={}\n{sums_text}",
         c_flags.join(" ")
     );
 
@@ -136,7 +193,11 @@ fn compile_vendored_sqlite() -> Result<(), String> {
         && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp_body.as_str());
 
     if !up_to_date {
-        let cc_out = Command::new(&cc)
+        let mut compiler = Command::new(&cc);
+        if !deployment_target.is_empty() {
+            compiler.env("MACOSX_DEPLOYMENT_TARGET", &deployment_target);
+        }
+        let cc_out = compiler
             .args(c_flags)
             .arg("-o")
             .arg(&obj_path)

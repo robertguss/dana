@@ -1,1 +1,3 @@
 third_party/** linguist-vendored
+third_party/sqlite/sqlite3.[ch] -text -whitespace
+third_party/sqlite/SHA256SUMS text eol=lf

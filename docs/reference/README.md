@@ -887,6 +887,9 @@ Bind databases at runtime with `--db Name=URI` (e.g., `--db Seminary=sqlite:///p
 or `--db Seminary=postgres://user:pass@host:5432/db`) plus `--attach [DB:]schema=PATH` for SQLite
 secondary databases, or env var `DANA_DB_<NAME>`.
 
+For an in-memory SQLite database, bind `sqlite::memory:` or a SQLite file URI such as
+`sqlite:file:session?mode=memory`. Neither form creates a database file.
+
 - **Typed scan with automatic SQL pushdown:** `db.table(Schema)` (or schema-qualified
   `db.table(Schema, from: "populi.enrollments")` for PostgreSQL schemas, `--attach`ed SQLite
   databases, or multi-schema `WriteTable(Db, "schema.table")`) returns `Table(Schema)` directly
