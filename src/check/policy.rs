@@ -4,6 +4,8 @@
 //! ```text
 //! version 1
 //! min_group_size 5
+//! require attestation
+//! trust pubkey "<64-hex-ed25519-pubkey>"
 //! forbid manual_declassify
 //! forbid repl_show_sensitive
 //! forbid local_http
@@ -101,6 +103,39 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
                 }
             }
             continue;
+        }
+
+        if let Some(rest) = code.strip_prefix("trust")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let rest = rest.trim();
+            if let Some(after) = rest.strip_prefix("pubkey")
+                && after.starts_with(char::is_whitespace)
+            {
+                let (key_hex, tail) = parse_quoted_string(after.trim(), span)?;
+                if !tail.trim().is_empty() {
+                    return Err(Diagnostic::error(
+                        DiagCode::PolicyError,
+                        format!(
+                            "unexpected trailing tokens `{}` in `trust pubkey`",
+                            tail.trim()
+                        ),
+                    )
+                    .with_span(span));
+                }
+                if crate::attest::decode_hex_fixed::<32>(&key_hex).is_err() {
+                    return Err(Diagnostic::error(
+                        DiagCode::PolicyError,
+                        "`trust pubkey` requires a 64-character hex-encoded Ed25519 public key",
+                    )
+                    .with_span(span));
+                }
+                let normalized = key_hex.trim().to_ascii_lowercase();
+                if !policy.trusted_pubkeys.contains(&normalized) {
+                    policy.trusted_pubkeys.push(normalized);
+                }
+                continue;
+            }
         }
 
         if let Some(rest) = code.strip_prefix("forbid")

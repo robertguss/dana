@@ -674,6 +674,10 @@ fn render_val_with_export_gate(val: &Val, tags: &TagSet, allow_export: &TagSet) 
 pub trait DbConnection {
     fn dialect(&self) -> SqlDialect;
 
+    fn is_usable(&self) -> bool {
+        true
+    }
+
     /// Execute a parameterized query and materialize rows matching `expected_schema`.
     ///
     /// # Errors
@@ -806,6 +810,21 @@ impl DbRegistry {
         self.bindings.insert(name, uri.into());
     }
 
+    /// Open a confined file immediately, without applying named database attachments.
+    pub(crate) fn open_confined_sqlite_file(
+        &mut self,
+        db_name: impl Into<String>,
+        path: &std::path::Path,
+    ) -> Result<(), DbError> {
+        let name = db_name.into();
+        let path = path.to_str().ok_or_else(|| {
+            DbError::InvalidUri("confined SQLite file path is not valid UTF-8".to_string())
+        })?;
+        let conn = SqliteDriver::open_confined(path)?;
+        self.connections.insert(name, Box::new(conn));
+        Ok(())
+    }
+
     /// Register a SQLite `ATTACH DATABASE` mapping (globally when `db_name` is `None`,
     /// or scoped to logical database `db_name`).
     pub fn attach_sqlite(
@@ -847,9 +866,30 @@ impl DbRegistry {
     /// # Errors
     /// Returns [`DbError`] if the URI is missing/invalid or the driver fails to connect.
     pub fn open(&mut self, db_name: &str) -> Result<&mut (dyn DbConnection + 'static), DbError> {
+        self.open_with_mode(db_name, false)
+    }
+
+    pub(crate) fn open_with_mode(
+        &mut self,
+        db_name: &str,
+        dry_run: bool,
+    ) -> Result<&mut (dyn DbConnection + 'static), DbError> {
+        if self
+            .connections
+            .get(db_name)
+            .is_some_and(|conn| !conn.is_usable())
+        {
+            self.connections.remove(db_name);
+        }
         if !self.connections.contains_key(db_name) {
             let uri = self.resolve_uri(db_name)?;
-            let mut conn = open_connection(&uri)?;
+            let mut conn: Box<dyn DbConnection> = match DbUri::parse(&uri)? {
+                DbUri::Sqlite(mut sqlite) => {
+                    sqlite.read_only |= dry_run && sqlite.path != ":memory:";
+                    Box::new(SqliteDriver::open(&sqlite)?)
+                }
+                DbUri::Postgres(postgres) => Box::new(PostgresDriver::connect(&postgres)?),
+            };
             if conn.dialect() == SqlDialect::Sqlite {
                 for (filter, schema, path) in &self.sqlite_attachments {
                     if filter.is_none() || filter.as_deref() == Some(db_name) {

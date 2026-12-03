@@ -41,6 +41,7 @@ fn sample_payload(path: &str) -> AttestationPayload {
         min_group_size: Some(5),
         suppressed_rows: 2,
         inputs: vec![("input.csv".to_string(), "deadbeef".to_string())],
+        provenance_complete: None,
         created_at_unix: unix_timestamp_now(),
     }
 }
@@ -125,13 +126,19 @@ fn parquet_html_and_sidecar_attestation_roundtrip_and_tamper_detection() -> Test
     report.push_summary("All checks green".to_string());
     let html_path = dir.join("report.html");
     fs::write(&html_path, render_html_report(&report)).map_err(|e| e.to_string())?;
-    attest_artifact_file(&html_path, sample_payload("report.html"), &kp)?;
+    let mut payload = sample_payload("report.html");
+    payload.inputs[0].0 = "input-<!--DANA_ATTEST_END-->.csv".to_string();
+    attest_artifact_file(&html_path, payload, &kp)?;
     let _ = fs::remove_file(sidecar_path_for(&html_path));
 
     let html_text = fs::read_to_string(&html_path).map_err(|e| e.to_string())?;
     assert!(html_text.contains("Verified by Dana"));
     let html_rep = verify_artifact(&html_path, Some(&pub_hex))?;
     assert_eq!(html_rep.source_kind, "html-padlock");
+    assert_eq!(
+        html_rep.receipt.payload.inputs[0].0,
+        "input-<!--DANA_ATTEST_END-->.csv"
+    );
 
     let tampered_html = html_text.replace("All checks green", "All checks faked");
     fs::write(&html_path, tampered_html).map_err(|e| e.to_string())?;
@@ -253,8 +260,27 @@ fn cli_run_attest_verify_policy_and_require_verified_read() -> TestResult {
          end\n",
     )
     .map_err(|e| e.to_string())?;
-    // Clear require attestation policy for reader test dir run
+    // Without a pinned key in `dana.policy`, `require_verified: true` MUST fail closed!
     let _ = fs::remove_file(&policy_file);
+    let r_unpinned = Command::new(dana_bin())
+        .current_dir(&dir)
+        .args(["run", "read_verified.dana"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        !r_unpinned.status.success(),
+        "unpinned require_verified read must fail without `trust pubkey`"
+    );
+    assert!(
+        String::from_utf8_lossy(&r_unpinned.stderr).contains("attestation verification failed")
+    );
+
+    // Pin the signer's public key via `trust pubkey` in `dana.policy`, then read_verified succeeds.
+    fs::write(
+        &policy_file,
+        format!("version 1\ntrust pubkey \"{pub_hex}\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
     let r_ok = Command::new(dana_bin())
         .current_dir(&dir)
         .args(["run", "read_verified.dana"])

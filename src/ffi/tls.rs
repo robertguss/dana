@@ -10,7 +10,7 @@
     reason = "isolated FFI bindings to allowlisted system OpenSSL (libssl/libcrypto)"
 )]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
@@ -21,7 +21,11 @@ const SSL_VERIFY_NONE: c_int = 0x00;
 const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_FILETYPE_PEM: c_int = 1;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const SSL_CTRL_GET_MIN_PROTO_VERSION: c_int = 130;
 const TLSEXT_NAMETYPE_HOST_NAME: c_long = 0;
+const TLS1_2_VERSION: c_long = 0x0303;
+const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: c_uint = 0x04;
 
 const SSL_ERROR_NONE: c_int = 0;
 const SSL_ERROR_WANT_READ: c_int = 2;
@@ -55,6 +59,7 @@ unsafe extern "C" {
 
     fn SSL_CTX_new(method: *const SslMethod) -> *mut SslCtx;
     fn SSL_CTX_free(ctx: *mut SslCtx);
+    fn SSL_CTX_ctrl(ctx: *mut SslCtx, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut SslCtx) -> c_int;
     fn SSL_CTX_set_verify(ctx: *mut SslCtx, mode: c_int, callback: *const c_void);
     fn SSL_CTX_load_verify_locations(
@@ -69,6 +74,7 @@ unsafe extern "C" {
     fn SSL_free(ssl: *mut Ssl);
     fn SSL_set_fd(ssl: *mut Ssl, fd: c_int) -> c_int;
     fn SSL_ctrl(ssl: *mut Ssl, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+    fn SSL_set_hostflags(ssl: *mut Ssl, flags: c_uint);
     fn SSL_set1_host(ssl: *mut Ssl, hostname: *const c_char) -> c_int;
     fn SSL_get0_param(ssl: *mut Ssl) -> *mut X509VerifyParam;
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509VerifyParam, ipasc: *const c_char) -> c_int;
@@ -203,6 +209,37 @@ impl fmt::Debug for TlsStream {
     }
 }
 
+/// Raise the minimum protocol version on an OpenSSL `SSL_CTX*` to at least TLS 1.2.
+///
+/// # Safety
+/// Caller must guarantee `ctx` is a valid non-null `SSL_CTX*` that is not shared mutably.
+unsafe fn set_min_tls12(ctx: *mut SslCtx) -> Result<(), String> {
+    // SAFETY: The caller supplies a valid context; GET takes zero/null for the unused arguments.
+    if unsafe { SSL_CTX_ctrl(ctx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, ptr::null_mut()) }
+        >= TLS1_2_VERSION
+    {
+        return Ok(());
+    }
+    // SAFETY: Caller verified `ctx` is live and unshared; `SSL_CTX_ctrl` with
+    // `SSL_CTRL_SET_MIN_PROTO_VERSION` expects version `TLS1_2_VERSION` and null `parg`.
+    let rc = unsafe {
+        SSL_CTX_ctrl(
+            ctx,
+            SSL_CTRL_SET_MIN_PROTO_VERSION,
+            TLS1_2_VERSION,
+            ptr::null_mut(),
+        )
+    };
+    if rc == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "SSL_CTX_set_min_proto_version(TLS1.2) failed: {}",
+            drain_openssl_errors()
+        ))
+    }
+}
+
 impl TlsStream {
     /// Upgrade an established [`TcpStream`] to a client TLS session with SNI and certificate checks.
     ///
@@ -215,10 +252,8 @@ impl TlsStream {
         config: &TlsClientConfig,
     ) -> io::Result<Self> {
         clear_openssl_errors();
-        // SAFETY: `TLS_client_method` returns a static `SSL_METHOD*` descriptor.
-        let method = unsafe { TLS_client_method() };
-        // SAFETY: `method` is a valid client method returned by `TLS_client_method`.
-        let ctx = unsafe { SSL_CTX_new(method) };
+        // SAFETY: `TLS_client_method` returns a valid static descriptor.
+        let ctx = unsafe { SSL_CTX_new(TLS_client_method()) };
         if ctx.is_null() {
             return Err(io::Error::other(format!(
                 "SSL_CTX_new failed: {}",
@@ -227,6 +262,8 @@ impl TlsStream {
         }
 
         let setup_res: io::Result<*mut Ssl> = (|| {
+            // SAFETY: The context is live and owned exclusively until `SSL_new`.
+            unsafe { set_min_tls12(ctx) }.map_err(io::Error::other)?;
             if config.verify_peer {
                 if let Some(ca_path) = &config.ca_cert_path {
                     let c_ca = CString::new(ca_path.as_str()).map_err(|_| {
@@ -245,19 +282,19 @@ impl TlsStream {
                         )));
                     }
                 } else {
-                    // SAFETY: `ctx` is live; configures system default CA trust paths.
-                    let ok = unsafe { SSL_CTX_set_default_verify_paths(ctx) };
-                    if ok != 1 {
+                    // SAFETY: `ctx` is live. Load current trust roots rather than retaining
+                    // roots removed by the operator since an earlier connection.
+                    if unsafe { SSL_CTX_set_default_verify_paths(ctx) } != 1 {
                         return Err(io::Error::other(format!(
                             "SSL_CTX_set_default_verify_paths failed: {}",
                             drain_openssl_errors()
                         )));
                     }
                 }
-                // SAFETY: `ctx` is live; NULL callback uses OpenSSL's built-in X.509 verifier.
+                // SAFETY: `ctx` is live; NULL callback uses OpenSSL's built-in verifier.
                 unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ptr::null()) };
             } else {
-                // SAFETY: `ctx` is live; disables peer certificate verification when explicitly requested.
+                // SAFETY: `ctx` is live; disables verification only when explicitly requested.
                 unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, ptr::null()) };
             }
 
@@ -324,6 +361,9 @@ impl TlsStream {
                             )));
                         }
                     } else {
+                        // SAFETY: `ssl` is live; reject partial wildcards (e.g. `f*.example.com`)
+                        // during hostname verification.
+                        unsafe { SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS) };
                         // SAFETY: `ssl` is live and `c_host` is a valid NUL-terminated string;
                         // `SSL_set1_host` copies the hostname for post-handshake verification.
                         let host_ok = unsafe { SSL_set1_host(ssl, c_host.as_ptr()) };
@@ -487,6 +527,12 @@ impl TlsServerAcceptor {
         let ctx = unsafe { SSL_CTX_new(method) };
         if ctx.is_null() {
             return Err(format!("SSL_CTX_new failed: {}", drain_openssl_errors()));
+        }
+        // SAFETY: `ctx` was just allocated and is exclusively owned here.
+        if let Err(err) = unsafe { set_min_tls12(ctx) } {
+            // SAFETY: free `ctx` on error.
+            unsafe { SSL_CTX_free(ctx) };
+            return Err(err);
         }
 
         // SAFETY: `ctx` is live and `c_cert` is a valid NUL-terminated path.

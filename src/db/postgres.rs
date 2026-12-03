@@ -12,11 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::core::bigint::BigInt;
 use crate::core::syntax::{Float64, ScalarTy, TableTy, TagSet};
@@ -129,6 +127,7 @@ pub struct PostgresDriver {
     read_len: usize,
     server_params: HashMap<String, String>,
     in_tls: bool,
+    usable: bool,
 }
 
 /// Column names and text-encoded optional cell values returned by [`PostgresDriver::query_readonly_dynamic`].
@@ -150,6 +149,7 @@ impl PostgresDriver {
             read_len: 0,
             server_params: HashMap::new(),
             in_tls,
+            usable: true,
         };
 
         driver.send_startup(uri)?;
@@ -189,9 +189,24 @@ impl PostgresDriver {
             rows.push(row);
             Ok(())
         });
-        let _ = self.execute("ROLLBACK", &[]);
+        let rollback = self.rollback_transaction();
         res?;
+        rollback?;
         Ok((col_names, rows))
+    }
+
+    fn rollback_transaction(&mut self) -> Result<(), DbError> {
+        self.execute("ROLLBACK", &[])
+            .map(|_| ())
+            .inspect_err(|_| self.usable = false)
+    }
+
+    fn finish_transaction<T>(&mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        let result = result.and_then(|value| self.execute("COMMIT", &[]).map(|_| value));
+        if result.is_err() {
+            let _ = self.rollback_transaction();
+        }
+        result
     }
 
     /// Introspect tables across one or more PostgreSQL schemas using parameterized
@@ -399,6 +414,8 @@ impl PostgresDriver {
         let mut scram_client_nonce: Option<String> = None;
         let mut scram_client_first_bare: Option<String> = None;
         let mut scram_expected_server_sig: Option<[u8; 32]> = None;
+        let mut scram_started = false;
+        let mut authenticated = false;
 
         loop {
             let (tag, body) = self.read_message()?;
@@ -411,9 +428,21 @@ impl PostgresDriver {
                     }
                     let auth_code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                     let rest = &body[4..];
+                    if authenticated || (scram_started && !matches!(auth_code, 0 | 11 | 12)) {
+                        return Err(DbError::Protocol(
+                            "unexpected authentication message after authentication started"
+                                .to_string(),
+                        ));
+                    }
                     match auth_code {
                         0 => {
-                            // AuthenticationOk
+                            if scram_client_nonce.is_some() || scram_expected_server_sig.is_some() {
+                                return Err(DbError::Protocol(
+                                    "AuthenticationOk before SCRAM verification completed"
+                                        .to_string(),
+                                ));
+                            }
+                            authenticated = true;
                         }
                         3 => {
                             // AuthenticationCleartextPassword
@@ -448,13 +477,14 @@ impl PostgresDriver {
                         }
                         10 => {
                             // AuthenticationSASL
+                            scram_started = true;
                             let mechs = parse_cstr_list(rest)?;
                             if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
                                 return Err(DbError::Auth(format!(
                                     "server offered unsupported SASL mechanisms: {mechs:?}"
                                 )));
                             }
-                            let nonce = generate_scram_nonce();
+                            let nonce = generate_scram_nonce()?;
                             let client_first_bare = format!("n=,r={nonce}");
                             let client_first_msg = format!("n,,{client_first_bare}");
 
@@ -475,13 +505,11 @@ impl PostgresDriver {
                             let server_first = std::str::from_utf8(rest).map_err(|_| {
                                 DbError::Protocol("invalid UTF-8 in SASLContinue".to_string())
                             })?;
-                            let client_nonce = scram_client_nonce.as_deref().ok_or_else(|| {
-                                DbError::Protocol(
-                                    "received SASLContinue before SASLInit".to_string(),
-                                )
+                            let client_nonce = scram_client_nonce.take().ok_or_else(|| {
+                                DbError::Protocol("received SASLContinue out of order".to_string())
                             })?;
                             let client_first_bare =
-                                scram_client_first_bare.as_deref().ok_or_else(|| {
+                                scram_client_first_bare.take().ok_or_else(|| {
                                     DbError::Protocol(
                                         "missing SCRAM client-first-bare state".to_string(),
                                     )
@@ -494,7 +522,7 @@ impl PostgresDriver {
                             })?;
 
                             let (combined_nonce, salt, iterations) =
-                                parse_scram_server_first(server_first, client_nonce)?;
+                                parse_scram_server_first(server_first, &client_nonce)?;
 
                             let salted_password =
                                 scram_pbkdf2_hmac_sha256(pass.as_bytes(), &salt, iterations);
@@ -525,7 +553,7 @@ impl PostgresDriver {
                             let server_final = std::str::from_utf8(rest).map_err(|_| {
                                 DbError::Protocol("invalid UTF-8 in SASLFinal".to_string())
                             })?;
-                            let expected = scram_expected_server_sig.ok_or_else(|| {
+                            let expected = scram_expected_server_sig.take().ok_or_else(|| {
                                 DbError::Protocol(
                                     "received SASLFinal before SASLContinue".to_string(),
                                 )
@@ -553,7 +581,13 @@ impl PostgresDriver {
                 }
                 b'Z' => {
                     // ReadyForQuery
-                    return Ok(());
+                    return if authenticated {
+                        Ok(())
+                    } else {
+                        Err(DbError::Protocol(
+                            "ReadyForQuery before AuthenticationOk".to_string(),
+                        ))
+                    };
                 }
                 other => {
                     return Err(DbError::Protocol(format!(
@@ -574,6 +608,11 @@ impl PostgresDriver {
     where
         F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), DbError>,
     {
+        if !self.usable {
+            return Err(DbError::Connection(
+                "PostgreSQL connection could not recover from a failed transaction".to_string(),
+            ));
+        }
         let mut wire = Vec::new();
         // 1. Parse ('P'): unnamed statement, SQL, 0 explicit param OIDs (server infers types).
         {
@@ -784,11 +823,11 @@ pub fn encode_pg_copy_text_row(cells: &[Val]) -> Result<Vec<u8>, DbError> {
         if idx > 0 {
             out.push(b'\t');
         }
-        if let Val::Bytes(bs) = cell {
+        let param = SqlParam::from_val(cell)?;
+        if let SqlParam::Bytes(bs) = &param {
             escape_into(&mut out, format!("\\x{}", to_hex_lower(bs)).as_bytes());
             continue;
         }
-        let param = SqlParam::from_val(cell)?;
         match encode_pg_param(&param) {
             None => out.extend_from_slice(b"\\N"),
             Some(raw) => escape_into(&mut out, &raw),
@@ -810,6 +849,10 @@ impl Drop for PostgresDriver {
 impl DbConnection for PostgresDriver {
     fn dialect(&self) -> SqlDialect {
         SqlDialect::Postgres
+    }
+
+    fn is_usable(&self) -> bool {
+        self.usable
     }
 
     fn query_rows(
@@ -875,19 +918,8 @@ impl DbConnection for PostgresDriver {
         batch_size: usize,
     ) -> Result<VmTable, DbError> {
         self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
-        match self.query_batches(sql, params, expected_schema, batch_size) {
-            Ok(vt) => match self.execute("COMMIT", &[]) {
-                Ok(_) => Ok(vt),
-                Err(e) => {
-                    let _ = self.execute("ROLLBACK", &[]);
-                    Err(e)
-                }
-            },
-            Err(e) => {
-                let _ = self.execute("ROLLBACK", &[]);
-                Err(e)
-            }
-        }
+        let result = self.query_batches(sql, params, expected_schema, batch_size);
+        self.finish_transaction(result)
     }
 
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
@@ -932,6 +964,10 @@ impl DbConnection for PostgresDriver {
             cols: data.cols.clone(),
             ..TableTy::default()
         };
+        if data.rows.is_empty() {
+            return compute_upsert_diff(table, key_idx, data, |_| Ok(None));
+        }
+
         let mut unique_keys = Vec::with_capacity(data.rows.len());
         let mut seen_keys = HashSet::with_capacity(data.rows.len());
         for row in &data.rows {
@@ -941,31 +977,34 @@ impl DbConnection for PostgresDriver {
                 unique_keys.push(key_val.clone());
             }
         }
-        let mut existing_rows: HashMap<SingleKey, Vec<Val>> = HashMap::new();
-        for chunk in unique_keys.chunks(1000) {
-            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
-            let select_sql = format!(
-                "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({})",
-                quoted_cols.join(", "),
-                placeholders.join(", ")
-            );
-            let mut params = Vec::with_capacity(chunk.len());
-            for key_val in chunk {
-                params.push(SqlParam::from_val(key_val)?);
-            }
-            let tv = self.query_rows(&select_sql, &params, &expected_schema)?;
-            for row in tv.rows {
-                if let Some(key_val) = row.cells.get(key_idx) {
-                    existing_rows.insert(SingleKey::new(key_val.clone()), row.cells);
+        let compute_pg_diff = |conn: &mut Self| -> Result<UpsertDiff, DbError> {
+            let mut existing_rows: HashMap<SingleKey, Vec<Val>> = HashMap::new();
+            for chunk in unique_keys.chunks(1000) {
+                let placeholders: Vec<String> =
+                    (1..=chunk.len()).map(|i| format!("${i}")).collect();
+                let select_sql = format!(
+                    "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({})",
+                    quoted_cols.join(", "),
+                    placeholders.join(", ")
+                );
+                let mut params = Vec::with_capacity(chunk.len());
+                for key_val in chunk {
+                    params.push(SqlParam::from_val(key_val)?);
+                }
+                let tv = conn.query_rows(&select_sql, &params, &expected_schema)?;
+                for row in tv.rows {
+                    if let Some(key_val) = row.cells.get(key_idx) {
+                        existing_rows.insert(SingleKey::new(key_val.clone()), row.cells);
+                    }
                 }
             }
-        }
-        let diff = compute_upsert_diff(table, key_idx, data, |key_val| {
-            Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
-        })?;
+            compute_upsert_diff(table, key_idx, data, |key_val| {
+                Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
+            })
+        };
 
-        if dry_run || data.rows.is_empty() {
-            return Ok(diff);
+        if dry_run {
+            return compute_pg_diff(self);
         }
 
         let update_assignments: Vec<String> = data
@@ -1013,8 +1052,11 @@ impl DbConnection for PostgresDriver {
             }
         }
 
-        self.execute("BEGIN", &[])?;
-        let tx_res: Result<(), DbError> = (|| {
+        // Keep the lookup and upsert on one snapshot. A conflicting write after the
+        // snapshot causes a serialization failure instead of silently changing the diff.
+        self.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])?;
+        let tx_res: Result<UpsertDiff, DbError> = (|| {
+            let diff = compute_pg_diff(self)?;
             self.execute("DROP TABLE IF EXISTS __dana_upsert_stage", &[])?;
             let create_stage_sql = format!(
                 "CREATE TEMP TABLE __dana_upsert_stage AS \
@@ -1028,19 +1070,9 @@ impl DbConnection for PostgresDriver {
             );
             self.copy_in_text(&copy_sql, &copy_payload)?;
             self.execute(&upsert_sql, &[])?;
-            Ok(())
+            Ok(diff)
         })();
-
-        match tx_res {
-            Ok(()) => {
-                self.execute("COMMIT", &[])?;
-                Ok(diff)
-            }
-            Err(e) => {
-                let _ = self.execute("ROLLBACK", &[]);
-                Err(e)
-            }
-        }
+        self.finish_transaction(tx_res)
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlParam]) -> Result<u64, DbError> {
@@ -2223,26 +2255,12 @@ pub fn scram_pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -
     acc
 }
 
-fn generate_scram_nonce() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_SCRAM_ITERATIONS: u32 = 600_000;
+
+fn generate_scram_nonce() -> Result<String, DbError> {
     let mut raw = [0u8; 18];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .is_ok();
-    if !filled {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let mut seed = Vec::with_capacity(28);
-        seed.extend_from_slice(&nanos.to_le_bytes());
-        seed.extend_from_slice(&seq.to_le_bytes());
-        seed.extend_from_slice(&pid.to_le_bytes());
-        let h = sha256(&seed);
-        raw.copy_from_slice(&h[..18]);
-    }
-    base64_encode(&raw)
+    crate::ffi::crypto::os_random_bytes(&mut raw).map_err(DbError::Auth)?;
+    Ok(base64_encode(&raw))
 }
 
 fn parse_scram_server_first(
@@ -2280,10 +2298,10 @@ fn parse_scram_server_first(
     let iterations = iter.ok_or_else(|| {
         DbError::Auth("SCRAM server-first-message missing `i=` iteration count".to_string())
     })?;
-    if iterations == 0 {
-        return Err(DbError::Auth(
-            "SCRAM iteration count must be positive".to_string(),
-        ));
+    if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+        return Err(DbError::Auth(format!(
+            "SCRAM iteration count {iterations} outside allowed range 1..={MAX_SCRAM_ITERATIONS}"
+        )));
     }
     Ok((r, salt, iterations))
 }
@@ -2402,4 +2420,19 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, DbError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scram_iteration_cap_rejects_zero_and_excessive_counts() {
+        let zero = parse_scram_server_first("r=abcxyz,s=AAAA,i=0", "abc");
+        assert!(matches!(zero, Err(DbError::Auth(_))));
+        let excessive = parse_scram_server_first("r=abcxyz,s=AAAA,i=1000000", "abc");
+        assert!(matches!(excessive, Err(DbError::Auth(_))));
+        assert!(parse_scram_server_first("r=abcxyz,s=AAAA,i=4096", "abc").is_ok());
+        assert!(parse_scram_server_first("r=abcxyz,s=AAAA,i=600000", "abc").is_ok());
+    }
 }

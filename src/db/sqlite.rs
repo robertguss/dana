@@ -37,6 +37,13 @@ pub struct SqliteDriver {
 }
 
 impl SqliteDriver {
+    pub(crate) fn open_confined(path: &str) -> Result<Self, DbError> {
+        let conn = SqliteConn::open_confined(path).map_err(map_conn_err)?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(map_query_err)?;
+        Ok(Self::from_conn(conn))
+    }
+
     /// Open a SQLite database from a parsed [`SqliteUri`].
     ///
     /// # Errors
@@ -48,6 +55,10 @@ impl SqliteDriver {
             SqliteOpenMode::ReadWriteCreate
         };
         let conn = SqliteConn::open(&uri.path, mode).map_err(map_conn_err)?;
+        if uri.read_only {
+            conn.execute_batch("PRAGMA query_only = ON;")
+                .map_err(map_query_err)?;
+        }
         let mut driver = Self {
             conn,
             attached_schemas: Vec::new(),
@@ -189,7 +200,11 @@ fn map_conn_err(e: SqliteFfiError) -> DbError {
 }
 
 fn map_query_err(e: SqliteFfiError) -> DbError {
-    DbError::Query(e.to_string())
+    if e.code == crate::ffi::sqlite::SQLITE_AUTH {
+        DbError::Query("statement not permitted on a read-only query".to_string())
+    } else {
+        DbError::Query(e.to_string())
+    }
 }
 
 fn bind_params(stmt: &mut SqliteStmt<'_>, params: &[SqlParam]) -> Result<(), DbError> {
@@ -441,9 +456,27 @@ impl DbConnection for SqliteDriver {
         expected_schema: &TableTy,
         batch_size: usize,
     ) -> Result<VmTable, DbError> {
-        self.execute("PRAGMA query_only = ON", &[])?;
-        let query_res = self.query_batches(sql, params, expected_schema, batch_size);
-        let restore_res = self.execute("PRAGMA query_only = OFF", &[]);
+        let was_query_only = {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA query_only")
+                .map_err(map_query_err)?;
+            stmt.step().map_err(map_query_err)? == StepResult::Row && stmt.column_int64(0) != 0
+        };
+        if !was_query_only {
+            self.execute("PRAGMA query_only = ON", &[])?;
+        }
+        let query_res = (|| {
+            self.conn.set_read_authorizer(true).map_err(map_query_err)?;
+            let result = self.query_batches(sql, params, expected_schema, batch_size);
+            let clear = self.conn.set_read_authorizer(false).map_err(map_query_err);
+            result.and_then(|table| clear.map(|()| table))
+        })();
+        let restore_res = if was_query_only {
+            Ok(0)
+        } else {
+            self.execute("PRAGMA query_only = OFF", &[])
+        };
         match (query_res, restore_res) {
             (Ok(vt), Ok(_)) => Ok(vt),
             (Err(e), _) => Err(e),
@@ -514,6 +547,10 @@ impl DbConnection for SqliteDriver {
                 ))
             })?;
 
+        if data.rows.is_empty() {
+            return compute_upsert_diff(table, key_idx, data, |_| Ok(None));
+        }
+
         let quoted_table = self.resolve_table_sql_ref(table);
         let quoted_cols: Vec<String> = data.cols.iter().map(|c| quote_sql_ident(&c.name)).collect();
         let quoted_key = quote_sql_ident(key_col);
@@ -527,45 +564,54 @@ impl DbConnection for SqliteDriver {
                 unique_keys.push(key_val.clone());
             }
         }
-        let mut existing_rows: std::collections::HashMap<SingleKey, Vec<Val>> =
-            std::collections::HashMap::new();
-        for chunk in unique_keys.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let select_sql = format!(
-                "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({placeholders})",
-                quoted_cols.join(", ")
-            );
-            match self.conn.prepare(&select_sql) {
-                Ok(mut select_stmt) => {
-                    let mut params = Vec::with_capacity(chunk.len());
-                    for key_val in chunk {
-                        params.push(SqlParam::from_val(key_val)?);
-                    }
-                    bind_params(&mut select_stmt, &params)?;
-                    while select_stmt.step().map_err(map_query_err)? == StepResult::Row {
-                        let mut cells = Vec::with_capacity(data.cols.len());
-                        for (ci, spec) in data.cols.iter().enumerate() {
-                            cells.push(decode_sqlite_cell(&select_stmt, ci, &spec.name, &spec.ty)?);
-                        }
-                        if let Some(key_val) = cells.get(key_idx) {
-                            existing_rows.insert(SingleKey::new(key_val.clone()), cells);
-                        }
-                    }
-                }
-                Err(err)
-                    if dry_run && err.message.to_ascii_lowercase().contains("no such table") =>
-                {
-                    break;
-                }
-                Err(err) => return Err(map_query_err(err)),
-            }
-        }
-        let diff = compute_upsert_diff(table, key_idx, data, |key_val| {
-            Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
-        })?;
 
-        if dry_run || data.rows.is_empty() {
-            return Ok(diff);
+        let compute_diff_from_conn = |conn: &SqliteConn| -> Result<UpsertDiff, DbError> {
+            let mut existing_rows: std::collections::HashMap<SingleKey, Vec<Val>> =
+                std::collections::HashMap::new();
+            for chunk in unique_keys.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let select_sql = format!(
+                    "SELECT {} FROM {quoted_table} WHERE {quoted_key} IN ({placeholders})",
+                    quoted_cols.join(", ")
+                );
+                match conn.prepare(&select_sql) {
+                    Ok(mut select_stmt) => {
+                        let mut params = Vec::with_capacity(chunk.len());
+                        for key_val in chunk {
+                            params.push(SqlParam::from_val(key_val)?);
+                        }
+                        bind_params(&mut select_stmt, &params)?;
+                        while select_stmt.step().map_err(map_query_err)? == StepResult::Row {
+                            let mut cells = Vec::with_capacity(data.cols.len());
+                            for (ci, spec) in data.cols.iter().enumerate() {
+                                cells.push(decode_sqlite_cell(
+                                    &select_stmt,
+                                    ci,
+                                    &spec.name,
+                                    &spec.ty,
+                                )?);
+                            }
+                            if let Some(key_val) = cells.get(key_idx) {
+                                existing_rows.insert(SingleKey::new(key_val.clone()), cells);
+                            }
+                        }
+                    }
+                    Err(err)
+                        if dry_run
+                            && err.message.to_ascii_lowercase().contains("no such table") =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(map_query_err(err)),
+                }
+            }
+            compute_upsert_diff(table, key_idx, data, |key_val| {
+                Ok(existing_rows.get(&SingleKey::new(key_val.clone())).cloned())
+            })
+        };
+
+        if dry_run {
+            return compute_diff_from_conn(&self.conn);
         }
 
         // Execute parameterized transactional upsert.
@@ -595,7 +641,8 @@ impl DbConnection for SqliteDriver {
         };
 
         self.execute("BEGIN IMMEDIATE", &[])?;
-        let tx_res: Result<(), DbError> = (|| {
+        let tx_res: Result<UpsertDiff, DbError> = (|| {
+            let diff = compute_diff_from_conn(&self.conn)?;
             let mut upsert_stmt = self.conn.prepare(&upsert_sql).map_err(map_query_err)?;
             for row in &data.rows {
                 upsert_stmt.reset().map_err(map_query_err)?;
@@ -607,12 +654,12 @@ impl DbConnection for SqliteDriver {
                 bind_params(&mut upsert_stmt, &params)?;
                 while upsert_stmt.step().map_err(map_query_err)? == StepResult::Row {}
             }
-            Ok(())
+            Ok(diff)
         })()
-        .and_then(|()| self.execute("COMMIT", &[]).map(|_| ()));
+        .and_then(|diff| self.execute("COMMIT", &[]).map(|_| diff));
 
         match tx_res {
-            Ok(()) => Ok(diff),
+            Ok(diff) => Ok(diff),
             Err(e) => {
                 let _ = self.execute("ROLLBACK", &[]);
                 Err(e)

@@ -850,6 +850,27 @@ impl<'a> Checker<'a> {
             }
             "RawReadDB" => {
                 let db = self.extract_cap_ident_arg(args.first(), "RawReadDB", span);
+                let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
+                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(&db)) {
+                    let db_tags = TagSet::union_list(
+                        locked_db
+                            .tables
+                            .iter()
+                            .flat_map(|t| t.cols.iter().map(|c| &c.tags)),
+                    );
+                    if !db_tags.is_subset(&allows) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::PrivacyError,
+                                format!(
+                                    "`RawReadDB({db})` accesses `schema.lock` database `{db}` with sensitivity tags; declare `RawReadDB({db}, allows: [{}])`",
+                                    db_tags.elems().join(", ")
+                                ),
+                            )
+                            .with_span(span),
+                        );
+                    }
+                }
                 Ty::RawReadDB(db)
             }
             "WriteTable" => {
@@ -11459,6 +11480,18 @@ impl<'a> Checker<'a> {
                 );
             }
             (Ty::ReadFiles, "open_sqlite") => {
+                if self
+                    .schema_lock
+                    .is_some_and(SchemaLockFile::has_sensitive_columns)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "`files.open_sqlite` cannot identify a database in a sensitive `schema.lock`; use a named `ReadDB` binding",
+                        )
+                        .with_span(span),
+                    );
+                }
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     self.diags.push(
                         Diagnostic::error(
@@ -11490,6 +11523,22 @@ impl<'a> Checker<'a> {
                             format!(
                                 "`files.open_sqlite` path cannot depend on sensitive tags [{}]",
                                 path_tags.elems().join(", ")
+                            ),
+                        )
+                        .with_span(path_e.span),
+                    );
+                }
+                if let Expr {
+                    kind: ExprKind::Text { value, .. },
+                    ..
+                } = path_e
+                    && !crate::core::check::is_plain_sqlite_path(value)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::CapabilityError,
+                            format!(
+                                "`files.open_sqlite` path `{value}` must be a plain workspace-relative path without URI schemes or `..` traversal"
                             ),
                         )
                         .with_span(path_e.span),
@@ -12600,47 +12649,38 @@ impl<'a> Checker<'a> {
                     ExecExpr::Tuple(Vec::new())
                 };
 
-                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
-                    for locked_tbl in &locked_db.tables {
-                        if !sql_mentions_locked_table(&sql, &locked_tbl.name) {
-                            continue;
-                        }
-                        for locked_col in &locked_tbl.cols {
-                            if locked_col.tags.is_empty() {
-                                continue;
-                            }
-                            let Some(out_col) = cs
-                                .decl
-                                .schema
-                                .cols
+                // SQL is opaque to the checker. Views and subqueries can make any
+                // locked column affect any result column or the row count.
+                let locked_query_tags = self.schema_lock.and_then(|l| l.find_db(db)).map_or_else(
+                    TagSet::empty,
+                    |locked| {
+                        TagSet::union_list(
+                            locked
+                                .tables
                                 .iter()
-                                .find(|c| c.name.eq_ignore_ascii_case(&locked_col.name))
-                            else {
-                                continue;
-                            };
-                            if !locked_col.tags.is_subset(&out_col.tags) {
-                                let missing = locked_col.tags.diff(&out_col.tags);
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        DiagCode::PrivacyError,
-                                        format!(
-                                            "`RawReadDB.raw_sql` column `{}` from locked table `{}` requires sensitivity tags {:?}, but output schema `{schema_name}` provides {:?} (missing {:?})",
-                                            locked_col.name,
-                                            locked_tbl.name,
-                                            locked_col.tags.elems(),
-                                            out_col.tags.elems(),
-                                            missing.elems()
-                                        ),
-                                    )
-                                    .with_span(span),
-                                );
-                            }
-                        }
+                                .flat_map(|t| t.cols.iter().map(|c| &c.tags)),
+                        )
+                    },
+                );
+                for col in &cs.decl.schema.cols {
+                    let missing = locked_query_tags.diff(&col.tags);
+                    if !missing.is_empty() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::PrivacyError,
+                                format!(
+                                    "`RawReadDB.raw_sql` output column `{}` in `{schema_name}` requires `schema.lock` database tags [{}]",
+                                    col.name,
+                                    missing.elems().join(", ")
+                                ),
+                            )
+                            .with_span(span),
+                        );
                     }
                 }
                 let taint = param_tags.union(pc);
                 let mut out_schema = cs.decl.schema;
-                out_schema.row_tags = out_schema.row_tags.union(&taint);
+                out_schema.row_tags = out_schema.row_tags.union(&taint).union(&locked_query_tags);
                 let res_ty = Ty::Result {
                     ok_ty: Box::new(Ty::Table(out_schema.clone())),
                     err_ty: Box::new(Ty::Text),
@@ -16827,10 +16867,20 @@ impl<'a> Checker<'a> {
         // - Width subtyping: `src_tt` may carry extra columns; every column required by `dst_tt`
         //   must be present with compatible scalar type (`T <: T?`, literal `Decimal -> Float`)
         //   and `sc.tags ⊆ dc.tags`.
-        // - Row-tag & order-tag privacy: `src_tt.row_tags ∪ src_tt.order_tags ∪ actual.tags ⊆ allowed_table_tags`.
+        // A sensitive schema.lock can introduce arbitrary SQL row sensitivity.
+        // It must survive typed boundaries, even when a column has the same tag.
         if let (Ty::Table(src_tt), Ty::Table(dst_tt)) = (&actual.ty, &expected.ty) {
             let allowed_table_tags = dst_tt.total_tags().union(&expected.tags);
             let allowed_outer = dst_tt.row_tags.union(&expected.tags);
+            let allowed_rows = if !src_tt.row_tags.is_empty()
+                && self
+                    .schema_lock
+                    .is_some_and(SchemaLockFile::has_sensitive_columns)
+            {
+                &allowed_outer
+            } else {
+                &allowed_table_tags
+            };
             if !actual.tags.is_subset(&allowed_outer) {
                 self.diags.push(
                     Diagnostic::error(
@@ -16844,14 +16894,14 @@ impl<'a> Checker<'a> {
                     .with_span(span),
                 );
             }
-            if !src_tt.row_tags.is_subset(&allowed_table_tags) {
+            if !src_tt.row_tags.is_subset(allowed_rows) {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::PrivacyError,
                         format!(
                             "{context}: table carries row sensitivity tags {:?} not permitted by expected schema {:?}",
                             src_tt.row_tags.elems(),
-                            allowed_table_tags.elems()
+                            allowed_rows.elems()
                         ),
                     )
                     .with_span(span),
@@ -18373,32 +18423,6 @@ fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::FakeSecret
             | Ty::Declassify(_)
     )
-}
-
-fn sql_mentions_locked_table(sql: &str, table: &str) -> bool {
-    let table_ci = table.to_ascii_lowercase();
-    let bare = table
-        .rsplit('.')
-        .next()
-        .unwrap_or(table)
-        .to_ascii_lowercase();
-    let sql_ci = sql.to_ascii_lowercase();
-    if [table_ci.as_str(), bare.as_str()].iter().any(|name| {
-        sql_ci.contains(&format!("\"{name}\""))
-            || sql_ci.contains(&format!("`{name}`"))
-            || sql_ci.contains(&format!("[{name}]"))
-    }) {
-        return true;
-    }
-    sql.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_ascii_lowercase)
-        .any(|tok| {
-            tok == table_ci
-                || tok == bare
-                || tok.ends_with(&format!(".{table_ci}"))
-                || tok.ends_with(&format!(".{bare}"))
-        })
 }
 
 fn is_unresolved_list(ty: &Ty) -> bool {

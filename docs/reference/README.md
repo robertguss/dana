@@ -691,11 +691,11 @@ explicit tag allowlists:
 | --- | --- |
 | `Args` | CLI arguments (`args.first : Text?`, `args.list : List(Text)`) |
 | `Console` / `Console(allows: [...])` | Terminal output (`print`, `error`, `print_table`, `print_chart`, `print_profile`) |
-| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`) |
+| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`); `open_sqlite("relative.db")` opens a workspace-local file read-only without CLI attachments. Use a named `ReadDB` if `schema.lock` contains sensitive data. |
 | `WriteFiles("prefix/", allows: [...])` | Confined directory writer (`0700` dirs / `0600` atomic temp+rename when `private: true` or non-empty `allows:`; sensitive tags require runtime `--allow-export=...`) |
 | `ReadDB(DbName)` | Typed read-only DB access (`db.table(Schema)`) with automatic SQL pushdown |
 | `WriteTable(DbName, "table_name", allows: [...])` | Typed DB upsert (`try w.upsert(tbl, key: .id)`) with column-by-column `schema.lock` tag verification |
-| `RawReadDB(DbName)` | Capability-gated parameterized read-only raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`); SQLite uses `PRAGMA query_only` and PostgreSQL uses read-only transactions |
+| `RawReadDB(DbName, allows: [...])` | Capability-gated parameterized raw SQL (`try raw.raw_sql("...", params: [...], as: Schema)`); the allowlist must cover every sensitivity tag locked for this database. SQLite uses `PRAGMA query_only` and PostgreSQL uses read-only transactions. |
 | `HttpsAllow("host", allows: [...])` | Exact-host HTTPS JSON client (no redirects to other hosts; sensitive egress requires `--allow-export=...`) |
 | `LocalHttpAllow("host:port" \| Name, allows: [...])` | Capability-gated plaintext HTTP/1.1 client strictly confined to loopback hosts (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`) or CLI/env-bound service names (`--local-http Name=URL\|ready:FILE` / `DANA_LOCAL_HTTP_<NAME>`) |
 | `LocalSocketAllow("/path.sock" \| Name, allows: [...])` | Capability-gated HTTP/1.1 client over a non-symlinked Unix domain socket (`"/path.sock"` or `--local-socket Name=PATH` / `DANA_LOCAL_SOCKET_<NAME>`) |
@@ -945,6 +945,10 @@ end
 
 The first argument to `raw_sql` **must** be a compile-time constant string literal (string
 interpolation `#{...}` is a compile error); pass dynamic values strictly via `params: [...]`.
+Dana cannot infer the dependencies of arbitrary SQL. If the database has any sensitivity tags in
+`schema.lock`, list all of them in `allows: [...]` and on every column of the result schema. The
+row count is also sensitive. Use typed `ReadDB` queries for column-level tracking. Bind raw
+PostgreSQL queries to a least-privilege role with access only to trusted database objects.
 
 ### 8.3 Capability-Gated HTTPS JSON Client (`HttpsAllow`)
 
@@ -1321,7 +1325,7 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 
 ```sh
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
-dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--emit-core] [--json] <FILE> [-- ARGS...]
+dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest (--attest-key FILE | --ephemeral-dev-key)] [--emit-core] [--json] <FILE> [-- ARGS...]
 dana dry-run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
 dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
@@ -1332,6 +1336,7 @@ dana vendor pin|verify [--dir PATH]
 dana format [--check] <PATH...>
 dana infer-schema <DATA_FILE> [--name Schema] [--sample-rows N] [--format csv|tsv|jsonl|parquet|xlsx]
 dana fake <FILE.dana> [--schema Name] [--rows N] [--seed S] [--format csv|tsv|jsonl] [--out PATH]
+dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]
 dana guide [SECTION]
 dana --version | -V
 ```
@@ -1339,6 +1344,19 @@ dana --version | -V
 `dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live
 database schema validation during `dana check` is planned for Wave 1.
+
+**Attested exports:** `dana run --attest --attest-key FILE` expects a file containing a 32-byte
+Ed25519 seed encoded as 64 hex digits. Use `--ephemeral-dev-key` instead only for local
+development. A `dana.policy` can set `require attestation` and pin one or more signers with
+`trust pubkey "<64-hex>"`. The CLI checks a required signer before it runs the program and
+publishes staged exports with matching `.dana-receipt.json` sidecars. The receipt suffix is
+reserved in attested runs. A public receipt omits input paths, digests, and suppression counts;
+private receipts include captured telemetry. `provenance_complete: false` indicates that
+telemetry was withheld or that a source such as a database wasn't fingerprinted.
+
+`dana verify` uses `--pubkey`, an explicit `--policy`, or `dana.policy` discovered from the current
+workspace, never from the artifact's directory. `files.read_csv` and `files.read_parquet` with
+`require_verified: true` require a trusted key in the program's policy.
 
 **Verification tier:** every program that checks is in one of two tiers.
 `core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core

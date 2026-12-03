@@ -2206,6 +2206,11 @@ impl ExecProgram {
             });
         }
         if let Some(p) = &self.policy
+            && (p.require_attestation || !p.trusted_pubkeys.is_empty())
+        {
+            return Err("an attestation rule in `dana.policy`".to_string());
+        }
+        if let Some(p) = &self.policy
             && (p.forbid_local_http
                 || p.forbid_local_socket
                 || p.forbid_raw_sql

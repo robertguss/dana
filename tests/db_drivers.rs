@@ -1379,7 +1379,10 @@ fn execute_pg_on_sqlite(
     pg_sql: &str,
     params: &[(i16, Option<Vec<u8>>)],
 ) -> Result<(), String> {
-    let trimmed = pg_sql.trim();
+    let trimmed = match pg_sql.trim() {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ" => "BEGIN",
+        sql => sql,
+    };
     let requested_schemas: Vec<String> = params
         .iter()
         .filter_map(|(_, bytes_opt)| {
@@ -2039,6 +2042,47 @@ fn postgres_live_server_opt_in() -> TestResult {
     ));
 
     let _locked = conn.introspect_schema("LivePG")?;
+    conn.execute(
+        "CREATE TEMP TABLE dana_live_parent (id bigint PRIMARY KEY)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO dana_live_parent VALUES (1)", &[])?;
+    conn.execute(
+        "CREATE TEMP TABLE dana_live_child (id bigint PRIMARY KEY, \
+         parent_id bigint REFERENCES dana_live_parent(id) DEFERRABLE INITIALLY DEFERRED, \
+         payload bytea)",
+        &[],
+    )?;
+    let cols = vec![
+        col("id", ScalarTy::Int, &[]),
+        col("parent_id", ScalarTy::Int, &[]),
+        col("payload", ScalarTy::Option(Box::new(ScalarTy::Bytes)), &[]),
+    ];
+    let payload = Val::OptSome(Box::new(Val::Bytes(vec![0, 9, 92, 255])));
+    let incoming = |parent_id: i64| TableVal {
+        cols: cols.clone(),
+        rows: vec![TableRow {
+            cells: vec![
+                Val::Int(1.into()),
+                Val::Int(parent_id.into()),
+                payload.clone(),
+            ],
+            group_meta: None,
+        }],
+    };
+    let invalid = conn.upsert_table("dana_live_child", "id", &incoming(99), false);
+    assert!(
+        matches!(invalid, Err(DbError::Query(ref msg)) if msg.contains("23503")),
+        "{invalid:?}"
+    );
+    let diff = conn.upsert_table("dana_live_child", "id", &incoming(1), false)?;
+    assert_eq!(diff.inserted, 1);
+    let stored = conn.query_rows(
+        "SELECT id, parent_id, payload FROM dana_live_child",
+        &[],
+        &table_ty(cols),
+    )?;
+    assert!(val_eq(&stored.rows[0].cells[2], &payload));
     Ok(())
 }
 

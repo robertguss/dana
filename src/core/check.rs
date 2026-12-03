@@ -1597,6 +1597,10 @@ pub fn is_safe_relative_path(path: &str) -> bool {
         && !path.split('/').any(|seg| seg == "..")
 }
 
+pub(crate) fn is_plain_sqlite_path(path: &str) -> bool {
+    is_safe_relative_path(path) && !path.trim().is_empty() && !path.contains(['\0', ':', '?'])
+}
+
 #[must_use]
 pub fn join_confined_path(root: &str, rel_path: &str) -> String {
     if root.is_empty() {
