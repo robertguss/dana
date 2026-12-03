@@ -13,10 +13,10 @@
 //! - Never follows HTTP redirects (all 3xx/non-2xx fail cleanly via shared
 //!   [`crate::net::https::parse_http_response_from_reader`]).
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::formats::json::{JsonValue, parse_json};
 use crate::net::https::{
@@ -333,7 +333,7 @@ pub fn resolve_local_socket_path_and_query(url_or_path: &str) -> Result<String, 
 /// then connect directly to the verified address with configured timeouts.
 fn connect_loopback_tcp(
     authority: &ParsedLoopbackAuthority,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<TcpStream, HttpsError> {
     let addrs: Vec<SocketAddr> = (authority.host.as_str(), authority.port)
         .to_socket_addrs()
@@ -355,13 +355,13 @@ fn connect_loopback_tcp(
     }
 
     let mut last_err = None;
-    for addr in &addrs {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline_remaining(deadline).map_err(|e| HttpsError::new(e.to_string()))?;
+        // Reserve time for other verified addresses (e.g. IPv4-only localhost servers).
+        let attempts = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
+        let timeout = (remaining / attempts).max(Duration::from_nanos(1));
         match TcpStream::connect_timeout(addr, timeout) {
-            Ok(tcp) => {
-                let _ = tcp.set_read_timeout(Some(timeout));
-                let _ = tcp.set_write_timeout(Some(timeout));
-                return Ok(tcp);
-            }
+            Ok(tcp) => return Ok(tcp),
             Err(e) => last_err = Some(e),
         }
     }
@@ -373,6 +373,41 @@ fn connect_loopback_tcp(
         "local HTTP loopback connect to `{}` failed: {msg}",
         authority.canonical_authority()
     )))
+}
+
+fn deadline_remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "local HTTP deadline exceeded"))
+}
+
+/// Recompute the remaining wall-clock budget for every socket operation. A per-read
+/// timeout alone permits a slow peer to reset the timer with each byte.
+struct DeadlineTcp {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(deadline_remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(deadline_remaining(self.deadline)?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        deadline_remaining(self.deadline)?;
+        self.stream.flush()
+    }
 }
 
 #[cfg(unix)]
@@ -462,7 +497,13 @@ pub fn local_http_request_bytes(
         "LocalHttpAllow",
     )?;
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let mut tcp = connect_loopback_tcp(&resolved.authority, timeout)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| HttpsError::new("local HTTP timeout is out of range"))?;
+    let mut tcp = DeadlineTcp {
+        stream: connect_loopback_tcp(&resolved.authority, deadline)?,
+        deadline,
+    };
     write_http_request(&mut tcp, &req_head, body, "LocalHttpAllow")?;
     tcp.flush()
         .map_err(|e| HttpsError::new(format!("local HTTP request flush failed: {e}")))?;

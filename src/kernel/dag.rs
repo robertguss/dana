@@ -23,7 +23,7 @@ use crate::db::schema_lock::{
     LockedCol, LockedTable, SCHEMA_LOCK_VERSION, SchemaLock, SchemaLockFile, merge_schema_lock,
 };
 use crate::db::{DbUri, SqlDialect, open_connection, parse_attach_spec};
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteValueType, StepResult};
+use crate::ffi::{SqliteValueType, StepResult};
 use crate::formats::compress::strip_compression_ext;
 use crate::formats::infer::{
     InferFormat, InferredSchema, InferredTy, classify_text_cell, default_schema_name_from_path,
@@ -1192,37 +1192,23 @@ impl KernelEngine {
                 (pg_cols, vals, scalar_tys, nulls)
             }
             DbUri::Sqlite(sqlite_uri) => {
-                let conn = if sqlite_uri.path == ":memory:" {
-                    SqliteConn::open_in_memory().map_err(|e| e.message)?
-                } else {
-                    SqliteConn::open(&sqlite_uri.path, SqliteOpenMode::ReadOnly)
-                        .map_err(|e| e.message)?
+                use crate::db::sqlite::{
+                    attach_notebook_database, open_notebook_connection, with_notebook_read_snapshot,
                 };
-                let _ = conn.busy_timeout(5_000);
+                let conn = open_notebook_connection(&sqlite_uri.path).map_err(|e| e.to_string())?;
                 for (schema_alias, path) in &sqlite_uri.attachments {
-                    let escaped = path.replace('\'', "''");
-                    conn.execute_batch(&format!(
-                        "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                        schema_alias.replace('"', "\"\"")
-                    ))
-                    .map_err(|e| e.message)?;
+                    attach_notebook_database(&conn, schema_alias, path)
+                        .map_err(|e| e.to_string())?;
                 }
                 for (filter, schema_alias, path) in &self.sqlite_attachments {
                     if filter.is_none() || filter.as_deref() == Some(db_name) {
-                        let escaped = path.replace('\'', "''");
-                        conn.execute_batch(&format!(
-                            "ATTACH DATABASE '{escaped}' AS \"{}\";",
-                            schema_alias.replace('"', "\"\"")
-                        ))
-                        .map_err(|e| e.message)?;
+                        attach_notebook_database(&conn, schema_alias, path)
+                            .map_err(|e| e.to_string())?;
                     }
                 }
 
-                conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
-                    .map_err(|e| e.message)?;
-                type SqlCellScan = (Vec<String>, Vec<Vec<Val>>, Vec<Option<ScalarTy>>, Vec<bool>);
-                let res: Result<SqlCellScan, String> = (|| {
-                    let mut stmt = conn.prepare(sql).map_err(|e| e.message)?;
+                with_notebook_read_snapshot(&conn, || {
+                    let mut stmt = conn.prepare(sql)?;
                     let ncols = stmt.column_count();
                     let mut raw_col_names = Vec::with_capacity(ncols);
                     for ci in 0..ncols {
@@ -1234,7 +1220,7 @@ impl KernelEngine {
                     let mut col_types: Vec<Option<ScalarTy>> = vec![None; ncols];
                     let mut has_null: Vec<bool> = vec![false; ncols];
 
-                    while stmt.step().map_err(|e| e.message)? == StepResult::Row {
+                    while stmt.step()? == StepResult::Row {
                         let mut row = Vec::with_capacity(ncols);
                         for ci in 0..ncols {
                             let v = match stmt.column_type(ci) {
@@ -1254,7 +1240,7 @@ impl KernelEngine {
                                 }
                                 SqliteValueType::Text => {
                                     col_types[ci] = Some(ScalarTy::Text);
-                                    let s = stmt.column_text(ci).map_err(|e| e.message)?;
+                                    let s = stmt.column_text(ci)?;
                                     Val::Text(s)
                                 }
                                 SqliteValueType::Blob => {
@@ -1269,9 +1255,8 @@ impl KernelEngine {
                         raw_rows.push(row);
                     }
                     Ok((raw_col_names, raw_rows, col_types, has_null))
-                })();
-                let _ = conn.execute_batch("ROLLBACK;");
-                res?
+                })
+                .map_err(|e| e.message)?
             }
         };
         let ncols = raw_col_names.len();

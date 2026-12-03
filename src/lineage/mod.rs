@@ -5,36 +5,33 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::base::{FileId, SourceMap};
 use crate::check::{CheckedProgram, check_resolved_with_lock, parse_policy, resolve_module_in_dir};
-use crate::core::syntax::{
-    AggOp, HostOp, Literal, Policy, ScalarTy, TableTy, TagSet, Ty, WindowFn,
-};
-use crate::db::schema_lock::{SchemaLockFile, parse_schema_lock};
+use crate::core::syntax::{Policy, ScalarTy, TagSet};
+use crate::db::schema_lock::{SchemaLockFile, discover_schema_lock, load_schema_lock};
 use crate::formats::crypto::{sha256, to_hex_lower};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::time::format_iso_timestamp;
-use crate::plan::infer_exec_plan_schema;
-use crate::runtime::ir::{
-    ExecAggItem, ExecAggOp, ExecDeriveItem, ExecExpr, ExecHostOp, ExecPattern, ExecPlan,
-    ExecProgram, ExecRowExpr,
-};
+use crate::net::https::HttpsClientConfig;
+use crate::net::local_http::{local_http_request_bytes, parse_loopback_authority};
 use crate::syntax::{Module, SchemaRelKind, TopItem, TypeArg, TypeKind, parse_module};
 
-const MODB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MODB_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_MODB_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+mod walk;
+
+const MODB_TIMEOUT_SECS: u64 = 5;
+const MAX_MODB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const PRODUCER_URI: &str = "https://github.com/robertguss/dana";
 const OL_SCHEMA_URL: &str = "https://openlineage.io/spec/1-0-5/OpenLineage.json";
 const OL_SCHEMA_FACET_URL: &str =
     "https://openlineage.io/spec/facets/1-0-0/SchemaDatasetFacet.json";
 const OL_COL_LINEAGE_FACET_URL: &str =
     "https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json";
+const OL_JOB_DOC_FACET_URL: &str =
+    "https://openlineage.io/spec/facets/1-1-0/DocumentationJobFacet.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineageFormat {
@@ -81,7 +78,7 @@ pub struct FnIndexEntry {
     pub sinks: Vec<(String, Vec<String>)>,
 }
 
-/// One compiler-verified column-level provenance edge from an input/table column to a sink column.
+/// One column-level dependency reconstructed from compiler-checked IR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnLineageEdge {
     pub from_dataset: String,
@@ -91,6 +88,7 @@ pub struct ColumnLineageEdge {
     pub source_tags: Vec<String>,
     pub sink_tags: Vec<String>,
     pub transform: String,
+    pub masked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -100,10 +98,14 @@ pub struct CodebaseIndex {
     pub functions: Vec<FnIndexEntry>,
     pub edges: Vec<(String, String, String)>,
     pub column_lineage: Vec<ColumnLineageEdge>,
+    /// Files or checked functions whose full lineage could not be established.
+    pub incomplete: BTreeSet<String>,
+    inputs: DatasetFields,
+    outputs: DatasetFields,
 }
 
-/// Build a multi-file lineage and symbol index across `.dana` files, walking compiler-checked
-/// [`ExecPlan`]s and [`ExecExpr`]s for column-level sensitivity provenance.
+/// Build a multi-file symbol index and walk compiler-checked IR for column-level provenance.
+/// Files or functions that could not be fully analyzed are listed in [`CodebaseIndex::incomplete`].
 ///
 /// # Errors
 /// Returns an error string if a file cannot be read.
@@ -113,6 +115,9 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
     let mut functions = Vec::new();
     let mut edges = Vec::new();
     let mut column_lineage = Vec::new();
+    let mut incomplete = BTreeSet::new();
+    let mut inputs = DatasetFields::new();
+    let mut outputs = DatasetFields::new();
 
     for path in paths {
         let src = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -121,6 +126,7 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
         let mut sm = SourceMap::new();
         let fid = sm.add_file(path_str.clone(), src.clone());
         let Ok(parsed) = parse_module(fid, &src) else {
+            incomplete.insert(format!("{path_str}: parsing failed"));
             continue;
         };
         let mod_name = parsed
@@ -131,6 +137,7 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
             .collect::<Vec<_>>()
             .join(".");
 
+        let mut root_functions = Vec::new();
         for item in &parsed.items {
             match item {
                 TopItem::Schema(s) => {
@@ -162,8 +169,8 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
                             r.on_col.name.clone(),
                         ));
                         edges.push((
-                            s.name.name.clone(),
-                            r.target_schema.name.clone(),
+                            schema_id(&mod_name, &s.name.name),
+                            schema_id(&mod_name, &r.target_schema.name),
                             format!("{kind} .{}", r.on_col.name),
                         ));
                     }
@@ -177,6 +184,7 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
                     });
                 }
                 TopItem::Fn(f) => {
+                    root_functions.push(f.name.name.clone());
                     let mut params = Vec::new();
                     let mut sinks = Vec::new();
                     for p in &f.params {
@@ -221,7 +229,7 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
                                 && let TypeKind::Named { name: sname, .. } = &inner.kind
                             {
                                 edges.push((
-                                    sname.name.clone(),
+                                    schema_id(&mod_name, &sname.name),
                                     format!("{mod_name}.{}", f.name.name),
                                     "table_input".to_string(),
                                 ));
@@ -240,14 +248,22 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
             }
         }
 
-        if let Some(checked) = try_check_for_lineage(path, fid, &parsed, &mut sm) {
-            extract_checked_column_lineage(
-                &mod_name,
-                &parsed,
+        match try_check_for_lineage(path, fid, parsed, &mut sm) {
+            Ok((checked, symbol_names)) => walk::extract(
+                &root_functions,
                 &checked,
-                &mut edges,
-                &mut column_lineage,
-            );
+                &symbol_names,
+                &mut walk::Graph {
+                    edges: &mut edges,
+                    columns: &mut column_lineage,
+                    inputs: &mut inputs,
+                    outputs: &mut outputs,
+                    incomplete: &mut incomplete,
+                },
+            ),
+            Err(reason) => {
+                incomplete.insert(format!("{path_str}: {reason}"));
+            }
         }
     }
 
@@ -257,246 +273,79 @@ pub fn build_codebase_index(paths: &[PathBuf]) -> Result<CodebaseIndex, String> 
         functions,
         edges,
         column_lineage,
+        incomplete,
+        inputs,
+        outputs,
     })
 }
+
+type DatasetFields = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
 fn try_check_for_lineage(
     path: &Path,
     fid: FileId,
-    parsed: &Module,
+    parsed: Module,
     sm: &mut SourceMap,
-) -> Option<CheckedProgram> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let (policy, lock) = dir.map(discover_policy_and_lock).unwrap_or((None, None));
-    let resolved = resolve_module_in_dir(fid, parsed.clone(), dir, policy, sm).ok()?;
-    check_resolved_with_lock(&resolved, sm, lock.as_ref()).ok()
+) -> Result<(CheckedProgram, HashMap<String, String>), &'static str> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Resolve a bare filename the same way as `./filename.dana`, including ancestor policy/lock.
+    let dir = fs::canonicalize(dir).map_err(|_| "cannot resolve source directory")?;
+    let (policy, lock) = discover_policy_and_lock(&dir)?;
+    let resolved = resolve_module_in_dir(fid, parsed, Some(&dir), policy, sm)
+        .map_err(|_| "module resolution failed")?;
+    let checked = check_resolved_with_lock(&resolved, sm, lock.as_ref())
+        .map_err(|_| "type checking failed")?;
+    let mut symbols = HashMap::new();
+    for (index, module) in resolved.modules.iter().enumerate() {
+        for item in &module.module.items {
+            if let TopItem::Fn(fun) = item {
+                let name = &fun.name.name;
+                let lowered = if index == 0 {
+                    name.clone()
+                } else {
+                    format!("{}__{name}", module.full_name.replace('.', "__"))
+                };
+                symbols.insert(lowered, format!("{}.{name}", module.full_name));
+            }
+        }
+    }
+    Ok((checked, symbols))
 }
 
-fn discover_policy_and_lock(start_dir: &Path) -> (Option<Policy>, Option<SchemaLockFile>) {
-    let mut policy = None;
-    let mut lock = None;
-    let mut cur = Some(start_dir);
+fn discover_policy_and_lock(
+    dir: &Path,
+) -> Result<(Option<Policy>, Option<SchemaLockFile>), &'static str> {
+    let lock = discover_schema_lock(dir)
+        .map_err(|_| "schema.lock discovery failed")?
+        .map(|path| load_schema_lock(&path))
+        .transpose()
+        .map_err(|_| "schema.lock loading failed")?;
     let mut sm = SourceMap::new();
-    while let Some(d) = cur {
-        if policy.is_none() {
-            let p_path = d.join("dana.policy");
-            if p_path.is_file()
-                && let Ok(src) = fs::read_to_string(&p_path)
-            {
-                let fid = sm.add_file(p_path.display().to_string(), src.clone());
-                if let Ok(pol) = parse_policy(fid, &src) {
-                    policy = Some(pol);
-                }
+    for parent in dir.ancestors() {
+        let path = parent.join("dana.policy");
+        match fs::read_to_string(&path) {
+            Ok(src) => {
+                let fid = sm.add_file(path.display().to_string(), src.clone());
+                let policy = parse_policy(fid, &src).map_err(|_| "policy parsing failed")?;
+                return Ok((Some(policy), lock));
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("policy loading failed"),
         }
-        if lock.is_none() {
-            let l_path = d.join("schema.lock");
-            if l_path.is_file()
-                && let Ok(src) = fs::read_to_string(&l_path)
-                && let Ok(parsed_lock) = parse_schema_lock(&src)
-            {
-                lock = Some(parsed_lock);
-            }
-        }
-        if (policy.is_some() && lock.is_some()) || d.join(".git").exists() {
+        if parent.join(".git").exists() {
             break;
         }
-        cur = d.parent();
     }
-    (policy, lock)
-}
-
-#[derive(Clone, Debug)]
-struct ColOrigin {
-    dataset: String,
-    col: String,
-    tags: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-struct LineageCol {
-    name: String,
-    origins: Vec<ColOrigin>,
-    tags: Vec<String>,
-    transform: String,
-}
-
-#[derive(Clone, Debug)]
-struct TableLineage {
-    cols: Vec<LineageCol>,
-}
-
-impl TableLineage {
-    fn from_table_ty(dataset: &str, tt: &TableTy) -> Self {
-        let row_tags = tag_names(&tt.row_tags);
-        let cols = tt
-            .cols
-            .iter()
-            .map(|c| {
-                let tags = merge_tag_vecs(&tag_names(&c.tags), &row_tags);
-                LineageCol {
-                    name: c.name.clone(),
-                    origins: vec![ColOrigin {
-                        dataset: dataset.to_string(),
-                        col: c.name.clone(),
-                        tags: tags.clone(),
-                    }],
-                    tags,
-                    transform: "DIRECT".to_string(),
-                }
-            })
-            .collect();
-        Self { cols }
-    }
-
-    fn find_col(&self, name: &str) -> Option<&LineageCol> {
-        self.cols.iter().find(|c| c.name == name)
-    }
-
-    fn all_origins(&self) -> Vec<ColOrigin> {
-        let mut out = Vec::new();
-        for c in &self.cols {
-            for o in &c.origins {
-                if !out
-                    .iter()
-                    .any(|x: &ColOrigin| x.dataset == o.dataset && x.col == o.col)
-                {
-                    out.push(o.clone());
-                }
-            }
-        }
-        out
-    }
-}
-
-fn tag_names(ts: &TagSet) -> Vec<String> {
-    ts.elems().to_vec()
+    Ok((None, lock))
 }
 
 fn merge_tag_vecs(a: &[String], b: &[String]) -> Vec<String> {
     let mut set: BTreeSet<String> = a.iter().cloned().collect();
     set.extend(b.iter().cloned());
     set.into_iter().collect()
-}
-
-fn merge_origins(a: &[ColOrigin], b: &[ColOrigin]) -> Vec<ColOrigin> {
-    let mut out = a.to_vec();
-    for item in b {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|x| x.dataset == item.dataset && x.col == item.col)
-        {
-            existing.tags = merge_tag_vecs(&existing.tags, &item.tags);
-        } else {
-            out.push(item.clone());
-        }
-    }
-    out
-}
-
-fn ast_param_schema_names(parsed: &Module) -> HashMap<(String, String), String> {
-    let mut map = HashMap::new();
-    for item in &parsed.items {
-        if let TopItem::Fn(func) = item {
-            for p in &func.params {
-                if let TypeKind::Named { name, args } = &p.ty.kind
-                    && name.name == "Table"
-                    && let Some(TypeArg::Type(inner)) = args.first()
-                    && let TypeKind::Named { name: sname, .. } = &inner.kind
-                {
-                    map.insert(
-                        (func.name.name.clone(), p.name.name.clone()),
-                        sname.name.clone(),
-                    );
-                }
-            }
-        }
-    }
-    map
-}
-
-struct LineageWalkCtx<'a> {
-    prog: &'a ExecProgram,
-    cap_targets: &'a HashMap<String, String>,
-    fn_label: &'a str,
-    edges: &'a mut Vec<(String, String, String)>,
-    out_cols: &'a mut Vec<ColumnLineageEdge>,
-    join_lineages: HashMap<String, Vec<Option<TableLineage>>>,
-}
-
-fn merge_table_lineage(mut a: TableLineage, b: TableLineage) -> TableLineage {
-    for bc in b.cols {
-        if let Some(existing) = a.cols.iter_mut().find(|c| c.name == bc.name) {
-            existing.origins = merge_origins(&existing.origins, &bc.origins);
-            existing.tags = merge_tag_vecs(&existing.tags, &bc.tags);
-        } else {
-            a.cols.push(bc);
-        }
-    }
-    a
-}
-
-fn merge_opt_table_lineage(
-    a: Option<TableLineage>,
-    b: Option<TableLineage>,
-) -> Option<TableLineage> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(merge_table_lineage(x, y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-fn extract_checked_column_lineage(
-    mod_name: &str,
-    parsed: &Module,
-    checked: &CheckedProgram,
-    edges: &mut Vec<(String, String, String)>,
-    out_cols: &mut Vec<ColumnLineageEdge>,
-) {
-    let param_schemas = ast_param_schema_names(parsed);
-    for fun in &checked.exec.funs {
-        let mut env: HashMap<String, TableLineage> = HashMap::new();
-        let mut cap_targets: HashMap<String, String> = HashMap::new();
-        for (pname, lty) in &fun.params {
-            match &lty.ty {
-                Ty::Table(tt) => {
-                    let ds = param_schemas
-                        .get(&(fun.name.clone(), pname.clone()))
-                        .cloned()
-                        .unwrap_or_else(|| format!("{mod_name}.{}:{pname}", fun.name));
-                    env.insert(pname.clone(), TableLineage::from_table_ty(&ds, tt));
-                }
-                Ty::WriteTable { db, table_name, .. } => {
-                    cap_targets.insert(pname.clone(), format!("{db}::{table_name}"));
-                }
-                Ty::WriteFiles { root, .. } => {
-                    cap_targets.insert(pname.clone(), format!("WriteFiles({root})"));
-                }
-                _ => {}
-            }
-        }
-
-        let fn_label = if mod_name.is_empty() {
-            fun.name.clone()
-        } else {
-            format!("{mod_name}.{}", fun.name)
-        };
-        let mut ctx = LineageWalkCtx {
-            prog: &checked.exec,
-            cap_targets: &cap_targets,
-            fn_label: &fn_label,
-            edges,
-            out_cols,
-            join_lineages: HashMap::new(),
-        };
-        let tail = walk_expr_lineage(&fun.body, &mut env, &mut ctx);
-        if matches!(fun.ret.ty, Ty::Table(_))
-            && let Some(tl) = tail
-        {
-            record_table_lineage_edges(&tl, &fn_label, ctx.edges, ctx.out_cols);
-        }
-    }
 }
 
 fn push_unique_edge(
@@ -511,780 +360,20 @@ fn push_unique_edge(
     }
 }
 
-fn record_table_lineage_edges(
-    tl: &TableLineage,
-    to_dataset: &str,
-    edges: &mut Vec<(String, String, String)>,
-    out_cols: &mut Vec<ColumnLineageEdge>,
-) {
-    for col in &tl.cols {
-        for origin in &col.origins {
-            if origin.dataset == to_dataset && origin.col == col.name {
-                continue;
-            }
-            let edge = ColumnLineageEdge {
-                from_dataset: origin.dataset.clone(),
-                from_col: origin.col.clone(),
-                to_dataset: to_dataset.to_string(),
-                to_col: col.name.clone(),
-                source_tags: origin.tags.clone(),
-                sink_tags: col.tags.clone(),
-                transform: col.transform.clone(),
-            };
-            if !out_cols.contains(&edge) {
-                out_cols.push(edge);
-            }
-            let summary_lbl = if !origin.tags.is_empty() && col.tags.is_empty() {
-                "declassified".to_string()
-            } else if col.tags.is_empty() {
-                col.transform.to_ascii_lowercase()
-            } else {
-                format!("[{}]", col.tags.join(","))
-            };
-            push_unique_edge(
-                edges,
-                origin.dataset.clone(),
-                to_dataset.to_string(),
-                summary_lbl,
-            );
-        }
-    }
-}
-
-fn bind_pattern_lineage(
-    pat: &ExecPattern,
-    tl: &TableLineage,
-    env: &mut HashMap<String, TableLineage>,
-) {
-    match pat {
-        ExecPattern::Bind(name) => {
-            env.insert(name.clone(), tl.clone());
-        }
-        ExecPattern::Tuple(elems) => {
-            if let Some(first) = elems.first() {
-                bind_pattern_lineage(first, tl, env);
-            }
-        }
-        ExecPattern::Ctor { ctor, args } => {
-            if !matches!(ctor.as_str(), "Err" | "Error" | "None")
-                && let Some(first) = args.first()
-            {
-                bind_pattern_lineage(first, tl, env);
-            }
-        }
-        ExecPattern::List(elems) => {
-            for e in elems {
-                bind_pattern_lineage(e, tl, env);
-            }
-        }
-        ExecPattern::Wildcard | ExecPattern::Lit(_) | ExecPattern::Atom(_) => {}
-    }
-}
-
-fn literal_text_arg(expr: &ExecExpr) -> Option<String> {
-    if let ExecExpr::Lit(Literal::Text(s)) = expr {
-        Some(s.clone())
-    } else {
-        None
-    }
-}
-
-fn walk_expr_lineage(
-    expr: &ExecExpr,
-    env: &mut HashMap<String, TableLineage>,
-    ctx: &mut LineageWalkCtx<'_>,
-) -> Option<TableLineage> {
-    match expr {
-        ExecExpr::Var(v) => env.get(v).cloned(),
-        ExecExpr::TableLit { schema, .. } => {
-            Some(TableLineage::from_table_ty(ctx.fn_label, schema))
-        }
-        ExecExpr::Rel(plan) => walk_plan_lineage(plan, env, ctx),
-        ExecExpr::LetE {
-            name,
-            lty,
-            bound,
-            body,
-        } => {
-            let mut bound_tl = walk_expr_lineage(bound, env, ctx);
-            if bound_tl.is_none()
-                && let Ty::Table(tt) = &lty.ty
-            {
-                let ds = infer_source_dataset_from_expr(bound)
-                    .unwrap_or_else(|| ctx.fn_label.to_string());
-                bound_tl = Some(TableLineage::from_table_ty(&ds, tt));
-            }
-            if let Some(tl) = bound_tl {
-                env.insert(name.clone(), tl);
-            }
-            walk_expr_lineage(body, env, ctx)
-        }
-        ExecExpr::IfE {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            walk_expr_lineage(cond, env, ctx);
-            let t = walk_expr_lineage(then_br, &mut env.clone(), ctx);
-            let e = walk_expr_lineage(else_br, &mut env.clone(), ctx);
-            merge_opt_table_lineage(t, e)
-        }
-        ExecExpr::CaseE { scrut, arms } => {
-            let scrut_tl = walk_expr_lineage(scrut, env, ctx);
-            let mut combined = None;
-            for arm in arms {
-                let mut arm_env = env.clone();
-                if let Some(ref tl) = scrut_tl {
-                    bind_pattern_lineage(&arm.pattern, tl, &mut arm_env);
-                }
-                let arm_tl = walk_expr_lineage(&arm.body, &mut arm_env, ctx);
-                combined = merge_opt_table_lineage(combined, arm_tl);
-            }
-            combined
-        }
-        ExecExpr::Host { op, args } => {
-            let mut arg_lineages: Vec<Option<TableLineage>> = Vec::with_capacity(args.len());
-            for a in args {
-                arg_lineages.push(walk_expr_lineage(a, env, ctx));
-            }
-            if let Some((sink_name, table_idx)) =
-                sink_target_and_table_arg(op, args, ctx.cap_targets)
-                && let Some(Some(tl)) = arg_lineages.get(table_idx)
-            {
-                record_table_lineage_edges(tl, &sink_name, ctx.edges, ctx.out_cols);
-            }
-            infer_read_source_lineage(op, args, ctx.prog)
-        }
-        ExecExpr::Tuple(items) => {
-            let mut found = None;
-            for item in items {
-                let sub = walk_expr_lineage(item, env, ctx);
-                if found.is_none() {
-                    found = sub;
-                }
-            }
-            found
-        }
-        ExecExpr::Prim { args, .. } | ExecExpr::Call { args, .. } | ExecExpr::Ctor { args, .. } => {
-            let mut found = None;
-            for a in args {
-                let sub = walk_expr_lineage(a, env, ctx);
-                if found.is_none() {
-                    found = sub;
-                }
-            }
-            found
-        }
-        ExecExpr::App { fn_expr, args } => {
-            walk_expr_lineage(fn_expr, env, ctx);
-            for a in args {
-                walk_expr_lineage(a, env, ctx);
-            }
-            None
-        }
-        ExecExpr::Join {
-            label,
-            params,
-            rhs,
-            body,
-        } => {
-            // Continuation bindings come from `Jump(label, args)` inside `body`, so walk `body` first.
-            let body_tl = walk_expr_lineage(body, env, ctx);
-            let arg_tls = ctx.join_lineages.remove(label);
-            let mut rhs_env = env.clone();
-            for (idx, (pname, plty)) in params.iter().enumerate() {
-                if let Some(Some(tl)) = arg_tls.as_ref().and_then(|v| v.get(idx)) {
-                    rhs_env.insert(pname.clone(), tl.clone());
-                } else if let Ty::Table(tt) = &plty.ty {
-                    let ds = infer_source_dataset_from_expr(body)
-                        .unwrap_or_else(|| ctx.fn_label.to_string());
-                    rhs_env.insert(pname.clone(), TableLineage::from_table_ty(&ds, tt));
-                }
-            }
-            let rhs_tl = walk_expr_lineage(rhs, &mut rhs_env, ctx);
-            rhs_tl.or(body_tl)
-        }
-        ExecExpr::Jump { label, args } => {
-            let arg_tls: Vec<Option<TableLineage>> = args
-                .iter()
-                .map(|a| walk_expr_lineage(a, env, ctx))
-                .collect();
-            let entry = ctx.join_lineages.entry(label.clone()).or_default();
-            if entry.len() < arg_tls.len() {
-                entry.resize(arg_tls.len(), None);
-            }
-            for (slot, incoming) in entry.iter_mut().zip(arg_tls) {
-                *slot = merge_opt_table_lineage(slot.take(), incoming);
-            }
-            None
-        }
-        ExecExpr::ForLoop {
-            iter_expr,
-            body,
-            after,
-            ..
-        } => {
-            walk_expr_lineage(iter_expr, env, ctx);
-            walk_expr_lineage(body, env, ctx);
-            walk_expr_lineage(after, env, ctx)
-        }
-        ExecExpr::WhileLoop {
-            cond, body, after, ..
-        } => {
-            walk_expr_lineage(cond, env, ctx);
-            walk_expr_lineage(body, env, ctx);
-            walk_expr_lineage(after, env, ctx)
-        }
-        ExecExpr::Lam { body, .. } => walk_expr_lineage(body, env, ctx),
-        ExecExpr::Proj { tup, idx } => {
-            let sub = walk_expr_lineage(tup, env, ctx);
-            if idx == &crate::core::bigint::BigInt::from(0u64) {
-                sub
-            } else {
-                None
-            }
-        }
-        ExecExpr::Assert { cond, .. } => {
-            walk_expr_lineage(cond, env, ctx);
-            None
-        }
-        ExecExpr::Fail(inner)
-        | ExecExpr::Stop {
-            detail: Some(inner),
-            ..
-        } => {
-            walk_expr_lineage(inner, env, ctx);
-            None
-        }
-        ExecExpr::Lit(_)
-        | ExecExpr::ConstRef(_)
-        | ExecExpr::CheckPromise { .. }
-        | ExecExpr::Stop { detail: None, .. } => None,
-    }
-}
-
-fn infer_source_dataset_from_expr(expr: &ExecExpr) -> Option<String> {
-    match expr {
-        ExecExpr::Host { op, args } => read_dataset_name(op, args),
-        ExecExpr::CaseE { scrut, .. } => infer_source_dataset_from_expr(scrut),
-        ExecExpr::Proj { tup, .. } => infer_source_dataset_from_expr(tup),
-        ExecExpr::LetE { bound, body, .. } => {
-            infer_source_dataset_from_expr(body).or_else(|| infer_source_dataset_from_expr(bound))
-        }
-        ExecExpr::Join { body, rhs, .. } => {
-            infer_source_dataset_from_expr(body).or_else(|| infer_source_dataset_from_expr(rhs))
-        }
-        ExecExpr::Tuple(items)
-        | ExecExpr::Prim { args: items, .. }
-        | ExecExpr::Ctor { args: items, .. } => {
-            items.iter().find_map(infer_source_dataset_from_expr)
-        }
-        _ => None,
-    }
-}
-
-fn read_dataset_name(op: &ExecHostOp, args: &[ExecExpr]) -> Option<String> {
-    match op {
-        ExecHostOp::Core(HostOp::ReadCsv(_)) | ExecHostOp::ReadCsvEx { .. } => Some(
-            args.get(1)
-                .and_then(literal_text_arg)
-                .map_or_else(|| "csv_source".to_string(), |p| format!("file:{p}")),
-        ),
-        ExecHostOp::Core(HostOp::ReadParquet(_)) | ExecHostOp::ReadParquetVerified(_) => Some(
-            args.get(1)
-                .and_then(literal_text_arg)
-                .map_or_else(|| "parquet_source".to_string(), |p| format!("file:{p}")),
-        ),
-        ExecHostOp::ReadJsonl(_) => Some(
-            args.get(1)
-                .and_then(literal_text_arg)
-                .map_or_else(|| "jsonl_source".to_string(), |p| format!("file:{p}")),
-        ),
-        ExecHostOp::ReadXlsx { .. } => Some(
-            args.get(1)
-                .and_then(literal_text_arg)
-                .map_or_else(|| "xlsx_source".to_string(), |p| format!("file:{p}")),
-        ),
-        ExecHostOp::RawSqlQuery { db, .. } => Some(format!("db:{db}.raw_sql")),
-        _ => None,
-    }
-}
-
-fn infer_read_source_lineage(
-    op: &ExecHostOp,
-    args: &[ExecExpr],
-    prog: &ExecProgram,
-) -> Option<TableLineage> {
-    let ds = read_dataset_name(op, args)?;
-    match op {
-        ExecHostOp::Core(HostOp::ReadCsv(schema))
-        | ExecHostOp::ReadCsvEx { schema, .. }
-        | ExecHostOp::ReadParquetVerified(schema)
-        | ExecHostOp::ReadJsonl(schema)
-        | ExecHostOp::ReadXlsx { schema, .. } => prog
-            .find_schema(schema)
-            .or_else(|| {
-                schema
-                    .rsplit('.')
-                    .next()
-                    .and_then(|short| prog.find_schema(short))
-            })
-            .map(|cs| TableLineage::from_table_ty(&ds, &cs.decl.schema)),
-        ExecHostOp::Core(HostOp::ReadParquet(tt))
-        | ExecHostOp::RawSqlQuery { out_schema: tt, .. } => {
-            Some(TableLineage::from_table_ty(&ds, tt))
-        }
-        _ => None,
-    }
-}
-
-fn sink_target_and_table_arg(
-    op: &ExecHostOp,
-    args: &[ExecExpr],
-    cap_targets: &HashMap<String, String>,
-) -> Option<(String, usize)> {
-    match op {
-        ExecHostOp::WriteCsv
-        | ExecHostOp::WriteJsonl
-        | ExecHostOp::Core(HostOp::WriteParquet | HostOp::WriteXlsx)
-        | ExecHostOp::WritePrivate {
-            inner:
-                HostOp::WriteParquet | HostOp::WriteXlsx | HostOp::WriteFile | HostOp::WriteReportHtml,
-        } => {
-            let path = args
-                .get(1)
-                .and_then(literal_text_arg)
-                .unwrap_or_else(|| "export".to_string());
-            let prefix = args
-                .first()
-                .and_then(|e| match e {
-                    ExecExpr::Var(v) => cap_targets.get(v).cloned(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "WriteFiles".to_string());
-            let _ = prefix;
-            Some((format!("file:{path}"), 2))
-        }
-        ExecHostOp::Core(HostOp::WriteTable) | ExecHostOp::WriteTableUpsert { .. } => {
-            let dst = args
-                .first()
-                .and_then(|e| match e {
-                    ExecExpr::Var(v) => cap_targets.get(v).cloned(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "db:table".to_string());
-            Some((dst, 1))
-        }
-        _ => None,
-    }
-}
-
-fn walk_plan_lineage(
-    plan: &ExecPlan,
-    env: &mut HashMap<String, TableLineage>,
-    ctx: &mut LineageWalkCtx<'_>,
-) -> Option<TableLineage> {
-    match plan {
-        ExecPlan::SourceDB {
-            cap,
-            table_name,
-            schema,
-        } => {
-            walk_expr_lineage(cap, env, ctx);
-            Some(TableLineage::from_table_ty(
-                &format!("db:{table_name}"),
-                schema,
-            ))
-        }
-        ExecPlan::SourceExpr(e) => {
-            let mut tl = walk_expr_lineage(e, env, ctx);
-            if tl.is_none()
-                && let Some(tt) = infer_exec_plan_schema(plan, ctx.prog)
-            {
-                let ds =
-                    infer_source_dataset_from_expr(e).unwrap_or_else(|| ctx.fn_label.to_string());
-                tl = Some(TableLineage::from_table_ty(&ds, &tt));
-            }
-            tl
-        }
-        ExecPlan::Select { input, cols } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            tl.cols.retain(|c| cols.contains(&c.name));
-            Some(tl)
-        }
-        ExecPlan::Drop { input, cols } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            tl.cols.retain(|c| !cols.contains(&c.name));
-            Some(tl)
-        }
-        ExecPlan::Rename { input, pairs } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            for (old_name, new_name) in pairs {
-                for c in &mut tl.cols {
-                    if c.name == *old_name {
-                        c.name = new_name.clone();
-                    }
-                }
-            }
-            Some(tl)
-        }
-        ExecPlan::Derive { input, items } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            let out_tt = infer_exec_plan_schema(plan, ctx.prog);
-            for item in items {
-                let target = item.target_name().clone();
-                let mut refs = Vec::new();
-                match item {
-                    ExecDeriveItem::ColExpr { expr, .. }
-                    | ExecDeriveItem::SummaryCol { expr, .. } => {
-                        collect_row_expr_cols(expr, &mut refs);
-                    }
-                    ExecDeriveItem::BucketCol { source, .. }
-                    | ExecDeriveItem::CoarsenCol { source, .. } => {
-                        refs.push(source.clone());
-                    }
-                }
-                let mut origins = Vec::new();
-                let mut tags = Vec::new();
-                let mut transform = "DIRECT".to_string();
-                for rcol in &refs {
-                    if let Some(src) = tl.find_col(rcol) {
-                        origins = merge_origins(&origins, &src.origins);
-                        tags = merge_tag_vecs(&tags, &src.tags);
-                        if src.transform != "DIRECT" {
-                            transform = src.transform.clone();
-                        }
-                    }
-                }
-                if let Some(spec) = out_tt.as_ref().and_then(|tt| tt.find_col(&target)) {
-                    tags = tag_names(&spec.tags);
-                }
-                if matches!(item, ExecDeriveItem::SummaryCol { .. }) {
-                    transform = "AGGREGATION".to_string();
-                } else if matches!(
-                    item,
-                    ExecDeriveItem::BucketCol { .. } | ExecDeriveItem::CoarsenCol { .. }
-                ) {
-                    transform = "MASKING".to_string();
-                }
-                let entry = LineageCol {
-                    name: target.clone(),
-                    origins,
-                    tags,
-                    transform,
-                };
-                if let Some(existing) = tl.cols.iter_mut().find(|c| c.name == target) {
-                    *existing = entry;
-                } else {
-                    tl.cols.push(entry);
-                }
-            }
-            Some(tl)
-        }
-        ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::FillGaps { input, .. } => walk_plan_lineage(input, env, ctx),
-        ExecPlan::Summarize {
-            input,
-            aggs,
-            distinct_key,
-        } => {
-            let in_tl = walk_plan_lineage(input, env, ctx)?;
-            let out_tt = infer_exec_plan_schema(plan, ctx.prog);
-            let grouped = out_tt
-                .as_ref()
-                .and_then(|tt| tt.grouped_by.clone())
-                .unwrap_or_default();
-            let mut next_cols = Vec::new();
-            for g in &grouped {
-                if let Some(c) = in_tl.find_col(g) {
-                    next_cols.push(c.clone());
-                }
-            }
-            for item in aggs {
-                next_cols.push(lineage_for_agg(
-                    item,
-                    &in_tl,
-                    out_tt.as_ref(),
-                    distinct_key.as_ref(),
-                ));
-            }
-            Some(TableLineage { cols: next_cols })
-        }
-        ExecPlan::Window { input, items } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            let out_tt = infer_exec_plan_schema(plan, ctx.prog);
-            for w in items {
-                let mut origins = Vec::new();
-                let win_col = match &w.win_fn {
-                    WindowFn::Lag { col, .. }
-                    | WindowFn::Lead { col, .. }
-                    | WindowFn::Rank { col }
-                    | WindowFn::RunningSum { col }
-                    | WindowFn::RollingMean { col, .. } => Some(col),
-                    WindowFn::RowNumber => None,
-                };
-                for col_name in win_col.into_iter().chain(w.over.iter()) {
-                    if let Some(src) = tl.find_col(col_name) {
-                        origins = merge_origins(&origins, &src.origins);
-                    }
-                }
-                for (oc, _) in &w.order {
-                    if let Some(src) = tl.find_col(oc) {
-                        origins = merge_origins(&origins, &src.origins);
-                    }
-                }
-                let tags = out_tt
-                    .as_ref()
-                    .and_then(|tt| tt.find_col(&w.name))
-                    .map(|c| tag_names(&c.tags))
-                    .unwrap_or_default();
-                tl.cols.push(LineageCol {
-                    name: w.name.clone(),
-                    origins,
-                    tags,
-                    transform: "AGGREGATION".to_string(),
-                });
-            }
-            Some(tl)
-        }
-        ExecPlan::SuppressSmallGroups { input, .. } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            for c in &mut tl.cols {
-                c.tags.clear();
-                c.transform = "MASKING".to_string();
-            }
-            Some(tl)
-        }
-        ExecPlan::SuppressSmallCells { input, .. } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            for c in &mut tl.cols {
-                c.transform = "MASKING".to_string();
-            }
-            Some(tl)
-        }
-        ExecPlan::Redact { input, col, .. } => {
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            if let Some(c) = tl.cols.iter_mut().find(|c| c.name == *col) {
-                c.tags.clear();
-                c.transform = "MASKING".to_string();
-            }
-            Some(tl)
-        }
-        ExecPlan::Pseudonymize {
-            input,
-            col,
-            secret,
-            clears,
-            ..
-        } => {
-            walk_expr_lineage(secret, env, ctx);
-            let mut tl = walk_plan_lineage(input, env, ctx)?;
-            if let Some(c) = tl.cols.iter_mut().find(|c| c.name == *col) {
-                if clears.is_empty() {
-                    c.tags.retain(|t| t != "pii");
-                } else {
-                    c.tags.retain(|t| !clears.contains(t));
-                }
-                c.transform = "MASKING".to_string();
-            }
-            Some(tl)
-        }
-        ExecPlan::Join { left, right, .. } => {
-            let l_tl = walk_plan_lineage(left, env, ctx)?;
-            let r_tl = walk_plan_lineage(right, env, ctx)?;
-            let mut cols = l_tl.cols;
-            for rc in r_tl.cols {
-                if let Some(existing) = cols.iter_mut().find(|c| c.name == rc.name) {
-                    existing.origins = merge_origins(&existing.origins, &rc.origins);
-                    existing.tags = merge_tag_vecs(&existing.tags, &rc.tags);
-                } else {
-                    cols.push(rc);
-                }
-            }
-            Some(TableLineage { cols })
-        }
-        ExecPlan::Union { left, right } => {
-            let mut l_tl = walk_plan_lineage(left, env, ctx)?;
-            let r_tl = walk_plan_lineage(right, env, ctx)?;
-            for c in &mut l_tl.cols {
-                if let Some(rc) = r_tl.find_col(&c.name) {
-                    c.origins = merge_origins(&c.origins, &rc.origins);
-                    c.tags = merge_tag_vecs(&c.tags, &rc.tags);
-                }
-            }
-            Some(l_tl)
-        }
-        ExecPlan::PivotWider {
-            input,
-            names_from,
-            values_from,
-            static_cols,
-            ..
-        } => {
-            let in_tl = walk_plan_lineage(input, env, ctx)?;
-            let mut cols = Vec::new();
-            for s in static_cols {
-                if let Some(c) = in_tl.find_col(s) {
-                    cols.push(c.clone());
-                }
-            }
-            let val_origins = in_tl
-                .find_col(values_from)
-                .map(|c| c.origins.as_slice())
-                .unwrap_or(&[]);
-            let name_origins = in_tl
-                .find_col(names_from)
-                .map(|c| c.origins.as_slice())
-                .unwrap_or(&[]);
-            cols.push(LineageCol {
-                name: values_from.clone(),
-                origins: merge_origins(val_origins, name_origins),
-                tags: in_tl
-                    .find_col(values_from)
-                    .map(|c| c.tags.clone())
-                    .unwrap_or_default(),
-                transform: "AGGREGATION".to_string(),
-            });
-            Some(TableLineage { cols })
-        }
-        ExecPlan::PivotLonger {
-            input,
-            cols: melted_cols,
-            values_to,
-            names_to,
-            value_tags,
-            ..
-        } => {
-            let in_tl = walk_plan_lineage(input, env, ctx)?;
-            let melted_set: HashSet<&str> = melted_cols.iter().map(String::as_str).collect();
-            let mut out = Vec::new();
-            let mut val_origins = Vec::new();
-            for c in &in_tl.cols {
-                if melted_set.contains(c.name.as_str()) {
-                    val_origins = merge_origins(&val_origins, &c.origins);
-                } else {
-                    out.push(c.clone());
-                }
-            }
-            out.push(LineageCol {
-                name: names_to.clone(),
-                origins: val_origins.clone(),
-                tags: Vec::new(),
-                transform: "DIRECT".to_string(),
-            });
-            out.push(LineageCol {
-                name: values_to.clone(),
-                origins: val_origins,
-                tags: tag_names(value_tags),
-                transform: "DIRECT".to_string(),
-            });
-            Some(TableLineage { cols: out })
-        }
-        ExecPlan::Crosstab {
-            input,
-            rows_col,
-            cols_col,
-            values_col,
-            ..
-        } => {
-            let in_tl = walk_plan_lineage(input, env, ctx)?;
-            let mut origins = in_tl.all_origins();
-            for col in [rows_col, cols_col, values_col] {
-                if let Some(c) = in_tl.find_col(col) {
-                    origins = merge_origins(&origins, &c.origins);
-                }
-            }
-            Some(TableLineage {
-                cols: vec![LineageCol {
-                    name: values_col.clone(),
-                    origins,
-                    tags: Vec::new(),
-                    transform: "AGGREGATION".to_string(),
-                }],
-            })
-        }
-    }
-}
-
-fn lineage_for_agg(
-    item: &ExecAggItem,
-    in_tl: &TableLineage,
-    out_tt: Option<&TableTy>,
-    distinct_key: Option<&String>,
-) -> LineageCol {
-    let mut origins = Vec::new();
-    let mut refs = Vec::new();
-    if let Some(arg) = &item.arg {
-        collect_row_expr_cols(arg, &mut refs);
-    } else if matches!(item.op, ExecAggOp::Core(AggOp::CountDistinct))
-        && let Some(dk) = distinct_key
-    {
-        refs.push(dk.clone());
-    }
-    for r in &refs {
-        if let Some(src) = in_tl.find_col(r) {
-            origins = merge_origins(&origins, &src.origins);
-        }
-    }
-    if origins.is_empty() {
-        origins = in_tl.all_origins();
-    }
-    let tags = out_tt
-        .and_then(|tt| tt.find_col(&item.name))
-        .map(|c| tag_names(&c.tags))
-        .unwrap_or_default();
-    LineageCol {
-        name: item.name.clone(),
-        origins,
-        tags,
-        transform: "AGGREGATION".to_string(),
-    }
-}
-
-fn collect_row_expr_cols(expr: &ExecRowExpr, out: &mut Vec<String>) {
-    match expr {
-        ExecRowExpr::Col(c) => {
-            if !out.contains(c) {
-                out.push(c.clone());
-            }
-        }
-        ExecRowExpr::Prim { args, .. } | ExecRowExpr::CallPure { args, .. } => {
-            for a in args {
-                collect_row_expr_cols(a, out);
-            }
-        }
-        ExecRowExpr::IfE {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            collect_row_expr_cols(cond, out);
-            collect_row_expr_cols(then_br, out);
-            collect_row_expr_cols(else_br, out);
-        }
-        ExecRowExpr::Coalesce {
-            opt_expr,
-            default_expr,
-        } => {
-            collect_row_expr_cols(opt_expr, out);
-            collect_row_expr_cols(default_expr, out);
-        }
-        ExecRowExpr::Lit(_) | ExecRowExpr::OuterVar(_) | ExecRowExpr::ConstRef(_) => {}
-    }
-}
-
 /// Render [`CodebaseIndex`] as Mermaid, standalone HTML5 + inline SVG DAG, JSON, or OpenLineage 1.0 JSON.
 #[must_use]
 pub fn render_lineage(index: &CodebaseIndex, fmt: LineageFormat) -> String {
     match fmt {
         LineageFormat::Mermaid => {
             let mut out = String::from("graph LR\n");
+            let mut nodes = BTreeMap::new();
+            for (src, dst, _) in &index.edges {
+                nodes.entry(src.clone()).or_insert_with(|| src.clone());
+                nodes.entry(dst.clone()).or_insert_with(|| dst.clone());
+            }
+            for ds in index.inputs.keys().chain(index.outputs.keys()) {
+                nodes.entry(ds.clone()).or_insert_with(|| ds.clone());
+            }
             for s in &index.schemas {
                 let sens: Vec<String> = s
                     .fields
@@ -1297,16 +386,27 @@ pub fn render_lineage(index: &CodebaseIndex, fmt: LineageFormat) -> String {
                 } else {
                     format!("schema {} ({})", s.name, sens.join(", "))
                 };
-                let _ = writeln!(out, "  {}[\"{}\"]", mermaid_id(&s.name), label);
+                nodes.insert(schema_id(&s.module, &s.name), label);
             }
-            for (src, dst, label) in &index.edges {
+            for (node, label) in nodes {
+                let _ = writeln!(
+                    out,
+                    "  {}[\"{}\"]",
+                    mermaid_id(&node),
+                    mermaid_label(&label)
+                );
+            }
+            for ((src, dst), label) in combined_edges(index) {
                 let _ = writeln!(
                     out,
                     "  {} -->|\"{}\"| {}",
                     mermaid_id(src),
-                    label,
+                    mermaid_label(&label),
                     mermaid_id(dst)
                 );
+            }
+            for gap in &index.incomplete {
+                let _ = writeln!(out, "  %% Incomplete: {}", gap.replace(['\n', '\r'], " "));
             }
             out
         }
@@ -1317,16 +417,39 @@ pub fn render_lineage(index: &CodebaseIndex, fmt: LineageFormat) -> String {
 }
 
 fn render_lineage_html_svg(index: &CodebaseIndex) -> String {
-    let mut left_nodes: Vec<(String, bool, String)> = Vec::new();
-    let mut seen_nodes = HashSet::new();
-    for s in &index.schemas {
-        let sens = s.fields.iter().any(|(_, tags)| !tags.is_empty());
-        let sub = format!("schema ({} cols)", s.fields.len());
-        if seen_nodes.insert(s.name.clone()) {
-            left_nodes.push((s.name.clone(), sens, sub));
+    let mut sensitive = HashSet::<&str>::new();
+    for (dataset, fields) in index.inputs.iter().chain(&index.outputs) {
+        if fields.values().any(|tags| !tags.is_empty()) {
+            sensitive.insert(dataset.as_str());
         }
     }
-    let mut mid_nodes: Vec<(String, bool, String)> = Vec::new();
+    for edge in &index.column_lineage {
+        if !edge.source_tags.is_empty() {
+            sensitive.insert(&edge.from_dataset);
+        }
+        if !edge.sink_tags.is_empty() {
+            sensitive.insert(&edge.to_dataset);
+        }
+    }
+    for (_, dst, label) in &index.edges {
+        if label.starts_with("allows:[") {
+            sensitive.insert(dst);
+        }
+    }
+    let mut left_nodes = Vec::new();
+    let mut mid_nodes = Vec::new();
+    let mut right_nodes = Vec::new();
+    let mut seen_nodes = HashSet::new();
+    for s in &index.schemas {
+        let name = schema_id(&s.module, &s.name);
+        if seen_nodes.insert(name.clone()) {
+            left_nodes.push((
+                name,
+                s.fields.iter().any(|(_, tags)| !tags.is_empty()),
+                format!("schema ({} cols)", s.fields.len()),
+            ));
+        }
+    }
     for f in &index.functions {
         let fq = if f.module.is_empty() {
             f.name.clone()
@@ -1334,35 +457,44 @@ fn render_lineage_html_svg(index: &CodebaseIndex) -> String {
             format!("{}.{}", f.module, f.name)
         };
         if seen_nodes.insert(fq.clone()) {
-            mid_nodes.push((fq, false, "function".to_string()));
+            mid_nodes.push((
+                fq.clone(),
+                sensitive.contains(fq.as_str()),
+                "function".to_string(),
+            ));
         }
     }
-    let mut right_nodes: Vec<(String, bool, String)> = Vec::new();
-    for edge in &index.column_lineage {
-        if seen_nodes.insert(edge.from_dataset.clone()) {
+    for ds in index
+        .inputs
+        .keys()
+        .chain(index.column_lineage.iter().map(|e| &e.from_dataset))
+    {
+        if seen_nodes.insert(ds.clone()) {
             left_nodes.push((
-                edge.from_dataset.clone(),
-                !edge.source_tags.is_empty(),
+                ds.clone(),
+                sensitive.contains(ds.as_str()),
                 "source".to_string(),
             ));
         }
-        if seen_nodes.insert(edge.to_dataset.clone()) {
-            let sens = !edge.sink_tags.is_empty();
-            right_nodes.push((
-                edge.to_dataset.clone(),
-                sens,
-                if sens {
-                    "sensitive sink".to_string()
-                } else {
-                    "public/declassified sink".to_string()
-                },
-            ));
+    }
+    for ds in index
+        .outputs
+        .keys()
+        .chain(index.edges.iter().map(|(_, dst, _)| dst))
+    {
+        if seen_nodes.insert(ds.clone()) {
+            let sens = sensitive.contains(ds.as_str());
+            let sub = if sens { "sensitive sink" } else { "sink" };
+            right_nodes.push((ds.clone(), sens, sub.to_string()));
         }
     }
-    for (_, dst, lbl) in &index.edges {
-        if seen_nodes.insert(dst.clone()) {
-            let sens = lbl.contains("allows:[") && !lbl.contains("public");
-            right_nodes.push((dst.clone(), sens, "sink".to_string()));
+    for (src, _, _) in &index.edges {
+        if seen_nodes.insert(src.clone()) {
+            left_nodes.push((
+                src.clone(),
+                sensitive.contains(src.as_str()),
+                "source".to_string(),
+            ));
         }
     }
 
@@ -1406,19 +538,31 @@ fn render_lineage_html_svg(index: &CodebaseIndex) -> String {
         }
     }
 
-    for (src, dst, label) in &index.edges {
+    for ((src, dst), label) in combined_edges(index) {
         if let (Some(&(sx, sy)), Some(&(dx, dy))) = (coords.get(src), coords.get(dst)) {
-            let x1 = sx + 236;
             let y1 = sy + 25;
-            let x2 = dx;
             let y2 = dy + 25;
-            let mid_x = (x1 + x2) / 2;
-            let lbl_esc = crate::viz::xml_escape(label);
+            let (path, label_x, label_y) = if src == dst {
+                let x = sx + 236;
+                (format!("M {x} {y1} c 45 0, 45 -44, 0 -15"), x + 33, sy)
+            } else {
+                let (x1, x2) = if sx <= dx {
+                    (sx + 236, dx)
+                } else {
+                    (sx, dx + 236)
+                };
+                let mid = (x1 + x2) / 2;
+                (
+                    format!("M {x1} {y1} C {mid} {y1}, {mid} {y2}, {x2} {y2}"),
+                    mid,
+                    (y1 + y2) / 2 - 4,
+                )
+            };
+            let escaped = crate::viz::xml_escape(&label);
             let _ = writeln!(
                 svg,
-                "<path d=\"M {x1} {y1} C {mid_x} {y1}, {mid_x} {y2}, {x2} {y2}\" fill=\"none\" stroke=\"#64748b\" stroke-width=\"1.5\" marker-end=\"url(#dana-arrow)\"/>\n\
-                 <text x=\"{mid_x}\" y=\"{}\" fill=\"#cbd5e1\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">{lbl_esc}</text>",
-                (y1 + y2) / 2 - 4
+                "<path d=\"{path}\" fill=\"none\" stroke=\"#64748b\" stroke-width=\"1.5\" marker-end=\"url(#dana-arrow)\"/>\n\
+                 <text x=\"{label_x}\" y=\"{label_y}\" fill=\"#cbd5e1\" font-family=\"monospace\" font-size=\"10\" text-anchor=\"middle\">{escaped}</text>"
             );
         }
     }
@@ -1449,206 +593,217 @@ fn render_lineage_html_svg(index: &CodebaseIndex) -> String {
         );
     }
 
+    let incomplete = if index.incomplete.is_empty() {
+        String::new()
+    } else {
+        let mut summary = String::from("<p>Incomplete checked lineage:</p><ul>");
+        for gap in &index.incomplete {
+            let _ = write!(summary, "<li>{}</li>", crate::viz::xml_escape(gap));
+        }
+        summary.push_str("</ul>");
+        summary
+    };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Dana Column &amp; Sensitivity Lineage</title>\
          <style>body{{font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;margin:24px}}\
          table{{border-collapse:collapse;margin-top:18px;width:100%;max-width:920px;font-size:13px}}\
          th,td{{border:1px solid #334155;padding:6px 10px;text-align:left}}th{{background:#0f172a}}</style>\
-         </head><body><h1>Dana Column &amp; Sensitivity Lineage</h1>{svg}\
+         </head><body><h1>Dana Column &amp; Sensitivity Lineage</h1>{incomplete}{svg}\
          <table><thead><tr><th>Source Column</th><th>Source Tags</th><th>Transform</th><th>Sink Column</th><th>Sink Tags</th></tr></thead>\
          <tbody>{rows_html}</tbody></table></body></html>\n"
     )
 }
 
-fn render_openlineage_json(index: &CodebaseIndex) -> String {
-    let inputs: Vec<JsonValue> = index
-        .schemas
-        .iter()
-        .map(|s| {
-            let fields: Vec<JsonValue> = s
-                .fields
-                .iter()
-                .map(|(fname, tags)| {
-                    JsonValue::Object(vec![
-                        ("name".to_string(), JsonValue::Str(fname.clone())),
-                        ("type".to_string(), JsonValue::Str("TEXT".to_string())),
-                        (
-                            "tags".to_string(),
-                            JsonValue::Array(tags.iter().cloned().map(JsonValue::Str).collect()),
-                        ),
-                    ])
-                })
-                .collect();
-            JsonValue::Object(vec![
-                ("namespace".to_string(), JsonValue::Str("dana".to_string())),
-                ("name".to_string(), JsonValue::Str(s.name.clone())),
-                (
-                    "facets".to_string(),
-                    JsonValue::Object(vec![(
-                        "schema".to_string(),
-                        JsonValue::Object(vec![
-                            (
-                                "_producer".to_string(),
-                                JsonValue::Str(PRODUCER_URI.to_string()),
-                            ),
-                            (
-                                "_schemaURL".to_string(),
-                                JsonValue::Str(OL_SCHEMA_FACET_URL.to_string()),
-                            ),
-                            ("fields".to_string(), JsonValue::Array(fields)),
-                        ]),
-                    )]),
-                ),
-            ])
-        })
-        .collect();
+fn obj(fields: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonValue {
+    JsonValue::Object(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+}
 
-    let mut by_sink: BTreeMap<String, Vec<&ColumnLineageEdge>> = BTreeMap::new();
+fn string(value: &str) -> JsonValue {
+    JsonValue::Str(value.to_string())
+}
+
+fn facet(schema: &str, fields: JsonValue) -> JsonValue {
+    obj([
+        ("_producer", string(PRODUCER_URI)),
+        ("_schemaURL", string(schema)),
+        ("fields", fields),
+    ])
+}
+
+fn schema_facet(fields: &BTreeMap<String, Vec<String>>) -> JsonValue {
+    // Do not invent field types when the provenance schema has no type metadata.
+    facet(
+        OL_SCHEMA_FACET_URL,
+        JsonValue::Array(
+            fields
+                .keys()
+                .map(|name| obj([("name", string(name))]))
+                .collect(),
+        ),
+    )
+}
+
+fn ol_dataset(name: &str, facets: JsonValue) -> JsonValue {
+    obj([
+        ("namespace", string("dana")),
+        ("name", string(name)),
+        ("facets", facets),
+    ])
+}
+
+fn ol_transformation(edge: &ColumnLineageEdge) -> JsonValue {
+    let (ty, subtype) = match edge.transform.as_str() {
+        "DIRECT" => ("DIRECT", "IDENTITY"),
+        "AGGREGATION" => ("DIRECT", "AGGREGATION"),
+        "FILTER" | "SORT" | "GROUP_BY" | "JOIN" | "WINDOW" | "CONDITIONAL" => {
+            ("INDIRECT", edge.transform.as_str())
+        }
+        _ => ("DIRECT", "TRANSFORMATION"),
+    };
+    obj([
+        ("type", string(ty)),
+        ("subtype", string(subtype)),
+        ("description", string(&format!("Dana {}", edge.transform))),
+        ("masking", JsonValue::Bool(edge.masked)),
+    ])
+}
+
+fn ol_run_id(now: i64) -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    if crate::ffi::crypto::os_random_bytes(&mut bytes).is_err() {
+        let count = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let seed = format!("{}:{now}:{count}", std::process::id());
+        bytes.copy_from_slice(&sha256(seed.as_bytes())[..16]);
+    }
+    bytes[6] = 0x40 | (bytes[6] & 0x0f);
+    bytes[8] = 0x80 | (bytes[8] & 0x3f);
+    let hex = to_hex_lower(&bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn render_openlineage_json(index: &CodebaseIndex) -> String {
+    let mut inputs = index.inputs.clone();
+    let mut by_sink = BTreeMap::<_, BTreeMap<_, BTreeMap<_, Vec<_>>>>::new();
     for edge in &index.column_lineage {
+        let tags = inputs
+            .entry(edge.from_dataset.clone())
+            .or_default()
+            .entry(edge.from_col.clone())
+            .or_default();
+        *tags = merge_tag_vecs(tags, &edge.source_tags);
         by_sink
-            .entry(edge.to_dataset.clone())
+            .entry(edge.to_dataset.as_str())
+            .or_default()
+            .entry(edge.to_col.as_str())
+            .or_default()
+            .entry((edge.from_dataset.as_str(), edge.from_col.as_str()))
             .or_default()
             .push(edge);
     }
-    let outputs: Vec<JsonValue> = by_sink
-        .into_iter()
-        .map(|(sink_name, edges)| {
-            let mut by_col: BTreeMap<String, Vec<&ColumnLineageEdge>> = BTreeMap::new();
-            for e in edges {
-                by_col.entry(e.to_col.clone()).or_default().push(e);
-            }
-            let mut schema_fields = Vec::new();
-            let mut col_lineage_fields = Vec::new();
-            for (col_name, col_edges) in by_col {
-                let mut tags = Vec::new();
-                let mut input_fields = Vec::new();
-                let mut xform = "DIRECT".to_string();
-                for ce in col_edges {
-                    tags = merge_tag_vecs(&tags, &ce.sink_tags);
-                    if ce.transform != "DIRECT" {
-                        xform = ce.transform.clone();
-                    }
-                    input_fields.push(JsonValue::Object(vec![
-                        ("namespace".to_string(), JsonValue::Str("dana".to_string())),
-                        ("name".to_string(), JsonValue::Str(ce.from_dataset.clone())),
-                        ("field".to_string(), JsonValue::Str(ce.from_col.clone())),
-                    ]));
-                }
-                schema_fields.push(JsonValue::Object(vec![
-                    ("name".to_string(), JsonValue::Str(col_name.clone())),
-                    ("type".to_string(), JsonValue::Str("ANY".to_string())),
+    let inputs = inputs
+        .iter()
+        .map(|(ds, fields)| ol_dataset(ds, obj([("schema", schema_facet(fields))])))
+        .collect();
+
+    let outputs = index
+        .outputs
+        .iter()
+        .map(|(ds, fields)| {
+            let col_fields = fields
+                .keys()
+                .map(|field| {
+                    let input_fields = by_sink
+                        .get(ds.as_str())
+                        .and_then(|cols| cols.get(field.as_str()))
+                        .into_iter()
+                        .flatten()
+                        .map(|((ds, col), edges)| {
+                            let mut transformations = Vec::new();
+                            for edge in edges {
+                                let step = ol_transformation(edge);
+                                if !transformations.contains(&step) {
+                                    transformations.push(step);
+                                }
+                            }
+                            obj([
+                                ("namespace", string("dana")),
+                                ("name", string(ds)),
+                                ("field", string(col)),
+                                ("transformations", JsonValue::Array(transformations)),
+                            ])
+                        })
+                        .collect();
                     (
-                        "tags".to_string(),
-                        JsonValue::Array(tags.into_iter().map(JsonValue::Str).collect()),
+                        field.clone(),
+                        obj([("inputFields", JsonValue::Array(input_fields))]),
+                    )
+                })
+                .collect();
+            ol_dataset(
+                ds,
+                obj([
+                    ("schema", schema_facet(fields)),
+                    (
+                        "columnLineage",
+                        facet(OL_COL_LINEAGE_FACET_URL, JsonValue::Object(col_fields)),
                     ),
-                ]));
-                col_lineage_fields.push((
-                    col_name,
-                    JsonValue::Object(vec![
-                        ("inputFields".to_string(), JsonValue::Array(input_fields)),
-                        (
-                            "transformationDescription".to_string(),
-                            JsonValue::Str(format!("dana {xform}")),
-                        ),
-                        ("transformationType".to_string(), JsonValue::Str(xform)),
-                    ]),
-                ));
-            }
-            JsonValue::Object(vec![
-                ("namespace".to_string(), JsonValue::Str("dana".to_string())),
-                ("name".to_string(), JsonValue::Str(sink_name)),
-                (
-                    "facets".to_string(),
-                    JsonValue::Object(vec![
-                        (
-                            "schema".to_string(),
-                            JsonValue::Object(vec![
-                                (
-                                    "_producer".to_string(),
-                                    JsonValue::Str(PRODUCER_URI.to_string()),
-                                ),
-                                (
-                                    "_schemaURL".to_string(),
-                                    JsonValue::Str(OL_SCHEMA_FACET_URL.to_string()),
-                                ),
-                                ("fields".to_string(), JsonValue::Array(schema_fields)),
-                            ]),
-                        ),
-                        (
-                            "columnLineage".to_string(),
-                            JsonValue::Object(vec![
-                                (
-                                    "_producer".to_string(),
-                                    JsonValue::Str(PRODUCER_URI.to_string()),
-                                ),
-                                (
-                                    "_schemaURL".to_string(),
-                                    JsonValue::Str(OL_COL_LINEAGE_FACET_URL.to_string()),
-                                ),
-                                ("fields".to_string(), JsonValue::Object(col_lineage_fields)),
-                            ]),
-                        ),
-                    ]),
-                ),
-            ])
+                ]),
+            )
         })
         .collect();
 
-    let run_seed = index.files.join("|");
-    let run_hex = to_hex_lower(&sha256(run_seed.as_bytes()));
-    let run_uuid = format!(
-        "{}-{}-{}-{}-{}",
-        &run_hex[0..8],
-        &run_hex[8..12],
-        &run_hex[12..16],
-        &run_hex[16..20],
-        &run_hex[20..32]
-    );
-    let now_micros = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0i64, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
-    let event_time = format!("{}Z", format_iso_timestamp(now_micros));
-    let job_name = index
-        .functions
-        .first()
-        .map(|f| {
-            if f.module.is_empty() {
-                f.name.clone()
-            } else {
-                format!("{}.{}", f.module, f.name)
-            }
-        })
-        .unwrap_or_else(|| "dana_lineage".to_string());
-
-    let obj = JsonValue::Object(vec![
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    let description = if index.incomplete.is_empty() {
+        "Static Dana lineage analysis, not a data pipeline execution.".to_string()
+    } else {
+        format!(
+            "Partial static Dana lineage analysis: {} unresolved entries. See the local JSON lineage report for details.",
+            index.incomplete.len()
+        )
+    };
+    let event = obj([
+        ("eventType", string("COMPLETE")),
+        ("eventTime", string(&format_iso_timestamp(now))),
+        ("producer", string(PRODUCER_URI)),
+        ("schemaURL", string(OL_SCHEMA_URL)),
+        ("run", obj([("runId", string(&ol_run_id(now)))])),
         (
-            "eventType".to_string(),
-            JsonValue::Str("COMPLETE".to_string()),
-        ),
-        ("eventTime".to_string(), JsonValue::Str(event_time)),
-        (
-            "producer".to_string(),
-            JsonValue::Str(PRODUCER_URI.to_string()),
-        ),
-        (
-            "schemaURL".to_string(),
-            JsonValue::Str(OL_SCHEMA_URL.to_string()),
-        ),
-        (
-            "run".to_string(),
-            JsonValue::Object(vec![("runId".to_string(), JsonValue::Str(run_uuid))]),
-        ),
-        (
-            "job".to_string(),
-            JsonValue::Object(vec![
-                ("namespace".to_string(), JsonValue::Str("dana".to_string())),
-                ("name".to_string(), JsonValue::Str(job_name)),
+            "job",
+            obj([
+                ("namespace", string("dana")),
+                ("name", string("codebase-index")),
+                (
+                    "facets",
+                    obj([(
+                        "documentation",
+                        obj([
+                            ("_producer", string(PRODUCER_URI)),
+                            ("_schemaURL", string(OL_JOB_DOC_FACET_URL)),
+                            ("description", string(&description)),
+                        ]),
+                    )]),
+                ),
             ]),
         ),
-        ("inputs".to_string(), JsonValue::Array(inputs)),
-        ("outputs".to_string(), JsonValue::Array(outputs)),
+        ("inputs", JsonValue::Array(inputs)),
+        ("outputs", JsonValue::Array(outputs)),
     ]);
-    format!("{}\n", to_json_compact(&obj))
+    format!("{}\n", to_json_compact(&event))
 }
 
 /// Render [`CodebaseIndex`] as a zero-LLM structured JSON symbol/schema/relation index.
@@ -1748,6 +903,7 @@ pub fn render_index_json(index: &CodebaseIndex) -> String {
                     JsonValue::Array(c.sink_tags.iter().cloned().map(JsonValue::Str).collect()),
                 ),
                 ("transform".to_string(), JsonValue::Str(c.transform.clone())),
+                ("masked".to_string(), JsonValue::Bool(c.masked)),
             ])
         })
         .collect();
@@ -1760,6 +916,21 @@ pub fn render_index_json(index: &CodebaseIndex) -> String {
         ("functions".to_string(), JsonValue::Array(functions)),
         ("edges".to_string(), JsonValue::Array(edges)),
         (
+            "lineage_complete".to_string(),
+            JsonValue::Bool(index.incomplete.is_empty()),
+        ),
+        (
+            "lineage_gaps".to_string(),
+            JsonValue::Array(
+                index
+                    .incomplete
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        ),
+        (
             "column_lineage".to_string(),
             JsonValue::Array(column_lineage),
         ),
@@ -1767,40 +938,39 @@ pub fn render_index_json(index: &CodebaseIndex) -> String {
     format!("{}\n", to_json_compact(&obj))
 }
 
-fn mermaid_id(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+fn combined_edges(index: &CodebaseIndex) -> BTreeMap<(&str, &str), String> {
+    let mut grouped = BTreeMap::<_, BTreeSet<_>>::new();
+    for (src, dst, label) in &index.edges {
+        grouped
+            .entry((src.as_str(), dst.as_str()))
+            .or_default()
+            .insert(label.as_str());
+    }
+    grouped
+        .into_iter()
+        .map(|(pair, labels)| (pair, labels.into_iter().collect::<Vec<_>>().join("; ")))
         .collect()
 }
 
-fn resolve_loopback_modb_addr(host_port: &str) -> Result<SocketAddr, String> {
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split_once("]:")
-            .map(|(h, _)| h)
-            .ok_or_else(|| format!("invalid MoDB IPv6 address `{host_port}`"))?
+fn schema_id(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        format!("schema:{name}")
     } else {
-        host_port
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .ok_or_else(|| format!("MoDB URL missing `:port` in `{host_port}`"))?
-    };
-
-    if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1") {
-        return Err(format!(
-            "`dana schema-sync --modb` is confined to loopback hosts (127.0.0.1, localhost, ::1), got `{host}`"
-        ));
+        format!("schema:{module}.{name}")
     }
+}
 
-    let addrs: Vec<SocketAddr> = host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve MoDB `{host_port}`: {e}"))?
-        .collect();
-    addrs
-        .into_iter()
-        .find(|a| a.ip().is_loopback())
-        .ok_or_else(|| {
-            format!("`dana schema-sync --modb` resolved non-loopback address for `{host_port}`")
-        })
+fn mermaid_id(raw: &str) -> String {
+    format!("n_{}", to_hex_lower(raw.as_bytes()))
+}
+
+fn mermaid_label(raw: &str) -> String {
+    raw.replace('#', "#35;")
+        .replace('"', "#quot;")
+        .replace(['\r', '\n'], " ")
+        .replace('<', "#60;")
+        .replace('>', "#62;")
+        .replace('|', "#124;")
 }
 
 /// Sync a local MoDB `/describe` HTTP endpoint (confined to loopback with timeouts) into a
@@ -1812,45 +982,31 @@ pub fn fetch_modb_locked_db(
     db_name: &str,
     base_url: &str,
 ) -> Result<crate::db::schema_lock::LockedDb, String> {
-    let trimmed = base_url.trim_end_matches('/');
-    let url = if trimmed.ends_with("/describe") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/describe")
+    let rest = base_url
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or_else(|| {
+            "dana schema-sync --modb expects `http://<loopback-host>:<port>[/describe]`".to_string()
+        })?;
+    if rest.contains(['?', '#']) {
+        return Err("dana schema-sync --modb does not accept URL queries or fragments".to_string());
+    }
+    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = match path {
+        "" => "/describe".to_string(),
+        value if value == "describe" || value.ends_with("/describe") => format!("/{value}"),
+        value => format!("/{value}/describe"),
     };
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        "dana schema-sync --modb expects `http://<loopback-host>:<port>[/describe]`".to_string()
-    })?;
-    let (host_port, req_path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (rest, "/describe".to_string()),
+    let authority = parse_loopback_authority(host_port).map_err(|e| e.to_string())?;
+    let cfg = HttpsClientConfig {
+        ca_cert_path: None,
+        timeout_secs: MODB_TIMEOUT_SECS,
+        max_response_bytes: MAX_MODB_RESPONSE_BYTES,
     };
-    let addr = resolve_loopback_modb_addr(host_port)?;
-    let mut stream = TcpStream::connect_timeout(&addr, MODB_CONNECT_TIMEOUT)
-        .map_err(|e| format!("cannot connect to MoDB `{host_port}`: {e}"))?;
-    stream
-        .set_read_timeout(Some(MODB_IO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(MODB_IO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-
-    write!(
-        stream,
-        "GET {req_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut raw = String::new();
-    stream
-        .take(MAX_MODB_RESPONSE_BYTES)
-        .read_to_string(&mut raw)
-        .map_err(|e| e.to_string())?;
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map_or(raw.as_str(), |(_, b)| b)
-        .trim();
+    let response = local_http_request_bytes("GET", &path, &authority, &[], None, &cfg)
+        .map_err(|e| format!("MoDB /describe: {e}"))?;
+    let body = std::str::from_utf8(&response.body)
+        .map_err(|_| "MoDB /describe response is not UTF-8".to_string())?;
     let parsed = crate::formats::json::parse_json(body)
         .map_err(|e| format!("invalid MoDB /describe JSON: {e}"))?;
     let mut tables = Vec::new();
@@ -1860,7 +1016,7 @@ pub fn fetch_modb_locked_db(
             JsonValue::Array(a) => Some(a.as_slice()),
             _ => None,
         })
-        .unwrap_or(&[]);
+        .ok_or_else(|| "MoDB /describe response has no `tables` array".to_string())?;
     for t in tbl_arr {
         let Some(tname) = t.get("name").and_then(JsonValue::as_str) else {
             continue;

@@ -759,7 +759,8 @@ written, and no source row is copied.
 dana twin customers.csv orders.csv --fk orders.customer_id=customers.customer_id --out twin.sqlite
 ```
 
-**Released exactly.** These reach the twin with no threshold:
+**Profiled without a threshold.** Unless changed by `--epsilon`, these use source statistics
+without noise:
 
 - table names, column names, types and nullability, and each table's row count (`--rows` and
   `--scale` change the count);
@@ -768,8 +769,9 @@ dana twin customers.csv orders.csv --fk orders.customer_id=customers.customer_id
   correlation with every other untagged numeric column of the table;
 - for an untagged `Bool` column: the share of `true`;
 - for an untagged `Date` or `Timestamp` column: the earliest and the latest value;
-- for a foreign key: the share of child values that match a parent key, and the name of each
-  child column that mirrors a parent column.
+- for a foreign key: the share of non-null child values that match a parent key, the mean and
+  standard deviation of child counts across all parent keys (including unused keys), and the
+  names of child columns that mirror parent columns.
 
 A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
 `Int` column whose values are all distinct becomes `1, 2, 3, …`.
@@ -783,6 +785,13 @@ takes its key and its mirrored columns from one generated parent row, so `orders
 `customers.email` across the join and a parent row with a missing value gives a missing value in
 its children. A child row whose key was not drawn from a parent row keeps values of its own. So
 does a column that is not nullable when the parent row's value is missing.
+
+**Foreign-key fanout.** For a child column linked to a generated parent table, the generator
+sets aside the rounded number of parent draws implied by the match share and the generated
+non-null child count. It distributes those draws as integer quotas across the generated
+parent keys, targeting the source fanout standard deviation relative to its mean, with the
+generated sizes and integer counts determining what is possible. It draws from those quotas
+without replacement, so sampling does not add extra variation to the fanout.
 
 **Thresholded by `min_group_size`.** `--min-group-size K` defaults to 5 and cannot go below 2. A
 `min_group_size` in `dana.policy` raises it. It governs untagged text columns:
@@ -816,20 +825,43 @@ the source already holds the values the pattern produces (a large twin used as a
 example). The claim covers tagged columns only. An untagged column can hold real values: a
 frequent text value, an integer key, or a shape that random characters filled with a real code.
 
-**Covered by `--epsilon E`.** Laplace noise goes into these statistics and no others:
+**Optional statistical noise (`--epsilon E`).** Dana divides `E` equally across all columns
+of all input tables, including tagged columns. For a column's share `e`, the following
+allocations determine the noise scale. Empty inputs or unused allocations do not increase
+the budget for other statistics.
 
-| Statistic | Noise scale |
-| --- | --- |
-| share of missing values | `1 / (E × rows)` |
-| numeric minimum, deciles and maximum | `span / (2 × E × n)`, clamped to the true minimum and maximum |
-| `Date` and `Timestamp` bounds | `span / (2 × E × n)`, rounded to a whole day or microsecond |
-| frequency of a released text value or shape | `1 / E` rows |
+| Statistic | Allocation `b` | Laplace noise scale |
+| --- | --- | --- |
+| share of missing values (including tagged columns) | `0.15 × e` | `1 / (b × rows)` |
+| each untagged numeric bound | `0.125 × e` | `observed span / (b × n)` |
+| untagged numeric mean | `0.20 × e` | `noisy span / (b × n)` |
+| each of 11 untagged numeric quantiles (including endpoints) | `0.40 × e / 11` | `noisy span / (b × n)` |
+| untagged `Bool` share of `true` | `0.85 × e` | `1 / (b × n)` |
+| each untagged `Date` or `Timestamp` bound | `0.425 × e` | `observed span / (b × n)`, rounded to a day or microsecond |
+| histogram of retained untagged text values or shapes | `0.85 × e` | discrete Laplace with scale `1 / b` per count |
 
-`span` is the column's maximum minus its minimum, and `n` its number of present values. The
-threshold test uses true counts. Row counts, distinctness, `Bool` shares, correlations and
-foreign-key match shares take no noise. `--epsilon` is therefore not a differential-privacy
-guarantee for the whole twin, and on a column with many rows the temporal noise can round to
-zero.
+`n` is the number of present values used by the statistic. Numeric and temporal bounds come
+from observed extrema or trimmed order statistics, not a public clipping range. Numeric
+bound perturbations are capped at the observed span; the mean and quantiles are computed
+from values clipped to the observed bounds and clamped after noise to the ordered noisy
+bounds. Numeric scales use a minimum span of `1e-9`; temporal scales use at least one
+day or microsecond, and noisy temporal bounds are ordered and clipped to the ISO calendar
+range. A noisy bound can still equal a true extremum. Noise comes from OpenSSL's CSPRNG, not
+from `--seed`; an entropy failure or an unrepresentable scale aborts extraction.
+
+**`--epsilon` does not provide a formal differential-privacy guarantee.** The bounds and
+scales depend on the data. Threshold tests use true counts; category labels, shapes,
+`_other` counts, schema, row counts, distinctness, numeric standard deviations and rank
+correlations, weekday weights, tagged value lengths, and foreign-key statistics are not
+noised.
+
+**Export policy.** If `dana.policy` is loaded, `forbid write_files` blocks twin exports and
+the standard `allow export` rules apply to every file, including the manifest and all bundle
+members. For one output file, the manifest is a sibling with extension `twin-manifest.json`;
+for a bundle it is `twin-manifest.json` in the output directory. Invalid or denied
+destinations are rejected before staging. On Unix, staging and newly created directories
+are private, and published files have mode `0600`; the modes of existing directories are
+unchanged.
 
 **CSV twins** quote fields as `write_csv` does and, as `sanitize_formulas: true` does, put `'`
 before a column name or text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage

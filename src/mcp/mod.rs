@@ -14,11 +14,11 @@ use crate::base::{SourceMap, render_diagnostic};
 use crate::check::{check_resolved_with_lock, resolve_path};
 use crate::cli::graduate::{GraduateSource, graduate_pipeline};
 use crate::cli::query::redact_table_for_output;
-use crate::core::syntax::{LTy, Policy, TagSet, Ty};
+use crate::core::syntax::{LTy, Policy, ScalarTy, TagSet, Ty};
 use crate::db::SqlDialect;
 use crate::db::schema_lock::SchemaLockFile;
 use crate::formats::glob::{
-    InstantLoadOpts, LoadedSource, load_instant_source, split_db_table_spec,
+    InstantLoadOpts, LoadedSource, load_instant_source_with_lock, split_db_table_spec,
 };
 use crate::formats::json::{JsonValue, format_json_array_table, parse_json, to_json_compact};
 use crate::lower::{LoweredProgram, lower_program};
@@ -33,6 +33,26 @@ use crate::vm::instant::{
 use crate::vm::{VmConfig, run_exec_program_vm};
 
 const MAX_PAGE_LIMIT: usize = 100;
+
+fn schema_column_fields(
+    name: &str,
+    ty: &ScalarTy,
+    nullable: bool,
+    tags: &[String],
+) -> Vec<(String, JsonValue)> {
+    vec![
+        ("name".to_string(), JsonValue::Str(name.to_string())),
+        (
+            "type".to_string(),
+            JsonValue::Str(format_scalar_ty_name(ty)),
+        ),
+        ("nullable".to_string(), JsonValue::Bool(nullable)),
+        (
+            "tags".to_string(),
+            JsonValue::Array(tags.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+    ]
+}
 const DEFAULT_PAGE_LIMIT: usize = 25;
 
 /// Configuration for the privacy-firewall [`McpServer`].
@@ -242,7 +262,11 @@ impl McpServer {
                     resources.push(JsonValue::Object(vec![
                         (
                             "uri".to_string(),
-                            JsonValue::Str(format!("dana://db/{label}")),
+                            JsonValue::Str(format!(
+                                "dana://db/{}::{}",
+                                crate::db::percent_encode(&db.name, false),
+                                crate::db::percent_encode(&tbl.name, false)
+                            )),
                         ),
                         ("name".to_string(), JsonValue::Str(label)),
                         (
@@ -270,50 +294,43 @@ impl McpServer {
             let (db_name, table_name) = db_spec
                 .split_once("::")
                 .ok_or_else(|| format!("`{uri}` must have form `dana://db/<db>::<table>`"))?;
-            if let Some(lock) = &self.cfg.schema_lock
-                && let Some(db) = lock
-                    .dbs
-                    .iter()
-                    .find(|d| d.name == db_name || d.name.eq_ignore_ascii_case(db_name))
-                && let Some(tbl) = db
-                    .tables
-                    .iter()
-                    .find(|t| t.name == table_name || t.name.eq_ignore_ascii_case(table_name))
-            {
-                let cols_json: Vec<JsonValue> = tbl
-                    .cols
-                    .iter()
-                    .map(|c| {
-                        JsonValue::Object(vec![
-                            ("name".to_string(), JsonValue::Str(c.name.clone())),
-                            ("type".to_string(), JsonValue::Str(format!("{:?}", c.ty))),
-                            ("nullable".to_string(), JsonValue::Bool(c.nullable)),
-                            ("primary_key".to_string(), JsonValue::Bool(c.pk)),
-                            (
-                                "tags".to_string(),
-                                JsonValue::Array(
-                                    c.tags.elems().iter().cloned().map(JsonValue::Str).collect(),
-                                ),
-                            ),
-                        ])
-                    })
-                    .collect();
-                JsonValue::Object(vec![
-                    ("uri".to_string(), JsonValue::Str(uri.to_string())),
-                    ("db".to_string(), JsonValue::Str(db.name.clone())),
-                    (
-                        "dialect".to_string(),
-                        JsonValue::Str(db.dialect.to_string()),
-                    ),
-                    ("table".to_string(), JsonValue::Str(tbl.name.clone())),
-                    ("columns".to_string(), JsonValue::Array(cols_json)),
-                ])
-            } else {
-                self.tool_inspect_schema(&[(
-                    "source".to_string(),
-                    JsonValue::Str(db_spec.to_string()),
-                )])?
-            }
+            let db_name = crate::db::percent_decode(db_name).map_err(|e| e.to_string())?;
+            let table_name = crate::db::percent_decode(table_name).map_err(|e| e.to_string())?;
+            let db = self
+                .cfg
+                .schema_lock
+                .as_ref()
+                .and_then(|lock| lock.find_db(&db_name))
+                .ok_or_else(|| format!("unknown locked database resource `{db_name}`"))?;
+            let tbl = db
+                .tables
+                .iter()
+                .find(|t| t.name == table_name)
+                .ok_or_else(|| format!("unknown locked table resource `{table_name}`"))?;
+            let cols_json = tbl
+                .cols
+                .iter()
+                .map(|c| {
+                    let mut fields = schema_column_fields(
+                        &c.name,
+                        &c.effective_scalar_ty(),
+                        c.nullable,
+                        c.tags.elems(),
+                    );
+                    fields.push(("primary_key".to_string(), JsonValue::Bool(c.pk)));
+                    JsonValue::Object(fields)
+                })
+                .collect();
+            JsonValue::Object(vec![
+                ("uri".to_string(), JsonValue::Str(uri.to_string())),
+                ("db".to_string(), JsonValue::Str(db.name.clone())),
+                (
+                    "dialect".to_string(),
+                    JsonValue::Str(db.dialect.to_string()),
+                ),
+                ("table".to_string(), JsonValue::Str(tbl.name.clone())),
+                ("columns".to_string(), JsonValue::Array(cols_json)),
+            ])
         } else {
             return Err(format!("unsupported resource uri `{uri}`"));
         };
@@ -391,7 +408,13 @@ impl McpServer {
 
     fn load_confined(&self, spec: &str) -> Result<LoadedSource, String> {
         let confined = self.resolve_confined_source(spec)?;
-        load_instant_source(&confined, &self.cfg.work_dir, &InstantLoadOpts::default())
+        load_instant_source_with_lock(
+            &confined,
+            &self.cfg.work_dir,
+            &InstantLoadOpts::default(),
+            &|_| None,
+            self.cfg.schema_lock.as_ref(),
+        )
     }
 
     fn tool_list_sources(&self) -> JsonValue {
@@ -437,18 +460,12 @@ impl McpServer {
             .cols
             .iter()
             .map(|c| {
-                JsonValue::Object(vec![
-                    ("name".to_string(), JsonValue::Str(c.name.clone())),
-                    (
-                        "type".to_string(),
-                        JsonValue::Str(format_scalar_ty_name(&c.ty.to_scalar_ty(c.nullable))),
-                    ),
-                    ("nullable".to_string(), JsonValue::Bool(c.nullable)),
-                    (
-                        "tags".to_string(),
-                        JsonValue::Array(c.tags.iter().cloned().map(JsonValue::Str).collect()),
-                    ),
-                ])
+                JsonValue::Object(schema_column_fields(
+                    &c.name,
+                    &c.ty.to_scalar_ty(c.nullable),
+                    c.nullable,
+                    &c.tags,
+                ))
             })
             .collect();
         Ok(JsonValue::Object(vec![

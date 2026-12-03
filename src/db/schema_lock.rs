@@ -16,6 +16,7 @@
 //! ```
 
 use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
 
 use crate::core::syntax::{AggKind, ColSpec, Ident, ScalarTy, TableTy, TagSet};
 
@@ -23,6 +24,27 @@ use super::{DbError, SqlDialect};
 
 /// Current `schema.lock` file format version.
 pub const SCHEMA_LOCK_VERSION: u32 = 1;
+
+pub(crate) fn discover_schema_lock(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for dir in dir.ancestors() {
+        let path = dir.join("schema.lock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(Some(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn load_schema_lock(path: &Path) -> Result<SchemaLockFile, String> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read schema.lock `{}`: {e}", path.display()))?;
+    parse_schema_lock(&src).map_err(|e| format!("invalid schema.lock `{}`: {e}", path.display()))
+}
 
 /// One locked column entry inside a [`LockedTable`].
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -241,7 +241,24 @@ pub(crate) fn redact_uri_credentials(uri: &str) -> String {
     uri.to_string()
 }
 
-fn percent_decode(input: &str) -> Result<String, DbError> {
+pub(crate) fn percent_encode(input: &str, preserve_slash: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~')
+            || (preserve_slash && b == b'/')
+        {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) fn percent_decode(input: &str) -> Result<String, DbError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

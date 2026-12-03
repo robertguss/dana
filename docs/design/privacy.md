@@ -292,7 +292,9 @@ logs or an AI agent's context window. Dana enforces **safe-by-default runtime re
 
 `dana twin` is a release path outside the type system: it reads tables through the instant
 loader and writes a twin and a manifest with no `allows:` capability. Its rules are therefore
-fixed in the generator, and `docs/reference/README.md` §7.5 lists every statistic it releases.
+fixed in the generator, and `docs/reference/README.md` §7.5 lists the statistics it profiles.
+Both the data artifacts and manifest must pass the standard export policy before staging;
+the export checks both the requested path and the path resolved through existing parents.
 
 - **Tagged values are never released.** For a tagged column the in-memory profile keeps the
   share of missing values, whether the values are distinct, the average value length, the
@@ -316,10 +318,17 @@ fixed in the generator, and `docs/reference/README.md` §7.5 lists every statist
   a pattern, and that value is still compared with the child column's own source hashes. A
   match is replaced by a value generated for that row.
 - **Not thresholded.** Numeric minimum, deciles and maximum, temporal bounds, `Bool` shares,
-  correlations, row counts and foreign-key match shares are released from untagged columns at
-  any group size, and so is the list of mirrored columns. `--epsilon` adds Laplace noise to
-  missing-value shares, numeric quantiles, temporal bounds and text frequencies. It is not an
-  end-to-end differential-privacy guarantee.
+  correlations, row counts, foreign-key match shares and fanout moments do not require
+  a minimum group size. Neither does the list of mirrored columns.
+- **Optional noise is not formal differential privacy.** `--epsilon E` splits `E` equally
+  across all input columns in all tables. Every column can use 15% of its share on the missing
+  rate. An untagged numeric column uses 12.5% for each bound, 20% for its mean and 40% split
+  over 11 quantiles. An untagged temporal column uses 42.5% for each bound. An untagged
+  Boolean column can use the remaining 85% on its true share; untagged text can use 85% on
+  retained counts. The samples come only from OpenSSL's CSPRNG; a failure stops the export.
+  Bounds and scales are data-dependent, and threshold decisions, `_other` counts,
+  distinctness, numeric standard deviations and correlations, weekday weights, row counts,
+  and foreign-key statistics are all unnoised.
 
 ---
 

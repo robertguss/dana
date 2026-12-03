@@ -64,7 +64,7 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn lsp_utf16_emoji_cap_semantic_hints_scoped_completion_and_quickfix_edits() -> TestResult {
+fn lsp_utf16_emoji_cap_semantic_hints_scoped_completion_and_unsafe_quickfix() -> TestResult {
     // 1. Frame length > 16 MiB must be rejected before allocation.
     let mut big_hdr = BufReader::new(&b"Content-Length: 16777217\r\n\r\n{}"[..]);
     let big_res = read_lsp_frame(&mut big_hdr);
@@ -96,7 +96,7 @@ end
     // 2. Non-BMP emoji (`😀`, 2 UTF-16 code units, 4 UTF-8 bytes) before `.email` / hover.
     let doc_src = "module LspSuite\n\n\
 schema Student\n  id: Int\n  email: Text [pii]\n  gpa: Float [ferpa]\nend\n\n\
-fn query(db: ReadDB(Seminary))\n  # 😀\n  db.table(Student, from: \"students\")\n    |> where(.id > 0)\n    |> group_by(.id)\n    |> summarize(n: count(), ids: count_distinct(.id))\n    |> suppress_small_groups(min: 5, distinct_by: .id)\nend\n\n\
+fn query(db: ReadDB(Seminary))\n  # 😀\n  db.table(Student, from: \"students\")\n    |> where(.id > 0)\n    |> group_by(.id)\n    |> summarize(avg_gpa: mean(.gpa), ids: count_distinct(.id))\n    |> suppress_small_groups(min: 5, distinct_by: .id)\nend\n\n\
 fn label_test(s: Text) : Int\n  note = \"😀\"\n  s.len()\nend\n";
     let uri = format!("file://{}/suite.dana", dir.path.display());
     let open_notifs = server.handle_message(&format!(
@@ -146,23 +146,25 @@ fn label_test(s: Text) : Int\n  note = \"😀\"\n  s.len()\nend\n";
         "dropped .email leaked into scoped completion: {comp_str}"
     );
 
-    // 5. E0202 diagnostic produces a concrete WorkspaceEdit quick-fix.
-    let leaky_src = "module Leaky\nschema User\n  id: Int\n  email: Text [pii]\nend\nfn main(users: Table(User), console: Console) : Int\n  console.print_table(users)\n  0\nend\n";
+    // 5. Raw tables cannot be fixed with group suppression even at a matching diagnostic.
+    let leaky_src = "module Leaky\nschema User\n  id: Int\n  email: Text [pii]\nend\nfn leak(users: Table(User), console: Console) : Int\n  console.print_table(users)\n  0\nend\n";
     let leaky_uri = format!("file://{}/leaky.dana", dir.path.display());
-    let _ = server.handle_message(&format!(
+    let opened = server.handle_message(&format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{leaky_uri}","text":{}}}}}}}"#,
         to_json_compact(&JsonValue::Str(leaky_src.to_string()))
     ));
+    let diags = opened[0]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .ok_or("missing diagnostics")?;
+    let diags = to_json_compact(diags);
+    assert!(diags.contains("E0202"), "{diags}");
     let actions = server.handle_message(&format!(
-        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{leaky_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":8,"character":0}}}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{leaky_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":8,"character":0}}}},"context":{{"diagnostics":{diags},"only":["quickfix"]}}}}}}"#
     ));
-    let actions_str = to_json_compact(&actions[0]);
-    assert!(
-        actions_str.contains("\"quickfix\"")
-            && actions_str.contains("\"edit\"")
-            && actions_str.contains("\"changes\"")
-            && actions_str.contains("suppress_small_groups(min: 5)"),
-        "expected WorkspaceEdit quickfix in {actions_str}"
+    assert_eq!(
+        actions[0].get("result"),
+        Some(&JsonValue::Array(Vec::new()))
     );
     Ok(())
 }
@@ -195,15 +197,23 @@ end
     )?;
 
     let idx = build_codebase_index(std::slice::from_ref(&script))?;
+    assert!(idx.incomplete.is_empty(), "{:?}", idx.incomplete);
     assert!(
         idx.column_lineage.iter().any(|e| {
             e.from_dataset == "file:patients.csv"
-                && e.to_dataset == "file:summary.parquet"
+                && e.to_dataset == "file:out/summary.parquet"
                 && e.to_col == "dept_code"
-                && e.transform == "MASKING"
+                && e.from_col == "dept"
+                && e.transform == "DIRECT"
+                && !e.masked
         }),
         "expected column lineage from patients.csv to summary.parquet, got {:?}",
         idx.column_lineage
+    );
+    assert!(
+        idx.column_lineage
+            .iter()
+            .any(|e| { e.from_col == "id" && e.to_col == "distinct_ids" && e.masked })
     );
 
     let html = render_lineage(&idx, LineageFormat::Html);
@@ -218,18 +228,25 @@ end
 
     let ol_str = render_lineage(&idx, LineageFormat::OpenLineage);
     let ol = parse_json(&ol_str).map_err(|e| format!("invalid OpenLineage JSON: {e}"))?;
-    assert!(ol.get("eventTime").is_some(), "{ol_str}");
+    let event_time = ol
+        .get("eventTime")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing OpenLineage event time")?;
+    assert!(event_time.ends_with('Z') && !event_time.ends_with("ZZ"));
     assert!(
         ol.get("run").and_then(|r| r.get("runId")).is_some(),
         "{ol_str}"
     );
     assert!(
-        ol.get("job").and_then(|j| j.get("name")).is_some(),
+        ol.get("job")
+            .and_then(|j| j.get("name"))
+            .and_then(JsonValue::as_str)
+            == Some("codebase-index"),
         "{ol_str}"
     );
     assert!(
         ol_str.contains("columnLineage")
-            && ol_str.contains("\"transformationType\"")
+            && ol_str.contains("\"transformations\"")
             && ol_str.contains("\"inputFields\""),
         "expected OpenLineage 1.0 columnLineage facet in {ol_str}"
     );
@@ -285,7 +302,6 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
             &TwinExtractOpts {
                 min_group_size: 5,
                 epsilon: Some(1.0),
-                seed: 42,
                 explicit_fks: vec![FkSpec {
                     child_table: "orders".to_string(),
                     child_col: "customer_id".to_string(),
@@ -296,12 +312,12 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
         )
     };
 
-    let p1 = extract_dp();
-    let p2 = extract_dp();
+    let p1 = extract_dp()?;
+    let p2 = extract_dp()?;
     assert_ne!(
         format!("{p1:?}"),
         format!("{p2:?}"),
-        "CSPRNG DP extraction must not depend solely on opts.seed"
+        "CSPRNG noise must be fresh on each extraction"
     );
 
     // Check skewed fanout stddev > 0 was extracted and influences child distribution.
@@ -354,7 +370,14 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
         }
     }
 
-    // Skewed FK parent counts in synthesized orders must be non-uniform (max count well above uniform 250/25=10).
+    // Verify realized variance over every parent, including the ones with no orders.
+    let syn_customers = load_instant_source(
+        &out_dir.join("customers.csv").display().to_string(),
+        &out_dir,
+        &InstantLoadOpts::default(),
+    )?
+    .table
+    .to_table_val();
     let syn_ord = load_instant_source(
         &out_dir.join("orders.csv").display().to_string(),
         &out_dir,
@@ -373,10 +396,36 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
             .entry(render_public_val(&r.cells[fk_idx]))
             .or_insert(0) += 1;
     }
-    let max_fanout = counts.values().copied().max().unwrap_or(0);
+    let realized: Vec<usize> = syn_customers
+        .rows
+        .iter()
+        .map(|row| {
+            counts
+                .remove(&render_public_val(&row.cells[0]))
+                .unwrap_or(0)
+        })
+        .collect();
     assert!(
-        max_fanout >= 25,
-        "expected skewed FK fanout to concentrate rows (max_fanout={max_fanout})"
+        counts.is_empty(),
+        "every generated order must match a parent"
+    );
+    assert!(
+        realized.contains(&0),
+        "skewed fanout must include zero counts"
+    );
+    assert_eq!(realized.iter().sum::<usize>(), 200);
+    let mean = 200.0 / realized.len() as f64;
+    let stddev = (realized
+        .iter()
+        .map(|&n| (n as f64 - mean).powi(2))
+        .sum::<f64>()
+        / realized.len() as f64)
+        .sqrt();
+    let fk = &p1.foreign_keys[0];
+    let target = fk.fanout_stddev / fk.fanout_mean * mean;
+    assert!(
+        (stddev - target).abs() < 0.1,
+        "realized fanout stddev {stddev} does not approach {target}"
     );
 
     // CLI policy enforcement & --epsilon validation.
@@ -437,29 +486,36 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
 }
 
 #[test]
-fn mcp_db_resource_glob_lock_tags_kernel_dry_run_cors_and_sqlite_readonly_tx() -> TestResult {
+fn mcp_db_resource_glob_lock_tags_and_sqlite_readonly_tx() -> TestResult {
     let dir = TempDir::new("mcp_glob_kernel")?;
     let lock_text = r#"version 1
 
 db Seminary dialect sqlite
   table "students"
     col id: Int pk
-    col student_code: Text tags [ferpa]
+    col StudentCode: Text? tags [ferpa]
   end
 end
 "#;
     let lock = parse_schema_lock(lock_text)?;
-    fs::write(dir.path.join("schema.lock"), lock_text)?;
+    let data_dir = dir.path.join("data");
+    fs::create_dir(&data_dir)?;
+    let lock_path = data_dir.join("schema.lock");
+    fs::write(&lock_path, lock_text.replacen(
+        "db Seminary",
+        "db Other dialect postgres\n  table \"students\"\n    col StudentCode: Text?\n  end\nend\n\ndb Seminary",
+        1,
+    ))?;
 
-    let db_path = dir.path.join("students.db");
+    let db_path = data_dir.join("students.db");
     {
         let mut conn = open_connection(&format!("sqlite://{}", db_path.display()))?;
         conn.execute(
-            "CREATE TABLE students (id INTEGER PRIMARY KEY, student_code TEXT NOT NULL)",
+            "CREATE TABLE students (id INTEGER PRIMARY KEY, StudentCode TEXT)",
             &[],
         )?;
         conn.execute(
-            "INSERT INTO students (id, student_code) VALUES (1, 'CODE001'), (2, 'CODE002')",
+            "INSERT INTO students (id, StudentCode) VALUES (1, 'CODE001'), (2, 'CODE002')",
             &[],
         )?;
     }
@@ -478,27 +534,56 @@ end
     let res_str = to_json_compact(&res);
     assert!(
         res_str.contains("students")
-            && res_str.contains("student_code")
+            && res_str.contains("StudentCode")
             && res_str.contains("ferpa"),
         "expected dana://db/ read response with lock tags, got {res_str}"
     );
 
     // 2. glob.rs propagates `schema.lock` column tags when loading a SQLite table directly.
-    let loaded = load_instant_source(
-        &format!("{}::students", db_path.display()),
-        &dir.path,
-        &InstantLoadOpts::default(),
-    )?;
+    let from_db = || {
+        load_instant_source(
+            "data/students.db::students",
+            &dir.path,
+            &InstantLoadOpts::default(),
+        )
+    };
+    let loaded = from_db()?;
     let code_col = loaded
         .table
         .cols
         .iter()
-        .find(|c| c.name == "student_code")
-        .ok_or("missing student_code column")?;
+        .find(|c| c.name == "studentcode")
+        .ok_or("missing studentcode column")?;
     assert!(
         code_col.tags.elems().iter().any(|t| t == "ferpa"),
         "expected [ferpa] tag inherited from sibling schema.lock, got {:?}",
         code_col.tags
+    );
+    fs::write(&lock_path, "not a schema lock")?;
+    let err = from_db().expect_err("an unreadable or malformed lock must not drop its tags");
+    assert!(err.contains("invalid schema.lock"), "{err}");
+    let inspect = server
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_schema","arguments":{"source":"data/students.db::students"}}}"#,
+        )
+        .ok_or("missing MCP schema response")?;
+    let inspect = to_json_compact(&inspect);
+    assert!(
+        inspect.contains("studentcode") && inspect.contains("ferpa"),
+        "{inspect}"
+    );
+
+    let query = server
+        .handle_json_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_dana","arguments":{"source":"data/students.db::students"}}}"#,
+        )
+        .ok_or("missing MCP query response")?;
+    let query_text = to_json_compact(&query);
+    assert!(
+        query.get("result").is_some()
+            && query_text.contains("ferpa")
+            && !query_text.contains("CODE001"),
+        "{query_text}"
     );
 
     // 3. KernelEngine executes SQLite SQL cells inside read-only tx & query_only = ON.
@@ -518,7 +603,7 @@ end
             CellSpec {
                 id: "sql_ok".to_string(),
                 kind: CellKind::Sql,
-                source: "SELECT id FROM students ORDER BY id".to_string(),
+                source: "PRAGMA query_only".to_string(),
                 order: Some(0),
                 db: Some("Seminary".to_string()),
                 result_var: None,
@@ -526,7 +611,7 @@ end
             CellSpec {
                 id: "sql_mut".to_string(),
                 kind: CellKind::Sql,
-                source: "CREATE TABLE evil (x INT)".to_string(),
+                source: "PRAGMA cache_size = 2".to_string(),
                 order: Some(1),
                 db: Some("Seminary".to_string()),
                 result_var: None,
@@ -541,6 +626,15 @@ end
         engine.cells.get("sql_ok").map(|c| c.status),
         Some(CellStatus::Ok)
     );
+    let Some((_, dana::oracle::value::Val::Columnar(table))) =
+        engine.cells["sql_ok"].primary_val.as_ref()
+    else {
+        return Err("expected a table from PRAGMA query_only".into());
+    };
+    assert_eq!(
+        render_public_val(&table.to_table_val().rows[0].cells[0]),
+        "1"
+    );
     let _ = engine.run_cells(Some("sql_mut"));
     let mut_cell = engine.cells.get("sql_mut").ok_or("missing sql_mut cell")?;
     assert_eq!(
@@ -548,6 +642,120 @@ end
         CellStatus::Error,
         "expected mutating SQL cell to fail under read-only/query_only enforcement, got {:?}",
         mut_cell
+    );
+    assert!(
+        mut_cell
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("not authorized")),
+        "{:?}",
+        mut_cell.error
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_resources_round_trip_quoted_names_and_do_not_fall_back_to_files() -> TestResult {
+    let dir = TempDir::new("mcp_resource_names")?;
+    let lock = parse_schema_lock(
+        "version 1\ndb Sales dialect postgres\n\
+           table \"order lines\"\ncol note: Text?\nend\n\
+           table \"Orders\"\ncol public_id: Int\nend\n\
+           table \"orders\"\ncol private_id: Int tags [ferpa]\nend\nend\n",
+    )?;
+    fs::write(dir.path.join("Sales::archive.csv"), "id\n1\n")?;
+    let server = McpServer::new(McpConfig {
+        work_dir: dir.path.clone(),
+        schema_lock: Some(lock),
+        ..McpConfig::default()
+    });
+    let call = |request: &str| {
+        server
+            .handle_json_line(request)
+            .ok_or("missing MCP response")
+    };
+    let list = call(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#)?;
+    assert!(to_json_compact(&list).contains("dana://db/Sales::order%20lines"));
+    let read = |name: &str| {
+        call(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{{"uri":"dana://db/Sales::{name}"}}}}"#
+        ))
+    };
+    let quoted = read("order%20lines")?;
+    let text = to_json_compact(&quoted);
+    assert!(
+        quoted.get("result").is_some() && text.contains("Text?"),
+        "{text}"
+    );
+    let case_sensitive = to_json_compact(&read("orders")?);
+    assert!(case_sensitive.contains("private_id") && !case_sensitive.contains("public_id"));
+    assert!(read("archive.csv")?.get("error").is_some());
+    Ok(())
+}
+
+#[test]
+fn kernel_missing_readonly_attachment_is_not_created() -> TestResult {
+    let dir = TempDir::new("kernel_missing_attachment")?;
+    let path = dir.path.join("missing.db");
+    let mut engine = KernelEngine::new(KernelConfig {
+        work_dir: dir.path.clone(),
+        db_bindings: vec![("Local".into(), "sqlite::memory:".into())],
+        sqlite_attachments: vec![(None, "missing".into(), path.display().to_string())],
+        ..KernelConfig::default()
+    })
+    .map_err(|e| format!("kernel init failed: {e}"))?;
+    engine
+        .upsert_cells(vec![CellSpec {
+            id: "read".into(),
+            kind: CellKind::Sql,
+            source: "SELECT 1".into(),
+            order: None,
+            db: Some("Local".into()),
+            result_var: None,
+        }])
+        .map_err(|e| format!("upsert failed: {e:?}"))?;
+    engine
+        .run_cells(Some("read"))
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(engine.cells["read"].status, CellStatus::Error);
+    assert!(
+        !path.exists(),
+        "a read-only attachment created {}",
+        path.display()
+    );
+
+    let literal_path = dir.path.join("read-only #100%.db");
+    {
+        use dana::ffi::{SqliteConn, SqliteOpenMode};
+        let conn = SqliteConn::open(
+            &literal_path.to_string_lossy(),
+            SqliteOpenMode::ReadWriteCreate,
+        )
+        .map_err(|e| e.message)?;
+        conn.execute_batch("CREATE TABLE item (id INTEGER); INSERT INTO item VALUES (7);")
+            .map_err(|e| e.message)?;
+    }
+    engine.sqlite_attachments[0].2 = literal_path.display().to_string();
+    engine
+        .upsert_cells(vec![CellSpec {
+            id: "read".into(),
+            kind: CellKind::Sql,
+            source: "SELECT id FROM missing.item".into(),
+            order: None,
+            db: Some("Local".into()),
+            result_var: None,
+        }])
+        .map_err(|e| format!("upsert failed: {e:?}"))?;
+    engine
+        .run_cells(Some("read"))
+        .map_err(|e| format!("{e:?}"))?;
+    let cell = &engine.cells["read"];
+    let Some((_, dana::oracle::value::Val::Columnar(table))) = cell.primary_val.as_ref() else {
+        return Err(format!("expected an attached SQLite row, got {:?}", cell.error).into());
+    };
+    assert_eq!(
+        render_public_val(&table.to_table_val().rows[0].cells[0]),
+        "7"
     );
     Ok(())
 }
