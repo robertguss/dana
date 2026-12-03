@@ -1774,6 +1774,7 @@ pub fn op_suppress_small_groups(
 
     match suppress_mode {
         SuppressMode::Drop => {
+            let orig_len = tv.rows.len();
             let kept: Vec<TableRow> = tv
                 .rows
                 .into_iter()
@@ -1785,6 +1786,7 @@ pub fn op_suppress_small_groups(
                     group_meta: None,
                 })
                 .collect();
+            crate::runtime::record_thread_suppressed_rows(orig_len.saturating_sub(kept.len()));
             VmTable {
                 batches: rows_to_batches(&out_cols, &kept, cfg.batch_size),
                 cols: out_cols,
@@ -1839,6 +1841,7 @@ pub fn op_suppress_small_groups(
                 None
             };
 
+            let mut masked_count = 0usize;
             let out_rows: Vec<TableRow> = tv
                 .rows
                 .iter()
@@ -1847,6 +1850,9 @@ pub fn op_suppress_small_groups(
                     let rk: Vec<Val> = key_idxs.iter().map(|&i| r.cells[i].clone()).collect();
                     let should_mask =
                         sz < *min_k || comp_key.as_ref().is_some_and(|ck| val_list_eq(&rk, ck));
+                    if should_mask {
+                        masked_count += 1;
+                    }
                     let cells = orig_cols
                         .iter()
                         .zip(&r.cells)
@@ -1878,6 +1884,7 @@ pub fn op_suppress_small_groups(
                 })
                 .collect();
 
+            crate::runtime::record_thread_suppressed_rows(masked_count);
             VmTable {
                 batches: rows_to_batches(&out_cols, &out_rows, cfg.batch_size),
                 cols: out_cols,
@@ -2028,6 +2035,7 @@ pub fn op_suppress_small_cells(
     }
 
     let rows = tbl.to_table_val().rows;
+    let orig_len = rows.len();
     let mut kept_rows = Vec::new();
     for (idx, mut row) in rows.into_iter().enumerate() {
         let Some(&gid) = row_groups.get(idx) else {
@@ -2043,6 +2051,7 @@ pub fn op_suppress_small_cells(
             kept_rows.push(row);
         }
     }
+    crate::runtime::record_thread_suppressed_rows(orig_len.saturating_sub(kept_rows.len()));
 
     Ok(VmTable {
         batches: rows_to_batches(&out_cols, &kept_rows, cfg.batch_size),

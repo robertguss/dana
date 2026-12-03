@@ -28,8 +28,8 @@ use std::io::{self, BufWriter, Cursor, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use crate::attest::{
-    AttestationPayload, attest_artifact_file, load_or_generate_keypair, sha256_file_hex,
-    unix_timestamp_now, verify_artifact,
+    AttestationPayload, attest_artifact_file_with_privacy, load_or_generate_keypair,
+    sha256_file_hex, unix_timestamp_now, verify_artifact_trusted,
 };
 use crate::base::{
     DiagCode, Diagnostic, Severity, SourceMap, render_diagnostic, render_diagnostics_json,
@@ -1111,6 +1111,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut policy_path: Option<PathBuf> = None;
     let mut attest = false;
     let mut attest_key_path: Option<PathBuf> = None;
+    let mut ephemeral_dev_key = false;
     let mut lock_path: Option<PathBuf> = None;
     let mut db_bindings: HashMap<String, String> = HashMap::new();
     let mut local_http_bindings: HashMap<String, String> = HashMap::new();
@@ -1332,6 +1333,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     }
                 }
                 "--attest" => attest = true,
+                "--ephemeral-dev-key" => ephemeral_dev_key = true,
                 "--attest-key" => {
                     i += 1;
                     let Some(p) = args.get(i) else {
@@ -1451,9 +1453,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         }
     }
 
+    if attest && !dry_run && attest_key_path.is_none() && !ephemeral_dev_key {
+        eprintln!(
+            "{cmd_name}: `--attest` requires `--attest-key <FILE>` (or pass `--ephemeral-dev-key` for local development)"
+        );
+        return 2;
+    }
+
     let attest_sink = if attest && !dry_run {
         Some(std::sync::Arc::new(std::sync::Mutex::new(
-            Vec::<PathBuf>::new(),
+            crate::runtime::AttestCollector::default(),
         )))
     } else {
         None
@@ -1494,8 +1503,8 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
         run_exec_program_vm(&lowered.exec, &cfg, &vm_cfg)
     };
     if let (Some(sink), RunResult::Ok { exit_code: 0, .. }) = (&attest_sink, &res) {
-        let written: Vec<PathBuf> = sink.lock().map(|g| g.clone()).unwrap_or_default();
-        if !written.is_empty() {
+        let collected = sink.lock().map(|g| g.clone()).unwrap_or_default();
+        if !collected.written.is_empty() {
             let keypair = match load_or_generate_keypair(attest_key_path.as_deref()) {
                 Ok(kp) => kp,
                 Err(e) => {
@@ -1511,7 +1520,8 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 .map(|d| d.join("vendor/vendor.lock"))
                 .as_deref()
                 .and_then(sha256_file_hex);
-            for artifact in written {
+            for entry in collected.written {
+                let artifact = entry.path;
                 let payload = AttestationPayload {
                     schema_version: "dana.attestation.v1".to_string(),
                     artifact_path: artifact.display().to_string(),
@@ -1522,11 +1532,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     policy_sha256: pol_hash.clone(),
                     formal_tier: lowered.formal_tier().to_string(),
                     min_group_size: policy_min_k,
-                    suppressed_rows: 0,
-                    inputs: Vec::new(),
+                    suppressed_rows: collected.suppressed_rows,
+                    inputs: collected.inputs.clone(),
                     created_at_unix: unix_timestamp_now(),
                 };
-                if let Err(e) = attest_artifact_file(&artifact, payload, &keypair) {
+                if let Err(e) = attest_artifact_file_with_privacy(
+                    &artifact,
+                    payload,
+                    &keypair,
+                    entry.is_private,
+                ) {
                     eprintln!(
                         "{cmd_name} --attest: failed to attest `{}`: {e}",
                         artifact.display()
@@ -3677,6 +3692,7 @@ fn load_policy_for(
 fn cmd_verify(args: &[String]) -> i32 {
     let mut artifact: Option<PathBuf> = None;
     let mut pubkey_spec: Option<String> = None;
+    let mut policy_path: Option<PathBuf> = None;
     let mut json_out = false;
     let mut i = 0usize;
 
@@ -3684,6 +3700,8 @@ fn cmd_verify(args: &[String]) -> i32 {
         let arg = args[i].as_str();
         if let Some(v) = arg.strip_prefix("--pubkey=") {
             pubkey_spec = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy_path = Some(PathBuf::from(v));
         } else {
             match arg {
                 "--pubkey" => {
@@ -3694,9 +3712,19 @@ fn cmd_verify(args: &[String]) -> i32 {
                     };
                     pubkey_spec = Some(v.clone());
                 }
+                "--policy" => {
+                    i += 1;
+                    let Some(v) = args.get(i) else {
+                        eprintln!("dana verify: `--policy` requires a `dana.policy` file path");
+                        return 2;
+                    };
+                    policy_path = Some(PathBuf::from(v));
+                }
                 "--json" => json_out = true,
                 "--help" | "-h" => {
-                    println!("usage: dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--json]");
+                    println!(
+                        "usage: dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]"
+                    );
                     return 0;
                 }
                 flag if flag.starts_with('-') => {
@@ -3718,25 +3746,49 @@ fn cmd_verify(args: &[String]) -> i32 {
         return 2;
     };
 
-    let expected_pubkey = match pubkey_spec {
+    let emit_verify_err = |msg: String| -> i32 {
+        if json_out {
+            println!(
+                "{}",
+                to_json_compact(&JsonValue::Object(vec![
+                    ("ok".to_string(), JsonValue::Bool(false)),
+                    ("error".to_string(), JsonValue::Str(msg)),
+                ]))
+            );
+        } else {
+            eprintln!("dana verify: FAILED: {msg}");
+        }
+        1
+    };
+
+    let trusted_keys: Vec<String> = match pubkey_spec {
         Some(raw) => {
             let p = Path::new(&raw);
             if p.is_file() {
                 match fs::read_to_string(p) {
-                    Ok(s) => Some(s.trim().to_string()),
+                    Ok(s) => vec![s.trim().to_string()],
                     Err(e) => {
-                        eprintln!("dana verify: cannot read pubkey `{}`: {e}", p.display());
-                        return 2;
+                        return emit_verify_err(format!(
+                            "cannot read pubkey `{}`: {e}",
+                            p.display()
+                        ));
                     }
                 }
             } else {
-                Some(raw)
+                vec![raw]
             }
         }
-        None => None,
+        None => {
+            let mut sm = SourceMap::new();
+            match load_policy_for(&path, policy_path.as_deref(), &mut sm) {
+                Ok(Some(pol)) => pol.trusted_pubkeys,
+                Ok(None) => Vec::new(),
+                Err(d) => return emit_verify_err(d.message().to_string()),
+            }
+        }
     };
 
-    match verify_artifact(&path, expected_pubkey.as_deref()) {
+    match verify_artifact_trusted(&path, &trusted_keys) {
         Ok(rep) => {
             if json_out {
                 println!(
@@ -3768,20 +3820,7 @@ fn cmd_verify(args: &[String]) -> i32 {
             }
             0
         }
-        Err(msg) => {
-            if json_out {
-                println!(
-                    "{}",
-                    to_json_compact(&JsonValue::Object(vec![
-                        ("ok".to_string(), JsonValue::Bool(false)),
-                        ("error".to_string(), JsonValue::Str(msg)),
-                    ]))
-                );
-            } else {
-                eprintln!("dana verify: FAILED: {msg}");
-            }
-            1
-        }
+        Err(msg) => emit_verify_err(msg),
     }
 }
 

@@ -851,6 +851,28 @@ impl<'a> Checker<'a> {
             }
             "RawReadDB" => {
                 let db = self.extract_cap_ident_arg(args.first(), "RawReadDB", span);
+                let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
+                if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(&db)) {
+                    let db_tags = TagSet::union_list(
+                        locked_db
+                            .tables
+                            .iter()
+                            .flat_map(|t| t.cols.iter().map(|c| &c.tags)),
+                    );
+                    if !db_tags.is_subset(&allows) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::PrivacyError,
+                                format!(
+                                    "`RawReadDB({db})` accesses `schema.lock` database `{db}` whose locked tables carry sensitivity tags {:?}; declare `RawReadDB({db}, allows: {:?})`",
+                                    db_tags.elems(),
+                                    db_tags.elems()
+                                ),
+                            )
+                            .with_span(span),
+                        );
+                    }
+                }
                 Ty::RawReadDB(db)
             }
             "WriteTable" => {
@@ -11434,6 +11456,29 @@ impl<'a> Checker<'a> {
                         .with_span(path_e.span),
                     );
                 }
+                if let Expr {
+                    kind: ExprKind::Text { value, .. },
+                    ..
+                } = path_e
+                    && (value.trim().is_empty()
+                        || value.contains('\0')
+                        || value.contains("://")
+                        || value.starts_with("sqlite:")
+                        || value.starts_with("file:")
+                        || std::path::Path::new(value)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir)))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::CapabilityError,
+                            format!(
+                                "`files.open_sqlite` path `{value}` must be a plain file path without URI schemes or `..` traversal"
+                            ),
+                        )
+                        .with_span(path_e.span),
+                    );
+                }
                 return (
                     ExecExpr::Host {
                         op: ExecHostOp::OpenSqlite,
@@ -12532,6 +12577,7 @@ impl<'a> Checker<'a> {
                     ExecExpr::Tuple(Vec::new())
                 };
 
+                let mut locked_query_tags = TagSet::empty();
                 if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
                     for locked_tbl in &locked_db.tables {
                         if !sql_mentions_locked_table(&sql, &locked_tbl.name) {
@@ -12569,10 +12615,40 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+
+                    let mentioned: Vec<_> = locked_db
+                        .tables
+                        .iter()
+                        .filter(|t| sql_mentions_locked_table(&sql, &t.name))
+                        .collect();
+                    let candidates: Vec<_> = if mentioned.is_empty() {
+                        locked_db.tables.iter().collect()
+                    } else {
+                        mentioned
+                    };
+                    let out_total_tags = cs.decl.schema.total_tags();
+                    for locked_tbl in candidates {
+                        let tbl_tags = TagSet::union_list(locked_tbl.cols.iter().map(|c| &c.tags));
+                        locked_query_tags = locked_query_tags.union(&tbl_tags);
+                        if !tbl_tags.is_subset(&out_total_tags) {
+                            let missing = tbl_tags.diff(&out_total_tags);
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::PrivacyError,
+                                    format!(
+                                        "`RawReadDB.raw_sql` on locked table `{}` in `schema.lock` accesses sensitivity tags {:?}, which are missing from output schema `{schema_name}` (prevents SQL alias laundering)",
+                                        locked_tbl.name,
+                                        missing.elems()
+                                    ),
+                                )
+                                .with_span(span),
+                            );
+                        }
+                    }
                 }
                 let taint = param_tags.union(pc);
                 let mut out_schema = cs.decl.schema;
-                out_schema.row_tags = out_schema.row_tags.union(&taint);
+                out_schema.row_tags = out_schema.row_tags.union(&taint).union(&locked_query_tags);
                 let res_ty = Ty::Result {
                     ok_ty: Box::new(Ty::Table(out_schema.clone())),
                     err_ty: Box::new(Ty::Text),

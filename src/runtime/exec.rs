@@ -76,6 +76,21 @@ use crate::vm::ops::sort_win::{fisher_yates_shuffle, seed_from_bigint};
 const DEFAULT_FUEL: usize = 500_000;
 static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Record of a real filesystem file written during an attested run (`dana run --attest`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttestWrittenFile {
+    pub path: PathBuf,
+    pub is_private: bool,
+}
+
+/// Telemetry collected during an attested run (`dana run --attest`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttestCollector {
+    pub written: Vec<AttestWrittenFile>,
+    pub inputs: Vec<(String, String)>,
+    pub suppressed_rows: usize,
+}
+
 /// Configuration for running an [`ExecProgram`].
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -101,8 +116,8 @@ pub struct RunConfig {
     pub dry_run: bool,
     /// Optional PEM CA certificate file used by `HttpsAllow` (falls back to `DANA_HTTPS_CA_CERT`).
     pub https_ca_cert: Option<std::path::PathBuf>,
-    /// Optional collector receiving real filesystem paths written during execution (used by `dana run --attest`).
-    pub attest_sink: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+    /// Optional collector receiving real filesystem paths, input hashes, and suppression counts during execution (`dana run --attest`).
+    pub attest_sink: Option<Arc<std::sync::Mutex<AttestCollector>>>,
 }
 
 impl Default for RunConfig {
@@ -3161,13 +3176,64 @@ impl<'a> Evaluator<'a> {
                             "file I/O disabled in spec mode: {raw_path}"
                         ));
                     }
-                    let resolved = match &self.ew.work_dir {
-                        Some(base) if !Path::new(raw_path).is_absolute() => base.join(raw_path),
-                        _ => PathBuf::from(raw_path),
+                    if raw_path.trim().is_empty()
+                        || raw_path.contains('\0')
+                        || raw_path.contains("://")
+                        || raw_path.starts_with("sqlite:")
+                        || raw_path.starts_with("file:")
+                        || Path::new(raw_path)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return EvalOut::Stopped(Bug {
+                            kind: BugKind::ExportGateDenied,
+                            message: format!("unsafe open_sqlite path `{raw_path}`"),
+                        });
+                    }
+                    let base_dir = match &self.ew.work_dir {
+                        Some(b) => b.clone(),
+                        None => match std::env::current_dir() {
+                            Ok(cwd) => cwd,
+                            Err(e) => {
+                                return EvalOut::Failed(format!(
+                                    "files.open_sqlite current_dir failed: {e}"
+                                ));
+                            }
+                        },
                     };
-                    let db_key = format!("__sqlite_file_{}", resolved.display());
-                    let uri = format!("sqlite://{}?mode=ro", resolved.display());
-                    self.ew.db_registry.register(db_key.clone(), uri);
+                    let candidate = if Path::new(raw_path).is_absolute() {
+                        PathBuf::from(raw_path)
+                    } else {
+                        base_dir.join(raw_path)
+                    };
+                    let canon_base = match std::fs::canonicalize(&base_dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return EvalOut::Failed(format!(
+                                "files.open_sqlite workspace root `{}`: {e}",
+                                base_dir.display()
+                            ));
+                        }
+                    };
+                    let canon_target = match std::fs::canonicalize(&candidate) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return EvalOut::Failed(format!("files.open_sqlite `{raw_path}`: {e}"));
+                        }
+                    };
+                    if !canon_target.starts_with(&canon_base) {
+                        return EvalOut::Stopped(Bug {
+                            kind: BugKind::ExportGateDenied,
+                            message: format!(
+                                "files.open_sqlite path `{raw_path}` escapes workspace root `{}`",
+                                canon_base.display()
+                            ),
+                        });
+                    }
+                    let db_key = format!("__sqlite_file_{}", canon_target.display());
+                    self.ew
+                        .db_registry
+                        .register_readonly_sqlite_file(db_key.clone(), canon_target);
                     EvalOut::Ok(Val::CapReadDB {
                         handle: CapHandle::Real,
                         db: db_key,
@@ -3656,7 +3722,12 @@ impl<'a> Evaluator<'a> {
                             Some(base) if !Path::new(path).is_absolute() => base.join(path),
                             _ => PathBuf::from(path),
                         };
-                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                        let trusted = self
+                            .prog
+                            .policy
+                            .as_ref()
+                            .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
+                        if let Err(e) = crate::attest::verify_artifact_trusted(&resolved, trusted) {
                             return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
                                 "attestation verification failed: {e}"
                             )))));
@@ -3679,7 +3750,12 @@ impl<'a> Evaluator<'a> {
                             Some(base) if !Path::new(path).is_absolute() => base.join(path),
                             _ => PathBuf::from(path),
                         };
-                        if let Err(e) = crate::attest::verify_artifact(&resolved, None) {
+                        let trusted = self
+                            .prog
+                            .policy
+                            .as_ref()
+                            .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
+                        if let Err(e) = crate::attest::verify_artifact_trusted(&resolved, trusted) {
                             return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
                                 "attestation verification failed: {e}"
                             )))));
@@ -4457,7 +4533,10 @@ impl<'a> Evaluator<'a> {
                         _ => std::path::PathBuf::from(path),
                     };
                     let reader = match open_auto_decoded_file(&resolved) {
-                        Ok(r) => r,
+                        Ok(r) => {
+                            record_thread_input_file(path, &resolved);
+                            r
+                        }
                         Err(e) => {
                             return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
                                 "{path}: {e}"
@@ -4538,7 +4617,10 @@ impl<'a> Evaluator<'a> {
                     _ => std::path::PathBuf::from(path),
                 };
                 let reader = match open_auto_decoded_file(&resolved) {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        record_thread_input_file(path, &resolved);
+                        r
+                    }
                     Err(e) => {
                         return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
                             "{path}: {e}"
@@ -4614,7 +4696,10 @@ impl<'a> Evaluator<'a> {
                     _ => std::path::PathBuf::from(path),
                 };
                 let reader = match open_auto_decoded_file(&resolved) {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        record_thread_input_file(path, &resolved);
+                        r
+                    }
                     Err(e) => {
                         return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
                             "{path}: {e}"
@@ -4985,7 +5070,9 @@ impl<'a> Evaluator<'a> {
                     Some(base) if !Path::new(path).is_absolute() => base.join(path),
                     _ => std::path::PathBuf::from(path),
                 };
-                fs::read(&resolved).map_err(|e| format!("{path}: {e}"))
+                let bytes = fs::read(&resolved).map_err(|e| format!("{path}: {e}"))?;
+                record_thread_input_bytes(path, &bytes);
+                Ok(bytes)
             }
         }
     }
@@ -6520,7 +6607,8 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 match mode {
                     SuppressMode::Drop => {
-                        let kept = tv
+                        let orig_len = tv.rows.len();
+                        let kept: Vec<TableRow> = tv
                             .rows
                             .into_iter()
                             .filter(|r| group_size(r) >= floor)
@@ -6529,6 +6617,7 @@ impl<'a> Evaluator<'a> {
                                 group_meta: None,
                             })
                             .collect();
+                        record_thread_suppressed_rows(orig_len.saturating_sub(kept.len()));
                         EvalOut::Ok(Val::Table(TableVal {
                             cols: out_cols,
                             rows: kept,
@@ -6573,6 +6662,7 @@ impl<'a> Evaluator<'a> {
                         } else {
                             None
                         };
+                        let mut masked_count = 0usize;
                         let out_rows = tv
                             .rows
                             .iter()
@@ -6581,6 +6671,9 @@ impl<'a> Evaluator<'a> {
                                     key_idxs.iter().map(|&i| r.cells[i].clone()).collect();
                                 let should_mask = group_size(r) < floor
                                     || comp_key.as_ref().is_some_and(|ck| val_list_eq(&rk, ck));
+                                if should_mask {
+                                    masked_count += 1;
+                                }
                                 let cells = tv
                                     .cols
                                     .iter()
@@ -6606,6 +6699,7 @@ impl<'a> Evaluator<'a> {
                                 }
                             })
                             .collect();
+                        record_thread_suppressed_rows(masked_count);
                         EvalOut::Ok(Val::Table(TableVal {
                             cols: out_cols,
                             rows: out_rows,
@@ -8745,23 +8839,79 @@ fn write_file_maybe_private(
     };
     let result = write_file_maybe_private_inner(&out_path, work_dir, full_rel, private, writer);
     if result.is_ok() {
-        record_thread_written_path(out_path);
+        record_thread_written_path(out_path, private);
     }
     result
 }
 
 std::thread_local! {
-    static ATTEST_WRITTEN_PATHS: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>> =
+    static ATTEST_WRITTEN_PATHS: std::cell::RefCell<Option<Arc<std::sync::Mutex<AttestCollector>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn record_thread_written_path(path: PathBuf) {
+fn record_thread_written_path(path: PathBuf, is_private: bool) {
     ATTEST_WRITTEN_PATHS.with(|slot| {
         if let Some(ref sink) = *slot.borrow()
             && let Ok(mut guard) = sink.lock()
-            && !guard.contains(&path)
         {
-            guard.push(path);
+            if let Some(existing) = guard.written.iter_mut().find(|w| w.path == path) {
+                existing.is_private |= is_private;
+            } else {
+                guard.written.push(AttestWrittenFile { path, is_private });
+            }
+        }
+    });
+}
+
+fn record_thread_input_file(display_path: &str, disk_path: &Path) {
+    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
+    if !should_hash {
+        return;
+    }
+    let Some(digest) = crate::attest::sha256_file_hex(disk_path) else {
+        return;
+    };
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut guard) = sink.lock()
+        {
+            let entry = (display_path.to_string(), digest);
+            if !guard.inputs.contains(&entry) {
+                guard.inputs.push(entry);
+            }
+        }
+    });
+}
+
+fn record_thread_input_bytes(display_path: &str, bytes: &[u8]) {
+    let should_hash = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some());
+    if !should_hash {
+        return;
+    }
+    let digest = crate::formats::crypto::to_hex_lower(&crate::formats::crypto::sha256(bytes));
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut guard) = sink.lock()
+        {
+            let entry = (display_path.to_string(), digest);
+            if !guard.inputs.contains(&entry) {
+                guard.inputs.push(entry);
+            }
+        }
+    });
+}
+
+/// Record rows suppressed by `suppress_small_groups` or `suppress_small_cells` during an
+/// attested run (`dana run --attest`).
+pub fn record_thread_suppressed_rows(count: usize) {
+    if count == 0 {
+        return;
+    }
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut guard) = sink.lock()
+        {
+            guard.suppressed_rows = guard.suppressed_rows.saturating_add(count);
         }
     });
 }
@@ -8981,6 +9131,7 @@ fn eval_suppress_small_cells_table(
         row_groups.push(gid);
     }
 
+    let orig_len = tv.rows.len();
     let mut kept_rows = Vec::new();
     for (r_idx, mut row) in tv.rows.into_iter().enumerate() {
         let Some(&gid) = row_groups.get(r_idx) else {
@@ -8996,6 +9147,7 @@ fn eval_suppress_small_cells_table(
             kept_rows.push(row);
         }
     }
+    record_thread_suppressed_rows(orig_len.saturating_sub(kept_rows.len()));
 
     EvalOut::Ok(Val::Table(TableVal {
         cols: out_cols,

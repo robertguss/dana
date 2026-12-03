@@ -10,6 +10,7 @@ pub mod sqlite;
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::path::PathBuf;
 
 use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN, DEC_SCALE};
 use crate::core::syntax::{ColSpec, Float64, Ident, ScalarTy, TableTy, TagSet};
@@ -770,6 +771,7 @@ pub trait DbConnection {
 #[derive(Default)]
 pub struct DbRegistry {
     bindings: HashMap<String, String>,
+    readonly_sqlite_files: HashMap<String, PathBuf>,
     connections: HashMap<String, Box<dyn DbConnection>>,
     sqlite_attachments: Vec<(Option<String>, String, String)>,
 }
@@ -797,7 +799,17 @@ impl DbRegistry {
     pub fn register(&mut self, db_name: impl Into<String>, uri: impl Into<String>) {
         let name = db_name.into();
         self.connections.remove(&name);
+        self.readonly_sqlite_files.remove(&name);
         self.bindings.insert(name, uri.into());
+    }
+
+    /// Bind a logical database name to an already-confined read-only SQLite file path without
+    /// URI query re-parsing.
+    pub fn register_readonly_sqlite_file(&mut self, db_name: impl Into<String>, path: PathBuf) {
+        let name = db_name.into();
+        self.connections.remove(&name);
+        self.bindings.remove(&name);
+        self.readonly_sqlite_files.insert(name, path);
     }
 
     /// Register a SQLite `ATTACH DATABASE` mapping (globally when `db_name` is `None`,
@@ -842,8 +854,17 @@ impl DbRegistry {
     /// Returns [`DbError`] if the URI is missing/invalid or the driver fails to connect.
     pub fn open(&mut self, db_name: &str) -> Result<&mut (dyn DbConnection + 'static), DbError> {
         if !self.connections.contains_key(db_name) {
-            let uri = self.resolve_uri(db_name)?;
-            let mut conn = open_connection(&uri)?;
+            let mut conn = if let Some(sqlite_path) = self.readonly_sqlite_files.get(db_name) {
+                let uri = SqliteUri {
+                    path: sqlite_path.to_string_lossy().into_owned(),
+                    read_only: true,
+                    attachments: Vec::new(),
+                };
+                Box::new(SqliteDriver::open(&uri)?)
+            } else {
+                let uri = self.resolve_uri(db_name)?;
+                open_connection(&uri)?
+            };
             if conn.dialect() == SqlDialect::Sqlite {
                 for (filter, schema, path) in &self.sqlite_attachments {
                     if filter.is_none() || filter.as_deref() == Some(db_name) {
