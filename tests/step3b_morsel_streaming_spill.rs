@@ -408,3 +408,73 @@ fn spill_round_trips_nullable_scalar_columns_and_grouped_rows() -> io::Result<()
     assert!(no_spills(&fixture.0)?);
     Ok(())
 }
+
+#[test]
+fn large_csv_diff_and_twin_keep_key_order_and_redaction() -> io::Result<()> {
+    use std::io::BufWriter;
+    let fixture = Fixture::new()?;
+    let fill = "x".repeat(8 * 1024);
+    let mut left = BufWriter::new(File::create(fixture.0.join("large.csv"))?);
+    let mut right = BufWriter::new(File::create(fixture.0.join("changed.csv"))?);
+    writeln!(left, "id,email,zip,note")?;
+    writeln!(right, "id,email,zip,note")?;
+    for i in 1..=4096 {
+        writeln!(left, "{i},source{i}@example.com,{:05},{fill}", i % 197)?;
+    }
+    for i in (1..=4096).rev() {
+        let prefix = if matches!(i, 2 | 10) {
+            "changed"
+        } else {
+            "source"
+        };
+        writeln!(right, "{i},{prefix}{i}@example.com,{:05},{fill}", i % 197)?;
+    }
+    left.flush()?;
+    right.flush()?;
+    let diff = fixture.cli(&["diff", "large.csv", "changed.csv", "--key", "id"])?;
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let report = String::from_utf8_lossy(&diff.stdout);
+    assert!(report.contains("+0 inserted, -0 deleted, ~2 updated"));
+    assert!(!report.contains("@example.com"));
+    assert!(
+        report
+            .find("~ key=2:")
+            .is_some_and(|a| report.find("~ key=10:").is_some_and(|b| a < b))
+    );
+    assert!(!report.contains(&fill));
+
+    let twin = fixture.cli(&["twin", "large.csv", "--out", "synth.csv", "--rows", "32"])?;
+    assert!(
+        twin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&twin.stderr)
+    );
+    let content = fs::read_to_string(fixture.0.join("synth.csv"))?;
+    assert!(!content.contains("@example.com"));
+    let ids = content
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split(',').next())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 32);
+    let zips: std::collections::HashSet<_> = content
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split(',').nth(2))
+        .collect();
+    assert!(
+        zips.len() > 1
+            && zips
+                .iter()
+                .all(|zip| zip.len() == 5 && zip.bytes().all(|b| b.is_ascii_digit()))
+    );
+    let manifest = fs::read_to_string(fixture.0.join("synth.twin-manifest.json"))?;
+    assert!(manifest.contains(r#""zero_real_sensitive_records":true"#));
+    assert!(manifest.contains(r#""profile_sample_rows":"#));
+    assert!(no_spills(&fixture.0)?);
+    Ok(())
+}

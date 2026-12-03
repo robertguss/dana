@@ -544,10 +544,23 @@ impl ExternalSorter {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> io::Result<VmTable> {
+    pub(crate) fn finish(self) -> io::Result<VmTable> {
+        let cols = self.cols.clone();
+        let mut batches = Vec::new();
+        self.finish_into(|batch| {
+            batches.push(batch);
+            Ok(())
+        })?;
+        Ok(VmTable { cols, batches })
+    }
+
+    pub(crate) fn finish_into(
+        mut self,
+        mut emit: impl FnMut(Batch) -> io::Result<()>,
+    ) -> io::Result<()> {
         const MERGE_WIDTH: usize = 8;
         let Some(mut store) = self.store.take() else {
-            return Ok(op_sort_limit(
+            let table = op_sort_limit(
                 VmTable {
                     cols: self.cols,
                     batches: self.pending,
@@ -555,7 +568,8 @@ impl ExternalSorter {
                 &self.keys,
                 self.limit,
                 &self.cfg,
-            ));
+            );
+            return table.batches.into_iter().try_for_each(emit);
         };
         let indices = self
             .keys
@@ -588,7 +602,6 @@ impl ExternalSorter {
             }
             self.runs = merged;
         }
-        let mut batches = Vec::new();
         merge_runs(
             &store,
             &self.runs,
@@ -596,15 +609,8 @@ impl ExternalSorter {
             &indices,
             self.cfg.batch_size,
             self.limit,
-            |batch| {
-                batches.push(batch);
-                Ok(())
-            },
-        )?;
-        Ok(VmTable {
-            cols: self.cols,
-            batches,
-        })
+            &mut emit,
+        )
     }
 }
 

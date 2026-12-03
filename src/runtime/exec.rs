@@ -4561,7 +4561,7 @@ impl<'a> Evaluator<'a> {
         env: &RTEnv,
     ) -> Option<EvalOut> {
         use crate::formats::csv::CsvScanOptions;
-        use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts};
+        use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts};
 
         let cfg = self.vm_cfg?;
         const SUCCESS_STEPS: usize = 15;
@@ -4683,6 +4683,9 @@ impl<'a> Evaluator<'a> {
                 memory_limit: self.ew.memory_limit,
                 output_schema: &schema.decl.schema,
             };
+            if let Some(out) = scan_plain_counts(&resolved, &scan, &count)? {
+                return Ok(out.table);
+            }
             scan_counts(reader, scan, &count, |table, _| Ok(table)).map(|out| out.table)
         };
         match read() {

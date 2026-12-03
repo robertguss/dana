@@ -311,7 +311,9 @@ pub(crate) fn stream_csv_counts(
     use crate::formats::infer::{
         INSTANT_SAMPLE_ROWS, TAG_SCAN_VALUES, default_schema_name_from_path, infer_csv_sample,
     };
-    use crate::vm::morsel::{CountOutput, CountPlan, CountScan, MorselPool, scan_counts};
+    use crate::vm::morsel::{
+        CountOutput, CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts,
+    };
 
     let (path, delimiter) = instant_csv_file(spec, base_dir, opts)?;
     let open = || open_auto_decoded_file(&path).map_err(|e| format!("{}: {e}", path.display()));
@@ -399,11 +401,17 @@ pub(crate) fn stream_csv_counts(
             output_schema: &steps.schema,
         };
         let worker = Arc::clone(&steps);
-        let scan_result = open().and_then(|reader| {
+        let scan_result = (|| {
+            if matches!(leaf, ExecPlan::SourceExpr(_))
+                && let Some(out) = scan_plain_counts(&path, &scan, &count)?
+            {
+                return Ok(out);
+            }
+            let reader = open()?;
             scan_counts(reader, scan, &count, move |table, rows| {
                 worker.apply(table, rows).map_err(|e| format!("{e:?}"))
             })
-        });
+        })();
         match scan_result {
             Ok(CountOutput {
                 table,

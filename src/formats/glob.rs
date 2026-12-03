@@ -882,7 +882,11 @@ pub(crate) fn load_csv_preview(
     };
     for _ in 0..2 {
         let schema = inferred.to_tagged_table_ty();
-        let projection: Vec<_> = schema.cols.iter().map(|col| col.name.clone()).collect();
+        let projection: Vec<_> = if preview_rows == 0 {
+            Vec::new()
+        } else {
+            schema.cols.iter().map(|col| col.name.clone()).collect()
+        };
         let types: Vec<_> = inferred.cols.iter().map(|c| (c.ty, c.nullable)).collect();
         let mut new_types = types.clone();
         let mut count = 0;
@@ -945,4 +949,73 @@ pub(crate) fn load_csv_preview(
         }
     }
     None
+}
+
+pub(crate) fn large_csv_source(spec: &str, base_dir: &Path) -> bool {
+    instant_csv_file(spec, base_dir, &InstantLoadOpts::default())
+        .and_then(|(path, _)| fs::metadata(path).ok())
+        .is_some_and(|meta| meta.is_file() && meta.len() >= 32 * 1024 * 1024)
+}
+
+pub(crate) fn visit_inferred_csv(
+    source: &LoadedSource,
+    threads: Option<usize>,
+    visit: impl FnMut(VmTable) -> Result<(), String>,
+) -> Result<(), String> {
+    let projection = source
+        .table
+        .cols
+        .iter()
+        .map(|col| col.name.clone())
+        .collect::<Vec<_>>();
+    visit_projected_csv(source, &projection, threads, visit)
+}
+
+pub(crate) fn visit_projected_csv(
+    source: &LoadedSource,
+    projection: &[String],
+    threads: Option<usize>,
+    mut visit: impl FnMut(VmTable) -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::formats::csv::{CsvScanOptions, scan_csv_chunks};
+    use crate::vm::morsel::MorselPool;
+
+    let SourceKind::SingleFile(path) = &source.kind else {
+        return Err("expected a CSV file".to_string());
+    };
+    let FileKind::Delimited(delimiter) = file_kind(path, None) else {
+        return Err("expected a CSV file".to_string());
+    };
+    let schema = source.inferred.to_tagged_table_ty();
+    let types = source
+        .inferred
+        .cols
+        .iter()
+        .map(|c| (c.ty, c.nullable))
+        .collect::<Vec<_>>();
+    let pool = MorselPool::new(threads).map_err(|e| e.to_string())?;
+    let reader = open_auto_decoded_file(path).map_err(|e| e.to_string())?;
+    scan_csv_chunks(
+        reader,
+        &schema,
+        projection,
+        CsvScanOptions {
+            delimiter,
+            batch_size: BATCH_SIZE,
+            read: Default::default(),
+            collect_bad: false,
+        },
+        &pool,
+        Some(types.clone()),
+        |table, _, inferred| (table, inferred),
+        |(table, inferred)| {
+            if inferred.as_ref() != Some(&types) {
+                return Err(format!(
+                    "{} changed while it was being read",
+                    path.display()
+                ));
+            }
+            visit(table)
+        },
+    )
 }

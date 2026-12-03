@@ -293,6 +293,54 @@ pub(crate) struct CountOutput {
     pub(crate) stage_rows: Vec<usize>,
 }
 
+pub(crate) fn scan_plain_counts(
+    path: &std::path::Path,
+    scan: &CountScan<'_>,
+    plan: &CountPlan,
+) -> Result<Option<CountOutput>, String> {
+    if crate::formats::compress::strip_compression_ext(&path.to_string_lossy())
+        != path.to_string_lossy()
+    {
+        return Ok(None);
+    }
+    let mut groups =
+        crate::vm::spill::PartitionedCounts::new(scan.output_schema, &plan.keys, scan.memory_limit);
+    let mut total = 0;
+    let used = crate::formats::csv::scan_plain_file(
+        path,
+        scan.options.delimiter,
+        scan.pool,
+        |header| crate::formats::csv::plain_count_worker(scan, &plan.keys, header),
+        |(rows, counts)| {
+            total += rows;
+            for (key, count) in counts {
+                groups
+                    .insert(KeyTuple::new(vec![Val::Text(key)]), count)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        },
+    )?;
+    if !used {
+        return Ok(None);
+    }
+    if plan.keys.is_empty() {
+        groups
+            .insert(KeyTuple::new(Vec::new()), total)
+            .map_err(|e| e.to_string())?;
+    }
+    let table = plan.finish(
+        scan.output_schema,
+        groups.finish().map_err(|e| e.to_string())?,
+        scan.options.batch_size,
+    )?;
+    Ok(Some(CountOutput {
+        table,
+        inferred: scan.inferred.clone(),
+        stage_rows: vec![total],
+    }))
+}
+
 pub(crate) fn scan_counts<R: Read>(
     reader: R,
     scan: CountScan<'_>,

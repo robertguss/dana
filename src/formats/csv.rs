@@ -2031,3 +2031,206 @@ pub fn push_csv_escaped(out: &mut String, field: &str, delimiter: u8) {
         out.push_str(field);
     }
 }
+
+pub(crate) fn scan_plain_file<
+    T: Send + 'static,
+    W: Fn(&str) -> Option<T> + Send + Sync + 'static,
+>(
+    path: &std::path::Path,
+    delimiter: u8,
+    pool: &crate::vm::morsel::MorselPool,
+    make_worker: impl FnOnce(&CsvRecord) -> Option<W>,
+    mut consume: impl FnMut(T) -> Result<(), String>,
+) -> Result<bool, String> {
+    use std::fs::File;
+    use std::io::Seek;
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+
+    const RANGE: u64 = 1024 * 1024;
+    const OVERLAP: u64 = 16 * 1024;
+    if !delimiter.is_ascii() {
+        return Ok(false);
+    }
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let len = meta.len();
+    let mut header_reader = CsvBatchReader::new(BufReader::new(file), delimiter);
+    let Some(header) = header_reader.next_record().map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if header.raw_line.contains('"') || header_reader.pending_pos != header_reader.pending_len {
+        return Ok(false);
+    }
+    let start = header_reader
+        .reader
+        .stream_position()
+        .map_err(|e| e.to_string())?;
+    let Some(worker) = make_worker(&header) else {
+        return Ok(false);
+    };
+    let file = Arc::new(header_reader.reader.into_inner());
+    let worker = Arc::new(worker);
+    let mut tasks = pool.ordered();
+    let mut cursor = start;
+    while cursor < len {
+        let end = (cursor + RANGE).min(len);
+        let tail = (end + OVERLAP).min(len);
+        let file = Arc::clone(&file);
+        let worker = Arc::clone(&worker);
+        let result = tasks
+            .submit(move || {
+                let mut bytes = vec![0; (tail - cursor) as usize];
+                file.read_exact_at(&mut bytes, cursor).ok()?;
+                let left = if cursor == start {
+                    0
+                } else {
+                    bytes.iter().position(|&b| b == b'\n')? + 1
+                };
+                let right = if end == len {
+                    bytes.len()
+                } else {
+                    let offset = (end - cursor) as usize;
+                    offset + bytes[offset..].iter().position(|&b| b == b'\n')? + 1
+                };
+                let bytes = bytes.get(left..right)?;
+                if bytes.contains(&b'"') || bytes.contains(&b'\r') {
+                    return None;
+                }
+                worker(std::str::from_utf8(bytes).ok()?)
+            })
+            .map_err(|e| e.to_string())?;
+        if let Some(result) = result {
+            let Some(value) = result else {
+                return Ok(false);
+            };
+            consume(value)?;
+        }
+        cursor = end;
+    }
+    while let Some(result) = tasks.receive().map_err(|e| e.to_string())? {
+        let Some(value) = result else {
+            return Ok(false);
+        };
+        consume(value)?;
+    }
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    Ok(after.len() == len && after.modified().ok() == meta.modified().ok())
+}
+
+type PlainCounts = (usize, std::collections::HashMap<String, usize>);
+
+pub(crate) fn plain_count_worker(
+    scan: &crate::vm::morsel::CountScan<'_>,
+    keys: &[String],
+    header: &CsvRecord,
+) -> Option<impl Fn(&str) -> Option<PlainCounts> + use<>> {
+    let key_name = match keys {
+        [] => None,
+        [key] => Some(key),
+        _ => return None,
+    };
+    let key = match key_name {
+        None => None,
+        Some(name) => {
+            let ci = scan
+                .schema
+                .cols
+                .iter()
+                .position(|c| &c.name == name && c.ty == ScalarTy::Text)?;
+            Some(ci)
+        }
+    };
+    let layout: Vec<_> = if scan.inferred.is_some() {
+        if header.fields.len() != scan.schema.cols.len() {
+            return None;
+        }
+        (0..header.fields.len()).collect()
+    } else {
+        scan.schema
+            .cols
+            .iter()
+            .map(|c| header.fields.iter().position(|h| h.trim() == c.name))
+            .collect::<Option<_>>()?
+    };
+    let mut columns = layout
+        .into_iter()
+        .enumerate()
+        .map(|(i, idx)| {
+            (
+                idx,
+                scan.schema.cols[i].ty.clone(),
+                scan.inferred.as_ref().map(|v| v[i]),
+                key == Some(i),
+            )
+        })
+        .collect::<Vec<_>>();
+    columns.sort_unstable_by_key(|c| c.0);
+    let contiguous = columns.iter().enumerate().all(|(i, c)| i == c.0);
+    let delimiter = scan.options.delimiter as char;
+    let read = scan.options.read;
+    let preserve_empty = header.fields.len() == 1;
+    let infer = scan.inferred.is_some();
+    Some(move |text: &str| {
+        let mut counts = std::collections::HashMap::<&str, usize>::new();
+        let mut total = 0;
+        'rows: for line in text.lines() {
+            if line.is_empty() && !preserve_empty {
+                continue;
+            }
+            let mut fields = line.split(delimiter);
+            let mut next = 0;
+            let mut group = "";
+            for (idx, ty, inferred, is_key) in &columns {
+                let raw = if contiguous {
+                    fields.next()
+                } else {
+                    fields.nth(idx.checked_sub(next)?)
+                };
+                next = idx + 1;
+                if let Some((inferred, nullable)) = inferred {
+                    let raw = raw.unwrap_or("");
+                    if !(raw.is_empty() && *nullable
+                        || !raw.is_empty() && fast_inferred_cell(raw.as_bytes(), *inferred))
+                    {
+                        let text = raw.trim();
+                        if text.is_empty() {
+                            if !nullable {
+                                return None;
+                            }
+                        } else if fitting_slot(*inferred, text, *idx).is_none() {
+                            return None;
+                        }
+                    }
+                    if *is_key {
+                        group = raw;
+                    }
+                } else {
+                    let Some(raw) = raw else { continue 'rows };
+                    if !fast_csv_cell(raw, ty)
+                        && parse_csv_cell_slot_with_options(raw, *idx, ty, read).is_err()
+                    {
+                        continue 'rows;
+                    }
+                    if *is_key {
+                        group = raw;
+                    }
+                }
+            }
+            total += 1;
+            if key.is_some() {
+                *counts.entry(group).or_insert(0) += 1
+            }
+        }
+        if infer && !contiguous {
+            return None;
+        }
+        Some((
+            total,
+            counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect(),
+        ))
+    })
+}
