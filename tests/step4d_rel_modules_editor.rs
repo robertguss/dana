@@ -242,6 +242,16 @@ end
 }
 
 #[test]
+fn formatting_preserves_escaped_header_characters() {
+    let source = "module Headers\nschema Entry\n  id: Int from \"A\\u{200B}B\"\nend\n";
+    let mut sm = SourceMap::new();
+    let id = sm.add_file("headers.dana".to_owned(), source.to_owned());
+    let formatted = format_module(&parse_module(id, source).unwrap());
+    assert!(formatted.contains(r#"from "A\u{200b}B""#));
+    assert!(parse_module(id, &formatted).is_ok());
+}
+
+#[test]
 fn imported_row_helpers_and_aliased_schemas_share_the_caller_pipeline() {
     let modules = Modules::new();
     modules.put(

@@ -11934,6 +11934,86 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn check_row_math(
+        &mut self,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        cols: &[ColSpec],
+        outer_env: &HashMap<Ident, VarBinding>,
+        allow_dot_self: bool,
+    ) -> Option<(ExecRowExpr, Ty, TagSet)> {
+        let float_op = math_float_op(method);
+        let arity = match &float_op {
+            Some((_, arity)) => *arity,
+            None if matches!(method, "min" | "max") => 2,
+            None => return None,
+        };
+        let mut tags = TagSet::empty();
+        let mut ty = float_op.as_ref().map(|_| Ty::Float);
+        let mut values = Vec::with_capacity(arity);
+        for arg in args {
+            let CallArg::Positional(arg) = arg else { break };
+            let (value, actual, arg_tags) =
+                self.check_row_expr(arg, cols, outer_env, ty.as_ref(), allow_dot_self);
+            let expected = ty.get_or_insert_with(|| actual.clone());
+            self.check_scalar_stdlib_arg_type(&actual, expected, arg.span);
+            tags = tags.union(&arg_tags);
+            values.push(value);
+        }
+        if args.len() != arity || values.len() != arity {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("Math.{method} expects {arity} positional argument(s)"),
+                )
+                .with_span(span),
+            );
+            return Some((ExecRowExpr::Lit(Literal::Unit), Ty::Unit, tags));
+        }
+        if let Some((op, _)) = float_op {
+            return Some((
+                ExecRowExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::Ext(Box::new(op))),
+                    args: values,
+                },
+                Ty::Float,
+                tags,
+            ));
+        }
+        let ty = ty?;
+        if !matches!(ty, Ty::Int | Ty::Decimal | Ty::Float) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("Math.{method} requires numeric arguments"),
+                )
+                .with_span(span),
+            );
+        }
+        // Bind both operands once, including when either contains another extremum.
+        let fn_name = self.fresh("row_math");
+        let lty = LTy::new(ty.clone(), tags.clone());
+        let helper = ExecFun {
+            name: fn_name.clone(),
+            kind: FunKind::Function,
+            is_pure: true,
+            params: vec![("left".into(), lty.clone()), ("right".into(), lty.clone())],
+            pc: TagSet::empty(),
+            ret: lty,
+            body: math_extremum(method, "left", "right"),
+        };
+        self.checked_funs.insert(fn_name.clone(), helper);
+        Some((
+            ExecRowExpr::CallPure {
+                fn_name,
+                args: values,
+            },
+            ty,
+            tags,
+        ))
+    }
+
     #[expect(clippy::too_many_arguments, reason = "threads row checking context")]
     fn check_row_scalar_stdlib_call(
         &mut self,
@@ -12025,6 +12105,45 @@ impl<'a> Checker<'a> {
             return self
                 .check_scalar_stdlib_call(op, None, method, args, span, env, pc, scope, ret_ctx);
         }
+        if ns == "Math"
+            && let Some((op, arity)) = math_float_op(method)
+        {
+            let mut lowered = Vec::with_capacity(arity);
+            let mut tags = pc.clone();
+            for arg in args {
+                let CallArg::Positional(expr) = arg else {
+                    break;
+                };
+                let (value, lty) = self.check_expr(expr, env, Some(&Ty::Float), pc, scope, ret_ctx);
+                if lty.ty != Ty::Float {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`Math.{method}` expects Float arguments"),
+                        )
+                        .with_span(expr.span),
+                    );
+                }
+                tags = tags.union(&lty.tags);
+                lowered.push(value);
+            }
+            if lowered.len() != arity || args.len() != arity {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("`Math.{method}` expects {arity} positional argument(s)"),
+                    )
+                    .with_span(span),
+                );
+            }
+            return (
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::Ext(Box::new(op))),
+                    args: lowered,
+                },
+                LTy::new(Ty::Float, tags),
+            );
+        }
         match (ns, method) {
             ("List", "first" | "last" | "concat" | "map" | "filter" | "fold" | "any?" | "all?") => {
                 let [CallArg::Positional(list), rest @ ..] = args else {
@@ -12050,52 +12169,6 @@ impl<'a> Checker<'a> {
                     )
                 }
             }
-            ("Math", "sqrt" | "pow" | "exp" | "ln" | "log10") => {
-                let (op, arity) = match method {
-                    "sqrt" => (ExtPrimOp::MathSqrt, 1),
-                    "pow" => (ExtPrimOp::MathPow, 2),
-                    "exp" => (ExtPrimOp::MathExp, 1),
-                    "ln" => (ExtPrimOp::MathLn, 1),
-                    "log10" => (ExtPrimOp::MathLog10, 1),
-                    _ => unreachable!(),
-                };
-                let mut lowered = Vec::with_capacity(arity);
-                let mut tags = pc.clone();
-                for arg in args {
-                    let CallArg::Positional(expr) = arg else {
-                        break;
-                    };
-                    let (value, lty) =
-                        self.check_expr(expr, env, Some(&Ty::Float), pc, scope, ret_ctx);
-                    if lty.ty != Ty::Float {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::TypeError,
-                                format!("`Math.{method}` expects Float arguments"),
-                            )
-                            .with_span(expr.span),
-                        );
-                    }
-                    tags = tags.union(&lty.tags);
-                    lowered.push(value);
-                }
-                if lowered.len() != arity || args.len() != arity {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!("`Math.{method}` expects {arity} positional argument(s)"),
-                        )
-                        .with_span(span),
-                    );
-                }
-                (
-                    ExecExpr::Prim {
-                        op: ExecPrimOp::Core(PrimOp::Ext(Box::new(op))),
-                        args: lowered,
-                    },
-                    LTy::new(Ty::Float, tags),
-                )
-            }
             ("Math", "min" | "max") => {
                 let [CallArg::Positional(left), CallArg::Positional(right)] = args else {
                     self.diags.push(
@@ -12120,18 +12193,7 @@ impl<'a> Checker<'a> {
                 let result = left_lty.add_tags(&right_lty.tags.union(pc));
                 let left = self.fresh("math_left");
                 let right = self.fresh("math_right");
-                let choose = ExecExpr::IfE {
-                    cond: Box::new(ExecExpr::Prim {
-                        op: ExecPrimOp::Core(if method == "min" {
-                            PrimOp::Le
-                        } else {
-                            PrimOp::Ge
-                        }),
-                        args: vec![ExecExpr::Var(left.clone()), ExecExpr::Var(right.clone())],
-                    }),
-                    then_br: Box::new(ExecExpr::Var(left.clone())),
-                    else_br: Box::new(ExecExpr::Var(right.clone())),
-                };
+                let choose = math_extremum(method, &left, &right);
                 (
                     ExecExpr::LetE {
                         name: left,
@@ -14378,7 +14440,8 @@ impl<'a> Checker<'a> {
                         LTy::public(Ty::Table(TableTy::default())),
                     );
                 };
-                let lookup_name = from_table.as_deref().unwrap_or(&sname);
+                let declared_name = sname.rsplit('.').next().unwrap_or(&sname);
+                let lookup_name = from_table.as_deref().unwrap_or(declared_name);
                 let mut resolved_table_name = lookup_name.to_string();
                 if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
                     match locked_db.resolve_table(lookup_name) {
@@ -14802,7 +14865,7 @@ impl<'a> Checker<'a> {
                     let table = schema.decl.schema.clone();
                     (
                         ExecHostOp::S3ReadParquet {
-                            schema: schema_name,
+                            schema: schema.decl.name,
                             table: table.clone(),
                         },
                         Ty::Table(table),
@@ -18725,6 +18788,18 @@ impl<'a> Checker<'a> {
                     if let Some(ns) = extract_cap_path(receiver) {
                         let imported = self.scoped_namespace(&ns);
                         let namespace = imported.as_deref().unwrap_or(&ns);
+                        if imported.as_deref() == Some("Math")
+                            && let Some(result) = self.check_row_math(
+                                &member.name,
+                                args,
+                                expr.span,
+                                cols,
+                                outer_env,
+                                allow_dot_self,
+                            )
+                        {
+                            return result;
+                        }
                         if let Some(op) = scalar_stdlib_namespace(namespace, &member.name) {
                             if imported.is_none() {
                                 self.diags.push(
@@ -21847,6 +21922,34 @@ impl Checker<'_> {
 
 fn scalar_stdlib_prim(op: ScalarStdlibOp) -> ExecPrimOp {
     ExecPrimOp::Core(PrimOp::Ext(Box::new(ExtPrimOp::ScalarStdlib(op))))
+}
+
+fn math_extremum(method: &str, left: &str, right: &str) -> ExecExpr {
+    let left = ExecExpr::Var(left.to_owned());
+    let right = ExecExpr::Var(right.to_owned());
+    ExecExpr::IfE {
+        cond: Box::new(ExecExpr::Prim {
+            op: ExecPrimOp::Core(if method == "min" {
+                PrimOp::Le
+            } else {
+                PrimOp::Ge
+            }),
+            args: vec![left.clone(), right.clone()],
+        }),
+        then_br: Box::new(left),
+        else_br: Box::new(right),
+    }
+}
+
+fn math_float_op(method: &str) -> Option<(ExtPrimOp, usize)> {
+    Some(match method {
+        "sqrt" => (ExtPrimOp::MathSqrt, 1),
+        "pow" => (ExtPrimOp::MathPow, 2),
+        "exp" => (ExtPrimOp::MathExp, 1),
+        "ln" => (ExtPrimOp::MathLn, 1),
+        "log10" => (ExtPrimOp::MathLog10, 1),
+        _ => return None,
+    })
 }
 
 fn scalar_stdlib_namespace(namespace: &str, member: &str) -> Option<ScalarStdlibOp> {

@@ -3085,7 +3085,10 @@ impl PushedNode {
                     .filter(|rc| !same_key_names.contains(&rc.name))
                     .collect();
                 let l_len = left.schema.cols.len();
-                let is_left_join = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+                let is_left_join = matches!(
+                    kind,
+                    JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+                );
                 let mut out_nn = HashSet::new();
                 for (i, lc) in left.schema.cols.iter().enumerate() {
                     let matched_non_null_rhs = !is_left_join

@@ -1415,3 +1415,50 @@ end
 
     Ok(())
 }
+
+#[test]
+fn aliased_left_many_join_keeps_unmatched_default() -> TestResult {
+    let tmp = TempDir::new("left-many-default")?;
+    let uri = sqlite_uri(&tmp.path().join("records.db"));
+    let mut conn = open_connection(&uri)?;
+    conn.execute("CREATE TABLE Items (id INTEGER NOT NULL)", &[])?;
+    conn.execute(
+        "CREATE TABLE Scores (id INTEGER NOT NULL, score INTEGER NOT NULL)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO Items VALUES (1)", &[])?;
+    drop(conn);
+    fs::write(
+        tmp.path().join("catalog.dana"),
+        "module Catalog\nexpose Items\nschema Items\n  id: Int\nend\n",
+    )?;
+    fs::write(
+        tmp.path().join("main.dana"),
+        r##"module Main
+use Catalog as Input
+
+schema Scores
+  id: Int
+  score: Int
+end
+
+fn main(db: ReadDB(Db), console: Console) : Int
+  rows = db.table(Input.Items)
+    |> left_join_many(db.table(Scores), on: .id)
+    |> derive(value: .score ?? 5)
+    |> summarize(total: sum(.value))
+  console.print("#{rows.first!.total}")
+  0
+end
+"##,
+    )?;
+    let bind = format!("Db={uri}");
+    for engine in [vec!["run"], vec!["run", "--oracle"]] {
+        let mut args = engine;
+        args.extend(["--db", &bind, "main.dana"]);
+        let (code, out, err) = run_dana_cmd(&args, Some(tmp.path()))?;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.trim(), "5");
+    }
+    Ok(())
+}

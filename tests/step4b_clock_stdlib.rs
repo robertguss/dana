@@ -88,6 +88,13 @@ test "math"
   assert Math.log10(100.0) == 2.0
   assert Math.min(7, 2) == 2
   assert Math.max(1.25, 2.25) == 2.25
+  rows = table
+    | n     |
+    | 9.0e0 |
+  end
+  computed = rows |> derive(root: Math.sqrt(.n), floor: Math.max(.n, 10.0))
+  assert computed.first!.root == 3.0e0
+  assert computed.first!.floor == 10.0e0
 end
 "#,
     );

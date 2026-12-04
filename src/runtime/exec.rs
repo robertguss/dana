@@ -5790,7 +5790,10 @@ impl<'a> Evaluator<'a> {
     ) -> EvalOut {
         let mut reader = ParquetInput { reader, tail_only };
         let schema = if let Some(name) = schema_name {
-            self.prog.find_schema(name)
+            let Some(schema) = self.prog.find_schema(name) else {
+                return EvalOut::Failed(format!("unknown Parquet schema `{name}`"));
+            };
+            Some(schema)
         } else {
             self.prog
                 .schemas
