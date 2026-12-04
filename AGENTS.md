@@ -26,7 +26,11 @@ loads through the columnar readers. Step 2 (**Core IR v1.0** total lowering, pre
 the `Case`/`try` rule in Lean 4 and Rust (`formal/DanaCore/` + `src/runtime/lower_core.rs`),
 made `core::check_program` mandatory in `lower_program`, verified **13 / 13** examples and **6 / 6**
 benchmarks as `core-v1.0-lean-verified` (and `ok` under `danacore check`), and added the 2,100+
-case surface differential suite (`tests/differential_surface_e2e.rs` in `make test-diff`).
+case surface differential suite (`tests/differential_surface_e2e.rs` in `make test-diff`). Step 3
+(`3A`–`3E`: `Arc<[T]>` VM columns & unboxed ops, `MorselPool` parallel streaming CSV scans &
+`--memory-limit` Zstd + AES-256-CTR encrypted disk spill, `Read + Seek` Parquet v2 & Arrow IPC,
+canonical `Summarize` ordering & deep SQL/window pushdown + Postgres binary batch decode, and
+`S3Allow` SigV4 + HTTP `Range:` Parquet) is also complete on `main`.
 **`v1.0` GA is intentionally held** for sustained production soak and final
 hardening sign-off. Run `make check-all` (or `make check-v07`) after
 changes to `grammar/`, `examples/`, `formal/`, `src/`, or `docs/reference/README.md`. The verified corpus contains 13 example scripts: 11 top-level

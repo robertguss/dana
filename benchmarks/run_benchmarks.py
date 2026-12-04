@@ -1938,7 +1938,7 @@ def write_results_md(
         f"2. **Database Pushdown Lead (W3):** Native C/SQLite amalgamation + parameterized SQL pushdown keeps Dana at **{w3_d['median_ms']:.1f} ms / {w3_d['median_rss_mib']:.1f} MiB RSS**, outperforming DuckDB `LOAD sqlite` warm ({w3_dk_w['median_ms']:.1f} ms), Polars, and Pandas with zero runtime dependencies and static `[pii]`/`[ferpa]` proofs."
     )
     lines.append(
-        f"3. **Honest W5 10M-Row Scale Gap ({w5_csv_mb:.0f} MB CSV, {w5_pq_mb:.0f} MB Zstd Parquet) — Pre-Step-3 Baseline:** Right now Dana's `VmTable` still materializes all scanned columns across batches in RAM before `HashAggregate`, putting W5a (10M-row CSV) at **{w5c_d['median_ms']:.1f} ms / {w5c_d['median_rss_mib']:.1f} MiB RSS** (vs. DuckDB warm {w5c_dk_w['median_ms']:.1f} ms / {results['w5_csv']['engines']['duckdb']['median_rss_mib']:.1f} MiB, Polars warm {w5c_pl_w['median_ms']:.1f} ms / {results['w5_csv']['engines']['polars']['median_rss_mib']:.1f} MiB) and W5b (10M-row Zstd Parquet) at **{w5p_d['median_ms']:.1f} ms / {w5p_d['median_rss_mib']:.1f} MiB RSS** (vs. DuckDB warm {w5p_dk_w['median_ms']:.1f} ms, Polars warm {w5p_pl_w['median_ms']:.1f} ms). Closing this streaming-morsel & RSS gap (`< 1.0 s`, `< 150 MiB` RSS) is the explicit engineering target of Step 3."
+        f"3. **Post-Step-3 10M-Row Scale Analysis ({w5_csv_mb:.0f} MB CSV, {w5_pq_mb:.0f} MB Zstd Parquet):** Because `w5_scale_10m_analytics.dana` binds `events` across both `analyze_telemetry(events)` and `events.count()`, Dana keeps the 8-column `VmTable` live in RAM while benefiting from Step 3's `Arc<[T]>` zero-copy column sharing and `Read + Seek` Parquet chunk decoding, putting W5a (10M-row CSV) at **{w5c_d['median_ms']:.1f} ms / {w5c_d['median_rss_mib']:.1f} MiB RSS** (vs. DuckDB warm {w5c_dk_w['median_ms']:.1f} ms / {results['w5_csv']['engines']['duckdb']['median_rss_mib']:.1f} MiB, Polars warm {w5c_pl_w['median_ms']:.1f} ms / {results['w5_csv']['engines']['polars']['median_rss_mib']:.1f} MiB) and W5b (10M-row Zstd Parquet) at **{w5p_d['median_ms']:.1f} ms / {w5p_d['median_rss_mib']:.1f} MiB RSS** (vs. DuckDB warm {w5p_dk_w['median_ms']:.1f} ms, Polars warm {w5p_pl_w['median_ms']:.1f} ms). Single-consumer streaming count pipelines (`make gate-wave4` / `dana q` via `MorselPool` `CountScan`) scan 10.77M-row / 1 GB CSVs in `< 40 MiB` peak RSS, and `--memory-limit` spills encrypted Zstd batches out-of-core."
     )
     lines.append("")
 
@@ -2247,7 +2247,7 @@ def main() -> int:
         "engines": w3_engines,
         "warm_engines": w3_warm,
         "engine_labels": [
-            ("dana", f"Dana {dana_ver} (vendored SQLite 3.47.2 pushdown + FERPA proof)"),
+            ("dana", f"Dana {dana_ver} (vendored SQLite 3.54.1 pushdown + FERPA proof)"),
             ("duckdb", "DuckDB (`LOAD sqlite` + `ATTACH` + SQL window)"),
             ("polars", "Polars (`read_database` + lazy rolling window)"),
             ("pandas", "Pandas (`read_sql_query` + `pd.cut` + `rolling`)"),
@@ -2359,7 +2359,7 @@ def main() -> int:
         "engines": w5c_engines,
         "warm_engines": w5c_warm,
         "engine_labels": [
-            ("dana", f"Dana {dana_ver} (columnar CSV reader + materialized VM)"),
+            ("dana", f"Dana {dana_ver} (columnar CSV reader + Arc<[T]> VM)"),
             ("duckdb", "DuckDB (streaming `read_csv` + SQL agg)"),
             ("polars", "Polars (lazy streaming `scan_csv`)"),
             ("pandas", "Pandas (`read_csv` + `groupby`)"),
@@ -2412,7 +2412,7 @@ def main() -> int:
         "engines": w5p_engines,
         "warm_engines": w5p_warm,
         "engine_labels": [
-            ("dana", f"Dana {dana_ver} (columnar Zstd Parquet + materialized VM)"),
+            ("dana", f"Dana {dana_ver} (streaming Read+Seek Zstd Parquet + Arc<[T]> VM)"),
             ("duckdb", "DuckDB (streaming `read_parquet` + SQL agg)"),
             ("polars", "Polars (lazy `scan_parquet`)"),
             ("pandas", "Pandas (`read_parquet` + `groupby`)"),

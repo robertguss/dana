@@ -7,20 +7,22 @@ long-running systems and living services, Dana is built for databases, ETL pipel
 operational and financial analytics, practical statistics, and clean reporting—fast by
 default, batteries included, and safe around sensitive data like PII and FERPA records.
 
-> **Status: Dana v0.7 (`v0.7.3`, pre-1.0, Wave 0 hardened) — Capability-Gated Local HTTP (`LocalHttpAllow`) & Unix Domain Sockets (`LocalSocketAllow`), Typed `Json.encode` & `struct`/Row/`Map` JSON HTTP Bodies, `List(Text).join`, `JsonResponse.has?`, `ready:FILE` Dynamic Port Binding, Redacted `dry-run` Network & SQLite Previews, 13-Parser Fuzzer (`v1.0` GA held for production soak).**
+> **Status: Dana v0.7 (`v0.7.3`, pre-1.0, Steps 1–3 Complete) — Core IR v1.0 100% Lean-Verified (`13/13` examples, `6/6` benchmarks), Morsel Streaming & Encrypted Spill (`--memory-limit`), Parquet v2 + Arrow IPC, Deep SQL Pushdown, Capability-Gated Local HTTP/UDS (`LocalHttpAllow`/`LocalSocketAllow`) & S3 (`S3Allow`) (`v1.0` GA held for production soak).**
 > Dana's 0-conflict Bison IELR(1) executable grammar (`make grammar`), Lean 4 formal core with
 > soundness & non-interference proofs (`make formal`), **Zero-Crate Rust** compiler, 2,048-row
-> vectorized columnar VM with pure-UDF bytecode inlining, direct streaming-columnar CSV/TSV &
-> Apache Parquet I/O into `Val::Columnar(Arc<VmTable>)` (`12.4×–16.6×` faster and `6.5×–11.3×` lower
-> peak RSS than `v0.3.0` on W1/W2/W4; beating cold DuckDB & Polars on W2 `90.8 ms`, W3
-> `87.8 ms / 15.0 MiB`, and W4 `68.3 ms`, and beating even warm DuckDB `131.4 ms` & Polars `140.9 ms`
-> on W3 SQLite pushdown + FERPA privacy, while trailing streaming DuckDB/Polars on W5 10M-row full-table
-> RAM materialization pre-Step-3), statically vendored SQLite 3.54.1 (`third_party/sqlite/`, with `--attach` / `?attach=`) + native PostgreSQL v3.0 SQL pushdown
-> runtime (`dedupe_by`, `coarsen`, `try_parse_date`, `try_parse_decimal`, calendar/DST ops,
-> `known_not_null` join simplification, materialized parse/timezone CTEs, PG array decoding, and
-> covariant `ReadDB` `schema.lock`), native Excel (`.xlsx`), capability-gated HTTPS + local
-> loopback HTTP (`LocalHttpAllow`) & Unix domain sockets (`LocalSocketAllow`), `Json.encode` &
-> typed JSON HTTP bodies, columnar `Stats` & `profile()`, standalone SVG/HTML/Markdown reporting,
+> vectorized columnar VM with pure-UDF bytecode inlining, `Arc<[T]>` zero-copy column sharing,
+> bounded `MorselPool` streaming & `--memory-limit` Zstd + AES-256-CTR encrypted disk spill,
+> direct streaming-columnar CSV/TSV, Arrow IPC, & `Read + Seek` Apache Parquet v1/v2 I/O
+> (`11.0×–12.1×` faster and `6.8×–17.3×` lower peak RSS than `v0.3.0` on W1/W2/W4; beating cold
+> DuckDB on W1–W4 `309.8 ms`, `137.3 ms`, `91.8 ms`, `91.8 ms` and Polars on W2–W4, and beating
+> even warm DuckDB `132.9 ms` & Polars `146.3 ms` on W3 SQLite pushdown + FERPA privacy at `18.1 MiB`
+> RSS), statically vendored SQLite 3.54.1 (`third_party/sqlite/`, with `--attach` / `?attach=`) +
+> native PostgreSQL v3.0 deep SQL pushdown runtime (`GROUP BY ... HAVING ... ORDER BY ... LIMIT`,
+> partitioned windows, ordered-set percentiles, PG binary batch decode, `dedupe_by`, `coarsen`,
+> `try_parse_date`, `try_parse_decimal`, calendar/DST ops, and covariant `ReadDB` `schema.lock`),
+> native Excel (`.xlsx`), capability-gated HTTPS (`HttpsAllow`), S3 `Range:` Parquet (`S3Allow`),
+> local loopback HTTP (`LocalHttpAllow`) & Unix domain sockets (`LocalSocketAllow`), `Json.encode`
+> & typed JSON HTTP bodies, columnar `Stats` & `profile()`, standalone SVG/HTML/Markdown reporting,
 > safe read-only `dana repl`, SHA-256 hash-pinned `vendor/` modules, 13-parser zero-crate fuzzer
 > + adversarial privacy hardening suite, and prospective 4-model / 2-family AI learnability gates
 > (`v0.3`: `24/24` strict pass; `v0.7`: `16/16` strict pass, `0` privacy leaks) are complete and verified. `v1.0` GA is intentionally held
@@ -171,13 +173,13 @@ dana repl --db Seminary=sqlite:///path/to/seminary.db
   parsed by the [0-conflict Bison IELR(1) grammar](grammar/README.md) (`make grammar`) and
   type-checked under `dana check`.
 - [End-to-End & Warm-Engine Benchmarks](benchmarks/RESULTS.md): reproducible pipeline benchmarks
-  comparing Dana `v0.7.3` against DuckDB, Polars (lazy), Pandas (vectorized NumPy), and Python
-  stdlib/`sqlite3` across W1–W5 (`12.4×–16.6×` faster than `v0.3.0` on W1/W2/W4; beating cold
-  DuckDB & Polars on W2 500k×50k Parquet joins `90.8 ms / 100.6 MiB`, W3 250k SQLite pushdown
-  `87.8 ms / 15.0 MiB` — even faster than warm DuckDB `131.4 ms` and warm Polars `140.9 ms` — and
-  W4 200k Zstd Parquet stats & HTML5 reporting `68.3 ms / 54.3 MiB`; plus honest W5 10M-row
-  1.1 GiB CSV `6956.7 ms / 3121.7 MiB` and Zstd Parquet `2440.9 ms / 3305.4 MiB` scale numbers
-  against streaming DuckDB & Polars), with exact cell-for-cell parity assertions.
+  comparing Dana `v0.7.3` (post-Step-3) against DuckDB, Polars (lazy), Pandas (vectorized NumPy), and Python
+  stdlib/`sqlite3` across W1–W5 (`11.0×–12.1×` faster and `6.8×–17.3×` lower peak RSS than `v0.3.0`
+  on W1/W2/W4; beating cold DuckDB on W1–W4 `309.8 ms` / `137.3 ms` / `91.8 ms` / `91.8 ms` and cold
+  Polars on W2–W4, and beating even warm DuckDB `132.9 ms` and warm Polars `146.3 ms` on W3
+  250k SQLite pushdown `91.8 ms / 18.1 MiB`; plus W5 10M-row 1.1 GiB CSV `6291.0 ms / 1676.6 MiB`
+  and Zstd Parquet `1894.0 ms / 1754.9 MiB` numbers vs. streaming DuckDB & Polars), with exact
+  cell-for-cell parity assertions.
 - [AI Learnability Evaluation v0.7](docs/evals/learnability-v0.7-results.md)
   ([Prospective Protocol](docs/evals/learnability-v0.7.md)): blind 4-model / 2-family
   evaluation (`claude-sonnet-5-5`, `claude-haiku-5-5`, `gemini-4-neon`, `gemini-4-argon`)

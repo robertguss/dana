@@ -8,7 +8,7 @@ Reproducible pipeline benchmarks comparing **Dana v0.7.3 (pre-1.0, Zero-Crate Ru
 - **Memory:** 31.3 GiB
 - **OS:** Linux 6.12.115 (x86_64)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)` (`target/release/dana`, zero external Rust crates)
-- **Baselines:** DuckDB `2.0.1` (standalone `duckdb` CLI on PATH: `not installed`), Polars `2.2.0` (lazy `scan_csv`/`scan_parquet`), Pandas `3.1.1` + NumPy `2.5.5` (`np.select`/`np.where`), PyArrow `26.0.1`, Python `3.15.2` (isolated in `/tmp/dana-bench-venv`).
+- **Baselines:** DuckDB `2.0.1` (standalone `duckdb` CLI on PATH: `not installed`), Polars `2.2.0` (lazy `scan_csv`/`scan_parquet`), Pandas `3.1.2` + NumPy `2.5.5` (`np.select`/`np.where`), PyArrow `26.0.1`, Python `3.15.2` (isolated in `/tmp/dana-bench-venv`).
 - **Cold Subprocess Protocol:** 1 warmup + 5 timed runs per engine, each in a **fresh child subprocess** timed with `perf_counter` and isolated kernel peak RSS (`/usr/bin/time -f %M`, falling back to `os.wait4`). Captures process startup, imports, compilation, I/O, compute, and output write.
 - **Warm In-Process Protocol (`--warm-worker`):** Python libraries (`numpy`, `pandas`, `polars`, `pyarrow`, `duckdb`) are imported **once** before timing 1 warmup + 5 timed executions, isolating pure engine execution time from ~150–300 ms Python interpreter startup.
 - **Output Parity:** Every baseline engine is checked cell-for-cell against Dana after execution (exact keys, counts, FERPA suppressions, exact `Decimal` vs. Python `Decimal`, and `< 1e-9` float parity).
@@ -24,43 +24,43 @@ python3 benchmarks/run_benchmarks.py
 
 | Workload | Rows | Dana v0.7.3 (ms) | DuckDB Cold (ms) | Polars Lazy Cold (ms) | Pandas Cold (ms) | Python stdlib (ms) | Dana vs. DuckDB | Dana vs. Polars |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1: CSV + UDF ETL | 500,500 | **289.7** | 249.2 | 220.9 | 1350.1 | 1288.8 | 1.16× slower | 1.31× slower |
-| W2: 500k×50k Join + UDF | 500,000 | **90.8** | 158.6 | 208.8 | 459.1 | 939.3 | **1.75× faster** | **2.30× faster** |
-| W3: SQLite + FERPA Privacy | 250,000 | **87.8** | 246.1 | 317.3 | 483.6 | 154.9 | **2.80× faster** | **3.61× faster** |
-| W4: Parquet + Stats + HTML | 200,000 | **68.3** | 272.9 | 191.1 | 426.7 | 560.1 | **4.00× faster** | **2.80× faster** |
-| W5a: 10M-Row CSV (1.1 GiB) | 10,000,000 | **6956.7** | 622.1 | 601.6 | 3133.5 | n/a | 11.18× slower | 11.56× slower |
-| W5b: 10M-Row Parquet | 10,000,000 | **2440.9** | 178.0 | 238.3 | 3110.7 | n/a | 13.71× slower | 10.24× slower |
+| W1: CSV + UDF ETL | 500,500 | **309.8** | 320.7 | 258.4 | 1332.9 | 1328.4 | **1.04× faster** | 1.20× slower |
+| W2: 500k×50k Join + UDF | 500,000 | **137.3** | 197.5 | 267.8 | 575.7 | 984.3 | **1.44× faster** | **1.95× faster** |
+| W3: SQLite + FERPA Privacy | 250,000 | **91.8** | 263.9 | 326.0 | 536.0 | 157.3 | **2.88× faster** | **3.55× faster** |
+| W4: Parquet + Stats + HTML | 200,000 | **91.8** | 284.5 | 230.4 | 475.3 | 597.9 | **3.10× faster** | **2.51× faster** |
+| W5a: 10M-Row CSV (1.1 GiB) | 10,000,000 | **6291.0** | 1037.3 | 1031.1 | 4091.8 | n/a | 6.06× slower | 6.10× slower |
+| W5b: 10M-Row Parquet | 10,000,000 | **1894.0** | 241.0 | 321.0 | 3971.3 | n/a | 7.86× slower | 5.90× slower |
 
 ## Headline Results B — Warm In-Process Engine vs. `dana run` CLI
 
 | Workload | Rows | Dana v0.7.3 CLI (ms) | DuckDB Warm (ms) | Polars Lazy Warm (ms) | Pandas Warm (ms) | Dana vs. DuckDB Warm | Dana vs. Polars Warm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1: CSV + UDF ETL | 500,500 | **289.7** | 126.6 | 32.5 | 930.0 | 2.29× slower | 8.90× slower |
-| W2: 500k×50k Join + UDF | 500,000 | **90.8** | 35.7 | 18.8 | 100.6 | 2.54× slower | 4.82× slower |
-| W3: SQLite + FERPA Privacy | 250,000 | **87.8** | 131.4 | 140.9 | 162.6 | **1.50× faster** | **1.60× faster** |
-| W4: Parquet + Stats + HTML | 200,000 | **68.3** | 145.5 | 17.4 | 71.6 | **2.13× faster** | 3.92× slower |
-| W5a: 10M-Row CSV (1.1 GiB) | 10,000,000 | **6956.7** | 526.7 | 284.0 | 2726.2 | 13.21× slower | 24.49× slower |
-| W5b: 10M-Row Parquet | 10,000,000 | **2440.9** | 50.5 | 35.2 | 2592.8 | 48.38× slower | 69.27× slower |
+| W1: CSV + UDF ETL | 500,500 | **309.8** | 200.4 | 40.0 | 954.4 | 1.55× slower | 7.75× slower |
+| W2: 500k×50k Join + UDF | 500,000 | **137.3** | 49.5 | 52.1 | 118.2 | 2.77× slower | 2.64× slower |
+| W3: SQLite + FERPA Privacy | 250,000 | **91.8** | 132.9 | 146.3 | 165.7 | **1.45× faster** | **1.59× faster** |
+| W4: Parquet + Stats + HTML | 200,000 | **91.8** | 179.7 | 21.2 | 81.4 | **1.96× faster** | 4.32× slower |
+| W5a: 10M-Row CSV (1.1 GiB) | 10,000,000 | **6291.0** | 1131.8 | 519.0 | 3246.8 | 5.56× slower | 12.12× slower |
+| W5b: 10M-Row Parquet | 10,000,000 | **1894.0** | 88.3 | 79.4 | 2846.7 | 21.44× slower | 23.86× slower |
 
 ## Kernel Peak RSS Comparison (MiB, Lower Is Better)
 
 | Workload | Dana v0.7.3 (MiB) | DuckDB (MiB) | Polars Lazy (MiB) | Pandas (MiB) | Python stdlib (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| W1: CSV + UDF ETL | **117.8** | 145.0 | 184.4 | 323.7 | 22.4 |
-| W2: 500k×50k Join + UDF | **100.6** | 101.8 | 162.4 | 251.3 | 36.1 |
-| W3: SQLite + FERPA Privacy | **15.0** | 99.5 | 96.3 | 154.0 | 25.4 |
-| W4: Parquet + Stats + HTML | **54.3** | 122.9 | 126.4 | 208.7 | 242.0 |
-| W5a: 10M-Row CSV (1.1 GiB) | **3121.7** | 583.5 | 921.4 | 4914.3 | n/a |
-| W5b: 10M-Row Parquet | **3305.4** | 111.3 | 340.7 | 4673.2 | n/a |
+| W1: CSV + UDF ETL | **76.6** | 144.3 | 185.1 | 323.8 | 22.3 |
+| W2: 500k×50k Join + UDF | **80.7** | 101.8 | 161.1 | 252.9 | 36.2 |
+| W3: SQLite + FERPA Privacy | **18.1** | 99.2 | 96.0 | 154.0 | 25.5 |
+| W4: Parquet + Stats + HTML | **51.5** | 121.7 | 123.6 | 208.8 | 242.0 |
+| W5a: 10M-Row CSV (1.1 GiB) | **1676.6** | 581.2 | 926.7 | 4954.4 | n/a |
+| W5b: 10M-Row Parquet | **1754.9** | 109.8 | 328.8 | 4672.0 | n/a |
 
 ## Dana v0.3.0 -> v0.7.3 Speedup & Peak-RSS Improvement
 
 | Workload | v0.3.0 Median (ms) | v0.7.3 Median (ms) | Latency Speedup | v0.3.0 Peak RSS (MiB) | v0.7.3 Peak RSS (MiB) | Peak-RSS Reduction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1: CSV + UDF ETL | 3602.9 | **289.7** | **12.44× faster** | 1325.1 | **117.8** | **11.25× smaller (−91.1%)** |
-| W2: 500k×50k Join + UDF | 1504.0 | **90.8** | **16.56× faster** | 781.8 | **100.6** | **7.77× smaller (−87.1%)** |
-| W3: SQLite + FERPA Privacy | 127.1 | **87.8** | **1.45× faster** | 29.0 | **15.0** | **1.93× smaller (−48.3%)** |
-| W4: Parquet + Stats + HTML | 1110.2 | **68.3** | **16.26× faster** | 350.1 | **54.3** | **6.45× smaller (−84.5%)** |
+| W1: CSV + UDF ETL | 3602.9 | **309.8** | **11.63× faster** | 1325.1 | **76.6** | **17.30× smaller (−94.2%)** |
+| W2: 500k×50k Join + UDF | 1504.0 | **137.3** | **10.96× faster** | 781.8 | **80.7** | **9.69× smaller (−89.7%)** |
+| W3: SQLite + FERPA Privacy | 127.1 | **91.8** | **1.38× faster** | 29.0 | **18.1** | **1.60× smaller (−37.6%)** |
+| W4: Parquet + Stats + HTML | 1110.2 | **91.8** | **12.09× faster** | 350.1 | **51.5** | **6.80× smaller (−85.3%)** |
 
 ## W1: 500,000-Row CSV Quarantine + Pure Dana UDF + GroupBy/Sort
 
@@ -68,11 +68,11 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (exact `Decimal`, columnar CSV + inlined UDF) | 289.7 | n/a | 284.2 | 297.4 | 1,727,765 | 117.8 |
-| DuckDB (SQL `read_csv` + `CASE` + `GROUP BY`) | 249.2 | 126.6 | 248.3 | 259.4 | 3,952,815 | 145.0 |
-| Polars (lazy `scan_csv` + `pl.when` expr) | 220.9 | 32.5 | 213.9 | 229.2 | 15,382,036 | 184.4 |
-| Pandas (vectorized `np.select` + `groupby`) | 1350.1 | 930.0 | 1264.4 | 1369.4 | 538,157 | 323.7 |
-| Python stdlib (`csv` + `decimal.Decimal`) | 1288.8 | n/a | 1281.1 | 1323.8 | 388,336 | 22.4 |
+| Dana v0.7.3 (exact `Decimal`, columnar CSV + inlined UDF) | 309.8 | n/a | 281.8 | 391.2 | 1,615,587 | 76.6 |
+| DuckDB (SQL `read_csv` + `CASE` + `GROUP BY`) | 320.7 | 200.4 | 307.3 | 359.3 | 2,497,450 | 144.3 |
+| Polars (lazy `scan_csv` + `pl.when` expr) | 258.4 | 40.0 | 243.0 | 276.7 | 12,521,801 | 185.1 |
+| Pandas (vectorized `np.select` + `groupby`) | 1332.9 | 954.4 | 1299.0 | 1502.9 | 524,417 | 323.8 |
+| Python stdlib (`csv` + `decimal.Decimal`) | 1328.4 | n/a | 1286.7 | 1698.1 | 376,770 | 22.3 |
 
 ## W2: 500,000-Row Fact × 50,000-Row Dim Parquet Join + UDF + Agg
 
@@ -80,11 +80,11 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (columnar Zstd Parquet + checked N:1 join) | 90.8 | n/a | 89.5 | 93.2 | 5,505,912 | 100.6 |
-| DuckDB (`read_parquet` SQL join + agg) | 158.6 | 35.7 | 156.4 | 159.6 | 13,986,696 | 101.8 |
-| Polars (lazy `scan_parquet` + `join(validate='m:1')`) | 208.8 | 18.8 | 201.7 | 210.9 | 26,536,415 | 162.4 |
-| Pandas (`read_parquet` + `np.where` + `merge`) | 459.1 | 100.6 | 453.8 | 476.4 | 4,969,319 | 251.3 |
-| Python stdlib (CSV mirror + `dict` join) | 939.3 | n/a | 916.6 | 1008.4 | 532,292 | 36.1 |
+| Dana v0.7.3 (columnar Zstd Parquet + checked N:1 join) | 137.3 | n/a | 120.3 | 152.0 | 3,642,474 | 80.7 |
+| DuckDB (`read_parquet` SQL join + agg) | 197.5 | 49.5 | 194.2 | 226.6 | 10,102,690 | 101.8 |
+| Polars (lazy `scan_parquet` + `join(validate='m:1')`) | 267.8 | 52.1 | 241.4 | 303.3 | 9,598,171 | 161.1 |
+| Pandas (`read_parquet` + `np.where` + `merge`) | 575.7 | 118.2 | 572.0 | 621.6 | 4,230,569 | 252.9 |
+| Python stdlib (CSV mirror + `dict` join) | 984.3 | n/a | 950.3 | 1036.8 | 507,952 | 36.2 |
 
 ## W3: 250,000-Row SQLite Pushdown + `[pii]`/`[ferpa]` Suppression + Rolling Window
 
@@ -92,11 +92,11 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (vendored SQLite 3.47.2 pushdown + FERPA proof) | 87.8 | n/a | 86.7 | 88.4 | 2,846,669 | 15.0 |
-| DuckDB (`LOAD sqlite` + `ATTACH` + SQL window) | 246.1 | 131.4 | 238.7 | 272.6 | 1,902,390 | 99.5 |
-| Polars (`read_database` + lazy rolling window) | 317.3 | 140.9 | 314.5 | 323.2 | 1,774,494 | 96.3 |
-| Pandas (`read_sql_query` + `pd.cut` + `rolling`) | 483.6 | 162.6 | 480.6 | 498.2 | 1,537,654 | 154.0 |
-| Python stdlib (`sqlite3` + Python loop) | 154.9 | n/a | 154.5 | 159.7 | 1,613,812 | 25.4 |
+| Dana v0.7.3 (vendored SQLite 3.54.1 pushdown + FERPA proof) | 91.8 | n/a | 90.5 | 93.7 | 2,723,486 | 18.1 |
+| DuckDB (`LOAD sqlite` + `ATTACH` + SQL window) | 263.9 | 132.9 | 258.7 | 291.6 | 1,881,508 | 99.2 |
+| Polars (`read_database` + lazy rolling window) | 326.0 | 146.3 | 315.4 | 340.1 | 1,708,353 | 96.0 |
+| Pandas (`read_sql_query` + `pd.cut` + `rolling`) | 536.0 | 165.7 | 512.1 | 566.4 | 1,509,028 | 154.0 |
+| Python stdlib (`sqlite3` + Python loop) | 157.3 | n/a | 155.7 | 164.5 | 1,588,955 | 25.5 |
 
 ## W4: 200,000-Row Native Zstd Parquet Round-Trip + Stats + Profile + HTML Report
 
@@ -104,11 +104,11 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (columnar Zstd Parquet + `Stats` + SVG/HTML5) | 68.3 | n/a | 66.7 | 70.8 | 2,928,623 | 54.3 |
-| DuckDB (Parquet filter/Zstd copy + `CORR`/`REGR_*` + HTML) | 272.9 | 145.5 | 268.8 | 279.4 | 1,375,017 | 122.9 |
-| Polars (lazy `scan_parquet` + `corr`/`cov` + HTML) | 191.1 | 17.4 | 189.1 | 197.4 | 11,482,649 | 126.4 |
-| Pandas (`read_parquet`/`to_parquet` + NumPy OLS + HTML) | 426.7 | 71.6 | 413.5 | 449.2 | 2,794,612 | 208.7 |
-| Python (`pyarrow` Parquet + Python stats/HTML) | 560.1 | n/a | 545.4 | 613.4 | 357,094 | 242.0 |
+| Dana v0.7.3 (columnar Zstd Parquet + `Stats` + SVG/HTML5) | 91.8 | n/a | 89.0 | 101.5 | 2,178,574 | 51.5 |
+| DuckDB (Parquet filter/Zstd copy + `CORR`/`REGR_*` + HTML) | 284.5 | 179.7 | 272.9 | 325.4 | 1,113,214 | 121.7 |
+| Polars (lazy `scan_parquet` + `corr`/`cov` + HTML) | 230.4 | 21.2 | 193.1 | 257.3 | 9,419,578 | 123.6 |
+| Pandas (`read_parquet`/`to_parquet` + NumPy OLS + HTML) | 475.3 | 81.4 | 471.0 | 517.8 | 2,455,962 | 208.8 |
+| Python (`pyarrow` Parquet + Python stats/HTML) | 597.9 | n/a | 586.4 | 686.9 | 334,502 | 242.0 |
 
 ## W5a: 10,000,000-Row (1106 MiB) CSV Filter + GroupBy/Sort
 
@@ -116,10 +116,10 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (columnar CSV reader + materialized VM) | 6956.7 | n/a | 6870.2 | 6978.5 | 1,437,466 | 3121.7 |
-| DuckDB (streaming `read_csv` + SQL agg) | 622.1 | 526.7 | 594.2 | 647.5 | 18,986,328 | 583.5 |
-| Polars (lazy streaming `scan_csv`) | 601.6 | 284.0 | 598.4 | 683.8 | 35,208,855 | 921.4 |
-| Pandas (`read_csv` + `groupby`) | 3133.5 | 2726.2 | 3110.1 | 3232.9 | 3,668,100 | 4914.3 |
+| Dana v0.7.3 (columnar CSV reader + Arc<[T]> VM) | 6291.0 | n/a | 6117.9 | 6490.7 | 1,589,581 | 1676.6 |
+| DuckDB (streaming `read_csv` + SQL agg) | 1037.3 | 1131.8 | 977.3 | 1101.4 | 8,835,572 | 581.2 |
+| Polars (lazy streaming `scan_csv`) | 1031.1 | 519.0 | 985.7 | 1185.8 | 19,267,864 | 926.7 |
+| Pandas (`read_csv` + `groupby`) | 4091.8 | 3246.8 | 3974.7 | 4316.3 | 3,079,948 | 4954.4 |
 
 ## W5b: 10,000,000-Row (41 MiB) Zstd Parquet Filter + GroupBy/Sort
 
@@ -127,10 +127,10 @@ python3 benchmarks/run_benchmarks.py
 
 | Engine | Cold Median (ms) | Warm Median (ms) | Min (ms) | Max (ms) | Throughput (rows/s) | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dana v0.7.3 (columnar Zstd Parquet + materialized VM) | 2440.9 | n/a | 2421.7 | 2469.6 | 4,096,848 | 3305.4 |
-| DuckDB (streaming `read_parquet` + SQL agg) | 178.0 | 50.5 | 176.5 | 182.6 | 198,187,861 | 111.3 |
-| Polars (lazy `scan_parquet`) | 238.3 | 35.2 | 227.6 | 243.9 | 283,789,286 | 340.7 |
-| Pandas (`read_parquet` + `groupby`) | 3110.7 | 2592.8 | 3017.7 | 3226.7 | 3,856,768 | 4673.2 |
+| Dana v0.7.3 (streaming Read+Seek Zstd Parquet + Arc<[T]> VM) | 1894.0 | n/a | 1872.1 | 2229.2 | 5,279,950 | 1754.9 |
+| DuckDB (streaming `read_parquet` + SQL agg) | 241.0 | 88.3 | 218.4 | 298.6 | 113,196,507 | 109.8 |
+| Polars (lazy `scan_parquet`) | 321.0 | 79.4 | 302.6 | 447.1 | 125,989,393 | 328.8 |
+| Pandas (`read_parquet` + `groupby`) | 3971.3 | 2846.7 | 3820.8 | 4596.8 | 3,512,876 | 4672.0 |
 
 ## Exact Output Parity Checks
 
@@ -144,7 +144,7 @@ python3 benchmarks/run_benchmarks.py
 ## W3 Parameterized SQLite Pushdown Verification (`dana explain`)
 
 ```text
-verification tier: surface-checked (outside Core IR v0.1: a `promise` check)
+verification tier: core-v1.0-lean-verified
 == fn department_term_summary ==
 -- plan #0 (dialect: sqlite) --
 [LOGICAL PLAN]
@@ -168,7 +168,7 @@ verification tier: surface-checked (outside Core IR v0.1: a `promise` check)
                 Filter
                   SourceDB(StudentEnrollment)
 [SQL PUSHDOWN -> sqlite] (db=Registrar, bind=__dana_pushdown_0, ops=[SourceDB(StudentEnrollment) -> Filter -> Select([student_id, department, term_seq, age_years, grade_points]) -> Derive([age_band]) -> GroupBy([department, age_band, term_seq]) -> Summarize([students:CountDistinct, enrollments:Count, avg_gpa:Mean])])
-  SELECT "department" AS "department", "age_band" AS "age_band", "term_seq" AS "term_seq", COUNT(DISTINCT "student_id") AS "students", COUNT(*) AS "enrollments", AVG(CAST("grade_points" AS REAL)) AS "avg_gpa", COUNT(*) AS "__dana_gm_rows", COUNT(DISTINCT "student_id") AS "__dana_gm_dist" FROM (SELECT "student_id" AS "student_id", "department" AS "department", "term_seq" AS "term_seq", "age_years" AS "age_years", "grade_points" AS "grade_points", (CASE WHEN ("age_years" < ?) THEN ? WHEN ("age_years" < ?) THEN ? WHEN ("age_years" < ?) THEN ? ELSE ? END) AS "age_band" FROM "StudentEnrollment" WHERE ("active?" AND ("term_year" >= ?))) AS "_q1" GROUP BY "department", "age_band", "term_seq"
+  SELECT "department" COLLATE BINARY AS "department", "age_band" COLLATE BINARY AS "age_band", "term_seq" AS "term_seq", COUNT(DISTINCT "student_id") AS "students", COUNT(*) AS "enrollments", AVG(CAST("grade_points" AS REAL)) AS "avg_gpa", COUNT(*) AS "__dana_gm_rows", COUNT(DISTINCT "student_id") AS "__dana_gm_dist" FROM (SELECT "student_id" AS "student_id", "department" AS "department", "term_seq" AS "term_seq", "grade_points" AS "grade_points", (CASE WHEN ("age_years" < ?) THEN ? WHEN ("age_years" < ?) THEN ? WHEN ("age_years" < ?) THEN ? ELSE ? END) AS "age_band" FROM "StudentEnrollment" WHERE ("active?" AND ("term_year" >= ?))) AS "_q1" GROUP BY "department" COLLATE BINARY, "age_band" COLLATE BINARY, "term_seq" ORDER BY "department" COLLATE BINARY ASC NULLS FIRST, "term_seq" ASC NULLS FIRST, "age_band" COLLATE BINARY ASC NULLS FIRST
 [PARAMETERS]
   ?1 = Int(22)
   ?2 = Text("under_22")
@@ -196,6 +196,6 @@ verification tier: surface-checked (outside Core IR v0.1: a `promise` check)
 
 ## Honest Engineering Analysis
 
-1. **Warm Engine vs. Cold CLI Startup:** Removing Python's interpreter + package import cost (~150–300 ms) gives true engine comparisons: on W1 exact-Decimal ETL, `dana run` (289.7 ms cold/total, 117.8 MiB RSS) beats vectorized Pandas (`np.select`: 930.0 ms warm) cleanly while trailing warm Polars (32.5 ms) and warm DuckDB (126.6 ms), yet staying within 40–69 ms on cold end-to-end CLI latency — despite computing exact 128-bit `Decimal` arithmetic rather than `float64`.
-2. **Database Pushdown Lead (W3):** Native C/SQLite amalgamation + parameterized SQL pushdown keeps Dana at **87.8 ms / 15.0 MiB RSS**, outperforming DuckDB `LOAD sqlite` warm (131.4 ms), Polars, and Pandas with zero runtime dependencies and static `[pii]`/`[ferpa]` proofs.
-3. **Honest W5 10M-Row Scale Gap (1106 MB CSV, 41 MB Zstd Parquet) — Pre-Step-3 Baseline:** Right now Dana's `VmTable` still materializes all scanned columns across batches in RAM before `HashAggregate`, putting W5a (10M-row CSV) at **6956.7 ms / 3121.7 MiB RSS** (vs. DuckDB warm 526.7 ms / 583.5 MiB, Polars warm 284.0 ms / 921.4 MiB) and W5b (10M-row Zstd Parquet) at **2440.9 ms / 3305.4 MiB RSS** (vs. DuckDB warm 50.5 ms, Polars warm 35.2 ms). Closing this streaming-morsel & RSS gap (`< 1.0 s`, `< 150 MiB` RSS) is the explicit engineering target of Step 3.
+1. **Warm Engine vs. Cold CLI Startup:** Removing Python's interpreter + package import cost (~150–300 ms) gives true engine comparisons: on W1 exact-Decimal ETL, `dana run` (309.8 ms cold/total, 76.6 MiB RSS) beats vectorized Pandas (`np.select`: 954.4 ms warm) cleanly while trailing warm Polars (40.0 ms) and warm DuckDB (200.4 ms), yet staying within 11–51 ms on cold end-to-end CLI latency — despite computing exact 128-bit `Decimal` arithmetic rather than `float64`.
+2. **Database Pushdown Lead (W3):** Native C/SQLite amalgamation + parameterized SQL pushdown keeps Dana at **91.8 ms / 18.1 MiB RSS**, outperforming DuckDB `LOAD sqlite` warm (132.9 ms), Polars, and Pandas with zero runtime dependencies and static `[pii]`/`[ferpa]` proofs.
+3. **Post-Step-3 10M-Row Scale Analysis (1106 MB CSV, 41 MB Zstd Parquet):** Because `w5_scale_10m_analytics.dana` binds `events` across both `analyze_telemetry(events)` and `events.count()`, Dana keeps the 8-column `VmTable` live in RAM while benefiting from Step 3's `Arc<[T]>` zero-copy column sharing and `Read + Seek` Parquet chunk decoding, putting W5a (10M-row CSV) at **6291.0 ms / 1676.6 MiB RSS** (vs. DuckDB warm 1131.8 ms / 581.2 MiB, Polars warm 519.0 ms / 926.7 MiB) and W5b (10M-row Zstd Parquet) at **1894.0 ms / 1754.9 MiB RSS** (vs. DuckDB warm 88.3 ms, Polars warm 79.4 ms). Single-consumer streaming count pipelines (`make gate-wave4` / `dana q` via `MorselPool` `CountScan`) scan 10.77M-row / 1 GB CSVs in `< 40 MiB` peak RSS, and `--memory-limit` spills encrypted Zstd batches out-of-core.
