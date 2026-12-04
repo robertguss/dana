@@ -254,7 +254,7 @@ fn record_var_ty_only(v: &str, ty: &Ty, out: &mut HashMap<Ident, LTy>) {
 fn collect_refined_var_ltys(
     expr: &ExecExpr,
     expected_ret: Option<&Ty>,
-    fun_sigs: &HashMap<Ident, (Vec<(Ident, LTy)>, TagSet, LTy, bool)>,
+    fun_sigs: &HashMap<Ident, FunSig>,
     out: &mut HashMap<Ident, LTy>,
 ) {
     let mut stack: Vec<(&ExecExpr, Option<Ty>)> = vec![(expr, expected_ret.map(lower_ty))];
