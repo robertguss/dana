@@ -170,6 +170,7 @@ fn lookup_keyword(s: &str) -> Option<TokenKind> {
         "struct" => Some(TokenKind::KwStruct),
         "table" => Some(TokenKind::KwTable),
         "tag" => Some(TokenKind::KwTag),
+        "metric" => Some(TokenKind::KwMetric),
         "test" => Some(TokenKind::KwTest),
         "true" => Some(TokenKind::KwTrue),
         "try" => Some(TokenKind::KwTry),

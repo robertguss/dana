@@ -45,7 +45,7 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 
 %token MODULE "module" EXPOSE "expose" USE "use" TAG "tag" AS "as"
 %token SCHEMA "schema" STRUCT "struct" ENUM "enum" CONST "const"
-%token FN "fn" VAR "var" IF "if" ELSE "else" CASE "case"
+%token FN "fn" METRIC "metric" VAR "var" IF "if" ELSE "else" CASE "case"
 %token FOR "for" IN "in" WHILE "while"
 %token BREAK "break" CONTINUE "continue" RETURN "return" TRY "try"
 %token AND "and" OR "or" NOT "not" IS "is"
@@ -95,6 +95,7 @@ ident
     | AS
     | WHERE
     | TAG
+    | METRIC
     ;
 
 member_name
@@ -103,6 +104,7 @@ member_name
     | CAPNAME
     | WHERE
     | TAG
+    | METRIC
     | TABLE
     ;
 
@@ -169,6 +171,7 @@ top_item
     | enum_decl
     | const_decl
     | fn_decl
+    | metric_decl
     | test_decl
     ;
 
@@ -184,6 +187,7 @@ fragment_item
     | enum_decl
     | const_decl
     | fn_decl
+    | metric_decl
     | test_decl
     | stmt
     ;
@@ -284,6 +288,10 @@ const_decl
 
 fn_decl
     : FN ident LPAREN opt_params RPAREN opt_return_type NL opt_nls fn_body END NL opt_nls
+    ;
+
+metric_decl
+    : METRIC ident LPAREN opt_params RPAREN COLON type_expr opt_tags NL opt_nls fn_body END NL opt_nls
     ;
 
 opt_params

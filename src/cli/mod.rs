@@ -52,7 +52,7 @@ use crate::formats::parquet::infer_parquet_schema_from_file;
 use crate::formats::xlsx::infer_xlsx_schema_from_file;
 use crate::kernel::{KernelConfig, run_kernel_blocking};
 use crate::lower::lower_program;
-use crate::mcp::{McpConfig, run_mcp_stdio};
+use crate::mcp::{McpConfig, run_mcp_stdio_signed};
 use crate::oracle::cli::parse_comma_tags;
 use crate::plan::{
     bind_exec_plan_sources, bind_lty_in_scope, exec_plan_db_names,
@@ -100,6 +100,8 @@ COMMANDS:
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
   twin [--from SOURCE]... [--db URI] [--fk child.col=parent.col]... [--rows N] [--scale F] [--seed S] [--min-group-size K] [--epsilon E] [--format sqlite|parquet|csv] --out PATH
       Synthesize a privacy-safe, FK-coherent, Gaussian-copula synthetic twin from aggregates only (zero real sensitive rows copied).
+  metric eval <FILE> <METRIC> [--inputs JSON] [--db Name=URI] [--attest-key FILE | --ephemeral-dev-key] [--out-receipt PATH]
+      Evaluate a checked metric, optionally with an Ed25519 receipt.
   verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]
       Verify an Ed25519 proof-carrying attestation receipt embedded in Parquet/HTML or sidecar `.dana-receipt.json`.
   trace [--from SOURCE] [--why-dropped col=val] [--blame-null .col] [--watch] [--json] [--policy FILE] [SOURCE] \"<pipeline>\"
@@ -161,6 +163,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "diff" => diff::cmd_diff(rest),
         "twin" => twin::cmd_twin(rest),
         "verify" => cmd_verify(rest),
+        "metric" => cmd_metric(rest),
         "trace" => trace::cmd_trace(rest),
         "lsp" => cmd_lsp(rest),
         "lineage" => cmd_lineage(rest),
@@ -1591,6 +1594,8 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
             let mut prepared = Vec::with_capacity(collected.written.len());
             for entry in collected.written {
                 let artifact = entry.path;
+                let publish_provenance = entry.is_private
+                    || !(collected.has_confidential_inputs || collected.has_untracked_inputs);
                 let payload = AttestationPayload {
                     schema_version: "dana.attestation.v1".to_string(),
                     artifact_path: artifact.display().to_string(),
@@ -1601,18 +1606,24 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     policy_sha256: pol_hash.clone(),
                     formal_tier: lowered.formal_tier().to_string(),
                     min_group_size: policy_min_k,
-                    suppressed_rows: if entry.is_private {
+                    suppressed_rows: if publish_provenance {
                         collected.suppressed_rows
                     } else {
                         0
                     },
-                    inputs: if entry.is_private {
+                    inputs: if publish_provenance {
                         collected.inputs.clone()
                     } else {
                         Vec::new()
                     },
-                    provenance_complete: Some(entry.is_private && !collected.has_untracked_inputs),
+                    provenance_complete: Some(
+                        publish_provenance && !collected.has_untracked_inputs,
+                    ),
                     created_at_unix: unix_timestamp_now(),
+                    metric_name: None,
+                    metric_sha256: None,
+                    metric_value: None,
+                    input_rows: None,
                 };
                 let target = entry.staged.target.clone();
                 let mut magic = [0; 6];
@@ -4333,10 +4344,134 @@ fn parse_replay_fix(
     }
 }
 
+fn metric_signer(
+    key_path: Option<&Path>,
+    ephemeral: bool,
+) -> Result<Option<crate::ffi::crypto::Ed25519Keypair>, String> {
+    if key_path.is_some() && ephemeral {
+        return Err("choose either --attest-key or --ephemeral-dev-key".to_owned());
+    }
+    if key_path.is_some() || ephemeral {
+        load_or_generate_keypair(key_path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn cmd_metric(args: &[String]) -> i32 {
+    let usage = "usage: dana metric eval <FILE> <METRIC> [--inputs JSON] [--db Name=URI] [--attest-key FILE | --ephemeral-dev-key] [--out-receipt PATH]";
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        println!("{usage}");
+        return 0;
+    }
+    let [command, file, selector, options @ ..] = args else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    if command != "eval" || file.starts_with('-') || selector.starts_with('-') {
+        eprintln!("{usage}");
+        return 2;
+    }
+    let run = || -> Result<JsonValue, String> {
+        let mut key_path = None;
+        let mut ephemeral = false;
+        let mut out_path = None;
+        let mut db_bindings = std::collections::HashMap::new();
+        let mut inputs = JsonValue::Object(Vec::new());
+        let mut options = options.iter();
+        while let Some(flag) = options.next() {
+            let (flag, inline) = flag
+                .split_once('=')
+                .map_or((flag.as_str(), None), |(key, value)| (key, Some(value)));
+            let mut value = || {
+                inline
+                    .or_else(|| options.next().map(String::as_str))
+                    .ok_or_else(|| format!("{flag} requires a value"))
+            };
+            match flag {
+                "--attest-key" => key_path = Some(PathBuf::from(value()?)),
+                "--ephemeral-dev-key" if inline.is_none() => ephemeral = true,
+                "--out-receipt" => out_path = Some(PathBuf::from(value()?)),
+                "--db" => {
+                    let (name, uri) = parse_db_binding(value()?)?;
+                    if db_bindings.insert(name.clone(), uri).is_some() {
+                        return Err(format!("duplicate database binding {name}"));
+                    }
+                }
+                "--inputs" => {
+                    inputs =
+                        crate::formats::json::parse_json(value()?).map_err(|err| err.to_string())?
+                }
+                _ => return Err(format!("unknown metric option {flag}")),
+            }
+        }
+        let signer = metric_signer(key_path.as_deref(), ephemeral)?;
+        if let Some(path) = &out_path {
+            if signer.is_none() {
+                return Err("--out-receipt requires an attestation key".to_owned());
+            }
+            if !path.to_string_lossy().ends_with(".dana-receipt.json") {
+                return Err("--out-receipt requires a .dana-receipt.json filename".to_owned());
+            }
+        }
+
+        let path = Path::new(file);
+        let schema_lock = load_schema_lock_for(path, None).map_err(|d| d.message().to_owned())?;
+        let policy = load_policy_for(path, None, &mut SourceMap::new())
+            .map_err(|d| d.message().to_owned())?;
+        let (lowered, hash) =
+            crate::metric::load_metric_program(path, policy, schema_lock.as_ref())?;
+        let work_dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let config = RunConfig {
+            work_dir: Some(work_dir.to_path_buf()),
+            confine_read_files: true,
+            db_bindings,
+            schema_lock,
+            ..RunConfig::default()
+        };
+        let inputs = inputs.as_object().ok_or("--inputs must be a JSON object")?;
+        let (result, receipt) = crate::metric::evaluate_metric(
+            &lowered,
+            selector,
+            inputs,
+            config,
+            hash,
+            signer.as_ref(),
+        )?;
+        if let (Some(path), Some(receipt)) = (out_path, receipt) {
+            let staged = crate::attest::StagedWrite::new(&path, true, |file| {
+                use std::io::Write as _;
+                writeln!(file, "{}", crate::attest::receipt_to_json(&receipt))
+            })
+            .map_err(|err| err.to_string())?;
+            staged.publish().map_err(|err| err.to_string())?;
+        }
+        Ok(result)
+    };
+    match run() {
+        Ok(result) => {
+            println!("{}", to_json_compact(&result));
+            0
+        }
+        Err(err) => {
+            eprintln!("dana metric eval: {err}");
+            1
+        }
+    }
+}
+
 fn cmd_mcp(args: &[String]) -> i32 {
     let mut work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut policy_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut attest_key = None;
+    let mut ephemeral_dev_key = false;
     let mut db_bindings: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
 
@@ -4348,6 +4483,8 @@ fn cmd_mcp(args: &[String]) -> i32 {
             policy_path = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--schema-lock=") {
             lock_path = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--attest-key=") {
+            attest_key = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--db=") {
             match parse_db_binding(v) {
                 Ok(pair) => db_bindings.push(pair),
@@ -4396,9 +4533,18 @@ fn cmd_mcp(args: &[String]) -> i32 {
                         }
                     }
                 }
+                "--attest-key" => {
+                    i += 1;
+                    let Some(path) = args.get(i) else {
+                        eprintln!("dana mcp: --attest-key requires a key file");
+                        return 2;
+                    };
+                    attest_key = Some(PathBuf::from(path));
+                }
+                "--ephemeral-dev-key" => ephemeral_dev_key = true,
                 "--help" | "-h" => {
                     println!(
-                        "usage: dana mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]..."
+                        "usage: dana mcp [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attest-key FILE | --ephemeral-dev-key]"
                     );
                     return 0;
                 }
@@ -4426,12 +4572,22 @@ fn cmd_mcp(args: &[String]) -> i32 {
         }
     };
 
-    if let Err(e) = run_mcp_stdio(McpConfig {
-        work_dir,
-        policy,
-        schema_lock,
-        db_bindings,
-    }) {
+    let signer = match metric_signer(attest_key.as_deref(), ephemeral_dev_key) {
+        Ok(signer) => signer,
+        Err(err) => {
+            eprintln!("dana mcp: {err}");
+            return 2;
+        }
+    };
+    if let Err(e) = run_mcp_stdio_signed(
+        McpConfig {
+            work_dir,
+            policy,
+            schema_lock,
+            db_bindings,
+        },
+        signer,
+    ) {
         eprintln!("dana mcp: {e}");
         return 1;
     }

@@ -99,12 +99,16 @@ impl Default for McpConfig {
 #[derive(Debug)]
 pub struct McpServer {
     cfg: McpConfig,
+    metric_signer: Option<crate::ffi::crypto::Ed25519Keypair>,
 }
 
 impl McpServer {
     #[must_use]
     pub fn new(cfg: McpConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            metric_signer: None,
+        }
     }
 
     /// Run the JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams.
@@ -238,6 +242,8 @@ impl McpServer {
             "list_sources" => self.tool_list_sources(),
             "inspect_schema" => self.tool_inspect_schema(args)?,
             "profile_table" => self.tool_profile_table(args)?,
+            "list_metrics" => self.tool_list_metrics(args)?,
+            "evaluate_metric" => self.tool_evaluate_metric(args)?,
             "query_dana" => self.tool_query_dana(args)?,
             "explain_plan" => self.tool_explain_plan(args)?,
             "dry_run_script" => self.tool_dry_run_script(args)?,
@@ -671,6 +677,52 @@ impl McpServer {
         ]))
     }
 
+    fn tool_list_metrics(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
+        let path = self.confine_path(arg_str(args, "script")?)?;
+        let (program, _) = crate::metric::load_metric_program(
+            &path,
+            self.cfg.policy.clone(),
+            self.cfg.schema_lock.as_ref(),
+        )?;
+        let metrics = program
+            .exec
+            .metrics
+            .iter()
+            .map(crate::metric::metric_info)
+            .collect();
+        Ok(JsonValue::Object(vec![(
+            "metrics".to_owned(),
+            JsonValue::Array(metrics),
+        )]))
+    }
+
+    fn tool_evaluate_metric(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
+        let path = self.confine_path(arg_str(args, "script")?)?;
+        let selector = arg_str(args, "metric")?;
+        let signer = self
+            .metric_signer
+            .as_ref()
+            .ok_or("evaluate_metric requires dana mcp --attest-key or --ephemeral-dev-key")?;
+        let inputs = match obj_get(args, "inputs") {
+            Some(value) => value.as_object().ok_or("metric inputs must be an object")?,
+            None => &[],
+        };
+        let (program, hash) = crate::metric::load_metric_program(
+            &path,
+            self.cfg.policy.clone(),
+            self.cfg.schema_lock.as_ref(),
+        )?;
+        let cfg = RunConfig {
+            work_dir: Some(self.cfg.work_dir.clone()),
+            confine_read_files: true,
+            db_bindings: self.cfg.db_bindings.iter().cloned().collect(),
+            schema_lock: self.cfg.schema_lock.clone(),
+            ..RunConfig::default()
+        };
+        crate::metric::evaluate_metric(&program, selector, inputs, cfg, hash, Some(signer))
+            .map(|(value, _)| value)
+    }
+
     fn tool_explain_plan(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
         let spec = arg_str(args, "source")?;
         let pipeline = obj_get(args, "pipeline")
@@ -950,6 +1002,20 @@ fn tool_definitions() -> JsonValue {
             ],
         ),
         tool_def(
+            "list_metrics",
+            "List checked metric declarations, signatures, and version digests in a workspace script.",
+            &[("script", "string", true)],
+        ),
+        tool_def(
+            "evaluate_metric",
+            "Evaluate a checked read-only metric and sign its value and input provenance.",
+            &[
+                ("script", "string", true),
+                ("metric", "string", true),
+                ("inputs", "object", false),
+            ],
+        ),
+        tool_def(
             "explain_plan",
             "Explain the optimized query plan, SQL pushdown boundary, and sensitivity provenance.",
             &[("source", "string", true), ("pipeline", "string", false)],
@@ -1009,7 +1075,14 @@ fn tool_def(name: &str, desc: &str, props: &[(&str, &str, bool)]) -> JsonValue {
 /// # Errors
 /// Returns an I/O error if stdio transport fails.
 pub fn run_mcp_stdio(cfg: McpConfig) -> io::Result<()> {
-    let server = McpServer::new(cfg);
+    run_mcp_stdio_signed(cfg, None)
+}
+
+pub(crate) fn run_mcp_stdio_signed(
+    cfg: McpConfig,
+    metric_signer: Option<crate::ffi::crypto::Ed25519Keypair>,
+) -> io::Result<()> {
+    let server = McpServer { cfg, metric_signer };
     let stdin = io::stdin();
     let stdout = io::stdout();
     server.serve_io(stdin.lock(), &mut stdout.lock())

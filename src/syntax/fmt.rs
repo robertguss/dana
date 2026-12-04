@@ -29,6 +29,12 @@ pub fn format_module(module: &Module) -> String {
     f.out
 }
 
+pub(crate) fn format_metric(decl: &FnDecl) -> String {
+    let mut formatter = Formatter::new(&[], &[]);
+    formatter.format_fn(decl);
+    formatter.out
+}
+
 pub(crate) fn dana_string_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -334,6 +340,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_fn(&mut self, f: &FnDecl) {
+        let keyword = if f.is_metric { "metric" } else { "fn" };
         let single_params: Vec<String> = f.params.iter().map(render_param).collect();
         let ret_inline = f.ret_ty.as_ref().map(|r| {
             let mut s = format!(" : {}", render_type(&r.ty));
@@ -344,7 +351,7 @@ impl<'a> Formatter<'a> {
             s
         });
         let single_line = format!(
-            "fn {}({}){}",
+            "{keyword} {}({}){}",
             f.name.name,
             single_params.join(", "),
             ret_inline.as_deref().unwrap_or("")
@@ -354,7 +361,7 @@ impl<'a> Formatter<'a> {
             self.out.push_str(&single_line);
             self.out.push('\n');
         } else {
-            let _ = write!(self.out, "fn {}", f.name.name);
+            let _ = write!(self.out, "{keyword} {}", f.name.name);
             if f.params.is_empty() {
                 self.out.push_str("()");
             } else if single_params.join(", ").len() + f.name.name.len() + 6 <= LINE_WIDTH {

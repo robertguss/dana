@@ -194,6 +194,14 @@ fn is_numeric_val(v: &Val) -> bool {
 /// light/dark toggle, `@media print`, and interactive SVG hover/legend toggles.
 #[must_use]
 pub fn render_html_report(rep: &ReportVal) -> String {
+    render_html_report_with_metric_receipts(rep, &[])
+}
+
+#[must_use]
+pub fn render_html_report_with_metric_receipts(
+    rep: &ReportVal,
+    receipts: &[crate::attest::SignedReceipt],
+) -> String {
     let safe_title = xml_escape(&rep.title);
     let mut out = String::with_capacity(8192);
     let _ = writeln!(
@@ -216,7 +224,7 @@ pub fn render_html_report(rep: &ReportVal) -> String {
 
     let blocks = rep.ordered_blocks();
     for block in &blocks {
-        render_html_block(&mut out, block);
+        render_html_block(&mut out, block, receipts);
     }
 
     let _ = writeln!(
@@ -226,7 +234,11 @@ pub fn render_html_report(rep: &ReportVal) -> String {
     out
 }
 
-fn render_html_block(out: &mut String, block: &ReportBlock) {
+fn render_html_block(
+    out: &mut String,
+    block: &ReportBlock,
+    receipts: &[crate::attest::SignedReceipt],
+) {
     match block {
         ReportBlock::Heading { level, text } => {
             let lv = (*level).clamp(1, 6);
@@ -260,6 +272,16 @@ fn render_html_block(out: &mut String, block: &ReportBlock) {
                 );
                 if let Some(d) = delta {
                     let _ = write!(out, "<div class=\"kpi-delta\">{}</div>", xml_escape(d));
+                }
+                for receipt in receipts.iter().filter(|receipt| {
+                    receipt.payload.metric_name.as_ref() == Some(label)
+                        && receipt.payload.metric_value.as_ref() == Some(value)
+                }) {
+                    let _ = write!(
+                        out,
+                        "<details class=\"metric-provenance\"><summary>Metric receipt</summary><pre>{}</pre></details>",
+                        xml_escape(&crate::attest::receipt_to_json(receipt)),
+                    );
                 }
                 out.push_str("</div>");
             }
@@ -348,7 +370,7 @@ fn render_html_block(out: &mut String, block: &ReportBlock) {
                 let hid = if idx == 0 { "" } else { " hidden" };
                 let _ = write!(out, "<div class=\"tab-panel\" role=\"tabpanel\"{hid}>");
                 for sub in sub_blocks {
-                    render_html_block(out, sub);
+                    render_html_block(out, sub, receipts);
                 }
                 out.push_str("</div>");
             }

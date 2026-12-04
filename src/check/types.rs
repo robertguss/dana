@@ -897,6 +897,42 @@ impl<'a> Checker<'a> {
             });
         }
 
+        let metrics = funs
+            .iter()
+            .filter_map(|fun| {
+                let sig = self.fn_sigs.get(&fun.name)?;
+                let decl = sig.ast_decl;
+                if !decl.is_metric {
+                    return None;
+                }
+                let module = &self.resolved.modules[sig.module_idx];
+                let line = self.sm.line_col(decl.span.file, decl.span.start).line;
+                let mut doc: Vec<_> = module
+                    .module
+                    .comments
+                    .iter()
+                    .rev()
+                    .filter(|comment| comment.span.end <= decl.span.start)
+                    .zip((1..line).rev())
+                    .take_while(|(comment, line)| {
+                        comment.is_doc && !comment.is_inline && comment.line == *line
+                    })
+                    .map(|(comment, _)| comment.text.trim_start_matches('#').trim())
+                    .collect();
+                doc.reverse();
+                let canonical = crate::syntax::fmt::format_metric(decl);
+                Some(CompiledMetric {
+                    name: decl.name.name.clone(),
+                    function: fun.name.clone(),
+                    module: module.full_name.clone(),
+                    doc: doc.join("\n"),
+                    params: fun.params.clone(),
+                    return_ty: fun.ret.clone(),
+                    metric_sha256: crate::check::vendor::sha256_hex(canonical.as_bytes()),
+                })
+            })
+            .collect();
+
         struct_layouts.extend(self.structs);
 
         CheckedProgram {
@@ -910,6 +946,7 @@ impl<'a> Checker<'a> {
                 schemas,
                 consts,
                 funs,
+                metrics,
                 entry,
                 metadata,
             },
@@ -2225,6 +2262,19 @@ impl<'a> Checker<'a> {
         let mut is_pure = true;
         for p in &f.params {
             let (pty, tail) = self.resolve_fn_row_type(&p.ty);
+            if f.is_metric
+                && !matches!(
+                    &pty,
+                    Ty::Table(_) | Ty::ReadFiles | Ty::ReadDB(_) | Ty::S3Allow { .. } | Ty::Clock
+                )
+                && !metric_scalar_type(&pty)
+            {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::CapabilityError,
+                        "metric parameters require tables, scalar values, or read-only capabilities")
+                        .with_span(p.span),
+                );
+            }
             row_params.push(tail);
             self.check_capability_policy(&pty, p.span);
             if is_capability_ty(&pty) {
@@ -2250,6 +2300,26 @@ impl<'a> Checker<'a> {
         } else {
             (None, None)
         };
+        if f.is_metric {
+            if ret
+                .as_ref()
+                .is_none_or(|ret| !metric_scalar_type(&ret.ty) || !ret.tags.is_empty())
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "a metric requires an explicit public scalar return type",
+                    )
+                    .with_span(f.ret_ty.as_ref().map_or(f.span, |ret| ret.span)),
+                );
+            }
+            if f.name.name == "main" {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::ResolveError, "a metric cannot be named main")
+                        .with_span(f.name.span),
+                );
+            }
+        }
         let lowered_name = self.lowered_symbol_name(mod_idx, &f.name.name);
         self.spans
             .push((lowered_name.clone(), f.name.name.clone(), f.span));
@@ -5740,6 +5810,22 @@ impl<'a> Checker<'a> {
             valid_prefix = base_errors == self.diags.len() + self.committed_diags.len();
         }
         while let Some((stage_rhs, stage_span, lhs_span)) = stages.pop() {
+            let mut fields = Vec::new();
+            let mut projection = stage_rhs;
+            while let ExprKind::Field { receiver, member } = &projection.kind {
+                fields.push(member);
+                projection = receiver;
+            }
+            if let ExprKind::DotField(member) = &projection.kind {
+                fields.push(member);
+                let errors_before = self.diags.len() + self.committed_diags.len();
+                for field in fields.into_iter().rev() {
+                    (cur_ex, cur_lty) =
+                        self.check_field_access_on_val(cur_ex, cur_lty, field, field.span, scope);
+                }
+                valid_prefix &= errors_before == self.diags.len() + self.committed_diags.len();
+                continue;
+            }
             let ExprKind::Call { callee, args } = &stage_rhs.kind else {
                 let mut diag = Diagnostic::error(
                     DiagCode::TypeError,
@@ -22188,6 +22274,14 @@ fn temporal_prop_op(ty: &Ty, prop: &str) -> Option<(ExecPrimOp, Ty)> {
         _ => return None,
     };
     Some((op, Ty::Int))
+}
+
+fn metric_scalar_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::Data(_) => false,
+        Ty::Option(inner) => metric_scalar_type(inner),
+        ty => ty.to_scalar_ty().is_some(),
+    }
 }
 
 fn text_prop_tags(prop: &str, tags: TagSet) -> TagSet {

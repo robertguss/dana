@@ -42,6 +42,7 @@ pub mod lower;
 pub mod lsp;
 #[forbid(unsafe_code)]
 pub mod mcp;
+mod metric;
 #[forbid(unsafe_code)]
 pub mod net;
 #[forbid(unsafe_code)]

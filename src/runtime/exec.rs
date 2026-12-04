@@ -95,7 +95,9 @@ pub struct AttestCollector {
     pub written: Vec<AttestWrittenFile>,
     pub inputs: Vec<(String, String)>,
     pub suppressed_rows: usize,
+    pub input_rows: usize,
     pub has_untracked_inputs: bool,
+    pub has_confidential_inputs: bool,
 }
 
 /// Configuration for running an [`ExecProgram`].
@@ -106,6 +108,7 @@ pub struct RunConfig {
     pub allow_export: TagSet,
     pub work_dir: Option<std::path::PathBuf>,
     pub live_io: bool,
+    pub confine_read_files: bool,
     pub fuel: usize,
     pub pseudonymize_mode: PseudonymizeMode,
     /// Named real `Secret("name")` bindings supplied out-of-band (e.g. `--secret-file`).
@@ -136,6 +139,7 @@ impl Default for RunConfig {
             allow_export: TagSet::empty(),
             work_dir: None,
             live_io: true,
+            confine_read_files: false,
             fuel: DEFAULT_FUEL,
             pseudonymize_mode: PseudonymizeMode::HmacSha256,
             secret_bindings: HashMap::new(),
@@ -234,6 +238,7 @@ struct ExecWorld {
     fake_local_socket: Vec<FakeLocalEndpointState>,
     work_dir: Option<std::path::PathBuf>,
     live_io: bool,
+    confine_read_files: bool,
     pseudonymize_mode: PseudonymizeMode,
     db_registry: DbRegistry,
     local_http_bindings: HashMap<String, String>,
@@ -295,6 +300,7 @@ impl ExecWorld {
             fake_local_socket: Vec::new(),
             work_dir: cfg.work_dir.clone(),
             live_io: cfg.live_io,
+            confine_read_files: cfg.confine_read_files,
             pseudonymize_mode: cfg.pseudonymize_mode,
             db_registry,
             local_http_bindings: cfg.local_http_bindings.clone(),
@@ -1535,7 +1541,38 @@ impl<'a> Evaluator<'a> {
                             other => return other,
                         }
                     }
-                    return self.eval_exec_host(op, &vals);
+                    let result = self.eval_exec_host(op, &vals);
+                    let input_schema = match op {
+                        ExecHostOp::Core(HostOp::ReadCsv(schema))
+                        | ExecHostOp::ReadCsvEx { schema, .. }
+                        | ExecHostOp::ReadJsonl(schema)
+                        | ExecHostOp::ReadParquet { schema, .. }
+                        | ExecHostOp::ReadParquetVerified(schema)
+                        | ExecHostOp::ReadArrow { schema, .. }
+                        | ExecHostOp::ReadXlsx { schema, .. } => Some(schema),
+                        _ => None,
+                    };
+                    if let Some(schema) = input_schema {
+                        let confidential = self.prog.find_schema(schema).is_none_or(|schema| {
+                            !schema
+                                .decl
+                                .schema
+                                .full_tags(&self.prog.datas)
+                                .remove("untrusted")
+                                .is_empty()
+                        });
+                        let rows = match &result {
+                            EvalOut::Ok(Val::ResOk(value)) => match value.as_ref() {
+                                Val::Tuple(values) => {
+                                    values.iter().filter_map(Val::table_row_count).sum()
+                                }
+                                table => table.table_row_count().unwrap_or(0),
+                            },
+                            _ => 0,
+                        };
+                        record_thread_input_rows(rows, confidential);
+                    }
+                    return result;
                 }
                 ExecExpr::Assert {
                     cond,
@@ -4623,6 +4660,20 @@ impl<'a> Evaluator<'a> {
         EvalOut::Ok(Val::Unit)
     }
 
+    fn confined_read_path(&self, path: &str) -> Result<PathBuf, String> {
+        if self.ew.confine_read_files {
+            crate::metric::confined_metric_file(
+                self.ew
+                    .work_dir
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(".")),
+                path,
+            )
+        } else {
+            Ok(self.resolve_read_path(path))
+        }
+    }
+
     fn resolve_input_path(&self, path: &str) -> PathBuf {
         match &self.ew.work_dir {
             Some(base) if !Path::new(path).is_absolute() => base.join(path),
@@ -4658,7 +4709,8 @@ impl<'a> Evaluator<'a> {
         if !self.ew.live_io {
             return Err(format!("file I/O disabled in spec mode: {path}"));
         }
-        if self.resolve_read_path(path) != self.resolve_input_path(path) {
+        let resolved = self.confined_read_path(path)?;
+        if !self.ew.confine_read_files && resolved != self.resolve_input_path(path) {
             return Err("an output staged by the current run is not yet attested".to_string());
         }
         let trusted = self
@@ -4666,8 +4718,13 @@ impl<'a> Evaluator<'a> {
             .policy
             .as_ref()
             .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
-        crate::attest::load_verified_artifact(&self.resolve_input_path(path), trusted)
-            .map(|(_, bytes)| bytes)
+        crate::attest::load_verified_artifact(&resolved, trusted)
+            .and_then(|(verified, bytes)| {
+                if verified.source_kind == "metric-receipt" {
+                    return Err("a metric receipt cannot verify a data file".to_owned());
+                }
+                Ok(bytes)
+            })
             .map_err(|err| format!("attestation verification failed: {err}"))
     }
 
@@ -4676,7 +4733,7 @@ impl<'a> Evaluator<'a> {
             self.read_verified_input(path)
                 .map(|bytes| Box::new(Cursor::new(bytes)) as Box<dyn Read>)
         } else {
-            File::open(self.resolve_read_path(path))
+            File::open(self.confined_read_path(path)?)
                 .map(|file| Box::new(file) as Box<dyn Read>)
                 .map_err(|err| format!("{path}: {err}"))
         }
@@ -4689,6 +4746,9 @@ impl<'a> Evaluator<'a> {
         body: &ExecExpr,
         env: &RTEnv,
     ) -> Option<EvalOut> {
+        if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
         use crate::formats::csv::CsvScanOptions;
         use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts};
 
@@ -5496,7 +5556,7 @@ impl<'a> Evaluator<'a> {
                     return Err(format!("file I/O disabled in spec mode: {path}"));
                 }
                 let bytes =
-                    fs::read(self.resolve_read_path(path)).map_err(|e| format!("{path}: {e}"))?;
+                    fs::read(self.confined_read_path(path)?).map_err(|e| format!("{path}: {e}"))?;
                 record_thread_input_bytes(path, &bytes);
                 Ok(bytes)
             }
@@ -5547,7 +5607,7 @@ impl<'a> Evaluator<'a> {
         if !self.ew.live_io {
             return Err(format!("file I/O disabled in spec mode: {path}"));
         }
-        let resolved = self.resolve_read_path(path);
+        let resolved = self.confined_read_path(path)?;
         let mut file = File::open(&resolved).map_err(|e| format!("{path}: {e}"))?;
         if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
             let digest = hash_attested_input(&mut file).map_err(|e| format!("{path}: {e}"))?;
@@ -9631,6 +9691,17 @@ fn record_thread_input_bytes(display_path: &str, bytes: &[u8]) {
     if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
         record_thread_input_digest(display_path, to_hex_lower(&sha256(bytes)));
     }
+}
+
+fn record_thread_input_rows(count: usize, confidential: bool) {
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut collector) = sink.lock()
+        {
+            collector.input_rows = collector.input_rows.saturating_add(count);
+            collector.has_confidential_inputs |= confidential;
+        }
+    });
 }
 
 fn record_untracked_input() {
