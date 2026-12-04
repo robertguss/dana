@@ -906,13 +906,14 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                 ],
                 ..TableTy::default()
             };
-            let kind = match rng.gen_range(7) {
+            let kind = match rng.gen_range(8) {
                 0 => JoinKind::InnerOne,
                 1 => JoinKind::InnerManyToOne,
                 2 => JoinKind::InnerMany,
                 3 => JoinKind::LeftOne,
                 4 => JoinKind::LeftManyToOne,
                 5 => JoinKind::Semi,
+                6 => JoinKind::LeftMany,
                 _ => JoinKind::Anti,
             };
             let ln = 5 + rng.gen_range(10);
@@ -1002,10 +1003,12 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                                 ],
                             }
                         }
-                        JoinKind::LeftOne | JoinKind::LeftManyToOne => RowExpr::Prim {
-                            op: PrimOp::IsSome,
-                            args: vec![RowExpr::Col("rv".into())],
-                        },
+                        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany => {
+                            RowExpr::Prim {
+                                op: PrimOp::IsSome,
+                                args: vec![RowExpr::Col("rv".into())],
+                            }
+                        }
                         JoinKind::Semi | JoinKind::Anti => RowExpr::Prim {
                             op: PrimOp::Ne,
                             args: vec![
@@ -1103,18 +1106,25 @@ fn gen_core_pipeline_case(rng: &mut SplitMix64, idx: usize) -> (Program, World) 
                 AggOp::Max,
                 AggOp::First,
                 AggOp::Last,
+                AggOp::StringAgg("|".to_owned()),
             ];
             let n_aggs = 2 + rng.gen_range(5);
             let mut aggs = Vec::with_capacity(n_aggs);
             for ai in 0..n_aggs {
-                let op = agg_pool[rng.gen_range(agg_pool.len())];
+                let op = agg_pool[rng.gen_range(agg_pool.len())].clone();
                 let arg = match op {
                     AggOp::Count => None,
+                    AggOp::StringAgg(_) => Some(RowExpr::Col("g".into())),
                     AggOp::CountIf => Some(RowExpr::Prim {
                         op: PrimOp::Gt,
                         args: vec![RowExpr::Col("x".into()), RowExpr::Lit(Literal::int(0))],
                     }),
-                    AggOp::CountDistinct | AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => {
+                    AggOp::CountDistinct
+                    | AggOp::Min
+                    | AggOp::Max
+                    | AggOp::First
+                    | AggOp::Last
+                    | AggOp::ArgExtremum { .. } => {
                         let col_name = ["x", "d", "f", "opt"][rng.gen_range(4)];
                         Some(RowExpr::Col(col_name.into()))
                     }

@@ -2,6 +2,13 @@
 ## records run receipts to a local Unix socket (`LocalSocketAllow`), upserts into
 ## SQLite (`WriteTable`), and writes public Parquet + HTML reports (`WriteFiles`).
 module ModbCatalogSync
+use Report
+use Json
+use Console
+use Https
+use LocalHttp
+use LocalSocket
+use Secret
 
 schema QuakeRaw
   id: Text where not .empty?

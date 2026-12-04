@@ -21,6 +21,8 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Stats",
     "Report",
     "Table",
+    "List",
+    "Map",
     "Json",
     "Args",
     "Files",
@@ -35,6 +37,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Text",
     "Date",
     "Timestamp",
+    "Clock",
 ];
 
 /// Provenance of a loaded Dana module.

@@ -42,10 +42,10 @@ use crate::vm::expr::{RowEvalErr, RowEvalHost, compile_core_row_expr, compile_ex
 use crate::vm::ops::agg::{
     CompiledAgg, op_hash_aggregate, op_suppress_small_cells, op_suppress_small_groups,
 };
-use crate::vm::ops::join::op_hash_join;
+use crate::vm::ops::join::{op_asof_join, op_hash_join};
 use crate::vm::ops::sort_win::{
     op_crosstab, op_dedupe_by, op_distinct, op_fill_gaps, op_pivot_longer, op_pivot_wider,
-    op_shuffle, op_sort, op_sort_limit, op_window, seed_from_bigint,
+    op_shuffle, op_sort, op_sort_limit, op_unnest, op_window, seed_from_bigint,
 };
 use crate::vm::ops::{
     OpErr, OpExecConfig, VmMode, VmTable, op_derive_bucket, op_derive_coarsen, op_derive_col_expr,
@@ -252,12 +252,14 @@ fn collect_exec_source_db_tables<'a>(plan: &'a ExecPlan, out: &mut Vec<&'a str>)
         match cur {
             ExecPlan::SourceDB { table_name, .. } => out.push(table_name.as_str()),
             ExecPlan::SourceExpr(_) => {}
-            ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+            ExecPlan::Join { left, right, .. }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Union { left, right } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_unary_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -271,12 +273,14 @@ fn collect_exec_source_db_caps<'a>(plan: &'a ExecPlan, out: &mut Vec<&'a ExecExp
         match cur {
             ExecPlan::SourceDB { cap, .. } => out.push(cap),
             ExecPlan::SourceExpr(_) => {}
-            ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+            ExecPlan::Join { left, right, .. }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Union { left, right } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_unary_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -469,7 +473,7 @@ fn eval_exec_plan_to_table(
 
     let mut unary_stack: Vec<&ExecPlan> = Vec::new();
     let mut leaf = plan;
-    while let Some(child) = exec_unary_input(leaf) {
+    while let Some(child) = leaf.unary_input() {
         unary_stack.push(leaf);
         leaf = child;
     }
@@ -557,6 +561,15 @@ fn eval_exec_plan_to_table(
                 order_insensitive,
             )?;
             op_union(lt, rt, cfg.mode)?
+        }
+        ExecPlan::AsofJoin { left, right, spec } => {
+            let lt = eval_exec_plan_to_table(
+                left, prog, env, preloaded, row_host, cfg, bridge, true, false,
+            )?;
+            let rt = eval_exec_plan_to_table(
+                right, prog, env, preloaded, row_host, cfg, bridge, true, false,
+            )?;
+            op_asof_join(&lt, &rt, spec, cfg)?
         }
         ExecPlan::Join {
             kind,
@@ -737,7 +750,7 @@ fn eval_exec_plan_to_table(
                 for a in aggs {
                     let spec = ColSpec {
                         name: a.name.clone(),
-                        ty: infer_exec_agg_output_ty(a.op, a.arg.as_ref(), &cur.cols),
+                        ty: infer_exec_agg_output_ty(&a.op, a.arg.as_ref(), &cur.cols),
                         tags: TagSet::empty(),
                         bucketed: false,
                         agg_kind: if a.op.is_blending() {
@@ -749,7 +762,7 @@ fn eval_exec_plan_to_table(
                     out_cols.push(spec.clone());
                     compiled_aggs.push(CompiledAgg {
                         name: a.name.clone(),
-                        op: a.op,
+                        op: a.op.clone(),
                         out_spec: spec,
                         arg_prog: a.arg.as_ref().map(|re| compile_exec_row_expr(re, prog)),
                     });
@@ -811,6 +824,9 @@ fn eval_exec_plan_to_table(
                 fill,
                 ..
             } => op_pivot_wider(cur, names_from, values_from, static_cols, fill, None, cfg)?,
+            ExecPlan::Unnest { col, separator, .. } => {
+                op_unnest(cur, col, separator.as_deref(), cfg)?
+            }
             ExecPlan::PivotLonger {
                 cols,
                 names_to,
@@ -873,36 +889,6 @@ fn eval_exec_plan_to_table(
     }
 
     Ok(cur)
-}
-
-fn exec_unary_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Join { .. }
-        | ExecPlan::Union { .. } => None,
-    }
 }
 
 // ===========================================================================
@@ -1174,7 +1160,7 @@ fn eval_core_plan_direct(
                 out_cols.push(spec.clone());
                 compiled_aggs.push(CompiledAgg {
                     name: a.name.clone(),
-                    op: ExecAggOp::Core(a.op),
+                    op: ExecAggOp::Core(a.op.clone()),
                     out_spec: spec,
                     arg_prog: a.arg.as_ref().map(|re| compile_core_row_expr(re, prog)),
                 });
@@ -1834,7 +1820,7 @@ fn eval_core_plan_to_table(
                 .zip(agg_specs)
                 .map(|(a, spec)| CompiledAgg {
                     name: a.name.clone(),
-                    op: ExecAggOp::Core(a.op),
+                    op: ExecAggOp::Core(a.op.clone()),
                     out_spec: spec.clone(),
                     arg_prog: a.arg.as_ref().map(|re| compile_core_row_expr(re, prog)),
                 })
@@ -1980,6 +1966,14 @@ fn eval_core_plan_to_table(
                 return Err(Box::new(VmStep::Wrong));
             };
             Ok(op_shuffle(t, seed_from_bigint(n), cfg))
+        }
+        Plan::Unnest {
+            input,
+            col,
+            separator,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_unnest(t, col, separator.as_deref(), cfg).map_err(VmStep::boxed_op_err)
         }
         Plan::PivotLonger {
             input,
@@ -2826,7 +2820,9 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
         (HostOp::ArgsGet, [Val::CapArgs]) => {
             VmStep::Ok(Val::List(w.args.iter().cloned().map(Val::Text).collect()))
         }
-        (HostOp::ClockNow, [Val::CapClock]) => VmStep::Ok(Val::Timestamp(w.clock_micros.clone())),
+        (HostOp::ClockNow, [Val::CapClock(fixed)]) => VmStep::Ok(Val::Timestamp(
+            fixed.clone().unwrap_or_else(|| w.clock_micros.clone()),
+        )),
         (HostOp::ConsolePrint, [Val::CapConsole { handle: h, allows }, Val::Text(msg)]) => {
             if let Some(bug) = check_core_export_gate(*h, allows, w) {
                 return VmStep::Stopped(bug);
@@ -3193,7 +3189,7 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
 fn build_core_entry_cap(ty: &Ty) -> Option<Val> {
     match ty {
         Ty::Args => Some(Val::CapArgs),
-        Ty::Clock => Some(Val::CapClock),
+        Ty::Clock => Some(Val::CapClock(None)),
         Ty::Console(allows) => Some(Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),

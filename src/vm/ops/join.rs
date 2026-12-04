@@ -6,14 +6,16 @@
 //!   direct columnar batch gather (zero `TableRow` / `Val` boxing), and parallel
 //!   left-batch probing via `std::thread::scope`.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
 use crate::core::check::{build_joined_cols, resolve_join_pairs};
 use crate::core::syntax::{BugKind, ColSpec, Ident, JoinKind, JoinOn, Suffixes, TableTy, TagSet};
-use crate::oracle::value::{Bug, Val, format_diag_detail};
+use crate::oracle::value::{Bug, Val, format_diag_detail, val_cmp};
+use crate::runtime::ir::{AsofDirection, AsofJoin};
 use crate::vm::batch::{Batch, Column, ColumnData, NullBitmapBuilder};
-use crate::vm::key::{FastHasher, eq_col_cells, hash_row_key};
+use crate::vm::key::{FastHasher, KeyTuple, eq_col_cells, hash_row_key, row_coords};
 use crate::vm::ops::{OpErr, OpExecConfig, VmMode, VmTable};
 use crate::vm::parallel::parallel_map_ref;
 
@@ -223,22 +225,18 @@ fn gather_right_column(
         return Column::from_vals(out_spec, &[]);
     }
 
-    let first_non_empty = right_batches.iter().find(|b| !b.is_empty());
-    let Some(sample_b) = first_non_empty else {
+    let Some(first_match) = r_refs.iter().flatten().next() else {
         let vals = vec![Val::OptNone; n];
         return Column::from_vals(out_spec, &vals);
     };
-    let sample_col = &sample_b.cols[rk_idx];
+    let sample_col = &right_batches[first_match.batch_idx as usize].cols[rk_idx];
     let sample_has_validity = sample_col.validity.is_some();
     let sample_disc = std::mem::discriminant(&sample_col.data);
     let uniform_typed = !matches!(
         sample_col.data,
         ColumnData::Generic(_) | ColumnData::Unit(_)
-    ) && right_batches.iter().all(|b| {
-        if b.is_empty() {
-            return true;
-        }
-        let c = &b.cols[rk_idx];
+    ) && r_refs.iter().flatten().all(|rr| {
+        let c = &right_batches[rr.batch_idx as usize].cols[rk_idx];
         c.validity.is_some() == sample_has_validity
             && std::mem::discriminant(&c.data) == sample_disc
     });
@@ -580,6 +578,133 @@ fn gather_joined_batches(
     out_batches
 }
 
+pub(crate) fn op_asof_join(
+    left: &VmTable,
+    right: &VmTable,
+    spec: &AsofJoin,
+    cfg: &OpExecConfig,
+) -> Result<VmTable, OpErr> {
+    let out_cols = spec
+        .output_cols(&left.cols, &right.cols)
+        .map_err(|e| OpErr::Failed(e.to_string()))?;
+    let index = |table: &VmTable, name: &str| {
+        table
+            .find_col_idx(name)
+            .ok_or_else(|| OpErr::Failed(format!("asof_join input is missing column `{name}`")))
+    };
+    let lt = index(left, &spec.time)?;
+    let rt = index(right, &spec.time)?;
+    let mut groups: FastMap<KeyTuple, (Vec<RowRef>, Vec<RowRef>)> = FastMap::default();
+    for (table, time, is_left) in [(left, lt, true), (right, rt, false)] {
+        let keys = spec
+            .by
+            .iter()
+            .map(|name| index(table, name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (global_idx, (batch_idx, row_idx)) in row_coords(&table.batches).enumerate() {
+            let b = &table.batches[batch_idx as usize];
+            let row = usize::from(row_idx);
+            if b.cols[time].is_null(row) {
+                continue;
+            }
+            let key = KeyTuple::new(keys.iter().map(|&i| b.cols[i].get_val(row)).collect());
+            let group = groups.entry(key).or_default();
+            let target = if is_left { &mut group.0 } else { &mut group.1 };
+            target.push(RowRef {
+                batch_idx,
+                row_idx,
+                global_idx,
+            });
+        }
+    }
+    let lcmp = |a: &RowRef, b: &RowRef| cmp_asof_time(left, lt, a, left, lt, b);
+    let rcmp = |a: &RowRef, b: &RowRef| cmp_asof_time(right, rt, a, right, rt, b);
+    let mut matches = vec![None; left.total_rows()];
+    for (mut queries, mut candidates) in groups.into_values() {
+        if candidates.is_empty() || queries.is_empty() {
+            continue;
+        }
+        if !queries.is_sorted_by(|a, b| lcmp(a, b).is_le()) {
+            queries.sort_by(lcmp);
+        }
+        if !candidates.is_sorted_by(|a, b| rcmp(a, b).is_le()) {
+            candidates.sort_by(rcmp);
+        }
+        candidates.dedup_by(|a, b| rcmp(a, b).is_eq());
+
+        let mut next = 0;
+        for query in queries {
+            while let Some(candidate) = candidates.get(next) {
+                let ord = cmp_asof_time(right, rt, candidate, left, lt, &query);
+                let advance = match spec.direction {
+                    AsofDirection::Backward => ord.is_le(),
+                    AsofDirection::Forward => ord.is_lt(),
+                };
+                if !advance {
+                    break;
+                }
+                next += 1;
+            }
+            matches[query.global_idx] = match spec.direction {
+                AsofDirection::Backward => next.checked_sub(1).map(|i| candidates[i]),
+                AsofDirection::Forward => candidates.get(next).copied(),
+            };
+        }
+    }
+    let rkeep = spec.payload_indices(&right.cols);
+    let mut batches = Vec::new();
+    let mut pos = 0;
+    for b in &left.batches {
+        let active = b.active_indices();
+        let end = pos + active.len();
+        batches.extend(gather_joined_batches(
+            b,
+            right,
+            &rkeep,
+            &out_cols,
+            &active,
+            &matches[pos..end],
+            b.selection.is_none(),
+            true,
+            false,
+            cfg.batch_size,
+        ));
+        pos = end;
+    }
+    Ok(VmTable {
+        cols: out_cols,
+        batches,
+    })
+}
+
+fn cmp_asof_time(
+    a: &VmTable,
+    ai: usize,
+    ar: &RowRef,
+    b: &VmTable,
+    bi: usize,
+    br: &RowRef,
+) -> Ordering {
+    let ac = &a.batches[ar.batch_idx as usize].cols[ai];
+    let bc = &b.batches[br.batch_idx as usize].cols[bi];
+    let ar = usize::from(ar.row_idx);
+    let br = usize::from(br.row_idx);
+    match (&ac.data, &bc.data) {
+        (ColumnData::Int(a), ColumnData::Int(b))
+        | (ColumnData::Date(a), ColumnData::Date(b))
+        | (ColumnData::Timestamp(a), ColumnData::Timestamp(b)) => a[ar].cmp(&b[br]),
+        _ => {
+            fn present(value: &Val) -> &Val {
+                match value {
+                    Val::OptSome(inner) => inner,
+                    other => other,
+                }
+            }
+            val_cmp(present(&ac.get_val(ar)), present(&bc.get_val(br)))
+        }
+    }
+}
+
 /// Execute a vectorized Hash Join over two borrowed [`VmTable`]s.
 pub fn op_hash_join(
     kind: JoinKind,
@@ -614,8 +739,11 @@ fn join_build_left(
     use crate::vm::key::row_coords;
     let core = cfg.mode == VmMode::CoreV01;
     let existence_only = matches!(kind, JoinKind::Semi | JoinKind::Anti);
-    let outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
-    let right_unique = !existence_only && kind != JoinKind::InnerMany;
+    let outer = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
+    let right_unique = !existence_only && !matches!(kind, JoinKind::InnerMany | JoinKind::LeftMany);
     let left_unique = matches!(kind, JoinKind::InnerOne | JoinKind::LeftOne);
     let RightIndex::Generic(index) = build_right_index(&left.batches, left_keys, false) else {
         return Err(OpErr::Wrong);
@@ -802,7 +930,10 @@ fn op_hash_join_core(
         );
     }
     let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
-    let is_left_outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left_outer = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let total_left = left.total_rows();
     let batch_size = cfg.batch_size;
 
@@ -1022,7 +1153,7 @@ fn op_hash_join_exec(
     };
     let l_key_idxs: Vec<usize> = pairs.iter().map(|&(l, _)| l).collect();
     let r_key_idxs: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
-    let single_match_right = !matches!(kind, JoinKind::InnerMany);
+    let single_match_right = !matches!(kind, JoinKind::InnerMany | JoinKind::LeftMany);
     let swap = left.total_rows() < right.total_rows();
 
     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
@@ -1122,7 +1253,10 @@ fn op_hash_join_exec(
         });
     }
 
-    let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let check_right_unique = matches!(
         kind,
         JoinKind::InnerOne | JoinKind::InnerManyToOne | JoinKind::LeftOne | JoinKind::LeftManyToOne

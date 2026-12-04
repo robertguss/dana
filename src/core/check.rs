@@ -658,6 +658,7 @@ fn run_no_free_jumps(mut stack: Vec<JumpWork<'_>>) -> bool {
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
@@ -1566,7 +1567,11 @@ fn check_ext_prim_op_arith_and_text(
 ) -> Result<LTy, CheckError> {
     match (op, args) {
         (
-            ExtPrimOp::AddFloat | ExtPrimOp::SubFloat | ExtPrimOp::MulFloat | ExtPrimOp::DivFloat,
+            ExtPrimOp::AddFloat
+            | ExtPrimOp::SubFloat
+            | ExtPrimOp::MulFloat
+            | ExtPrimOp::DivFloat
+            | ExtPrimOp::MathPow,
             [
                 LTy {
                     ty: Ty::Float,
@@ -1579,7 +1584,12 @@ fn check_ext_prim_op_arith_and_text(
             ],
         ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(pc))),
         (
-            ExtPrimOp::NegFloat | ExtPrimOp::AbsFloat,
+            ExtPrimOp::NegFloat
+            | ExtPrimOp::AbsFloat
+            | ExtPrimOp::MathSqrt
+            | ExtPrimOp::MathExp
+            | ExtPrimOp::MathLn
+            | ExtPrimOp::MathLog10,
             [
                 LTy {
                     ty: Ty::Float,
@@ -2874,6 +2884,148 @@ fn check_ext_prim_op_stats_and_misc(
     }
 }
 
+pub(crate) fn check_ext_prim_op_map_list(
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+    full_tags: impl Fn(&LTy) -> TagSet,
+) -> Result<LTy, CheckError> {
+    use ExtPrimOp::*;
+    match (op, args) {
+        (
+            MapSize,
+            [
+                LTy {
+                    ty: Ty::Map { .. },
+                    tags,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, tags.union(pc))),
+        (
+            MapHas | MapRemove,
+            [
+                map @ LTy {
+                    ty: Ty::Map { key, .. },
+                    tags,
+                },
+                query,
+            ],
+        ) if query.ty == key.ty && is_equatable_ty(&key.ty) => {
+            let ty = if *op == MapHas {
+                Ty::Bool
+            } else {
+                map.ty.clone()
+            };
+            Ok(LTy::new(
+                ty,
+                tags.union(&full_tags(key)).union(&query.tags).union(pc),
+            ))
+        }
+        (
+            MapKeys | MapValues | MapEntries,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+            ],
+        ) => {
+            let elem = match op {
+                MapKeys => key.clone(),
+                MapValues => val.clone(),
+                _ => Box::new(LTy::public(Ty::Tuple(vec![*key.clone(), *val.clone()]))),
+            };
+            Ok(LTy::new(Ty::List(elem), tags.union(pc)))
+        }
+        (
+            MapInsert,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+                query,
+                value,
+            ],
+        ) if query.ty == key.ty && value.ty == val.ty && is_equatable_ty(&key.ty) => Ok(LTy::new(
+            Ty::Map {
+                key: Box::new(key.add_tags(&query.tags)),
+                val: Box::new(val.add_tags(&value.tags)),
+            },
+            tags.union(&full_tags(key)).union(&query.tags).union(pc),
+        )),
+        (
+            MapMerge,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+                LTy {
+                    ty:
+                        Ty::Map {
+                            key: rhs_key,
+                            val: rhs_val,
+                        },
+                    tags: rhs_tags,
+                },
+            ],
+        ) if rhs_key.ty == key.ty && rhs_val.ty == val.ty && is_equatable_ty(&key.ty) => {
+            Ok(LTy::new(
+                Ty::Map {
+                    key: Box::new(key.add_tags(&rhs_key.tags)),
+                    val: Box::new(val.add_tags(&rhs_val.tags)),
+                },
+                tags.union(rhs_tags)
+                    .union(&full_tags(key))
+                    .union(&full_tags(rhs_key))
+                    .union(pc),
+            ))
+        }
+        (
+            ListReverse,
+            [
+                list @ LTy {
+                    ty: Ty::List(_),
+                    tags,
+                },
+            ],
+        ) => Ok(LTy::new(list.ty.clone(), tags.union(pc))),
+        (
+            ListSlice,
+            [
+                list @ LTy {
+                    ty: Ty::List(_),
+                    tags,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: start,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: len,
+                },
+            ],
+        ) => Ok(LTy::new(
+            list.ty.clone(),
+            tags.union(start).union(len).union(pc),
+        )),
+        (
+            ListSort,
+            [
+                list @ LTy {
+                    ty: Ty::List(elem),
+                    tags,
+                },
+            ],
+        ) if is_ordered_scalar_ty(&elem.ty) => {
+            Ok(LTy::new(list.ty.clone(), tags.union(&elem.tags).union(pc)))
+        }
+        _ => err("ill-typed Map/List primitive"),
+    }
+}
+
 fn check_ext_prim_op(
     prog: &Program,
     pc: &TagSet,
@@ -2881,7 +3033,35 @@ fn check_ext_prim_op(
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
     match op {
-        ExtPrimOp::AddFloat
+        ExtPrimOp::ScalarStdlib(op) => {
+            let (inputs, output) = op.signature();
+            if !args.iter().map(|arg| &arg.ty).eq(inputs) {
+                return err("ill-typed scalar standard library primitive");
+            }
+            let tags = args
+                .iter()
+                .fold(pc.clone(), |tags, arg| tags.union(&arg.tags));
+            Ok(LTy::new(output, tags))
+        }
+        ExtPrimOp::MapSize
+        | ExtPrimOp::MapHas
+        | ExtPrimOp::MapKeys
+        | ExtPrimOp::MapValues
+        | ExtPrimOp::MapInsert
+        | ExtPrimOp::MapRemove
+        | ExtPrimOp::MapMerge
+        | ExtPrimOp::MapEntries
+        | ExtPrimOp::ListReverse
+        | ExtPrimOp::ListSlice
+        | ExtPrimOp::ListSort => {
+            check_ext_prim_op_map_list(pc, op, args, |lty| prog.lty_full_tags(lty))
+        }
+        ExtPrimOp::MathSqrt
+        | ExtPrimOp::MathPow
+        | ExtPrimOp::MathExp
+        | ExtPrimOp::MathLn
+        | ExtPrimOp::MathLog10
+        | ExtPrimOp::AddFloat
         | ExtPrimOp::SubFloat
         | ExtPrimOp::MulFloat
         | ExtPrimOp::DivFloat
@@ -4276,6 +4456,15 @@ fn check_ext_host_op_fake_io_and_net(
 ) -> Result<LTy, CheckError> {
     let spec_ok = check_in_spec_in_mode(mode, in_spec);
     match (op, args) {
+        (
+            ExtHostOp::FakeClock,
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags,
+                },
+            ],
+        ) if spec_ok => Ok(LTy::new(Ty::Clock, tags.union(pc))),
         (
             ExtHostOp::FakeArgsOf,
             [
@@ -5793,7 +5982,8 @@ fn check_ext_host_op_with_mode(
             check_s3_op(prog, pc, in_spec, op, args, mode)
         }
         ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args, mode),
-        ExtHostOp::FakeArgsOf
+        ExtHostOp::FakeClock
+        | ExtHostOp::FakeArgsOf
         | ExtHostOp::ArgsFirst
         | ExtHostOp::FakeFilesInMemory
         | ExtHostOp::FakeWriteFiles { .. }
@@ -5911,7 +6101,10 @@ pub fn build_joined_cols(
                 .iter()
                 .filter(|rc| !same_key_names.contains(&rc.name))
                 .collect();
-            let is_left_outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+            let is_left_outer = matches!(
+                kind,
+                JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+            );
             let l_updated: Vec<ColSpec> = l_cols
                 .iter()
                 .map(|lc| {
@@ -6045,6 +6238,22 @@ fn check_agg_item_arc(
     };
     let base_ctx = in_tt.row_tags.union(&ord_tags);
     match (&item.op, &item.arg) {
+        (AggOp::ArgExtremum { by, .. }, Some(re)) => {
+            let (s_ty, r_tags) = check_row_expr_arc(prog, env, &in_tt.cols, re)?;
+            let key = in_tt
+                .find_col(by)
+                .ok_or_else(|| CheckError::new(format!("unknown aggregate by column '{by}'")))?;
+            if !is_ordered_scalar_ty(&base_of_scalar(&key.ty).to_ty()) {
+                return err("arg_min/arg_max requires an ordered by column");
+            }
+            Ok(ColSpec {
+                name: item.name.clone(),
+                ty: ensure_option_scalar(&s_ty),
+                tags: r_tags.union(&base_ctx).union(&key.tags),
+                bucketed: false,
+                agg_kind: kind,
+            })
+        }
         (AggOp::Count, None) => Ok(ColSpec {
             name: item.name.clone(),
             ty: ScalarTy::Int,
@@ -6158,6 +6367,19 @@ fn check_agg_item_arc(
             } else {
                 err("min/max requires ordered scalar argument")
             }
+        }
+        (AggOp::StringAgg(_), Some(expr)) => {
+            let (ty, tags) = check_row_expr_arc(prog, env, &in_tt.cols, expr)?;
+            if base_of_scalar(&ty) != &ScalarTy::Text {
+                return err("string_agg requires Text or Text?");
+            }
+            Ok(ColSpec {
+                name: item.name.clone(),
+                ty: ScalarTy::Option(Box::new(ScalarTy::Text)),
+                tags: tags.union(&base_ctx),
+                bucketed: false,
+                agg_kind: kind,
+            })
         }
         (crate::core::syntax::AggOp::First | crate::core::syntax::AggOp::Last, Some(re)) => {
             let (s_ty, r_tags) = check_row_expr_arc(prog, env, &in_tt.cols, re)?;
@@ -7436,6 +7658,7 @@ fn infer_branch_lty_arc(
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. }
@@ -8151,6 +8374,9 @@ fn infer_quick_plan_unary_step(
                 .to_lty(cur_pc),
             )
         }
+        Plan::Unnest { col, .. } => unnest_table_ty(tt, col)
+            .ok()
+            .map(|out| PlanTy::Table(out).to_lty(cur_pc)),
         Plan::PivotLonger {
             cols,
             names_to,
@@ -8974,6 +9200,7 @@ fn check_ir_iter(
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
@@ -9725,6 +9952,27 @@ pub(crate) fn check_plan_arc(
     .map(CheckedIr::into_plan_ty)
 }
 
+pub(crate) fn unnest_table_ty(mut tt: TableTy, col: &str) -> Result<TableTy, CheckError> {
+    let Some(source) = tt.find_col(col) else {
+        return err("Unnest references missing column");
+    };
+    if source.ty != ScalarTy::Text
+        && !matches!(&source.ty, ScalarTy::Option(inner) if **inner == ScalarTy::Text)
+    {
+        return err("Unnest requires a Text or Text? column");
+    }
+    tt.row_tags = tt.row_tags.union(&source.tags);
+    tt.cols = tt
+        .cols
+        .into_iter()
+        .map(|spec| spec.for_unnest(col))
+        .collect();
+    tt.grouped_by = None;
+    tt.summarized = false;
+    tt.distinct_by = None;
+    Ok(tt)
+}
+
 fn check_plan_unary_step(
     prog: &Program,
     env: &ArcTyEnv,
@@ -10462,6 +10710,13 @@ fn check_plan_unary_step(
             }
             PlanTy::Dynamic(_) => err("cannot PivotWider on DynamicTable"),
         },
+        Plan::Unnest { col, separator, .. } => match in_plan {
+            PlanTy::Table(tt) if !separator.as_ref().is_some_and(String::is_empty) => {
+                unnest_table_ty(tt, col).map(PlanTy::Table)
+            }
+            PlanTy::Table(_) => err("Unnest requires a non-empty separator"),
+            PlanTy::Dynamic(_) => err("cannot Unnest on DynamicTable"),
+        },
         Plan::PivotLonger {
             cols,
             names_to,
@@ -10762,6 +11017,7 @@ fn run_is_pure(mut stack: Vec<PureWork<'_>>) -> bool {
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => stack.push(PureWork::Plan(input)),

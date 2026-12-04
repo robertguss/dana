@@ -122,7 +122,7 @@ static bool token_continues_after(int tok) {
         case COMMA: case DOT: case ASSIGN: case PIPE:
         case AND: case OR: case NOT: case IS: case QQ:
         case EQ: case NE: case LT: case LE: case GT: case GE:
-        case PLUS: case MINUS: case STAR: case SLASH: case PERCENT:
+        case PLUS: case MINUS: case ARROW: case STAR: case SLASH: case PERCENT:
             return true;
         default:
             return false;
@@ -177,7 +177,7 @@ static bool next_line_continues(const Lexer *lx) {
 
 static int lookup_keyword(const char *s, size_t n) {
     struct { const char *kw; int tok; } table[] = {
-        {"and", AND}, {"assert", ASSERT}, {"break", BREAK}, {"case", CASE},
+        {"and", AND}, {"as", AS}, {"assert", ASSERT}, {"break", BREAK}, {"case", CASE},
         {"const", CONST}, {"continue", CONTINUE}, {"else", ELSE}, {"end", END},
         {"enum", ENUM}, {"examples", EXAMPLES}, {"expose", EXPOSE}, {"false", FALSE},
         {"fn", FN}, {"for", FOR}, {"if", IF}, {"in", IN}, {"is", IS},
@@ -267,7 +267,7 @@ static int emit(Lexer *lx, int tok, DanaLoc *loc, int sl, int sc) {
 }
 
 int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
-    (void)yylval;
+    *(int *)yylval = 0;
 
     if (lx->has_error) {
         loc->first_line = lx->err_line;
@@ -435,12 +435,14 @@ int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
                 }
             }
             if (lx->src[start] >= 'A' && lx->src[start] <= 'Z') {
+                *(int *)yylval = n == 2 && memcmp(lx->src + start, "Fn", 2) == 0;
                 return emit(lx, CAPNAME, loc, sl, sc);
             }
+            *(int *)yylval = !has_suffix && n == 4 && memcmp(lx->src + start, "from", 4) == 0;
             return emit(lx, NAME, loc, sl, sc);
         }
 
-        /* Multi-character operators & punctuation. */
+        if (c == '-' && c2 == '>') { advance(lx); advance(lx); return emit(lx, ARROW, loc, sl, sc); }
         if (c == '|' && c2 == '>') { advance(lx); advance(lx); return emit(lx, PIPE, loc, sl, sc); }
         if (c == '?' && c2 == '?') { advance(lx); advance(lx); return emit(lx, QQ, loc, sl, sc); }
         if (c == '.' && c2 == '.') { advance(lx); advance(lx); return emit(lx, DOTDOT, loc, sl, sc); }

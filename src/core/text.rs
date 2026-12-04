@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use crate::core::bigint::BigInt;
 use crate::core::stack::with_large_stack;
+use crate::core::syntax::ScalarStdlibOp;
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, BugKind, CaseArm, ChartKind, ColSpec, CompilerMetadata, ConstDecl,
     CoreVersion, CtorDecl, DataDecl, DedupeKeep, DeriveItem, Expr, ExtHostOp, ExtPrimOp, Float64,
@@ -1241,6 +1242,22 @@ fn decode_dedupe_keep(s: &SExp) -> Result<DedupeKeep, WireError> {
 
 fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
     match op {
+        ExtPrimOp::MathSqrt => atom("math-sqrt"),
+        ExtPrimOp::MathPow => atom("math-pow"),
+        ExtPrimOp::MathExp => atom("math-exp"),
+        ExtPrimOp::MathLn => atom("math-ln"),
+        ExtPrimOp::MathLog10 => atom("math-log10"),
+        ExtPrimOp::MapSize => atom("map-size"),
+        ExtPrimOp::MapHas => atom("map-has"),
+        ExtPrimOp::MapKeys => atom("map-keys"),
+        ExtPrimOp::MapValues => atom("map-values"),
+        ExtPrimOp::MapInsert => atom("map-insert"),
+        ExtPrimOp::MapRemove => atom("map-remove"),
+        ExtPrimOp::MapMerge => atom("map-merge"),
+        ExtPrimOp::MapEntries => atom("map-entries"),
+        ExtPrimOp::ListReverse => atom("list-reverse"),
+        ExtPrimOp::ListSlice => atom("list-slice"),
+        ExtPrimOp::ListSort => atom("list-sort"),
         ExtPrimOp::AddFloat => atom("add-float"),
         ExtPrimOp::SubFloat => atom("sub-float"),
         ExtPrimOp::MulFloat => atom("mul-float"),
@@ -1272,6 +1289,27 @@ fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
         ExtPrimOp::RegexExtract => atom("regex-extract"),
         ExtPrimOp::RegexReplace => atom("regex-replace"),
         ExtPrimOp::JsonGet => atom("json-get"),
+        ExtPrimOp::ScalarStdlib(op) => atom(match op {
+            ScalarStdlibOp::TextSplit => "text-split",
+            ScalarStdlibOp::TextLines => "text-lines",
+            ScalarStdlibOp::TextReplace => "text-replace",
+            ScalarStdlibOp::TextIndexOf => "text-index-of",
+            ScalarStdlibOp::TextPadLeft => "text-pad-left",
+            ScalarStdlibOp::TextPadRight => "text-pad-right",
+            ScalarStdlibOp::JsonInt => "json-int",
+            ScalarStdlibOp::JsonDecimal => "json-decimal",
+            ScalarStdlibOp::JsonFloat => "json-float",
+            ScalarStdlibOp::JsonBool => "json-bool",
+            ScalarStdlibOp::DateParse => "date-parse",
+            ScalarStdlibOp::DateFormat => "date-format",
+            ScalarStdlibOp::DateMonth => "date-month",
+            ScalarStdlibOp::DateDay => "date-day",
+            ScalarStdlibOp::DateAddDuration => "date-add-duration",
+            ScalarStdlibOp::DateDiff => "date-diff",
+            ScalarStdlibOp::TimestampParse => "timestamp-parse",
+            ScalarStdlibOp::TimestampFormat => "timestamp-format",
+            ScalarStdlibOp::TimestampEpochSeconds => "timestamp-epoch-seconds",
+        }),
         ExtPrimOp::TryParseDate => atom("try-parse-date"),
         ExtPrimOp::TryParseInt => atom("try-parse-int"),
         ExtPrimOp::TryParseDecimal => atom("try-parse-decimal"),
@@ -1411,6 +1449,22 @@ fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
 fn decode_ext_prim_op(s: &SExp) -> Result<ExtPrimOp, WireError> {
     match s {
         SExp::Atom(a) => match a.as_str() {
+            "math-sqrt" => Ok(ExtPrimOp::MathSqrt),
+            "math-pow" => Ok(ExtPrimOp::MathPow),
+            "math-exp" => Ok(ExtPrimOp::MathExp),
+            "math-ln" => Ok(ExtPrimOp::MathLn),
+            "math-log10" => Ok(ExtPrimOp::MathLog10),
+            "map-size" => Ok(ExtPrimOp::MapSize),
+            "map-has" => Ok(ExtPrimOp::MapHas),
+            "map-keys" => Ok(ExtPrimOp::MapKeys),
+            "map-values" => Ok(ExtPrimOp::MapValues),
+            "map-insert" => Ok(ExtPrimOp::MapInsert),
+            "map-remove" => Ok(ExtPrimOp::MapRemove),
+            "map-merge" => Ok(ExtPrimOp::MapMerge),
+            "map-entries" => Ok(ExtPrimOp::MapEntries),
+            "list-reverse" => Ok(ExtPrimOp::ListReverse),
+            "list-slice" => Ok(ExtPrimOp::ListSlice),
+            "list-sort" => Ok(ExtPrimOp::ListSort),
             "add-float" => Ok(ExtPrimOp::AddFloat),
             "sub-float" => Ok(ExtPrimOp::SubFloat),
             "mul-float" => Ok(ExtPrimOp::MulFloat),
@@ -1442,6 +1496,27 @@ fn decode_ext_prim_op(s: &SExp) -> Result<ExtPrimOp, WireError> {
             "regex-extract" => Ok(ExtPrimOp::RegexExtract),
             "regex-replace" => Ok(ExtPrimOp::RegexReplace),
             "json-get" => Ok(ExtPrimOp::JsonGet),
+            "text-split" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextSplit)),
+            "text-lines" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextLines)),
+            "text-replace" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextReplace)),
+            "text-index-of" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextIndexOf)),
+            "text-pad-left" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextPadLeft)),
+            "text-pad-right" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TextPadRight)),
+            "json-int" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::JsonInt)),
+            "json-decimal" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::JsonDecimal)),
+            "json-float" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::JsonFloat)),
+            "json-bool" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::JsonBool)),
+            "date-parse" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateParse)),
+            "date-format" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateFormat)),
+            "date-month" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateMonth)),
+            "date-day" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateDay)),
+            "date-add-duration" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateAddDuration)),
+            "date-diff" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::DateDiff)),
+            "timestamp-parse" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TimestampParse)),
+            "timestamp-format" => Ok(ExtPrimOp::ScalarStdlib(ScalarStdlibOp::TimestampFormat)),
+            "timestamp-epoch-seconds" => Ok(ExtPrimOp::ScalarStdlib(
+                ScalarStdlibOp::TimestampEpochSeconds,
+            )),
             "try-parse-date" => Ok(ExtPrimOp::TryParseDate),
             "try-parse-int" => Ok(ExtPrimOp::TryParseInt),
             "try-parse-decimal" => Ok(ExtPrimOp::TryParseDecimal),
@@ -1748,6 +1823,7 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
             atom("write-private"),
             encode_write_private_target(*tg),
         ]),
+        ExtHostOp::FakeClock => atom("fake-clock"),
         ExtHostOp::FakeArgsOf => atom("fake-args-of"),
         ExtHostOp::ArgsFirst => atom("args-first"),
         ExtHostOp::FakeFilesInMemory => atom("fake-files-in-memory"),
@@ -1901,6 +1977,7 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
 fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
     match s {
         SExp::Atom(a) => match a.as_str() {
+            "fake-clock" => Ok(ExtHostOp::FakeClock),
             "fake-args-of" => Ok(ExtHostOp::FakeArgsOf),
             "args-first" => Ok(ExtHostOp::ArgsFirst),
             "fake-files-in-memory" => Ok(ExtHostOp::FakeFilesInMemory),
@@ -2432,6 +2509,7 @@ fn encode_join_kind(k: JoinKind) -> SExp {
         JoinKind::InnerManyToOne => atom("inner-many-to-one"),
         JoinKind::InnerMany => atom("inner-many"),
         JoinKind::LeftOne => atom("left-one"),
+        JoinKind::LeftMany => atom("left-many"),
         JoinKind::LeftManyToOne => atom("left-many-to-one"),
         JoinKind::Semi => atom("semi"),
         JoinKind::Anti => atom("anti"),
@@ -2445,6 +2523,7 @@ fn decode_join_kind(s: &SExp) -> Result<JoinKind, WireError> {
             "inner-many-to-one" => Ok(JoinKind::InnerManyToOne),
             "inner-many" => Ok(JoinKind::InnerMany),
             "left-one" => Ok(JoinKind::LeftOne),
+            "left-many" => Ok(JoinKind::LeftMany),
             "left-many-to-one" => Ok(JoinKind::LeftManyToOne),
             "semi" => Ok(JoinKind::Semi),
             "anti" => Ok(JoinKind::Anti),
@@ -2489,7 +2568,7 @@ fn decode_join_on(s: &SExp) -> Result<JoinOn, WireError> {
     }
 }
 
-fn encode_agg_op(op: AggOp) -> SExp {
+fn encode_agg_op(op: &AggOp) -> SExp {
     match op {
         AggOp::Count => atom("count"),
         AggOp::CountIf => atom("count-if"),
@@ -2504,6 +2583,14 @@ fn encode_agg_op(op: AggOp) -> SExp {
         AggOp::Max => atom("max"),
         AggOp::First => atom("first"),
         AggOp::Last => atom("last"),
+        AggOp::StringAgg(sep) => SExp::List(vec![atom("string-agg"), SExp::Str(sep.clone())]),
+        AggOp::ArgExtremum { by, dir } => SExp::List(vec![
+            atom(match dir {
+                SortDir::Asc => "arg-min",
+                SortDir::Desc => "arg-max",
+            }),
+            encode_ident(by),
+        ]),
     }
 }
 
@@ -2525,6 +2612,17 @@ fn decode_agg_op(s: &SExp) -> Result<AggOp, WireError> {
             _ => err("invalid AggOp"),
         },
         SExp::List(xs) => match xs.as_slice() {
+            [SExp::Atom(name), SExp::Str(sep)] if name == "string-agg" => {
+                Ok(AggOp::StringAgg(sep.clone()))
+            }
+            [SExp::Atom(t), by] if t == "arg-min" || t == "arg-max" => Ok(AggOp::ArgExtremum {
+                by: decode_ident(by)?,
+                dir: if t == "arg-min" {
+                    SortDir::Asc
+                } else {
+                    SortDir::Desc
+                },
+            }),
             [SExp::Atom(t), b] if t == "percentile" => {
                 Ok(AggOp::Percentile(Float64::from_bits(decode_nat(b)?)))
             }
@@ -2538,7 +2636,7 @@ fn encode_agg_item(a: &AggItem) -> SExp {
     SExp::List(vec![
         atom("agg"),
         encode_ident(&a.name),
-        encode_agg_op(a.op),
+        encode_agg_op(&a.op),
         encode_opt(&a.arg, encode_row_expr),
     ])
 }
@@ -2900,6 +2998,7 @@ fn encode_expr(expr: &Expr) -> SExp {
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
@@ -3298,6 +3397,12 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             encode_ident(values_from),
             SExp::List(static_cols.iter().map(|c| encode_ident(c)).collect()),
             encode_literal(fill),
+        ]),
+        Plan::Unnest { col, separator, .. } => SExp::List(vec![
+            atom("unnest"),
+            in_sexp,
+            encode_ident(col),
+            encode_opt(separator, |sep| SExp::Str(sep.clone())),
         ]),
         Plan::PivotLonger {
             cols,
@@ -3701,7 +3806,10 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Plan(a));
                     }
                     [SExp::Atom(t), a, _, _]
-                        if matches!(t.as_str(), "summarize" | "summary-post" | "redact") =>
+                        if matches!(
+                            t.as_str(),
+                            "summarize" | "summary-post" | "redact" | "unnest"
+                        ) =>
                     {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
@@ -4052,6 +4160,11 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
             _ => err("invalid Plan S-expression"),
         },
         [SExp::Atom(t), _, b, c] => match t.as_str() {
+            "unnest" => Ok(Plan::Unnest {
+                input: Box::new(input),
+                col: decode_ident(b)?,
+                separator: decode_opt(c, decode_str_only)?,
+            }),
             "summarize" => Ok(Plan::Summarize {
                 input: Box::new(input),
                 aggs: map_decode(as_list(b)?, decode_agg_item)?,

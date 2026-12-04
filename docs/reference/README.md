@@ -52,7 +52,7 @@ Key design rules:
 - **Explicit capabilities, zero ambient authority.** `main` receives every I/O capability as a
   typed parameter (`Args`, `ReadFiles`, `WriteFiles(...)`, `ReadDB(...)`, `WriteTable(...)`,
   `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `S3Allow(...)`, `Console`,
-  `Secret(...)`). Functions without capability parameters are **pure** and can run inside
+  `Clock`, `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
 - **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
   `main ... : Result(Int, E)` exits with `n` for `Ok(n)`. For `Error(e)` it writes `e` to stderr
@@ -85,12 +85,18 @@ lowercase hyphenated paths; `CourseOutcomes` -> `course-outcomes.dana`).
 module MyApp
 expose public_fn, MySchema, MyEnum(..)
 use Stats
-use Helpers
-use Helpers { helper_a, HelperType }
+use Helpers.{helper_a, HelperType}
+use Enrollment as Classes
 ```
 
 - Built-in stdlib namespaces (`Stats`, `Report`, `Table`, `Json`, `Args`, `Files`, `DB`, `Console`,
-  `Https`, `LocalHttp`, `LocalSocket`, `Secret`) require no disk files; declare `use Stats` when calling `Stats.*`.
+  `Https`, `LocalHttp`, `LocalSocket`, `S3`, `Secret`, `Clock`, `List`, `Map`, `Math`, `Text`,
+  `Date`, `Timestamp`) require no disk files. Declare `use Stats` before calling `Stats.*` in a
+  module. The same rule applies to local and vendored namespaces.
+- `use Helpers.{helper_a, HelperType}` brings the selected exposed names into scope.
+  `use Helpers { helper_a, HelperType }` also works. `use Enrollment as Classes` gives the
+  namespace the local name `Classes`. Call an exposed function as `Classes.read(...)` or use an
+  exposed type such as `Table(Classes.Student)`. Each module can define its own private types.
 - Source files are UTF-8. Invisible formatting/bidi/zero-width control characters are a lexing
   error anywhere in source, including comments and strings; write `"\u{200B}"` instead.
 
@@ -196,6 +202,55 @@ immediately before a closing delimiter, `.`, `|>`, or any binary operator other 
      (or `at_midnight_in_tz(d, tz)`), `.ts.in_tz("America/Chicago") : Text`,
      `.ts.date_in_tz("America/Chicago") : Date`, `ts + dur : Timestamp`, `ts1 - ts2 : Duration`.
 
+   - **Math:** With `use Math`, call `Math.sqrt(x)`, `Math.pow(x, y)`, `Math.exp(x)`,
+     `Math.ln(x)`, and `Math.log10(x)` on `Float` values. `Math.min(x, y)` and
+     `Math.max(x, y)` accept two values of the same numeric type.
+   - **Text transformations:** Call `Text.split(text, separator)`, `Text.lines(text)`,
+     `Text.replace(text, needle, replacement)`, `Text.index_of(text, needle)`,
+     `Text.pad_left(text, width, fill)`, and `Text.pad_right(text, width, fill)`. Each also
+     works as a method on `text`. Split and lines return `List(Text)`. Split preserves empty
+     fields, including at either end. Lines recognizes LF and CRLF and omits the empty
+     field after a final newline. Replace changes every non-overlapping match. Index lookup
+     returns a zero-based Unicode character offset or `none`. Padding counts Unicode
+     characters, repeats the fill to reach width, and defaults to spaces.
+   - **JSON extraction on Text:** `payload.json_text(path)` is an alias for
+     `payload.json_get(path)`. It returns selected strings directly and renders other
+     JSON values as compact text. `.json_int(path)`, `.json_decimal(path)`,
+     `.json_float(path)`, and `.json_bool(path)` return the corresponding optional type.
+     A typed method returns `none` for malformed JSON, a missing path, a mismatched JSON
+     type, or a number outside the target type's range or precision. Paths accept keys
+     and zero-based array indexes, as in `$.items[0].amount`.
+   - **Calendar formats:** `Date.parse(text, fmt)` and `Timestamp.parse(text, fmt)` return
+     optional values. The format must match the entire input. Both accept `%Y`, `%m`,
+     `%d`, `%F` (ISO date), and `%%` (literal percent). Timestamp also accepts
+     `%H`, `%M`, `%S`, `%T` (24-hour time), `%f` (one to six fractional-second
+     digits), `%z`, and `%:z` (UTC offsets). The timestamp defaults to UTC and formats
+     in UTC. Use `value.format(fmt)` or the namespace form, such as `Date.format(day, fmt)`.
+     `day.month` is 1–12 and `day.day` is 1–31. `timestamp.epoch_seconds` rounds down to the
+     whole Unix second. These properties also have namespace forms, such as `Date.month(day)`. Subtracting two dates produces a `Duration`. Adding a duration to a date
+     requires a whole number of days.
+
+<!-- dana-example: file -->
+```dana
+module ScalarHelpers
+use Text
+use Date
+use Timestamp
+
+test "normalize data from external files"
+  parts = Text.split("north,west", ",")
+  payload = "{\"items\":[{\"amount\":12.50}]}"
+  amount = payload.json_decimal("$.items[0].amount") ?? 0.00
+  day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
+  following_day = (day + 1.days).format("%F")
+  instant = Timestamp.parse("2024-02-29 13:15:00", "%F %T")
+  assert parts.last == "west"
+  assert amount == 12.50
+  assert following_day == "2024-03-01"
+  assert instant.some?
+end
+```
+
 <!-- dana-example: fragment -->
 ```dana
 pct = ((active.to_decimal / total.to_decimal) * 100).round(1)
@@ -222,10 +277,47 @@ Dana unifies SQL `NULL`, empty CSV cells, JSON `null`, Parquet nulls, and Excel 
 
 - **Tuples:** `(A, B)`, destructured via `(rows, bad_rows) = ...`.
 - **Lists:** `[1, 2, 3] : List(Int)` with `.size` (or `.len`), `.empty?`, `.first : T?`,
-  `.first! : T`, and immutable `.append(x)`. `List(Text)` also supports `.join(sep)` (or
+  `.last : T?`, `.first! : T`, and immutable `.append(x)` and `.concat(other)`. Index from zero
+  with `xs[i]`. Missing indices return `none`, and an optional element stays optional.
+  Transform elements with `.map(fn)`, keep matching elements with `.filter(fn)`, and combine
+  them left to right with `.fold(initial, fn)`. The fold callback takes the accumulator first.
+  `.any?(fn)` is false for an empty list and `.all?(fn)` is true. With `use List`, the callback
+  operations, `first`, `last`, and `concat` also accept the list as their first argument.
+  `List(Text)` supports `.join(sep)` (or
   `.join(sep: ",")`), concatenating elements with separator `sep` while propagating sensitivity tags.
+  Use `.reverse`, `.slice(start, len)`, and `.sort` to produce new lists. Slices use zero-based
+  offsets, treat negative arguments as zero, and end at the list boundary. Sort orders scalar
+  elements in ascending order. The same operations are available as `List.reverse(xs)`,
+  `List.slice(xs, start, len)`, and `List.sort(xs)`.
 - **Maps:** `{"Authorization": "Bearer #{token}"}` or `{requests: 0}` (`Map(K, V)`), indexed
-  via `m[key] : V?`.
+  via `m[key] : V?`. Use `.size`, `.has(key)`, `.keys`, and `.values` to inspect entries, and
+  `.insert(key, value)`, `.remove(key)`, or `.merge(other)` to produce a new map. Insertion
+  removes matching entries and appends the new pair. Merge keeps the unmatched left entries,
+  followed by the right entries. Keys, values, and loops follow entry order.
+  With `use Map`, each operation also has a namespace form, such as `Map.insert(m, "requests", 1)`.
+<!-- dana-example: file -->
+```dana
+module CollectionHelpers
+use List
+use Map
+use Math
+
+test "transform and total readings"
+  readings = [3, 1, 2]
+  scores = List.map(readings.sort, fn (reading: Int): Int = reading * 10 end)
+  total = scores.fold(0, fn (acc, score) acc + score end)
+  counts = Map.insert({north: 2}, "west", 1)
+  var entries = 0
+  for (key, count) in counts
+    entries = entries + count
+  end
+  assert scores[1] == 20
+  assert total == 60
+  assert entries == 3
+  assert Math.sqrt(9.0) == 3.0
+end
+```
+
 - **Named records (`struct`) & tagged unions (`enum`):**
 
 <!-- dana-example: file -->
@@ -263,6 +355,13 @@ end
 Named `schema` declarations sit at data boundaries (files, databases, public APIs). Inside
 pipelines, Dana infers structural table types `Table(col1: T1, col2: T2, ...)` automatically.
 
+- A column can specify its input name with `from "Raw Header"` after its type and before any tags.
+  Typed CSV, TSV, Parquet, Arrow IPC, JSONL and XLSX reads match an explicit source name
+  exactly, including case and spaces. `JsonResponse.parse_table` uses that name as a literal
+  object key. An entry in `fields:` overrides it using the canonical column name.
+  Source names must be nonempty and distinct within the schema. A column without an alias
+  uses its declared name. Tables, selectors, schema keys, and bad-row column diagnostics
+  use the declared name. Writers also emit the declared name.
 - Column constraints use `where` with `.` referring to the column value (`. > 0`,
   `. >= 0.00 and . <= 4.00`, `not .empty?`, `.contains?("@")`). Rows violating a constraint
   during `read_csv`/`read_jsonl`/`read_xlsx` are routed to `bad_rows` with
@@ -278,8 +377,8 @@ pipelines, Dana infers structural table types `Table(col1: T1, col2: T2, ...)` a
 tag counseling
 
 schema Student
-  student_id: Int [pii]
-  email: Text [pii] where .contains?("@")
+  student_id: Int from "Student ID" [pii]
+  email: Text from "Contact Email" [pii] where .contains?("@")
   gpa: Decimal? [ferpa] where . >= 0.00 and . <= 4.00
   program: Text where not .empty?
   active?: Bool
@@ -342,9 +441,13 @@ the operator, never a silently wrong result:
   `x is Variant` tests the constructor of an `Option`, `Result`, or enum value. `x is TypeName`
   performs a static type test for built-in scalar/collection types and declared types.
 - **Loops:** `for x in items ... end` (iterates lists or table rows), `while cond ... end`,
-  with `break`, `continue`, and `return` supporting optional trailing guards
+  with `for (key, value) in map ... end` for map entries. `break`, `continue`, and `return` support optional trailing guards
   (`break if not more`, `return 2 if bad`).
-- **Constants & Lambdas:** `const MAX_ROWS = 1000`, `fn(x) x + 1 end`.
+- **Constants and lambdas:** `const MAX_ROWS = 1000`, `fn(x: Int) x + 1 end`.
+  Use `Fn(Int) -> Int` for a function type and `(Fn(Int) -> Int)?` for an optional function.
+  A function parameter type supplies missing lambda parameter types. An explicit lambda return
+  type follows the closing parenthesis. Start the body on the next line or use `=` for an
+  expression body. A `return` inside a lambda exits that lambda.
 
 <!-- dana-example: fragment -->
 ```dana
@@ -371,6 +474,32 @@ Every `Table(...)` carries a compile-time schema: ordered columns `(name, Scalar
 plus table-level context tags (`row_tags`, `order_tags`). Table pipelines are **strictly pure**
 so Dana can optimize them, push eligible prefixes down into parameterized SQL, and execute
 local stages in parallel 2,048-row columnar batches.
+
+A function parameter can write `Table(active: Bool, ..R)` to accept a table with the required
+columns and any additional columns. Reusing `..R` in its return type preserves the extra
+columns. Each call retains the input column types, nullability, and sensitivity metadata.
+
+<!-- dana-example: file -->
+```dana
+module OpenRows
+
+fn keep_active(rows: Table(active: Bool, ..R)) : Table(active: Bool, ..R)
+  rows |> where(.active)
+end
+
+fn label(f: Fn(Int) -> Text) : Text
+  f(42)
+end
+
+test "open rows and typed callbacks"
+  rows = table
+    | label | active |
+    | "A"   | true   |
+  end
+  assert keep_active(rows).first!.label == "A"
+  assert label(fn (n) "Item #{n}" end) == "Item 42"
+end
+```
 
 ### 6.1 Markdown Table Literals
 
@@ -412,6 +541,8 @@ end
 | `pivot_longer` | `pivot_longer(cols: [.a, .b], names_to: "metric", values_to: "val")` — Unpivot columns into `(names_to: Text, values_to: unified_ty)`. |
 | `crosstab` | `crosstab(rows: .r, cols: .c, values: .v, fill: 0)` — Dynamic display matrix returning `DynamicTable`. |
 | `union` | `union(other)` — Concatenate two tables with identical column names and types (unions tags). |
+| `union_by_name` | Align columns by name, keep the left column order, and append right-only columns. Fill absent columns with `none`. |
+| `cross_join` | Pair each left row with every right row. The two tables must have distinct column names. |
 | `redact` | `redact(.col)` — Replace column with `"[REDACTED]"` (`Text`), clearing `col_tags(.col)`. |
 | `pseudonymize` | `pseudonymize(.col, key: secret)` — Keyed HMAC-SHA256 `Text` token, clearing `[pii]`. |
 
@@ -434,6 +565,26 @@ broken ascending by `.category`.
 | `median(.col)` | `Decimal?` or `Float?` | **No** (stays tagged — order statistic) |
 | `percentile(.col, 0.95)` | `Float?` | **No** (stays tagged — order statistic) |
 | `min(.col)`, `max(.col)`, `first(.col)`, `last(.col)` | `T?` | **No** (stays tagged — extreme/single-row) |
+| `string_agg(.col, sep: ", ")` | `Text?` | No. Joins present values in input order and returns `none` when every value is missing. |
+| `arg_min(.value, by: .key)`, `arg_max(.value, by: .key)` | `T?` | **No** (stays tagged as a single-row result) |
+
+`arg_min` and `arg_max` choose the row with the smallest or largest present `by:` key in
+each group. Use an ordered scalar column such as `Int`, `Text`, or `Date` for the key.
+Rows with missing keys are skipped. For equal keys, the first row in the input order wins.
+The result is `none` when no key is present or when the winning row has a missing value.
+The result inherits tags from the value, the key, row selection, and input ordering.
+Dana evaluates these aggregates locally, including on database-backed tables.
+
+<!-- dana-example: fragment -->
+```dana
+scores
+  |> group_by(.team)
+  |> summarize(
+       first: arg_min(.name, by: .score),
+       last: arg_max(.name, by: .score),
+       players: string_agg(.name, sep: ", ")
+     )
+```
 
 Post-aggregate expressions (including coalescing and arithmetic over aggregates) work directly
 inside `summarize`:
@@ -504,6 +655,27 @@ end
 - `crosstab(rows: .r, cols: .c, values: .v, fill: 0)` handles data-dependent columns and
   returns a display-only `DynamicTable` (printable via `console.print_table`).
 
+#### Expanding text and JSON arrays into rows
+
+```dana
+parts = rows |> unnest_split(.labels, sep: ",")
+items = events |> unnest_json_array(.items)
+```
+
+`unnest_split(.col, sep: ",")` emits one row per part using a non-empty text literal as
+the separator. Leading, trailing, and adjacent separators produce empty parts. Empty text
+produces one empty part.
+
+`unnest_json_array(.col)` emits one row per element of a JSON array. It decodes JSON strings
+as text and renders numbers, booleans, null, objects, and nested arrays as compact JSON text.
+An empty array, malformed JSON, or a non-array JSON value emits zero rows.
+
+Both verbs accept a `Text` or `Text?` column. A `none` cell emits zero rows. The selected
+column becomes non-optional `Text` in place and retains its sensitivity tags. Every output row
+copies the other columns and follows input row order and part or element order. The selected
+column's tags also join `row_tags`, since its value determines the number of rows. Existing
+`order_tags` carry through.
+
 ### 6.6 Explicit-Cardinality Joins
 
 Joins declare expected cardinality so unexpected duplicate keys **stop loudly at runtime**
@@ -530,6 +702,45 @@ enriched = orders
   |> left_join_one(paid_by_order, on: .order_id)
   |> join_many_to_one(customers, on: left.cust_id == right.id, suffixes: ("_order", "_cust"))
 ```
+
+Use `left_join_many(other, on: .key)` to keep all left rows and allow multiple matching
+right rows. Right-hand columns are optional. `full_join(other, on: .key)` also keeps
+unmatched right rows. Both sides become optional, and a shared key takes its value from
+whichever side has a row.
+
+<!-- dana-example: fragment -->
+```dana
+order_lines = orders |> left_join_many(lines, on: .order_id)
+reconciled = internal |> full_join(external, on: .invoice_id)
+calendar = days |> cross_join(regions |> select(.region))
+history = old_orders |> union_by_name(new_orders)
+```
+
+#### As-of joins
+
+```dana
+enriched = trades |> asof_join(quotes, on: .ts, by: [.ticker], direction: :backward)
+```
+
+`asof_join(other, on: .ts)` retains every left row in input order. The default
+`:backward` direction takes the latest right time at or before the left time.
+`direction: :forward` takes the earliest right time at or after the left time.
+Both directions take the first right row in input order when eligible times tie.
+
+The `on:` column must exist on both sides and have the same underlying `Int`,
+`Date`, or `Timestamp` type. Missing left times produce unmatched rows and missing
+right times are skipped. Optional `by: [.k1, .k2]` restricts matches to equal
+keys in both tables. Key types must match, and missing keys compare equal to
+missing keys. Omitting `by:` searches all right rows.
+
+The output keeps the left time and partition columns and appends the remaining
+right columns as nullable values. Unmatched rows receive `none` for those
+columns. Rename or drop overlapping payload columns before joining. Sensitivity
+from both inputs' rows, time columns, partition keys, and ordering propagates
+to the result, including when the matching columns are dropped.
+
+The local VM merges time-sorted partitions in linear time and sorts row
+references within any unsorted partition before merging.
 
 ### 6.7 Table Scalar Helpers & Pure UDFs (Zero UDF Cliff)
 
@@ -633,7 +844,7 @@ There is no unguarded manual `declassify` escape hatch. Use Dana's audited decla
    - **Clears:** `row_tags`, `order_tags`, **blending** aggregates (`count`, `count_distinct`,
      `count_if`, `sum`, `mean`, `stddev`, `variance`), and **`bucketed`** group keys.
    - **Keeps tagged:** non-bucketed sensitive group keys AND **order statistics / extremes**
-     (`min`, `max`, `median`, `percentile`, `first`, `last`) — preventing single-record outlier
+     (`min`, `max`, `median`, `percentile`, `first`, `last`, `arg_min`, `arg_max`) — preventing single-record outlier
      re-identification!
    - With `mode: :mask`, suppressed cells (and complementary suppression cells) become `none`
      and aggregate columns widen to `T?`.
@@ -778,7 +989,20 @@ without noise:
   names of child columns that mirror parent columns.
 
 A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
-`Int` column whose values are all distinct becomes `1, 2, 3, …`.
+`Int` column with at least two rows and distinct, non-null values becomes `1, 2, 3, …` if any
+of the following holds:
+
+- The column is on either side of an explicit or inferred foreign key.
+- The column is marked as a primary key in `schema.lock` or in the database, or has an
+  unconditional single-column unique index in the database.
+- Its name is `id` or ends in `_id` or `_key`.
+- Its minimum is 0 or 1 and its inclusive range width (`max - min + 1`) is at most twice
+  the number of source rows.
+
+A unique integer measure draws from its numeric copula marginal within its observed minimum and
+maximum. With `--epsilon`, Dana still clips draws from the noisy marginal to that observed
+range. It rejects collisions across the whole generated table and uses the unused integer
+nearest to the copula draw. If the range runs out of distinct integers, synthesis fails.
 
 **Mirrored columns.** A child column mirrors a column of another table, its parent, when the
 two have the same name, tags and type (nullability aside), every child key occurs with one value
@@ -788,7 +1012,8 @@ missing value counts as a value, and only the column's name enters the profile. 
 takes its key and its mirrored columns from one generated parent row, so `orders.email` equals
 `customers.email` across the join and a parent row with a missing value gives a missing value in
 its children. A child row whose key was not drawn from a parent row keeps values of its own. So
-does a column that is not nullable when the parent row's value is missing.
+does a column that is not nullable when the parent row's value is missing. A unique integer
+measure keeps its own copula marginal and range.
 
 **Foreign-key fanout.** For a child column linked to a generated parent table, the generator
 sets aside the rounded number of parent draws implied by the match share and the generated
@@ -1035,6 +1260,7 @@ end
 <!-- dana-example: file -->
 ```dana
 module HttpsPostAndNestedDemo
+use Https
 
 schema Quake
   id: Text
@@ -1103,6 +1329,9 @@ co-resident services (for example `mo serve` or local Unix admin sockets) **with
 <!-- dana-example: file -->
 ```dana
 module LocalHttpAndSocketDemo
+use LocalHttp
+use LocalSocket
+use Secret
 
 struct ProductIn
   sku: Text
@@ -1213,6 +1442,7 @@ Build self-contained HTML5 or Markdown reports with `Report.new("Title")`:
 ```dana
 module StatsChartReportDemo
 use Stats
+use Report
 
 schema Reading
   group: Text
@@ -1301,6 +1531,9 @@ captures tables passed to `print_table`). Use `List` properties `.size` (or `.le
 <!-- dana-example: file -->
 ```dana
 module FakeCapsDemo
+use Args
+use Files
+use Console
 
 schema Row
   k: Text
@@ -1330,6 +1563,24 @@ end
 ```
 
 ---
+A `Clock` capability gives a pipeline a consistent snapshot of the current time.
+`clock.now()` returns a `Timestamp`, and `clock.today(tz: "America/New_York")` returns
+the calendar date in the given timezone. Omit `tz:` to use UTC.
+
+<!-- dana-example: file -->
+```dana
+module ClockDemo
+use Clock
+
+fn current_day(clock: Clock) : Date
+  clock.today(tz: "America/New_York")
+end
+
+test "calendar date follows the timezone"
+  clock = Clock.fixed("2026-10-01T00:30:00Z")
+  assert current_day(clock) == 2026-09-30
+end
+```
 
 ## 11. Modules, Vendoring, REPL & CLI
 
@@ -1446,6 +1697,8 @@ An internal lowering/checker mismatch fails compilation loudly with `E0301` (`Co
 
 **Instant queries (`dana q`):** `dana q SOURCE "<pipeline>"` infers a schema for `SOURCE`, binds
 the table as `rows`, and runs the pipeline on it.
+Instant pipelines can call stdlib namespaces directly. `--graduate` adds their `use`
+declarations to the generated module.
 
 ```sh
 dana q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
@@ -1494,9 +1747,9 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   and passes `dana check`. A tagged column holds synthetic values in the example and prints
   `[REDACTED]` from `main`. An untagged text column with at most 16 distinct values in its first
   2,048 rows uses those values in the example, so a `where(.region == "East")` example keeps
-  rows. `dana q` exits 1 and writes no script when the source is stdin, a glob or a Postgres
-  table, when inference renamed a column header (the message names each header), and when the
-  result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
+  rows. Inferred column names that differ from their source names carry a `from "Raw Header"`
+  clause in the generated schema. `dana q` exits 1 and writes no script when the source is
+  stdin, a glob or a Postgres table, or when the result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
   `dana repl` and the MCP tool `graduate_script` write the same script; `:graduate` uses source
   values in the example only for a column of at most 2,048 values. When `e` cannot graduate the
   source, `dana peek` shows the reason on its `state:` line and stays open.

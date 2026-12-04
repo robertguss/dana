@@ -222,6 +222,7 @@ end
 fn assert_diagnostics_redact_sensitive_pii_comparisons() -> Result<(), String> {
     let src = r#"
 module AssertPii
+use Files
 
 schema Person
   email: Text [pii]
@@ -251,7 +252,7 @@ end
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].passed, "{engine} should fail");
         let msg = outcomes[0].message.as_deref().unwrap_or("");
-        assert!(msg.contains("at line 11:"), "{engine}: {msg}");
+        assert!(msg.contains("at line 12:"), "{engine}: {msg}");
         assert!(
             !msg.contains("secret@example.com"),
             "{engine} leaked PII value: {msg}"
@@ -268,6 +269,7 @@ end
 fn console_fake_printed_tables_captures_table_and_crosstab_dynamic_table() -> Result<(), String> {
     let src = r#"
 module ConsoleTablesDx
+use Console
 
 fn main(console: Console) : Int
   rows = table
@@ -301,6 +303,8 @@ end
 fn files_fake_writer_and_mem_read_write_capture_written_outputs() -> Result<(), String> {
     let src = r#"
 module FilesWriterDx
+use Report
+use Files
 
 schema Sale
   item: Text
@@ -383,6 +387,8 @@ fn db_fake_write_table_tracks_upserts_and_initial_rows_under_policy() -> Result<
 
     let src = r#"
 module FakeWriteTableDx
+use Files
+use DB
 
 schema MetricRow
   tag: Text

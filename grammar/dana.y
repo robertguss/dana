@@ -1,9 +1,3 @@
-/* The executable grammar of Dana, Language Reference v0.1.
- *
- * Bison builds an IELR(1) parser with ZERO conflicts (%expect 0) and ZERO
- * operator precedence declarations: every precedence level is explicit.
- */
-
 %code top {
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +43,7 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token TEXT "text"
 %token TEXT_HEAD "text before #{" TEXT_MID "text between interpolations" TEXT_TAIL "text after }"
 
-%token MODULE "module" EXPOSE "expose" USE "use" TAG "tag"
+%token MODULE "module" EXPOSE "expose" USE "use" TAG "tag" AS "as"
 %token SCHEMA "schema" STRUCT "struct" ENUM "enum" CONST "const"
 %token FN "fn" VAR "var" IF "if" ELSE "else" CASE "case"
 %token FOR "for" IN "in" WHILE "while"
@@ -62,9 +56,12 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
 %token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
 %token PIPE "|>" QMARK "?" QQ "??"
-%token ASSIGN "="
+%token ASSIGN "=" ARROW "->"
 %token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
+
+%precedence TYPE_ANNOTATION_END
+%precedence LPAREN LBRACK DOT
 
 %start start
 
@@ -95,12 +92,14 @@ opt_nls
 
 ident
     : NAME
+    | AS
     | WHERE
     | TAG
     ;
 
 member_name
     : NAME
+    | AS
     | CAPNAME
     | WHERE
     | TAG
@@ -142,6 +141,8 @@ uses
 use_decl
     : USE module_path NL opt_nls
     | USE module_path LBRACE use_items RBRACE NL opt_nls
+    | USE module_path DOT LBRACE use_items RBRACE NL opt_nls
+    | USE module_path AS CAPNAME NL opt_nls
     ;
 
 use_items
@@ -203,7 +204,7 @@ schema_fields
     ;
 
 schema_field
-    : ident COLON type_expr opt_tags opt_where NL opt_nls
+    : ident COLON type_expr opt_source_header opt_tags opt_where NL opt_nls
     | ident DOT ident NL opt_nls
     | ident LPAREN dot_col_list RPAREN NL opt_nls
     | ident ident COLON CAPNAME ident DOT ident NL opt_nls
@@ -215,7 +216,7 @@ dot_col_list
     ;
 
 opt_tags
-    : %empty
+    : %empty %prec TYPE_ANNOTATION_END
     | LBRACK tag_list RBRACK
     ;
 
@@ -227,6 +228,11 @@ tag_list
 tag_items
     : ident
     | tag_items COMMA ident
+    ;
+
+opt_source_header
+    : %empty
+    | NAME TEXT { if (!$1) { yyerror(&@1, lx, "expected from before source header"); YYERROR; } }
     ;
 
 opt_where
@@ -327,12 +333,24 @@ test_decl
 type_expr
     : type_atom
     | type_atom QMARK
+    | CAPNAME LPAREN RPAREN ARROW type_expr
+      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
+    | CAPNAME LPAREN type_args RPAREN ARROW type_expr
+      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
     ;
 
 type_atom
-    : CAPNAME
+    : CAPNAME %prec TYPE_ANNOTATION_END
     | CAPNAME LPAREN type_args RPAREN
+    | qualified_type_name %prec TYPE_ANNOTATION_END
+    | qualified_type_name LPAREN type_args RPAREN
     | LPAREN type_tuple_items RPAREN
+    | LPAREN type_expr RPAREN
+    ;
+
+qualified_type_name
+    : CAPNAME DOT CAPNAME
+    | qualified_type_name DOT CAPNAME
     ;
 
 type_tuple_items
@@ -588,7 +606,9 @@ case_line
 
 lambda_expr
     : FN LPAREN opt_lambda_params RPAREN expr END
-    | FN LPAREN opt_lambda_params RPAREN NL opt_nls stmts END
+    | FN LPAREN opt_lambda_params RPAREN opt_return_type NL opt_nls stmts END
+    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags ASSIGN expr END
+    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags expr END
     ;
 
 opt_lambda_params
@@ -597,10 +617,14 @@ opt_lambda_params
     ;
 
 lambda_params
+    : lambda_param
+    | lambda_params COMMA lambda_param
+    ;
+
+lambda_param
     : ident
+    | ident COLON type_expr opt_tags
     | UNDERSCORE
-    | lambda_params COMMA ident
-    | lambda_params COMMA UNDERSCORE
     ;
 
 /* Markdown Table Literals */

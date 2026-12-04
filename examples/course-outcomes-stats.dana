@@ -4,6 +4,7 @@
 ## t-test, z-score outliers), unified T? missing values, and SVG scatter charts.
 module CourseOutcomesStats
 use Stats
+use Report
 
 schema SectionOutcome
   section_id: Text

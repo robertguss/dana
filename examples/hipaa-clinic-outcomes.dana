@@ -4,6 +4,7 @@
 ## built-in [pii] + [health] tags, k >= 10 distinct-patient suppression, and
 ## explicit protection against single-patient min/max leaks.
 module HipaaClinicOutcomes
+use Report
 
 schema PatientEncounter
   patient_id: Int [pii]

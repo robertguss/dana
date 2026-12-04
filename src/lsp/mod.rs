@@ -458,6 +458,7 @@ impl LspServer {
                 "summarize",
                 "join_one",
                 "join_many_to_one",
+                "asof_join",
                 "suppress_small_groups",
                 "suppress_small_cells",
                 "pseudonymize",

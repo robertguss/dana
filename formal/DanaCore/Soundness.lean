@@ -104,7 +104,7 @@ inductive ValWf (prog : Program) : Val → Ty → Prop where
       (hsub : ltySubtype bodyLTy retLTy = true) :
       ValWf prog (.closure params fnPc retLTy body capEnv) (.fn (params.map Prod.snd) fnPc retLTy)
   | capArgs : ValWf prog .capArgs .args
-  | capClock : ValWf prog .capClock .clock
+  | capClock (fixed : Option Int) : ValWf prog (.capClock fixed) .clock
   | capConsole (h : CapHandle) (allows : TagSet) :
       ValWf prog (.capConsole h allows) (.console allows)
   | capReadFiles (h : CapHandle) :
@@ -541,7 +541,7 @@ theorem checkExtHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact h
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -888,7 +888,7 @@ theorem checkPlan_inSpec_true {prog : Program} :
     | distinct inp _ | dedupeBy inp _ _ _ | sort inp _ | limit inp _ | groupBy inp _
     | summarize inp _ _ | summaryPost inp _ _ | suppressSmallGroups inp _ _ _
     | suppressSmallCells inp _ _ _ | window inp _
-    | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ | pivotLonger inp _ _ _ _ _
+    | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ | unnest inp _ _ | pivotLonger inp _ _ _ _ _
     | crosstab inp _ _ _ _ | redact inp _ _ =>
       unfold checkPlan at h ⊢; simp only [bind, Except.bind] at h ⊢
       cases hi : checkPlan prog env pc false inp with
@@ -1308,7 +1308,7 @@ theorem stripTagsFromVal_wf {prog : Program} (clear : TagSet) :
   | _, _, .statTest _ _ => .statTest _ _
   | _, _, .closure henv hchk hsub => .closure henv hchk hsub
   | _, _, .capArgs => .capArgs
-  | _, _, .capClock => .capClock
+  | _, _, .capClock fixed => .capClock fixed
   | _, _, .capConsole _ _ => .capConsole _ _
   | _, _, .capReadFiles _ => .capReadFiles _
   | _, _, .capWriteFiles _ _ _ => .capWriteFiles _ _ _
@@ -1871,8 +1871,11 @@ theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} 
         | none => False) ∨
       ((op = .stddev ∨ op = .variance ∨ ∃ p, op = .percentile p) ∧ outTy = .option .float) ∨
       ((op = .min ∨ op = .max) ∧ outTy = .option (baseOfScalar sTy)) ∨
-      ((op = .first ∨ op = .last) ∧ outTy = ensureOptionScalar sTy)) :
-    PrimResultWf prog outTy.toTy (evalAggClean op outTy rawVals) := by
+      ((op = .first ∨ op = .last ∨ ∃ byCol dir, op = .argExtremum byCol dir) ∧
+        outTy = ensureOptionScalar sTy) ∨
+      (∃ sep, op = .stringAgg sep ∧ outTy = .option .text))
+    (byKeys : List Val := []) :
+    PrimResultWf prog outTy.toTy (evalAggClean op outTy rawVals byKeys) := by
   have hnn := nonNull_wf hval hraw
   have hsorted : ∀ u ∈ insertionSortBy valLt (rawVals.filterMap (fun v =>
       match v with | .optNone => none | .optSome inner => some inner | other => some other)),
@@ -1880,7 +1883,7 @@ theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} 
     fun u hu => hnn u (mem_insertionSortBy valLt u _ hu)
   have hCore : ∀ {nTy : ScalarTy}, numericCoreOfScalar? sTy = some nTy → baseOfScalar sTy = nTy ∧
       (nTy = .int ∨ nTy = .decimal ∨ nTy = .float) := fun hn => numericCoreOfScalar?_props hn
-  rcases hop with ⟨rfl, rfl⟩ | ⟨hcOp, rfl⟩ | ⟨rfl, hsum⟩ | ⟨hmed, hmmTy⟩ | ⟨hstat, rfl⟩ | ⟨hminMax, rfl⟩ | ⟨hfirstLast, rfl⟩
+  rcases hop with ⟨rfl, rfl⟩ | ⟨hcOp, rfl⟩ | ⟨rfl, hsum⟩ | ⟨hmed, hmmTy⟩ | ⟨hstat, rfl⟩ | ⟨hminMax, rfl⟩ | ⟨hfirstLast, rfl⟩ | ⟨sep, rfl, rfl⟩
   · exact checkedInt_sound _
   · rcases hcOp with rfl | rfl <;> exact checkedInt_sound _
   · rcases hCore hsum with ⟨hbase, hcases⟩
@@ -1983,7 +1986,7 @@ theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} 
       | none => exact .ok (.optNone _)
       | some v => exact .ok (.optSome (hsorted v (mem_of_getLast?_eq_some hl)))
   · have heqOpt := (ensureOptionScalar_eq_option_base hval).1
-    rcases hfirstLast with rfl | rfl
+    rcases hfirstLast with rfl | rfl | ⟨byCol, dir, rfl⟩
     · unfold evalAggClean; simp only
       rw [heqOpt]
       cases hh : (rawVals.filterMap _).head? with
@@ -1994,6 +1997,24 @@ theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} 
       cases hl : (rawVals.filterMap _).getLast? with
       | none => exact .ok (.optNone _)
       | some v => exact .ok (.optSome (hnn v (mem_of_getLast?_eq_some hl)))
+    · unfold evalAggClean; simp only
+      rw [heqOpt]
+      cases hi : argExtremumIndex dir byKeys with
+      | none => exact .ok (.optNone _)
+      | some i =>
+        cases hv : rawVals[i]? with
+        | none => rw [show (some i).bind (fun i => rawVals[i]?) = none from hv]
+                  exact .ok (.optNone _)
+        | some v =>
+          rw [show (some i).bind (fun i => rawVals[i]?) = some v from hv]
+          have hm := List.mem_of_getElem? hv
+          cases v <;> first
+            | exact .ok (.optNone _)
+            | exact .ok (.optSome (hnn _ (List.mem_filterMap.mpr ⟨_, hm, rfl⟩)))
+  · unfold evalAggClean; simp only
+    split
+    · exact .ok (.optNone _)
+    · exact .ok (.optSome (.text _))
 
 private theorem tryParseDateText_wf (prog : Program) (s : String) :
     ValWf prog (tryParseDateText s) (.option .date) := by
@@ -2100,6 +2121,11 @@ private theorem evalExtPrimOpArith1_sound {prog : Program} {pc : TagSet} {op : E
     PrimResultWf prog retLTy.ty (evalExtPrimOpArith1 op argVals) := by
   unfold checkExtPrimOpArith1 at hchk
   split at hchk <;> try contradiction
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
@@ -2165,6 +2191,67 @@ private theorem evalExtPrimOpArith2_sound {prog : Program} {pc : TagSet} {op : E
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
     cases h1; cases h2 with | optNone => exact .ok (.optNone _) | optSome hin => cases hin; exact .ok (.optSome (.float _))
 
+private theorem scalarOption_wf {prog : Program} {ty : Ty} (f : α → Val) (value : Option α)
+    (hf : ∀ x, ValWf prog (f x) ty) :
+    ValWf prog (scalarOption f value) (.option ty) := by
+  cases value with
+  | none => exact .optNone _
+  | some x => exact .optSome (hf x)
+
+private theorem scalarOptionInt_wf (prog : Program) (value : Option Int) :
+    ValWf prog (scalarOptionInt value) (.option .int) := by
+  cases value with
+  | none => exact .optNone _
+  | some n =>
+    change ValWf prog (scalarOption Val.int (if inInt64Range n then some n else none)) _
+    split
+    · exact .optSome (.int ‹_›)
+    · exact .optNone _
+
+private theorem scalarOptionDecimal_wf (prog : Program) (value : Option Int) :
+    ValWf prog (scalarOptionDecimal value) (.option .decimal) := by
+  cases value with
+  | none => exact .optNone _
+  | some n =>
+    change ValWf prog (scalarOption Val.decimal (if inDecimalRange n then some n else none)) _
+    split
+    · exact .optSome (.decimal ‹_›)
+    · exact .optNone _
+
+private theorem evalScalarStdlib_sound {prog : Program} {pc : TagSet} {op : ScalarStdlibOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkScalarStdlib pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalScalarStdlib op argVals) := by
+  unfold checkScalarStdlib at hchk
+  split at hchk <;> try contradiction
+  all_goals (
+    injection hchk with h; subst h
+    first
+    | rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    | rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    | rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3
+    dsimp only [evalScalarStdlib, LTy.ty]
+    first
+    | exact checkedInt_sound _
+    | exact .ok (.text _)
+    | exact .ok (scalarOptionInt_wf prog _)
+    | exact .ok (scalarOptionDecimal_wf prog _)
+    | exact .ok (scalarOption_wf _ _ (fun _ => .bool _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .float _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .date _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .timestamp _))
+    | apply PrimResultWf.ok; apply ValWf.list; apply ValAllWf.of_forall
+      intro v hv
+      obtain ⟨s, _, rfl⟩ := List.mem_map.mp hv
+      exact .text s
+    | unfold formatCalendarValue
+      split
+      · exact .ok (.text _)
+      · exact .stopped _
+    | repeat (first | exact .stopped _ | exact .ok (.date _) | exact .ok (.duration _) | split)
+  )
+
 private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
     (hchk : checkExtPrimOpText1 prog pc op argLTys = .ok retLTy)
@@ -2185,7 +2272,7 @@ private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : Ex
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
   · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
   · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
-  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (scalarOption_wf _ _ (fun _ => .text _))
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
     exact .ok (tryParseDateText_wf prog _)
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
@@ -2621,12 +2708,103 @@ private theorem evalExtPrimOpReportMisc_sound {prog : Program} {pc : TagSet} {op
     rcases evalReportTabsItems_some (heqTabs ▸ hxs) with ⟨acc, haEq⟩
     simp only [evalExtPrimOpReportMisc, haEq]; exact .ok (.report _ _)
 
+private theorem mapList_pairs_wf_iff {prog : Program} {ps : List (Val × Val)} {kt vt : Ty} :
+    ValPairsWf prog ps kt vt ↔ ∀ p ∈ ps, ValWf prog p.1 kt ∧ ValWf prog p.2 vt := by
+  induction ps with
+  | nil => simp; exact .nil _ _
+  | cons p ps ih =>
+    rcases p with ⟨k, v⟩
+    simp only [List.forall_mem_cons, ih.symm]
+    exact ⟨fun h => by cases h; exact ⟨⟨‹_›, ‹_›⟩, ‹_›⟩,
+      fun ⟨⟨hk, hv⟩, ht⟩ => .cons hk hv ht⟩
+
+private theorem evalExtPrimOpMapList_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpMapList prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpMapList op argVals) := by
+  have hadd (l : LTy) (ts : TagSet) : (l.addTags ts).ty = l.ty := by cases l; rfl
+  unfold checkExtPrimOpMapList at hchk
+  split at hchk <;> try contradiction
+  all_goals try (split at hchk <;> try contradiction)
+  all_goals
+    injection hchk with hr
+    subst hr
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm
+    exact checkedInt_sound _
+  · rcases valListWf_two hargs with ⟨_, _, rfl, hm, _⟩
+    cases hm
+    exact .ok (.bool _)
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    exact (mapList_pairs_wf_iff.mp hp p hp').1
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    exact (mapList_pairs_wf_iff.mp hp p hp').2
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListWf_three hargs with ⟨_, _, _, rfl, hm, hk, hv⟩
+    cases hm with | map hp =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    simp only [hadd]
+    simp only [List.mem_append, List.mem_filter, List.mem_singleton] at hp'
+    rcases hp' with ⟨hp', _⟩ | rfl
+    · exact mapList_pairs_wf_iff.mp hp p hp'
+    · exact ⟨htypes.1.1 ▸ hk, htypes.1.2 ▸ hv⟩
+  · rcases valListWf_two hargs with ⟨_, _, rfl, hm, _⟩
+    cases hm with | map hp =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    exact mapList_pairs_wf_iff.mp hp p (List.mem_filter.mp hp').1
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListWf_two hargs with ⟨_, _, rfl, hm, hn⟩
+    cases hm with | map hp =>
+    cases hn with | map hq =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    simp only [hadd]
+    rcases List.mem_append.mp hp' with hp' | hq'
+    · exact mapList_pairs_wf_iff.mp hp p (List.mem_filter.mp hp').1
+    · exact ⟨htypes.1.1 ▸ (mapList_pairs_wf_iff.mp hq p hq').1,
+        htypes.1.2 ▸ (mapList_pairs_wf_iff.mp hq p hq').2⟩
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    obtain ⟨hk, hv⟩ := mapList_pairs_wf_iff.mp hp p hp'
+    exact .tuple (.cons hk (.cons hv .nil))
+  · rcases valListWf_one hargs with ⟨_, rfl, hl⟩
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ (List.mem_reverse.mp h)))
+  · rcases valListWf_three hargs with ⟨_, _, _, rfl, hl, hi, hn⟩
+    cases hi
+    cases hn
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ (List.mem_of_mem_drop (List.mem_of_mem_take h))))
+  · rcases valListWf_one hargs with ⟨_, rfl, hl⟩
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ ((List.mergeSort_perm _ _).mem_iff.mp h)))
+
 theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
     (hchk : checkExtPrimOp prog pc op argLTys = .ok retLTy)
     (hargs : ValListWf prog argVals argLTys) :
     PrimResultWf prog retLTy.ty (evalExtPrimOp op argVals) := by
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_sound hchk hargs
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_sound hchk hargs
@@ -2638,6 +2816,7 @@ theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_sound hchk hargs
+  | scalarStdlib _ => exact evalScalarStdlib_sound hchk hargs
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -3082,6 +3261,11 @@ private theorem evalExtHostOpFakeIO_sound {prog : Program} {pc : TagSet} {inSpec
   split at hchk <;> try contradiction
   · split at hchk <;> try contradiction
     injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩
+    cases h1
+    exact .ok (.capClock _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
     rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
     dsimp only [evalExtHostOpFakeIO, LTy.ty]
@@ -3464,7 +3648,7 @@ theorem evalExtHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
   cases op with
   | fakeS3 _ _ | s3List | s3ReadParquet _ => exact .stopped _ hw
   | writePrivate tg => exact evalExtHostOpWritePrivate_sound hchk hargs hw
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -5489,7 +5673,24 @@ theorem checkAggItem_props {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
       simp only [hre, Except.ok.injEq] at hchk; subst hchk
       have hsv := checkRowExpr_validScalarTy hcols hre
       exact ⟨(ensureOptionScalar_eq_option_base hsv).2, rfl, by dsimp only [AggOp.isBlending]; decide⟩
+  · rename_i _ re
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p =>
+      simp only [hre] at hchk; split at hchk <;> try contradiction
+      injection hchk with hc; subst hc
+      exact ⟨rfl, rfl, by simp [AggOp.isBlending]⟩
 
+  case argExtremum.some byCol dir re =>
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p =>
+      simp only [hre] at hchk
+      split at hchk <;> try contradiction
+      split at hchk <;> try contradiction
+      injection hchk with hc; subst hc
+      have hsv := checkRowExpr_validScalarTy hcols hre
+      exact ⟨(ensureOptionScalar_eq_option_base hsv).2, rfl, by simp [AggOp.isBlending]⟩
 
 theorem evalArgOnGroupRows_sound {prog : Program}
     (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
@@ -5744,7 +5945,9 @@ theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
          | none => False) ∨
        ((aItem.op = .stddev ∨ aItem.op = .variance ∨ ∃ p, aItem.op = .percentile p) ∧ aSpec.ty = .option .float) ∨
        ((aItem.op = .min ∨ aItem.op = .max) ∧ aSpec.ty = .option (baseOfScalar sTy)) ∨
-       ((aItem.op = .first ∨ aItem.op = .last) ∧ aSpec.ty = ensureOptionScalar sTy)) := by
+       ((aItem.op = .first ∨ aItem.op = .last ∨ ∃ byCol dir, aItem.op = .argExtremum byCol dir) ∧
+          aSpec.ty = ensureOptionScalar sTy) ∨
+       (∃ sep, aItem.op = .stringAgg sep ∧ aSpec.ty = .option .text)) := by
   cases ha : aItem with | mk aName op arg =>
   unfold checkAggItem at hchk
   simp only [ha] at hchk ⊢
@@ -5861,7 +6064,7 @@ theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
     | ok p =>
       rcases p with ⟨sTy, rTags⟩; simp only [hre, Except.ok.injEq] at hchk; subst hchk
       exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre,
-        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨Or.inl rfl, rfl⟩))))⟩
+        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, rfl⟩)))))⟩
   · rename_i re
     simp only [bind, Except.bind] at hchk
     cases hre : checkRowExpr prog tEnv inTT.cols re with
@@ -5869,7 +6072,27 @@ theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
     | ok p =>
       rcases p with ⟨sTy, rTags⟩; simp only [hre, Except.ok.injEq] at hchk; subst hchk
       exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre,
-        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨Or.inr rfl, rfl⟩))))⟩
+        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inl rfl), rfl⟩)))))⟩
+  · rename_i sep re
+    simp only [bind, Except.bind] at hchk
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p =>
+      rcases p with ⟨sTy, rTags⟩; simp only [hre] at hchk; split at hchk <;> try contradiction
+      injection hchk with hc; subst hc
+      exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre,
+        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨sep, rfl, rfl⟩)))))⟩
+  · rename_i byCol dir re
+    simp only [bind, Except.bind] at hchk
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p =>
+      rcases p with ⟨sTy, rTags⟩; simp only [hre] at hchk
+      split at hchk <;> try contradiction
+      split at hchk <;> try contradiction
+      injection hchk with hc; subst hc
+      exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre,
+        Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inr ⟨byCol, dir, rfl⟩), rfl⟩)))))⟩
   · contradiction
 
 theorem evalGroupAggItems_sound {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
@@ -5905,10 +6128,11 @@ theorem evalGroupAggItems_sound {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
         rcases checkAggItem_op_spec hcols hhd with ⟨hargNone, hopCnt, htyInt⟩ | ⟨re, sTy, rTags, hargSome, hreChk, hsv, hopRest⟩
         · simp only [hargNone]
           have hclean := evalAggClean_sound (prog := prog) (sTy := .unit) (outTy := aSpec.ty)
-            (rawVals := gRows.map (fun _ => Val.unit)) rfl
+            (rawVals := gRows.map (fun _ => Val.unit))
+            (byKeys := aggGroupKeys aItem.op inTT.cols gRows) rfl
             (fun v hv => by rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; exact .unit)
             (Or.inl ⟨hopCnt, htyInt⟩)
-          cases hc : evalAggClean aItem.op aSpec.ty (gRows.map (fun _ => Val.unit)) with
+          cases hc : evalAggClean aItem.op aSpec.ty (gRows.map (fun _ => Val.unit)) (aggGroupKeys aItem.op inTT.cols gRows) with
           | stopped _ => trivial
           | outOfFuel => trivial
           | wrong => rw [hc] at hclean; nomatch hclean
@@ -5930,8 +6154,8 @@ theorem evalGroupAggItems_sound {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
           | ok argVals =>
             rw [harg] at hargWf
             simp only
-            have hclean := evalAggClean_sound hsv hargWf (Or.inr hopRest)
-            cases hc : evalAggClean aItem.op aSpec.ty argVals with
+            have hclean := evalAggClean_sound (byKeys := aggGroupKeys aItem.op inTT.cols gRows) hsv hargWf (Or.inr hopRest)
+            cases hc : evalAggClean aItem.op aSpec.ty argVals (aggGroupKeys aItem.op inTT.cols gRows) with
             | stopped _ => trivial
             | outOfFuel => trivial
             | wrong => rw [hc] at hclean; nomatch hclean
@@ -6360,7 +6584,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
      | .semi | .anti => joinedCols.map ColSpec.ty = lCols.map ColSpec.ty
      | _ =>
        let sameKeyNames := match on with | .sameKeys ks => ks | .pairs _ => []
-       let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+       let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
        joinedCols.map ColSpec.ty =
          lCols.map ColSpec.ty ++
            (rCols.filter (fun rc => !sameKeyNames.contains rc.name)).map
@@ -6437,7 +6661,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
     rcases hrPrepProps sks false with ⟨hrDist, hrTys, hrCProps⟩
     rcases buildJoinedColsCore_props (hlNames ▸ hlUniq) hrDist hlCProps hrCProps hb with ⟨hd, hp, ht⟩
     exact ⟨hd, hp, by rw [ht, hlTys, hrTys]⟩
-  | leftOne | leftManyToOne =>
+  | leftOne | leftManyToOne | leftMany =>
     let sks := match on with | .sameKeys ks => ks | .pairs _ => []
     rcases hlUpdProps sks with ⟨hlNames, hlTys, hlCProps⟩
     rcases hrPrepProps sks true with ⟨hrDist, hrTys, hrCProps⟩
@@ -6506,11 +6730,11 @@ theorem joinTableRows_sound {prog : Program} (kind : JoinKind)
       match kind with
       | .semi | .anti => joinedCols.map ColSpec.ty = lCols.map ColSpec.ty
       | _ =>
-        let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+        let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
         joinedCols.map ColSpec.ty =
           lCols.map ColSpec.ty ++
             (rKeepIdxs.map (fun (rc, _) => { rc with ty := if isLeftOuter then ensureOptionScalar rc.ty else rc.ty })).map ColSpec.ty) :
-    let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+    let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
     let nullRightCells := rKeepIdxs.map (fun _ => Val.optNone)
     ∀ (lRows : List TableRow),
       (∀ lr ∈ lRows, CellsWf prog lr.cells lCols) →
@@ -6558,7 +6782,7 @@ theorem joinTableRows_sound {prog : Program} (kind : JoinKind)
         rcases hr with hl | hr'
         · exact (hcurWf r hl).congr_ty hcombEq
         · exact hrestWf.to_forall r hr'
-    | leftOne | leftManyToOne =>
+    | leftOne | leftManyToOne | leftMany =>
       dsimp only [isLeftOuter] at htyMatch ⊢
       have hcombEq : (lCols ++ rKeepIdxs.map (fun (p : ColSpec × Nat) => { p.1 with ty := ensureOptionScalar p.1.ty })).map ColSpec.ty =
           joinedCols.map ColSpec.ty := by
@@ -9389,6 +9613,31 @@ theorem eval_fuel_sound (prog : Program) :
                         · erw [hjEq]; dsimp only
                           exact .ok (.table rfl (rawTableSchemaWf_of_props _ _ hjUniq hjProps)
                             (by simpa [PlanTy.toLTy] using houtRowsWf)) hw2
+                      | leftMany =>
+                        rcases buildJoinedCols_props hlUniq hrUniq hlProps hrProps hbj with ⟨hjUniq, hjProps, hjTys⟩
+                        dsimp only at hjTys
+                        have hjTysIdx : joinedCols.map ColSpec.ty = lTT.cols.map ColSpec.ty ++
+                            ((rTT.cols.zipIdx.filter (fun (rc, _) => !sks.contains rc.name)).map
+                              (fun (p : ColSpec × Nat) => { p.1 with ty := if true then ensureOptionScalar p.1.ty else p.1.ty })).map ColSpec.ty := by
+                          rw [hjTys]; congr 1
+                          have h1 : ((rTT.cols.zipIdx.filter (fun (rc, _) => !sks.contains rc.name)).map
+                              (fun (p : ColSpec × Nat) => { p.1 with ty := if true then ensureOptionScalar p.1.ty else p.1.ty })).map ColSpec.ty =
+                              ((rTT.cols.zipIdx.filter (fun (rc, _) => !sks.contains rc.name)).map Prod.fst).map
+                                (fun rc => if true then ensureOptionScalar rc.ty else rc.ty) := by
+                            generalize (rTT.cols.zipIdx.filter (fun (rc, _) => !sks.contains rc.name)) = z
+                            induction z <;> simp [*]
+                          rw [h1, hrKeepFst]
+                        rcases joinTableRows_sound .leftMany (joinedCols := joinedCols)
+                          (rKeyNames := keyPairs.map (fun (_, rc) => rc.name)) (rRows := rTV.rows)
+                          (fun c hc => (hrProps c hc).1) hlKeysEx hrKeepIdx
+                          hrRows.to_forall hjTysIdx lTV.rows hlRows.to_forall with
+                          ⟨outRows, hjEq, houtRowsWf⟩
+                        dsimp only
+                        split
+                        · exact .stopped _ hw2
+                        · erw [hjEq]; dsimp only
+                          exact .ok (.table rfl (rawTableSchemaWf_of_props _ _ hjUniq hjProps)
+                            (by simpa [PlanTy.toLTy] using houtRowsWf)) hw2
       | union leftP rightP =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -10221,6 +10470,63 @@ theorem eval_fuel_sound (prog : Program) :
                         rw [hmvGet]; exact hmvWf
                       · exact hfillValWf
                   exact hidWf.append (hpivWf staticCols _)
+      | unnest inp col separator =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases inP <;> try contradiction
+          case table tt =>
+            cases hc : tt.findCol? col with
+            | none => simp [hc] at hchk
+            | some source =>
+              simp only [hc] at hchk
+              split at hchk <;> try contradiction
+              split at hchk <;> try contradiction
+              injection hchk with hp; subst hp
+              have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+              cases houtI : evalPlan fuel' prog env pc w inp with
+              | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | outOfFuel => exact .outOfFuel
+              | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+              | wrong => rw [houtI] at hevI; nomatch hevI
+              | ok iv w1 =>
+                rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+                cases hiv with | @table tv _ hcols hschema hrows =>
+                rcases tableSchemaWf_cols_props hschema with ⟨huniq, hprops⟩
+                rcases lookupColIdx?_of_find? hc with ⟨idx, hlook, _⟩
+                simp only [hcols, hlook]
+                have hnames : (tt.cols.map (unnestColSpec col)).map ColSpec.name =
+                    tt.cols.map ColSpec.name := by
+                  rw [List.map_map]
+                  apply List.map_congr_left
+                  intro c _
+                  unfold Function.comp unnestColSpec
+                  split <;> rfl
+                have houtProps : ∀ c ∈ tt.cols.map (unnestColSpec col),
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+                    c.aggKind = .raw := by
+                  intro c h
+                  rcases List.mem_map.mp h with ⟨inputCol, hinput, rfl⟩
+                  unfold unnestColSpec
+                  split
+                  · exact ⟨rfl, fun h => by simp at h, rfl⟩
+                  · exact ⟨(hprops inputCol hinput).1, (hprops inputCol hinput).2, rfl⟩
+                apply OutcomeWf.ok _ hw1
+                refine .table rfl (rawTableSchemaWf_of_props _ _ (hnames ▸ huniq) houtProps)
+                  (RowsWf.of_forall_raw ?_)
+                intro r hr
+                rcases List.mem_flatMap.mp hr with ⟨orig, horig, hr⟩
+                rcases List.mem_map.mp hr with ⟨part, _, rfl⟩
+                apply cellsWf_set_by_name (unnestColSpec col) huniq hlook (hcols ▸ hrows.to_forall orig horig)
+                intro c _
+                unfold unnestColSpec
+                split
+                · exact .text _
+                · rfl
       | pivotLonger inp cols namesTo valuesTo valueTy valueTags =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -10530,7 +10836,7 @@ theorem mkEntryEnv_sound (prog : Program) :
     have hbuild : ∃ cv, buildEntryCapVal prog pLTy.ty = some cv ∧ ValWf prog cv pLTy.ty := by
       cases hty : pLTy.ty <;> rw [hty] at hcap <;> try simp [isCapabilityTy] at hcap
       · exact ⟨_, rfl, .capArgs⟩
-      · exact ⟨_, rfl, .capClock⟩
+      · exact ⟨_, rfl, .capClock none⟩
       · exact ⟨_, rfl, .capConsole .real _⟩
       · exact ⟨_, rfl, .capReadFiles .real⟩
       · exact ⟨_, rfl, .capWriteFiles .real _ _⟩

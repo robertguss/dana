@@ -110,7 +110,7 @@ fn container_and_order_tag_laundering_rejected_and_tagged_containers_accepted() 
         ),
         (
             "report_launder",
-            "module M\nschema R\n  k: Text [pii]\nend\nfn leak(t: Table(R)) : Report\n  Report.new(\"R\") |> add_table(t)\nend\n",
+            "module M\nuse Report\nschema R\n  k: Text [pii]\nend\nfn leak(t: Table(R)) : Report\n  Report.new(\"R\") |> add_table(t)\nend\n",
         ),
         (
             "profile_launder",
@@ -143,6 +143,7 @@ fn container_and_order_tag_laundering_rejected_and_tagged_containers_accepted() 
     }
 
     let ok_src = r#"module OkContainers
+use Report
 
 schema Sec
   id: Int
@@ -204,7 +205,7 @@ end
 }
 
 #[test]
-fn heterogeneous_containers_and_row_rest_rejected() -> TestResult {
+fn heterogeneous_containers_and_unbound_row_tails_rejected() -> TestResult {
     let bad = [
         (
             "hetero_list",
@@ -227,8 +228,8 @@ fn heterogeneous_containers_and_row_rest_rejected() -> TestResult {
             "module M\nfn f() : Int?\n  m = {\"a\": 1}\n  m[42]\nend\n",
         ),
         (
-            "row_rest_rejected",
-            "module M\nfn f(t: Table(id: Int, ..R)) : Int\n  t.count()\nend\n",
+            "unbound_row_tail",
+            "module M\nfn f(t: Table(id: Int, ..R)) : Table(id: Int, ..S)\n  t\nend\n",
         ),
         (
             "distinct_real_secrets_rejected",

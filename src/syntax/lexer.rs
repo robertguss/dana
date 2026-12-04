@@ -101,18 +101,22 @@ fn collect_blank_lines(src: &str) -> Vec<u32> {
     out
 }
 
+pub(super) fn forbidden_source_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (cp < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
+        || cp == 0x7F
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2066..=0x2069).contains(&cp)
+        || cp == 0xFEFF
+}
+
 /// Reject ASCII controls except `\t`, `\n`, `\r`, plus `0x7F` and bidi/zero-width characters
 /// anywhere in source (Reference §2.1, mirrors `grammar/lexer.c:validate_utf8_and_chars`).
 fn validate_forbidden_chars(file: FileId, src: &str) -> Result<(), Diagnostic> {
     for (byte_idx, ch) in src.char_indices() {
         let cp = ch as u32;
-        let forbidden = (cp < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
-            || cp == 0x7F
-            || (0x200B..=0x200F).contains(&cp)
-            || (0x202A..=0x202E).contains(&cp)
-            || (0x2066..=0x2069).contains(&cp)
-            || cp == 0xFEFF;
-        if forbidden {
+        if forbidden_source_char(ch) {
             let start = u32::try_from(byte_idx).unwrap_or(u32::MAX);
             let end = u32::try_from(byte_idx + ch.len_utf8()).unwrap_or(u32::MAX);
             return Err(Diagnostic::error(
@@ -772,6 +776,7 @@ impl<'a> Lexer<'a> {
             let two = match (b, b2) {
                 (b'|', b'>') => Some(TokenKind::Pipe),
                 (b'?', b'?') => Some(TokenKind::QQ),
+                (b'-', b'>') => Some(TokenKind::Arrow),
                 (b'.', b'.') => Some(TokenKind::DotDot),
                 (b'=', b'=') => Some(TokenKind::Eq),
                 (b'!', b'=') => Some(TokenKind::Ne),

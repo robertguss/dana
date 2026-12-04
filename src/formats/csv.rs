@@ -547,12 +547,27 @@ pub fn read_csv_stream_with_options<R, F>(
     schema: &TableTy,
     delimiter: u8,
     opts: CsvReadOptions,
+    check_constraint: F,
+) -> Result<(TableVal, TableVal), String>
+where
+    R: Read,
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_csv_stream_with_input_schema(reader, schema.into(), delimiter, opts, check_constraint)
+}
+
+pub(crate) fn read_csv_stream_with_input_schema<R, F>(
+    reader: R,
+    input: super::InputSchema<'_>,
+    delimiter: u8,
+    opts: CsvReadOptions,
     mut check_constraint: F,
 ) -> Result<(TableVal, TableVal), String>
 where
     R: Read,
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let mut batch_reader =
         CsvBatchReader::new(BufReader::with_capacity(64 * 1024, reader), delimiter);
     let bad_tt = quarantine_bad_row_table_ty(schema);
@@ -570,17 +585,7 @@ where
         ));
     };
 
-    let mut col_indices = Vec::with_capacity(schema.cols.len());
-    for col in &schema.cols {
-        let Some(idx) = header
-            .fields
-            .iter()
-            .position(|h| h.trim() == col.name.as_str())
-        else {
-            return Err(format!("missing required CSV column `{}`", col.name));
-        };
-        col_indices.push(idx);
-    }
+    let col_indices = csv_column_indices(input, &header)?;
     if header.fields.len() == 1 {
         batch_reader.set_preserve_empty_lines(true);
     }
@@ -1050,12 +1055,37 @@ pub fn read_csv_stream_to_vm_table_with_options<R, F>(
     batch_size: usize,
     opts: CsvReadOptions,
     fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+) -> Result<(VmTable, TableVal), String>
+where
+    R: Read,
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_csv_stream_to_vm_with_input_schema(
+        reader,
+        schema.into(),
+        delimiter,
+        batch_size,
+        opts,
+        fast_constraints,
+        fallback_constraint,
+    )
+}
+
+pub(crate) fn read_csv_stream_to_vm_with_input_schema<R, F>(
+    reader: R,
+    input: super::InputSchema<'_>,
+    delimiter: u8,
+    batch_size: usize,
+    opts: CsvReadOptions,
+    fast_constraints: &[FastColConstraint],
     mut fallback_constraint: F,
 ) -> Result<(VmTable, TableVal), String>
 where
     R: Read,
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let mut batch_reader =
         CsvBatchReader::new(BufReader::with_capacity(64 * 1024, reader), delimiter);
     let bad_tt = quarantine_bad_row_table_ty(schema);
@@ -1074,7 +1104,7 @@ where
     };
 
     let scan = CsvScan::new(
-        schema,
+        input,
         &header,
         &schema
             .cols
@@ -1117,9 +1147,34 @@ impl<'a> RowFields<'a> {
     }
 }
 
+fn csv_column_indices(
+    input: super::InputSchema<'_>,
+    header: &CsvRecord,
+) -> Result<Vec<usize>, String> {
+    input
+        .table
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(ci, col)| {
+            let alias = input.alias(ci);
+            header
+                .fields
+                .iter()
+                .position(|field| {
+                    alias.map_or_else(
+                        || field.trim() == col.name && !input.has_alias(field),
+                        |name| field == name,
+                    )
+                })
+                .ok_or_else(|| format!("missing required CSV column `{}`", col.name))
+        })
+        .collect()
+}
+
 impl CsvScan {
     fn new(
-        schema: &TableTy,
+        input: super::InputSchema<'_>,
         header: &CsvRecord,
         projection: &[String],
         batch_size: usize,
@@ -1127,17 +1182,8 @@ impl CsvScan {
         constraints: Vec<FastColConstraint>,
         collect_bad: bool,
     ) -> Result<Self, String> {
-        let indices = schema
-            .cols
-            .iter()
-            .map(|col| {
-                header
-                    .fields
-                    .iter()
-                    .position(|h| h.trim() == col.name.as_str())
-                    .ok_or_else(|| format!("missing required CSV column `{}`", col.name))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let schema = input.table;
+        let indices = csv_column_indices(input, header)?;
         let projected: Vec<_> = schema
             .cols
             .iter()
@@ -1536,7 +1582,7 @@ pub fn scan_csv_morsels<R: Read, T: Send + 'static>(
 ) -> Result<(), String> {
     scan_csv_chunks(
         reader,
-        schema,
+        schema.into(),
         projection,
         options,
         pool,
@@ -1552,7 +1598,7 @@ pub fn scan_csv_morsels<R: Read, T: Send + 'static>(
 )]
 pub(crate) fn scan_csv_chunks<R: Read, T: Send + 'static>(
     reader: R,
-    schema: &TableTy,
+    input: super::InputSchema<'_>,
     projection: &[String],
     options: CsvScanOptions,
     pool: &crate::vm::morsel::MorselPool,
@@ -1560,6 +1606,7 @@ pub(crate) fn scan_csv_chunks<R: Read, T: Send + 'static>(
     transform: impl Fn(VmTable, TableVal, Option<Vec<(InferredTy, bool)>>) -> T + Send + Sync + 'static,
     mut consume: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
+    let schema = input.table;
     let mut reader = CsvBatchReader::new(
         BufReader::with_capacity(512 * 1024, reader),
         options.delimiter,
@@ -1578,7 +1625,7 @@ pub(crate) fn scan_csv_chunks<R: Read, T: Send + 'static>(
         &header
     };
     let scan = std::sync::Arc::new(CsvScan::new(
-        schema,
+        input,
         header,
         projection,
         options.batch_size,
@@ -2137,7 +2184,8 @@ pub(crate) fn plain_count_worker(
         None => None,
         Some(name) => {
             let ci = scan
-                .schema
+                .input
+                .table
                 .cols
                 .iter()
                 .position(|c| &c.name == name && c.ty == ScalarTy::Text)?;
@@ -2145,16 +2193,12 @@ pub(crate) fn plain_count_worker(
         }
     };
     let layout: Vec<_> = if scan.inferred.is_some() {
-        if header.fields.len() != scan.schema.cols.len() {
+        if header.fields.len() != scan.input.table.cols.len() {
             return None;
         }
         (0..header.fields.len()).collect()
     } else {
-        scan.schema
-            .cols
-            .iter()
-            .map(|c| header.fields.iter().position(|h| h.trim() == c.name))
-            .collect::<Option<_>>()?
+        csv_column_indices(scan.input, header).ok()?
     };
     let mut columns = layout
         .into_iter()
@@ -2162,7 +2206,7 @@ pub(crate) fn plain_count_worker(
         .map(|(i, idx)| {
             (
                 idx,
-                scan.schema.cols[i].ty.clone(),
+                scan.input.table.cols[i].ty.clone(),
                 scan.inferred.as_ref().map(|v| v[i]),
                 key == Some(i),
             )

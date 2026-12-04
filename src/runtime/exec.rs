@@ -19,9 +19,11 @@ use crate::core::check::{check_cap_against_policy, is_safe_relative_path, join_c
 use crate::core::syntax::*;
 use crate::db::schema_lock::{SchemaLockFile, to_snake_case};
 use crate::db::{DbError, DbRegistry, DbUri, SqlDialect, SqlParam, quote_sql_ident};
+use crate::formats::InputSchema;
 use crate::formats::arrow_ipc::{
-    ArrowCompression, ArrowFraming, read_arrow_bytes, read_arrow_file, read_arrow_stream,
-    write_arrow, write_arrow_bytes,
+    ArrowCompression, ArrowFraming, read_arrow_bytes_with_input_schema,
+    read_arrow_file_with_input_schema, read_arrow_stream_with_input_schema, write_arrow,
+    write_arrow_bytes,
 };
 use crate::formats::compress::{
     AutoDecodeReader, AutoEncodeWriter, CompressionKind, detect_compression_path,
@@ -34,12 +36,12 @@ use crate::formats::crypto::{
 };
 use crate::formats::csv::{
     CsvReadOptions, format_csv_table_with_options, format_csv_vm_table_with_options,
-    read_csv_stream_to_vm_table_with_options, read_csv_stream_with_options,
+    read_csv_stream_to_vm_with_input_schema, read_csv_stream_with_input_schema,
     write_csv_table_with_options, write_csv_vm_table_with_options,
 };
 use crate::formats::json::{
     encode_dana_val_to_json, format_json_array_table, format_json_array_vm_table,
-    format_jsonl_table, format_jsonl_vm_table, read_jsonl_stream_with_schema, write_jsonl_table,
+    format_jsonl_table, format_jsonl_vm_table, read_jsonl_with_input_schema, write_jsonl_table,
     write_jsonl_vm_table,
 };
 use crate::formats::parquet::{
@@ -53,7 +55,7 @@ use crate::formats::time::{
     midnight_in_tz, months_between_days, parse_decimal_i128, parse_iso_date, round_decimal_bigint,
     round_decimal_even_bigint,
 };
-use crate::formats::xlsx::{read_xlsx_bytes_with_schema, write_xlsx_sheets};
+use crate::formats::xlsx::{read_xlsx_with_input_schema, write_xlsx_sheets};
 use crate::net::{
     HttpsClientConfig, JsonResponse, ParsedHttpsUrl, https_get_json, https_post_json,
     https_put_json, local_http_delete_json, local_http_get_json, local_http_write_json,
@@ -244,8 +246,19 @@ struct ExecWorld {
 
 impl ExecWorld {
     fn from_config(cfg: &RunConfig) -> Self {
+        let clock_micros = if cfg.live_io {
+            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let micros = match elapsed {
+                Ok(duration) => i128::try_from(duration.as_micros()).unwrap_or(i128::MAX),
+                Err(error) => -i128::try_from(error.duration().as_micros()).unwrap_or(i128::MAX),
+            };
+            BigInt::from(micros)
+        } else {
+            BigInt::default()
+        };
         let world = World {
             args: cfg.args.clone(),
+            clock_micros,
             real_secrets: cfg
                 .secret_bindings
                 .iter()
@@ -574,7 +587,7 @@ pub(crate) fn eval_pure_exec_call(
 fn real_cap_for_ty(ty: &Ty) -> Val {
     match ty {
         Ty::Args => Val::CapArgs,
-        Ty::Clock => Val::CapClock,
+        Ty::Clock => Val::CapClock(None),
         Ty::Console(allows) => Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),
@@ -3853,12 +3866,18 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => EvalOut::Failed("read_arrow expects (ReadFiles, path)".to_string()),
             },
+            ExecHostOp::ReadParquet { schema, table } => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    self.eval_read_parquet(table, Some(schema), *handle, path, false)
+                }
+                _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
+            },
             ExecHostOp::ReadParquetVerified(schema_name) => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
                     let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
                         return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
                     };
-                    self.eval_read_parquet(&cs.decl.schema, *handle, path, true)
+                    self.eval_read_parquet(&cs.decl.schema, Some(schema_name), *handle, path, true)
                 }
                 _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
             },
@@ -4258,9 +4277,11 @@ impl<'a> Evaluator<'a> {
                 let list = self.extract_args_list(Some(cap));
                 EvalOut::Ok(Val::List(list.into_iter().map(Val::Text).collect()))
             }
-            (HostOp::ClockNow, [Val::CapClock]) => {
-                EvalOut::Ok(Val::Timestamp(self.ew.world.clock_micros.clone()))
-            }
+            (HostOp::ClockNow, [Val::CapClock(fixed)]) => EvalOut::Ok(Val::Timestamp(
+                fixed
+                    .clone()
+                    .unwrap_or_else(|| self.ew.world.clock_micros.clone()),
+            )),
             (HostOp::ConsolePrint, [Val::CapConsole { handle, .. }, Val::Text(msg)]) => {
                 match handle {
                     CapHandle::Real => self.ew.world.stdout.push(msg.clone()),
@@ -4355,7 +4376,7 @@ impl<'a> Evaluator<'a> {
                 self.eval_read_arrow(schema, None, *handle, path)
             }
             (HostOp::ReadParquet(schema_tt), [Val::CapReadFiles(handle), Val::Text(path)]) => {
-                self.eval_read_parquet(schema_tt, *handle, path, false)
+                self.eval_read_parquet(schema_tt, None, *handle, path, false)
             }
             (
                 HostOp::HttpsGetJson,
@@ -4771,7 +4792,10 @@ impl<'a> Evaluator<'a> {
             record_thread_input_file(path, &resolved);
             let pool = MorselPool::new(cfg.max_threads).map_err(|e| e.to_string())?;
             let scan = CountScan {
-                schema: &schema.decl.schema,
+                input: InputSchema {
+                    table: &schema.decl.schema,
+                    source_names: &schema.source_names,
+                },
                 projection: &count.keys,
                 options: CsvScanOptions {
                     delimiter: if strip_compression_ext(path).ends_with(".tsv") {
@@ -4841,6 +4865,10 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let empty_env = RTEnv::new();
 
@@ -4895,9 +4923,9 @@ impl<'a> Evaluator<'a> {
                             )))));
                         }
                     };
-                    read_csv_stream_to_vm_table_with_options(
+                    read_csv_stream_to_vm_with_input_schema(
                         reader,
-                        &schema_tt,
+                        input_schema,
                         delimiter,
                         vm_cfg.batch_size,
                         opts,
@@ -4921,9 +4949,9 @@ impl<'a> Evaluator<'a> {
                     }
                     match self.open_input(path, require_verified) {
                         Ok(input) => decode_input(path, input, |reader| {
-                            read_csv_stream_to_vm_table_with_options(
+                            read_csv_stream_to_vm_with_input_schema(
                                 reader,
-                                &schema_tt,
+                                input_schema,
                                 delimiter,
                                 vm_cfg.batch_size,
                                 opts,
@@ -4983,9 +5011,15 @@ impl<'a> Evaluator<'a> {
                         )))));
                     }
                 };
-                read_csv_stream_with_options(reader, &schema_tt, delimiter, opts, |ci, val| {
-                    self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
-                })
+                read_csv_stream_with_input_schema(
+                    reader,
+                    input_schema,
+                    delimiter,
+                    opts,
+                    |ci, val| {
+                        self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
+                    },
+                )
             }
             CapHandle::Real => {
                 if !self.ew.live_io {
@@ -4995,9 +5029,9 @@ impl<'a> Evaluator<'a> {
                 }
                 match self.open_input(path, require_verified) {
                     Ok(input) => decode_input(path, input, |reader| {
-                        read_csv_stream_with_options(
+                        read_csv_stream_with_input_schema(
                             reader,
-                            &schema_tt,
+                            input_schema,
                             delimiter,
                             opts,
                             |ci, val| {
@@ -5040,6 +5074,10 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let empty_env = RTEnv::new();
 
@@ -5064,7 +5102,7 @@ impl<'a> Evaluator<'a> {
                         )))));
                     }
                 };
-                read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
+                read_jsonl_with_input_schema(reader, input_schema, |ci, val| {
                     self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
                 })
             }
@@ -5076,7 +5114,7 @@ impl<'a> Evaluator<'a> {
                 }
                 match self.open_input(path, false) {
                     Ok(input) => decode_input(path, input, |reader| {
-                        read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
+                        read_jsonl_with_input_schema(reader, input_schema, |ci, val| {
                             self.eval_schema_constraint(
                                 &self_cols,
                                 &constraints,
@@ -5526,6 +5564,11 @@ impl<'a> Evaluator<'a> {
         handle: CapHandle,
         path: &str,
     ) -> EvalOut {
+        let decl = schema_name.and_then(|name| self.prog.find_schema(name));
+        let input = InputSchema {
+            table: schema,
+            source_names: decl.map_or(&[], |cs| cs.source_names.as_slice()),
+        };
         let result = if handle == CapHandle::Real {
             self.open_binary_input(path).and_then(|file| {
                 let mut reader = BufReader::new(file);
@@ -5534,21 +5577,20 @@ impl<'a> Evaluator<'a> {
                     .map_err(|e| e.to_string())?
                     .starts_with(b"ARROW1")
                 {
-                    read_arrow_file(&mut reader, Some(schema))
+                    read_arrow_file_with_input_schema(&mut reader, Some(input))
                 } else {
-                    read_arrow_stream(&mut reader, Some(schema))
+                    read_arrow_stream_with_input_schema(&mut reader, Some(input))
                 }
             })
         } else {
             self.read_file_bytes(handle, path)
-                .and_then(|bytes| read_arrow_bytes(&bytes, Some(schema)))
+                .and_then(|bytes| read_arrow_bytes_with_input_schema(&bytes, Some(input)))
         };
         let table = match result {
             Ok(table) => table,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
-        if let Some(schema_name) = schema_name
-            && let Some(decl) = self.prog.find_schema(schema_name)
+        if let Some(decl) = decl
             && decl.constraints.iter().any(Option::is_some)
         {
             let constraints = decl.constraints.clone();
@@ -5711,6 +5753,7 @@ impl<'a> Evaluator<'a> {
     fn eval_read_parquet(
         &mut self,
         schema_tt: &TableTy,
+        schema_name: Option<&str>,
         handle: CapHandle,
         path: &str,
         require_verified: bool,
@@ -5718,7 +5761,7 @@ impl<'a> Evaluator<'a> {
         if handle != CapHandle::Real {
             return match self.read_file_bytes(handle, path) {
                 Ok(bytes) => {
-                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                    self.eval_read_parquet_from(schema_tt, schema_name, Cursor::new(bytes), false)
                 }
                 Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
             };
@@ -5727,13 +5770,13 @@ impl<'a> Evaluator<'a> {
             return match self.read_verified_input(path) {
                 Ok(bytes) => {
                     record_thread_input_bytes(path, &bytes);
-                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                    self.eval_read_parquet_from(schema_tt, schema_name, Cursor::new(bytes), false)
                 }
                 Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
             };
         }
         match self.open_binary_input(path) {
-            Ok(reader) => self.eval_read_parquet_from(schema_tt, None, reader, false),
+            Ok(reader) => self.eval_read_parquet_from(schema_tt, schema_name, reader, false),
             Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         }
     }
@@ -5747,7 +5790,10 @@ impl<'a> Evaluator<'a> {
     ) -> EvalOut {
         let mut reader = ParquetInput { reader, tail_only };
         let schema = if let Some(name) = schema_name {
-            self.prog.find_schema(name)
+            let Some(schema) = self.prog.find_schema(name) else {
+                return EvalOut::Failed(format!("unknown Parquet schema `{name}`"));
+            };
+            Some(schema)
         } else {
             self.prog
                 .schemas
@@ -5765,6 +5811,12 @@ impl<'a> Evaluator<'a> {
                                 .all(|(a, b)| a.name == b.name && a.ty == b.ty)
                     })
                 })
+        };
+        let input = InputSchema {
+            table: schema_tt,
+            source_names: schema_name
+                .and(schema)
+                .map_or(&[], |cs| cs.source_names.as_slice()),
         };
         let constraints = schema.map_or_else(
             || vec![None; schema_tt.cols.len()],
@@ -5784,7 +5836,7 @@ impl<'a> Evaluator<'a> {
                 .collect();
             return match read_parquet_source_to_vm(
                 &mut reader,
-                schema_tt,
+                input,
                 vm_cfg.batch_size,
                 &fast_constraints,
                 |ci, val| {
@@ -5796,7 +5848,7 @@ impl<'a> Evaluator<'a> {
                 Err(msg) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(msg)))),
             };
         }
-        match read_parquet_source_with_schema(&mut reader, schema_tt, |ci, val| {
+        match read_parquet_source_with_schema(&mut reader, input, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
@@ -5816,13 +5868,17 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let bytes = match self.read_file_bytes(handle, path) {
             Ok(b) => b,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
         let empty_env = RTEnv::new();
-        match read_xlsx_bytes_with_schema(&bytes, sheet, &schema_tt, |ci, val| {
+        match read_xlsx_with_input_schema(&bytes, sheet, input_schema, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok((good, bad)) => EvalOut::Ok(Val::ResOk(Box::new(Val::Tuple(vec![
@@ -6516,7 +6572,11 @@ impl<'a> Evaluator<'a> {
             return EvalOut::Failed("invalid JsonResponse handle".to_string());
         };
         let empty_env = RTEnv::new();
-        match jresp.parse_table_with_fields(field, &schema_tt, &field_paths, |ci, val| {
+        let input = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
+        match jresp.parse_table_with_input_schema(field, input, &field_paths, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok((good, bad)) => EvalOut::Ok(Val::Tuple(vec![Val::Table(good), Val::Table(bad)])),
@@ -6697,7 +6757,7 @@ impl<'a> Evaluator<'a> {
         // relational pipelines evaluate in O(1) call stack.
         let mut unary_stack: Vec<&ExecPlan> = Vec::new();
         let mut leaf = plan;
-        while let Some(child) = unary_plan_input(leaf) {
+        while let Some(child) = leaf.unary_input() {
             unary_stack.push(leaf);
             leaf = child;
         }
@@ -6815,6 +6875,17 @@ impl<'a> Evaluator<'a> {
                 };
                 ltv.rows.extend(rtv.rows);
                 EvalOut::Ok(Val::Table(ltv))
+            }
+            ExecPlan::AsofJoin { left, right, spec } => {
+                let ltv = match self.eval_plan_table(left, env) {
+                    Ok(t) => t,
+                    Err(out) => return *out,
+                };
+                let rtv = match self.eval_plan_table(right, env) {
+                    Ok(t) => t,
+                    Err(out) => return *out,
+                };
+                eval_asof_join(ltv, &rtv, spec)
             }
             ExecPlan::Join {
                 kind,
@@ -7376,6 +7447,12 @@ impl<'a> Evaluator<'a> {
                 fill,
                 ..
             } => eval_pivot_wider(tv, names_from, values_from, static_cols, eval_literal(fill)),
+            ExecPlan::Unnest { col, separator, .. } => {
+                crate::oracle::eval::eval_unnest(tv, col, separator.as_deref()).map_or_else(
+                    || EvalOut::Failed("unnest: missing column".to_owned()),
+                    |out| EvalOut::Ok(Val::Table(out)),
+                )
+            }
             ExecPlan::PivotLonger {
                 cols,
                 names_to,
@@ -7532,7 +7609,7 @@ impl<'a> Evaluator<'a> {
         for agg in aggs {
             out_cols.push(ColSpec {
                 name: agg.name.clone(),
-                ty: infer_exec_agg_output_ty(agg.op, agg.arg.as_ref(), &tv.cols),
+                ty: infer_exec_agg_output_ty(&agg.op, agg.arg.as_ref(), &tv.cols),
                 tags: TagSet::empty(),
                 bucketed: false,
                 agg_kind: if agg.op.is_blending() {
@@ -7567,7 +7644,15 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 }
-                match eval_agg_values(agg.op, &arg_vals, group_rows.len()) {
+                if let ExecAggOp::Core(AggOp::ArgExtremum { by, dir }) = &agg.op {
+                    let Some(idx) = tv.cols.iter().position(|c| c.name == *by) else {
+                        return EvalOut::Failed(format!("summarize: missing by column `{by}`"));
+                    };
+                    let keys = group_rows.iter().map(|row| &row.cells[idx]);
+                    cells.push(crate::oracle::eval::arg_extremum(*dir, keys, arg_vals));
+                    continue;
+                }
+                match eval_agg_values(&agg.op, &arg_vals, group_rows.len()) {
                     EvalOut::Ok(v) => cells.push(v),
                     other => return other,
                 }
@@ -7597,7 +7682,7 @@ fn extract_group_keys(plan: &ExecPlan) -> Vec<Ident> {
 }
 
 pub(crate) fn infer_exec_agg_output_ty(
-    op: ExecAggOp,
+    op: &ExecAggOp,
     arg: Option<&ExecRowExpr>,
     input_cols: &[ColSpec],
 ) -> ScalarTy {
@@ -7617,6 +7702,7 @@ pub(crate) fn infer_exec_agg_output_ty(
         ExecAggOp::Core(op) => op,
     };
     match core {
+        AggOp::StringAgg(_) => ScalarTy::Option(Box::new(ScalarTy::Text)),
         AggOp::Count | AggOp::CountDistinct | AggOp::CountIf => ScalarTy::Int,
         AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
         AggOp::Mean => {
@@ -7630,14 +7716,15 @@ pub(crate) fn infer_exec_agg_output_ty(
             ScalarTy::Option(Box::new(ScalarTy::Float))
         }
         AggOp::Median => ScalarTy::Option(Box::new(ScalarTy::Float)),
-        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => base_ty.map_or_else(
-            || ScalarTy::Option(Box::new(ScalarTy::Unit)),
-            |ty| ScalarTy::Option(Box::new(ty)),
-        ),
+        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last | AggOp::ArgExtremum { .. } => base_ty
+            .map_or_else(
+                || ScalarTy::Option(Box::new(ScalarTy::Unit)),
+                |ty| ScalarTy::Option(Box::new(ty)),
+            ),
     }
 }
 
-fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
+fn eval_agg_values(op: &ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
     let op = match op {
         ExecAggOp::CountIf => {
             let cnt = vals
@@ -7649,6 +7736,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
         ExecAggOp::Core(c) => c,
     };
     match op {
+        AggOp::StringAgg(sep) => EvalOut::Ok(crate::oracle::eval::string_agg(vals, sep)),
         AggOp::Count => EvalOut::Ok(Val::Int(BigInt::from(row_count))),
         AggOp::CountIf => {
             let cnt = vals
@@ -7801,6 +7889,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
             Some(v) => EvalOut::Ok(Val::OptSome(Box::new(v.clone()))),
             None => EvalOut::Ok(Val::OptNone),
         },
+        AggOp::ArgExtremum { .. } => EvalOut::Failed("missing aggregate by column".to_string()),
         AggOp::Last => match vals.last().and_then(unwrap_opt_ref) {
             Some(v) => EvalOut::Ok(Val::OptSome(Box::new(v.clone()))),
             None => EvalOut::Ok(Val::OptNone),
@@ -7821,7 +7910,7 @@ fn eval_table_col_agg(tv: &TableVal, col: &str, op: AggOp) -> EvalOut {
             _ => EvalOut::Ok(Val::Int(BigInt::ZERO)),
         };
     }
-    eval_agg_values(ExecAggOp::Core(op), &vals, tv.rows.len())
+    eval_agg_values(&ExecAggOp::Core(op), &vals, tv.rows.len())
 }
 
 fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
@@ -7837,7 +7926,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                 _ => EvalOut::Ok(Val::Int(BigInt::ZERO)),
             },
             AggOp::Mean | AggOp::Stddev => EvalOut::Ok(Val::OptNone),
-            _ => eval_agg_values(ExecAggOp::Core(op), &[], 0),
+            _ => eval_agg_values(&ExecAggOp::Core(op), &[], 0),
         };
     }
 
@@ -7871,7 +7960,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
     }
 
-    match (op, layout.unwrap_or(NumLayout::Other)) {
+    match (&op, layout.unwrap_or(NumLayout::Other)) {
         (AggOp::Sum, NumLayout::Int) => {
             let mut sum: i128 = 0;
             let mut overflow: Option<BigInt> = None;
@@ -8134,39 +8223,61 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                     vals.push(c.get_val(usize::from(r_u16)));
                 }
             }
-            eval_agg_values(ExecAggOp::Core(op), &vals, total_rows)
+            eval_agg_values(&ExecAggOp::Core(op), &vals, total_rows)
         }
     }
 }
 
-fn unary_plan_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Join { .. }
-        | ExecPlan::Union { .. } => None,
+fn eval_asof_join(mut left: TableVal, right: &TableVal, spec: &AsofJoin) -> EvalOut {
+    let indexes = |cols: &[ColSpec]| {
+        std::iter::once(&spec.time)
+            .chain(&spec.by)
+            .map(|name| cols.iter().position(|c| &c.name == name))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(lkeys), Some(rkeys)) = (indexes(&left.cols), indexes(&right.cols)) else {
+        return EvalOut::Failed("asof_join input is missing a key column".into());
+    };
+    let cols = match spec.output_cols(&left.cols, &right.cols) {
+        Ok(cols) => cols,
+        Err(error) => return EvalOut::Failed(error.to_string()),
+    };
+    let rkeep = spec.payload_indices(&right.cols);
+    for row in &mut left.rows {
+        let mut best: Option<(&Val, &TableRow)> = None;
+        if let Some(time) = unwrap_opt_ref(&row.cells[lkeys[0]]) {
+            for candidate in &right.rows {
+                let Some(other) = unwrap_opt_ref(&candidate.cells[rkeys[0]]) else {
+                    continue;
+                };
+                let cmp = val_cmp(other, time);
+                let eligible = match spec.direction {
+                    AsofDirection::Backward => cmp.is_le(),
+                    AsofDirection::Forward => cmp.is_ge(),
+                };
+                if eligible
+                    && lkeys[1..]
+                        .iter()
+                        .zip(&rkeys[1..])
+                        .all(|(&l, &r)| val_eq(&row.cells[l], &candidate.cells[r]))
+                    && best.is_none_or(|(old, _)| match spec.direction {
+                        AsofDirection::Backward => val_cmp(other, old).is_gt(),
+                        AsofDirection::Forward => val_cmp(other, old).is_lt(),
+                    })
+                {
+                    best = Some((other, candidate));
+                }
+            }
+        }
+        row.cells.extend(rkeep.iter().map(|&i| {
+            best.map_or(Val::OptNone, |(_, r)| {
+                wrap_opt_if_needed(r.cells[i].clone())
+            })
+        }));
+        row.group_meta = None;
     }
+    left.cols = cols;
+    EvalOut::Ok(Val::Table(left))
 }
 
 fn eval_join(
@@ -8215,7 +8326,10 @@ fn eval_join(
         }));
     }
 
-    let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let check_right_unique = matches!(
         kind,
         JoinKind::InnerOne | JoinKind::InnerManyToOne | JoinKind::LeftOne | JoinKind::LeftManyToOne

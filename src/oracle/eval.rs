@@ -19,6 +19,7 @@ use crate::core::check::{
     merge_union_cols, quarantine_bad_row_table_ty, resolve_join_pairs,
 };
 use crate::core::stack::with_large_stack;
+use crate::core::syntax::ScalarStdlibOp;
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, BugKind, CaseArm, ColSpec, DeriveItem, Expr, Float64, HostOp, Ident,
     JoinKind, JoinOn, LTy, Literal, Plan, PrimOp, Program, RowExpr, ScalarTy, SortDir,
@@ -1213,9 +1214,270 @@ fn parse_chart_ex_args(
     }
 }
 
+fn json_scaled_integer(raw: &str, scale: i64) -> Option<BigInt> {
+    let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let (sign, magnitude) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |rest| ("-", rest));
+    let (whole, frac) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let digits = [whole, frac].concat();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(BigInt::ZERO);
+    }
+    let exponent = exponent.parse::<i64>().ok()?;
+    let places = exponent
+        .checked_add(scale)?
+        .checked_sub(i64::try_from(frac.len()).ok()?)?;
+    let mut output = String::from(sign);
+    if places < 0 {
+        let kept = digits
+            .len()
+            .checked_sub(usize::try_from(places.unsigned_abs()).ok()?)?;
+        if kept == 0 || !digits[kept..].bytes().all(|b| b == b'0') || kept > 39 {
+            return None;
+        }
+        output.push_str(&digits[..kept]);
+    } else {
+        let places = usize::try_from(places).ok()?;
+        if digits.len().checked_add(places)? > 39 {
+            return None;
+        }
+        output.push_str(digits);
+        output.extend(std::iter::repeat_n('0', places));
+    }
+    output.parse().ok()
+}
+
+fn eval_typed_json(op: ScalarStdlibOp, json: &str, path: &str) -> Option<Val> {
+    use crate::formats::json::{JsonValue, parse_json};
+    use ScalarStdlibOp::{JsonBool, JsonDecimal, JsonFloat, JsonInt};
+
+    let root = parse_json(json).ok()?;
+    let value = crate::formats::regex::json_path_value(&root, path)?;
+    match (op, value) {
+        (JsonInt, JsonValue::Number(raw)) => json_scaled_integer(raw, 0)
+            .filter(BigInt::in_int64_range)
+            .map(Val::Int),
+        (JsonDecimal, JsonValue::Number(raw)) => json_scaled_integer(raw, 18)
+            .filter(BigInt::in_decimal_range)
+            .map(Val::Decimal),
+        (JsonFloat, JsonValue::Number(raw)) => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| Val::Float(Float64::from_f64(f))),
+        (JsonBool, JsonValue::Bool(b)) => Some(Val::Bool(*b)),
+        _ => None,
+    }
+}
+
+fn scalar_domain_error(message: &str) -> PrimResult {
+    PrimResult::Stopped(Bug {
+        kind: BugKind::OutsideBoundary,
+        message: format!("DomainError: {message}"),
+    })
+}
+
+fn eval_scalar_stdlib(op: ScalarStdlibOp, args: &[Val]) -> PrimResult {
+    use crate::formats::time::{
+        MICROS_PER_DAY, MICROS_PER_SECOND, format_calendar, parse_calendar,
+    };
+    use ScalarStdlibOp::*;
+
+    let option = |value: Option<Val>| value.map_or(Val::OptNone, |v| Val::OptSome(Box::new(v)));
+    let value = match (op, args) {
+        (TextSplit, [Val::Text(s), Val::Text(sep)]) => Val::List(
+            s.split(sep.as_str())
+                .map(|part| Val::Text(part.to_owned()))
+                .collect(),
+        ),
+        (TextLines, [Val::Text(s)]) => {
+            Val::List(s.lines().map(|line| Val::Text(line.to_owned())).collect())
+        }
+        (TextReplace, [Val::Text(s), Val::Text(from), Val::Text(to)]) => {
+            Val::Text(s.replace(from.as_str(), to))
+        }
+        (TextIndexOf, [Val::Text(s), Val::Text(needle)]) => option(
+            s.find(needle.as_str())
+                .map(|offset| Val::Int(BigInt::from(s[..offset].chars().count()))),
+        ),
+        (TextPadLeft | TextPadRight, [Val::Text(s), Val::Int(width), Val::Text(fill)]) => {
+            let width = width
+                .to_i64()
+                .and_then(|width| usize::try_from(width.max(0)).ok());
+            let Some(width) = width else {
+                return scalar_domain_error("invalid padding width");
+            };
+            let count = width.saturating_sub(s.chars().count());
+            if count == 0 || fill.is_empty() {
+                Val::Text(s.clone())
+            } else {
+                let mut pad = String::new();
+                let fill_chars = fill.chars().count();
+                let repeats = count / fill_chars;
+                let tail_end = fill
+                    .char_indices()
+                    .nth(count % fill_chars)
+                    .map_or(fill.len(), |(offset, _)| offset);
+                let Some(bytes) = repeats
+                    .checked_mul(fill.len())
+                    .and_then(|bytes| bytes.checked_add(tail_end))
+                    .and_then(|bytes| bytes.checked_add(s.len()))
+                else {
+                    return scalar_domain_error("text padding exceeds output capacity");
+                };
+                if pad.try_reserve(bytes).is_err() {
+                    return scalar_domain_error("text padding exceeds output capacity");
+                }
+                if op == TextPadRight {
+                    pad.push_str(s);
+                }
+                pad.extend(std::iter::repeat_n(fill.as_str(), repeats));
+                pad.push_str(&fill[..tail_end]);
+                if op == TextPadLeft {
+                    pad.push_str(s);
+                }
+                Val::Text(pad)
+            }
+        }
+        (JsonInt | JsonDecimal | JsonFloat | JsonBool, [Val::Text(json), Val::Text(path)]) => {
+            option(eval_typed_json(op, json, path))
+        }
+        (DateParse | TimestampParse, [Val::Text(input), Val::Text(fmt)]) => {
+            let timestamp = op == TimestampParse;
+            option(parse_calendar(input, fmt, timestamp).map(|n| {
+                if timestamp {
+                    Val::Timestamp(BigInt::from(n))
+                } else {
+                    Val::Date(BigInt::from(n))
+                }
+            }))
+        }
+        (DateFormat, [Val::Date(d), Val::Text(fmt)]) => {
+            let Some(text) = format_calendar(civil_from_days_bigint(d), None, fmt) else {
+                return scalar_domain_error("invalid Date format");
+            };
+            Val::Text(text)
+        }
+        (TimestampFormat, [Val::Timestamp(ts), Val::Text(fmt)]) => {
+            let Some((day, rest)) = ts.div_rem_euclid(&BigInt::from(MICROS_PER_DAY)) else {
+                return PrimResult::Wrong;
+            };
+            let Some(text) = format_calendar(civil_from_days_bigint(&day), rest.to_i64(), fmt)
+            else {
+                return scalar_domain_error("invalid Timestamp format");
+            };
+            Val::Text(text)
+        }
+        (DateMonth | DateDay, [Val::Date(d)]) => {
+            let (_, month, day) = civil_from_days_bigint(d);
+            Val::Int(BigInt::from(i64::from(if op == DateMonth {
+                month
+            } else {
+                day
+            })))
+        }
+        (TimestampEpochSeconds, [Val::Timestamp(ts)]) => {
+            return ts
+                .div_euclid(&BigInt::from(MICROS_PER_SECOND))
+                .map_or(PrimResult::Wrong, checked_int);
+        }
+        (DateAddDuration, [Val::Date(d), Val::Duration(dur)]) => {
+            let Some((days, rest)) = dur.div_rem_euclid(&BigInt::from(MICROS_PER_DAY)) else {
+                return PrimResult::Wrong;
+            };
+            if !rest.is_zero() {
+                return scalar_domain_error("Date addition requires a whole number of days");
+            }
+            let date = d + &days;
+            if !date.in_int64_range() {
+                return scalar_domain_error("Date addition overflow");
+            }
+            Val::Date(date)
+        }
+        (DateDiff, [Val::Date(a), Val::Date(b)]) => {
+            let duration = &(a - b) * &BigInt::from(MICROS_PER_DAY);
+            if !duration.in_int64_range() {
+                return scalar_domain_error("Date difference overflow");
+            }
+            Val::Duration(duration)
+        }
+        _ => return PrimResult::Wrong,
+    };
+    PrimResult::Ok(value)
+}
+
 fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimResult {
     use crate::core::syntax::ExtPrimOp;
     match (op, args) {
+        (ExtPrimOp::MathSqrt, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().sqrt())))
+        }
+        (ExtPrimOp::MathPow, [Val::Float(a), Val::Float(b)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().powf(b.to_f64()))))
+        }
+        (ExtPrimOp::MathExp, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().exp())))
+        }
+        (ExtPrimOp::MathLn, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().ln())))
+        }
+        (ExtPrimOp::MathLog10, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().log10())))
+        }
+        (ExtPrimOp::MapSize, [Val::Map(pairs)]) => checked_int(BigInt::from(pairs.len())),
+        (ExtPrimOp::MapHas, [Val::Map(pairs), key]) => {
+            PrimResult::Ok(Val::Bool(pairs.iter().any(|(k, _)| val_eq(k, key))))
+        }
+        (ExtPrimOp::MapKeys, [Val::Map(pairs)]) => {
+            PrimResult::Ok(Val::List(pairs.iter().map(|(k, _)| k.clone()).collect()))
+        }
+        (ExtPrimOp::MapValues, [Val::Map(pairs)]) => {
+            PrimResult::Ok(Val::List(pairs.iter().map(|(_, v)| v.clone()).collect()))
+        }
+        (ExtPrimOp::MapInsert, [Val::Map(pairs), key, value]) => PrimResult::Ok(Val::Map(
+            pairs
+                .iter()
+                .filter(|(k, _)| !val_eq(k, key))
+                .cloned()
+                .chain(std::iter::once((key.clone(), value.clone())))
+                .collect(),
+        )),
+        (ExtPrimOp::MapRemove, [Val::Map(pairs), key]) => PrimResult::Ok(Val::Map(
+            pairs
+                .iter()
+                .filter(|(k, _)| !val_eq(k, key))
+                .cloned()
+                .collect(),
+        )),
+        (ExtPrimOp::MapMerge, [Val::Map(left), Val::Map(right)]) => PrimResult::Ok(Val::Map(
+            left.iter()
+                .filter(|(k, _)| !right.iter().any(|(rk, _)| val_eq(k, rk)))
+                .chain(right)
+                .cloned()
+                .collect(),
+        )),
+        (ExtPrimOp::MapEntries, [Val::Map(pairs)]) => PrimResult::Ok(Val::List(
+            pairs
+                .iter()
+                .map(|(k, v)| Val::Tuple(vec![k.clone(), v.clone()]))
+                .collect(),
+        )),
+        (ExtPrimOp::ListReverse, [Val::List(items)]) => {
+            PrimResult::Ok(Val::List(items.iter().rev().cloned().collect()))
+        }
+        (ExtPrimOp::ListSlice, [Val::List(items), Val::Int(start), Val::Int(len)]) => {
+            let start = start.to_usize_saturating().min(items.len());
+            let len = len.to_usize_saturating().min(items.len() - start);
+            PrimResult::Ok(Val::List(items[start..start + len].to_vec()))
+        }
+        (ExtPrimOp::ListSort, [Val::List(items)]) => {
+            let mut sorted = items.clone();
+            sorted.sort_by(crate::oracle::value::val_cmp);
+            PrimResult::Ok(Val::List(sorted))
+        }
+        (ExtPrimOp::ScalarStdlib(op), _) => eval_scalar_stdlib(*op, args),
         (ExtPrimOp::AddFloat, [Val::Float(a), Val::Float(b)]) => {
             PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() + b.to_f64())))
         }
@@ -1368,12 +1630,16 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         }
         (ExtPrimOp::RegexMatch, [Val::Text(_), Val::Text(_)])
         | (ExtPrimOp::RegexExtract, [Val::Text(_), Val::Text(_), Val::Int(_)])
-        | (ExtPrimOp::RegexReplace, [Val::Text(_), Val::Text(_), Val::Text(_)])
-        | (ExtPrimOp::JsonGet, [Val::Text(_), Val::Text(_)]) => PrimResult::Stopped(Bug {
-            kind: BugKind::OutsideBoundary,
-            message: "outside boundary: regex/json text parsing is outside the Lean Core oracle"
-                .to_string(),
-        }),
+        | (ExtPrimOp::RegexReplace, [Val::Text(_), Val::Text(_), Val::Text(_)]) => {
+            PrimResult::Stopped(Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: regex is outside the Lean Core oracle".to_string(),
+            })
+        }
+        (ExtPrimOp::JsonGet, [Val::Text(json), Val::Text(path)]) => {
+            let value = crate::formats::regex::json_get_path(json, path);
+            PrimResult::Ok(value.map_or(Val::OptNone, |s| Val::OptSome(Box::new(Val::Text(s)))))
+        }
         (ExtPrimOp::TryParseDate, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_date_text(s)),
         (ExtPrimOp::TryParseInt, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_int_text(s)),
         (ExtPrimOp::TryParseDecimal, [Val::Text(s)]) => {
@@ -1494,7 +1760,7 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         }
         (ExtPrimOp::TableColSum(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
-                Some(n_ty) => eval_agg_clean(AggOp::Sum, &n_ty, &vals),
+                Some(n_ty) => eval_agg_clean(&AggOp::Sum, &n_ty, &vals),
                 None => PrimResult::Wrong,
             },
             None => PrimResult::Wrong,
@@ -1502,12 +1768,12 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::TableColMean(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
                 Some(ScalarTy::Decimal) => eval_agg_clean(
-                    AggOp::Mean,
+                    &AggOp::Mean,
                     &ScalarTy::Option(Box::new(ScalarTy::Decimal)),
                     &vals,
                 ),
                 Some(_) => eval_agg_clean(
-                    AggOp::Mean,
+                    &AggOp::Mean,
                     &ScalarTy::Option(Box::new(ScalarTy::Float)),
                     &vals,
                 ),
@@ -1518,7 +1784,7 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::TableColStddev(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
                 Some(_) => eval_agg_clean(
-                    AggOp::Stddev,
+                    &AggOp::Stddev,
                     &ScalarTy::Option(Box::new(ScalarTy::Float)),
                     &vals,
                 ),
@@ -1867,8 +2133,8 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
             let vals = w.args.iter().cloned().map(Val::Text).collect();
             Outcome::Ok(Val::List(vals), w)
         }
-        (HostOp::ClockNow, [Val::CapClock]) => {
-            let ts = w.clock_micros.clone();
+        (HostOp::ClockNow, [Val::CapClock(fixed)]) => {
+            let ts = fixed.clone().unwrap_or_else(|| w.clock_micros.clone());
             Outcome::Ok(Val::Timestamp(ts), w)
         }
         (HostOp::ConsolePrint, [Val::CapConsole { handle: h, allows }, Val::Text(msg)]) => {
@@ -2515,6 +2781,9 @@ pub(crate) fn eval_ext_host_op_with_schema(
             )
         }
         (ExtHostOp::WritePrivate(tg), _) => eval_ext_host_write_private(*tg, args, w),
+        (ExtHostOp::FakeClock, [Val::Timestamp(ts)]) => {
+            Outcome::Ok(Val::CapClock(Some(ts.clone())), w)
+        }
         (ExtHostOp::FakeArgsOf, [Val::List(_)]) => Outcome::Stopped(
             Bug {
                 kind: BugKind::OutsideBoundary,
@@ -3266,7 +3535,57 @@ pub fn percentile_sorted_floats(p: Float64, sorted: &[Val]) -> Float64 {
     }
 }
 
-fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult {
+pub(crate) fn arg_extremum<'a>(
+    dir: SortDir,
+    keys: impl IntoIterator<Item = &'a Val>,
+    vals: Vec<Val>,
+) -> Val {
+    let better = match dir {
+        SortDir::Asc => std::cmp::Ordering::Less,
+        SortDir::Desc => std::cmp::Ordering::Greater,
+    };
+    let winner = keys
+        .into_iter()
+        .zip(vals)
+        .filter(|(key, _)| !matches!(key, Val::OptNone))
+        .reduce(|best, candidate| {
+            if crate::oracle::value::val_cmp(candidate.0, best.0) == better {
+                candidate
+            } else {
+                best
+            }
+        });
+    match winner {
+        None => Val::OptNone,
+        Some((_, v @ (Val::OptNone | Val::OptSome(_)))) => v,
+        Some((_, v)) => Val::OptSome(Box::new(v)),
+    }
+}
+
+pub(crate) fn string_agg(values: &[Val], sep: &str) -> Val {
+    let mut parts = values.iter().filter_map(|value| match value {
+        Val::Text(text) => Some(text.as_str()),
+        Val::OptSome(inner) => match inner.as_ref() {
+            Val::Text(text) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(first) = parts.next() else {
+        return Val::OptNone;
+    };
+    let mut joined = first.to_owned();
+    for text in parts {
+        joined.push_str(sep);
+        joined.push_str(text);
+    }
+    Val::OptSome(Box::new(Val::Text(joined)))
+}
+
+fn eval_agg_clean(op: &AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult {
+    if let AggOp::StringAgg(sep) = op {
+        return PrimResult::Ok(string_agg(raw_vals, sep));
+    }
     let non_null: Vec<Val> = raw_vals
         .iter()
         .filter_map(|v| match v {
@@ -3277,6 +3596,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
         .collect();
     let sorted = insertion_sort_by(&non_null, val_lt);
     match op {
+        AggOp::StringAgg(_) => unreachable!("string aggregation is handled before numeric sorting"),
         AggOp::Count => checked_int(BigInt::from(raw_vals.len())),
         AggOp::CountIf => {
             let cnt = raw_vals
@@ -3385,7 +3705,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
                 PrimResult::Ok(Val::OptNone)
             } else {
                 PrimResult::Ok(Val::OptSome(Box::new(Val::Float(
-                    percentile_sorted_floats(p, &sorted),
+                    percentile_sorted_floats(*p, &sorted),
                 ))))
             }
         }
@@ -3401,6 +3721,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
             None => PrimResult::Ok(Val::OptNone),
             Some(v) => PrimResult::Ok(Val::OptSome(Box::new(v.clone()))),
         },
+        AggOp::ArgExtremum { .. } => PrimResult::Wrong,
         AggOp::Last => match non_null.last() {
             None => PrimResult::Ok(Val::OptNone),
             Some(v) => PrimResult::Ok(Val::OptSome(Box::new(v.clone()))),
@@ -3575,7 +3896,7 @@ fn eval_window_compute_cell(
                 .iter()
                 .filter_map(|pr| pr.cells.get(c_idx).cloned())
                 .collect();
-            match eval_agg_clean(AggOp::Sum, target_ty, &vals) {
+            match eval_agg_clean(&AggOp::Sum, target_ty, &vals) {
                 PrimResult::Ok(v) => Some(v),
                 _ => Some(default_val_for_scalar(target_ty)),
             }
@@ -5150,6 +5471,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         | Plan::GroupBy { input, .. }
                         | Plan::SuppressSmallGroups { input, .. }
                         | Plan::SuppressSmallCells { input, .. }
+                        | Plan::Unnest { input, .. }
                         | Plan::PivotLonger { input, .. }
                         | Plan::Crosstab { input, .. }
                         | Plan::Redact { input, .. } => {
@@ -5694,7 +6016,7 @@ fn eval_plan_join_finish(
         | JoinKind::LeftManyToOne => {
             check_unique_join_keys(&r_tv.cols, &r_key_names, &key_tags, &r_tv.rows)
         }
-        JoinKind::InnerMany | JoinKind::Semi | JoinKind::Anti => None,
+        JoinKind::InnerMany | JoinKind::LeftMany | JoinKind::Semi | JoinKind::Anti => None,
     };
     if let Some(bug) = left_dup_bug.or(right_dup_bug) {
         return EvalStep::Stopped(bug);
@@ -5710,7 +6032,10 @@ fn eval_plan_join_finish(
         .filter(|(_, rc)| !same_key_names.contains(&rc.name))
         .map(|(i, rc)| (rc, i))
         .collect();
-    let is_left_outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left_outer = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let join_ctx = JoinExecCtx {
         kind,
         l_cols: &l_tv.cols,
@@ -6315,6 +6640,10 @@ fn eval_plan_unary_step(
                 None => EvalStep::Wrong,
             }
         }
+        Plan::Unnest { col, separator, .. } => match eval_unnest(tv, col, separator.as_deref()) {
+            Some(out) => EvalStep::Ok(Val::Table(out)),
+            None => EvalStep::Wrong,
+        },
         Plan::PivotLonger {
             cols,
             names_to,
@@ -6461,6 +6790,34 @@ fn dedupe_by_table_rows(
             })
             .collect(),
     )
+}
+
+pub(crate) fn eval_unnest(tv: TableVal, col: &str, separator: Option<&str>) -> Option<TableVal> {
+    let (idx, _) = lookup_col_idx(&tv.cols, col)?;
+    let cols = tv
+        .cols
+        .into_iter()
+        .map(|spec| spec.for_unnest(col))
+        .collect();
+    let mut rows = Vec::new();
+    for row in tv.rows {
+        let value = match row.cells.get(idx) {
+            Some(Val::OptSome(inner)) => inner.as_ref(),
+            Some(value) => value,
+            None => return None,
+        };
+        if let Val::Text(text) = value {
+            crate::formats::json::for_each_unnest_part(text, separator, |part| {
+                let mut cells = row.cells.clone();
+                cells[idx] = Val::Text(part.to_owned());
+                rows.push(TableRow {
+                    cells,
+                    group_meta: None,
+                });
+            });
+        }
+    }
+    Some(TableVal { cols, rows })
 }
 
 fn eval_pivot_longer_rows(
@@ -6907,7 +7264,22 @@ fn eval_summarize_groups(
                     vals
                 }
             };
-            match eval_agg_clean(a_item.op, &a_spec.ty, &arg_vals) {
+            let outcome = if let AggOp::ArgExtremum { by, dir } = &a_item.op {
+                let Some((idx, _)) = lookup_col_idx(&tv.cols, by) else {
+                    return EvalStep::Wrong;
+                };
+                let Some(keys) = g_rows
+                    .iter()
+                    .map(|r| r.cells.get(idx))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return EvalStep::Wrong;
+                };
+                PrimResult::Ok(arg_extremum(*dir, keys, arg_vals))
+            } else {
+                eval_agg_clean(&a_item.op, &a_spec.ty, &arg_vals)
+            };
+            match outcome {
                 PrimResult::Ok(agg_cell) => agg_cells.push(agg_cell),
                 PrimResult::Stopped(b) => return EvalStep::Stopped(b),
                 PrimResult::OutOfFuel => return EvalStep::OutOfFuel,
@@ -6937,7 +7309,7 @@ fn eval_summarize_groups(
 fn build_entry_cap_val(ty: &Ty) -> Option<Val> {
     match ty {
         Ty::Args => Some(Val::CapArgs),
-        Ty::Clock => Some(Val::CapClock),
+        Ty::Clock => Some(Val::CapClock(None)),
         Ty::Console(allows) => Some(Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),

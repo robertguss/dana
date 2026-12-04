@@ -375,6 +375,7 @@ fn known_core_plan_cols(plan: &Plan) -> Option<Vec<Ident>> {
             cols.retain(|c| !drops.contains(c));
             Some(cols)
         }
+        Plan::Unnest { input, .. } => known_core_plan_cols(input),
         Plan::PivotLonger {
             input,
             cols: melt_cols,
@@ -516,6 +517,15 @@ fn known_exec_plan_cols(plan: &ExecPlan) -> Option<Vec<Ident>> {
             }
             Some(cols)
         }
+        ExecPlan::AsofJoin { left, right, spec } => {
+            let mut cols = known_exec_plan_cols(left)?;
+            cols.extend(
+                known_exec_plan_cols(right)?
+                    .into_iter()
+                    .filter(|col| spec.keeps_right_col(col)),
+            );
+            Some(cols)
+        }
         ExecPlan::Join {
             kind,
             left,
@@ -565,6 +575,7 @@ fn known_exec_plan_cols(plan: &ExecPlan) -> Option<Vec<Ident>> {
                 Some(out)
             }
         }
+        ExecPlan::Unnest { input, .. } => known_exec_plan_cols(input),
         ExecPlan::Summarize { .. }
         | ExecPlan::PivotWider { .. }
         | ExecPlan::PivotLonger { .. }
@@ -831,6 +842,15 @@ fn rewrite_core_plan(plan: &Plan, prog: &Program, stats: &mut OptStats) -> Plan 
         Plan::Shuffle { input, seed } => Plan::Shuffle {
             input: Box::new(rewrite_core_plan(input, prog, stats)),
             seed: Box::new(optimize_core_expr(seed, prog, stats)),
+        },
+        Plan::Unnest {
+            input,
+            col,
+            separator,
+        } => Plan::Unnest {
+            input: Box::new(rewrite_core_plan(input, prog, stats)),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         Plan::PivotLonger {
             input,
@@ -1277,6 +1297,9 @@ fn prune_core_plan_derives(
                 if let Some(re) = &a.arg {
                     core_row_expr_cols(re, &mut req);
                 }
+                if let Some(by) = a.op.by_column() {
+                    req.insert(by.to_owned());
+                }
             }
             if let Some(dk) = distinct_key {
                 req.insert(dk.clone());
@@ -1382,6 +1405,15 @@ fn prune_core_plan_derives(
             input: Box::new(prune_core_plan_derives(input, needed, stats)),
             seed: Box::new((**seed).clone()),
         },
+        Plan::Unnest {
+            input,
+            col,
+            separator,
+        } => Plan::Unnest {
+            input: Box::new(prune_core_plan_derives(input, None, stats)),
+            col: col.clone(),
+            separator: separator.clone(),
+        },
         Plan::PivotLonger {
             input,
             cols,
@@ -1442,41 +1474,12 @@ fn prune_core_plan_derives(
 
 const MAX_INLINE_DEPTH: usize = 4;
 
-fn exec_plan_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Join { .. }
-        | ExecPlan::Union { .. } => None,
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-    }
-}
-
 fn exec_plan_input_mut(plan: &mut ExecPlan) -> Option<&mut ExecPlan> {
     match plan {
         ExecPlan::SourceExpr(_)
         | ExecPlan::SourceDB { .. }
         | ExecPlan::Join { .. }
+        | ExecPlan::AsofJoin { .. }
         | ExecPlan::Union { .. } => None,
         ExecPlan::Select { input, .. }
         | ExecPlan::Drop { input, .. }
@@ -1495,6 +1498,7 @@ fn exec_plan_input_mut(plan: &mut ExecPlan) -> Option<&mut ExecPlan> {
         | ExecPlan::Window { input, .. }
         | ExecPlan::FillGaps { input, .. }
         | ExecPlan::PivotWider { input, .. }
+        | ExecPlan::Unnest { input, .. }
         | ExecPlan::PivotLonger { input, .. }
         | ExecPlan::Crosstab { input, .. }
         | ExecPlan::Redact { input, .. }
@@ -1507,12 +1511,14 @@ fn exec_plan_has_source_db(plan: &ExecPlan) -> bool {
     while let Some(cur) = stack.pop() {
         match cur {
             ExecPlan::SourceDB { .. } => return true,
-            ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+            ExecPlan::Union { left, right }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Join { left, right, .. } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_plan_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -1576,7 +1582,9 @@ fn exec_plan_may_stop(plan: &ExecPlan) -> bool {
         | ExecPlan::Sort { input, .. }
         | ExecPlan::GroupBy { input, .. }
         | ExecPlan::Redact { input, .. } => exec_plan_may_stop(input),
-        ExecPlan::Union { left, right } => exec_plan_may_stop(left) || exec_plan_may_stop(right),
+        ExecPlan::Union { left, right } | ExecPlan::AsofJoin { left, right, .. } => {
+            exec_plan_may_stop(left) || exec_plan_may_stop(right)
+        }
         ExecPlan::Join {
             kind, left, right, ..
         } => {
@@ -1593,6 +1601,7 @@ fn exec_plan_may_stop(plan: &ExecPlan) -> bool {
         | ExecPlan::Window { .. }
         | ExecPlan::FillGaps { .. }
         | ExecPlan::PivotWider { .. }
+        | ExecPlan::Unnest { .. }
         | ExecPlan::PivotLonger { .. }
         | ExecPlan::Crosstab { .. }
         | ExecPlan::Pseudonymize { .. } => true,
@@ -1607,7 +1616,7 @@ fn exec_plan_is_leftmost_input(plan: &ExecPlan, target: &str) -> bool {
             ExecPlan::Join { left, .. } => cur = left,
             ExecPlan::Union { left, .. } => cur = left,
             other => {
-                let Some(child) = exec_plan_input(other) else {
+                let Some(child) = other.unary_input() else {
                     return false;
                 };
                 cur = child;
@@ -1821,12 +1830,14 @@ fn collect_exec_plan_free_vars(plan: &ExecPlan, bound: &HashSet<Ident>, out: &mu
                 }
                 stack.push(input);
             }
-            ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+            ExecPlan::Union { left, right }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Join { left, right, .. } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_plan_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -2021,12 +2032,14 @@ fn count_exec_plan_var_uses(plan: &ExecPlan, target: &str) -> usize {
                 }
                 stack.push(input);
             }
-            ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+            ExecPlan::Union { left, right }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Join { left, right, .. } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_plan_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -2153,12 +2166,14 @@ fn collect_exec_plan_binders(plan: &ExecPlan, out: &mut HashSet<Ident>) {
                 collect_exec_expr_binders(secret, out);
                 stack.push(input);
             }
-            ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+            ExecPlan::Union { left, right }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Join { left, right, .. } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_plan_input(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
@@ -2457,7 +2472,9 @@ fn subst_exec_plan_mut(plan: &mut ExecPlan, params: &HashMap<Ident, ExecExpr>) {
             **secret = subst_exec_expr(secret, params);
             subst_exec_plan_mut(input, params);
         }
-        ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+        ExecPlan::Union { left, right }
+        | ExecPlan::AsofJoin { left, right, .. }
+        | ExecPlan::Join { left, right, .. } => {
             subst_exec_plan_mut(left, params);
             subst_exec_plan_mut(right, params);
         }
@@ -2487,7 +2504,9 @@ fn replace_single_plan_var(plan: &mut ExecPlan, var_name: &str, replacement: &Ex
             false
         }
         ExecPlan::SourceDB { .. } => false,
-        ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+        ExecPlan::Join { left, right, .. }
+        | ExecPlan::AsofJoin { left, right, .. }
+        | ExecPlan::Union { left, right } => {
             replace_single_plan_var(left, var_name, replacement)
                 || replace_single_plan_var(right, var_name, replacement)
         }
@@ -2509,12 +2528,14 @@ fn spine_contains_plan_var(expr: &ExecExpr, var_name: &str) -> bool {
                                 return true;
                             }
                         }
-                        ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+                        ExecPlan::Union { left, right }
+                        | ExecPlan::AsofJoin { left, right, .. }
+                        | ExecPlan::Join { left, right, .. } => {
                             stack.push(right);
                             stack.push(left);
                         }
                         other => {
-                            if let Some(c) = exec_plan_input(other) {
+                            if let Some(c) = other.unary_input() {
                                 stack.push(c);
                             }
                         }
@@ -2642,7 +2663,9 @@ fn inline_calls_in_exec_plan_mut(
             inline_calls_in_exec_plan_mut(input, prog, inlining, stats);
             **secret = optimize_exec_expr_impl(secret, prog, Some(inlining), stats);
         }
-        ExecPlan::Union { left, right } | ExecPlan::Join { left, right, .. } => {
+        ExecPlan::Union { left, right }
+        | ExecPlan::AsofJoin { left, right, .. }
+        | ExecPlan::Join { left, right, .. } => {
             inline_calls_in_exec_plan_mut(left, prog, inlining, stats);
             inline_calls_in_exec_plan_mut(right, prog, inlining, stats);
         }
@@ -3281,6 +3304,11 @@ fn rewrite_exec_plan(plan: &ExecPlan, prog: &ExecProgram, stats: &mut OptStats) 
                 n: n.clone(),
             }
         }
+        ExecPlan::AsofJoin { left, right, spec } => ExecPlan::AsofJoin {
+            left: Box::new(rewrite_exec_plan(left, prog, stats)),
+            right: Box::new(rewrite_exec_plan(right, prog, stats)),
+            spec: spec.clone(),
+        },
         ExecPlan::Join {
             kind,
             left,
@@ -3373,6 +3401,15 @@ fn rewrite_exec_plan(plan: &ExecPlan, prog: &ExecProgram, stats: &mut OptStats) 
             values_from: values_from.clone(),
             static_cols: static_cols.clone(),
             fill: fill.clone(),
+        },
+        ExecPlan::Unnest {
+            input,
+            col,
+            separator,
+        } => ExecPlan::Unnest {
+            input: Box::new(rewrite_exec_plan(input, prog, stats)),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         ExecPlan::PivotLonger {
             input,
@@ -3839,6 +3876,9 @@ fn prune_exec_plan_derives(
                 if let Some(re) = &a.arg {
                     exec_row_expr_cols(re, &mut req);
                 }
+                if let Some(by) = a.op.by_column() {
+                    req.insert(by.to_owned());
+                }
             }
             if let Some(dk) = distinct_key {
                 req.insert(dk.clone());
@@ -3867,6 +3907,11 @@ fn prune_exec_plan_derives(
         ExecPlan::Union { left, right } => ExecPlan::Union {
             left: Box::new(prune_exec_plan_derives(left, needed, stats)),
             right: Box::new(prune_exec_plan_derives(right, needed, stats)),
+        },
+        ExecPlan::AsofJoin { left, right, spec } => ExecPlan::AsofJoin {
+            left: Box::new(prune_exec_plan_derives(left, None, stats)),
+            right: Box::new(prune_exec_plan_derives(right, None, stats)),
+            spec: spec.clone(),
         },
         ExecPlan::Join {
             kind,
@@ -3970,6 +4015,15 @@ fn prune_exec_plan_derives(
             values_from: values_from.clone(),
             static_cols: static_cols.clone(),
             fill: fill.clone(),
+        },
+        ExecPlan::Unnest {
+            input,
+            col,
+            separator,
+        } => ExecPlan::Unnest {
+            input: Box::new(prune_exec_plan_derives(input, None, stats)),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         ExecPlan::PivotLonger {
             input,

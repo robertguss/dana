@@ -13,7 +13,7 @@ use crate::oracle::value::{TableVal, Val};
 use crate::repl::format_public_cell;
 use crate::runtime::{EvalProgramResult, RunConfig};
 use crate::syntax::{format_module, parse_module};
-use crate::vm::instant::{instant_expr_prefix, lower_module};
+use crate::vm::instant::{instant_expr_prefix, instant_stdlib_uses, lower_module};
 use crate::vm::{VmConfig, VmTable, eval_exec_entry_vm, run_program_tests_vm};
 
 const QUERY_FN: &str = "query";
@@ -145,15 +145,10 @@ pub fn graduate_pipeline(
     let trimmed = pipeline.trim();
     let (prefix, at) = instant_expr_prefix(trimmed);
     let body = format!("{prefix}{}", &trimmed[at..]);
-    let uses = if body.contains("Stats.") {
-        "use Stats\n"
-    } else {
-        ""
-    };
     graduate(&GraduateRequest {
         out_path,
         sources,
-        uses: uses.to_string(),
+        uses: instant_stdlib_uses(trimmed),
         decls: String::new(),
         body,
         base_dir,
@@ -162,28 +157,6 @@ pub fn graduate_pipeline(
 }
 
 pub fn graduate(req: &GraduateRequest<'_>) -> Result<String, String> {
-    for src in &req.sources {
-        let renamed: Vec<String> = src
-            .schema
-            .cols
-            .iter()
-            .filter_map(|c| {
-                Some(format!(
-                    "`{}` (read as `{}`)",
-                    c.renamed_from.as_ref()?,
-                    c.name
-                ))
-            })
-            .collect();
-        if !renamed.is_empty() {
-            return Err(format!(
-                "cannot graduate `{}`: a typed read matches columns by their exact header, and inference renamed {}. Rename the headers in the file to the names it reads them as, then graduate again",
-                src.path,
-                renamed.join(", ")
-            ));
-        }
-    }
-
     let mut schemas: Vec<InferredSchema> = Vec::with_capacity(req.sources.len());
     for src in &req.sources {
         let mut schema = src.schema.clone();

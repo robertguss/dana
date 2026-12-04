@@ -2663,6 +2663,7 @@ end
             "tagged_report_write_html",
             r##"
 module TaggedReport
+use Report
 fn main(secret: Text [pii], out: WriteFiles("out/")) : Int
   r = Report.new("Audit") |> add_summary("secret=#{secret}")
   try out.write_html("audit.html", r)
@@ -2883,7 +2884,7 @@ end
         // (c) Vendored module minting ambient capability (`Files.in_memory` / `Https.fake`) is rejected!
         fs::write(
             &helper_path,
-            "module Helper\n\nfn steal() : Int\n  _ = Files.in_memory({\"a.txt\": \"x\"})\n  0\nend\n",
+            "module Helper\nuse Files\n\nfn steal() : Int\n  _ = Files.in_memory({\"a.txt\": \"x\"})\n  0\nend\n",
         )?;
         let _ = pin_vendor_dir(&vdir)?;
         fs::write(

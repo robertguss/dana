@@ -338,6 +338,15 @@ pub struct ColSpec {
 }
 
 impl ColSpec {
+    pub(crate) fn for_unnest(mut self, col: &str) -> Self {
+        self.agg_kind = AggKind::Raw;
+        if self.name == col {
+            self.ty = ScalarTy::Text;
+            self.bucketed = false;
+        }
+        self
+    }
+
     #[must_use]
     pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
         self.tags.union(&self.ty.full_tags(datas))
@@ -1590,8 +1599,79 @@ pub enum OutlierMethod {
     Iqr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarStdlibOp {
+    TextSplit,
+    TextLines,
+    TextReplace,
+    TextIndexOf,
+    TextPadLeft,
+    TextPadRight,
+    JsonInt,
+    JsonDecimal,
+    JsonFloat,
+    JsonBool,
+    DateParse,
+    DateFormat,
+    DateMonth,
+    DateDay,
+    DateAddDuration,
+    DateDiff,
+    TimestampParse,
+    TimestampFormat,
+    TimestampEpochSeconds,
+}
+impl ScalarStdlibOp {
+    pub(crate) fn signature(self) -> (&'static [Ty], Ty) {
+        const TEXT_TEXT: &[Ty] = &[Ty::Text, Ty::Text];
+        const TEXT: &[Ty] = &[Ty::Text];
+        const TEXT_TEXT_TEXT: &[Ty] = &[Ty::Text, Ty::Text, Ty::Text];
+        const TEXT_INT_TEXT: &[Ty] = &[Ty::Text, Ty::Int, Ty::Text];
+        const DATE_TEXT: &[Ty] = &[Ty::Date, Ty::Text];
+        const DATE: &[Ty] = &[Ty::Date];
+        const DATE_DURATION: &[Ty] = &[Ty::Date, Ty::Duration];
+        const DATE_DATE: &[Ty] = &[Ty::Date, Ty::Date];
+        const TIMESTAMP_TEXT: &[Ty] = &[Ty::Timestamp, Ty::Text];
+        const TIMESTAMP: &[Ty] = &[Ty::Timestamp];
+        match self {
+            Self::TextSplit => (TEXT_TEXT, Ty::List(Box::new(LTy::public(Ty::Text)))),
+            Self::TextLines => (TEXT, Ty::List(Box::new(LTy::public(Ty::Text)))),
+            Self::TextReplace => (TEXT_TEXT_TEXT, Ty::Text),
+            Self::TextIndexOf | Self::JsonInt => (TEXT_TEXT, Ty::Option(Box::new(Ty::Int))),
+            Self::TextPadLeft | Self::TextPadRight => (TEXT_INT_TEXT, Ty::Text),
+            Self::JsonDecimal => (TEXT_TEXT, Ty::Option(Box::new(Ty::Decimal))),
+            Self::JsonFloat => (TEXT_TEXT, Ty::Option(Box::new(Ty::Float))),
+            Self::JsonBool => (TEXT_TEXT, Ty::Option(Box::new(Ty::Bool))),
+            Self::DateParse => (TEXT_TEXT, Ty::Option(Box::new(Ty::Date))),
+            Self::DateFormat => (DATE_TEXT, Ty::Text),
+            Self::DateMonth | Self::DateDay => (DATE, Ty::Int),
+            Self::DateAddDuration => (DATE_DURATION, Ty::Date),
+            Self::DateDiff => (DATE_DATE, Ty::Duration),
+            Self::TimestampParse => (TEXT_TEXT, Ty::Option(Box::new(Ty::Timestamp))),
+            Self::TimestampFormat => (TIMESTAMP_TEXT, Ty::Text),
+            Self::TimestampEpochSeconds => (TIMESTAMP, Ty::Int),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtPrimOp {
+    MathSqrt,
+    MathPow,
+    MathExp,
+    MathLn,
+    MathLog10,
+    MapSize,
+    MapHas,
+    MapKeys,
+    MapValues,
+    MapInsert,
+    MapRemove,
+    MapMerge,
+    MapEntries,
+    ListReverse,
+    ListSlice,
+    ListSort,
     AddFloat,
     SubFloat,
     MulFloat,
@@ -1623,6 +1703,7 @@ pub enum ExtPrimOp {
     RegexExtract,
     RegexReplace,
     JsonGet,
+    ScalarStdlib(ScalarStdlibOp),
     TryParseDate,
     TryParseInt,
     TryParseDecimal,
@@ -1804,6 +1885,7 @@ pub enum WritePrivateTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtHostOp {
     WritePrivate(WritePrivateTarget),
+    FakeClock,
     FakeArgsOf,
     ArgsFirst,
     FakeFilesInMemory,
@@ -1975,6 +2057,7 @@ pub enum JoinKind {
     InnerMany,
     LeftOne,
     LeftManyToOne,
+    LeftMany,
     Semi,
     Anti,
 }
@@ -1985,7 +2068,7 @@ pub enum JoinOn {
     Pairs(Vec<(Ident, Ident)>),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AggOp {
     #[default]
     Count,
@@ -2001,11 +2084,16 @@ pub enum AggOp {
     Max,
     First,
     Last,
+    StringAgg(String),
+    ArgExtremum {
+        by: Ident,
+        dir: SortDir,
+    },
 }
 
 impl AggOp {
     #[must_use]
-    pub const fn is_blending(self) -> bool {
+    pub const fn is_blending(&self) -> bool {
         match self {
             Self::Count
             | Self::CountIf
@@ -2019,13 +2107,26 @@ impl AggOp {
             | Self::Min
             | Self::Max
             | Self::First
-            | Self::Last => false,
+            | Self::Last
+            | Self::StringAgg(_)
+            | Self::ArgExtremum { .. } => false,
         }
     }
 
     #[must_use]
-    pub const fn is_order_sensitive(self) -> bool {
-        matches!(self, Self::First | Self::Last)
+    pub const fn is_order_sensitive(&self) -> bool {
+        matches!(
+            self,
+            Self::First | Self::Last | Self::StringAgg(_) | Self::ArgExtremum { .. }
+        )
+    }
+
+    #[must_use]
+    pub fn by_column(&self) -> Option<&str> {
+        match self {
+            Self::ArgExtremum { by, .. } => Some(by),
+            _ => None,
+        }
     }
 }
 
@@ -2307,6 +2408,11 @@ pub enum Plan {
         values_from: Ident,
         static_cols: Vec<Ident>,
         fill: Literal,
+    },
+    Unnest {
+        input: Box<Plan>,
+        col: Ident,
+        separator: Option<String>,
     },
     PivotLonger {
         input: Box<Plan>,
@@ -2945,6 +3051,7 @@ fn push_plan_children(plan: &mut Plan, stack: &mut Vec<DropNode>) {
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::PivotLonger { input, .. }
         | Plan::Crosstab { input, .. }
         | Plan::Redact { input, .. } => {

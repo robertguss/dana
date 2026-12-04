@@ -23,7 +23,7 @@ use crate::ffi::sqlite::{SqliteConn, SqliteOpenMode};
 use crate::formats::crypto::{Sha256, sha256 as sha256_bytes, to_hex_lower};
 use crate::formats::csv::{push_csv_escaped, render_csv_cell, sanitize_csv_formula_cell};
 use crate::formats::fake::DeterministicRng;
-use crate::formats::glob::{InstantLoadOpts, load_instant_source};
+use crate::formats::glob::{InstantLoadOpts, load_instant_source, load_instant_twin_source};
 use crate::formats::json::{JsonValue, to_json_compact};
 use crate::formats::parquet::{
     ParquetCompression, ParquetWriteOptions, write_parquet_vm_table_bytes_with_options,
@@ -150,6 +150,8 @@ pub struct ColTwinProfile {
     pub nullable: bool,
     pub null_rate: f64,
     pub unique: bool,
+    integer_bounds: Option<(i64, i64)>,
+    is_key: bool,
     pub marginal: ColMarginal,
 }
 
@@ -297,6 +299,14 @@ pub fn extract_multi_table_profile(
         }
     }
 
+    for spec in &fk_specs {
+        for table in &mut tables {
+            for col in &mut table.cols {
+                col.is_key |= (table.name == spec.parent_table && col.name == spec.parent_col)
+                    || (table.name == spec.child_table && col.name == spec.child_col);
+            }
+        }
+    }
     let mut foreign_keys = Vec::new();
     for spec in fk_specs {
         if let (Some((_, child_tv)), Some((_, parent_tv))) = (
@@ -386,6 +396,7 @@ fn extract_table_profile(
 
         let base_ty = unwrap_opt_ty(&col.ty);
         let eps_body = eps_col.map(|ec| ec * 0.85);
+        let mut integer_bounds = None;
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
@@ -409,6 +420,11 @@ fn extract_table_profile(
                     let mut series = Vec::with_capacity(n);
                     let mut vals = Vec::new();
                     for v in column_vals(tv, ci) {
+                        if let Some(Val::Int(value)) = present(&v)
+                            && let Some(value) = value.to_i64()
+                        {
+                            extend_integer_bounds(&mut integer_bounds, value);
+                        }
                         let f = unwrap_numeric_float(&v).filter(|x| x.is_finite());
                         series.push(f);
                         if let Some(x) = f {
@@ -516,6 +532,8 @@ fn extract_table_profile(
             nullable,
             null_rate,
             unique,
+            integer_bounds: integer_bounds.filter(|_| unique),
+            is_key: id_column_name(&col.name) || dense_integer_range(integer_bounds, n),
             marginal,
         });
     }
@@ -1411,6 +1429,68 @@ impl FkDraws {
     }
 }
 
+fn extend_integer_bounds(bounds: &mut Option<(i64, i64)>, value: i64) {
+    *bounds = Some(bounds.map_or((value, value), |(min, max)| {
+        (min.min(value), max.max(value))
+    }));
+}
+
+fn dense_integer_range(bounds: Option<(i64, i64)>, rows: usize) -> bool {
+    bounds.is_some_and(|(min, max)| {
+        matches!(min, 0 | 1) && u128::from(min.abs_diff(max)) < 2 * rows as u128
+    })
+}
+
+fn id_column_name(name: &str) -> bool {
+    name == "id" || name.ends_with("_id") || name.ends_with("_key")
+}
+
+struct IntegerDraws {
+    bounds: (i64, i64),
+    free: BTreeMap<i64, i64>,
+}
+
+impl IntegerDraws {
+    fn new(bounds: (i64, i64)) -> Self {
+        Self {
+            bounds,
+            free: BTreeMap::from([bounds]),
+        }
+    }
+
+    fn take(&mut self, value: i64) -> bool {
+        let Some((&start, &end)) = self.free.range(..=value).next_back() else {
+            return false;
+        };
+        if value > end {
+            return false;
+        }
+        self.free.remove(&start);
+        if start < value {
+            self.free.insert(start, value - 1);
+        }
+        if value < end {
+            self.free.insert(value + 1, end);
+        }
+        true
+    }
+
+    fn sample(&mut self, quantiles: &[f64], u: f64) -> Option<i64> {
+        let first =
+            (interp_quantiles(quantiles, u).round() as i64).clamp(self.bounds.0, self.bounds.1);
+        if self.take(first) {
+            return Some(first);
+        }
+        let left = self.free.range(..first).next_back().map(|(_, &end)| end);
+        let right = self.free.range(first..).next().map(|(&start, _)| start);
+        let value = left
+            .into_iter()
+            .chain(right)
+            .min_by_key(|v| v.abs_diff(first))?;
+        self.take(value).then_some(value)
+    }
+}
+
 fn synthesize_single_table(
     tprof: &TableTwinProfile,
     n_rows: usize,
@@ -1459,6 +1539,16 @@ fn synthesize_single_table(
         .collect();
     let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
 
+    let mut integer_draws: Vec<_> = tprof
+        .cols
+        .iter()
+        .map(|col| {
+            col.integer_bounds
+                .filter(|_| col.unique && !col.is_key)
+                .map(IntegerDraws::new)
+        })
+        .collect();
+
     let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
     let mut indep = vec![0.0_f64; k];
     let mut corr_u = vec![0.5_f64; k];
@@ -1494,7 +1584,7 @@ fn synthesize_single_table(
                 continue;
             }
 
-            if col.unique && matches!(unwrap_opt_ty(&col.ty), ScalarTy::Int) {
+            if col.is_key && col.unique && *unwrap_opt_ty(&col.ty) == ScalarTy::Int {
                 cells.push(wrap_opt(
                     Val::Int(BigInt::from((row_idx + 1) as i64)),
                     col.nullable,
@@ -1505,8 +1595,18 @@ fn synthesize_single_table(
             let base_v = match &col.marginal {
                 ColMarginal::Numeric { quantiles, .. } => {
                     let u = num_pos_map[ci].map_or_else(|| next_unit_f64(rng), |pos| corr_u[pos]);
-                    let val_f = interp_quantiles(quantiles, u);
-                    float_to_typed_val(val_f, unwrap_opt_ty(&col.ty))
+                    if let Some(draws) = &mut integer_draws[ci] {
+                        let value = draws.sample(quantiles, u).ok_or_else(|| {
+                            format!(
+                                "not enough distinct integers in the twin range for `{}.{}`",
+                                tprof.name, col.name
+                            )
+                        })?;
+                        Val::Int(BigInt::from(value))
+                    } else {
+                        let val_f = interp_quantiles(quantiles, u);
+                        float_to_typed_val(val_f, unwrap_opt_ty(&col.ty))
+                    }
                 }
                 ColMarginal::Categorical { categories } => {
                     let picked =
@@ -1548,6 +1648,9 @@ fn synthesize_single_table(
         }
         for (link, idx) in parent_rows.drain(..) {
             for &(ci, vals) in &link.dependents {
+                if integer_draws[ci].is_some() {
+                    continue;
+                }
                 let nullable = tprof.cols[ci].nullable;
                 match present(&vals[idx]) {
                     Some(v) => cells[ci] = wrap_opt(v.clone(), nullable),
@@ -2120,6 +2223,44 @@ pub fn load_twin_sources(
     source_specs: &[String],
     base_dir: &Path,
 ) -> Result<Vec<(String, Arc<VmTable>)>, String> {
+    collect_twin_sources(db_uri, source_specs, |spec, _| {
+        load_instant_source(spec, base_dir, &InstantLoadOpts::default())
+    })
+}
+
+pub(crate) fn load_twin_profile(
+    db_uri: Option<&str>,
+    source_specs: &[String],
+    base_dir: &Path,
+    opts: &TwinExtractOpts,
+) -> Result<TwinProfile, String> {
+    let mut keys = HashMap::new();
+    let sources = collect_twin_sources(db_uri, source_specs, |spec, table| {
+        let mut cols = Vec::new();
+        let loaded = load_instant_twin_source(spec, base_dir, &mut cols)?;
+        if !cols.is_empty() {
+            let name =
+                table.map_or_else(|| loaded.schema_name.to_ascii_lowercase(), str::to_string);
+            keys.insert(name, cols);
+        }
+        Ok(loaded)
+    })?;
+    let mut profile = extract_multi_table_profile(&sources, opts)?;
+    for table in &mut profile.tables {
+        if let Some(cols) = keys.get(&table.name) {
+            for col in &mut table.cols {
+                col.is_key |= cols.contains(&col.name);
+            }
+        }
+    }
+    Ok(profile)
+}
+
+fn collect_twin_sources(
+    db_uri: Option<&str>,
+    source_specs: &[String],
+    mut load: impl FnMut(&str, Option<&str>) -> Result<crate::formats::glob::LoadedSource, String>,
+) -> Result<Vec<(String, Arc<VmTable>)>, String> {
     let mut out = Vec::new();
     if let Some(uri) = db_uri {
         let mut conn = open_connection(uri).map_err(|e| e.to_string())?;
@@ -2129,12 +2270,12 @@ pub fn load_twin_sources(
         drop(conn);
         for tbl in locked.tables {
             let spec = format!("{uri}::{}", tbl.name);
-            let loaded = load_instant_source(&spec, base_dir, &InstantLoadOpts::default())?;
+            let loaded = load(&spec, Some(&tbl.name))?;
             out.push((tbl.name, loaded.table));
         }
     }
     for spec in source_specs {
-        let loaded = load_instant_source(spec, base_dir, &InstantLoadOpts::default())?;
+        let loaded = load(spec, None)?;
         let tname = loaded.schema_name.to_ascii_lowercase();
         out.push((tname, loaded.table));
     }
@@ -2164,6 +2305,7 @@ enum DigitWidth {
 struct SourceColumnStats {
     nulls: usize,
     last_int: Option<i64>,
+    integer_bounds: Option<(i64, i64)>,
     ascending: bool,
     descending: bool,
     collision_filter: Option<Vec<u64>>,
@@ -2184,9 +2326,12 @@ impl SourceColumnStats {
             .as_ref()
             .map_or(0, |bm| column.data.len() - bm.count_valid());
         if let ColumnData::Int(values) = &column.data
-            && (self.ascending || self.descending)
+            && (self.collision_filter.is_none() || self.ascending || self.descending)
         {
-            for &value in values.iter() {
+            for (_, &value) in values.iter().enumerate().filter(|(row, _)| valid(*row)) {
+                if self.collision_filter.is_none() {
+                    extend_integer_bounds(&mut self.integer_bounds, value);
+                }
                 if let Some(last) = self.last_int {
                     self.ascending &= last < value;
                     self.descending &= last > value;
@@ -2250,6 +2395,7 @@ pub(crate) fn extract_streamed_csv_twin(
             .map(|c| SourceColumnStats {
                 nulls: 0,
                 last_int: None,
+                integer_bounds: None,
                 ascending: true,
                 descending: true,
                 collision_filter: (!c.tags.is_empty()).then(|| vec![0; words]),
@@ -2327,6 +2473,9 @@ pub(crate) fn extract_streamed_csv_twin(
                 && (stat.ascending
                     || stat.descending
                     || candidate && unique_csv_integer(&source, &col.name)?);
+            col.integer_bounds = stat.integer_bounds.filter(|_| col.unique);
+            col.is_key =
+                id_column_name(&col.name) || dense_integer_range(stat.integer_bounds, total);
             if let DigitWidth::Fixed(width) = stat.digits
                 && total - stat.nulls >= opts.min_group_size.max(2)
             {

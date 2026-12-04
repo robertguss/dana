@@ -1874,6 +1874,7 @@ fn https_loopback_tls_chunked_gzip_pagination_and_security_gates() -> TestResult
     let dana_src = format!(
         r#"
 module LoopbackSync
+use Table
 
 schema ApiItem
   id: Int [pii]
@@ -2022,7 +2023,11 @@ end
 fn offline_https_fake_runs_registrar_sync_pagination_and_enforces_spec_only() -> TestResult {
     // 1. Append an offline `test` block to `examples/registrar-sync.dana` that drives
     //    `fetch_all_students` and `prepare_sync` using `Https.fake` + `Secret.fake`!
-    let base_src = fs::read_to_string(repo_root().join("examples/registrar-sync.dana"))?;
+    let base_src = fs::read_to_string(repo_root().join("examples/registrar-sync.dana"))?.replacen(
+        "module RegistrarSync\n",
+        "module RegistrarSync\nuse Https\nuse Secret\n",
+        1,
+    );
     let extended_src = format!(
         r#"{base_src}
 
@@ -2069,6 +2074,7 @@ end
     // 2. `Https.fake` MUST be statically rejected outside spec (`test`/`examples`/`promise`) blocks!
     let illegal_src = r#"
 module IllegalFakeHttps
+use Https
 
 fn main() : Int
   api = Https.fake("api.example.com", responses: {})
@@ -2186,6 +2192,7 @@ fn https_post_json_put_json_fake_dry_run_privacy_and_loopback_tls() -> TestResul
     // 1. Offline `Https.fake` test exercising `post_json` (`Text`) and `put_json` (`Table`)
     let fake_src = r#"
 module HttpsWriteFakeSpec
+use Https
 
 test "post_json Text and put_json Table record requests and request_bodies"
   api = Https.fake(
@@ -2457,6 +2464,7 @@ fn parse_table_nested_fields_map_geojson_and_errors() -> TestResult {
     let dana_src = format!(
         r#"
 module GeoJsonTest
+use Https
 
 schema Quake
   id: Text

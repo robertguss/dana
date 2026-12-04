@@ -243,7 +243,7 @@ def noFreeJumpsPlan : Plan → Bool
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
   | .suppressSmallCells p _ _ _ | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _
   | .crosstab p _ _ _ _ | .redact p _ _ => noFreeJumpsPlan p
   | .shuffle p seed => noFreeJumpsPlan p && noFreeJumps [] seed
   | .join _ l r _ _ | .union l r => noFreeJumpsPlan l && noFreeJumpsPlan r
@@ -326,6 +326,16 @@ def validReportKpiElem (el : LTy) : Bool :=
 def checkExtPrimOpArith1 (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
     Except String LTy :=
   match op, args with
+  | .mathSqrt, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathPow, [.mk .float t1, .mk .float t2] =>
+    .ok (.mk .float ((t1.union t2).union pc))
+  | .mathExp, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathLn, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathLog10, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
   | .addFloat, [.mk .float t1, .mk .float t2]
   | .subFloat, [.mk .float t1, .mk .float t2]
   | .mulFloat, [.mk .float t1, .mk .float t2]
@@ -661,9 +671,89 @@ def checkExtPrimOpReportMisc (prog : Program) (pc : TagSet) (op : ExtPrimOp) (ar
     | _ => .error "reportAddTabs requires List((Text, Report))"
   | _, _ => .error "ill-typed ExtPrimOp"
 
+def checkExtPrimOpMapList (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .mapSize, [.mk (.map _ _) ts] => .ok (.mk .int (ts.union pc))
+  | .mapHas, [.mk (.map k _) ts, q] =>
+    if decide (q.ty = k.ty) && isEquatableTy k.ty then
+      .ok (.mk .bool (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapHas key type mismatch"
+  | .mapKeys, [.mk (.map k _) ts] => .ok (.mk (.list k) (ts.union pc))
+  | .mapValues, [.mk (.map _ v) ts] => .ok (.mk (.list v) (ts.union pc))
+  | .mapInsert, [.mk (.map k v) ts, q, value] =>
+    if decide (q.ty = k.ty) && decide (value.ty = v.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map (k.addTags q.tags) (v.addTags value.tags))
+        (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapInsert key/value type mismatch"
+  | .mapRemove, [.mk (.map k v) ts, q] =>
+    if decide (q.ty = k.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map k v) (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapRemove key type mismatch"
+  | .mapMerge, [.mk (.map k v) ts, .mk (.map k' v') ts'] =>
+    if decide (k'.ty = k.ty) && decide (v'.ty = v.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map (k.addTags k'.tags) (v.addTags v'.tags))
+        ((((ts.union ts').union (prog.ltyFullTags k)).union (prog.ltyFullTags k')).union pc))
+    else .error "mapMerge key/value type mismatch"
+  | .mapEntries, [.mk (.map k v) ts] =>
+    .ok (.mk (.list (.mk (.tuple [k, v]) TagSet.empty)) (ts.union pc))
+  | .listReverse, [.mk (.list el) ts] => .ok (.mk (.list el) (ts.union pc))
+  | .listSlice, [.mk (.list el) ts, .mk .int startTs, .mk .int lenTs] =>
+    .ok (.mk (.list el) (((ts.union startTs).union lenTs).union pc))
+  | .listSort, [.mk (.list el) ts] =>
+    if isOrderedScalarTy el.ty then .ok (.mk (.list el) ((ts.union el.tags).union pc))
+    else .error "listSort requires ordered elements"
+  | _, _ => .error "ill-typed Map/List primitive"
+def checkScalarStdlib (pc : TagSet) (op : ScalarStdlibOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .textSplit, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.list (.mk .text TagSet.empty)) ((t1.union t2).union pc))
+  | .textLines, [.mk .text t1] =>
+    .ok (.mk (.list (.mk .text TagSet.empty)) (t1.union pc))
+  | .textReplace, [.mk .text t1, .mk .text t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .textIndexOf, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .int) ((t1.union t2).union pc))
+  | .textPadLeft, [.mk .text t1, .mk .int t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .textPadRight, [.mk .text t1, .mk .int t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .jsonInt, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .int) ((t1.union t2).union pc))
+  | .jsonDecimal, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .decimal) ((t1.union t2).union pc))
+  | .jsonFloat, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .float) ((t1.union t2).union pc))
+  | .jsonBool, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .bool) ((t1.union t2).union pc))
+  | .dateParse, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .date) ((t1.union t2).union pc))
+  | .dateFormat, [.mk .date t1, .mk .text t2] =>
+    .ok (.mk .text ((t1.union t2).union pc))
+  | .dateMonth, [.mk .date t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .dateDay, [.mk .date t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .dateAddDuration, [.mk .date t1, .mk .duration t2] =>
+    .ok (.mk .date ((t1.union t2).union pc))
+  | .dateDiff, [.mk .date t1, .mk .date t2] =>
+    .ok (.mk .duration ((t1.union t2).union pc))
+  | .timestampParse, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .timestamp) ((t1.union t2).union pc))
+  | .timestampFormat, [.mk .timestamp t1, .mk .text t2] =>
+    .ok (.mk .text ((t1.union t2).union pc))
+  | .timestampEpochSeconds, [.mk .timestamp t1] =>
+    .ok (.mk .int (t1.union pc))
+  | _, _ => .error "ill-typed scalar standard library primitive"
+
 def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
     Except String LTy :=
   match op with
+  | .mapSize | .mapHas | .mapKeys | .mapValues | .mapInsert | .mapRemove | .mapMerge
+  | .mapEntries | .listReverse | .listSlice | .listSort =>
+    checkExtPrimOpMapList prog pc op args
+  | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
     checkExtPrimOpArith1 pc op args
@@ -675,6 +765,7 @@ def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List 
   | .regexMatch | .regexExtract | .regexReplace | .jsonGet
   | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
     checkExtPrimOpText1 prog pc op args
+  | .scalarStdlib op => checkScalarStdlib pc op args
   | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
   | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
   | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty
@@ -1130,6 +1221,9 @@ def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivate
 def checkExtHostOpFakeIO (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
     (args : List LTy) : Except String LTy :=
   match op, args with
+  | .fakeClock, [.mk .timestamp ts] =>
+    if inSpec then .ok (.mk .clock (ts.union pc))
+    else .error "fakeClock is only permitted in spec functions"
   | .fakeArgsOf, [.mk (.list (.mk .text elTs)) lTs] =>
     if inSpec then .ok (.mk .args ((elTs.union lTs).union pc))
     else .error "fakeArgsOf is only permitted in spec functions"
@@ -1479,7 +1573,7 @@ def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostO
   match op with
   | .fakeS3 _ _ | .s3List | .s3ReadParquet _ => checkExtHostOpS3 prog pc inSpec op args
   | .writePrivate tg => checkExtHostOpWritePrivate prog pc tg args
-  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeClock | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
   | .fakeConsoleTables =>
@@ -1660,7 +1754,7 @@ def buildJoinedCols (kind : JoinKind) (lCols rCols : List ColSpec) (on : JoinOn)
       | .sameKeys ks => ks
       | .pairs _ => []
     let rFiltered := rCols.filter (fun rc => !sameKeyNames.contains rc.name)
-    let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+    let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
     -- Merge sensitivity tags on shared `sameKeys` columns
     let lUpdated := lCols.map (fun lc =>
       if sameKeyNames.contains lc.name then
@@ -1761,6 +1855,19 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
   | .last, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     .ok { name := item.name, ty := ensureOptionScalar sTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+  | .stringAgg _, some re => do
+    let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
+    if baseOfScalar sTy = .text then
+      .ok { name := item.name, ty := .option .text, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+    else .error "string_agg requires Text or Text?"
+  | .argExtremum byCol _, some re => do
+    let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
+    match inTT.findCol? byCol with
+    | some key =>
+      if isOrderedScalarTy (baseOfScalar key.ty).toTy then
+        .ok { name := item.name, ty := ensureOptionScalar sTy, tags := rTags.union (baseCtx.union key.tags), bucketed := false, aggKind := kind }
+      else .error "arg_min/arg_max requires an ordered by column"
+    | none => .error s!"unknown aggregate by column '{byCol}'"
   | _, _ => .error s!"invalid argument arity for aggregate '{item.name}'"
 
 def isTextTy : ScalarTy → Bool
@@ -2055,6 +2162,14 @@ def mergeUnionCols : List ColSpec → List ColSpec → Option (List ColSpec)
 
 /- Structural non-jumping branch inspector to propose a `Join`'s return `LTy`
    before full verification by `checkExpr`. -/
+def unnestColSpec (col : Ident) (c : ColSpec) : ColSpec :=
+  if c.name == col then { c with ty := .text, bucketed := false, aggKind := .raw }
+  else { c with aggKind := .raw }
+
+def unnestTableTy (tt : TableTy) (col : Ident) (source : ColSpec) : TableTy :=
+  { cols := tt.cols.map (unnestColSpec col), rowTags := tt.rowTags.union source.tags,
+    orderTags := tt.orderTags }
+
 mutual
 def inferBranchLTy (prog : Program) (env : TyEnv) (jenv : JoinEnv) (curPc : TagSet)
     (skipLabels : List Ident) : Expr → Option LTy
@@ -2356,6 +2471,11 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
           { c with ty := .text, tags := (c.tags.diff clearSet).union curPc, bucketed := false, aggKind := .raw }
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
+    | _ => none
+  | .unnest p col _ =>
+    match inferQuickPlanLTy prog env curPc skipLabels p with
+    | some (.mk (.table tt) _) =>
+      (tt.findCol? col).map (fun c => PlanTy.toLTy curPc (.table (unnestTableTy tt col c)))
     | _ => none
   | .pivotLonger p cols namesTo valuesTo valueTy valueTags =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
@@ -3221,6 +3341,19 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
                 else .error "PivotWider staticCols collide with remaining id columns"
         | _, _ => .error "PivotWider missing namesFrom or valuesFrom column"
     | .dynamic _ => .error "cannot PivotWider on DynamicTable"
+  | .unnest input col separator => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      match tt.findCol? col with
+      | none => .error "Unnest references missing column"
+      | some source =>
+        if !(source.ty == .text || source.ty == .option .text) then
+          .error "Unnest requires a Text or Text? column"
+        else if separator.any String.isEmpty then
+          .error "Unnest requires a non-empty separator"
+        else .ok (.table (unnestTableTy tt col source))
+    | .dynamic _ => .error "cannot Unnest on DynamicTable"
   | .pivotLonger input cols namesTo valuesTo valueTy valueTags => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -3393,7 +3526,7 @@ def planIsPure : Plan → Bool
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
   | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planIsPure p
   | .shuffle p s => planIsPure p && exprIsPure s
   | .join _ l r _ _ | .union l r => planIsPure l && planIsPure r

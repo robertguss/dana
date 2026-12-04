@@ -11,9 +11,9 @@ is Zero-Crate Rust under `src/`).
 
 ## Design
 
-- **`dana.y`**: Bison builds an IELR(1) parser with **no precedence declarations** and
-  `%expect 0` (`-Werror`). Every operator precedence level is its own grammar rule, so a
-  successful build mathematically proves the surface grammar has zero shift/reduce and zero
+- **`dana.y`** uses Bison's IELR(1) parser with `%expect 0` and `-Werror`. Expression
+  precedence is defined by grammar rules. Type-annotation precedence tells Bison to consume
+  type suffixes before an inline lambda body. The build rejects unresolved shift/reduce and
   reduce/reduce conflicts.
 - **`lexer.c` / `lexer.h`**: Handles UTF-8 validation, rejects invisible/control characters,
   emits statement-terminating `NL` tokens according to Reference 2.4 line-continuation

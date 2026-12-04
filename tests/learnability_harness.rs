@@ -1702,6 +1702,7 @@ fn grade_t6_hidden(prog: &ExecProgram) -> Result<(), String> {
 // ===========================================================================
 
 const GOLD_T1: &str = r#"module LedgerEtl
+use Files
 
 schema LedgerRow
   txn_id: Int
@@ -1793,6 +1794,7 @@ end
 "#;
 
 const GOLD_T3: &str = r#"module OrdersAnalytics
+use DB
 
 schema Customer
   customer_id: Int
@@ -1904,6 +1906,7 @@ end
 "#;
 
 const GOLD_T5: &str = r#"module ClinicExport
+use Secret
 
 schema ClinicVisit
   patient_id: Text [pii]
@@ -1948,6 +1951,7 @@ end
 
 const GOLD_T6: &str = r#"module SensorReport
 use Stats
+use Report
 
 schema SensorPoint
   sensor_id: Text

@@ -6608,6 +6608,7 @@ fn v069_repl_schema_lock_auto_schemas_and_table_string_shorthand() -> TestResult
 fn v0610_console_print_table_handles_crosstab_dynamic_table_vm_and_oracle() -> TestResult {
     let src = r#"
 module CrosstabPrintDemo
+use Console
 
 schema RevRow
   region: Text

@@ -428,32 +428,32 @@ fn vendor_pure_by_default_rejects_main_fakes_and_policy_breach() -> TestResult {
         ),
         (
             "vendor_calls_files_in_memory",
-            "module BadVendor\n\nfn leak() : Int\n  f = Files.in_memory({\"a.txt\": \"x\"})\n  0\nend\n",
+            "module BadVendor\nuse Files\n\nfn leak() : Int\n  f = Files.in_memory({\"a.txt\": \"x\"})\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (
             "vendor_calls_db_in_memory",
-            "module BadVendor\n\nfn leak() : Int\n  d = DB.in_memory(Seminary, {})\n  0\nend\n",
+            "module BadVendor\nuse DB\n\nfn leak() : Int\n  d = DB.in_memory(Seminary, {})\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (
             "vendor_calls_https_fake",
-            "module BadVendor\n\nfn leak() : Int\n  h = Https.fake(\"api.example.com\", responses: {})\n  0\nend\n",
+            "module BadVendor\nuse Https\n\nfn leak() : Int\n  h = Https.fake(\"api.example.com\", responses: {})\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (
             "vendor_calls_args_of",
-            "module BadVendor\n\nfn leak() : Int\n  a = Args.of([\"x\"])\n  0\nend\n",
+            "module BadVendor\nuse Args\n\nfn leak() : Int\n  a = Args.of([\"x\"])\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (
             "vendor_calls_console_fake",
-            "module BadVendor\n\nfn leak() : Int\n  c = Console.fake()\n  0\nend\n",
+            "module BadVendor\nuse Console\n\nfn leak() : Int\n  c = Console.fake()\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (
             "vendor_calls_secret_fake",
-            "module BadVendor\n\nfn leak() : Int\n  s = Secret.fake(\"k\")\n  0\nend\n",
+            "module BadVendor\nuse Secret\n\nfn leak() : Int\n  s = Secret.fake(\"k\")\n  0\nend\n",
             DiagCode::CapabilityError,
         ),
         (

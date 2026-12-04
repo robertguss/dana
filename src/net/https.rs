@@ -842,11 +842,25 @@ impl JsonResponse {
         field: &str,
         schema: &TableTy,
         field_paths: &HashMap<String, String>,
+        check_constraint: F,
+    ) -> Result<(TableVal, TableVal), String>
+    where
+        F: FnMut(usize, &Val) -> bool,
+    {
+        self.parse_table_with_input_schema(field, schema.into(), field_paths, check_constraint)
+    }
+
+    pub(crate) fn parse_table_with_input_schema<F>(
+        &self,
+        field: &str,
+        input: crate::formats::InputSchema<'_>,
+        field_paths: &HashMap<String, String>,
         mut check_constraint: F,
     ) -> Result<(TableVal, TableVal), String>
     where
         F: FnMut(usize, &Val) -> bool,
     {
+        let schema = input.table;
         let target = self
             .resolve_path(field)
             .ok_or_else(|| format!("JSON response missing field `{field}`"))?;
@@ -884,7 +898,7 @@ impl JsonResponse {
                 let raw_jval = if let Some(path) = field_paths.get(&col.name) {
                     resolve_json_path(item, path)
                 } else {
-                    item.get(&col.name)
+                    item.get(input.source_name(ci))
                 };
                 match json_value_to_dana(raw_jval, &col.ty) {
                     Ok(val) => {

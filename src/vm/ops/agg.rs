@@ -18,7 +18,7 @@ use std::hash::BuildHasherDefault;
 
 use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN, DEC_SCALE};
 use crate::core::syntax::{
-    AggKind, AggOp, BugKind, ColSpec, Float64, Ident, ScalarTy, SuppressMode, TagSet,
+    AggKind, AggOp, BugKind, ColSpec, Float64, Ident, ScalarTy, SortDir, SuppressMode, TagSet,
 };
 use crate::oracle::eval::{
     mean_sorted_floats, median_sorted_floats, percentile_sorted_floats, stddev_sorted_floats,
@@ -31,7 +31,7 @@ use crate::oracle::value::{
 use crate::runtime::ir::ExecAggOp;
 use crate::vm::batch::{Batch, Column, ColumnData, rows_to_batches};
 use crate::vm::expr::{RowEvalHost, RowInstr, RowProgram, eval_row_program};
-use crate::vm::key::{FastHasher, KeyTuple, SingleKey, eq_col_cells, hash_row_key};
+use crate::vm::key::{FastHasher, KeyTuple, SingleKey, cmp_col_cells, eq_col_cells, hash_row_key};
 use crate::vm::ops::{OpErr, OpExecConfig, VmMode, VmTable};
 use crate::vm::parallel::{parallel_map_batches, parallel_map_ref, resolve_thread_count};
 
@@ -50,6 +50,7 @@ pub struct CompiledAgg {
 type GroupRowOut = (KeyTuple, usize, TableRow);
 type GroupPartErr = (KeyTuple, usize, OpErr);
 type PartAggResult = Result<Vec<GroupRowOut>, GroupPartErr>;
+type AggByKey = (usize, Ordering);
 
 /// Detected uniform physical column type across all non-empty batches for one aggregate argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +165,9 @@ enum AggAcc {
         val: Option<Val>,
     },
     LastExec(Option<Val>),
+    ArgExtremum {
+        winner: Option<(usize, usize, Option<Val>)>,
+    },
 }
 
 #[inline]
@@ -184,7 +188,7 @@ fn kbn_total(sum: f64, err: f64) -> f64 {
 }
 
 impl AggAcc {
-    fn new(op: ExecAggOp, out_ty: &ScalarTy, col_kind: AggColKind, mode: VmMode) -> Self {
+    fn new(op: &ExecAggOp, out_ty: &ScalarTy, col_kind: AggColKind, mode: VmMode) -> Self {
         let cop = match op {
             ExecAggOp::CountIf => return Self::CountIf(0),
             ExecAggOp::Core(c) => c,
@@ -243,6 +247,7 @@ impl AggAcc {
                 },
                 AggColKind::Other => Self::CollectVals(Vec::new()),
             },
+            AggOp::ArgExtremum { .. } => Self::ArgExtremum { winner: None },
             AggOp::Min => Self::Min(None),
             AggOp::Max => Self::Max(None),
             AggOp::First => {
@@ -266,7 +271,8 @@ impl AggAcc {
             | AggOp::Median
             | AggOp::Variance
             | AggOp::Stddev
-            | AggOp::Percentile(_) => Self::CollectVals(Vec::new()),
+            | AggOp::Percentile(_)
+            | AggOp::StringAgg(_) => Self::CollectVals(Vec::new()),
         }
     }
 
@@ -467,6 +473,7 @@ impl AggAcc {
                     *val = unwrap_opt_owned(v);
                 }
             }
+            Self::ArgExtremum { .. } => unreachable!("arg extrema require a key column"),
             Self::LastExec(cur) => {
                 *cur = unwrap_opt_owned(v);
             }
@@ -475,7 +482,7 @@ impl AggAcc {
 
     fn finalize(
         self,
-        op: ExecAggOp,
+        op: &ExecAggOp,
         out_ty: &ScalarTy,
         mode: VmMode,
         group_row_count: usize,
@@ -645,6 +652,9 @@ impl AggAcc {
                 };
                 Ok(Val::OptSome(Box::new(Val::Decimal(q))))
             }
+            Self::ArgExtremum { winner } => Ok(winner
+                .and_then(|(_, _, val)| val)
+                .map_or(Val::OptNone, |v| Val::OptSome(Box::new(v)))),
             Self::Min(opt)
             | Self::Max(opt)
             | Self::FirstCore(opt)
@@ -696,7 +706,11 @@ fn unwrap_opt_ref(v: &Val) -> Option<&Val> {
     }
 }
 
-fn finalize_core_vals(op: AggOp, out_ty: &ScalarTy, non_null: &mut [Val]) -> Result<Val, OpErr> {
+fn finalize_core_vals(op: &AggOp, out_ty: &ScalarTy, non_null: &mut [Val]) -> Result<Val, OpErr> {
+    if let AggOp::StringAgg(sep) = op {
+        return Ok(crate::oracle::eval::string_agg(non_null, sep));
+    }
+
     non_null.sort_by(val_cmp);
     match op {
         AggOp::Sum => match out_ty {
@@ -809,7 +823,7 @@ fn finalize_core_vals(op: AggOp, out_ty: &ScalarTy, non_null: &mut [Val]) -> Res
                 Ok(Val::OptNone)
             } else {
                 Ok(Val::OptSome(Box::new(Val::Float(
-                    percentile_sorted_floats(p, non_null),
+                    percentile_sorted_floats(*p, non_null),
                 ))))
             }
         }
@@ -826,7 +840,11 @@ fn val_to_f64_exec(v: &Val) -> Option<f64> {
     }
 }
 
-fn finalize_exec_vals(op: AggOp, non_null: &[Val], _row_count: usize) -> Result<Val, OpErr> {
+fn finalize_exec_vals(op: &AggOp, non_null: &[Val], _row_count: usize) -> Result<Val, OpErr> {
+    if let AggOp::StringAgg(sep) = op {
+        return Ok(crate::oracle::eval::string_agg(non_null, sep));
+    }
+
     match op {
         AggOp::Sum => {
             if non_null.is_empty() {
@@ -1112,6 +1130,24 @@ pub fn op_hash_aggregate(
     let mut key_order: Vec<usize> = (0..g_idxs.len()).collect();
     key_order.sort_unstable_by_key(|&slot| g_idxs[slot]);
     let dk_idx = distinct_key.and_then(|dk| tbl.find_col_idx(dk));
+    let by_cols = aggs
+        .iter()
+        .map(|a| {
+            let ExecAggOp::Core(AggOp::ArgExtremum { by, dir }) = &a.op else {
+                return Ok(None);
+            };
+            let col = tbl
+                .find_col_idx(by)
+                .ok_or_else(|| OpErr::Failed(format!("summarize: missing by column `{by}`")))?;
+            Ok(Some((
+                col,
+                match dir {
+                    SortDir::Asc => Ordering::Less,
+                    SortDir::Desc => Ordering::Greater,
+                },
+            )))
+        })
+        .collect::<Result<Vec<_>, OpErr>>()?;
     let total_rows = tbl.total_rows();
 
     if total_rows == 0 && group_keys.is_empty() {
@@ -1123,8 +1159,8 @@ pub fn op_hash_aggregate(
         }
         let mut cells = Vec::with_capacity(aggs.len());
         for a in aggs {
-            let acc = AggAcc::new(a.op, &a.out_spec.ty, AggColKind::Other, mode);
-            cells.push(acc.finalize(a.op, &a.out_spec.ty, mode, 0, None)?);
+            let acc = AggAcc::new(&a.op, &a.out_spec.ty, AggColKind::Other, mode);
+            cells.push(acc.finalize(&a.op, &a.out_spec.ty, mode, 0, None)?);
         }
         let row = TableRow {
             cells,
@@ -1170,12 +1206,12 @@ pub fn op_hash_aggregate(
         let mut accs: Vec<AggAcc> = aggs
             .iter()
             .zip(&arg_col_kinds)
-            .map(|(a, &ck)| AggAcc::new(a.op, &a.out_spec.ty, ck, mode))
+            .map(|(a, &ck)| AggAcc::new(&a.op, &a.out_spec.ty, ck, mode))
             .collect();
         let mut distinct_tracker = dk_idx.map(|_| DistinctTracker::new(dk_kind));
         let mut row_count = 0usize;
 
-        for eb in &evaluated {
+        for (bi, eb) in evaluated.iter().enumerate() {
             let active = eb.batch.active_indices();
             row_count += active.len();
             if let (Some(didx), Some(dt)) = (dk_idx, &mut distinct_tracker) {
@@ -1185,7 +1221,13 @@ pub fn op_hash_aggregate(
                 }
             }
             for (ai, acc) in accs.iter_mut().enumerate() {
-                feed_agg_column_slice(acc, eb.arg_col(ai), &active);
+                if let Some(key) = by_cols[ai] {
+                    for &row in &active {
+                        feed_arg_extremum(acc, &evaluated, (bi, usize::from(row)), ai, key);
+                    }
+                } else {
+                    feed_agg_column_slice(acc, eb.arg_col(ai), &active);
+                }
             }
         }
 
@@ -1213,7 +1255,7 @@ pub fn op_hash_aggregate(
             } else {
                 None
             };
-            cells.push(acc.finalize(a.op, &a.out_spec.ty, mode, row_count, fb.as_deref())?);
+            cells.push(acc.finalize(&a.op, &a.out_spec.ty, mode, row_count, fb.as_deref())?);
         }
         let row = TableRow {
             cells,
@@ -1267,7 +1309,7 @@ pub fn op_hash_aggregate(
                 dk_idx,
                 dk_kind,
                 aggs,
-                &arg_col_kinds,
+                (&arg_col_kinds, &by_cols),
                 mode,
             ))
         },
@@ -1323,7 +1365,7 @@ fn aggregate_partition(
     dk_idx: Option<usize>,
     dk_kind: AggColKind,
     aggs: &[CompiledAgg],
-    arg_col_kinds: &[AggColKind],
+    (arg_col_kinds, by_cols): (&[AggColKind], &[Option<AggByKey>]),
     mode: VmMode,
 ) -> PartAggResult {
     let mut group_buckets: FastMap<u64, Vec<usize>> = FastMap::default();
@@ -1373,7 +1415,7 @@ fn aggregate_partition(
                 accs: aggs
                     .iter()
                     .zip(arg_col_kinds)
-                    .map(|(a, &ck)| AggAcc::new(a.op, &a.out_spec.ty, ck, mode))
+                    .map(|(a, &ck)| AggAcc::new(&a.op, &a.out_spec.ty, ck, mode))
                     .collect(),
                 fallback_vals: vec![None; aggs.len()],
             });
@@ -1386,6 +1428,10 @@ fn aggregate_partition(
             dt.push_cell(&eb.batch.cols[didx], ri);
         }
         for (ai, acc) in g.accs.iter_mut().enumerate() {
+            if let Some(key) = by_cols[ai] {
+                feed_arg_extremum(acc, evaluated, (bi, ri), ai, key);
+                continue;
+            }
             match eb.arg_col(ai) {
                 None => acc.push_val(Val::Unit),
                 Some(col) => feed_agg_single_cell(acc, col, ri),
@@ -1437,7 +1483,7 @@ fn aggregate_partition(
         let mut cells = g.key.vals.clone();
         for (ai, (a, acc)) in aggs.iter().zip(g.accs).enumerate() {
             match acc.finalize(
-                a.op,
+                &a.op,
                 &a.out_spec.ty,
                 mode,
                 g.row_count,
@@ -1461,6 +1507,31 @@ fn aggregate_partition(
         ));
     }
     Ok(out)
+}
+
+fn feed_arg_extremum(
+    acc: &mut AggAcc,
+    evaluated: &[EvalBatchAggInputs],
+    (batch, row): (usize, usize),
+    agg_index: usize,
+    (key_index, preferred): AggByKey,
+) {
+    let AggAcc::ArgExtremum { winner } = acc else {
+        unreachable!("arg extrema require an arg-extremum accumulator");
+    };
+    let incoming = &evaluated[batch];
+    let key = &incoming.batch.cols[key_index];
+    if !key.is_null(row)
+        && winner.as_ref().is_none_or(|&(best_batch, best_row, _)| {
+            let best_key = &evaluated[best_batch].batch.cols[key_index];
+            cmp_col_cells(key, row, best_key, best_row) == preferred
+        })
+    {
+        let val = incoming
+            .arg_col(agg_index)
+            .and_then(|col| unwrap_opt_owned(col.get_val(row)));
+        *winner = Some((batch, row, val));
+    }
 }
 
 #[inline]

@@ -202,6 +202,7 @@ fn wave0_empty_and_short_real_keys_fail_closed_but_fake_keys_work() -> TestResul
 
     let fake_src = r#"
 module Wave0FakeSecret
+use Secret
 
 schema Row
   id: Text [pii]

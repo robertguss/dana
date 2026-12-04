@@ -756,7 +756,18 @@ impl RegexParser {
 #[must_use]
 pub fn json_get_path(json_text: &str, path: &str) -> Option<String> {
     let root = parse_json(json_text).ok()?;
-    let mut cur = &root;
+    let cur = json_path_value(&root, path)?;
+    Some(match cur {
+        JsonValue::Str(s) => s.clone(),
+        JsonValue::Number(n) => n.clone(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Null => "null".to_string(),
+        other => to_json_compact(other),
+    })
+}
+
+pub(crate) fn json_path_value<'a>(root: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
+    let mut cur = root;
     let p_trim = path.trim();
     let trimmed = p_trim.strip_prefix('$').unwrap_or(p_trim);
     let mut rest = trimmed.trim_start_matches('.');
@@ -776,11 +787,5 @@ pub fn json_get_path(json_text: &str, path: &str) -> Option<String> {
             rest = rest[end..].trim_start_matches('.');
         }
     }
-    Some(match cur {
-        JsonValue::Str(s) => s.clone(),
-        JsonValue::Number(n) => n.clone(),
-        JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Null => "null".to_string(),
-        other => to_json_compact(other),
-    })
+    Some(cur)
 }

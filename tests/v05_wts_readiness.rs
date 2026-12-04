@@ -2068,6 +2068,7 @@ fn assert_mode(path: &Path, expected_mode: u32) -> TestResult {
 #[test]
 fn v05_private_atomic_writes_0700_0600_all_writers_and_oracle_vm_parity() -> TestResult {
     let src = r#"module PrivateAllWriters
+use Report
 
 fn main(
   pub_out: WriteFiles("priv_out/"),

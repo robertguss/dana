@@ -3,6 +3,7 @@
 ## Run `dana dry-run examples/registrar-sync.dana` to preview redacted insert/update
 ## counts before committing with `dana run`. Governed by `examples/dana.policy`.
 module RegistrarSync
+use Table
 
 schema ApiStudent
   external_id: Int [pii]

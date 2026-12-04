@@ -5,6 +5,9 @@
 ## Direct sibling to Mo's `examples/expenses.mo`. Because `Expense` has no
 ## sensitivity tags, the entire privacy layer stays invisible (zero friction).
 module Expenses
+use Args
+use Files
+use Console
 
 schema Expense
   date: Date

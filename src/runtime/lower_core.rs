@@ -24,13 +24,13 @@ use crate::core::check::{
 use crate::core::stack::with_large_stack;
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, BUILT_IN_TAGS, CaseArm, ColSpec, ConstDecl, CoreVersion, DataDecl,
-    DeriveItem, Expr, ExtHostOp, ExtPrimOp, Float64, FunDecl, FunKind, HostOp, Ident, LTy, Literal,
-    OutlierMethod, Plan, PrimOp, Program, RowExpr, ScalarTy, TableTy, TagSet, Ty,
-    WritePrivateTarget, has_cap_or_fn_ty, ty_tag_subtype,
+    DedupeKeep, DeriveItem, Expr, ExtHostOp, ExtPrimOp, Float64, FunDecl, FunKind, HostOp, Ident,
+    JoinKind, JoinOn, LTy, Literal, OutlierMethod, Plan, PrimOp, Program, RowExpr, ScalarTy,
+    SortDir, Suffixes, TableTy, TagSet, Ty, WritePrivateTarget, has_cap_or_fn_ty, ty_tag_subtype,
 };
 use crate::runtime::ir::{
-    ExecAggOp, ExecCaseArm, ExecDeriveItem, ExecExpr, ExecHostOp, ExecPattern, ExecPlan,
-    ExecPrimOp, ExecProgram, ExecPromise, ExecRowExpr,
+    AsofDirection, AsofJoin, ExecAggOp, ExecCaseArm, ExecDeriveItem, ExecExpr, ExecHostOp,
+    ExecPattern, ExecPlan, ExecPrimOp, ExecProgram, ExecPromise, ExecRowExpr,
 };
 
 const TY_IN_MEMORY_FILES: &str = "__InMemoryFiles";
@@ -649,6 +649,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             require_verified: *require_verified,
         }),
         ExecHostOp::ReadParquetVerified(s) => ext(ExtHostOp::ReadParquetVerified(s.clone())),
+        ExecHostOp::ReadParquet { table, .. } => HostOp::ReadParquet(table.clone()),
         ExecHostOp::ReadArrow { table, .. } => HostOp::ReadArrow(table.clone()),
         ExecHostOp::ReadXlsx { schema, sheet } => ext(ExtHostOp::ReadXlsx {
             schema: schema.clone(),
@@ -783,6 +784,7 @@ fn collect_plan_outer_vars(plan: &ExecPlan, out: &mut Vec<Ident>) {
             | ExecPlan::Window { input, .. }
             | ExecPlan::FillGaps { input, .. }
             | ExecPlan::PivotWider { input, .. }
+            | ExecPlan::Unnest { input, .. }
             | ExecPlan::PivotLonger { input, .. }
             | ExecPlan::Crosstab { input, .. }
             | ExecPlan::Redact { input, .. }
@@ -809,7 +811,9 @@ fn collect_plan_outer_vars(plan: &ExecPlan, out: &mut Vec<Ident>) {
                 }
                 stack.push(input);
             }
-            ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+            ExecPlan::Join { left, right, .. }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Union { left, right } => {
                 stack.push(left);
                 stack.push(right);
             }
@@ -1135,6 +1139,162 @@ fn lower_summary_derives(
     Ok(out)
 }
 
+pub(crate) fn cross_join_plan(left: ExecPlan, right: ExecPlan, key: Ident) -> ExecPlan {
+    let add_key = |input| ExecPlan::Derive {
+        input: Box::new(input),
+        items: vec![ExecDeriveItem::ColExpr {
+            name: key.clone(),
+            expr: Box::new(ExecRowExpr::Lit(Literal::int(0i64))),
+            spec: ColSpec {
+                name: key.clone(),
+                ty: ScalarTy::Int,
+                tags: TagSet::empty(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            },
+        }],
+    };
+    ExecPlan::Drop {
+        input: Box::new(ExecPlan::Join {
+            kind: JoinKind::InnerMany,
+            left: Box::new(add_key(left)),
+            right: Box::new(add_key(right)),
+            on: JoinOn::SameKeys(vec![key.clone()]),
+            suffixes: None,
+        }),
+        cols: vec![key],
+    }
+}
+
+pub(crate) fn align_named_union(
+    mut plan: ExecPlan,
+    source: &TableTy,
+    columns: &[ColSpec],
+) -> ExecPlan {
+    let items: Vec<_> = columns
+        .iter()
+        .filter_map(|col| {
+            let ScalarTy::Option(inner) = &col.ty else {
+                return None;
+            };
+            let (expr, tags) = match source.find_col(&col.name) {
+                Some(existing) if existing.ty == col.ty => return None,
+                Some(existing) => (
+                    ExecRowExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::SomeVal(inner.to_ty())),
+                        args: vec![ExecRowExpr::Col(col.name.clone())],
+                    },
+                    existing.tags.clone(),
+                ),
+                None => (
+                    ExecRowExpr::Lit(Literal::NoneLit(inner.to_ty())),
+                    TagSet::empty(),
+                ),
+            };
+            Some(ExecDeriveItem::ColExpr {
+                name: col.name.clone(),
+                expr: Box::new(expr),
+                spec: ColSpec {
+                    name: col.name.clone(),
+                    ty: col.ty.clone(),
+                    tags,
+                    bucketed: false,
+                    agg_kind: AggKind::Raw,
+                },
+            })
+        })
+        .collect();
+    if !items.is_empty() {
+        plan = ExecPlan::Derive {
+            input: Box::new(plan),
+            items,
+        };
+    }
+    ExecPlan::Select {
+        input: Box::new(plan),
+        cols: columns.iter().map(|column| column.name.clone()).collect(),
+    }
+}
+
+pub(crate) fn full_join_plan(
+    left: &str,
+    right: &str,
+    left_type: &TableTy,
+    right_type: &TableTy,
+    joined_cols: &[ColSpec],
+    on: JoinOn,
+    suffixes: Suffixes,
+) -> (ExecPlan, Vec<ColSpec>) {
+    let source = |name: &str| {
+        Box::new(ExecPlan::SourceExpr(Box::new(ExecExpr::Var(
+            name.to_owned(),
+        ))))
+    };
+    let left_join = ExecPlan::Join {
+        kind: JoinKind::LeftMany,
+        left: source(left),
+        right: source(right),
+        on: on.clone(),
+        suffixes,
+    };
+    let shared: &[Ident] = match &on {
+        JoinOn::SameKeys(keys) => keys,
+        JoinOn::Pairs(_) => &[],
+    };
+    let mut right_type = right_type.clone();
+    let mut renames = Vec::new();
+    for (original, joined) in right_type
+        .cols
+        .iter_mut()
+        .filter(|col| !shared.contains(&col.name))
+        .zip(joined_cols.iter().skip(left_type.cols.len()))
+    {
+        if original.name != joined.name {
+            renames.push((original.name.clone(), joined.name.clone()));
+            original.name.clone_from(&joined.name);
+        }
+    }
+    let reversed = match on {
+        JoinOn::SameKeys(keys) => JoinOn::SameKeys(keys),
+        JoinOn::Pairs(keys) => JoinOn::Pairs(keys.into_iter().map(|(l, r)| (r, l)).collect()),
+    };
+    let mut only_right = ExecPlan::Join {
+        kind: JoinKind::Anti,
+        left: source(right),
+        right: source(left),
+        on: reversed,
+        suffixes: None,
+    };
+    if !renames.is_empty() {
+        only_right = ExecPlan::Rename {
+            input: Box::new(only_right),
+            pairs: renames,
+        };
+    }
+    let cols: Vec<_> = joined_cols
+        .iter()
+        .cloned()
+        .map(|mut col| {
+            col.ty = crate::core::check::ensure_option_scalar(&col.ty);
+            col.bucketed = false;
+            col
+        })
+        .collect();
+    let left_type = TableTy {
+        cols: joined_cols.to_vec(),
+        ..TableTy::default()
+    };
+    let left = align_named_union(left_join, &left_type, &cols);
+    let right = align_named_union(only_right, &right_type, &cols);
+    (
+        ExecPlan::Union {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        cols,
+    )
+}
+
 fn lower_plan(
     ctx: &mut LowerCtx,
     env: &[(Ident, LTy)],
@@ -1368,6 +1528,146 @@ fn ensure_group_keys_leading_order(
     cin
 }
 
+fn lower_asof_join(
+    ctx: &mut LowerCtx,
+    env: &[(Ident, LTy)],
+    pc: &TagSet,
+    in_spec: bool,
+    left: Plan,
+    right: Plan,
+    spec: &AsofJoin,
+) -> Result<Plan, String> {
+    let plan_type =
+        |plan| check_plan(&ctx.prog_shell, env, pc, in_spec, plan).map_err(|e| e.to_string());
+    let (PlanTy::Table(left_tt), PlanTy::Table(right_tt)) = (plan_type(&left)?, plan_type(&right)?)
+    else {
+        return Err("asof_join requires checked table inputs".into());
+    };
+    let left_time = left_tt
+        .find_col(&spec.time)
+        .ok_or("missing left asof_join time")?
+        .ty
+        .clone();
+    let right_time = right_tt
+        .find_col(&spec.time)
+        .ok_or("missing right asof_join time")?
+        .ty
+        .clone();
+    let default = match crate::core::check::base_of_scalar(&left_time) {
+        ScalarTy::Int => Literal::int(0),
+        ScalarTy::Date => Literal::date(0),
+        ScalarTy::Timestamp => Literal::timestamp(0),
+        _ => return Err("asof_join requires Int, Date, or Timestamp".into()),
+    };
+    let mut fresh_col = |kind| loop {
+        let name = ctx.fresh(kind);
+        if left_tt.find_col(&name).is_none() && right_tt.find_col(&name).is_none() {
+            break name;
+        }
+    };
+    let other_time = fresh_col("asof_time");
+    let constant = fresh_col("asof_partition");
+    let lty = PlanTy::Table(left_tt).to_lty(pc);
+    let name = ctx.fresh("asof_left");
+    let left_ref = || Plan::SourceExpr(Box::new(Expr::Var(name.clone())));
+    let mut keys = spec.by.clone();
+    keys.push(spec.time.clone());
+    let lookup = Plan::Distinct {
+        input: Box::new(Plan::Select {
+            input: Box::new(left_ref()),
+            cols: keys.clone(),
+        }),
+        cols: keys.clone(),
+    };
+    let right = Plan::Rename {
+        input: Box::new(right),
+        pairs: vec![(other_time.clone(), spec.time.clone())],
+    };
+    let (lookup, right, by) = if spec.by.is_empty() {
+        let partition = |input| Plan::Derive {
+            input: Box::new(input),
+            items: vec![DeriveItem::ColExpr {
+                name: constant.clone(),
+                expr: Box::new(RowExpr::Lit(Literal::int(0))),
+            }],
+        };
+        (partition(lookup), partition(right), vec![constant.clone()])
+    } else {
+        (lookup, right, spec.by.clone())
+    };
+    let candidates = Plan::Join {
+        kind: JoinKind::InnerMany,
+        left: Box::new(lookup),
+        right: Box::new(right),
+        on: JoinOn::SameKeys(by),
+        suffixes: None,
+    };
+    let left_col = RowExpr::Col(spec.time.clone());
+    let right_col = RowExpr::Col(other_time.clone());
+    let time_value = |col: &RowExpr, ty: &ScalarTy| {
+        if matches!(ty, ScalarTy::Option(_)) {
+            RowExpr::Coalesce {
+                opt_expr: Box::new(col.clone()),
+                default_expr: Box::new(RowExpr::Lit(default.clone())),
+            }
+        } else {
+            col.clone()
+        }
+    };
+    let (op, order) = match spec.direction {
+        AsofDirection::Backward => (PrimOp::Le, SortDir::Desc),
+        AsofDirection::Forward => (PrimOp::Ge, SortDir::Asc),
+    };
+    let mut pred = RowExpr::Prim {
+        op,
+        args: vec![
+            time_value(&right_col, &right_time),
+            time_value(&left_col, &left_time),
+        ],
+    };
+    for (col, ty) in [(left_col, &left_time), (right_col, &right_time)] {
+        if matches!(ty, ScalarTy::Option(_)) {
+            pred = RowExpr::IfE {
+                cond: Box::new(RowExpr::Prim {
+                    op: PrimOp::IsNone,
+                    args: vec![col],
+                }),
+                then_br: Box::new(RowExpr::Lit(Literal::Bool(false))),
+                else_br: Box::new(pred),
+            };
+        }
+    }
+    let mut drops = vec![other_time.clone()];
+    if spec.by.is_empty() {
+        drops.push(constant);
+    }
+    let best = Plan::Drop {
+        input: Box::new(Plan::DedupeBy {
+            input: Box::new(Plan::Filter {
+                input: Box::new(candidates),
+                pred,
+            }),
+            keys: keys.clone(),
+            order_by: vec![(other_time, order)],
+            keep: DedupeKeep::First,
+        }),
+        cols: drops,
+    };
+    let joined = Plan::Join {
+        kind: JoinKind::LeftManyToOne,
+        left: Box::new(left_ref()),
+        right: Box::new(best),
+        on: JoinOn::SameKeys(keys),
+        suffixes: None,
+    };
+    Ok(Plan::SourceExpr(Box::new(Expr::LetE {
+        name,
+        lty,
+        bound: Box::new(Expr::Rel(Box::new(left))),
+        body: Box::new(Expr::Rel(Box::new(joined))),
+    })))
+}
+
 fn lower_plan_node(
     ctx: &mut LowerCtx,
     env: &[(Ident, LTy)],
@@ -1485,6 +1785,11 @@ fn lower_plan_node(
             on: on.clone(),
             suffixes: suffixes.clone(),
         }),
+        ExecPlan::AsofJoin { left, right, spec } => {
+            let left = lower_plan(ctx, env, jenv, pc, in_spec, left, loop_target)?;
+            let right = lower_plan(ctx, env, jenv, pc, in_spec, right, loop_target)?;
+            lower_asof_join(ctx, env, pc, in_spec, left, right, spec)
+        }
         ExecPlan::Union { left, right } => Ok(Plan::Union {
             left: Box::new(lower_plan(ctx, env, jenv, pc, in_spec, left, loop_target)?),
             right: Box::new(lower_plan(ctx, env, jenv, pc, in_spec, right, loop_target)?),
@@ -1504,8 +1809,8 @@ fn lower_plan_node(
             let caggs = aggs
                 .iter()
                 .map(|a| {
-                    let cop = match a.op {
-                        ExecAggOp::Core(c) => c,
+                    let cop = match &a.op {
+                        ExecAggOp::Core(c) => c.clone(),
                         ExecAggOp::CountIf => AggOp::CountIf,
                     };
                     let arg = a
@@ -1601,6 +1906,15 @@ fn lower_plan_node(
             values_from: values_from.clone(),
             static_cols: static_cols.clone(),
             fill: lower_literal(fill),
+        }),
+        ExecPlan::Unnest {
+            input,
+            col,
+            separator,
+        } => Ok(Plan::Unnest {
+            input: Box::new(lower_plan(ctx, env, jenv, pc, in_spec, input, loop_target)?),
+            col: col.clone(),
+            separator: separator.clone(),
         }),
         ExecPlan::PivotLonger {
             input,

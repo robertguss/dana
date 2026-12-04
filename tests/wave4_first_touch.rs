@@ -825,6 +825,26 @@ fn example_output(script: &str) -> Vec<&str> {
 }
 
 #[test]
+fn instant_stdlib_calls_graduate_with_imports() -> TestResult {
+    let dir = graduate_dir("stdlib")?;
+    fs::write(dir.join("dates.csv"), "start\n2025-09-12\n")?;
+    let (shown, script) = graduate_query(
+        &dir,
+        &[
+            "dates.csv",
+            "|> derive(month: Date.month(.start), text: \"Text.replace\")",
+            "--format",
+            "csv",
+        ],
+        "dates.dana",
+    )?;
+    assert_eq!(shown, "start,month,text\n2025-09-12,9,Text.replace\n");
+    assert!(script.contains("use Date\n"), "{script}");
+    assert!(!script.contains("use Text\n"), "{script}");
+    Ok(())
+}
+
+#[test]
 fn a_graduated_query_reads_the_typed_path_prints_the_table_and_reports_a_missing_file() -> TestResult
 {
     let dir = graduate_dir("table")?;
@@ -949,23 +969,21 @@ fn a_two_source_query_graduates_with_two_reads() -> TestResult {
 }
 
 #[test]
-fn graduating_a_source_with_a_renamed_header_refuses_and_names_the_header() -> TestResult {
+fn graduating_a_source_with_a_renamed_header_uses_its_source_name() -> TestResult {
     let dir = graduate_dir("hdr")?;
 
-    let (code, stdout, stderr) = first_touch_run(
-        &dir,
-        &["q", "hdr.csv", "|> limit(1)", "--graduate", "q.dana"],
-        Stdio::null(),
-    )?;
-    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
-    assert!(stderr.contains("`Order ID`"), "{stderr}");
+    let (_, script) = graduate_query(&dir, &["hdr.csv", "|> limit(1)"], "q.dana")?;
+    assert!(
+        script.contains(r#"order_id: Int from "Order ID""#),
+        "{script}"
+    );
 
     let said = repl_session(
         &dir,
         &[],
         "h = untyped.read_csv(\"hdr.csv\")\n:graduate repl.dana\n",
     )?;
-    assert!(said.contains("`Order ID`"), "{said}");
+    assert!(said.contains("graduated"), "{said}");
 
     let loaded = dana::formats::glob::load_instant_source("hdr.csv", &dir, &Default::default())?;
     let mut keys = std::io::Cursor::new(b"ejq".to_vec());
@@ -979,16 +997,23 @@ fn graduating_a_source_with_a_renamed_header_refuses_and_names_the_header() -> T
         &mut keys,
         &mut screen,
     );
-    let screen = String::from_utf8_lossy(&screen);
-    let last_frame = screen.rsplit("\x1b[2J").next().unwrap_or_default();
-    assert_eq!(ejected, Ok(None), "{last_frame}");
-    assert!(
-        last_frame.contains("eject blocked") && last_frame.contains("`Order ID`"),
-        "{last_frame}"
-    );
-
+    assert_eq!(ejected, Ok(Some(dir.join("peek.dana"))));
     for script in ["q.dana", "repl.dana", "peek.dana"] {
-        assert!(!dir.join(script).exists(), "{script} was written");
+        let contents = fs::read_to_string(dir.join(script))?;
+        assert!(
+            contents.contains(r#"order_id: Int from "Order ID""#),
+            "{script}"
+        );
+        let (code, stdout, stderr) = main_exit_run(&dir, &["run"], &[script])?;
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(
+            stdout.lines().any(|line| {
+                line.split('|')
+                    .nth(1)
+                    .is_some_and(|cell| cell.trim() == "1")
+            }),
+            "{stdout}"
+        );
     }
 
     fs::remove_dir_all(&dir)?;

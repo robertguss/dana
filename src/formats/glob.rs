@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::core::bigint::BigInt;
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
 use crate::db::schema_lock::{SchemaLockFile, discover_schema_lock, load_schema_lock};
-use crate::db::{SqlDialect, open_connection, percent_encode, quote_sql_ident};
+use crate::db::{SqlDialect, SqlParam, open_connection, percent_encode, quote_sql_ident};
 use crate::formats::compress::{open_auto_decoded_file, strip_compression_ext};
 use crate::formats::infer::{
     InferFormat, InferredColumn, InferredSchema, InferredTy, RowCap, classify_text_cell,
@@ -322,7 +322,7 @@ pub(crate) fn load_instant_source_with_lock(
     }
 
     if let Some((db_spec, table_name)) = split_db_table_spec(spec) {
-        return load_db_table_source(spec, db_spec, table_name, base_dir, lock);
+        return load_db_table_source(spec, db_spec, table_name, base_dir, lock, None);
     }
 
     if has_glob_meta(spec) {
@@ -666,12 +666,78 @@ fn same_db_identifier(a: &str, b: &str, dialect: SqlDialect) -> bool {
     a == b || (dialect == SqlDialect::Sqlite && a.eq_ignore_ascii_case(b))
 }
 
+pub(crate) fn load_instant_twin_source(
+    spec: &str,
+    base_dir: &Path,
+    keys: &mut Vec<String>,
+) -> Result<LoadedSource, String> {
+    if let Some((db_spec, table)) = split_db_table_spec(spec) {
+        load_db_table_source(spec, db_spec, table, base_dir, None, Some(keys))
+    } else {
+        load_instant_source(spec, base_dir, &InstantLoadOpts::default())
+    }
+}
+
+fn database_unique_columns(
+    conn: &mut dyn crate::db::DbConnection,
+    table: &str,
+) -> Result<Vec<String>, String> {
+    let (sql, params) = match conn.dialect() {
+        SqlDialect::Sqlite => (
+            r#"SELECT min(info.name) AS name
+               FROM pragma_index_list(?1) AS idx
+               JOIN pragma_index_info(idx.name) AS info
+               WHERE idx."unique" = 1 AND idx.partial = 0
+               GROUP BY idx.name
+               HAVING count(*) = 1 AND min(info.cid) >= 0"#,
+            vec![SqlParam::Text(table.to_string())],
+        ),
+        SqlDialect::Postgres => {
+            let (schema, table) = table.split_once('.').unwrap_or(("public", table));
+            (
+                "SELECT a.attname::text AS name FROM pg_catalog.pg_index i
+                 JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+                 WHERE n.nspname = $1 AND t.relname = $2 AND i.indisunique AND i.indisvalid
+                   AND i.indnkeyatts = 1 AND i.indpred IS NULL AND i.indexprs IS NULL",
+                vec![
+                    SqlParam::Text(schema.to_string()),
+                    SqlParam::Text(table.to_string()),
+                ],
+            )
+        }
+    };
+    let schema = TableTy {
+        cols: vec![ColSpec {
+            name: "name".to_string(),
+            ty: ScalarTy::Text,
+            tags: TagSet::empty(),
+            bucketed: false,
+            agg_kind: AggKind::Raw,
+        }],
+        ..TableTy::default()
+    };
+    let result = conn
+        .query_rows(sql, &params, &schema)
+        .map_err(|e| e.to_string())?;
+    result
+        .rows
+        .into_iter()
+        .map(|row| match row.cells.first() {
+            Some(Val::Text(name)) => Ok(name.clone()),
+            _ => Err("unique index metadata did not return a column name".to_string()),
+        })
+        .collect()
+}
+
 fn load_db_table_source(
     spec: &str,
     db_spec: &str,
     table_name: &str,
     base_dir: &Path,
     supplied_lock: Option<&SchemaLockFile>,
+    twin_keys: Option<&mut Vec<String>>,
 ) -> Result<LoadedSource, String> {
     let lower = db_spec.to_ascii_lowercase();
     let (uri, kind) = if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
@@ -763,6 +829,22 @@ fn load_db_table_source(
             agg_kind: AggKind::Raw,
         });
         select_list.push(quote_sql_ident(&c.name));
+    }
+    if let Some(keys) = twin_keys {
+        let unique_cols = database_unique_columns(conn.as_mut(), &tbl.name)?;
+        for (raw, canonical) in tbl.cols.iter().zip(&expected_cols) {
+            if raw.pk
+                || locked_tables
+                    .iter()
+                    .flat_map(|table| &table.cols)
+                    .any(|col| col.pk && same_db_identifier(&col.name, &raw.name, dialect))
+                || unique_cols
+                    .iter()
+                    .any(|name| same_db_identifier(name, &raw.name, dialect))
+            {
+                keys.push(canonical.name.clone());
+            }
+        }
     }
     let expected = TableTy {
         cols: expected_cols,
@@ -912,7 +994,7 @@ pub(crate) fn load_csv_preview(
         let reader = open().ok()?;
         let result = scan_csv_chunks(
             reader,
-            &schema,
+            (&schema).into(),
             &projection,
             CsvScanOptions {
                 delimiter,
@@ -1014,7 +1096,7 @@ pub(crate) fn visit_projected_csv(
     let reader = open_auto_decoded_file(path).map_err(|e| e.to_string())?;
     scan_csv_chunks(
         reader,
-        &schema,
+        (&schema).into(),
         projection,
         CsvScanOptions {
             delimiter,

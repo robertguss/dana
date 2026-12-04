@@ -371,9 +371,9 @@ fn twin_bytes_and_sqlite_rows_for_a_seed_are_pinned() -> TestResult {
     assert_eq!(
         orders_twin_digests(&profile_of(&typed.source_spec, &typed.dir)?, &typed.dir)?,
         [
-            "66a4deb03205aeb510da7820e3c6db8c7e00b2e86fd27ffc42fa66577298ae33",
-            "b818c3675c5b3f483e5c082148a58f8dc36386bb24fb6ee66e716289234a1ed5",
-            "dc5c99c9578154aad8b9ecac921003e285dbc4c4a6499cf9459bf35f194a50ae"
+            "4fac53c31e34170174b8c8c0791503adf350276005ff58ae2d8b98882febfe4f",
+            "759693b1c503ab31cd1593dd89e3480769c01da3162724bb467193ce45f52d14",
+            "ffa8de9f594a428786ff2fc5c0bf96ddd69dc3734947c3c262e3c571ba5b166a"
         ],
         "40-row fixture with every column type"
     );
@@ -401,7 +401,11 @@ fn parent_and_child_sources(tag: &str) -> Result<(PathBuf, String, String), Stri
     }
     let mut orders = String::from("order_id,customer_id,amount\n");
     for j in 1..=200 {
-        orders.push_str(&format!("{j},{},{}\n", (j - 1) % 50 + 1, 50 + j * 7 % 500));
+        orders.push_str(&format!(
+            "{j},{},{}\n",
+            (j - 1) % 50 + 1,
+            50 + (j * 7 % 500) * 20
+        ));
     }
     let customers_path = dir.join("customers.csv");
     let orders_path = dir.join("orders.csv");

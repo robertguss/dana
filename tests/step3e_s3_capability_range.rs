@@ -41,6 +41,7 @@ end
 "#;
 const READ_SOURCE: &str = r#"
 module S3Read
+use S3
 
 schema Projected
   id: Int
@@ -616,6 +617,7 @@ fn dry_run_and_fake_agree_across_engines() {
     let fake = format!(
         r#"
 module S3Fake
+use S3
 
 schema Projected
   id: Int
@@ -730,4 +732,39 @@ fn rejects_invalid_s3_paths_endpoints_and_xml() {
         assert!(client.list(scope, "").is_err());
         server.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn s3_reader_uses_imported_schema_header_names() {
+    let (bytes, _) = fixture();
+    let program = format!(
+        r#"module Reader
+use S3
+use Records as Types
+
+test "read imported schema"
+  store = S3.fake("reports/team/sub/", objects: {{"object.parquet": "{}"}})
+  rows = try store.read_parquet("s3://reports/team/sub/object.parquet", as: Types.Projected)
+  assert rows.sum(.employee_id) == 184
+end
+"#,
+        to_hex_lower(&bytes)
+    );
+    let workspace = Workspace::new(&program, POLICY);
+    fs::write(
+        workspace.0.join("records.dana"),
+        "module Records\nexpose Projected\nschema Projected\n  employee_id: Int from \"id\"\nend\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dana"))
+        .current_dir(&workspace.0)
+        .args(["test", "case.dana"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

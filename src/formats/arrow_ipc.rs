@@ -347,11 +347,18 @@ fn version(meta: Fb<'_>) -> Result<(), String> {
 }
 
 pub fn read_arrow_bytes(data: &[u8], schema: Option<&TableTy>) -> Result<VmTable, String> {
+    read_arrow_bytes_with_input_schema(data, schema.map(Into::into))
+}
+
+pub(crate) fn read_arrow_bytes_with_input_schema(
+    data: &[u8],
+    schema: Option<super::InputSchema<'_>>,
+) -> Result<VmTable, String> {
     let mut reader = Cursor::new(data);
     if data.starts_with(MAGIC) {
-        read_arrow_file(&mut reader, schema)
+        read_arrow_file_with_input_schema(&mut reader, schema)
     } else {
-        read_arrow_stream(&mut reader, schema)
+        read_arrow_stream_with_input_schema(&mut reader, schema)
     }
 }
 
@@ -410,6 +417,13 @@ pub fn read_arrow_stream(
     reader: &mut impl Read,
     schema: Option<&TableTy>,
 ) -> Result<VmTable, String> {
+    read_arrow_stream_with_input_schema(reader, schema.map(Into::into))
+}
+
+pub(crate) fn read_arrow_stream_with_input_schema(
+    reader: &mut impl Read,
+    schema: Option<super::InputSchema<'_>>,
+) -> Result<VmTable, String> {
     let first = read_message(reader)?.ok_or("missing Arrow stream schema")?;
     let header = Fb::root(&first.metadata)?;
     if header.byte(1)? != SCHEMA || !first.body.is_empty() {
@@ -425,6 +439,13 @@ pub fn read_arrow_stream(
 pub fn read_arrow_file(
     reader: &mut (impl Read + Seek),
     schema: Option<&TableTy>,
+) -> Result<VmTable, String> {
+    read_arrow_file_with_input_schema(reader, schema.map(Into::into))
+}
+
+pub(crate) fn read_arrow_file_with_input_schema(
+    reader: &mut (impl Read + Seek),
+    schema: Option<super::InputSchema<'_>>,
 ) -> Result<VmTable, String> {
     let end = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     if end < 18 {
@@ -486,9 +507,9 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(fields: Vec<Field>, schema: Option<&TableTy>) -> Result<Self, String> {
+    fn new(fields: Vec<Field>, schema: Option<super::InputSchema<'_>>) -> Result<Self, String> {
         let cols = if let Some(schema) = schema {
-            schema.cols.clone()
+            schema.table.cols.clone()
         } else {
             fields
                 .iter()
@@ -509,9 +530,10 @@ impl Decoder {
         };
         let mut projection = vec![None; fields.len()];
         for (i, col) in cols.iter().enumerate() {
+            let source_name = schema.map_or(col.name.as_str(), |input| input.source_name(i));
             let index = fields
                 .iter()
-                .position(|f| f.name == col.name)
+                .position(|f| f.name == source_name)
                 .ok_or_else(|| format!("missing Arrow column `{}`", col.name))?;
             let actual = fields[index].ty.scalar();
             let expected = match &col.ty {

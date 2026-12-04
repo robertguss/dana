@@ -2503,6 +2503,8 @@ fn is_builtin_symbol(sym: &str) -> bool {
                 | "mean"
                 | "min"
                 | "max"
+                | "arg_min"
+                | "arg_max"
                 | "median"
                 | "stddev"
                 | "count_distinct"
@@ -2573,6 +2575,14 @@ fn collect_type_expr_reads(ty: &TypeExpr, reads: &mut HashSet<String>) {
                     TypeArg::Text { .. } | TypeArg::NamedTags { .. } | TypeArg::RowRest { .. } => {}
                 }
             }
+        }
+        TypeKind::Function { params, ret } => {
+            for param in params {
+                if let TypeArg::Type(ty) | TypeArg::NamedType { ty, .. } = param {
+                    collect_type_expr_reads(ty, reads);
+                }
+            }
+            collect_type_expr_reads(ret, reads);
         }
         TypeKind::Tuple(elems) => {
             for t in elems {

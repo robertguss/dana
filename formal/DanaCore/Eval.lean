@@ -4,8 +4,10 @@
   ordering, capability/fake World state, automatic sensitive diagnostic redaction,
   and canonical observable Report extraction for Dana Core IR v1.0.
 -/
+import Lean.Data.Json
 import DanaCore.Syntax
 import DanaCore.Check
+import DanaCore.ScalarStdlib
 
 namespace DanaCore
 
@@ -97,7 +99,7 @@ inductive Val where
       (body : Expr) (capturedEnv : List EnvEntry)
   -- First-class capability values
   | capArgs
-  | capClock
+  | capClock (fixed : Option Int)
   | capConsole (h : CapHandle) (allows : TagSet)
   | capReadFiles (h : CapHandle)
   | capWriteFiles (h : CapHandle) (root : String) (allows : TagSet)
@@ -936,7 +938,20 @@ def percentileSortedFloats (p : Float64) (sorted : List Val) : Float64 :=
       if vlo == vhi then floatToF64 vlo
       else floatToF64 ((1.0 - frac) * vlo + frac * vhi)
 
-def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResult :=
+def argExtremumIndex (dir : SortDir) (keys : List Val) : Option Nat :=
+  (keys.zipIdx.foldl (fun (best : Option (Val × Nat)) candidate =>
+    if candidate.1 matches .optNone then best
+    else
+      match best with
+      | none => some candidate
+      | some (key, _) =>
+        let preferred := match dir with
+          | .asc => valLt candidate.1 key
+          | .desc => valLt key candidate.1
+        if preferred then some candidate else best) none).map Prod.snd
+
+def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val)
+    (byKeys : List Val := []) : PrimResult :=
   let nonNull : List Val := rawVals.filterMap (fun v =>
     match v with
     | .optNone => none
@@ -944,6 +959,12 @@ def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResu
     | other => some other)
   let sorted := insertionSortBy valLt nonNull
   match op with
+  | .argExtremum _ dir =>
+    let winner := (argExtremumIndex dir byKeys).bind (fun i => rawVals[i]?)
+    .ok (match winner with
+      | none | some .optNone => .optNone
+      | some (.optSome inner) => .optSome inner
+      | some v => .optSome v)
   | .count => checkedInt (Int.ofNat rawVals.length)
   | .countIf =>
     let cnt := (rawVals.filter (fun v => match v with | .bool true => true | _ => false)).length
@@ -1017,6 +1038,10 @@ def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResu
     match nonNull.getLast? with
     | none => .ok .optNone
     | some v => .ok (.optSome v)
+  | .stringAgg sep =>
+    let strings := nonNull.filterMap (fun v => match v with | .text s => some s | _ => none)
+    if strings.isEmpty then .ok .optNone
+    else .ok (.optSome (.text (String.intercalate sep strings)))
 
 def extractKeyVals (cols : List ColSpec) (keyNames : List Ident) (row : TableRow) :
     Option (List Val) :=
@@ -1340,6 +1365,11 @@ def hasDupKeyTuples (cols : List ColSpec) (keyNames : List Ident) :
 
 def evalExtPrimOpArith1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op, args with
+  | .mathSqrt, [.float a] => .ok (.float (floatToF64 (Float.sqrt (f64ToFloat a))))
+  | .mathPow, [.float a, .float b] => .ok (.float (floatToF64 (Float.pow (f64ToFloat a) (f64ToFloat b))))
+  | .mathExp, [.float a] => .ok (.float (floatToF64 (Float.exp (f64ToFloat a))))
+  | .mathLn, [.float a] => .ok (.float (floatToF64 (Float.log (f64ToFloat a))))
+  | .mathLog10, [.float a] => .ok (.float (floatToF64 (Float.log10 (f64ToFloat a))))
   | .addFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a + f64ToFloat b)))
   | .subFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a - f64ToFloat b)))
   | .mulFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a * f64ToFloat b)))
@@ -1397,6 +1427,76 @@ def evalExtPrimOpArith2 (op : ExtPrimOp) (args : List Val) : PrimResult :=
     .ok (.optSome (.float (floatToF64 (f64ToFloat a - f64ToFloat b))))
   | _, _ => .wrong
 
+def scalarStdlibError (message : String) : PrimResult :=
+  .stopped { kind := .outsideBoundary, message := "DomainError: " ++ message }
+
+def scalarOption (f : α → Val) : Option α → Val
+  | some value => .optSome (f value)
+  | none => .optNone
+
+def scalarOptionInt (value : Option Int) : Val :=
+  scalarOption Val.int (value.filter inInt64Range)
+
+def scalarOptionDecimal (value : Option Int) : Val :=
+  scalarOption Val.decimal (value.filter inDecimalRange)
+
+private def parseCalendarValue (input fmt : String) (timestamp : Bool) : Option Int := do
+  let (year, month, day, tod) ← parseCalendarFields input fmt timestamp
+  if day == 0 || day > daysInMonth year month then none
+  else
+    let days := daysFromCivil year month day
+    some (if timestamp then days * 86400000000 + tod else days)
+
+def formatCalendarValue (days : Int) (micros : Option Int) (fmt : String) : PrimResult :=
+  match formatCalendarFields (civilFromDays days) micros fmt with
+  | some text => .ok (.text text)
+  | none => scalarStdlibError (if micros.isSome then "invalid Timestamp format" else "invalid Date format")
+
+def evalScalarStdlib (op : ScalarStdlibOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .textSplit, [.text s, .text sep] => .ok (.list ((textSplit s sep).map Val.text))
+  | .textLines, [.text s] => .ok (.list ((textLines s).map Val.text))
+  | .textReplace, [.text s, .text needle, .text replacement] =>
+    .ok (.text (String.intercalate replacement (textSplit s needle)))
+  | .textIndexOf, [.text s, .text needle] =>
+    .ok (scalarOptionInt ((textIndexOf s needle).map Int.ofNat))
+  | .textPadLeft, [.text s, .int width, .text fill] => .ok (.text (textPad s fill width true))
+  | .textPadRight, [.text s, .int width, .text fill] => .ok (.text (textPad s fill width false))
+  | .jsonInt, [.text json, .text path] =>
+    .ok (scalarOptionInt (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberInteger 0 raw))
+  | .jsonDecimal, [.text json, .text path] =>
+    .ok (scalarOptionDecimal (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberInteger 18 raw))
+  | .jsonFloat, [.text json, .text path] =>
+    .ok (scalarOption (fun f => Val.float (floatToF64 f)) (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberFloat raw))
+  | .jsonBool, [.text json, .text path] =>
+    .ok (scalarOption Val.bool (do
+      let .bool b ← scalarJsonPath json path | none
+      some b))
+  | .dateParse, [.text s, .text fmt] => .ok (scalarOption Val.date (parseCalendarValue s fmt false))
+  | .timestampParse, [.text s, .text fmt] =>
+    .ok (scalarOption Val.timestamp (parseCalendarValue s fmt true))
+  | .dateFormat, [.date d, .text fmt] => formatCalendarValue d none fmt
+  | .timestampFormat, [.timestamp ts, .text fmt] =>
+    formatCalendarValue (ts / 86400000000) (some (ts % 86400000000)) fmt
+  | .dateMonth, [.date d] => checkedInt (civilFromDays d).2.1
+  | .dateDay, [.date d] => checkedInt (civilFromDays d).2.2
+  | .dateAddDuration, [.date d, .duration dur] =>
+    if dur % 86400000000 != 0 then scalarStdlibError "Date addition requires a whole number of days"
+    else
+      let result := d + dur / 86400000000
+      if inInt64Range result then .ok (.date result) else scalarStdlibError "Date addition overflow"
+  | .dateDiff, [.date a, .date b] =>
+    let result := (a - b) * 86400000000
+    if inInt64Range result then .ok (.duration result) else scalarStdlibError "Date difference overflow"
+  | .timestampEpochSeconds, [.timestamp ts] => checkedInt (ts / 1000000)
+  | _, _ => .wrong
+
 def evalExtPrimOpText1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op, args with
   | .valToText, [v] => .ok (.text (renderPublicVal v))
@@ -1408,9 +1508,10 @@ def evalExtPrimOpText1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   | .endsWithText, [.text s, .text p] => .ok (.bool (s.endsWith p))
   | .regexMatch, [.text _, .text _]
   | .regexExtract, [.text _, .text _, .int _]
-  | .regexReplace, [.text _, .text _, .text _]
-  | .jsonGet, [.text _, .text _] =>
-    .stopped { kind := .outsideBoundary, message := "outside boundary: regex/json text parsing is outside the Lean Core oracle" }
+  | .regexReplace, [.text _, .text _, .text _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: regex is outside the Lean Core oracle" }
+  | .jsonGet, [.text json, .text path] =>
+    .ok (scalarOption (Val.text ∘ scalarJsonText) (scalarJsonPath json path))
   | .tryParseDate, [.text s] => .ok (tryParseDateText s)
   | .tryParseInt, [.text s] => .ok (tryParseIntText s)
   | .tryParseDecimal, [.text s] => .ok (tryParseDecimalText s)
@@ -1592,8 +1693,29 @@ def evalExtPrimOpReportMisc (op : ExtPrimOp) (args : List Val) : PrimResult :=
     | none => .wrong
   | _, _ => .wrong
 
+def evalExtPrimOpMapList (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .mapSize, [.map ps] => checkedInt (Int.ofNat ps.length)
+  | .mapHas, [.map ps, q] => .ok (.bool (ps.any fun p => valEq p.1 q))
+  | .mapKeys, [.map ps] => .ok (.list (ps.map Prod.fst))
+  | .mapValues, [.map ps] => .ok (.list (ps.map Prod.snd))
+  | .mapInsert, [.map ps, q, value] =>
+    .ok (.map (ps.filter (fun p => !valEq p.1 q) ++ [(q, value)]))
+  | .mapRemove, [.map ps, q] => .ok (.map (ps.filter (fun p => !valEq p.1 q)))
+  | .mapMerge, [.map ps, .map qs] =>
+    .ok (.map (ps.filter (fun p => !(qs.any fun q => valEq p.1 q.1)) ++ qs))
+  | .mapEntries, [.map ps] => .ok (.list (ps.map fun p => .tuple [p.1, p.2]))
+  | .listReverse, [.list xs] => .ok (.list xs.reverse)
+  | .listSlice, [.list xs, .int start, .int len] => .ok (.list ((xs.drop start.toNat).take len.toNat))
+  | .listSort, [.list xs] => .ok (.list (xs.mergeSort fun a b => !valLt b a))
+  | _, _ => .wrong
+
 def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op with
+  | .mapSize | .mapHas | .mapKeys | .mapValues | .mapInsert | .mapRemove | .mapMerge
+  | .mapEntries | .listReverse | .listSlice | .listSort =>
+    evalExtPrimOpMapList op args
+  | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
     evalExtPrimOpArith1 op args
@@ -1605,6 +1727,7 @@ def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
   | .regexMatch | .regexExtract | .regexReplace | .jsonGet
   | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
     evalExtPrimOpText1 op args
+  | .scalarStdlib op => evalScalarStdlib op args
   | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
   | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
   | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty
@@ -1882,6 +2005,7 @@ def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : W
 
 def evalExtHostOpFakeIO (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
   match op, args with
+  | .fakeClock, [.timestamp ts] => .ok (.capClock (some ts)) w
   | .fakeArgsOf, [.list _] =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: FakeArgsOf is outside the Lean Core oracle" } w
   | .argsFirst, [.capArgs] =>
@@ -2067,7 +2191,7 @@ def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World
   | .fakeS3 _ _ | .s3List | .s3ReadParquet _ =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: S3 I/O is outside the Lean Core oracle" } w
   | .writePrivate tg => evalExtHostOpWritePrivate tg args w
-  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeClock | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
   | .fakeConsoleTables =>
@@ -2089,8 +2213,8 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
   match op, args with
   | .argsGet, [.capArgs] =>
     .ok (.list (w.args.map Val.text)) w
-  | .clockNow, [.capClock] =>
-    .ok (.timestamp w.clockMicros) w
+  | .clockNow, [.capClock fixed] =>
+    .ok (.timestamp (fixed.getD w.clockMicros)) w
   | .consolePrint, [.capConsole h allows, .text msg] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -2804,6 +2928,11 @@ def evalArgOnGroupRows (evalRE : List ColSpec → TableRow → RowExpr → PrimR
     | .outOfFuel => .outOfFuel
     | .wrong => .wrong
 
+def aggGroupKeys (op : AggOp) (cols : List ColSpec) (rows : List TableRow) : List Val :=
+  match op with
+  | .argExtremum byCol _ => ((projectColCells { cols, rows } byCol).map Prod.snd).getD []
+  | _ => []
+
 def evalGroupAggItems (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
     (cols : List ColSpec) (gRows : List TableRow) : List (AggItem × ColSpec) → RowListResult
   | [] => .ok []
@@ -2814,7 +2943,7 @@ def evalGroupAggItems (evalRE : List ColSpec → TableRow → RowExpr → PrimRe
       | some re => evalArgOnGroupRows evalRE cols re gRows
     match valsRes with
     | .ok argVals =>
-      match evalAggClean aItem.op aSpec.ty argVals with
+      match evalAggClean aItem.op aSpec.ty argVals (aggGroupKeys aItem.op cols gRows) with
       | .ok aggCell =>
         match evalGroupAggItems evalRE cols gRows rest with
         | .ok restCells => .ok (aggCell :: restCells)
@@ -2912,6 +3041,122 @@ def isMaskedAggRow (cols : List ColSpec) (r : TableRow) : Bool :=
        | .groupKey | .raw => true) && go cs vs
     | _, _ => false
   go cols r.cells
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonChar : Parser Char := do
+  if (← peek!) != '\\' then
+    satisfy (fun c => c != '"' && c.toNat >= 0x20)
+  else
+    skip
+    if (← peek!) != 'u' then
+      Lean.Json.Parser.escapedChar
+    else
+      skip
+      let a ← Lean.Json.Parser.hexChar
+      let b ← Lean.Json.Parser.hexChar
+      let c ← Lean.Json.Parser.hexChar
+      let d ← Lean.Json.Parser.hexChar
+      let code := (a <<< 12) ||| (b <<< 8) ||| (c <<< 4) ||| d
+      if code < 0xD800 || code >= 0xE000 then
+        pure (Char.ofNat code.toNat)
+      else if code < 0xDC00 then
+        Lean.Json.Parser.finishSurrogatePair code
+      else
+        fail "unpaired surrogate"
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonString : Parser String := do
+  skipChar '"'
+  let text ← manyChars unnestJsonChar
+  skipChar '"'
+  pure text
+
+private def unnestJsonQuote (text : String) : String :=
+  (text.foldl (fun out c =>
+    match c with
+    | '\x08' => out ++ "\\b"
+    | '\x0c' => out ++ "\\f"
+    | '\t' => out ++ "\\t"
+    | c => Lean.Json.escape (String.singleton c) out) "\"").push '"'
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonNumber : Parser String := do
+  let sign ← (pchar '-' *> pure "-") <|> pure ""
+  let whole ← (pchar '0' *> pure "0") <|> many1Chars (satisfy Char.isDigit)
+  let fraction ← (do
+    skipChar '.'
+    return "." ++ (← many1Chars (satisfy Char.isDigit))) <|> pure ""
+  let exponent ← (do
+    let marker ← satisfy (fun c => c == 'e' || c == 'E')
+    let expSign ← (String.singleton <$> satisfy (fun c => c == '+' || c == '-')) <|> pure ""
+    return String.singleton marker ++ expSign ++ (← many1Chars (satisfy Char.isDigit))) <|> pure ""
+  pure (sign ++ whole ++ fraction ++ exponent)
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonElements (close : Char) (item : Parser α) : Parser (List α) := do
+  ws
+  if (← peek!) == close then
+    skip
+    pure []
+  else
+    let first ← item
+    let rest ← many (skipChar ',' *> ws *> item)
+    skipChar close
+    pure (first :: rest.toList)
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonValue (depth : Nat) : Parser (String × Option String) := do
+  let value ← match ← peek! with
+    | '"' => do
+      let text ← unnestJsonString
+      pure (unnestJsonQuote text, some text)
+    | 't' => skipString "true" *> pure ("true", none)
+    | 'f' => skipString "false" *> pure ("false", none)
+    | 'n' => skipString "null" *> pure ("null", none)
+    | '[' =>
+      match depth with
+      | 0 => fail "maximum JSON depth"
+      | n + 1 => do
+        skip
+        let items ← unnestJsonElements ']' (unnestJsonValue n)
+        pure ("[" ++ String.intercalate "," (items.map Prod.fst) ++ "]", none)
+    | '{' =>
+      match depth with
+      | 0 => fail "maximum JSON depth"
+      | n + 1 => do
+        skip
+        let items ← unnestJsonElements '}' (do
+          let name ← unnestJsonString
+          ws
+          skipChar ':'
+          ws
+          let (encoded, _) ← unnestJsonValue n
+          pure (unnestJsonQuote name ++ ":" ++ encoded))
+        pure ("{" ++ String.intercalate "," items ++ "}", none)
+    | _ => do
+      let number ← unnestJsonNumber
+      pure (number, none)
+  ws
+  pure value
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonParts (text : String) : List String :=
+  let parser := ws *> skipChar '[' *> unnestJsonElements ']' (unnestJsonValue 255) <* ws <* eof
+  match Parser.run parser text with
+  | .ok parts => parts.map (fun (raw, decoded) => decoded.getD raw)
+  | .error _ => []
+
+def unnestParts (separator : Option String) (value : Option Val) : List String :=
+  match value with
+  | some (.text text) | some (.optSome (.text text)) =>
+    match separator with
+    | some sep => text.splitOn sep
+    | none => unnestJsonParts text
+  | _ => []
+
+def unnestRow (separator : Option String) (idx : Nat) (r : TableRow) : List TableRow :=
+  (unnestParts separator r.cells[idx]?).map
+    (fun part => { cells := r.cells.set idx (.text part), groupMeta := none })
 
 mutual
 def evalRowExpr (fuel : Nat) (prog : Program) (env : Env) (cols : List ColSpec)
@@ -3477,7 +3722,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
               match kind with
               | .innerOne | .leftOne | .innerManyToOne | .leftManyToOne =>
                 checkUniqueJoinKeys rTV.cols rKeyNames keyTags rTV.rows
-              | .innerMany | .semi | .anti => none
+              | .innerMany | .leftMany | .semi | .anti => none
             let leftDupBug? : Option Bug :=
               match kind with
               | .innerOne | .leftOne =>
@@ -3488,7 +3733,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
             | none =>
               let sameKeyNames : List Ident := match on with | .sameKeys ks => ks | .pairs _ => []
               let rKeepIdxs := rTV.cols.zipIdx.filter (fun (rc, _) => !sameKeyNames.contains rc.name)
-              let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+              let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
               let nullRightCells : List Val := rKeepIdxs.map (fun _ => Val.optNone)
               match joinTableRows kind lTV.cols rTV.cols lKeyNames rKeyNames
                       rKeepIdxs isLeftOuter nullRightCells rTV.rows lTV.rows with
@@ -3693,6 +3938,16 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           | _, _ => .wrong
         | .ok _ _ => .wrong
         | other => other
+    | .unnest input col separator =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        match lookupColIdx? tv.cols col with
+        | some (idx, _) => .ok (.table {
+            cols := tv.cols.map (unnestColSpec col)
+            rows := tv.rows.flatMap (unnestRow separator idx) }) w1
+        | none => .wrong
+      | .ok _ _ => .wrong
+      | other => other
     | .pivotLonger input cols namesTo valuesTo valueTy valueTags =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
@@ -3833,7 +4088,7 @@ theorem suppressSmallCellsRows_subset {tv : TableVal} {byCols : List Ident} {min
 def buildEntryCapVal (prog : Program) (ty : Ty) : Option Val :=
   match ty with
   | .args => some .capArgs
-  | .clock => some .capClock
+  | .clock => some (.capClock none)
   | .console allows => some (.capConsole .real allows)
   | .readFiles => some (.capReadFiles .real)
   | .writeFiles root allows => some (.capWriteFiles .real root allows)

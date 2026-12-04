@@ -396,7 +396,7 @@ pub enum Val {
     Closure(Box<ClosureVal>),
     // First-class capability values
     CapArgs,
-    CapClock,
+    CapClock(Option<BigInt>),
     CapConsole {
         handle: CapHandle,
         allows: TagSet,
@@ -699,7 +699,7 @@ fn val_rank(v: &Val) -> u8 {
         Val::StatTest { .. } => 24,
         Val::Closure { .. }
         | Val::CapArgs
-        | Val::CapClock
+        | Val::CapClock(_)
         | Val::CapConsole { .. }
         | Val::CapReadFiles(_)
         | Val::CapWriteFiles { .. }
@@ -1447,7 +1447,7 @@ pub fn render_public_val(val: &Val) -> String {
                 | Val::StatTest { .. }
                 | Val::Closure { .. }
                 | Val::CapArgs
-                | Val::CapClock
+                | Val::CapClock(_)
                 | Val::CapConsole { .. }
                 | Val::CapReadFiles(_)
                 | Val::CapWriteFiles { .. }

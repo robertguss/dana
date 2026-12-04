@@ -29,6 +29,26 @@ pub fn format_module(module: &Module) -> String {
     f.out
 }
 
+pub(crate) fn dana_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || super::lexer::forbidden_source_char(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out.replace("#{", "\\#{")
+}
+
 struct Formatter<'a> {
     comments: &'a [Comment],
     blank_lines: &'a [u32],
@@ -146,8 +166,10 @@ impl<'a> Formatter<'a> {
             self.emit_comments_before(u.span.start, 0, false);
             self.out.push_str("use ");
             self.write_module_path(&u.path);
-            if let Some(items) = &u.items {
-                self.out.push_str(" {");
+            if let Some(alias) = &u.alias {
+                let _ = write!(self.out, " as {}", alias.name);
+            } else if let Some(items) = &u.items {
+                self.out.push_str(".{");
                 for (i, it) in items.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
@@ -206,6 +228,9 @@ impl<'a> Formatter<'a> {
             self.emit_comments_before(field.span.start, 1, false);
             self.indent(1);
             let _ = write!(self.out, "{}: {}", field.name.name, render_type(&field.ty));
+            if let Some(source_name) = &field.source_name {
+                let _ = write!(self.out, " from {}", dana_string_literal(source_name));
+            }
             if !field.tags.is_empty() {
                 self.out.push(' ');
                 self.out.push_str(&render_tags(&field.tags));
@@ -895,18 +920,31 @@ impl<'a> Formatter<'a> {
                 self.c_idx = sub.c_idx;
                 sub.out
             }
-            ExprKind::Lambda { params, body } => {
-                let plist: Vec<&str> = params
+            ExprKind::Lambda {
+                params,
+                ret_ty,
+                body,
+            } => {
+                let plist: Vec<String> = params
                     .iter()
                     .map(|p| match p {
-                        LambdaParam::Name(n) => n.name.as_str(),
-                        LambdaParam::Wildcard(_) => "_",
+                        LambdaParam::Name(n) => n.name.clone(),
+                        LambdaParam::Typed(p) => render_param(p),
+                        LambdaParam::Wildcard(_) => "_".to_string(),
                     })
                     .collect();
+                let mut header = format!("fn ({})", plist.join(", "));
+                if let Some(ret) = ret_ty {
+                    header.push_str(&render_annotation(&ret.ty, &ret.tags));
+                }
                 match body {
                     LambdaBody::Expr(ex) => {
                         let rendered = self.render_expr(ex, level);
-                        format!("fn ({}) {rendered} end", plist.join(", "))
+                        if ret_ty.is_some() {
+                            format!("{header} = {rendered} end")
+                        } else {
+                            format!("{header} {rendered} end")
+                        }
                     }
                     LambdaBody::Block(stmts) => {
                         let pad = " ".repeat(level * 2);
@@ -916,7 +954,7 @@ impl<'a> Formatter<'a> {
                             c_idx: self.c_idx,
                             out: String::new(),
                         };
-                        let _ = writeln!(sub.out, "fn ({})", plist.join(", "));
+                        let _ = writeln!(sub.out, "{header}");
                         sub.format_stmts(stmts, level + 1, expr.span.end);
                         let _ = write!(sub.out, "{pad}end");
                         self.c_idx = sub.c_idx;
@@ -1030,6 +1068,15 @@ fn render_param(p: &Param) -> String {
     s
 }
 
+fn render_annotation(ty: &TypeExpr, tags: &[SpannedName]) -> String {
+    let mut annotation = format!(": {}", render_type(ty));
+    if !tags.is_empty() {
+        annotation.push(' ');
+        annotation.push_str(&render_tags(tags));
+    }
+    annotation
+}
+
 fn render_type(ty: &TypeExpr) -> String {
     let mut s = match &ty.kind {
         TypeKind::Named { name, args } => {
@@ -1038,6 +1085,15 @@ fn render_type(ty: &TypeExpr) -> String {
             } else {
                 let parts: Vec<String> = args.iter().map(render_type_arg).collect();
                 format!("{}({})", name.name, parts.join(", "))
+            }
+        }
+        TypeKind::Function { params, ret } => {
+            let parts: Vec<String> = params.iter().map(render_type_arg).collect();
+            let rendered = format!("Fn({}) -> {}", parts.join(", "), render_type(ret));
+            if ty.optional {
+                format!("({rendered})")
+            } else {
+                rendered
             }
         }
         TypeKind::Tuple(elems) => {

@@ -4392,7 +4392,7 @@ fn gen_fuzz_program(rng: &mut SplitMix64, idx: usize) -> (Program, Option<usize>
             let mut aggs = Vec::new();
             let n_aggs = rng.gen_range(4) + 1;
             for a_i in 0..n_aggs {
-                let op = agg_ops[rng.gen_range(agg_ops.len())];
+                let op = agg_ops[rng.gen_range(agg_ops.len())].clone();
                 let arg = match op {
                     AggOp::Count => None,
                     _ => Some(RowExpr::Col(

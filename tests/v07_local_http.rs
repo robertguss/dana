@@ -638,6 +638,7 @@ end
 fn v07_offline_fakes_and_spec_only_enforcement() -> TestResult {
     let outside_spec = r#"
 module FakeOutsideSpec
+use LocalHttp
 fn main() : Int
   _ = LocalHttp.fake("127.0.0.1:8091", responses: {})
   0
@@ -647,6 +648,9 @@ end
 
     let src = r#"
 module FakeLocalNetSpecs
+use Console
+use LocalHttp
+use LocalSocket
 
 schema Prod
   sku: Text
@@ -897,6 +901,7 @@ fn v071_json_encode_and_typed_struct_row_map_http_bodies_vm_oracle_parity() -> T
     // 1. Static privacy propagation & invalid type rejections on `Json.encode` and HTTP bodies
     let bad_pii_encode = r#"
 module BadJsonEncodePii
+use Json
 struct SecretUser
   email: Text [pii]
   count: Int
@@ -947,15 +952,15 @@ end
     for (label, bad_ty_src) in [
         (
             "secret",
-            "module BadSec\nfn main(tok: Secret(\"t\"), c: Console) : Int\n  c.print(Json.encode(tok))\n  0\nend\n",
+            "module BadSec\nuse Json\nfn main(tok: Secret(\"t\"), c: Console) : Int\n  c.print(Json.encode(tok))\n  0\nend\n",
         ),
         (
             "enum",
-            "module BadEnum\nenum K\n  A\nend\nfn main(c: Console) : Int\n  c.print(Json.encode(A))\n  0\nend\n",
+            "module BadEnum\nuse Json\nenum K\n  A\nend\nfn main(c: Console) : Int\n  c.print(Json.encode(A))\n  0\nend\n",
         ),
         (
             "int_map",
-            "module BadIntMap\nfn main(c: Console) : Int\n  c.print(Json.encode({1: \"a\"}))\n  0\nend\n",
+            "module BadIntMap\nuse Json\nfn main(c: Console) : Int\n  c.print(Json.encode({1: \"a\"}))\n  0\nend\n",
         ),
     ] {
         let dt = check_src_with_policy(bad_ty_src, None)
@@ -971,6 +976,11 @@ end
     //    Option, List, Map, nested struct, table row, and special JSON escapes (" \ \n Unicode)
     let spec_src = r#"
 module JsonEncodeAndFakeSpecs
+use Json
+use Console
+use Https
+use LocalHttp
+use LocalSocket
 
 struct MetaTag
   source: Text
@@ -1252,6 +1262,7 @@ end
     // 2. VM == Oracle parity across `List(Text).join` + `JsonResponse.has?` (live fake & dry-run null)
     let parity_src = r#"
 module ListJoinAndJsonHasParity
+use LocalHttp
 
 struct Ping
   sku: Text

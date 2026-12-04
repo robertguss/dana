@@ -1,5 +1,6 @@
 ## Exports k-anonymous, deterministically shuffled Colab training Parquet features (policy min_group_size >= 10).
 module ExportColabParquet
+use Files
 
 schema ColabRawRow
   sid: Int [pii]

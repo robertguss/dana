@@ -150,6 +150,24 @@ enum ContainerFrame {
     },
 }
 
+pub(crate) fn for_each_unnest_part(
+    text: &str,
+    separator: Option<&str>,
+    mut emit: impl FnMut(&str),
+) {
+    if let Some(separator) = separator {
+        text.split(separator).for_each(emit);
+    } else if let Ok(JsonValue::Array(values)) = parse_json(text).as_ref() {
+        for value in values {
+            if let JsonValue::Str(text) = value {
+                emit(text);
+            } else {
+                emit(&to_json_compact(value));
+            }
+        }
+    }
+}
+
 /// Strictly parse an RFC 8259 JSON document iteratively in O(1) call stack.
 ///
 /// # Errors
@@ -765,12 +783,25 @@ pub fn json_value_to_dana(val: Option<&JsonValue>, ty: &ScalarTy) -> Result<Val,
 pub fn read_jsonl_stream_with_schema<R, F>(
     reader: R,
     schema: &TableTy,
+    check_constraint: F,
+) -> Result<(TableVal, TableVal), String>
+where
+    R: Read,
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_jsonl_with_input_schema(reader, schema.into(), check_constraint)
+}
+
+pub(crate) fn read_jsonl_with_input_schema<R, F>(
+    reader: R,
+    input: super::InputSchema<'_>,
     mut check_constraint: F,
 ) -> Result<(TableVal, TableVal), String>
 where
     R: Read,
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let mut batch_reader = JsonlBatchReader::new(BufReader::new(reader));
     let bad_tt = quarantine_bad_row_table_ty(schema);
     let mut good_rows = Vec::new();
@@ -817,7 +848,7 @@ where
             let mut cells = Vec::with_capacity(schema.cols.len());
             let mut bad_hit: Option<(&str, &str, String)> = None;
             for (ci, col) in schema.cols.iter().enumerate() {
-                let raw_jval = parsed.get(&col.name);
+                let raw_jval = parsed.get(input.source_name(ci));
                 match json_value_to_dana(raw_jval, &col.ty) {
                     Ok(val) => {
                         let ok = match &val {
