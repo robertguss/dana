@@ -8,7 +8,7 @@ use dana::formats::twin::{
     ColMarginal, FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts,
     extract_multi_table_profile, synthesize_twin,
 };
-use dana::oracle::value::{Val, render_public_val, unwrap_numeric_float};
+use dana::oracle::value::{render_public_val, unwrap_numeric_float};
 
 type TestResult = Result<(), String>;
 
@@ -87,8 +87,9 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         ],
         &TwinExtractOpts {
             min_group_size: 5,
-            epsilon: Some(2.0),
-            seed: 77,
+            // Keep this fidelity fixture's perturbations small; wave4 exercises
+            // much stronger noise independently of synthesis fidelity.
+            epsilon: Some(20.0),
             explicit_fks: vec![FkSpec {
                 child_table: "orders".to_string(),
                 child_col: "customer_id".to_string(),
@@ -96,7 +97,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
                 parent_col: "id".to_string(),
             }],
         },
-    );
+    )?;
 
     // Rare category `ultra_rare_vip` (count 2 < min_group_size 5) must NOT appear in profile
     let tier_col = profile.tables[0]
@@ -129,7 +130,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         res.manifest_json
             .contains("\"zero_real_sensitive_records\":true")
     );
-    assert!(res.manifest_json.contains("\"epsilon\":2"));
+    assert!(res.manifest_json.contains("\"epsilon\":20"));
     assert_eq!(
         res.tables,
         [("customers".to_string(), 200), ("orders".to_string(), 200)]
@@ -184,27 +185,30 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         "Gaussian copula should preserve strong income<->spend correlation, got r={r_corr:.3}"
     );
 
-    // Check FK referential integrity: every orders.customer_id exists in customers.id
+    // The source has zero fanout variance. With equal generated table sizes,
+    // every customer should have exactly one order, with no sampling variance.
     let pk_idx = syn_cust.cols.iter().position(|c| c.name == "id").unwrap();
     let fk_idx = syn_ord
         .cols
         .iter()
         .position(|c| c.name == "customer_id")
         .unwrap();
-    let parent_ids: HashSet<String> = syn_cust
+    let mut parent_ids: HashSet<String> = syn_cust
         .rows
         .iter()
         .map(|r| render_public_val(&r.cells[pk_idx]))
         .collect();
     for r in &syn_ord.rows {
-        if !matches!(r.cells[fk_idx], Val::OptNone) {
-            let cid = render_public_val(&r.cells[fk_idx]);
-            assert!(
-                parent_ids.contains(&cid),
-                "broken FK order.customer_id={cid} not in customers.id"
-            );
-        }
+        let cid = render_public_val(&r.cells[fk_idx]);
+        assert!(
+            parent_ids.remove(&cid),
+            "unknown or repeated order.customer_id={cid}"
+        );
     }
+    assert!(
+        parent_ids.is_empty(),
+        "some generated customers have no orders"
+    );
 
     // Also verify Parquet bundle output
     let pq_dir = dir.join("twin_parquet");
@@ -268,8 +272,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         res.manifest_json
     );
 
-    // Extracting again with `epsilon: Some(2.0)` and the same `seed: 77` uses CSPRNG noise,
-    // producing non-identical noisy profiles rather than deterministic re-playable noise.
+    // Extraction draws fresh CSPRNG noise, independent of the synthesis seed.
     let profile_again = extract_multi_table_profile(
         &[
             ("customers".to_string(), c_loaded.table),
@@ -277,8 +280,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
         ],
         &TwinExtractOpts {
             min_group_size: 5,
-            epsilon: Some(2.0),
-            seed: 77,
+            epsilon: Some(20.0),
             explicit_fks: vec![FkSpec {
                 child_table: "orders".to_string(),
                 child_col: "customer_id".to_string(),
@@ -286,11 +288,11 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
                 parent_col: "id".to_string(),
             }],
         },
-    );
+    )?;
     assert_ne!(
         format!("{profile:?}"),
         format!("{profile_again:?}"),
-        "expected CSPRNG DP noise to vary independently of extraction seed"
+        "expected fresh noise on each extraction"
     );
 
     // Re-running synthesis on the same extracted profile with the same synthesis seed is deterministic.

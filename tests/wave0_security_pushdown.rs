@@ -1509,6 +1509,7 @@ fn wave04_pg_copy_text_row_escaping() -> TestResult {
         Val::Text("\\N".to_string()),
         Val::Decimal(BigInt::from(12_345)),
         Val::Timestamp(BigInt::ZERO),
+        Val::OptSome(Box::new(Val::Bytes(vec![0xDE, 0xAD, 0x00, 0xFF]))),
     ];
     let encoded = dana::db::postgres::encode_pg_copy_text_row(&row)?;
     let text = String::from_utf8(encoded)?;
@@ -1518,6 +1519,7 @@ fn wave04_pg_copy_text_row_escaping() -> TestResult {
     assert_eq!(fields[2], "\\\\N");
     assert!(fields[3].contains("12345") || fields[3].contains("0.000000000000012345"));
     assert!(fields[4].starts_with("1970-01-01T00:00:00"));
+    assert_eq!(fields[5], "\\\\xdead00ff");
     Ok(())
 }
 

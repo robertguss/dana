@@ -1184,6 +1184,51 @@ end
 }
 
 #[test]
+fn e2e_schema_sync_supports_fts5_and_rtree_tables() -> TestResult {
+    let tmp = TempDir::new("sqlite_virtual_tables")?;
+    let uri = sqlite_uri(&tmp.path().join("app.db"));
+    let mut conn = open_connection(&uri)?;
+    conn.execute("CREATE TABLE plain (id INTEGER PRIMARY KEY)", &[])?;
+    conn.execute("CREATE VIRTUAL TABLE docs USING fts5(body)", &[])?;
+    conn.execute(
+        "CREATE VIRTUAL TABLE bounds USING rtree(id, min_x, max_x)",
+        &[],
+    )?;
+    drop(conn);
+
+    let (code, _, err) = run_dana_cmd(
+        &["schema-sync", "--db", &format!("App={uri}")],
+        Some(tmp.path()),
+    )?;
+    assert_eq!(code, 0, "{err}");
+    let lock = parse_schema_lock(&fs::read_to_string(tmp.path().join("schema.lock"))?)?;
+    let tables = &lock.dbs[0].tables;
+    for name in ["plain", "docs", "bounds"] {
+        assert!(tables.iter().any(|table| table.name == name), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn e2e_sqlite_memory_uris_do_not_create_database_files() -> TestResult {
+    for uri in [
+        "sqlite:file:transient?mode=memory",
+        "sqlite:file:transient%3Fmode%3Dmemory",
+    ] {
+        let tmp = TempDir::new("sqlite_memory_uri")?;
+        let (code, _, err) = run_dana_cmd(
+            &["schema-sync", "--db", &format!("App={uri}")],
+            Some(tmp.path()),
+        )?;
+        assert_eq!(code, 0, "{err}");
+        let files: Vec<_> = fs::read_dir(tmp.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(files.len(), 1, "unexpected files for {uri}: {files:?}");
+        assert_eq!(files[0].file_name(), "schema.lock");
+    }
+    Ok(())
+}
+
+#[test]
 fn e2e_schema_sync_schemas_cli_validation_and_multi_schema_explain() -> TestResult {
     let tmp = TempDir::new("v05_schemas_cli")?;
     let db_path = tmp.path().join("app.db");

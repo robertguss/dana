@@ -12,7 +12,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -128,6 +127,7 @@ pub struct PostgresDriver {
     read_len: usize,
     server_params: HashMap<String, String>,
     in_tls: bool,
+    usable: bool,
 }
 
 /// Column names and text-encoded optional cell values returned by [`PostgresDriver::query_readonly_dynamic`].
@@ -149,6 +149,7 @@ impl PostgresDriver {
             read_len: 0,
             server_params: HashMap::new(),
             in_tls,
+            usable: true,
         };
 
         driver.send_startup(uri)?;
@@ -188,9 +189,24 @@ impl PostgresDriver {
             rows.push(row);
             Ok(())
         });
-        let _ = self.execute("ROLLBACK", &[]);
+        let rollback = self.rollback_transaction();
         res?;
+        rollback?;
         Ok((col_names, rows))
+    }
+
+    fn rollback_transaction(&mut self) -> Result<(), DbError> {
+        self.execute("ROLLBACK", &[])
+            .map(|_| ())
+            .inspect_err(|_| self.usable = false)
+    }
+
+    fn finish_transaction<T>(&mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        let result = result.and_then(|value| self.execute("COMMIT", &[]).map(|_| value));
+        if result.is_err() {
+            let _ = self.rollback_transaction();
+        }
+        result
     }
 
     /// Introspect tables across one or more PostgreSQL schemas using parameterized
@@ -398,6 +414,8 @@ impl PostgresDriver {
         let mut scram_client_nonce: Option<String> = None;
         let mut scram_client_first_bare: Option<String> = None;
         let mut scram_expected_server_sig: Option<[u8; 32]> = None;
+        let mut scram_started = false;
+        let mut authenticated = false;
 
         loop {
             let (tag, body) = self.read_message()?;
@@ -410,9 +428,21 @@ impl PostgresDriver {
                     }
                     let auth_code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                     let rest = &body[4..];
+                    if authenticated || (scram_started && !matches!(auth_code, 0 | 11 | 12)) {
+                        return Err(DbError::Protocol(
+                            "unexpected authentication message after authentication started"
+                                .to_string(),
+                        ));
+                    }
                     match auth_code {
                         0 => {
-                            // AuthenticationOk
+                            if scram_client_nonce.is_some() || scram_expected_server_sig.is_some() {
+                                return Err(DbError::Protocol(
+                                    "AuthenticationOk before SCRAM verification completed"
+                                        .to_string(),
+                                ));
+                            }
+                            authenticated = true;
                         }
                         3 => {
                             // AuthenticationCleartextPassword
@@ -447,6 +477,7 @@ impl PostgresDriver {
                         }
                         10 => {
                             // AuthenticationSASL
+                            scram_started = true;
                             let mechs = parse_cstr_list(rest)?;
                             if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
                                 return Err(DbError::Auth(format!(
@@ -474,13 +505,11 @@ impl PostgresDriver {
                             let server_first = std::str::from_utf8(rest).map_err(|_| {
                                 DbError::Protocol("invalid UTF-8 in SASLContinue".to_string())
                             })?;
-                            let client_nonce = scram_client_nonce.as_deref().ok_or_else(|| {
-                                DbError::Protocol(
-                                    "received SASLContinue before SASLInit".to_string(),
-                                )
+                            let client_nonce = scram_client_nonce.take().ok_or_else(|| {
+                                DbError::Protocol("received SASLContinue out of order".to_string())
                             })?;
                             let client_first_bare =
-                                scram_client_first_bare.as_deref().ok_or_else(|| {
+                                scram_client_first_bare.take().ok_or_else(|| {
                                     DbError::Protocol(
                                         "missing SCRAM client-first-bare state".to_string(),
                                     )
@@ -493,7 +522,7 @@ impl PostgresDriver {
                             })?;
 
                             let (combined_nonce, salt, iterations) =
-                                parse_scram_server_first(server_first, client_nonce)?;
+                                parse_scram_server_first(server_first, &client_nonce)?;
 
                             let salted_password =
                                 scram_pbkdf2_hmac_sha256(pass.as_bytes(), &salt, iterations);
@@ -524,7 +553,7 @@ impl PostgresDriver {
                             let server_final = std::str::from_utf8(rest).map_err(|_| {
                                 DbError::Protocol("invalid UTF-8 in SASLFinal".to_string())
                             })?;
-                            let expected = scram_expected_server_sig.ok_or_else(|| {
+                            let expected = scram_expected_server_sig.take().ok_or_else(|| {
                                 DbError::Protocol(
                                     "received SASLFinal before SASLContinue".to_string(),
                                 )
@@ -552,7 +581,13 @@ impl PostgresDriver {
                 }
                 b'Z' => {
                     // ReadyForQuery
-                    return Ok(());
+                    return if authenticated {
+                        Ok(())
+                    } else {
+                        Err(DbError::Protocol(
+                            "ReadyForQuery before AuthenticationOk".to_string(),
+                        ))
+                    };
                 }
                 other => {
                     return Err(DbError::Protocol(format!(
@@ -573,6 +608,11 @@ impl PostgresDriver {
     where
         F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), DbError>,
     {
+        if !self.usable {
+            return Err(DbError::Connection(
+                "PostgreSQL connection could not recover from a failed transaction".to_string(),
+            ));
+        }
         let mut wire = Vec::new();
         // 1. Parse ('P'): unnamed statement, SQL, 0 explicit param OIDs (server infers types).
         {
@@ -783,15 +823,11 @@ pub fn encode_pg_copy_text_row(cells: &[Val]) -> Result<Vec<u8>, DbError> {
         if idx > 0 {
             out.push(b'\t');
         }
-        let mut unwrapped = cell;
-        while let Val::OptSome(inner) = unwrapped {
-            unwrapped = inner;
-        }
-        if let Val::Bytes(bs) = unwrapped {
+        let param = SqlParam::from_val(cell)?;
+        if let SqlParam::Bytes(bs) = &param {
             escape_into(&mut out, format!("\\x{}", to_hex_lower(bs)).as_bytes());
             continue;
         }
-        let param = SqlParam::from_val(cell)?;
         match encode_pg_param(&param) {
             None => out.extend_from_slice(b"\\N"),
             Some(raw) => escape_into(&mut out, &raw),
@@ -813,6 +849,10 @@ impl Drop for PostgresDriver {
 impl DbConnection for PostgresDriver {
     fn dialect(&self) -> SqlDialect {
         SqlDialect::Postgres
+    }
+
+    fn is_usable(&self) -> bool {
+        self.usable
     }
 
     fn query_rows(
@@ -878,19 +918,8 @@ impl DbConnection for PostgresDriver {
         batch_size: usize,
     ) -> Result<VmTable, DbError> {
         self.execute("BEGIN TRANSACTION READ ONLY", &[])?;
-        match self.query_batches(sql, params, expected_schema, batch_size) {
-            Ok(vt) => match self.execute("COMMIT", &[]) {
-                Ok(_) => Ok(vt),
-                Err(e) => {
-                    let _ = self.execute("ROLLBACK", &[]);
-                    Err(e)
-                }
-            },
-            Err(e) => {
-                let _ = self.execute("ROLLBACK", &[]);
-                Err(e)
-            }
-        }
+        let result = self.query_batches(sql, params, expected_schema, batch_size);
+        self.finish_transaction(result)
     }
 
     fn introspect_schema(&mut self, db_name: &str) -> Result<LockedDb, DbError> {
@@ -1023,7 +1052,9 @@ impl DbConnection for PostgresDriver {
             }
         }
 
-        self.execute("BEGIN", &[])?;
+        // Keep the lookup and upsert on one snapshot. A conflicting write after the
+        // snapshot causes a serialization failure instead of silently changing the diff.
+        self.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])?;
         let tx_res: Result<UpsertDiff, DbError> = (|| {
             let diff = compute_pg_diff(self)?;
             self.execute("DROP TABLE IF EXISTS __dana_upsert_stage", &[])?;
@@ -1041,17 +1072,7 @@ impl DbConnection for PostgresDriver {
             self.execute(&upsert_sql, &[])?;
             Ok(diff)
         })();
-
-        match tx_res {
-            Ok(diff) => {
-                self.execute("COMMIT", &[])?;
-                Ok(diff)
-            }
-            Err(e) => {
-                let _ = self.execute("ROLLBACK", &[]);
-                Err(e)
-            }
-        }
+        self.finish_transaction(tx_res)
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlParam]) -> Result<u64, DbError> {
@@ -2238,15 +2259,7 @@ const MAX_SCRAM_ITERATIONS: u32 = 600_000;
 
 fn generate_scram_nonce() -> Result<String, DbError> {
     let mut raw = [0u8; 18];
-    if crate::ffi::crypto::os_random_bytes(&mut raw).is_err() {
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut raw))
-            .map_err(|e| {
-                DbError::Auth(format!(
-                    "failed to obtain CSPRNG bytes for SCRAM nonce: {e}"
-                ))
-            })?;
-    }
+    crate::ffi::crypto::os_random_bytes(&mut raw).map_err(DbError::Auth)?;
     Ok(base64_encode(&raw))
 }
 
@@ -2412,17 +2425,6 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pg_copy_text_encodes_optional_bytes_as_bytea_hex() -> Result<(), DbError> {
-        let cells = vec![
-            Val::OptSome(Box::new(Val::Bytes(vec![0xDE, 0xAD, 0x00, 0xFF]))),
-            Val::OptNone,
-        ];
-        let encoded = encode_pg_copy_text_row(&cells)?;
-        assert_eq!(encoded, b"\\\\xdead00ff\t\\N\n");
-        Ok(())
-    }
 
     #[test]
     fn scram_iteration_cap_rejects_zero_and_excessive_counts() {

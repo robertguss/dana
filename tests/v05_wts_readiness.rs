@@ -955,7 +955,11 @@ fn exec_pg_query(
         }
     }
 
-    let sqlite_sql = rewrite_pg_sql_to_sqlite(trimmed);
+    let sqlite_sql = if trimmed == "BEGIN ISOLATION LEVEL REPEATABLE READ" {
+        "BEGIN".to_string()
+    } else {
+        rewrite_pg_sql_to_sqlite(trimmed)
+    };
     let mut stmt = sqlite.prepare(&sqlite_sql).map_err(|e| e.to_string())?;
     for (idx, (_, val)) in params.iter().enumerate() {
         let bi = (idx + 1) as i32;

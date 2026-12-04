@@ -35,7 +35,7 @@ use crate::core::bigint::BigInt;
 use crate::core::check::{base_of_scalar, build_joined_cols, merge_union_cols, resolve_join_pairs};
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, ColSpec, DeriveItem, Expr, Float64, HostOp, Ident, JoinKind, JoinOn,
-    Literal, Plan, PrimOp, Program, RowExpr, ScalarTy, SortDir, Suffixes, TableTy, TagSet, Ty,
+    LTy, Literal, Plan, PrimOp, Program, RowExpr, ScalarTy, SortDir, Suffixes, TableTy, TagSet, Ty,
 };
 use crate::db::schema_lock::SchemaLockFile;
 use crate::db::{
@@ -369,12 +369,19 @@ pub fn collect_exec_plan_pushdowns(
     lock: Option<&SchemaLockFile>,
 ) -> CollectedPlanPushdowns<ExecPlan> {
     let ctx = ExecSplitCtx::new(prog, None, dialect, lock);
+    collect_exec_plan_with_ctx(plan, &ctx)
+}
+
+fn collect_exec_plan_with_ctx(
+    plan: &ExecPlan,
+    ctx: &ExecSplitCtx<'_>,
+) -> CollectedPlanPushdowns<ExecPlan> {
     let mut branches = Vec::new();
     let mut reasons = Vec::new();
     let mut next_id = 0usize;
     let local_plan = collect_exec_rec(
         plan,
-        &ctx,
+        ctx,
         false,
         SuppressPushCtx::None,
         false,
@@ -386,6 +393,117 @@ pub fn collect_exec_plan_pushdowns(
         branches,
         local_plan,
         boundary_reasons: reasons,
+    }
+}
+
+/// Placement of the nodes of one complete checked pipeline, in preorder.
+pub(crate) enum PipelinePlacement {
+    Local,
+    Unknown(&'static str),
+    Split {
+        dialect: SqlDialect,
+        local_nodes: Vec<bool>,
+        reason: Option<String>,
+    },
+}
+
+/// Follow the primary input even for multi-input stages.
+pub(crate) fn exec_pipeline_child(plan: &ExecPlan) -> Option<&ExecPlan> {
+    match plan {
+        ExecPlan::Join { left, .. } | ExecPlan::Union { left, .. } => Some(left),
+        other => exec_unary_child(other),
+    }
+}
+
+fn exec_pipeline_right(plan: &ExecPlan) -> Option<&ExecPlan> {
+    match plan {
+        ExecPlan::Join { right, .. } | ExecPlan::Union { right, .. } => Some(right),
+        _ => None,
+    }
+}
+
+/// Bound editor analysis of the recursive splitter without changing any runtime limits.
+pub(crate) fn exec_pipeline_nodes(plan: &ExecPlan) -> Option<Vec<&ExecPlan>> {
+    const MAX_TOOLING_PLAN_NODES: usize = 256;
+    let mut stack = vec![plan];
+    let mut nodes = Vec::new();
+    while let Some(node) = stack.pop() {
+        if nodes.len() == MAX_TOOLING_PLAN_NODES {
+            return None;
+        }
+        nodes.push(node);
+        stack.extend(exec_pipeline_right(node));
+        stack.extend(exec_pipeline_child(node));
+    }
+    Some(nodes)
+}
+
+pub(crate) fn inspect_exec_pipeline(
+    plan: &ExecPlan,
+    prog: &ExecProgram,
+    scope: &HashMap<Ident, LTy>,
+    lock: Option<&SchemaLockFile>,
+) -> PipelinePlacement {
+    let Some(nodes) = exec_pipeline_nodes(plan) else {
+        return PipelinePlacement::Unknown("plan too large for editor analysis");
+    };
+    // Do not use the runtime splitter's whole-program variable-name lookup here.
+    // Only the bindings visible where these expressions were checked are relevant.
+    let mut ctx = ExecSplitCtx {
+        prog,
+        target_db: None,
+        dialect: SqlDialect::Sqlite,
+        lock,
+        db_vars: HashMap::new(),
+        outer_var_tys: HashMap::new(),
+    };
+    for (name, lty) in scope {
+        if let Ty::ReadDB(db) = &lty.ty {
+            ctx.db_vars.insert(name.clone(), db.clone());
+        } else if let Some(sty) = lty.ty.to_scalar_ty() {
+            ctx.outer_var_tys
+                .insert(name.clone(), (sty, lty.effective_tags()));
+        }
+    }
+    let mut dialect = None;
+    for node in nodes {
+        let ExecPlan::SourceDB { cap, .. } = node else {
+            continue;
+        };
+        let Some(db) = ctx.resolve_source_db(cap) else {
+            return PipelinePlacement::Unknown("database binding unavailable");
+        };
+        let Some(found) = lock.and_then(|lock| lock.find_db(&db)).map(|db| db.dialect) else {
+            return PipelinePlacement::Unknown("database dialect unavailable");
+        };
+        if dialect.is_some_and(|previous| previous != found) {
+            return PipelinePlacement::Unknown("mixed database dialects");
+        }
+        dialect = Some(found);
+    }
+    let Some(dialect) = dialect else {
+        return PipelinePlacement::Local;
+    };
+    ctx.dialect = dialect;
+    let partition = collect_exec_plan_with_ctx(plan, &ctx);
+    // The splitter preserves each surviving operator and replaces SQL subtrees with
+    // placeholder sources. Walk the original tree in lockstep with these residual operators.
+    let mut local_nodes = Vec::new();
+    let mut stack = vec![(plan, Some(&partition.local_plan))];
+    while let Some((original, local)) = stack.pop() {
+        let local = local.filter(|node| exec_pipeline_child(node).is_some());
+        local_nodes.push(local.is_some());
+        if let Some(right) = exec_pipeline_right(original) {
+            stack.push((right, local.and_then(exec_pipeline_right)));
+        }
+        if let Some(left) = exec_pipeline_child(original) {
+            stack.push((left, local.and_then(exec_pipeline_child)));
+        }
+    }
+    PipelinePlacement::Split {
+        dialect,
+        local_nodes,
+        reason: partition.boundary_reasons.into_iter().next(),
     }
 }
 

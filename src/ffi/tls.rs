@@ -16,13 +16,13 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::ptr;
-use std::sync::OnceLock;
 
 const SSL_VERIFY_NONE: c_int = 0x00;
 const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_FILETYPE_PEM: c_int = 1;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const SSL_CTRL_GET_MIN_PROTO_VERSION: c_int = 130;
 const TLSEXT_NAMETYPE_HOST_NAME: c_long = 0;
 const TLS1_2_VERSION: c_long = 0x0303;
 const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: c_uint = 0x04;
@@ -59,7 +59,6 @@ unsafe extern "C" {
 
     fn SSL_CTX_new(method: *const SslMethod) -> *mut SslCtx;
     fn SSL_CTX_free(ctx: *mut SslCtx);
-    fn SSL_CTX_up_ref(ctx: *mut SslCtx) -> c_int;
     fn SSL_CTX_ctrl(ctx: *mut SslCtx, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut SslCtx) -> c_int;
     fn SSL_CTX_set_verify(ctx: *mut SslCtx, mode: c_int, callback: *const c_void);
@@ -210,11 +209,17 @@ impl fmt::Debug for TlsStream {
     }
 }
 
-/// Configure the minimum protocol version on an OpenSSL `SSL_CTX*` to TLS 1.2.
+/// Raise the minimum protocol version on an OpenSSL `SSL_CTX*` to at least TLS 1.2.
 ///
 /// # Safety
 /// Caller must guarantee `ctx` is a valid non-null `SSL_CTX*` that is not shared mutably.
 unsafe fn set_min_tls12(ctx: *mut SslCtx) -> Result<(), String> {
+    // SAFETY: The caller supplies a valid context; GET takes zero/null for the unused arguments.
+    if unsafe { SSL_CTX_ctrl(ctx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, ptr::null_mut()) }
+        >= TLS1_2_VERSION
+    {
+        return Ok(());
+    }
     // SAFETY: Caller verified `ctx` is live and unshared; `SSL_CTX_ctrl` with
     // `SSL_CTRL_SET_MIN_PROTO_VERSION` expects version `TLS1_2_VERSION` and null `parg`.
     let rc = unsafe {
@@ -235,74 +240,6 @@ unsafe fn set_min_tls12(ctx: *mut SslCtx) -> Result<(), String> {
     }
 }
 
-struct SharedClientCtx(*mut SslCtx);
-
-// SAFETY: Once stored in `DEFAULT_VERIFIED_CLIENT_CTX`, the underlying `SSL_CTX*` has read-only
-// verification/CA settings and OpenSSL manages its reference count atomically via `SSL_CTX_up_ref`
-// / `SSL_new` / `SSL_CTX_free`.
-unsafe impl Send for SharedClientCtx {}
-// SAFETY: Shared references to `SharedClientCtx` are used solely to call `SSL_CTX_up_ref` and
-// `SSL_new`, which are read-only with respect to context configuration in OpenSSL 3.
-unsafe impl Sync for SharedClientCtx {}
-
-static DEFAULT_VERIFIED_CLIENT_CTX: OnceLock<SharedClientCtx> = OnceLock::new();
-
-fn acquire_default_verified_client_ctx() -> io::Result<*mut SslCtx> {
-    let shared = if let Some(existing) = DEFAULT_VERIFIED_CLIENT_CTX.get() {
-        existing
-    } else {
-        // SAFETY: `TLS_client_method` returns a static `SSL_METHOD*` descriptor.
-        let method = unsafe { TLS_client_method() };
-        // SAFETY: `method` is a valid client method returned by `TLS_client_method`.
-        let ctx = unsafe { SSL_CTX_new(method) };
-        if ctx.is_null() {
-            return Err(io::Error::other(format!(
-                "SSL_CTX_new failed: {}",
-                drain_openssl_errors()
-            )));
-        }
-        // SAFETY: `ctx` was just allocated and is exclusively owned by this thread.
-        if let Err(err) = unsafe { set_min_tls12(ctx) } {
-            // SAFETY: free `ctx` on initialization failure.
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(io::Error::other(err));
-        }
-        // SAFETY: `ctx` is live and unshared; configures system default CA trust paths.
-        if unsafe { SSL_CTX_set_default_verify_paths(ctx) } != 1 {
-            let msg = format!(
-                "SSL_CTX_set_default_verify_paths failed: {}",
-                drain_openssl_errors()
-            );
-            // SAFETY: free `ctx` on initialization failure.
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(io::Error::other(msg));
-        }
-        // SAFETY: `ctx` is live and unshared; NULL callback uses OpenSSL's built-in X.509 verifier.
-        unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ptr::null()) };
-
-        if DEFAULT_VERIFIED_CLIENT_CTX
-            .set(SharedClientCtx(ctx))
-            .is_err()
-        {
-            // SAFETY: Another thread initialized the static first; this duplicate is exclusively owned.
-            unsafe { SSL_CTX_free(ctx) };
-        }
-        DEFAULT_VERIFIED_CLIENT_CTX
-            .get()
-            .ok_or_else(|| io::Error::other("default TLS client context uninitialized"))?
-    };
-
-    // SAFETY: `shared.0` stays live for process lifetime; `SSL_CTX_up_ref` increments refcount so
-    // the returned reference can be balanced by `SSL_CTX_free` in `TlsStream::drop`.
-    if unsafe { SSL_CTX_up_ref(shared.0) } != 1 {
-        return Err(io::Error::other(format!(
-            "SSL_CTX_up_ref failed: {}",
-            drain_openssl_errors()
-        )));
-    }
-    Ok(shared.0)
-}
-
 impl TlsStream {
     /// Upgrade an established [`TcpStream`] to a client TLS session with SNI and certificate checks.
     ///
@@ -315,56 +252,50 @@ impl TlsStream {
         config: &TlsClientConfig,
     ) -> io::Result<Self> {
         clear_openssl_errors();
-        let use_cached_default = config.verify_peer && config.ca_cert_path.is_none();
-        let ctx = if use_cached_default {
-            acquire_default_verified_client_ctx()?
-        } else {
-            // SAFETY: `TLS_client_method` returns a static `SSL_METHOD*` descriptor.
-            let method = unsafe { TLS_client_method() };
-            // SAFETY: `method` is a valid client method returned by `TLS_client_method`.
-            let fresh_ctx = unsafe { SSL_CTX_new(method) };
-            if fresh_ctx.is_null() {
-                return Err(io::Error::other(format!(
-                    "SSL_CTX_new failed: {}",
-                    drain_openssl_errors()
-                )));
-            }
-            // SAFETY: `fresh_ctx` was just allocated and is exclusively owned by this call.
-            if let Err(err) = unsafe { set_min_tls12(fresh_ctx) } {
-                // SAFETY: free `fresh_ctx` before returning initialization failure.
-                unsafe { SSL_CTX_free(fresh_ctx) };
-                return Err(io::Error::other(err));
-            }
-            fresh_ctx
-        };
+        // SAFETY: `TLS_client_method` returns a valid static descriptor.
+        let ctx = unsafe { SSL_CTX_new(TLS_client_method()) };
+        if ctx.is_null() {
+            return Err(io::Error::other(format!(
+                "SSL_CTX_new failed: {}",
+                drain_openssl_errors()
+            )));
+        }
 
         let setup_res: io::Result<*mut Ssl> = (|| {
-            if !use_cached_default {
-                if config.verify_peer {
-                    if let Some(ca_path) = &config.ca_cert_path {
-                        let c_ca = CString::new(ca_path.as_str()).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "ca_cert_path contains interior NUL byte",
-                            )
-                        })?;
-                        // SAFETY: `ctx` is live and `c_ca` is a valid NUL-terminated path string.
-                        let ok = unsafe {
-                            SSL_CTX_load_verify_locations(ctx, c_ca.as_ptr(), ptr::null())
-                        };
-                        if ok != 1 {
-                            return Err(io::Error::other(format!(
-                                "SSL_CTX_load_verify_locations(`{ca_path}`) failed: {}",
-                                drain_openssl_errors()
-                            )));
-                        }
+            // SAFETY: The context is live and owned exclusively until `SSL_new`.
+            unsafe { set_min_tls12(ctx) }.map_err(io::Error::other)?;
+            if config.verify_peer {
+                if let Some(ca_path) = &config.ca_cert_path {
+                    let c_ca = CString::new(ca_path.as_str()).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "ca_cert_path contains interior NUL byte",
+                        )
+                    })?;
+                    // SAFETY: `ctx` is live and `c_ca` is a valid NUL-terminated path string.
+                    let ok =
+                        unsafe { SSL_CTX_load_verify_locations(ctx, c_ca.as_ptr(), ptr::null()) };
+                    if ok != 1 {
+                        return Err(io::Error::other(format!(
+                            "SSL_CTX_load_verify_locations(`{ca_path}`) failed: {}",
+                            drain_openssl_errors()
+                        )));
                     }
-                    // SAFETY: `ctx` is live; NULL callback uses OpenSSL's built-in X.509 verifier.
-                    unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ptr::null()) };
                 } else {
-                    // SAFETY: `ctx` is live; disables peer certificate verification when explicitly requested.
-                    unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, ptr::null()) };
+                    // SAFETY: `ctx` is live. Load current trust roots rather than retaining
+                    // roots removed by the operator since an earlier connection.
+                    if unsafe { SSL_CTX_set_default_verify_paths(ctx) } != 1 {
+                        return Err(io::Error::other(format!(
+                            "SSL_CTX_set_default_verify_paths failed: {}",
+                            drain_openssl_errors()
+                        )));
+                    }
                 }
+                // SAFETY: `ctx` is live; NULL callback uses OpenSSL's built-in verifier.
+                unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ptr::null()) };
+            } else {
+                // SAFETY: `ctx` is live; disables verification only when explicitly requested.
+                unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, ptr::null()) };
             }
 
             // SAFETY: `ctx` is a valid initialized `SSL_CTX*`.

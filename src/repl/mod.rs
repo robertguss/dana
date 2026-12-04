@@ -2120,6 +2120,7 @@ fn format_ty_human(ty: &Ty) -> String {
             format!("LocalSocketAllow({})", target.display_label())
         }
         Ty::Secret(name) => format!("Secret(\"{name}\")"),
+        Ty::FakeSecret => "Secret.fake".to_string(),
         Ty::Declassify(allows) => fmt_cap_allows("Declassify", allows),
     }
 }

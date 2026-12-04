@@ -41,6 +41,7 @@ fn sample_payload(path: &str) -> AttestationPayload {
         min_group_size: Some(5),
         suppressed_rows: 2,
         inputs: vec![("input.csv".to_string(), "deadbeef".to_string())],
+        provenance_complete: None,
         created_at_unix: unix_timestamp_now(),
     }
 }
@@ -125,13 +126,19 @@ fn parquet_html_and_sidecar_attestation_roundtrip_and_tamper_detection() -> Test
     report.push_summary("All checks green".to_string());
     let html_path = dir.join("report.html");
     fs::write(&html_path, render_html_report(&report)).map_err(|e| e.to_string())?;
-    attest_artifact_file(&html_path, sample_payload("report.html"), &kp)?;
+    let mut payload = sample_payload("report.html");
+    payload.inputs[0].0 = "input-<!--DANA_ATTEST_END-->.csv".to_string();
+    attest_artifact_file(&html_path, payload, &kp)?;
     let _ = fs::remove_file(sidecar_path_for(&html_path));
 
     let html_text = fs::read_to_string(&html_path).map_err(|e| e.to_string())?;
     assert!(html_text.contains("Verified by Dana"));
     let html_rep = verify_artifact(&html_path, Some(&pub_hex))?;
     assert_eq!(html_rep.source_kind, "html-padlock");
+    assert_eq!(
+        html_rep.receipt.payload.inputs[0].0,
+        "input-<!--DANA_ATTEST_END-->.csv"
+    );
 
     let tampered_html = html_text.replace("All checks green", "All checks faked");
     fs::write(&html_path, tampered_html).map_err(|e| e.to_string())?;

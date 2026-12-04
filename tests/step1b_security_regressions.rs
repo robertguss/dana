@@ -77,21 +77,22 @@ end
 "#,
     )?;
 
-    // Case A: RawReadDB(Seminary) omits `allows: [pii]` and outputs untagged `public_val`.
-    let no_allows_untagged = r#"
+    // Case A: The output is correctly tagged; only the capability allowance is missing.
+    let no_allows = r#"
 module RawNoAllows
-schema OutPublic
-  public_val: Text
+schema OutPii
+  public_val: Text [pii]
 end
 fn main(raw: RawReadDB(Seminary)) : Int
-  _ = try raw.raw_sql("SELECT email AS public_val FROM students", as: OutPublic)
+  _ = try raw.raw_sql("SELECT email AS public_val FROM students", as: OutPii)
   0
 end
 "#;
-    match check_with_optional_lock("no_allows.dana", no_allows_untagged, Some(&lock)) {
+    match check_with_optional_lock("no_allows.dana", no_allows, Some(&lock)) {
         Ok(_) => return Err("expected PrivacyError when RawReadDB omits allows: [pii]".into()),
         Err(ds) => assert!(
-            ds.iter().any(|d| d.code() == DiagCode::PrivacyError),
+            ds.iter().any(|d| d.code() == DiagCode::PrivacyError
+                && d.message().contains("RawReadDB(Seminary, allows: [pii])")),
             "expected PrivacyError, got {ds:?}"
         ),
     }
@@ -174,9 +175,12 @@ fn files_open_sqlite_confines_workspace_and_enforces_query_only() -> TestResult 
         )?;
     }
 
+    let outside_path = outside_db.to_string_lossy();
+    let inside_path = inside_db.to_string_lossy();
     for (label, lhs, rhs) in [
         ("traversal", "..", "/escape.db"),
-        ("absolute_outside", "/etc", "/passwd"),
+        ("absolute_outside", outside_path.as_ref(), ""),
+        ("absolute_inside", inside_path.as_ref(), ""),
         ("query_injection", "local.db", "?mode=rwc"),
     ] {
         let dyn_src = format!(
@@ -193,7 +197,7 @@ fn files_open_sqlite_confines_workspace_and_enforces_query_only() -> TestResult 
         };
         let res = run_exec_program_vm(&checked.exec, &cfg, &VmConfig::default());
         assert!(
-            matches!(res, RunResult::Failed { .. } | RunResult::Stopped { .. }),
+            matches!(&res, RunResult::Stopped { bug, .. } if bug.message.contains("unsafe open_sqlite path")),
             "expected runtime rejection for `{label}` (`{lhs}{rhs}`), got {res:?}"
         );
     }
@@ -235,6 +239,21 @@ end
 
     // 3. Read-only SQLite driver enforces `PRAGMA query_only = ON`.
     let mut ro_conn = open_connection(&format!("sqlite://{}?mode=ro", inside_db.display()))?;
+    let mode_schema = TableTy {
+        cols: vec![dana::core::syntax::ColSpec {
+            name: "query_only".to_string(),
+            ty: dana::core::syntax::ScalarTy::Int,
+            tags: Default::default(),
+            bucketed: false,
+            agg_kind: dana::core::syntax::AggKind::Raw,
+        }],
+        ..TableTy::default()
+    };
+    let before = ro_conn.query_rows("PRAGMA query_only", &[], &mode_schema)?;
+    assert!(
+        matches!(before.rows[0].cells.first(), Some(dana::oracle::Val::Int(n)) if n.to_i64() == Some(1))
+    );
+    ro_conn.query_batches_readonly("SELECT 1 AS query_only", &[], &mode_schema, 16)?;
     for mut_sql in [
         "CREATE TABLE evil (id INTEGER)",
         "INSERT INTO items (id, name) VALUES (99, 'evil')",
@@ -253,6 +272,10 @@ end
             }
         }
     }
+    let after = ro_conn.query_rows("PRAGMA query_only", &[], &mode_schema)?;
+    assert!(
+        matches!(after.rows[0].cells.first(), Some(dana::oracle::Val::Int(n)) if n.to_i64() == Some(1))
+    );
     Ok(())
 }
 
@@ -285,14 +308,18 @@ schema InRow
   email: Text [pii]
 end
 
-fn main(files: ReadFiles, out: WriteFiles("out/", allows: [pii])) : Result(Int, Text)
+fn main(
+  files: ReadFiles,
+  out: WriteFiles("out/", allows: [pii]),
+  public_out: WriteFiles("public/")
+) : Result(Int, Text)
   (rows, _bad) = try files.read_csv("in.csv", as: InRow)
   agg = rows
     |> group_by(.dept)
     |> summarize(enrollments: count(), distinct_students: count_distinct(.student_id))
     |> suppress_small_groups(min: 5, distinct_by: .student_id)
   try out.write_csv("private.csv", rows, private: true)
-  try out.write_parquet("agg.parquet", agg)
+  try public_out.write_parquet("agg.parquet", agg)
   Ok(0)
 end
 "#,
@@ -312,6 +339,21 @@ end
         no_key.status.code(),
         String::from_utf8_lossy(&no_key.stderr)
     );
+    let invalid_key = Command::new(bin)
+        .current_dir(&dir.path)
+        .args([
+            "run",
+            "--attest",
+            "--attest-key",
+            "missing.key",
+            "--allow-export",
+            "pii",
+            "prog.dana",
+        ])
+        .output()?;
+    assert!(!invalid_key.status.success());
+    assert!(!dir.path.join("out/private.csv").exists());
+    assert!(!dir.path.join("public/agg.parquet").exists());
 
     // 2. `--attest --attest-key attest.key --allow-export pii` succeeds.
     let run_ok = Command::new(bin)
@@ -334,7 +376,7 @@ end
 
     let priv_csv = dir.path.join("out/private.csv");
     let priv_sidecar = sidecar_path_for(&priv_csv);
-    let agg_parquet = dir.path.join("out/agg.parquet");
+    let agg_parquet = dir.path.join("public/agg.parquet");
     assert!(priv_csv.is_file());
     assert!(priv_sidecar.is_file());
     assert!(agg_parquet.is_file());
@@ -345,18 +387,16 @@ end
         let csv_mode = fs::metadata(&priv_csv)?.permissions().mode() & 0o777;
         let sidecar_mode = fs::metadata(&priv_sidecar)?.permissions().mode() & 0o777;
         assert_eq!(
-            csv_mode & 0o077,
-            0,
+            csv_mode, 0o600,
             "expected 0600 on private.csv, got {csv_mode:#o}"
         );
         assert_eq!(
-            sidecar_mode & 0o077,
-            0,
+            sidecar_mode, 0o600,
             "expected 0600 on sidecar receipt, got {sidecar_mode:#o}"
         );
     }
 
-    // 4. Signed receipt records real input SHA-256 and suppressed_rows > 0.
+    // 4. The owner-only receipt records the real input digest and exact suppression count.
     let receipt_json = fs::read_to_string(&priv_sidecar)?;
     let receipt = parse_receipt_json(&receipt_json)?;
     assert!(
@@ -368,11 +408,12 @@ end
         "expected `in.csv` SHA-256 in receipt.inputs, got {:?}",
         receipt.payload.inputs
     );
-    assert!(
-        receipt.payload.suppressed_rows > 0,
-        "expected suppressed_rows > 0, got {}",
-        receipt.payload.suppressed_rows
-    );
+    assert_eq!(receipt.payload.suppressed_rows, 1);
+    assert_eq!(receipt.payload.provenance_complete, Some(true));
+    let public_receipt = parse_receipt_json(&fs::read_to_string(sidecar_path_for(&agg_parquet))?)?;
+    assert!(public_receipt.payload.inputs.is_empty());
+    assert_eq!(public_receipt.payload.suppressed_rows, 0);
+    assert_eq!(public_receipt.payload.provenance_complete, Some(false));
 
     // 5. `dana verify` fails closed without `--pubkey` or `dana.policy`.
     let verify_unpinned = Command::new(bin)
@@ -389,7 +430,7 @@ end
         dir.path.join("dana.policy"),
         format!("version 1\ntrust pubkey \"{pub_hex}\"\n"),
     )?;
-    for target in ["out/private.csv", "out/agg.parquet"] {
+    for target in ["out/private.csv", "public/agg.parquet"] {
         let verified = Command::new(bin)
             .current_dir(&dir.path)
             .args(["verify", target])
@@ -404,10 +445,12 @@ end
 }
 
 #[test]
-fn vendored_sqlite_version_is_3_47_2() {
-    let ver = SqliteConn::libversion();
-    assert!(
-        ver.starts_with("3.47.2"),
-        "expected vendored SQLite 3.47.2, got `{ver}`"
-    );
+fn linked_sqlite_version_matches_the_vendored_header() {
+    let expected = include_str!("../third_party/sqlite/sqlite3.h")
+        .lines()
+        .find_map(|line| line.strip_prefix("#define SQLITE_VERSION "))
+        .expect("vendored header declares SQLITE_VERSION")
+        .trim()
+        .trim_matches('"');
+    assert_eq!(SqliteConn::libversion(), expected);
 }

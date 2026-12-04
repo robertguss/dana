@@ -110,7 +110,7 @@ To keep Dana's own supply chain as small and auditable as the user programs it r
   `std`.
 - **Audited C allowlist (maximum 3 external C components):** Only three battle-tested C
   foundations are linked via minimal, strictly audited `extern "C"` shims under `src/ffi/`:
-  1. **SQLite 3.47.2** (single-file public-domain C amalgamation vendored and SHA-256 verified in `third_party/sqlite/`, compiled statically in `build.rs` with zero external Rust crates)
+  1. **SQLite 3.54.1** (single-file public-domain C amalgamation vendored and SHA-256 verified in `third_party/sqlite/`, compiled statically in `build.rs` with zero external Rust crates)
   2. **System TLS / OpenSSL** (`libssl` / `libcrypto`) for Postgres TLS and capability-gated HTTPS
   3. **`zlib` / `zstd`** for gzip/zstd streaming, Parquet page compression, and `.xlsx` (ZIP)
 - **No `unsafe` sprawl:** `unsafe` is strictly forbidden outside `src/ffi/` and explicitly

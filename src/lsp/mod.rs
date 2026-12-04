@@ -3,25 +3,23 @@
 //! Speaks standard Content-Length framed LSP over stdio with live compiler diagnostics,
 //! UTF-16-safe hover (schema & sensitivity tags), compiler-backed SQL/VM pushdown & privacy
 //! inlay hints on `|>` lines, pipeline-scoped `.column` & verb completion, workspace-edit
-//! quick-fix code actions (`E0201`/`E0202`), and CodeLens.
+//! quick-fix code actions (`E0202`), and CodeLens.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::base::{Diagnostic, FileId, LineCol, SourceMap};
+use crate::check::types::{ToolingObservations, ToolingStage, check_resolved_for_tooling};
 use crate::check::{CheckedProgram, check_resolved_with_lock, resolve_module_in_dir};
-use crate::core::syntax::{AggKind, ColSpec, Policy, ScalarTy, TableTy, TagSet, Ty};
-use crate::db::SqlDialect;
+use crate::core::syntax::{ColSpec, Policy, TagSet};
 use crate::db::schema_lock::SchemaLockFile;
 use crate::formats::json::{JsonValue, parse_json, to_json_compact};
-use crate::plan::{
-    SplitPlan, exec_plan_db_names, infer_exec_plan_schema, split_exec_plan_pushdown,
-};
-use crate::runtime::ir::{ExecExpr, ExecFun, ExecPlan, ExecProgram};
-use crate::syntax::{Module, TopItem, TypeArg, TypeKind, parse_module};
+use crate::plan::pushdown::{PipelinePlacement, inspect_exec_pipeline};
+use crate::syntax::{Module, Token, TokenKind, TopItem, lex, parse_module};
 
 const MAX_LSP_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_LSP_HEADER_LENGTH: usize = 8 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct LspConfig {
@@ -42,15 +40,25 @@ impl Default for LspConfig {
 
 #[derive(Debug)]
 struct OpenDoc {
-    text: String,
     fid: FileId,
     sm: SourceMap,
+    version: Option<i64>,
     parsed: Option<Module>,
-    checked: Option<CheckedProgram>,
-    last_valid_parsed: Option<Module>,
-    last_valid_checked: Option<CheckedProgram>,
-    diags: Vec<(Diagnostic, SourceMap)>,
+    observations: ToolingObservations,
+    hints: Vec<(Position, String)>,
+    diags: Vec<Diagnostic>,
 }
+
+impl OpenDoc {
+    fn text(&self) -> &str {
+        self.sm
+            .file(self.fid)
+            .map_or("", |file| file.source.as_str())
+    }
+}
+
+type Position = (usize, usize);
+type Range = (Position, Position);
 
 #[derive(Debug)]
 pub struct LspServer {
@@ -161,22 +169,22 @@ impl LspServer {
                         td.get("text").and_then(JsonValue::as_str),
                     )
                 {
-                    let notif = self.update_document(uri, text);
+                    let version = td.get("version").and_then(JsonValue::as_i64);
+                    let notif = self.update_document(uri, text, version);
                     return vec![notif];
                 }
                 Vec::new()
             }
             "textDocument/didChange" => {
                 if let Some(p) = params
-                    && let Some(uri) = p
-                        .get("textDocument")
-                        .and_then(|td| td.get("uri"))
-                        .and_then(JsonValue::as_str)
+                    && let Some(td) = p.get("textDocument")
+                    && let Some(uri) = td.get("uri").and_then(JsonValue::as_str)
                     && let Some(JsonValue::Array(changes)) = p.get("contentChanges")
                     && let Some(last) = changes.last()
                     && let Some(text) = last.get("text").and_then(JsonValue::as_str)
                 {
-                    let notif = self.update_document(uri, text);
+                    let version = td.get("version").and_then(JsonValue::as_i64);
+                    let notif = self.update_document(uri, text, version);
                     return vec![notif];
                 }
                 Vec::new()
@@ -218,85 +226,85 @@ impl LspServer {
         }
     }
 
-    fn update_document(&mut self, uri: &str, text: &str) -> JsonValue {
+    fn check_document(
+        &self,
+        uri: &str,
+        fid: FileId,
+        module: Module,
+        sm: &mut SourceMap,
+        observations: Option<&mut ToolingObservations>,
+    ) -> Result<CheckedProgram, Vec<Diagnostic>> {
+        let dir = uri_to_dir(uri).unwrap_or_else(|| self.cfg.work_dir.clone());
+        let resolved = resolve_module_in_dir(fid, module, Some(&dir), self.cfg.policy.clone(), sm)?;
+        let lock = self.cfg.schema_lock.as_ref();
+        if let Some(observations) = observations {
+            check_resolved_for_tooling(&resolved, sm, lock, observations)
+        } else {
+            check_resolved_with_lock(&resolved, sm, lock)
+        }
+    }
+
+    fn update_document(&mut self, uri: &str, text: &str, version: Option<i64>) -> JsonValue {
         let mut sm = SourceMap::new();
-        let fid = sm.add_file(uri.to_string(), text.to_string());
-        let mut collected: Vec<(Diagnostic, SourceMap)> = Vec::new();
-        let mut checked_out: Option<CheckedProgram> = None;
-        let parsed = match parse_module(fid, text) {
-            Ok(m) => {
-                let cloned = m.clone();
-                let dir = uri_to_dir(uri).unwrap_or_else(|| self.cfg.work_dir.clone());
-                match resolve_module_in_dir(fid, m, Some(&dir), self.cfg.policy.clone(), &mut sm) {
-                    Ok(resolved) => {
-                        match check_resolved_with_lock(
-                            &resolved,
+        let fid = sm.add_file(uri, text);
+        let mut observations = ToolingObservations::new(fid, true);
+        let mut hints = Vec::new();
+        let (parsed, diags) = match parse_module(fid, text) {
+            Ok(module) => {
+                let diags = match self.check_document(
+                    uri,
+                    fid,
+                    module.clone(),
+                    &mut sm,
+                    Some(&mut observations),
+                ) {
+                    Ok(checked) => {
+                        hints = semantic_hints(
+                            &mut observations,
                             &sm,
+                            &checked,
                             self.cfg.schema_lock.as_ref(),
-                        ) {
-                            Ok(checked) => {
-                                for w in &checked.warnings {
-                                    collected.push((w.clone(), sm.clone()));
-                                }
-                                checked_out = Some(checked);
-                            }
-                            Err(ds) => {
-                                for d in ds {
-                                    collected.push((d, sm.clone()));
-                                }
-                            }
-                        }
+                        );
+                        checked.warnings
                     }
-                    Err(ds) => {
-                        for d in ds {
-                            collected.push((d, sm.clone()));
-                        }
-                    }
-                }
-                Some(cloned)
+                    Err(diags) => diags,
+                };
+                (Some(module), diags)
             }
-            Err(d) => {
-                collected.push((d, sm.clone()));
-                None
-            }
+            Err(diag) => (None, vec![diag]),
         };
-
-        let lsp_diags: Vec<JsonValue> = collected.iter().map(|(d, s)| diag_to_lsp(d, s)).collect();
-        let prev = self.docs.get(uri);
-        let last_valid_parsed = parsed
-            .clone()
-            .or_else(|| prev.and_then(|p| p.last_valid_parsed.clone()));
-        let last_valid_checked = checked_out
-            .clone()
-            .or_else(|| prev.and_then(|p| p.last_valid_checked.clone()));
-
+        observations.plans.clear();
+        let lsp_diags = diags.iter().map(|d| diag_to_lsp(d, &sm)).collect();
         self.docs.insert(
             uri.to_string(),
             OpenDoc {
-                text: text.to_string(),
                 fid,
                 sm,
+                version,
                 parsed,
-                checked: checked_out,
-                last_valid_parsed,
-                last_valid_checked,
-                diags: collected,
+                observations,
+                hints,
+                diags,
             },
         );
 
+        let mut params = vec![
+            ("uri".to_string(), JsonValue::Str(uri.to_string())),
+            ("diagnostics".to_string(), JsonValue::Array(lsp_diags)),
+        ];
+        if let Some(version) = version {
+            params.push((
+                "version".to_string(),
+                JsonValue::Number(version.to_string()),
+            ));
+        }
         JsonValue::Object(vec![
             ("jsonrpc".to_string(), JsonValue::Str("2.0".to_string())),
             (
                 "method".to_string(),
                 JsonValue::Str("textDocument/publishDiagnostics".to_string()),
             ),
-            (
-                "params".to_string(),
-                JsonValue::Object(vec![
-                    ("uri".to_string(), JsonValue::Str(uri.to_string())),
-                    ("diagnostics".to_string(), JsonValue::Array(lsp_diags)),
-                ]),
-            ),
+            ("params".to_string(), JsonValue::Object(params)),
         ])
     }
 
@@ -307,7 +315,7 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Null;
         };
-        let word = word_at_position(&doc.text, line, col);
+        let word = word_at_position(doc.text(), line, col);
         if word.is_empty() {
             return JsonValue::Null;
         }
@@ -373,56 +381,67 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Array(Vec::new());
         };
-        let line_text = doc.text.lines().nth(line).unwrap_or("");
+        let Some(source) = doc.sm.file(doc.fid) else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(line_text) = u32::try_from(line)
+            .ok()
+            .and_then(|line| line.checked_add(1))
+            .and_then(|line| source.line_text(line))
+        else {
+            return JsonValue::Array(Vec::new());
+        };
         let byte_idx = utf16_col_to_byte_idx(line_text, col);
-        let prefix = &line_text[..byte_idx];
-
+        if col != line_text[..byte_idx].encode_utf16().count() {
+            return JsonValue::Array(Vec::new());
+        }
         let mut items = Vec::new();
-        let mut seen = HashSet::new();
 
-        if extract_dot_completion_prefix(prefix).is_some() {
-            if let Some(active_table) =
-                resolve_active_pipeline_table(doc, line, self.cfg.schema_lock.as_ref())
-            {
-                for c in &active_table.cols {
-                    let label = format!(".{}", c.name);
-                    if seen.insert(label.clone()) {
-                        let detail = format_col_detail(c);
-                        items.push(completion_item(&label, &detail, 5));
-                    }
-                }
+        if let Some((start, end)) = dot_completion_bounds(line_text, byte_idx) {
+            let start_u16 = line_text[..start].encode_utf16().count();
+            let end_u16 = line_text[..end].encode_utf16().count();
+            let range = lsp_range_json(line, start_u16, line, end_u16);
+            let line_start = source
+                .source
+                .split_inclusive('\n')
+                .take(line)
+                .map(str::len)
+                .sum::<usize>();
+            let byte_offset = line_start + start;
+            let Ok(dot) = u32::try_from(byte_offset) else {
+                return JsonValue::Array(items);
+            };
+            let Ok(lexed) = lex(doc.fid, &source.source) else {
+                return JsonValue::Array(items);
+            };
+            if !is_column_dot(&lexed.tokens, dot) {
                 return JsonValue::Array(items);
             }
-
-            if let Some(m) = doc.parsed.as_ref().or(doc.last_valid_parsed.as_ref()) {
-                for item in &m.items {
-                    if let TopItem::Schema(s) = item {
-                        for f in &s.fields {
-                            let label = format!(".{}", f.name.name);
-                            if seen.insert(label.clone()) {
-                                let detail = if f.tags.is_empty() {
-                                    s.name.name.clone()
-                                } else {
-                                    let ts: Vec<&str> =
-                                        f.tags.iter().map(|t| t.name.as_str()).collect();
-                                    format!("{} [{}]", s.name.name, ts.join(", "))
-                                };
-                                items.push(completion_item(&label, &detail, 5));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(ref lock) = self.cfg.schema_lock {
-                for db in &lock.dbs {
-                    for tbl in &db.tables {
-                        for c in &tbl.cols {
-                            let label = format!(".{}", c.name);
-                            if seen.insert(label.clone()) {
-                                items.push(completion_item(&label, &tbl.name, 5));
-                            }
-                        }
-                    }
+            let current = stage_at(&doc.observations, dot);
+            let scratch;
+            let stage = if current.is_some() {
+                current
+            } else if doc.parsed.is_none() {
+                scratch = self.reparse_completion(
+                    uri,
+                    doc,
+                    &lexed.tokens,
+                    dot,
+                    byte_offset + (end - start),
+                );
+                scratch.as_ref().and_then(|m| stage_at(m, dot))
+            } else {
+                None
+            };
+            if let Some(stage) = stage {
+                for c in &stage.input.cols {
+                    let label = format!(".{}", c.name);
+                    items.push(completion_item(
+                        &label,
+                        &format_col_detail(c),
+                        5,
+                        Some(&range),
+                    ));
                 }
             }
         } else {
@@ -444,112 +463,142 @@ impl LspServer {
                 "pseudonymize",
                 "redact",
             ] {
-                items.push(completion_item(verb, "Dana pipeline verb", 3));
+                items.push(completion_item(verb, "Dana pipeline verb", 3, None));
             }
         }
         JsonValue::Array(items)
     }
 
-    fn handle_inlay_hints(&self, params: Option<&JsonValue>) -> JsonValue {
-        let Some(uri) = params
-            .and_then(|p| p.get("textDocument"))
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonValue::as_str)
-        else {
-            return JsonValue::Array(Vec::new());
-        };
-        let Some(doc) = self.docs.get(uri) else {
-            return JsonValue::Array(Vec::new());
-        };
-
-        let semantic_labels =
-            doc.checked
-                .as_ref()
-                .zip(doc.parsed.as_ref())
-                .map(|(checked, module)| {
-                    compute_semantic_inlay_labels(
-                        doc,
-                        module,
-                        checked,
-                        self.cfg.schema_lock.as_ref(),
-                    )
-                });
-
-        let mut hints = Vec::new();
-        for (line_idx, line) in doc.text.lines().enumerate() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("|>") {
-                continue;
+    fn reparse_completion(
+        &self,
+        uri: &str,
+        doc: &OpenDoc,
+        tokens: &[Token],
+        dot: u32,
+        end: usize,
+    ) -> Option<ToolingObservations> {
+        let source = doc.text();
+        // A valid field token lets the parser reach the enclosing verb. Its type error is
+        // immaterial: the checker records the stage's input before checking that argument.
+        let mut scratch = source.to_string();
+        scratch.replace_range(dot as usize..end, ".__dana_lsp_column");
+        let module = if let Ok(module) = parse_module(doc.fid, &scratch) {
+            module
+        } else {
+            // Repair only unmatched delimiters enclosing the completion site, and only in
+            // the scratch buffer. Do not infer a schema from a previous document revision.
+            let closers = missing_closers(tokens, dot)?;
+            scratch.insert_str(dot as usize + ".__dana_lsp_column".len(), &closers);
+            match parse_module(doc.fid, &scratch) {
+                Ok(module) => module,
+                Err(_) if source[end..].trim().is_empty() => {
+                    scratch.push_str("\nend\n");
+                    parse_module(doc.fid, &scratch).ok()?
+                }
+                Err(_) => return None,
             }
-            let label = semantic_labels
-                .as_ref()
-                .and_then(|m| m.get(&line_idx).cloned())
-                .unwrap_or_else(|| syntax_fallback_inlay_label(trimmed));
-            let end_u16 = line.encode_utf16().count();
-            hints.push(JsonValue::Object(vec![
-                (
-                    "position".to_string(),
-                    JsonValue::Object(vec![
-                        ("line".to_string(), JsonValue::Number(line_idx.to_string())),
-                        (
-                            "character".to_string(),
-                            JsonValue::Number(end_u16.to_string()),
-                        ),
-                    ]),
-                ),
-                ("label".to_string(), JsonValue::Str(format!("  {label}"))),
-                ("kind".to_string(), JsonValue::Number("1".to_string())),
-            ]));
-        }
-        JsonValue::Array(hints)
+        };
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file(uri, scratch);
+        let mut observations = ToolingObservations::new(fid, false);
+        let _ = self.check_document(uri, fid, module, &mut sm, Some(&mut observations));
+        Some(observations)
+    }
+
+    fn handle_inlay_hints(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some(params) = params else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(doc) = document_uri(params).and_then(|uri| self.docs.get(uri)) else {
+            return JsonValue::Array(Vec::new());
+        };
+        let range = if let Some(value) = params.get("range") {
+            let Some(range) = parse_range(value) else {
+                return JsonValue::Array(Vec::new());
+            };
+            Some(range)
+        } else {
+            None
+        };
+        JsonValue::Array(
+            doc.hints
+                .iter()
+                .filter_map(|(pos, label)| {
+                    if range.is_some_and(|(start, end)| *pos < start || *pos >= end) {
+                        return None;
+                    }
+                    Some(JsonValue::Object(vec![
+                        ("position".to_string(), lsp_position_json(*pos)),
+                        ("label".to_string(), JsonValue::Str(format!("  {label}"))),
+                        ("kind".to_string(), JsonValue::Number("1".to_string())),
+                    ]))
+                })
+                .collect(),
+        )
     }
 
     fn handle_code_actions(&self, params: Option<&JsonValue>) -> JsonValue {
-        let Some(uri) = params
-            .and_then(|p| p.get("textDocument"))
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonValue::as_str)
-        else {
+        let Some(params) = params else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(uri) = document_uri(params) else {
             return JsonValue::Array(Vec::new());
         };
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Array(Vec::new());
         };
-        let mut actions = Vec::new();
-        for (d, sm) in &doc.diags {
-            let code = d.code().as_str();
-            let (_sl, _sc, el, ec) = diag_range_utf16(d, sm);
-            let target_line = doc.text.lines().nth(el).unwrap_or("");
-            let line_end_u16 = target_line.encode_utf16().count();
-            let indent: String = target_line
-                .chars()
-                .take_while(|c| c.is_whitespace())
-                .collect();
+        let Some(range) = params.get("range").and_then(parse_range) else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(context) = params.get("context") else {
+            return JsonValue::Array(Vec::new());
+        };
+        if let Some(only) = context.get("only")
+            && !matches!(only, JsonValue::Array(kinds) if kinds.iter().any(|k| matches!(k.as_str(), Some("" | "quickfix"))))
+        {
+            return JsonValue::Array(Vec::new());
+        }
+        let Some(JsonValue::Array(requested)) = context.get("diagnostics") else {
+            return JsonValue::Array(Vec::new());
+        };
 
-            if code == "E0202" {
-                let new_text = if target_line.trim_start().starts_with("|>") {
-                    format!("\n{indent}|> suppress_small_groups(min: 5)")
-                } else {
-                    format!("\n{indent}  |> suppress_small_groups(min: 5)")
-                };
+        let mut actions = Vec::new();
+        for d in &doc.diags {
+            let Some(primary) = d.primary().filter(|p| p.span.file == doc.fid) else {
+                continue;
+            };
+            if d.code().as_str() != "E0202" {
+                continue;
+            }
+            let Some(floor) = doc.observations.suppression_fixes.get(&primary.span) else {
+                continue;
+            };
+            let (sl, sc, el, ec) = diag_range_utf16(d, &doc.sm);
+            let diag_range = ((sl, sc), (el, ec));
+            if !ranges_intersect(range, diag_range)
+                || !requested.iter().any(|client| {
+                    client.get("code").and_then(JsonValue::as_str) == Some(d.code().as_str())
+                        && client.get("range").and_then(parse_range) == Some(diag_range)
+                        && client.get("message").and_then(JsonValue::as_str) == Some(d.message())
+                })
+            {
+                continue;
+            }
+            let new_text = format!(" |> suppress_small_groups(min: {floor})");
+            let mut candidate = doc.text().to_string();
+            candidate.insert_str(primary.span.end as usize, &new_text);
+            let mut sm = SourceMap::new();
+            let fid = sm.add_file(uri, candidate.as_str());
+            if let Ok(module) = parse_module(fid, &candidate)
+                && self.check_document(uri, fid, module, &mut sm, None).is_ok()
+            {
                 actions.push(make_quickfix_action(
-                    "Add `|> suppress_small_groups(min: 5)` to clear sensitive tags",
+                    "Suppress small groups before printing",
                     uri,
-                    el,
-                    line_end_u16,
-                    el,
-                    line_end_u16,
+                    doc.version,
+                    (el, ec),
                     &new_text,
-                ));
-            } else if code == "E0201" {
-                actions.push(make_quickfix_action(
-                    "Handle optional value with `?? default`",
-                    uri,
-                    el,
-                    ec,
-                    el,
-                    ec,
-                    " ?? default",
+                    diag_to_lsp(d, &doc.sm),
                 ));
             }
         }
@@ -568,7 +617,7 @@ impl LspServer {
             return JsonValue::Array(Vec::new());
         };
         let mut lenses = Vec::new();
-        for (line_idx, line) in doc.text.lines().enumerate() {
+        for (line_idx, line) in doc.text().lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("test \"") {
                 lenses.push(make_code_lens(line_idx, "▶ Run test", "dana.runTest", uri));
@@ -585,724 +634,213 @@ impl LspServer {
     }
 }
 
-fn syntax_fallback_inlay_label(trimmed: &str) -> String {
-    let engine = if trimmed.contains("where(")
-        || trimmed.contains("select(")
-        || trimmed.contains("group_by(")
-        || trimmed.contains("summarize(")
-        || trimmed.contains("sort_by(")
-        || trimmed.contains("sort_desc(")
-        || trimmed.contains("limit(")
-    {
-        "⚡ SQL-eligible"
-    } else {
-        "⚙ VM"
-    };
-    let privacy = if trimmed.contains("suppress_small_")
-        || trimmed.contains("pseudonymize(")
-        || trimmed.contains("redact(")
-    {
-        " | declassifies"
-    } else {
-        ""
-    };
-    format!("{engine}{privacy}")
-}
-
-fn compute_semantic_inlay_labels(
-    doc: &OpenDoc,
-    module: &Module,
+fn semantic_hints(
+    observations: &mut ToolingObservations,
+    sm: &SourceMap,
     checked: &CheckedProgram,
     lock: Option<&SchemaLockFile>,
-) -> HashMap<usize, String> {
-    let mut out = HashMap::new();
-    let lines: Vec<&str> = doc.text.lines().collect();
-    let Some(sf) = doc.sm.file(doc.fid) else {
-        return out;
-    };
-
-    for item in &module.items {
-        let TopItem::Fn(func) = item else {
+) -> Vec<(Position, String)> {
+    let mut engines = HashMap::new();
+    let mut inspected = HashSet::new();
+    // Flow fixpoint passes can inspect the same source expression more than once.
+    // Keep the most recent checked plan and split it just once.
+    for plan in observations.plans.drain(..).rev() {
+        if !inspected.insert(plan.extent) {
             continue;
-        };
-        let start_line = sf.line_col(func.span.start).line.saturating_sub(1) as usize;
-        let end_line = sf.line_col(func.span.end).line.saturating_sub(1) as usize;
-        let Some(exec_fun) = checked
-            .exec
-            .funs
-            .iter()
-            .find(|ef| ef.name == func.name.name)
-        else {
-            continue;
-        };
-
-        let mut stages = Vec::new();
-        collect_exec_fun_stages(exec_fun, &mut stages);
-        let mut stage_cursor = 0usize;
-
-        for (li, line) in lines
-            .iter()
-            .enumerate()
-            .take(end_line.saturating_add(1).min(lines.len()))
-            .skip(start_line)
-        {
-            let trimmed = line.trim();
-            let Some(verb) = extract_pipe_verb(trimmed) else {
+        }
+        let placement = inspect_exec_pipeline(&plan.plan, &checked.exec, &plan.scope, lock);
+        for (index, span) in plan.stages.into_iter().enumerate() {
+            let Some(span) = span else {
                 continue;
             };
-            while stage_cursor < stages.len() && !stage_matches_verb(stages[stage_cursor], verb) {
-                stage_cursor += 1;
-            }
-            if let Some(&stage_plan) = stages.get(stage_cursor) {
-                stage_cursor += 1;
-                out.insert(li, render_stage_inlay(stage_plan, &checked.exec, lock));
-            }
-        }
-    }
-    out
-}
-
-fn collect_exec_fun_stages<'a>(fun: &'a ExecFun, out: &mut Vec<&'a ExecPlan>) {
-    collect_expr_stages(&fun.body, out);
-}
-
-fn collect_expr_stages<'a>(expr: &'a ExecExpr, out: &mut Vec<&'a ExecPlan>) {
-    match expr {
-        ExecExpr::LetE { bound, body, .. } => {
-            collect_expr_stages(bound, out);
-            collect_expr_stages(body, out);
-        }
-        ExecExpr::IfE {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            collect_expr_stages(cond, out);
-            collect_expr_stages(then_br, out);
-            collect_expr_stages(else_br, out);
-        }
-        ExecExpr::CaseE { scrut, arms } => {
-            collect_expr_stages(scrut, out);
-            for a in arms {
-                collect_expr_stages(&a.body, out);
-            }
-        }
-        ExecExpr::Lam { body, .. } => collect_expr_stages(body, out),
-        ExecExpr::App { fn_expr, args } => {
-            collect_expr_stages(fn_expr, out);
-            for a in args {
-                collect_expr_stages(a, out);
-            }
-        }
-        ExecExpr::Call { args, .. }
-        | ExecExpr::Tuple(args)
-        | ExecExpr::Ctor { args, .. }
-        | ExecExpr::Prim { args, .. }
-        | ExecExpr::Host { args, .. } => {
-            for a in args {
-                collect_expr_stages(a, out);
-            }
-        }
-        ExecExpr::Join { rhs, body, .. } => {
-            collect_expr_stages(rhs, out);
-            collect_expr_stages(body, out);
-        }
-        ExecExpr::ForLoop {
-            iter_expr,
-            body,
-            after,
-            ..
-        } => {
-            collect_expr_stages(iter_expr, out);
-            collect_expr_stages(body, out);
-            collect_expr_stages(after, out);
-        }
-        ExecExpr::WhileLoop {
-            cond, body, after, ..
-        } => {
-            collect_expr_stages(cond, out);
-            collect_expr_stages(body, out);
-            collect_expr_stages(after, out);
-        }
-        ExecExpr::Proj { tup, .. } => collect_expr_stages(tup, out),
-        ExecExpr::Assert { cond, .. } => collect_expr_stages(cond, out),
-        ExecExpr::Fail(inner) => collect_expr_stages(inner, out),
-        ExecExpr::Stop {
-            detail: Some(inner),
-            ..
-        } => collect_expr_stages(inner, out),
-        ExecExpr::Rel(plan) => collect_plan_chain(plan, out),
-        ExecExpr::Lit(_)
-        | ExecExpr::Var(_)
-        | ExecExpr::ConstRef(_)
-        | ExecExpr::Jump { .. }
-        | ExecExpr::TableLit { .. }
-        | ExecExpr::CheckPromise { .. }
-        | ExecExpr::Stop { detail: None, .. } => {}
-    }
-}
-
-fn collect_plan_chain<'a>(plan: &'a ExecPlan, out: &mut Vec<&'a ExecPlan>) {
-    match plan {
-        ExecPlan::SourceDB { cap, .. } => {
-            collect_expr_stages(cap, out);
-        }
-        ExecPlan::SourceExpr(expr) => {
-            collect_expr_stages(expr, out);
-        }
-        ExecPlan::Join { left, right, .. } => {
-            collect_plan_chain(left, out);
-            out.push(plan);
-            collect_plan_chain(right, out);
-        }
-        ExecPlan::Union { left, right } => {
-            collect_plan_chain(left, out);
-            out.push(plan);
-            collect_plan_chain(right, out);
-        }
-        other => {
-            if let Some(input) = plan_input(other) {
-                collect_plan_chain(input, out);
-            }
-            out.push(other);
-        }
-    }
-}
-
-const fn plan_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::Join { left, .. } | ExecPlan::Union { left, .. } => Some(left),
-        ExecPlan::SourceExpr(_) | ExecPlan::SourceDB { .. } => None,
-    }
-}
-
-fn stage_matches_verb(plan: &ExecPlan, verb: &str) -> bool {
-    matches!(
-        (plan, verb),
-        (ExecPlan::Filter { .. }, "where")
-            | (ExecPlan::Select { .. }, "select")
-            | (ExecPlan::Drop { .. }, "drop")
-            | (ExecPlan::Rename { .. }, "rename")
-            | (ExecPlan::Derive { .. }, "derive")
-            | (ExecPlan::Sort { .. }, "sort_by" | "sort_desc")
-            | (ExecPlan::Limit { .. }, "limit")
-            | (ExecPlan::GroupBy { .. }, "group_by")
-            | (ExecPlan::Summarize { .. }, "summarize")
-            | (
-                ExecPlan::SuppressSmallGroups { .. },
-                "suppress_small_groups"
-            )
-            | (ExecPlan::SuppressSmallCells { .. }, "suppress_small_cells")
-            | (ExecPlan::Redact { .. }, "redact")
-            | (ExecPlan::Pseudonymize { .. }, "pseudonymize")
-            | (ExecPlan::Distinct { .. }, "distinct")
-            | (ExecPlan::DedupeBy { .. }, "dedupe_by")
-            | (ExecPlan::Window { .. }, "window")
-            | (ExecPlan::FillGaps { .. }, "fill_gaps")
-            | (ExecPlan::PivotWider { .. }, "pivot_wider")
-            | (ExecPlan::PivotLonger { .. }, "pivot_longer")
-            | (ExecPlan::Crosstab { .. }, "crosstab")
-            | (ExecPlan::Shuffle { .. }, "shuffle")
-            | (
-                ExecPlan::Join { .. },
-                "join_one" | "join_many_to_one" | "join_many"
-            )
-            | (ExecPlan::Union { .. }, "union")
-    )
-}
-
-fn extract_pipe_verb(trimmed: &str) -> Option<&str> {
-    let rest = trimmed.strip_prefix("|>")?.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(rest.len());
-    let verb = &rest[..end];
-    if verb.is_empty() { None } else { Some(verb) }
-}
-
-fn render_stage_inlay(
-    stage: &ExecPlan,
-    prog: &ExecProgram,
-    lock: Option<&SchemaLockFile>,
-) -> String {
-    let dbs = exec_plan_db_names(stage, prog);
-    let engine = if let Some(db_name) = dbs.first() {
-        let dialect = lock
-            .and_then(|lf| lf.dbs.iter().find(|d| d.name == *db_name))
-            .map_or(SqlDialect::Postgres, |d| d.dialect);
-        match split_exec_plan_pushdown(stage, prog, db_name, dialect, lock) {
-            SplitPlan::FullyPushed(q) => format!("⚡ SQL ({})", q.dialect),
-            SplitPlan::Hybrid { pushdown, .. } => {
-                let reason = pushdown
-                    .boundary_reason
-                    .as_deref()
-                    .unwrap_or("pushdown boundary");
-                format!("⚙ VM ({reason})")
-            }
-            SplitPlan::LocalOnly { reason, .. } => format!("⚙ VM ({reason})"),
-        }
-    } else if matches!(
-        stage,
-        ExecPlan::Filter { .. }
-            | ExecPlan::Select { .. }
-            | ExecPlan::Drop { .. }
-            | ExecPlan::Rename { .. }
-            | ExecPlan::GroupBy { .. }
-            | ExecPlan::Summarize { .. }
-            | ExecPlan::Sort { .. }
-            | ExecPlan::Limit { .. }
-    ) {
-        "⚡ SQL-eligible (⚙ VM: local Table)".to_string()
-    } else {
-        format!("⚙ VM ({})", exec_plan_op_name(stage))
-    };
-
-    let in_tags = plan_input(stage)
-        .and_then(|p| infer_exec_plan_schema(p, prog))
-        .map(|tt| tt.total_tags())
-        .unwrap_or_default();
-    let out_tags = infer_exec_plan_schema(stage, prog)
-        .map(|tt| tt.total_tags())
-        .unwrap_or_default();
-    let privacy = if !in_tags.is_empty() && out_tags.is_empty() {
-        " | declassifies -> [public]".to_string()
-    } else if out_tags.is_empty() {
-        " | [public]".to_string()
-    } else {
-        let names: Vec<&str> = out_tags.elems().iter().map(String::as_str).collect();
-        format!(" | [{}]", names.join(", "))
-    };
-    format!("{engine}{privacy}")
-}
-
-const fn exec_plan_op_name(plan: &ExecPlan) -> &'static str {
-    match plan {
-        ExecPlan::Derive { .. } => "derive",
-        ExecPlan::Window { .. } => "window",
-        ExecPlan::SuppressSmallGroups { .. } => "suppress_small_groups",
-        ExecPlan::SuppressSmallCells { .. } => "suppress_small_cells",
-        ExecPlan::Redact { .. } => "redact",
-        ExecPlan::Pseudonymize { .. } => "pseudonymize",
-        ExecPlan::FillGaps { .. } => "fill_gaps",
-        ExecPlan::PivotWider { .. } => "pivot_wider",
-        ExecPlan::PivotLonger { .. } => "pivot_longer",
-        ExecPlan::Crosstab { .. } => "crosstab",
-        ExecPlan::Shuffle { .. } => "shuffle",
-        ExecPlan::Distinct { .. } => "distinct",
-        ExecPlan::DedupeBy { .. } => "dedupe_by",
-        ExecPlan::Join { .. } => "join",
-        ExecPlan::Union { .. } => "union",
-        _ => "plan",
-    }
-}
-
-fn extract_dot_completion_prefix(prefix: &str) -> Option<&str> {
-    if prefix.trim_end().ends_with('.') {
-        return Some("");
-    }
-    let tok = prefix
-        .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | ',' | '[' | '{' | ':'))
-        .next()?;
-    tok.strip_prefix('.')
-}
-
-fn resolve_active_pipeline_table(
-    doc: &OpenDoc,
-    line: usize,
-    lock: Option<&SchemaLockFile>,
-) -> Option<TableTy> {
-    let lines: Vec<&str> = doc.text.lines().collect();
-    if line >= lines.len() {
-        return None;
-    }
-
-    let mut pipe_lines = Vec::new();
-    let mut cur = line;
-    loop {
-        let trimmed = lines[cur].trim();
-        if trimmed.starts_with("|>") {
-            if cur < line {
-                pipe_lines.push(trimmed);
-            }
-            if cur == 0 {
-                return None;
-            }
-            cur -= 1;
-        } else {
-            break;
-        }
-    }
-    pipe_lines.reverse();
-
-    let root_line = lines[cur].trim();
-    if pipe_lines.is_empty() && !lines[line].trim().starts_with("|>") {
-        return None;
-    }
-
-    let rhs = root_line
-        .split_once('=')
-        .map_or(root_line, |(_, r)| r.trim());
-    let mut tt = resolve_root_expr_table(doc, rhs, line, lock)?;
-    for step in pipe_lines {
-        apply_pipe_step_text(&mut tt, step);
-    }
-    Some(tt)
-}
-
-fn resolve_root_expr_table(
-    doc: &OpenDoc,
-    root_expr: &str,
-    cursor_line: usize,
-    lock: Option<&SchemaLockFile>,
-) -> Option<TableTy> {
-    let schemas = collect_all_table_schemas(doc, lock);
-    if let Some(checked) = doc.checked.as_ref().or(doc.last_valid_checked.as_ref()) {
-        for cs in &checked.exec.schemas {
-            let _ = cs;
-        }
-        let target_var = root_expr
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        if !target_var.is_empty()
-            && let Some(tt) = find_var_table_ty(doc, checked, target_var, cursor_line)
-        {
-            return Some(tt);
-        }
-    }
-
-    if let Some(parsed) = doc.parsed.as_ref().or(doc.last_valid_parsed.as_ref()) {
-        let target_var = root_expr
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        for item in &parsed.items {
-            if let TopItem::Fn(func) = item {
-                for param in &func.params {
-                    if param.name.name == target_var
-                        && let TypeKind::Named { name, args } = &param.ty.kind
-                        && name.name == "Table"
-                        && let Some(TypeArg::Type(inner)) = args.first()
-                        && let TypeKind::Named { name: sname, .. } = &inner.kind
-                        && let Some(tt) = schemas.get(&sname.name)
-                    {
-                        return Some(tt.clone());
+            let Some(stage) = observations.stages.get(&span) else {
+                continue;
+            };
+            engines.entry(span).or_insert_with(|| match &placement {
+                PipelinePlacement::Local => {
+                    if matches!(
+                        stage.verb.as_str(),
+                        "where"
+                            | "select"
+                            | "drop"
+                            | "rename"
+                            | "group_by"
+                            | "summarize"
+                            | "sort_by"
+                            | "sort_desc"
+                            | "limit"
+                    ) {
+                        "⚙ VM (local Table; SQL-eligible verb)".to_string()
+                    } else {
+                        "⚙ VM (local Table)".to_string()
                     }
                 }
+                PipelinePlacement::Unknown(reason) => format!("execution unknown ({reason})"),
+                PipelinePlacement::Split {
+                    dialect,
+                    local_nodes,
+                    reason,
+                } => {
+                    if local_nodes.get(index).copied().unwrap_or(true) {
+                        reason
+                            .as_ref()
+                            .map_or_else(|| "⚙ VM".to_string(), |r| format!("⚙ VM ({r})"))
+                    } else {
+                        format!("⚡ SQL ({dialect})")
+                    }
+                }
+            });
+        }
+    }
+    let mut stages: Vec<_> = observations.stages.iter().collect();
+    stages.sort_unstable_by_key(|(span, _)| (span.end, span.start));
+    let Some(source) = stages.first().and_then(|(span, _)| sm.file(span.file)) else {
+        return Vec::new();
+    };
+    // All observations belong to this document. Walk its text once in end-offset
+    // order rather than rescanning a long inline pipeline's line for every stage.
+    let mut chars = source.source.char_indices().peekable();
+    let mut position = (0, 0);
+    let mut hints = Vec::new();
+    for (span, stage) in stages {
+        let Some(tags) = &stage.output_tags else {
+            continue;
+        };
+        while let Some((_, ch)) = chars.next_if(|(off, _)| *off < span.end as usize) {
+            if ch == '\n' {
+                position = (position.0 + 1, 0);
+            } else {
+                position.1 += ch.len_utf16();
             }
         }
+        let privacy = render_tags(tags);
+        let cleared = matches!(
+            stage.verb.as_str(),
+            "suppress_small_groups" | "suppress_small_cells" | "redact" | "pseudonymize"
+        ) && !stage.input_tags.diff(tags).is_empty();
+        let transition = if cleared { "declassifies -> " } else { "" };
+        let engine = engines
+            .remove(span)
+            .unwrap_or_else(|| "execution not analyzed".to_string());
+        hints.push((position, format!("{engine} | {transition}{privacy}")));
     }
-
-    // Also resolve `db.table(SchemaName, ...)` or `as: SchemaName`
-    for sname in extract_schema_hints_from_expr(root_expr) {
-        if let Some(tt) = schemas.get(&sname) {
-            return Some(tt.clone());
-        }
-    }
-    None
+    hints
 }
 
-fn extract_schema_hints_from_expr(expr: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for tok in expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            out.push(tok.to_string());
-        }
+fn render_tags(tags: &TagSet) -> String {
+    if tags.is_empty() {
+        "[public]".to_string()
+    } else {
+        format!("[{}]", tags.elems().join(", "))
     }
-    out
 }
 
-fn collect_all_table_schemas(
-    doc: &OpenDoc,
-    lock: Option<&SchemaLockFile>,
-) -> HashMap<String, TableTy> {
-    let mut map = HashMap::new();
-    if let Some(checked) = doc.checked.as_ref().or(doc.last_valid_checked.as_ref()) {
-        for cs in &checked.exec.schemas {
-            map.insert(cs.decl.name.clone(), cs.decl.schema.clone());
-        }
-    }
-    if let Some(parsed) = doc.parsed.as_ref().or(doc.last_valid_parsed.as_ref()) {
-        for item in &parsed.items {
-            if let TopItem::Schema(s) = item {
-                let cols = s
-                    .fields
-                    .iter()
-                    .map(|f| ColSpec {
-                        name: f.name.name.clone(),
-                        ty: ScalarTy::Text,
-                        tags: TagSet::of_list(f.tags.iter().map(|t| t.name.clone()).collect()),
-                        bucketed: false,
-                        agg_kind: AggKind::Raw,
-                    })
-                    .collect();
-                map.entry(s.name.name.clone()).or_insert_with(|| TableTy {
-                    cols,
-                    ..TableTy::default()
-                });
-            }
-        }
-    }
-    if let Some(lf) = lock {
-        for db in &lf.dbs {
-            for tbl in &db.tables {
-                let cols = tbl
-                    .cols
-                    .iter()
-                    .map(|c| ColSpec {
-                        name: c.name.clone(),
-                        ty: c.effective_scalar_ty(),
-                        tags: c.tags.clone(),
-                        bucketed: false,
-                        agg_kind: AggKind::Raw,
-                    })
-                    .collect();
-                map.entry(tbl.name.clone()).or_insert_with(|| TableTy {
-                    cols,
-                    ..TableTy::default()
-                });
-            }
-        }
-    }
-    map
+fn stage_at(observations: &ToolingObservations, dot: u32) -> Option<&ToolingStage> {
+    observations
+        .stages
+        .iter()
+        .filter(|(span, _)| span.start <= dot && dot < span.end)
+        .min_by_key(|(span, _)| span.end - span.start)
+        .map(|(_, stage)| stage)
 }
 
-fn find_var_table_ty(
-    doc: &OpenDoc,
-    checked: &CheckedProgram,
-    var_name: &str,
-    cursor_line: usize,
-) -> Option<TableTy> {
-    if let Some((sf, parsed)) = doc
-        .sm
-        .file(doc.fid)
-        .zip(doc.parsed.as_ref().or(doc.last_valid_parsed.as_ref()))
+fn dot_completion_bounds(line: &str, cursor: usize) -> Option<(usize, usize)> {
+    let name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
+    let mut start = cursor;
+    if start >= 2 && matches!(bytes[start - 1], b'?' | b'!') && name_byte(bytes[start - 2]) {
+        start -= 1;
+    }
+    while start > 0 && name_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    start = start.checked_sub(1)?;
+    if bytes[start] != b'.' {
+        return None;
+    }
+    let mut end = cursor;
+    while end < bytes.len() && name_byte(bytes[end]) {
+        end += 1;
+    }
+    if end > start + 1
+        && (bytes.get(end) == Some(&b'?') && bytes.get(end + 1) != Some(&b'?')
+            || bytes.get(end) == Some(&b'!') && bytes.get(end + 1) != Some(&b'='))
     {
-        for item in &parsed.items {
-            if let TopItem::Fn(func) = item {
-                let sl = sf.line_col(func.span.start).line.saturating_sub(1) as usize;
-                let el = sf.line_col(func.span.end).line.saturating_sub(1) as usize;
-                if cursor_line >= sl
-                    && cursor_line <= el
-                    && let Some(ef) = checked.exec.funs.iter().find(|f| f.name == func.name.name)
-                    && let Some(tt) = find_table_ty_in_exec_fun(ef, &checked.exec, var_name)
-                {
-                    return Some(tt);
-                }
-            }
-        }
+        end += 1;
     }
-    for ef in &checked.exec.funs {
-        if let Some(tt) = find_table_ty_in_exec_fun(ef, &checked.exec, var_name) {
-            return Some(tt);
-        }
-    }
-    None
+    Some((start, end))
 }
 
-fn find_table_ty_in_exec_fun(fun: &ExecFun, prog: &ExecProgram, var_name: &str) -> Option<TableTy> {
-    for (name, lty) in &fun.params {
-        if name == var_name
-            && let Ty::Table(tt) = &lty.ty
-        {
-            return Some(tt.clone());
-        }
-    }
-    let mut stack = vec![&fun.body];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            ExecExpr::LetE {
-                name,
-                lty,
-                bound,
-                body,
-            } => {
-                if name == var_name {
-                    if let Ty::Table(tt) = &lty.ty {
-                        return Some(tt.clone());
-                    }
-                    if let ExecExpr::Rel(plan) = bound.as_ref()
-                        && let Some(tt) = infer_exec_plan_schema(plan, prog)
-                    {
-                        return Some(tt);
-                    }
-                }
-                stack.push(body);
-                stack.push(bound);
-            }
-            ExecExpr::IfE {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                stack.push(else_br);
-                stack.push(then_br);
-                stack.push(cond);
-            }
-            ExecExpr::CaseE { scrut, arms } => {
-                for a in arms {
-                    stack.push(&a.body);
-                }
-                stack.push(scrut);
-            }
-            ExecExpr::Join {
-                params, rhs, body, ..
-            } => {
-                for (pn, plty) in params {
-                    if pn == var_name
-                        && let Ty::Table(tt) = &plty.ty
-                    {
-                        return Some(tt.clone());
-                    }
-                }
-                stack.push(body);
-                stack.push(rhs);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn apply_pipe_step_text(tt: &mut TableTy, step: &str) {
-    let Some(verb) = extract_pipe_verb(step) else {
-        return;
+fn is_column_dot(tokens: &[Token], dot: u32) -> bool {
+    let Some(index) = tokens
+        .iter()
+        .position(|t| t.span.start == dot && t.kind == TokenKind::Dot)
+    else {
+        return false;
     };
-    let args = step
-        .split_once('(')
-        .map(|(_, r)| r.trim_end().trim_end_matches(')'))
-        .unwrap_or("");
-    match verb {
-        "select" => {
-            let kept = extract_dot_col_args(args);
-            if !kept.is_empty() {
-                let kept_set: HashSet<String> = kept.into_iter().collect();
-                tt.cols.retain(|c| kept_set.contains(&c.name));
-            }
-        }
-        "drop" => {
-            let dropped: HashSet<String> = extract_dot_col_args(args).into_iter().collect();
-            tt.cols.retain(|c| !dropped.contains(&c.name));
-        }
-        "rename" => {
-            for part in args.split(',') {
-                if let Some((new_name, old_expr)) = part.split_once(':')
-                    && let Some(old_col) = old_expr.trim().strip_prefix('.')
-                {
-                    let old_name = old_col.trim();
-                    let new_name = new_name.trim();
-                    for c in &mut tt.cols {
-                        if c.name == old_name {
-                            c.name = new_name.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        "derive" => {
-            for part in args.split(',') {
-                if let Some((col_name, _)) = part.split_once(':') {
-                    let cname = col_name.trim();
-                    if !cname.is_empty() && !tt.cols.iter().any(|c| c.name == cname) {
-                        tt.cols.push(ColSpec {
-                            name: cname.to_string(),
-                            ty: ScalarTy::Text,
-                            tags: TagSet::empty(),
-                            bucketed: false,
-                            agg_kind: AggKind::Raw,
-                        });
-                    }
-                }
-            }
-        }
-        "group_by" => {
-            let gcols = extract_dot_col_args(args);
-            if !gcols.is_empty() {
-                tt.grouped_by = Some(gcols);
-            }
-        }
-        "summarize" => {
-            let group_names: HashSet<String> = tt
-                .grouped_by
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let mut next_cols: Vec<ColSpec> = tt
-                .cols
-                .iter()
-                .filter(|c| group_names.contains(&c.name))
-                .cloned()
-                .collect();
-            for part in args.split(',') {
-                if let Some((agg_name, _)) = part.split_once(':') {
-                    let aname = agg_name.trim();
-                    if !aname.is_empty() && !next_cols.iter().any(|c| c.name == aname) {
-                        next_cols.push(ColSpec {
-                            name: aname.to_string(),
-                            ty: ScalarTy::Int,
-                            tags: TagSet::empty(),
-                            bucketed: false,
-                            agg_kind: AggKind::Blending,
-                        });
-                    }
-                }
-            }
-            tt.cols = next_cols;
-            tt.summarized = true;
-        }
-        "suppress_small_groups" => {
-            tt.row_tags = TagSet::empty();
-            tt.order_tags = TagSet::empty();
-            for c in &mut tt.cols {
-                c.tags = TagSet::empty();
-            }
-        }
-        "redact" => {
-            for cname in extract_dot_col_args(args) {
-                for c in &mut tt.cols {
-                    if c.name == cname {
-                        c.tags = TagSet::empty();
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    // A row-column dot begins an expression, unlike a receiver's property-access dot.
+    index.checked_sub(1).is_none_or(|prev| {
+        matches!(
+            tokens[prev].kind,
+            TokenKind::LParen
+                | TokenKind::LBrack
+                | TokenKind::LBrace
+                | TokenKind::Comma
+                | TokenKind::Colon
+                | TokenKind::Assign
+                | TokenKind::Newline
+                | TokenKind::Pipe
+                | TokenKind::Eq
+                | TokenKind::Ne
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::KwAnd
+                | TokenKind::KwOr
+                | TokenKind::KwNot
+                | TokenKind::KwIf
+                | TokenKind::KwIn
+                | TokenKind::KwIs
+                | TokenKind::QQ
+                | TokenKind::DotDot
+                | TokenKind::TextHead { .. }
+                | TokenKind::TextMid { .. }
+        )
+    })
 }
 
-fn extract_dot_col_args(args: &str) -> Vec<String> {
-    args.split(',')
-        .filter_map(|raw| {
-            let t = raw.trim();
-            t.strip_prefix('.').map(|rest| {
-                rest.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .to_string()
-            })
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+fn missing_closers(tokens: &[Token], dot: u32) -> Option<String> {
+    let mut open = Vec::new();
+    for token in tokens {
+        let closer = match token.kind {
+            TokenKind::LParen => ')',
+            TokenKind::LBrack => ']',
+            TokenKind::LBrace => '}',
+            TokenKind::RParen | TokenKind::RBrack | TokenKind::RBrace => {
+                let expected = match token.kind {
+                    TokenKind::RParen => ')',
+                    TokenKind::RBrack => ']',
+                    _ => '}',
+                };
+                if open.pop().is_none_or(|(_, kind)| kind != expected) {
+                    return None;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        open.push((token.span.start, closer));
+    }
+    if open.len() > 8 || open.iter().any(|(start, _)| *start >= dot) {
+        return None;
+    }
+    Some(open.into_iter().rev().map(|(_, closer)| closer).collect())
 }
 
 fn format_col_detail(c: &ColSpec) -> String {
@@ -1317,48 +855,72 @@ fn format_col_detail(c: &ColSpec) -> String {
 fn make_quickfix_action(
     title: &str,
     uri: &str,
-    sl: usize,
-    sc: usize,
-    el: usize,
-    ec: usize,
+    version: Option<i64>,
+    position: Position,
     new_text: &str,
+    diagnostic: JsonValue,
 ) -> JsonValue {
+    let (line, col) = position;
+    let edits = JsonValue::Array(vec![JsonValue::Object(vec![
+        ("range".to_string(), lsp_range_json(line, col, line, col)),
+        ("newText".to_string(), JsonValue::Str(new_text.to_string())),
+    ])]);
+    let edit = if let Some(version) = version {
+        (
+            "documentChanges".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                (
+                    "textDocument".to_string(),
+                    JsonValue::Object(vec![
+                        ("uri".to_string(), JsonValue::Str(uri.to_string())),
+                        (
+                            "version".to_string(),
+                            JsonValue::Number(version.to_string()),
+                        ),
+                    ]),
+                ),
+                ("edits".to_string(), edits),
+            ])]),
+        )
+    } else {
+        (
+            "changes".to_string(),
+            JsonValue::Object(vec![(uri.to_string(), edits)]),
+        )
+    };
     JsonValue::Object(vec![
         ("title".to_string(), JsonValue::Str(title.to_string())),
         ("kind".to_string(), JsonValue::Str("quickfix".to_string())),
         (
-            "edit".to_string(),
-            JsonValue::Object(vec![(
-                "changes".to_string(),
-                JsonValue::Object(vec![(
-                    uri.to_string(),
-                    JsonValue::Array(vec![JsonValue::Object(vec![
-                        ("range".to_string(), lsp_range_json(sl, sc, el, ec)),
-                        ("newText".to_string(), JsonValue::Str(new_text.to_string())),
-                    ])]),
-                )]),
-            )]),
+            "diagnostics".to_string(),
+            JsonValue::Array(vec![diagnostic]),
         ),
+        ("edit".to_string(), JsonValue::Object(vec![edit])),
+    ])
+}
+
+fn lsp_position_json((line, col): Position) -> JsonValue {
+    JsonValue::Object(vec![
+        ("line".to_string(), JsonValue::Number(line.to_string())),
+        ("character".to_string(), JsonValue::Number(col.to_string())),
     ])
 }
 
 fn lsp_range_json(sl: usize, sc: usize, el: usize, ec: usize) -> JsonValue {
     JsonValue::Object(vec![
-        (
-            "start".to_string(),
-            JsonValue::Object(vec![
-                ("line".to_string(), JsonValue::Number(sl.to_string())),
-                ("character".to_string(), JsonValue::Number(sc.to_string())),
-            ]),
-        ),
-        (
-            "end".to_string(),
-            JsonValue::Object(vec![
-                ("line".to_string(), JsonValue::Number(el.to_string())),
-                ("character".to_string(), JsonValue::Number(ec.to_string())),
-            ]),
-        ),
+        ("start".to_string(), lsp_position_json((sl, sc))),
+        ("end".to_string(), lsp_position_json((el, ec))),
     ])
+}
+
+fn ranges_intersect((a, b): Range, (c, d): Range) -> bool {
+    if a == b {
+        (c <= a && a < d) || (c == d && a == c)
+    } else if c == d {
+        a <= c && c < b
+    } else {
+        a < d && c < b
+    }
 }
 
 fn make_code_lens(line: usize, title: &str, cmd: &str, uri: &str) -> JsonValue {
@@ -1388,12 +950,22 @@ fn hover_markdown(md: &str) -> JsonValue {
     )])
 }
 
-fn completion_item(label: &str, detail: &str, kind: u8) -> JsonValue {
-    JsonValue::Object(vec![
+fn completion_item(label: &str, detail: &str, kind: u8, range: Option<&JsonValue>) -> JsonValue {
+    let mut item = vec![
         ("label".to_string(), JsonValue::Str(label.to_string())),
         ("detail".to_string(), JsonValue::Str(detail.to_string())),
         ("kind".to_string(), JsonValue::Number(kind.to_string())),
-    ])
+    ];
+    if let Some(range) = range {
+        item.push((
+            "textEdit".to_string(),
+            JsonValue::Object(vec![
+                ("range".to_string(), range.clone()),
+                ("newText".to_string(), JsonValue::Str(label.to_string())),
+            ]),
+        ));
+    }
+    JsonValue::Object(item)
 }
 
 fn line_col_to_utf16(sm: &SourceMap, file_id: FileId, lc: LineCol) -> (usize, usize) {
@@ -1447,19 +1019,27 @@ fn diag_to_lsp(d: &Diagnostic, sm: &SourceMap) -> JsonValue {
     ])
 }
 
+fn document_uri(params: &JsonValue) -> Option<&str> {
+    params.get("textDocument")?.get("uri")?.as_str()
+}
+
+fn parse_position(pos: &JsonValue) -> Option<Position> {
+    Some((
+        usize::try_from(pos.get("line")?.as_i64()?).ok()?,
+        usize::try_from(pos.get("character")?.as_i64()?).ok()?,
+    ))
+}
+
+fn parse_range(range: &JsonValue) -> Option<Range> {
+    let start = parse_position(range.get("start")?)?;
+    let end = parse_position(range.get("end")?)?;
+    (start <= end).then_some((start, end))
+}
+
 fn extract_doc_pos(params: Option<&JsonValue>) -> Option<(&str, usize, usize)> {
     let p = params?;
-    let uri = p.get("textDocument")?.get("uri")?.as_str()?;
-    let pos = p.get("position")?;
-    let line = pos
-        .get("line")?
-        .as_i64()
-        .and_then(|n| usize::try_from(n).ok())?;
-    let col = pos
-        .get("character")?
-        .as_i64()
-        .and_then(|n| usize::try_from(n).ok())?;
-    Some((uri, line, col))
+    let (line, col) = parse_position(p.get("position")?)?;
+    Some((document_uri(p)?, line, col))
 }
 
 /// Convert an LSP UTF-16 character column offset on `line_str` to a valid UTF-8 byte index.
@@ -1517,30 +1097,49 @@ fn jsonrpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
 ///
 /// # Errors
 /// Returns an I/O error if reading fails, `Content-Length` is malformed, or the frame exceeds
-/// `MAX_LSP_CONTENT_LENGTH` (16 MiB).
+/// the header (8 KiB) or body (16 MiB) limit.
 pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut content_len: Option<usize> = None;
-    let mut saw_header = false;
+    let mut total = 0;
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            if !saw_header {
-                return Ok(None);
-            }
+        line.clear();
+        // Bound the read itself: an unterminated line could otherwise allocate indefinitely.
+        let remaining = MAX_LSP_HEADER_LENGTH - total;
+        let n = reader
+            .take((remaining + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header exceeds maximum 8192 bytes",
+            ));
+        }
+        if n == 0 && total == 0 {
+            return Ok(None);
+        }
+        if line.last() != Some(&b'\n') {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated LSP header before body",
             ));
         }
-        saw_header = true;
-        let trimmed = line.trim();
+        total += n;
+        let trimmed = std::str::from_utf8(&line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
         {
+            if content_len.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate LSP Content-Length header",
+                ));
+            }
             let len = v.trim().parse::<usize>().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1566,7 +1165,9 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> 
     };
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Write one `Content-Length`-framed LSP message body to `out`.

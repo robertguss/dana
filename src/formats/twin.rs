@@ -1,21 +1,24 @@
 //! Aggregate-only multi-table Gaussian-copula synthetic twin extractor & synthesizer (`dana twin`).
 //!
-//! Reads source tables strictly via `dana.policy`-compliant aggregates (`min_group_size` + optional
-//! Laplace DP noise) — never copying raw sensitive rows into the extracted [`TwinProfile`] or
-//! synthesized output — and preserves cross-column correlations via pure-Rust Cholesky Gaussian
-//! copulas and multi-table foreign-key referential integrity.
+//! Profiles source tables with thresholded text and optional Laplace noise on selected
+//! statistics (not a differential-privacy guarantee). Generates correlated synthetic rows using
+//! pure-Rust Cholesky Gaussian copulas and links generated foreign keys.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use crate::core::bigint::{BigInt, DEC_SCALE};
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TagSet};
 use crate::db::{open_connection, quote_sql_ident};
+use crate::ffi::crypto::os_random_bytes;
 use crate::ffi::sqlite::{SqliteConn, SqliteOpenMode};
 use crate::formats::crypto::{Sha256, sha256 as sha256_bytes, to_hex_lower};
 use crate::formats::csv::{push_csv_escaped, render_csv_cell, sanitize_csv_formula_cell};
@@ -172,7 +175,6 @@ pub struct TwinProfile {
 pub struct TwinExtractOpts {
     pub min_group_size: usize,
     pub epsilon: Option<f64>,
-    pub seed: u64,
     pub explicit_fks: Vec<FkSpec>,
 }
 
@@ -181,7 +183,6 @@ impl Default for TwinExtractOpts {
         Self {
             min_group_size: 5,
             epsilon: None,
-            seed: 42,
             explicit_fks: Vec::new(),
         }
     }
@@ -218,28 +219,33 @@ pub struct TwinArtifactResult {
 
 /// Extract an aggregate-only [`TwinProfile`] from one or more in-memory `(table_name, VmTable)`
 /// sources without copying any raw sensitive records.
-#[must_use]
+///
+/// # Errors
+/// Returns an error if the noise budget or statistics cannot be represented, or if the
+/// operating system's cryptographic random source fails.
 pub fn extract_multi_table_profile(
     sources: &[(String, Arc<VmTable>)],
     opts: &TwinExtractOpts,
-) -> TwinProfile {
+) -> Result<TwinProfile, String> {
     let min_k = opts.min_group_size.max(2);
-    let mut rng = if opts.epsilon.is_some() {
-        NoiseRng::Csprng
-    } else {
-        NoiseRng::Deterministic(DeterministicRng::seed_from_u64(
-            opts.seed ^ 0x51a7_c0de_f00d_beef,
-        ))
-    };
+    let col_count = sources
+        .iter()
+        .map(|(_, t)| t.cols.len())
+        .sum::<usize>()
+        .max(1);
+    let eps_col = opts
+        .epsilon
+        .map(|eps| {
+            let share = eps / col_count as f64;
+            if !share.is_finite() || share * (0.40 / 11.0) < f64::MIN_POSITIVE {
+                return Err("twin epsilon is outside the supported noise budget range".to_string());
+            }
+            Ok(share)
+        })
+        .transpose()?;
     let mut tables = Vec::with_capacity(sources.len());
     for (name, tv) in sources {
-        tables.push(extract_table_profile(
-            name,
-            tv,
-            min_k,
-            opts.epsilon,
-            &mut rng,
-        ));
+        tables.push(extract_table_profile(name, tv, min_k, eps_col)?);
     }
 
     let mut fk_specs = opts.explicit_fks.clone();
@@ -285,12 +291,12 @@ pub fn extract_multi_table_profile(
         }
     }
 
-    TwinProfile {
+    Ok(TwinProfile {
         min_group_size: min_k,
         epsilon: opts.epsilon,
         tables,
         foreign_keys,
-    }
+    })
 }
 
 fn column_vals(tv: &VmTable, ci: usize) -> impl Iterator<Item = Val> + '_ {
@@ -336,16 +342,12 @@ fn extract_table_profile(
     name: &str,
     tv: &VmTable,
     min_k: usize,
-    epsilon: Option<f64>,
-    rng: &mut NoiseRng,
-) -> TableTwinProfile {
+    eps_col: Option<f64>,
+) -> Result<TableTwinProfile, String> {
     let n = tv.total_rows();
     let mut cols = Vec::with_capacity(tv.cols.len());
     let mut numeric_col_indices = Vec::new();
     let mut numeric_series: Vec<Vec<Option<f64>>> = Vec::new();
-
-    let public_col_count = tv.cols.iter().filter(|c| c.tags.is_empty()).count().max(1);
-    let eps_col = epsilon.map(|eps| (eps / (public_col_count as f64)).max(1e-6));
 
     for (ci, col) in tv.cols.iter().enumerate() {
         let tags = col.tags.elems().to_vec();
@@ -357,9 +359,7 @@ fn extract_table_profile(
         } else {
             let raw = (null_count as f64) / (n as f64);
             if let Some(ec) = eps_col {
-                let eps_null = (ec * 0.15).max(1e-6);
-                (raw + sample_snapping_laplace(rng, 1.0 / (eps_null * (n.max(1) as f64)), 0.0, 1.0))
-                    .clamp(0.0, 1.0)
+                (raw + sample_laplace(noise_scale(1.0, ec * 0.15, n)?)?).clamp(0.0, 1.0)
             } else {
                 raw
             }
@@ -367,7 +367,7 @@ fn extract_table_profile(
         let unique = n >= 2 && distinct;
 
         let base_ty = unwrap_opt_ty(&col.ty);
-        let eps_body = eps_col.map(|ec| (ec * 0.85).max(1e-6));
+        let eps_body = eps_col.map(|ec| ec * 0.85);
         let marginal = if is_sensitive {
             let mut total_len = 0usize;
             let mut cnt = 0usize;
@@ -399,7 +399,7 @@ fn extract_table_profile(
                     }
                     numeric_col_indices.push(ci);
                     numeric_series.push(series);
-                    build_numeric_marginal(&mut vals, eps_body, rng)
+                    build_numeric_marginal(&mut vals, eps_col)?
                 }
                 ScalarTy::Bool => {
                     let mut t_cnt = 0usize;
@@ -420,9 +420,7 @@ fn extract_table_profile(
                     let rate = if let Some(eb) = eps_body
                         && total > 0
                     {
-                        (raw_rate
-                            + sample_snapping_laplace(rng, 1.0 / (eb * (total as f64)), 0.0, 1.0))
-                        .clamp(0.0, 1.0)
+                        (raw_rate + sample_laplace(noise_scale(1.0, eb, total)?)?).clamp(0.0, 1.0)
                     } else {
                         raw_rate
                     };
@@ -445,13 +443,13 @@ fn extract_table_profile(
                             } else {
                                 v
                             };
-                            let wd = (day + 4).rem_euclid(7) as usize;
+                            let wd = ((day.rem_euclid(7) + 4) % 7) as usize;
                             wk[wd] += 1.0;
                         }
                     }
                     vals.sort_unstable();
                     let true_min = vals.first().copied().unwrap_or(20_000);
-                    let true_max = vals.last().copied().unwrap_or(true_min + 30);
+                    let true_max = vals.last().copied().unwrap_or(20_030);
                     let (min_val, max_val) = match eps_body {
                         Some(eb) if !vals.is_empty() => {
                             let clip_idx = if vals.len() >= 10 {
@@ -461,21 +459,23 @@ fn extract_table_profile(
                             };
                             let clip_lo = vals[clip_idx];
                             let clip_hi = vals[vals.len() - 1 - clip_idx];
-                            let span = (clip_hi.saturating_sub(clip_lo) as f64).max(1.0);
-                            let eps_bound = (eb * 0.5).max(1e-6);
-                            let scale = (span / (eps_bound * (vals.len() as f64))).max(1.0);
-                            let mut lo =
-                                clip_lo.saturating_add(sample_discrete_laplace(rng, scale));
-                            let mut hi =
-                                clip_hi.saturating_add(sample_discrete_laplace(rng, scale));
-                            if true_min < true_max && lo == true_min {
-                                let nudge = sample_discrete_laplace(rng, scale).abs().max(1);
-                                lo = lo.saturating_add(nudge);
-                            }
-                            if true_min < true_max && hi == true_max {
-                                let nudge = sample_discrete_laplace(rng, scale).abs().max(1);
-                                hi = hi.saturating_sub(nudge);
-                            }
+                            let span = (clip_hi.abs_diff(clip_lo) as f64).max(1.0);
+                            let scale = noise_scale(span, eb * 0.5, vals.len())?;
+                            let perturb = |v: i64| -> Result<i64, String> {
+                                let shifted =
+                                    v.saturating_add(sample_laplace(scale)?.round() as i64);
+                                // Stay inside the ISO date/timestamp formatter's four-digit years.
+                                let first_day = crate::formats::time::days_from_civil(0, 1, 1);
+                                let last_day = crate::formats::time::days_from_civil(9999, 12, 31);
+                                let (min, max) = if is_ts {
+                                    let day_us = 86_400_000_000_i64;
+                                    (first_day * day_us, (last_day + 1) * day_us - 1)
+                                } else {
+                                    (first_day, last_day)
+                                };
+                                Ok(shifted.clamp(min, max))
+                            };
+                            let (lo, hi) = (perturb(clip_lo)?, perturb(clip_hi)?);
                             (lo.min(hi), lo.max(hi))
                         }
                         _ => (true_min, true_max),
@@ -487,7 +487,7 @@ fn extract_table_profile(
                         weekday_weights: wk,
                     }
                 }
-                _ => text_marginal(tv, ci, &col.name, min_k, eps_body, rng),
+                _ => text_marginal(tv, ci, &col.name, min_k, eps_body)?,
             }
         };
 
@@ -504,21 +504,22 @@ fn extract_table_profile(
 
     let corr_matrix = compute_gaussian_copula_corr(&numeric_series, n);
 
-    TableTwinProfile {
+    Ok(TableTwinProfile {
         name: name.to_string(),
         row_count: n,
         cols,
         numeric_col_indices,
         corr_matrix,
-    }
+    })
 }
 
-fn noisy_count(cnt: usize, epsilon: Option<f64>, rng: &mut NoiseRng) -> f64 {
+fn noisy_count(cnt: usize, epsilon: Option<f64>) -> Result<f64, String> {
     if let Some(eps) = epsilon {
-        let noisy = (cnt as i64).saturating_add(sample_discrete_laplace(rng, 1.0 / eps.max(1e-6)));
-        (noisy.max(1)) as f64
+        let noisy =
+            (cnt as i64).saturating_add(sample_discrete_laplace(noise_scale(1.0, eps, 1)?)?);
+        Ok(noisy.max(1) as f64)
     } else {
-        cnt as f64
+        Ok(cnt as f64)
     }
 }
 
@@ -535,8 +536,7 @@ fn text_marginal(
     col_name: &str,
     min_k: usize,
     epsilon: Option<f64>,
-    rng: &mut NoiseRng,
-) -> ColMarginal {
+) -> Result<ColMarginal, String> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for v in column_vals(tv, ci) {
         if let Some(inner) = present(&v) {
@@ -551,15 +551,15 @@ fn text_marginal(
     let mut suppressed = 0usize;
     for (k, &cnt) in &counts {
         if cnt >= min_k {
-            kept.push((k.clone(), noisy_count(cnt, epsilon, rng)));
+            kept.push((k.clone(), noisy_count(cnt, epsilon)?));
         } else {
             suppressed += cnt;
         }
     }
     if kept.is_empty()
-        && let Some(format) = text_format(&counts, min_k, epsilon, rng)
+        && let Some(format) = text_format(&counts, min_k, epsilon)?
     {
-        return format;
+        return Ok(format);
     }
     if suppressed > 0 && kept.is_empty() {
         kept.push((format!("synthetic_{col_name}_value"), suppressed as f64));
@@ -567,7 +567,7 @@ fn text_marginal(
         kept.push(("_other".to_string(), suppressed as f64));
     }
     normalize_weights(&mut kept);
-    ColMarginal::Categorical { categories: kept }
+    Ok(ColMarginal::Categorical { categories: kept })
 }
 
 fn char_class(ch: char) -> TemplateChar {
@@ -586,8 +586,7 @@ fn text_format(
     counts: &BTreeMap<String, usize>,
     min_k: usize,
     epsilon: Option<f64>,
-    rng: &mut NoiseRng,
-) -> Option<ColMarginal> {
+) -> Result<Option<ColMarginal>, String> {
     let mut shapes: BTreeMap<Vec<TemplateChar>, (usize, Vec<TemplateChar>)> = BTreeMap::new();
     for (value, &cnt) in counts {
         let (rows, template) = shapes
@@ -603,10 +602,10 @@ fn text_format(
     let mut weighted: Vec<(Vec<TemplateChar>, f64)> = shapes
         .into_values()
         .filter(|(rows, _)| *rows >= min_k)
-        .map(|(rows, template)| (template, noisy_count(rows, epsilon, rng)))
-        .collect();
+        .map(|(rows, template)| Ok((template, noisy_count(rows, epsilon)?)))
+        .collect::<Result<_, String>>()?;
     if weighted.is_empty() {
-        return None;
+        return Ok(None);
     }
     weighted.sort_by(|a, b| b.1.total_cmp(&a.1));
     normalize_weights(&mut weighted);
@@ -618,101 +617,86 @@ fn text_format(
             (template, share)
         })
         .unzip();
-    Some(ColMarginal::TextFormat {
+    Ok(Some(ColMarginal::TextFormat {
         templates,
         cumulative_shares,
-    })
+    }))
 }
 
-fn build_numeric_marginal(
-    vals: &mut [f64],
-    epsilon: Option<f64>,
-    rng: &mut NoiseRng,
-) -> ColMarginal {
+fn build_numeric_marginal(vals: &mut [f64], eps_col: Option<f64>) -> Result<ColMarginal, String> {
     if vals.is_empty() {
-        return ColMarginal::Numeric {
+        return Ok(ColMarginal::Numeric {
             min: 0.0,
             max: 1.0,
             mean: 0.5,
             stddev: 0.25,
             quantiles: vec![0.0, 1.0],
-        };
+        });
     }
     vals.sort_by(f64::total_cmp);
     let n = vals.len();
     let true_min = vals[0];
     let true_max = vals[n - 1];
-    let raw_mean = vals.iter().sum::<f64>() / (n as f64);
-    let var = vals.iter().map(|v| (v - raw_mean).powi(2)).sum::<f64>() / (n.max(1) as f64);
-    let stddev = var.sqrt();
+    let raw_mean = finite_twin_stat(vals.iter().sum::<f64>() / (n as f64))?;
+    let var = vals.iter().map(|v| (v - raw_mean).powi(2)).sum::<f64>() / (n as f64);
+    let stddev = finite_twin_stat(var.sqrt())?;
 
-    let (min, max, clip_lo, clip_hi, span) = if let Some(eb) = epsilon {
+    let (min, max, clip_lo, clip_hi) = if let Some(ec) = eps_col {
         let clip_idx = if n >= 20 { n / 20 } else { 0 };
         let c_lo = vals[clip_idx];
         let c_hi = vals[n - 1 - clip_idx];
-        let c_span = (c_hi - c_lo).abs().max(1e-9);
-        let eps_bound = (eb * (0.125 / 0.85)).max(1e-6);
-        let scale = c_span / (eps_bound * (n as f64));
-        let lo = c_lo + sample_snapping_laplace(rng, scale, -c_span, c_span);
-        let hi = c_hi + sample_snapping_laplace(rng, scale, -c_span, c_span);
-        let ord_lo = lo.min(hi);
-        let ord_hi = lo.max(hi).max(ord_lo + 1e-9);
-        (
-            ord_lo,
-            ord_hi,
-            c_lo,
-            c_hi,
-            (ord_hi - ord_lo).abs().max(1e-9),
-        )
+        let span = finite_twin_stat(c_hi - c_lo)?.max(1e-9);
+        let scale = noise_scale(span, ec * 0.125, n)?;
+        let lo = finite_twin_stat(c_lo + sample_laplace(scale)?.clamp(-span, span))?;
+        let hi = finite_twin_stat(c_hi + sample_laplace(scale)?.clamp(-span, span))?;
+        (lo.min(hi), lo.max(hi), c_lo, c_hi)
     } else {
-        (
-            true_min,
-            true_max,
-            true_min,
-            true_max,
-            (true_max - true_min).abs().max(1e-9),
-        )
+        (true_min, true_max, true_min, true_max)
     };
 
-    let clipped_mean = if epsilon.is_some() {
-        vals.iter().map(|&v| v.clamp(clip_lo, clip_hi)).sum::<f64>() / (n as f64)
-    } else {
-        raw_mean
-    };
-    let mean = if let Some(eb) = epsilon {
-        let eps_mean = (eb * (0.20 / 0.85)).max(1e-6);
-        (clipped_mean + sample_snapping_laplace(rng, span / (eps_mean * (n as f64)), min, max))
-            .clamp(min, max)
+    let span = finite_twin_stat(max - min)?.max(1e-9);
+    let mean = if let Some(ec) = eps_col {
+        let clipped = finite_twin_stat(
+            vals.iter().map(|&v| v.clamp(clip_lo, clip_hi)).sum::<f64>() / (n as f64),
+        )?;
+        (clipped + sample_laplace(noise_scale(span, ec * 0.20, n)?)?).clamp(min, max)
     } else {
         raw_mean
     };
 
-    let eps_q = epsilon.map(|eb| ((eb * (0.40 / 0.85)) / 11.0).max(1e-6));
+    let quantile_scale = eps_col
+        .map(|ec| noise_scale(span, ec * (0.40 / 11.0), n))
+        .transpose()?;
     let mut quantiles = Vec::with_capacity(11);
     for step in 0..=10 {
         let pos = ((step as f64) / 10.0) * ((n - 1) as f64);
         let lo = pos.floor() as usize;
         let hi = pos.ceil() as usize;
         let frac = pos - (lo as f64);
-        let mut q = if epsilon.is_some() {
+        let mut q = finite_twin_stat(
             vals[lo].clamp(clip_lo, clip_hi) * (1.0 - frac)
-                + vals[hi].clamp(clip_lo, clip_hi) * frac
-        } else {
-            vals[lo] * (1.0 - frac) + vals[hi] * frac
-        };
-        if let Some(eq) = eps_q {
-            q = (q + sample_snapping_laplace(rng, span / (eq * (n as f64)), min, max))
-                .clamp(min, max);
+                + vals[hi].clamp(clip_lo, clip_hi) * frac,
+        )?;
+        if let Some(scale) = quantile_scale {
+            q = (q + sample_laplace(scale)?).clamp(min, max);
         }
         quantiles.push(q);
     }
     quantiles.sort_by(f64::total_cmp);
-    ColMarginal::Numeric {
+    Ok(ColMarginal::Numeric {
         min,
         max,
         mean,
         stddev,
         quantiles,
+    })
+}
+
+fn finite_twin_stat(value: f64) -> Result<f64, String> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("twin numeric statistics exceed the supported finite range".to_string())
     }
 }
 
@@ -937,70 +921,97 @@ pub fn cholesky_lower(corr: &[Vec<f64>]) -> Vec<Vec<f64>> {
     eye
 }
 
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    match create_private_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
+struct TwinStaging(PathBuf);
+
+impl TwinStaging {
+    fn new(parent: &Path) -> Result<Self, String> {
+        for _ in 0..16 {
+            let mut nonce = [0; 16];
+            os_random_bytes(&mut nonce)?;
+            let path = parent.join(format!(".dana-twin-{}", to_hex_lower(&nonce)));
+            match create_private_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Err("could not allocate a private twin staging directory".to_string())
+    }
+
+    fn reserve(&self, dst: &Path) -> Result<PathBuf, String> {
+        let name = dst.file_name().ok_or("missing twin destination filename")?;
+        let path = self.0.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", dst.display()))?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", dst.display()))?;
+        drop(file);
+        Ok(path)
+    }
+}
+
+impl Drop for TwinStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Synthesize a coherent multi-table synthetic twin from an aggregate-only [`TwinProfile`]
-/// and write the output artifact plus `twin-manifest.json`.
+/// and write the output artifact plus its JSON manifest.
 ///
 /// # Errors
-/// Returns an error string on I/O, Parquet, CSV, or SQLite serialization errors.
-fn set_private_file_perms(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-fn set_private_dir_perms(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
+/// Returns an error on invalid artifact paths or if writing or publishing an artifact fails.
 pub fn synthesize_twin(
     profile: &TwinProfile,
     out_path: &Path,
     opts: &TwinSynthOpts,
 ) -> Result<TwinArtifactResult, String> {
-    let mut staged = Vec::new();
-    let result = stage_twin(profile, out_path, opts, &mut staged).and_then(|res| {
-        for (partial, dst) in &staged {
-            set_private_file_perms(partial)?;
-            fs::rename(partial, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        }
-        Ok(res)
-    });
-    if result.is_err() {
-        for (partial, _) in &staged {
-            let _ = fs::remove_file(partial);
-        }
-    }
-    result
+    synthesize_twin_checked(profile, out_path, opts, |dst| Ok(dst.to_path_buf()))
 }
 
-fn stage(staged: &mut Vec<(PathBuf, PathBuf)>, dst: &Path) -> PathBuf {
-    let mut partial = dst.as_os_str().to_os_string();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    staged.push((partial.clone(), dst.to_path_buf()));
-    partial
-}
-
-fn stage_twin(
+pub(crate) fn synthesize_twin_checked(
     profile: &TwinProfile,
     out_path: &Path,
     opts: &TwinSynthOpts,
-    staged: &mut Vec<(PathBuf, PathBuf)>,
+    mut check_destination: impl FnMut(&Path) -> Result<PathBuf, String>,
 ) -> Result<TwinArtifactResult, String> {
+    if out_path.as_os_str().is_empty() || out_path.components().any(|c| c == Component::ParentDir) {
+        return Err("twin output path cannot be empty or contain `..`".to_string());
+    }
+    let mut names = HashSet::new();
+    for table in &profile.tables {
+        if !names.insert(&table.name) {
+            return Err(format!("duplicate twin table name `{}`", table.name));
+        }
+    }
     let ordered = topo_order_twin_tables(profile);
     let table_ext = match opts.format {
         TwinOutputFormat::Sqlite => None,
@@ -1018,22 +1029,61 @@ fn stage_twin(
             ordered.len()
         ));
     }
-    let (dir, manifest_path) = if one_file {
+    let (manifest_path, mut destinations) = if one_file {
         (
-            out_path.parent().filter(|p| !p.as_os_str().is_empty()),
             out_path.with_extension("twin-manifest.json"),
+            vec![out_path.to_path_buf()],
         )
     } else {
-        (Some(out_path), out_path.join("twin-manifest.json"))
-    };
-    if let Some(dir) = dir {
-        let existed = dir.exists();
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if !existed || !one_file {
-            set_private_dir_perms(dir)?;
+        let ext = table_ext.ok_or("twin bundle needs a file extension")?;
+        let mut paths = Vec::with_capacity(ordered.len() + 1);
+        for table in &ordered {
+            let name = &table.name;
+            if name.contains(['/', '\\', ':', '\0'])
+                || !matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                )
+            {
+                return Err(format!("invalid twin bundle table filename `{name}`"));
+            }
+            paths.push(out_path.join(format!("{name}.{ext}")));
         }
+        (out_path.join("twin-manifest.json"), paths)
+    };
+    destinations.push(manifest_path.clone());
+    let mut filenames = HashSet::new();
+    let mut checked = Vec::with_capacity(destinations.len());
+    for dst in &destinations {
+        let name = dst.file_name().ok_or("missing twin destination filename")?;
+        if !filenames.insert(name.to_ascii_lowercase()) {
+            return Err(format!("conflicting twin destination `{}`", dst.display()));
+        }
+        let path = check_destination(dst)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(format!(
+                    "twin destination `{}` is a directory",
+                    dst.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", dst.display())),
+        }
+        checked.push(path);
     }
 
+    let dir = checked[0].parent().ok_or("missing twin output directory")?;
+    if checked.iter().any(|path| path.parent() != Some(dir)) {
+        return Err("twin destinations resolve to different output directories".to_string());
+    }
+    ensure_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let staging = TwinStaging::new(dir)?;
+    let staged = destinations
+        .iter()
+        .map(|dst| staging.reserve(dst))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut generator = TwinGenerator {
         profile,
         opts,
@@ -1045,23 +1095,17 @@ fn stage_twin(
     let mut artifacts = Vec::new();
     match table_ext {
         None => {
-            let partial = stage(staged, out_path);
-            let row_counts = write_twin_sqlite(&partial, &ordered, &mut generator)?;
+            let partial = &staged[0];
+            let row_counts = write_twin_sqlite(partial, &ordered, &mut generator)?;
             tables.extend(ordered.into_iter().zip(row_counts));
-            artifacts.push((out_path.display().to_string(), sha256_file(&partial)?));
+            artifacts.push((out_path.display().to_string(), sha256_file(partial)?));
         }
-        Some(ext) => {
-            for tprof in ordered {
-                let dst = if one_file {
-                    out_path.to_path_buf()
-                } else {
-                    out_path.join(format!("{}.{ext}", tprof.name))
-                };
-                let partial = stage(staged, &dst);
+        Some(_) => {
+            for ((tprof, dst), partial) in ordered.into_iter().zip(&destinations).zip(&staged) {
                 let (rows, hash) = if opts.format == TwinOutputFormat::Csv {
-                    write_twin_csv(&partial, tprof, &mut generator)?
+                    write_twin_csv(partial, tprof, &mut generator)?
                 } else {
-                    write_twin_parquet(&partial, tprof, &mut generator)?
+                    write_twin_parquet(partial, tprof, &mut generator)?
                 };
                 tables.push((tprof, rows));
                 artifacts.push((dst.display().to_string(), hash));
@@ -1076,9 +1120,12 @@ fn stage_twin(
         opts,
         generator.zero_real_sensitive_records,
     );
-    let manifest_partial = stage(staged, &manifest_path);
-    fs::write(&manifest_partial, &manifest_json)
+    let manifest_partial = staged.last().ok_or("missing staged twin manifest")?;
+    fs::write(manifest_partial, &manifest_json)
         .map_err(|e| format!("{}: {e}", manifest_partial.display()))?;
+    for (partial, dst) in staged.iter().zip(checked) {
+        fs::rename(partial, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
 
     Ok(TwinArtifactResult {
         out_path: out_path.to_path_buf(),
@@ -1218,6 +1265,134 @@ fn parent_link<'a>(
     })
 }
 
+// Fit an integer population, not random parent weights. Drawing with replacement
+// from weights would add multinomial variance on top of the intended fanout.
+fn fanout_counts(parents: usize, matches: usize, mean: f64, stddev: f64) -> Vec<usize> {
+    let mut counts = vec![0; parents];
+    if matches == 0 {
+        return counts;
+    }
+    let total = matches as f64;
+    let population_mean = total / parents as f64;
+    let cv = if mean > 0.0 { stddev / mean } else { 0.0 };
+    // E[count²] = mean² + variance; retain the relative dispersion at the
+    // requested scale, subject to the integer and fixed-total constraints.
+    let target = parents as f64 * population_mean.powi(2) * (1.0 + cv.powi(2));
+    let max_active = parents.min(matches);
+    let balanced_squares = |active: usize| {
+        let (base, extra) = (matches / active, matches % active);
+        (active - extra) as f64 * (base as f64).powi(2) + extra as f64 * (base as f64 + 1.0).powi(2)
+    };
+    let mut active = ((parents as f64 / (1.0 + cv.powi(2))).ceil() as usize).clamp(1, max_active);
+    while active < max_active && balanced_squares(active) > target {
+        active += 1;
+    }
+    let (base, extra) = (matches / active, matches % active);
+    for (i, count) in counts[..active].iter_mut().enumerate() {
+        *count = base + usize::from(i < extra);
+    }
+    if active > 1 {
+        // Bridge adjacent balanced populations by transferring a whole number
+        // of draws from the smallest positive count to the largest.
+        let first = counts[0];
+        let last = counts[active - 1];
+        let gap = target - balanced_squares(active);
+        let extra_squares = |n: usize| 2.0 * n as f64 * ((first - last) as f64 + n as f64);
+        let (mut lo, mut hi) = (0, last);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if extra_squares(mid) < gap {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 && (extra_squares(lo - 1) - gap).abs() <= (extra_squares(lo) - gap).abs() {
+            lo -= 1;
+        }
+        counts[0] += lo;
+        counts[active - 1] -= lo;
+    }
+    counts
+}
+
+fn draw_index(rng: &mut DeterministicRng, bound: usize) -> usize {
+    let n = bound as u64;
+    let cutoff = n.wrapping_neg() % n;
+    loop {
+        let draw = rng.next_u64();
+        if draw >= cutoff {
+            return (draw % n) as usize;
+        }
+    }
+}
+
+enum FkDraw {
+    Null,
+    Parent(usize),
+    Unmatched,
+}
+
+struct FkDraws {
+    nulls: usize,
+    unmatched: usize,
+    // Subtree totals sample the remaining parent quotas without replacement.
+    tree: Vec<usize>,
+}
+
+impl FkDraws {
+    fn new(link: &ParentLink<'_>, rows: usize, null_rate: f64, rng: &mut DeterministicRng) -> Self {
+        let nulls = (((rows as f64) * null_rate).round() as usize).min(rows);
+        let present = rows - nulls;
+        let matched = (((present as f64) * link.overlap_rate).round() as usize).min(present);
+        let mut counts = fanout_counts(
+            link.keys.len(),
+            matched,
+            link.fanout_mean,
+            link.fanout_stddev,
+        );
+        for i in (1..counts.len()).rev() {
+            counts.swap(i, draw_index(rng, i + 1));
+        }
+        let leaves = counts.len().next_power_of_two();
+        let mut tree = vec![0; leaves * 2];
+        tree[leaves..leaves + counts.len()].copy_from_slice(&counts);
+        for i in (1..leaves).rev() {
+            tree[i] = tree[2 * i] + tree[2 * i + 1];
+        }
+        Self {
+            nulls,
+            unmatched: present - matched,
+            tree,
+        }
+    }
+
+    fn draw(&mut self, rng: &mut DeterministicRng) -> FkDraw {
+        let mut rank = draw_index(rng, self.nulls + self.unmatched + self.tree[1]);
+        if rank < self.nulls {
+            self.nulls -= 1;
+            return FkDraw::Null;
+        }
+        rank -= self.nulls;
+        if rank >= self.tree[1] {
+            self.unmatched -= 1;
+            return FkDraw::Unmatched;
+        }
+        let leaves = self.tree.len() / 2;
+        let mut i = 1;
+        while i < leaves {
+            self.tree[i] -= 1;
+            i *= 2;
+            if rank >= self.tree[i] {
+                rank -= self.tree[i];
+                i += 1;
+            }
+        }
+        self.tree[i] -= 1;
+        FkDraw::Parent(i - leaves)
+    }
+}
+
 fn synthesize_single_table(
     tprof: &TableTwinProfile,
     n_rows: usize,
@@ -1255,31 +1430,13 @@ fn synthesize_single_table(
         .iter()
         .map(|col| parent_link(tprof, col, fks, pk_pools))
         .collect();
-    let fk_cum_weights: Vec<Option<Vec<f64>>> = links
+    let mut fk_draws: Vec<Option<FkDraws>> = links
         .iter()
-        .map(|opt_link| {
-            let link = opt_link.as_ref()?;
-            if link.fanout_stddev <= 1e-6 || link.keys.len() <= 1 {
-                return None;
-            }
-            let mean = link.fanout_mean.max(0.1);
-            let cv_sq = (link.fanout_stddev / mean).powi(2);
-            let sigma2 = (1.0 + cv_sq).ln();
-            let sigma = sigma2.sqrt();
-            let mu = -0.5 * sigma2;
-            let mut weights = Vec::with_capacity(link.keys.len());
-            let mut total = 0.0_f64;
-            for _ in 0..link.keys.len() {
-                let w = (mu + sigma * sample_std_normal(rng)).exp().clamp(1e-4, 1e6);
-                total += w;
-                weights.push(total);
-            }
-            if total > 0.0 {
-                for w in &mut weights {
-                    *w /= total;
-                }
-            }
-            Some(weights)
+        .zip(&tprof.cols)
+        .map(|(link, col)| {
+            let null_rate = if col.nullable { col.null_rate } else { 0.0 };
+            link.as_ref()
+                .map(|link| FkDraws::new(link, n_rows, null_rate, rng))
         })
         .collect();
     let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
@@ -1301,23 +1458,21 @@ fn synthesize_single_table(
 
         let mut cells = Vec::with_capacity(tprof.cols.len());
         for (ci, col) in tprof.cols.iter().enumerate() {
-            if col.nullable && next_unit_f64(rng) < col.null_rate {
+            if let (Some(link), Some(draws)) = (&links[ci], &mut fk_draws[ci]) {
+                match draws.draw(rng) {
+                    FkDraw::Null => {
+                        cells.push(Val::OptNone);
+                        continue;
+                    }
+                    FkDraw::Parent(idx) => {
+                        cells.push(wrap_opt(link.keys[idx].clone(), col.nullable));
+                        parent_rows.push((link, idx));
+                        continue;
+                    }
+                    FkDraw::Unmatched => {}
+                }
+            } else if col.nullable && next_unit_f64(rng) < col.null_rate {
                 cells.push(Val::OptNone);
-                continue;
-            }
-
-            if let Some(link) = &links[ci]
-                && next_unit_f64(rng) <= link.overlap_rate
-            {
-                let idx = if let Some(cum) = &fk_cum_weights[ci] {
-                    let u = next_unit_f64(rng);
-                    cum.partition_point(|&w| w < u)
-                        .min(link.keys.len().saturating_sub(1))
-                } else {
-                    (rng.next_u64() as usize) % link.keys.len()
-                };
-                cells.push(wrap_opt(link.keys[idx].clone(), col.nullable));
-                parent_rows.push((link, idx));
                 continue;
             }
 
@@ -1361,9 +1516,10 @@ fn synthesize_single_table(
                     is_timestamp,
                     ..
                 } => {
-                    let span = (*max_val - *min_val).max(1);
-                    let offset = (rng.next_u64() % (span as u64 + 1)) as i64;
-                    let v = min_val.saturating_add(offset);
+                    let span = max_val.abs_diff(*min_val);
+                    let draw = rng.next_u64();
+                    let offset = span.checked_add(1).map_or(draw, |len| draw % len);
+                    let v = (*min_val as i128 + offset as i128) as i64;
                     if *is_timestamp {
                         Val::Timestamp(BigInt::from(v))
                     } else {
@@ -1459,8 +1615,8 @@ fn float_to_typed_val(f: f64, ty: &ScalarTy) -> Val {
     match ty {
         ScalarTy::Int => Val::Int(BigInt::from(f.round() as i64)),
         ScalarTy::Decimal => {
-            let scaled = (f * 100.0).round() as i128 * (DEC_SCALE / 100);
-            Val::Decimal(BigInt::from(scaled))
+            let cents = (f * 100.0).round() as i128;
+            Val::Decimal(BigInt::from(cents) * BigInt::from(DEC_SCALE / 100))
         }
         ScalarTy::Float => Val::Float(Float64::from_f64(f)),
         _ => Val::Text(format!("{f:.2}")),
@@ -1566,31 +1722,12 @@ fn synthesize_sensitive_val(
     Val::Text(s)
 }
 
-enum NoiseRng {
-    Deterministic(DeterministicRng),
-    Csprng,
-}
-
-impl NoiseRng {
-    fn next_u64(&mut self) -> u64 {
-        match self {
-            Self::Deterministic(rng) => rng.next_u64(),
-            Self::Csprng => {
-                let mut raw = [0u8; 8];
-                if crate::ffi::crypto::os_random_bytes(&mut raw).is_err()
-                    && let Ok(mut f) = File::open("/dev/urandom")
-                {
-                    let _ = f.read_exact(&mut raw);
-                }
-                u64::from_le_bytes(raw)
-            }
-        }
-    }
-
-    fn next_unit_f64(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
-    }
+fn noise_unit() -> Result<f64, String> {
+    let mut raw = [0u8; 8];
+    os_random_bytes(&mut raw)?;
+    // Exactly representable midpoints in (0, 1), including at both ends.
+    let bits = u64::from_le_bytes(raw) >> 12;
+    Ok(((bits as f64) + 0.5) / ((1u64 << 52) as f64))
 }
 
 fn next_unit_f64(rng: &mut DeterministicRng) -> f64 {
@@ -1604,23 +1741,27 @@ fn sample_std_normal(rng: &mut DeterministicRng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
 }
 
-fn sample_snapping_laplace(rng: &mut NoiseRng, scale: f64, lo_clamp: f64, hi_clamp: f64) -> f64 {
-    let u = rng.next_unit_f64() - 0.5;
-    let sign = if u < 0.0 { -1.0 } else { 1.0 };
-    let draw = -scale * sign * (1.0 - 2.0 * u.abs()).max(1e-12).ln();
-    let quantum = (scale * 1e-6).max(1e-12);
-    let snapped = (draw / quantum).round() * quantum;
-    let bound = (hi_clamp - lo_clamp).abs().max(scale * 20.0);
-    snapped.clamp(-bound, bound)
+fn noise_scale(sensitivity: f64, budget: f64, n: usize) -> Result<f64, String> {
+    let scale = (sensitivity / (n as f64)) / budget;
+    // The largest magnitude inverse-CDF variate from noise_unit() is less than 37.
+    if (f64::MIN_POSITIVE..=(f64::MAX / 37.0)).contains(&scale) {
+        Ok(scale)
+    } else {
+        Err("twin noise scale is outside the supported finite range".to_string())
+    }
 }
 
-fn sample_discrete_laplace(rng: &mut NoiseRng, scale: f64) -> i64 {
-    let s = scale.max(1e-6);
-    let p = (-1.0 / s).exp().clamp(1e-12, 1.0 - 1e-12);
-    let log_p = p.ln();
-    let g1 = ((rng.next_unit_f64().clamp(1e-12, 1.0 - 1e-12)).ln() / log_p).floor() as i64;
-    let g2 = ((rng.next_unit_f64().clamp(1e-12, 1.0 - 1e-12)).ln() / log_p).floor() as i64;
-    g1.saturating_sub(g2)
+fn sample_laplace(scale: f64) -> Result<f64, String> {
+    let u = noise_unit()? - 0.5;
+    Ok(-scale * u.signum() * (-2.0 * u.abs()).ln_1p())
+}
+
+fn sample_discrete_laplace(scale: f64) -> Result<i64, String> {
+    // Difference of independent geometric draws. Use log(p) = -1/scale
+    // directly, avoiding a probability rounded to 0 or 1.
+    let g1 = (-noise_unit()?.ln() * scale).floor();
+    let g2 = (-noise_unit()?.ln() * scale).floor();
+    Ok((g1 - g2) as i64)
 }
 
 fn norm_cdf(z: f64) -> f64 {
@@ -1690,9 +1831,9 @@ fn write_twin_sqlite(
     tables: &[&TableTwinProfile],
     generator: &mut TwinGenerator<'_>,
 ) -> Result<Vec<usize>, String> {
-    let _ = fs::remove_file(partial);
-    let conn = SqliteConn::open(&partial.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)
-        .map_err(|e| e.to_string())?;
+    let path = partial.to_str().ok_or("SQLite twin path is not UTF-8")?;
+    let conn =
+        SqliteConn::open_path(path, SqliteOpenMode::ReadWriteCreate).map_err(|e| e.to_string())?;
     conn.execute_batch("BEGIN TRANSACTION;")
         .map_err(|e| e.to_string())?;
     let mut row_counts = Vec::with_capacity(tables.len());

@@ -15,7 +15,7 @@ default, batteries included, and safe around sensitive data like PII and FERPA r
 > peak RSS than `v0.3.0` on W1/W2/W4; beating cold DuckDB & Polars on W2 `90.8 ms`, W3
 > `87.8 ms / 15.0 MiB`, and W4 `68.3 ms`, and beating even warm DuckDB `131.4 ms` & Polars `140.9 ms`
 > on W3 SQLite pushdown + FERPA privacy, while trailing streaming DuckDB/Polars on W5 10M-row full-table
-> RAM materialization pre-Step-3), statically vendored SQLite 3.47.2 (`third_party/sqlite/`, with `--attach` / `?attach=`) + native PostgreSQL v3.0 SQL pushdown
+> RAM materialization pre-Step-3), statically vendored SQLite 3.54.1 (`third_party/sqlite/`, with `--attach` / `?attach=`) + native PostgreSQL v3.0 SQL pushdown
 > runtime (`dedupe_by`, `coarsen`, `try_parse_date`, `try_parse_decimal`, calendar/DST ops,
 > `known_not_null` join simplification, materialized parse/timezone CTEs, PG array decoding, and
 > covariant `ReadDB` `schema.lock`), native Excel (`.xlsx`), capability-gated HTTPS + local
@@ -122,7 +122,7 @@ brew update && brew upgrade dana
 
 Or download prebuilt release archives (`x86_64-linux` / `aarch64-macos`) from
 [GitHub Releases](https://github.com/robertguss/dana/releases), or build from source with
-Rust 1.90+ and the system C libraries behind `src/ffi/` (`zlib`, `zstd`, `openssl`; SQLite 3.47.2 is vendored and statically linked from `third_party/sqlite/`):
+Rust 1.90+ and the system C libraries behind `src/ffi/` (`zlib`, `zstd`, `openssl`; SQLite 3.54.1 is vendored and statically linked from `third_party/sqlite/`):
 
 ```sh
 # macOS (Apple Silicon / Intel)

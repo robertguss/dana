@@ -158,7 +158,7 @@ Everything required for daily data work ships inside one self-contained binary:
   functions (no UDF cliff).
 - **Zero-Crate Rust host stack:** Built strictly on Rust `std` (`Cargo.toml` contains **zero**
   third-party crates) plus minimal audited `extern "C"` shims to a tiny C allowlist:
-  1. SQLite 3.47.2 single-file public-domain C amalgamation (vendored and checksum-verified in `third_party/sqlite/`)
+  1. SQLite 3.54.1 single-file public-domain C amalgamation (vendored and checksum-verified in `third_party/sqlite/`)
   2. System TLS / OpenSSL
   3. `zlib` / `zstd`
 - **Full verification rigor:**

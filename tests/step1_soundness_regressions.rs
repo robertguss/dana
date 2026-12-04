@@ -2,12 +2,14 @@ use std::error::Error;
 
 use dana::base::{DiagCode, Diagnostic, SourceMap};
 use dana::check::{CheckedProgram, check_resolved, resolve_module_in_dir};
-use dana::lower::lower_program;
+use dana::core::syntax::Literal;
+use dana::lower::{LoweredProgram, lower_program};
+use dana::runtime::ir::ExecExpr;
 use dana::runtime::{RunConfig, RunResult, run_exec_program};
 use dana::syntax::parse_module;
 use dana::vm::{VmConfig, run_exec_program_vm};
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type TestResult = Result<(), Box<dyn Error>>;
 
 fn try_check_and_lower(src: &str) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let mut sm = SourceMap::new();
@@ -30,8 +32,7 @@ fn check_errs(src: &str) -> Result<Vec<Diagnostic>, String> {
 }
 
 fn assert_ok_both_engines(src: &str) -> TestResult {
-    let checked = try_check_and_lower(src).map_err(|ds| format!("check error: {ds:?}"))?;
-    let lowered = lower_program(checked).map_err(|d| format!("lower error: {d:?}"))?;
+    let lowered = lower_checked_source(src)?;
     let ora = run_exec_program(&lowered.exec, &RunConfig::default());
     let vm = run_exec_program_vm(&lowered.exec, &RunConfig::default(), &VmConfig::default());
     match (ora, vm) {
@@ -41,6 +42,11 @@ fn assert_ok_both_engines(src: &str) -> TestResult {
         other => return Err(format!("unexpected execution outcome: {other:?}").into()),
     }
     Ok(())
+}
+
+fn lower_checked_source(src: &str) -> Result<LoweredProgram, String> {
+    let checked = try_check_and_lower(src).map_err(|ds| format!("check error: {ds:?}"))?;
+    lower_program(checked).map_err(|d| format!("lower error: {d:?}"))
 }
 
 #[test]
@@ -241,7 +247,7 @@ fn heterogeneous_containers_and_row_rest_rejected() -> TestResult {
 
 #[test]
 fn core_pipeline_shapes_and_bucket_copy_no_longer_fail_with_e0301() -> TestResult {
-    // All former E0301 shapes must check, lower, and run identically without E0301.
+    // Exercise Core extraction, not just agreement between executable engines.
     let valid_core_pipelines = r#"module NoE0301
 
 schema Sale
@@ -249,54 +255,34 @@ schema Sale
   metric: Text
   day: Date
   amt: Int
-  ssn: Text [pii]
-end
-
-struct Holder
-  email: Text [pii]
-end
-
-enum TagVal
-  Tagged(v: Text [pii])
-  Empty
-end
-
-fn mk_holder(s: Text [pii]) : Holder
-  Holder(email: s)
-end
-
-fn mk_enum(s: Text [pii]) : TagVal
-  Tagged(s)
 end
 
 fn pipelines(s1: Table(Sale), s2: Table(Sale)) : Int
   g = s1 |> group_by(.grp) |> where(.grp != "")
-  w = s1 |> group_by(.grp) |> summarize(n: count()) |> window(rn: row_number())
   r = s1 |> group_by(.grp) |> summarize(n: count()) |> redact(.grp)
-  f = s1 |> group_by(.day) |> summarize(n: count()) |> fill_gaps(.day, every: 1.days, fill: { n: 0 })
-  p = s1 |> group_by(.grp, .metric) |> summarize(n: count()) |> pivot_wider(names_from: .metric, values_from: .n, columns: ["x"], fill: 0)
   u = (s1 |> group_by(.grp) |> summarize(n: count())) |> union(s2 |> select(.grp) |> derive(n: 1))
-  _ = g.count() + w.count() + r.count() + f.count() + p.count() + u.count()
-  0
+  g.count() + r.count() + u.count()
 end
 
-fn main(console: Console) : Int
-  _ = mk_holder("a@b")
-  _ = mk_enum("c@d")
+fn main() : Int
   t1 = table
-    | grp | metric | day        | amt | ssn   |
-    | "a" | "x"    | 2026-01-01 | 10  | "111" |
+    | grp | metric | day        | amt |
+    | "a" | "x"    | 2026-01-01 | 10  |
   end
   t2 = table
-    | grp | metric | day        | amt | ssn   |
-    | "b" | "x"    | 2026-01-02 | 20  | "222" |
+    | grp | metric | day        | amt |
+    | "b" | "x"    | 2026-01-02 | 20  |
   end
-  res = pipelines(t1, t2)
-  console.print("res=#{res}")
-  0
+  pipelines(t1, t2)
 end
 "#;
-    assert_ok_both_engines(valid_core_pipelines)?;
+    let lowered = lower_checked_source(valid_core_pipelines)?;
+    assert!(
+        lowered.verified_core.is_some(),
+        "{:?}",
+        lowered.outside_core_reason
+    );
+    assert_exit_both_engines(&lowered.exec, 4);
 
     // Non-Text `redact` must fail in typechecking as E0201 (not Core IR E0301).
     let non_text_redact = r#"module NonTextRedact
@@ -327,7 +313,7 @@ fn leak(t: Table(R)) : Table(b2: Text, n: Int)
     |> derive(b2: .b)
     |> group_by(.b2)
     |> summarize(n: count())
-    |> suppress_small_groups(min_size: 5)
+    |> suppress_small_groups(min: 5)
 end
 "#;
     let bucket_errs = check_errs(bucket_copy_leak)?;
@@ -341,6 +327,236 @@ end
             .iter()
             .any(|d| d.code() == DiagCode::PrivacyError)
     );
+    Ok(())
+}
+
+fn assert_exit_both_engines(exec: &dana::runtime::ir::ExecProgram, expected: i64) {
+    let cfg = RunConfig::default();
+    for run in [
+        run_exec_program(exec, &cfg),
+        run_exec_program_vm(exec, &cfg, &VmConfig::default()),
+    ] {
+        assert!(
+            matches!(run, RunResult::Ok { exit_code, .. } if exit_code == expected),
+            "expected exit {expected}, got {run:?}",
+        );
+    }
+}
+
+#[test]
+fn group_metadata_survives_self_assignment() -> TestResult {
+    let src = r#"module M
+fn main() : Int
+  t = table
+    | dept | amt |
+    | "A"  | 1   |
+    | "B"  | 2   |
+  end
+  var grouped = t |> group_by(.dept)
+  grouped = grouped
+  (grouped |> summarize(n: count())).count()
+end
+"#;
+    let lowered = lower_checked_source(src)?;
+    assert_exit_both_engines(&lowered.exec, 2);
+    Ok(())
+}
+
+#[test]
+fn non_equivalent_relational_operators_stay_outside_core() -> TestResult {
+    let cases = [
+        (
+            "fill_gaps",
+            "t |> group_by(.day) |> summarize(n: count()) |> fill_gaps(.day, every: 1.days, fill: {n: 0})",
+            3,
+        ),
+        (
+            "fill_gaps",
+            "t |> fill_gaps(.day) |> where((.amt ?? 0) == 8)",
+            1,
+        ),
+        (
+            "pivot_wider",
+            "t |> group_by(.grp, .metric) |> summarize(n: sum(.amt)) |> pivot_wider(names_from: .metric, values_from: .n, columns: [\"x\"], fill: 0)",
+            2,
+        ),
+        ("window", "t |> window(rn: row_number(), order: .day)", 2),
+    ];
+    for (verb, pipeline, expected) in cases {
+        let src = format!(
+            r#"module M
+fn main() : Int
+  t = table
+    | day        | grp | metric | amt |
+    | 2026-01-01 | "B" | "x"    | 4   |
+    | 2026-01-03 | "A" | "x"    | 8   |
+  end
+  r = {pipeline}
+  r.count()
+end
+"#
+        );
+        let lowered = lower_checked_source(&src)?;
+        assert!(lowered.verified_core.is_none());
+        assert_eq!(
+            lowered.outside_core_reason.as_deref(),
+            Some(format!("`{verb}`").as_str())
+        );
+        assert_exit_both_engines(&lowered.exec, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn constructor_label_fallback_does_not_swallow_other_core_errors() -> TestResult {
+    let src = r#"module M
+struct Holder
+  value: Text [pii]
+end
+fn holder(v: Text [pii]) : Holder
+  Holder(value: v)
+end
+"#;
+    let mut checked = try_check_and_lower(src).map_err(|ds| format!("{ds:?}"))?;
+    let lowered = lower_program(checked.clone()).map_err(|d| format!("{d:?}"))?;
+    assert!(lowered.verified_core.is_none());
+    assert!(
+        lowered
+            .outside_core_reason
+            .is_some_and(|s| s.contains("constructor"))
+    );
+
+    let fun = checked
+        .exec
+        .funs
+        .iter_mut()
+        .find(|f| f.name == "holder")
+        .ok_or("missing holder")?;
+    let ctor = fun.body.clone();
+    fun.body = ExecExpr::IfE {
+        cond: Box::new(ExecExpr::Lit(Literal::Unit)),
+        then_br: Box::new(ctor.clone()),
+        else_br: Box::new(ctor),
+    };
+    let err = lower_program(checked)
+        .err()
+        .ok_or("Core error was downgraded")?;
+    assert_eq!(err.code(), DiagCode::CoreVerifyError);
+    Ok(())
+}
+
+#[test]
+fn structural_type_and_privacy_checks_cover_container_boundaries() -> TestResult {
+    let sources = [
+        r#"module M
+schema Source
+  left: Int [pii]
+  right: Int
+end
+schema Dest
+  left: Int
+  right: Int [pii]
+end
+fn convert(items: List(Table(Source))) : List(Table(Dest))
+  items
+end
+"#,
+        r#"module M
+fn collect(flag: Bool, v: Text [pii]) : List(Text)
+  var xs = ["public"]
+  if flag
+    xs = [v]
+  end
+  xs
+end
+"#,
+        r#"module M
+fn collect(v: Text [pii]) : List(Text)
+  var xs = ["public"]
+  for _ in [1]
+    xs = [v]
+  end
+  xs
+end
+"#,
+        r#"module M
+schema R [pii]
+  id: Int
+end
+fn summarize_ranks(t: Table(R)) : Table(rn: Int, n: Int)
+  t |> window(rn: row_number(), order: .id)
+    |> group_by(.rn)
+    |> summarize(n: count())
+    |> suppress_small_groups(min: 5)
+end
+"#,
+    ];
+    for src in sources {
+        let errors = try_check_and_lower(src)
+            .err()
+            .ok_or("surface checker accepted invalid labels")?;
+        assert!(
+            errors.iter().any(|d| d.code() == DiagCode::PrivacyError),
+            "{errors:?}"
+        );
+    }
+    let errors = check_errs(
+        r#"module M
+fn rename(s: Secret("__FakeSecret")) : Secret("Named")
+  s
+end
+"#,
+    )?;
+    assert!(errors.iter().any(|d| d.code() == DiagCode::TypeError));
+    Ok(())
+}
+
+#[test]
+fn contextual_coercions_preserve_existing_values() -> TestResult {
+    let src = r#"module M
+fn pick(flag: Bool, value: Int?) : Int?
+  if flag
+    7
+  else
+    value
+  end
+end
+fn missing() : Int?
+  n = none
+  n
+end
+fn empty() : Map(Text, Int)
+  m = {}
+  m
+end
+fn main() : Int
+  (pick(true, Some(3)) ?? 0) + (pick(false, Some(3)) ?? 0) + (missing() ?? 5) + (empty()["x"] ?? 6)
+end
+"#;
+    let lowered = lower_checked_source(src)?;
+    assert_exit_both_engines(&lowered.exec, 21);
+    Ok(())
+}
+
+#[test]
+fn nested_list_label_widening_stays_outside_core() -> TestResult {
+    let src = r#"module M
+fn widen() : List(Int) [pii]
+  xs = [1]
+  xs
+end
+fn main() : Int
+  _ = widen()
+  0
+end
+"#;
+    let lowered = lower_checked_source(src)?;
+    assert!(lowered.verified_core.is_none());
+    assert_eq!(
+        lowered.outside_core_reason.as_deref(),
+        Some("a surface-only type coercion")
+    );
+    assert_exit_both_engines(&lowered.exec, 0);
     Ok(())
 }
 

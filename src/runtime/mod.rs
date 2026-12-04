@@ -10,8 +10,8 @@ pub mod exec;
 pub mod ir;
 
 pub use exec::{
-    AttestCollector, AttestWrittenFile, EvalProgramResult, RunConfig, RunResult, TestOutcome,
-    eval_exec_entry, record_thread_suppressed_rows, run_exec_program, run_program_tests,
+    AttestCollector, EvalProgramResult, RunConfig, RunResult, TestOutcome, eval_exec_entry,
+    record_thread_suppressed_rows, run_exec_program, run_program_tests,
 };
 pub use ir::{
     CompiledSchema, DedupeKeep, ExecAggItem, ExecAggOp, ExecCaseArm, ExecDeriveItem, ExecExpr,
