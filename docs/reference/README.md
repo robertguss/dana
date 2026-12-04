@@ -1732,10 +1732,10 @@ the script directory. MCP uses paths relative to its workspace. Pass database bi
 dana metric eval metrics.dana net_revenue --inputs '{"orders":"orders.csv"}' \
   --attest-key ./signing.seed --out-receipt revenue.dana-receipt.json
 dana verify revenue.dana-receipt.json --pubkey ./signer.pub
-dana mcp --work-dir . --attest-key ./signing.seed
+dana mcp --work-dir . --attest-key ../signing.seed
 ```
 
-MCP `list_metrics` takes `script`. `evaluate_metric` takes `script`, `metric`, and an optional
+MCP signing keys must live outside the served workspace. MCP `list_metrics` takes `script`. `evaluate_metric` takes `script`, `metric`, and an optional
 `inputs` object. It returns the typed value, version, verification tier, input telemetry and a
 signed `dana.attestation.v1` receipt. For an evaluation whose row count is unavailable, such as a
 query pushed to a database, `input_rows` is null. Public metric receipts withhold provenance

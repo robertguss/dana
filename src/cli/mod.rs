@@ -4572,6 +4572,27 @@ fn cmd_mcp(args: &[String]) -> i32 {
         }
     };
 
+    let attest_key = match attest_key
+        .map(|path| {
+            let root = work_dir
+                .canonicalize()
+                .map_err(|err| format!("cannot open work directory: {err}"))?;
+            let key = path
+                .canonicalize()
+                .map_err(|err| format!("cannot open signing key: {err}"))?;
+            if key.starts_with(root) {
+                return Err("the signing key must be outside the MCP work directory".to_owned());
+            }
+            Ok(key)
+        })
+        .transpose()
+    {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("dana mcp: {err}");
+            return 2;
+        }
+    };
     let signer = match metric_signer(attest_key.as_deref(), ephemeral_dev_key) {
         Ok(signer) => signer,
         Err(err) => {

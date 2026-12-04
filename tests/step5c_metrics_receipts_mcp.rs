@@ -285,3 +285,26 @@ fn metric_version_changes_with_the_canonical_declaration() {
         digest(&fixture().replace("== \"sale\"", "== \"refund\""))
     );
 }
+
+#[test]
+fn mcp_signing_key_lives_outside_the_workspace() {
+    let workspace = Workspace::new("key-workspace");
+    let private = Workspace::new("key-private");
+    for (dir, should_start) in [(&workspace, false), (&private, true)] {
+        let seed = dir.0.join("signing.seed");
+        fs::write(&seed, "a1".repeat(32)).expect("signing key");
+        let result = workspace
+            .dana()
+            .args(["mcp", "--attest-key"])
+            .arg(seed)
+            .stdin(Stdio::null())
+            .output()
+            .expect("MCP startup");
+        assert_eq!(
+            result.status.success(),
+            should_start,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
