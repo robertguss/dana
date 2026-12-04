@@ -10960,7 +10960,7 @@ fn check_plan_unary_step(
                             if c.name == *col {
                                 ColSpec {
                                     ty: ScalarTy::Text,
-                                    tags: c.tags.structurally_cleared(&c.tags).union(&pc),
+                                    tags: c.tags.structurally_cleared(&c.tags).union(pc),
                                     bucketed: false,
                                     agg_kind: AggKind::Raw,
                                     ..c
