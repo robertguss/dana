@@ -1729,7 +1729,7 @@ the script directory. MCP uses paths relative to its workspace. Pass database bi
 `--db Name=URI` when the metric accepts `ReadDB(Name)`.
 
 ```sh
-dana metric eval metrics.dana net_revenue --inputs '{"orders":"orders.csv"}' \\
+dana metric eval metrics.dana net_revenue --inputs '{"orders":"orders.csv"}' \
   --attest-key ./signing.seed --out-receipt revenue.dana-receipt.json
 dana verify revenue.dana-receipt.json --pubkey ./signer.pub
 dana mcp --work-dir . --attest-key ./signing.seed
@@ -1738,7 +1738,9 @@ dana mcp --work-dir . --attest-key ./signing.seed
 MCP `list_metrics` takes `script`. `evaluate_metric` takes `script`, `metric`, and an optional
 `inputs` object. It returns the typed value, version, verification tier, input telemetry and a
 signed `dana.attestation.v1` receipt. For an evaluation whose row count is unavailable, such as a
-query pushed to a database, `input_rows` is null.
+query pushed to a database, `input_rows` is null. Public metric receipts withhold provenance
+derived from confidential inputs. A report renderer given signed metric receipts displays an
+expandable receipt on KPI cards whose label and value match the metric name and value.
 
 **Verification tier:** every valid Dana program compiles totally to **Core IR v1.0** and is
 verified unconditionally by `core::check_program` (`core-v1.0-lean-verified`), matching the Lean 4
