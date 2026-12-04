@@ -2358,6 +2358,7 @@ pub struct ExecProgram {
     pub datas: Vec<DataDecl>,
     pub struct_layouts: HashMap<Ident, StructLayout>,
     pub schemas: Vec<CompiledSchema>,
+    pub db_primary_keys: HashMap<(Ident, Ident), Vec<Ident>>,
     pub consts: Vec<ConstDecl>,
     pub funs: Vec<ExecFun>,
     pub metrics: Vec<CompiledMetric>,

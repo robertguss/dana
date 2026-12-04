@@ -944,6 +944,17 @@ impl<'a> Checker<'a> {
                 datas,
                 struct_layouts,
                 schemas,
+                db_primary_keys: self
+                    .schema_lock
+                    .into_iter()
+                    .flat_map(|lock| &lock.dbs)
+                    .flat_map(|db| {
+                        db.tables.iter().filter_map(|table| {
+                            let key = table.primary_key()?;
+                            Some(((db.name.clone(), table.name.clone()), key))
+                        })
+                    })
+                    .collect(),
                 consts,
                 funs,
                 metrics,
@@ -14690,17 +14701,11 @@ impl<'a> Checker<'a> {
                 let declared_name = sname.rsplit('.').next().unwrap_or(&sname);
                 let lookup_name = from_table.as_deref().unwrap_or(declared_name);
                 let mut resolved_table_name = lookup_name.to_string();
-                let mut keys = cs.decl.keys;
+                let keys = cs.decl.keys;
                 if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
                     match locked_db.resolve_table(lookup_name) {
                         Ok(locked_tbl) => {
                             resolved_table_name = locked_tbl.name.clone();
-                            if let Some(key) = locked_tbl.primary_key()
-                                && key.iter().all(|col| cs.decl.schema.find_col(col).is_some())
-                                && !keys.contains(&key)
-                            {
-                                keys.push(key);
-                            }
                             for col in &cs.decl.schema.cols {
                                 let Some(locked_col) = locked_tbl.find_col(&col.name) else {
                                     self.diags.push(
