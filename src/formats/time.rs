@@ -1182,9 +1182,7 @@ pub fn load_timezone(iana: &str) -> Result<Arc<TzData>, ParseFormatError> {
         }));
     }
     if !is_valid_iana_zone_name(iana) {
-        return Err(ParseFormatError::new(format!(
-            "invalid IANA timezone name `{iana}`"
-        )));
+        return Err(ParseFormatError::new("invalid IANA timezone name"));
     }
     if let Ok(guard) = tz_cache().lock()
         && let Some(cached) = guard.get(iana)
@@ -1196,12 +1194,7 @@ pub fn load_timezone(iana: &str) -> Result<Arc<TzData>, ParseFormatError> {
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("/usr/share/zoneinfo"), PathBuf::from);
     let path = base.join(iana);
-    let bytes = fs::read(&path).map_err(|_| {
-        ParseFormatError::new(format!(
-            "unknown IANA timezone `{iana}` (not found under `{}`)",
-            base.display()
-        ))
-    })?;
+    let bytes = fs::read(&path).map_err(|_| ParseFormatError::new("unknown IANA timezone"))?;
     let parsed = Arc::new(TzData::parse(&bytes)?);
     if let Ok(mut guard) = tz_cache().lock() {
         guard.insert(iana.to_string(), Arc::clone(&parsed));

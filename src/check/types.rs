@@ -4115,18 +4115,19 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let mut exs = Vec::with_capacity(elems.len());
+                let has_expected = exp_elem.is_some();
                 let mut inferred_elem: Option<LTy> = exp_elem;
                 for e in elems {
                     let hint = inferred_elem.as_ref().map(|l| &l.ty);
                     let (ex, lty) = self.check_expr(e, env, hint, pc, scope, ret_ctx);
                     inferred_elem = Some(match inferred_elem {
-                        None => lty,
+                        None => lty.clone(),
                         Some(prev) => {
                             if is_unresolved_list(&lty.ty) && matches!(prev.ty, Ty::List(_)) {
                                 LTy::new(prev.ty, prev.tags.union(&lty.tags))
                             } else if is_unresolved_list(&prev.ty) && matches!(lty.ty, Ty::List(_))
                             {
-                                LTy::new(lty.ty, prev.tags.union(&lty.tags))
+                                LTy::new(lty.ty.clone(), prev.tags.union(&lty.tags))
                             } else if let (Ty::Option(p_in), Ty::Option(c_in)) = (&prev.ty, &lty.ty)
                                 && is_unresolved_empty(p_in)
                             {
@@ -4136,6 +4137,25 @@ impl<'a> Checker<'a> {
                                 && is_unresolved_empty(c_in)
                             {
                                 LTy::new(prev.ty, prev.tags.union(&lty.tags))
+                            } else if let Ty::Option(inner) = &prev.ty
+                                && (is_unresolved_empty(inner)
+                                    || self.types_compat_no_diag(&lty.ty, inner))
+                            {
+                                let inner = if is_unresolved_empty(inner) {
+                                    lty.ty.clone()
+                                } else {
+                                    union_ty_tags(inner, &lty.ty)
+                                };
+                                LTy::new(Ty::Option(Box::new(inner)), prev.tags.union(&lty.tags))
+                            } else if !has_expected
+                                && let Ty::Option(inner) = &lty.ty
+                                && (is_unresolved_empty(inner)
+                                    || self.types_compat_no_diag(&prev.ty, inner))
+                            {
+                                LTy::new(
+                                    Ty::Option(Box::new(union_ty_tags(&prev.ty, inner))),
+                                    prev.tags.union(&lty.tags),
+                                )
                             } else if self.types_compat_no_diag(&lty.ty, &prev.ty) {
                                 LTy::new(
                                     union_ty_tags(&prev.ty, &lty.ty),
@@ -4156,30 +4176,15 @@ impl<'a> Checker<'a> {
                             }
                         }
                     });
-                    exs.push(ex);
+                    exs.push((ex, lty, e.span));
                 }
                 let el = inferred_elem.unwrap_or_else(|| LTy::public(Ty::Unit));
-                for ex in &mut exs {
-                    if let (Ty::Option(inner), ExecExpr::Lit(Literal::NoneLit(Ty::Unit))) =
-                        (&el.ty, &*ex)
-                    {
-                        *ex = ExecExpr::Lit(Literal::NoneLit(inner.as_ref().clone()));
-                    } else if let (
-                        Ty::List(inner_el),
-                        ExecExpr::Prim {
-                            op: ExecPrimOp::Core(PrimOp::ListLit(prev_el)),
-                            args,
-                        },
-                    ) = (&el.ty, &*ex)
-                        && args.is_empty()
-                        && matches!(&prev_el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM)
-                    {
-                        *ex = ExecExpr::Prim {
-                            op: ExecPrimOp::Core(PrimOp::ListLit(inner_el.as_ref().clone())),
-                            args: Vec::new(),
-                        };
-                    }
-                }
+                let exs = exs
+                    .into_iter()
+                    .map(|(ex, actual, span)| {
+                        self.coerce_expr(ex, &actual, &el, span, "list literal element")
+                    })
+                    .collect();
                 (
                     ExecExpr::Prim {
                         op: ExecPrimOp::Core(PrimOp::ListLit(el.clone())),
@@ -14669,8 +14674,8 @@ impl<'a> Checker<'a> {
                     );
                     return (rex, rlty);
                 };
-                let (other, other_lty) =
-                    self.check_expr(arg, env, Some(&rlty.ty), pc, scope, ret_ctx);
+                let expected = (!is_unresolved_list(&rlty.ty)).then_some(&rlty.ty);
+                let (other, other_lty) = self.check_expr(arg, env, expected, pc, scope, ret_ctx);
                 if !self.types_compat_no_diag(&rlty.ty, &other_lty.ty) {
                     self.diags.push(
                         Diagnostic::error(
@@ -14682,7 +14687,13 @@ impl<'a> Checker<'a> {
                     return (rex, rlty);
                 }
                 let inner_list = LTy::new(
-                    union_ty_tags(&rlty.ty, &other_lty.ty),
+                    if is_unresolved_list(&rlty.ty) {
+                        other_lty.ty.clone()
+                    } else if is_unresolved_list(&other_lty.ty) {
+                        rlty.ty.clone()
+                    } else {
+                        union_ty_tags(&rlty.ty, &other_lty.ty)
+                    },
                     rlty.tags.union(&other_lty.tags).union(pc),
                 );
                 let Ty::List(elem) = &inner_list.ty else {

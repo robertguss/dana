@@ -58,7 +58,7 @@ fn list_indexing_preserves_missing_values() {
 module ListLookup
 
 test "index and last"
-  var xs: List(Int?) = [Some(1), none, Some(3)]
+  xs = [1, none, 3]
   assert xs[0] == 1
   assert xs[1].none?
   assert xs[-1].none?
@@ -106,6 +106,7 @@ test "list transformations"
   assert xs.any?(fn (x) x == 2 end)
   assert not xs.all?(fn (x) x < 3 end)
   assert xs.concat([4, 5]).last == 5
+  assert [].concat(xs).last == 3
   assert List.last(xs) == 3
   assert [1, 0].any?(fn (x) 9 / x > 0 end)
   assert not [1, 0].all?(fn (x) 9 / x < 0 end)
@@ -169,5 +170,40 @@ end
             matches!(run, dana::runtime::RunResult::Ok { exit_code: 0, .. }),
             "{run:?}"
         );
+    }
+}
+
+#[test]
+fn clock_today_errors_omit_sensitive_timezone_values() {
+    let source = r#"
+module ClockRedaction
+use Clock
+
+fn local_day(clock: Clock, zone: Text [pii]) : Date [pii]
+  clock.today(tz: zone)
+end
+
+test "timezone errors are redacted"
+  c = Clock.fixed("2026-10-01T00:30:00Z")
+  _ = local_day(c, "Private/TimezoneFixture")
+end
+"#;
+    let program = compile(source).expect("tagged timezone can flow into a tagged date");
+    let cfg = RunConfig::default();
+    let vm_cfg = VmConfig::default();
+    for outcomes in [
+        run_program_tests(&program.exec, None, &cfg),
+        run_program_tests_vm(&program.exec, None, &cfg, &vm_cfg),
+    ] {
+        let [outcome] = outcomes.as_slice() else {
+            panic!("expected one timezone test")
+        };
+        let message = outcome
+            .message
+            .as_deref()
+            .expect("invalid timezone reported");
+        assert!(!outcome.passed);
+        assert!(message.contains("unknown IANA timezone"));
+        assert!(!message.contains("Private/TimezoneFixture"));
     }
 }

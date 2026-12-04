@@ -1726,8 +1726,8 @@ impl Parser {
             let stmts = self.parse_stmts_until(&[TokenKind::KwEnd])?;
             LambdaBody::Block(stmts)
         } else {
-            if ret_ty.is_some() {
-                self.expect(&TokenKind::Assign)?;
+            if ret_ty.is_some() && matches!(self.peek_kind(), TokenKind::Assign) {
+                self.advance();
             }
             LambdaBody::Expr(Box::new(self.parse_expr()?))
         };

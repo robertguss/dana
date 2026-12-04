@@ -66,6 +66,9 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
 
+%precedence TYPE_ANNOTATION_END
+%precedence LPAREN LBRACK
+
 %start start
 
 %%
@@ -215,7 +218,7 @@ dot_col_list
     ;
 
 opt_tags
-    : %empty
+    : %empty %prec TYPE_ANNOTATION_END
     | LBRACK tag_list RBRACK
     ;
 
@@ -332,7 +335,7 @@ type_expr
     ;
 
 type_atom
-    : CAPNAME
+    : CAPNAME %prec TYPE_ANNOTATION_END
     | CAPNAME LPAREN type_args RPAREN
     | LPAREN type_tuple_items RPAREN
     | LPAREN type_expr RPAREN
@@ -593,6 +596,7 @@ lambda_expr
     : FN LPAREN opt_lambda_params RPAREN expr END
     | FN LPAREN opt_lambda_params RPAREN opt_return_type NL opt_nls stmts END
     | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags ASSIGN expr END
+    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags expr END
     ;
 
 opt_lambda_params

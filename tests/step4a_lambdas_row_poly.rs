@@ -57,6 +57,7 @@ test "callbacks"
   assert apply(fn (x) x.len end, "xyz") == 3
   f = fn () : Text = "clock" end
   assert f() == "clock"
+  assert apply(fn (text) : Int text.len end, "abc") == 3
   assert absent().none?
 end
 "#,
