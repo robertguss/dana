@@ -32,7 +32,6 @@ fn aggregation_respects_join_grain() {
         "orders |> full_join(lines, on: .id) |> summarize(total: sum(.total))",
         "orders |> cross_join(lines |> select(.tax)) |> summarize(total: sum(.tax))",
         "orders |> group_by(.id) |> summarize(avg: mean(.total)) |> summarize(avg: mean(.avg))",
-        "orders |> join_many(lines |> group_by(.id) |> summarize(avg: mean(.tax)), on: .id) |> summarize(total: sum(Decimal.from(.total) * .avg))",
     ] {
         let errors = check(invalid).expect_err(invalid);
         assert_eq!(errors[0].code().as_str(), "E0205", "{errors:?}");
@@ -133,4 +132,19 @@ end
             "{failure:?}"
         );
     }
+}
+
+#[test]
+fn mean_does_not_restore_fanned_out_grain() {
+    let source = r#"
+module MeanGrain
+
+fn check_orders(orders: Table(id: Int, total: Float), lines: Table(id: Int, tax: Float))
+  orders
+    |> join_many(lines |> group_by(.id) |> summarize(avg: mean(.tax)), on: .id)
+    |> summarize(total: sum(.total * (.avg ?? 0.0)))
+end
+"#;
+    let errors = compile(source).expect_err("a mean does not restore current row grain");
+    assert_eq!(errors[0].code().as_str(), "E0205", "{errors:?}");
 }
