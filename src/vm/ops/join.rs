@@ -12,7 +12,7 @@ use std::hash::BuildHasherDefault;
 use crate::core::check::{build_joined_cols, resolve_join_pairs};
 use crate::core::syntax::{BugKind, ColSpec, Ident, JoinKind, JoinOn, Suffixes, TableTy, TagSet};
 use crate::oracle::value::{Bug, Val, format_diag_detail};
-use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{Batch, Column, ColumnData, NullBitmapBuilder};
 use crate::vm::key::{FastHasher, eq_col_cells, hash_row_key};
 use crate::vm::ops::{OpErr, OpExecConfig, VmMode, VmTable};
 use crate::vm::parallel::parallel_map_ref;
@@ -223,10 +223,8 @@ fn gather_right_column(
         return Column::from_vals(out_spec, &[]);
     }
 
-    // Find the first referenced right batch to determine uniform physical layout.
     let first_non_empty = right_batches.iter().find(|b| !b.is_empty());
     let Some(sample_b) = first_non_empty else {
-        // Right side was empty (all `r_refs` are `None` for left outer join).
         let vals = vec![Val::OptNone; n];
         return Column::from_vals(out_spec, &vals);
     };
@@ -270,12 +268,11 @@ fn gather_right_column(
 
     let need_validity = sample_has_validity || is_left_outer;
     let mut out_bm = if need_validity {
-        Some(NullBitmap::with_capacity(n))
+        Some(NullBitmapBuilder::with_capacity(n))
     } else {
         None
     };
 
-    // Macro-free typed gather across uniform `ColumnData` variants.
     let data = match &sample_col.data {
         ColumnData::Bool(_) => {
             let mut out = Vec::with_capacity(n);
@@ -299,7 +296,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Bool(out)
+            ColumnData::Bool(out.into())
         }
         ColumnData::Int(_) => {
             let mut out = Vec::with_capacity(n);
@@ -323,7 +320,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Int(out)
+            ColumnData::Int(out.into())
         }
         ColumnData::Decimal(_) => {
             let mut out = Vec::with_capacity(n);
@@ -347,7 +344,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Decimal(out)
+            ColumnData::Decimal(out.into())
         }
         ColumnData::Float(_) => {
             let mut out = Vec::with_capacity(n);
@@ -371,7 +368,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Float(out)
+            ColumnData::Float(out.into())
         }
         ColumnData::Date(_) => {
             let mut out = Vec::with_capacity(n);
@@ -395,7 +392,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Date(out)
+            ColumnData::Date(out.into())
         }
         ColumnData::Timestamp(_) => {
             let mut out = Vec::with_capacity(n);
@@ -419,7 +416,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Timestamp(out)
+            ColumnData::Timestamp(out.into())
         }
         ColumnData::Duration(_) => {
             let mut out = Vec::with_capacity(n);
@@ -443,7 +440,7 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Duration(out)
+            ColumnData::Duration(out.into())
         }
         ColumnData::Text { .. } => {
             let mut offsets = Vec::with_capacity(n + 1);
@@ -471,7 +468,10 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Text { offsets, data: buf }
+            ColumnData::Text {
+                offsets: offsets.into(),
+                data: buf.into(),
+            }
         }
         ColumnData::Bytes { .. } => {
             let mut offsets = Vec::with_capacity(n + 1);
@@ -499,7 +499,10 @@ fn gather_right_column(
                     }
                 }
             }
-            ColumnData::Bytes { offsets, data: buf }
+            ColumnData::Bytes {
+                offsets: offsets.into(),
+                data: buf.into(),
+            }
         }
         ColumnData::Unit(_) | ColumnData::Generic(_) => ColumnData::Unit(n),
     };
@@ -507,7 +510,7 @@ fn gather_right_column(
     Column {
         spec: out_spec,
         data,
-        validity: out_bm,
+        validity: out_bm.map(NullBitmapBuilder::finish),
     }
 }
 
@@ -594,6 +597,131 @@ pub fn op_hash_join(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Reuses resolved join metadata for the reversed build"
+)]
+fn join_build_left(
+    kind: JoinKind,
+    left: &VmTable,
+    right: &VmTable,
+    left_keys: &[usize],
+    right_keys: &[usize],
+    right_keep: &[usize],
+    out_cols: Vec<ColSpec>,
+    cfg: &OpExecConfig,
+) -> Result<VmTable, OpErr> {
+    use crate::vm::key::row_coords;
+    let core = cfg.mode == VmMode::CoreV01;
+    let existence_only = matches!(kind, JoinKind::Semi | JoinKind::Anti);
+    let outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let right_unique = !existence_only && kind != JoinKind::InnerMany;
+    let left_unique = matches!(kind, JoinKind::InnerOne | JoinKind::LeftOne);
+    let RightIndex::Generic(index) = build_right_index(&left.batches, left_keys, false) else {
+        return Err(OpErr::Wrong);
+    };
+    let mut matches = vec![Vec::<RowRef>::new(); left.total_rows()];
+    for (global_idx, (batch_idx, row_idx)) in row_coords(&right.batches).enumerate() {
+        let rb = &right.batches[batch_idx as usize];
+        let r = usize::from(row_idx);
+        let hash = hash_row_key(&rb.cols, right_keys, r);
+        if let Some(candidates) = index.get(&hash) {
+            for candidate in candidates {
+                let hits = &mut matches[candidate.global_idx];
+                if (existence_only && !hits.is_empty()) || (right_unique && hits.len() == 2) {
+                    continue;
+                }
+                let lb = &left.batches[candidate.batch_idx as usize];
+                let l = usize::from(candidate.row_idx);
+                if left_keys
+                    .iter()
+                    .zip(right_keys)
+                    .all(|(&lk, &rk)| eq_col_cells(&lb.cols[lk], l, &rb.cols[rk], r))
+                {
+                    hits.push(RowRef {
+                        batch_idx,
+                        row_idx,
+                        global_idx,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut matches = matches.into_iter();
+    let mut matched_right = FastSet::default();
+    let mut batches = Vec::new();
+    for lb in &left.batches {
+        let mut left_rows = Vec::new();
+        let mut right_rows = Vec::new();
+        for (row, hits) in lb.active_indices().into_iter().zip(matches.by_ref()) {
+            if existence_only {
+                if (kind == JoinKind::Semi) != hits.is_empty() {
+                    left_rows.push(row);
+                }
+                continue;
+            }
+            if right_unique && hits.len() > 1 {
+                return Err(OpErr::Stopped(Bug {
+                    kind: BugKind::JoinCardinality,
+                    message: "join cardinality violated: multiple right rows matched key"
+                        .to_string(),
+                }));
+            }
+            if hits.is_empty() && outer {
+                left_rows.push(row);
+                right_rows.push(None);
+            }
+            for hit in hits {
+                if !core && left_unique && !matched_right.insert(hit.global_idx) {
+                    return Err(OpErr::Stopped(Bug {
+                        kind: BugKind::JoinCardinality,
+                        message: "1:1 join cardinality violated: multiple left rows matched same right row".to_string(),
+                    }));
+                }
+                left_rows.push(row);
+                right_rows.push(Some(hit));
+            }
+        }
+        if left_rows.is_empty() {
+            continue;
+        }
+        if existence_only {
+            let mut batch = Batch {
+                cols: lb.cols.clone(),
+                len: lb.len,
+                selection: Some(left_rows),
+                group_meta: if core { None } else { lb.group_meta.clone() },
+            }
+            .compact();
+            for (col, spec) in batch.cols.iter_mut().zip(&out_cols) {
+                col.spec = spec.clone();
+            }
+            batches.push(batch);
+        } else {
+            let identity = lb.selection.is_none()
+                && left_rows.len() == lb.len
+                && left_rows.iter().copied().eq(0..lb.len as u16);
+            batches.extend(gather_joined_batches(
+                lb,
+                right,
+                right_keep,
+                &out_cols,
+                &left_rows,
+                &right_rows,
+                identity,
+                outer,
+                core,
+                cfg.batch_size,
+            ));
+        }
+    }
+    Ok(VmTable {
+        cols: out_cols,
+        batches,
+    })
+}
+
 fn op_hash_join_core(
     kind: JoinKind,
     left: &VmTable,
@@ -628,7 +756,6 @@ fn op_hash_join_core(
     let key_tags =
         TagSet::union_owned(key_pairs.iter().map(|(lc, rc)| lc.tags.union(&rc.tags))).union(pc);
 
-    // Upfront uniqueness checks (exact match with `src/oracle/eval.rs:check_unique_join_keys`).
     if matches!(kind, JoinKind::InnerOne | JoinKind::LeftOne)
         && let Some(bug) = check_unique_keys_columnar(&left.batches, &l_key_idxs, &key_tags)
     {
@@ -651,7 +778,6 @@ fn op_hash_join_core(
         return Err(OpErr::Stopped(bug));
     }
 
-    let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
     let same_keys: &[Ident] = match on {
         JoinOn::SameKeys(ks) => ks,
         JoinOn::Pairs(_) => &[],
@@ -663,6 +789,19 @@ fn op_hash_join_core(
         .filter(|(_, rc)| !same_keys.contains(&rc.name))
         .map(|(i, _)| i)
         .collect();
+    if left.total_rows() < right.total_rows() {
+        return join_build_left(
+            kind,
+            left,
+            right,
+            &l_key_idxs,
+            &r_key_idxs,
+            &r_keep_idxs,
+            out_cols,
+            cfg,
+        );
+    }
+    let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
     let is_left_outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
     let total_left = left.total_rows();
     let batch_size = cfg.batch_size;
@@ -884,10 +1023,23 @@ fn op_hash_join_exec(
     let l_key_idxs: Vec<usize> = pairs.iter().map(|&(l, _)| l).collect();
     let r_key_idxs: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
     let single_match_right = !matches!(kind, JoinKind::InnerMany);
-    let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
+    let swap = left.total_rows() < right.total_rows();
 
     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
         let out_cols = left.cols.clone();
+        if swap {
+            return join_build_left(
+                kind,
+                left,
+                right,
+                &l_key_idxs,
+                &r_key_idxs,
+                &[],
+                out_cols,
+                cfg,
+            );
+        }
+        let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
         let total_left = left.total_rows();
         let probed: Vec<Option<Batch>> = parallel_map_ref(
             &left.batches,
@@ -1013,9 +1165,21 @@ fn op_hash_join_exec(
         out_cols.push(c);
     }
 
+    if swap {
+        return join_build_left(
+            kind,
+            left,
+            right,
+            &l_key_idxs,
+            &r_key_idxs,
+            &right_keep,
+            out_cols,
+            cfg,
+        );
+    }
+    let right_index = build_right_index(&right.batches, &r_key_idxs, single_match_right);
     let batch_size = cfg.batch_size;
 
-    // For `InnerOne`/`LeftOne`, track matched right row global indices to enforce 1:1.
     if check_left_unique {
         let mut matched_right_globals: FastSet<usize> = FastSet::default();
         let mut out_batches = Vec::new();
@@ -1128,7 +1292,6 @@ fn op_hash_join_exec(
         });
     }
 
-    // Parallel columnar probe & gather for `InnerMany`, `InnerManyToOne`, `LeftManyToOne`!
     let total_left = left.total_rows();
     let probed: Vec<Vec<Batch>> = parallel_map_ref(
         &left.batches,

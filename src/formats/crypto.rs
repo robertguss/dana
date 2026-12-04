@@ -326,6 +326,29 @@ pub fn hmac_sha256_pseudonym_versioned(
     val: &Val,
     explicit_version: Option<&str>,
 ) -> String {
+    let mut cur = val;
+    while let Val::OptSome(inner) = cur {
+        cur = inner.as_ref();
+    }
+    match cur {
+        Val::OptNone => hmac_pseudonym_cell(key, "", b"none", explicit_version),
+        Val::Text(s) => hmac_pseudonym_cell(key, "text:", s.as_bytes(), explicit_version),
+        Val::Bytes(bs) => hmac_pseudonym_cell(key, "bytes:", bs, explicit_version),
+        other => hmac_pseudonym_cell(
+            key,
+            "val:",
+            render_public_val(other).as_bytes(),
+            explicit_version,
+        ),
+    }
+}
+
+pub(crate) fn hmac_pseudonym_cell(
+    key: &[u8],
+    prefix: &str,
+    value: &[u8],
+    explicit_version: Option<&str>,
+) -> String {
     let (parsed_prefix_ver, stripped_key) = split_secret_key_version(key);
     let effective_version = explicit_version.or(parsed_prefix_ver);
     let effective_key = if parsed_prefix_ver.is_some() {
@@ -333,31 +356,14 @@ pub fn hmac_sha256_pseudonym_versioned(
     } else {
         key
     };
-    let mut cur = val;
-    while let Val::OptSome(inner) = cur {
-        cur = inner.as_ref();
-    }
     let mut payload = Vec::new();
     if let Some(ver) = effective_version {
         payload.extend_from_slice(format!("dana.pseudonym.{ver}\0").as_bytes());
     } else {
         payload.extend_from_slice(b"dana.pseudonym.v1\0");
     }
-    match cur {
-        Val::OptNone => payload.extend_from_slice(b"none"),
-        Val::Text(s) => {
-            payload.extend_from_slice(b"text:");
-            payload.extend_from_slice(s.as_bytes());
-        }
-        Val::Bytes(bs) => {
-            payload.extend_from_slice(b"bytes:");
-            payload.extend_from_slice(bs);
-        }
-        other => {
-            payload.extend_from_slice(b"val:");
-            payload.extend_from_slice(render_public_val(other).as_bytes());
-        }
-    }
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.extend_from_slice(value);
     let mac = hmac_sha256(effective_key, &payload);
     if let Some(ver) = effective_version {
         format!("ps_{ver}_{}", to_hex_lower(&mac[..16]))

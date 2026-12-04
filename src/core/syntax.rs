@@ -302,6 +302,30 @@ impl ScalarTy {
         }
         out
     }
+
+    #[must_use]
+    pub fn data_names(&self) -> Vec<Ident> {
+        let mut cur = self;
+        while let Self::Option(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            Self::Data(n) => vec![n.clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
+        let mut cur = self;
+        while let Self::Option(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            Self::Data(n) => datas_tag_bound(datas, n),
+            _ => TagSet::empty(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -313,6 +337,13 @@ pub struct ColSpec {
     pub agg_kind: AggKind,
 }
 
+impl ColSpec {
+    #[must_use]
+    pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
+        self.tags.union(&self.ty.full_tags(datas))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TableTy {
     pub cols: Vec<ColSpec>,
@@ -321,6 +352,38 @@ pub struct TableTy {
     pub grouped_by: Option<Vec<Ident>>,
     pub summarized: bool,
     pub distinct_by: Option<Ident>,
+}
+
+#[must_use]
+pub fn cell_kept_tags(tags: &TagSet) -> TagSet {
+    TagSet::of_list(
+        tags.elems()
+            .iter()
+            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
+            .cloned()
+            .collect(),
+    )
+}
+
+#[must_use]
+pub fn suppress_small_cells_col(pc: &TagSet, by_cols: &[Ident], col: &ColSpec) -> ColSpec {
+    let clear = by_cols.contains(&col.name) || col.bucketed;
+    ColSpec {
+        tags: if clear {
+            cell_kept_tags(&col.tags).union(pc)
+        } else {
+            col.tags.clone()
+        },
+        agg_kind: AggKind::Raw,
+        ..col.clone()
+    }
+}
+
+#[must_use]
+pub fn suppress_small_cells_cols(pc: &TagSet, by_cols: &[Ident], cols: &[ColSpec]) -> Vec<ColSpec> {
+    cols.iter()
+        .map(|c| suppress_small_cells_col(pc, by_cols, c))
+        .collect()
 }
 
 impl TableTy {
@@ -344,6 +407,20 @@ impl TableTy {
         self.row_tags
             .union(&self.order_tags)
             .union(&self.all_col_tags())
+    }
+
+    #[must_use]
+    pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
+        self.row_tags
+            .union(&self.order_tags)
+            .union(&TagSet::union_owned(
+                self.cols.iter().map(|c| c.full_tags(datas)),
+            ))
+    }
+
+    #[must_use]
+    pub fn data_names(&self) -> Vec<Ident> {
+        self.cols.iter().flat_map(|c| c.ty.data_names()).collect()
     }
 }
 
@@ -459,6 +536,10 @@ pub enum Ty {
         target: LocalSocketTarget,
         allows: TagSet,
     },
+    S3Allow {
+        target: String,
+        allows: TagSet,
+    },
     Secret(String),
     /// Surface-only, unnamed capability produced by `Secret.fake`.
     FakeSecret,
@@ -546,6 +627,10 @@ impl Clone for Ty {
                             allows: allows.clone(),
                         })
                     }
+                    Self::S3Allow { target, allows } => vals.push(Self::S3Allow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    }),
                     Self::Option(inner) => {
                         tasks.push(Task::Build(Build::Option));
                         tasks.push(Task::Ty(inner));
@@ -833,6 +918,20 @@ impl PartialEq for Ty {
                         return false;
                     }
                 }
+                (
+                    Self::S3Allow {
+                        target: t1,
+                        allows: a1,
+                    },
+                    Self::S3Allow {
+                        target: t2,
+                        allows: a2,
+                    },
+                ) => {
+                    if t1 != t2 || a1 != a2 {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -914,6 +1013,10 @@ impl Hash for Ty {
                     allows.hash(state);
                 }
                 Self::LocalSocketAllow { target, allows } => {
+                    target.hash(state);
+                    allows.hash(state);
+                }
+                Self::S3Allow { target, allows } => {
                     target.hash(state);
                     allows.hash(state);
                 }
@@ -1003,12 +1106,337 @@ impl Ty {
             | Self::WriteTable { allows, .. }
             | Self::HttpsAllow { allows, .. }
             | Self::LocalHttpAllow { allows, .. }
+            | Self::S3Allow { allows, .. }
             | Self::LocalSocketAllow { allows, .. } => allows.clone(),
             Self::Secret(_) | Self::FakeSecret => TagSet::singleton("secret"),
             Self::Fn { params, pc, ret } => TagSet::union_owned(params.iter().map(LTy::all_tags))
                 .union(&pc.union(&ret.all_tags())),
         }
     }
+
+    #[must_use]
+    pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
+        let mut acc = TagSet::empty();
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::Unit
+                | Self::Bool
+                | Self::Int
+                | Self::Decimal
+                | Self::Float
+                | Self::Text
+                | Self::Bytes
+                | Self::Date
+                | Self::Timestamp
+                | Self::Duration
+                | Self::LinearModel
+                | Self::StatTest
+                | Self::Args
+                | Self::Clock
+                | Self::ReadFiles
+                | Self::ReadDB(_)
+                | Self::RawReadDB(_) => {}
+                Self::Option(inner) => stack.push(inner),
+                Self::Result { ok_ty, err_ty } => {
+                    stack.push(err_ty);
+                    stack.push(ok_ty);
+                }
+                Self::Tuple(elems) => {
+                    for e in elems {
+                        acc = acc.union(&e.tags);
+                        stack.push(&e.ty);
+                    }
+                }
+                Self::List(elem) => {
+                    acc = acc.union(&elem.tags);
+                    stack.push(&elem.ty);
+                }
+                Self::Map { key, val } => {
+                    acc = acc.union(&key.tags).union(&val.tags);
+                    stack.push(&val.ty);
+                    stack.push(&key.ty);
+                }
+                Self::Data(n) => {
+                    acc = acc.union(&datas_tag_bound(datas, n));
+                }
+                Self::Table(tt) => {
+                    acc = acc.union(&tt.full_tags(datas));
+                }
+                Self::DynamicTable(ts)
+                | Self::Chart(ts)
+                | Self::Report(ts)
+                | Self::Profile(ts)
+                | Self::Console(ts)
+                | Self::Declassify(ts) => {
+                    acc = acc.union(ts);
+                }
+                Self::WriteFiles { allows, .. }
+                | Self::WriteTable { allows, .. }
+                | Self::HttpsAllow { allows, .. }
+                | Self::LocalHttpAllow { allows, .. }
+                | Self::S3Allow { allows, .. }
+                | Self::LocalSocketAllow { allows, .. } => {
+                    acc = acc.union(allows);
+                }
+                Self::Secret(_) | Self::FakeSecret => {
+                    acc = acc.union(&TagSet::singleton("secret"));
+                }
+                Self::Fn { params, pc, ret } => {
+                    acc = acc.union(pc).union(&ret.tags);
+                    stack.push(&ret.ty);
+                    for p in params {
+                        acc = acc.union(&p.tags);
+                        stack.push(&p.ty);
+                    }
+                }
+            }
+        }
+        acc
+    }
+
+    #[must_use]
+    pub fn data_names(&self) -> Vec<Ident> {
+        let mut out = Vec::new();
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Self::Option(inner) => stack.push(inner),
+                Self::Result { ok_ty, err_ty } => {
+                    stack.push(err_ty);
+                    stack.push(ok_ty);
+                }
+                Self::Tuple(elems) => {
+                    for e in elems {
+                        stack.push(&e.ty);
+                    }
+                }
+                Self::List(elem) => stack.push(&elem.ty),
+                Self::Map { key, val } => {
+                    stack.push(&val.ty);
+                    stack.push(&key.ty);
+                }
+                Self::Data(n) => out.push(n.clone()),
+                Self::Table(tt) => out.extend(tt.data_names()),
+                Self::Fn { params, ret, .. } => {
+                    stack.push(&ret.ty);
+                    for p in params {
+                        stack.push(&p.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[must_use]
+pub fn has_cap_or_fn_ty(ty: &Ty) -> bool {
+    let mut stack: Vec<&Ty> = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Ty::Option(inner) => stack.push(inner),
+            Ty::Result { ok_ty, err_ty } => {
+                stack.push(err_ty);
+                stack.push(ok_ty);
+            }
+            Ty::Tuple(elems) => {
+                for e in elems {
+                    stack.push(&e.ty);
+                }
+            }
+            Ty::List(elem) => stack.push(&elem.ty),
+            Ty::Map { key, val } => {
+                stack.push(&val.ty);
+                stack.push(&key.ty);
+            }
+            Ty::Fn { .. }
+            | Ty::Args
+            | Ty::Clock
+            | Ty::Console(_)
+            | Ty::ReadFiles
+            | Ty::WriteFiles { .. }
+            | Ty::ReadDB(_)
+            | Ty::WriteTable { .. }
+            | Ty::RawReadDB(_)
+            | Ty::HttpsAllow { .. }
+            | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
+            | Ty::LocalSocketAllow { .. }
+            | Ty::Secret(_)
+            | Ty::FakeSecret
+            | Ty::Declassify(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn strip_tags_from_col_spec(clear: &TagSet, c: &ColSpec) -> ColSpec {
+    ColSpec {
+        tags: c.tags.diff(clear),
+        ..c.clone()
+    }
+}
+
+#[must_use]
+pub fn strip_tags_from_table_ty(clear: &TagSet, tt: &TableTy) -> TableTy {
+    TableTy {
+        cols: tt
+            .cols
+            .iter()
+            .map(|c| strip_tags_from_col_spec(clear, c))
+            .collect(),
+        row_tags: tt.row_tags.diff(clear),
+        order_tags: tt.order_tags.diff(clear),
+        grouped_by: tt.grouped_by.clone(),
+        summarized: tt.summarized,
+        distinct_by: tt.distinct_by.clone(),
+    }
+}
+
+#[must_use]
+pub fn strip_tags_from_ty(clear: &TagSet, ty: &Ty) -> Ty {
+    match ty {
+        Ty::Option(inner) => Ty::Option(Box::new(strip_tags_from_ty(clear, inner))),
+        Ty::Result { ok_ty, err_ty } => Ty::Result {
+            ok_ty: Box::new(strip_tags_from_ty(clear, ok_ty)),
+            err_ty: Box::new(strip_tags_from_ty(clear, err_ty)),
+        },
+        Ty::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| strip_tags_from_lty(clear, e))
+                .collect(),
+        ),
+        Ty::List(elem) => Ty::List(Box::new(strip_tags_from_lty(clear, elem))),
+        Ty::Map { key, val } => Ty::Map {
+            key: Box::new(strip_tags_from_lty(clear, key)),
+            val: Box::new(strip_tags_from_lty(clear, val)),
+        },
+        Ty::Table(tt) => Ty::Table(strip_tags_from_table_ty(clear, tt)),
+        Ty::DynamicTable(ts) => Ty::DynamicTable(ts.diff(clear)),
+        Ty::Chart(ts) => Ty::Chart(ts.diff(clear)),
+        Ty::Report(ts) => Ty::Report(ts.diff(clear)),
+        Ty::Profile(ts) => Ty::Profile(ts.diff(clear)),
+        other => other.clone(),
+    }
+}
+
+#[must_use]
+pub fn strip_tags_from_lty(clear: &TagSet, lty: &LTy) -> LTy {
+    LTy::new(strip_tags_from_ty(clear, &lty.ty), lty.tags.diff(clear))
+}
+
+#[must_use]
+pub fn col_spec_tag_subtype(c1: &ColSpec, c2: &ColSpec) -> bool {
+    c1.name == c2.name
+        && c1.ty == c2.ty
+        && c1.bucketed == c2.bucketed
+        && c1.agg_kind == c2.agg_kind
+        && c1.tags.is_subset(&c2.tags)
+}
+
+#[must_use]
+pub fn table_ty_tag_subtype(t1: &TableTy, t2: &TableTy) -> bool {
+    t1.cols.len() == t2.cols.len()
+        && t1
+            .cols
+            .iter()
+            .zip(&t2.cols)
+            .all(|(c1, c2)| col_spec_tag_subtype(c1, c2))
+        && t1.row_tags.is_subset(&t2.row_tags)
+        && t1.order_tags.is_subset(&t2.order_tags)
+        && t1.grouped_by == t2.grouped_by
+        && t1.summarized == t2.summarized
+        && t1.distinct_by == t2.distinct_by
+        && !t2.summarized
+        && t2
+            .cols
+            .iter()
+            .all(|c| c.agg_kind != AggKind::GroupKey || c.tags.is_subset(&t2.row_tags))
+}
+
+#[must_use]
+pub fn ty_tag_subtype(a: &Ty, b: &Ty) -> bool {
+    let mut stack: Vec<(&Ty, &Ty)> = vec![(a, b)];
+    while let Some((cur_a, cur_b)) = stack.pop() {
+        match (cur_a, cur_b) {
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Decimal, Ty::Decimal)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Text, Ty::Text)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::Date, Ty::Date)
+            | (Ty::Timestamp, Ty::Timestamp)
+            | (Ty::Duration, Ty::Duration)
+            | (Ty::LinearModel, Ty::LinearModel)
+            | (Ty::StatTest, Ty::StatTest) => {}
+            (Ty::Data(a1), Ty::Data(b1)) if a1 == b1 => {}
+            (Ty::Option(a1), Ty::Option(b1)) => stack.push((a1, b1)),
+            (
+                Ty::Result {
+                    ok_ty: ok1,
+                    err_ty: err1,
+                },
+                Ty::Result {
+                    ok_ty: ok2,
+                    err_ty: err2,
+                },
+            ) => {
+                stack.push((ok1, ok2));
+                stack.push((err1, err2));
+            }
+            (Ty::Tuple(as1), Ty::Tuple(bs1)) => {
+                if as1.len() != bs1.len() {
+                    return false;
+                }
+                for (x, y) in as1.iter().zip(bs1) {
+                    if !x.tags.is_subset(&y.tags) {
+                        return false;
+                    }
+                    stack.push((&x.ty, &y.ty));
+                }
+            }
+            (Ty::List(a1), Ty::List(b1)) => {
+                if !a1.tags.is_subset(&b1.tags) {
+                    return false;
+                }
+                stack.push((&a1.ty, &b1.ty));
+            }
+            (Ty::Map { key: ak, val: av }, Ty::Map { key: bk, val: bv }) => {
+                if !ak.tags.is_subset(&bk.tags) || !av.tags.is_subset(&bv.tags) {
+                    return false;
+                }
+                stack.push((&ak.ty, &bk.ty));
+                stack.push((&av.ty, &bv.ty));
+            }
+            (Ty::Table(t1), Ty::Table(t2)) => {
+                if !table_ty_tag_subtype(t1, t2) {
+                    return false;
+                }
+            }
+            (Ty::DynamicTable(a1), Ty::DynamicTable(b1))
+            | (Ty::Chart(a1), Ty::Chart(b1))
+            | (Ty::Report(a1), Ty::Report(b1))
+            | (Ty::Profile(a1), Ty::Profile(b1)) => {
+                if !a1.is_subset(b1) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[must_use]
+pub fn lty_tag_subtype(a: &LTy, b: &LTy) -> bool {
+    ty_tag_subtype(&a.ty, &b.ty) && a.tags.is_subset(&b.tags)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1042,6 +1470,11 @@ impl LTy {
             ty: self.ty.clone(),
             tags: self.tags.union(extra),
         }
+    }
+
+    #[must_use]
+    pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
+        self.ty.full_tags(datas).union(&self.tags)
     }
 
     #[must_use]
@@ -1150,6 +1583,132 @@ pub enum ChartKind {
     Heatmap,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutlierMethod {
+    #[default]
+    ZScore,
+    Iqr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExtPrimOp {
+    AddFloat,
+    SubFloat,
+    MulFloat,
+    DivFloat,
+    NegFloat,
+    AbsFloat,
+    AbsDecimal,
+    AbsInt,
+    RoundFloat,
+    RoundFloatEven,
+    RoundDecimal,
+    RoundDecimalEven,
+    CeilFloat,
+    FloorFloat,
+    TruncFloat,
+    CeilDecimal,
+    FloorDecimal,
+    TruncDecimal,
+    IntToFloat,
+    DecToFloat,
+    ValToText,
+    LowerText,
+    UpperText,
+    TextLen,
+    SliceText,
+    StartsWithText,
+    EndsWithText,
+    RegexMatch,
+    RegexExtract,
+    RegexReplace,
+    JsonGet,
+    TryParseDate,
+    TryParseInt,
+    TryParseDecimal,
+    TryParseFloat,
+    InList,
+    IsVariant(Ident),
+    ClampInt,
+    ClampFloat,
+    ClampDecimal,
+    RoundToFloat,
+    RoundToFloatEven,
+    DateTruncUnit(String),
+    DateTruncDuration,
+    MonthsBetween,
+    InTz,
+    DateInTz,
+    AddDays,
+    DaysBetween,
+    DateYear,
+    AtMidnightInTz,
+    MakeDuration,
+    ListFirst,
+    ListFirstBang,
+    TableEmpty,
+    TableFirstBang(Ident),
+    TableRowsToList(Ident),
+    TableColSum(Ident),
+    TableColMean(Ident),
+    TableColStddev(Ident),
+    TableBuildDynamic(TableTy),
+    TableCoerce(TableTy),
+    RecordField {
+        type_name: Ident,
+        field_name: Ident,
+        field_idx: BigInt,
+    },
+    StatsWelchTTest(Ident),
+    StatsCorrSpearman {
+        col_x: Ident,
+        col_y: Ident,
+    },
+    LinearModelPredict,
+    StatsChiSquareIndependence {
+        col_x: Ident,
+        col_y: Ident,
+    },
+    StatsChiSquareGof {
+        observed: Ident,
+        expected: Ident,
+    },
+    StatsOutliers {
+        col: Ident,
+        method: OutlierMethod,
+        flag_col: Ident,
+        flag_tags: TagSet,
+    },
+    TableProfileEx {
+        row_tags: TagSet,
+        col_tags: Vec<(Ident, TagSet)>,
+    },
+    ChartMakeEx {
+        kind: ChartKind,
+        x_col: Option<Ident>,
+        y_col: Option<Ident>,
+        color_col: Option<Ident>,
+        value_col: Option<Ident>,
+        has_title_expr: bool,
+        has_trendline_expr: bool,
+        has_bins_expr: bool,
+    },
+    OptSubInt,
+    OptSubDec,
+    OptSubFloat,
+    TableEq,
+    FormatCsv,
+    JsonEncode(Option<Vec<Ident>>),
+    ListJoin,
+    PromiseAll,
+    ReportAddHeading(BigInt),
+    ReportAddMarkdown,
+    ReportAddKpiRow,
+    ReportAddCallout(String),
+    ReportAddProfile,
+    ReportAddTabs,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PrimOp {
     SomeVal(Ty),
@@ -1225,6 +1784,137 @@ pub enum PrimOp {
     ReportAddSummary,
     ReportAddChart,
     ReportAddTable,
+    UpcastLTy(LTy),
+    AssertCond(String),
+    PromiseUnique(Vec<Ident>),
+    ListNth,
+    Ext(Box<ExtPrimOp>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WritePrivateTarget {
+    #[default]
+    WriteFile,
+    WriteReportHtml,
+    WriteParquet,
+    WriteArrow,
+    WriteXlsx,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExtHostOp {
+    WritePrivate(WritePrivateTarget),
+    FakeArgsOf,
+    ArgsFirst,
+    FakeFilesInMemory,
+    FakeWriteFiles {
+        root: String,
+        allows: TagSet,
+    },
+    FakeFilesMakeWriter {
+        root: String,
+        allows: TagSet,
+    },
+    FakeWriteFilesMap,
+    FakeWriteFilesPaths,
+    FakeDbInMemory {
+        db: Ident,
+        table_names: Vec<Ident>,
+    },
+    FakeWriteTable {
+        db: Ident,
+        table: Ident,
+        dest_cols: Vec<ColSpec>,
+        dest_row_tags: TagSet,
+        allows: TagSet,
+    },
+    FakeWriteTableUpsertCount,
+    FakeWriteTableRowCount,
+    FakeConsoleLines,
+    FakeConsoleErrors,
+    FakeConsoleTables,
+    ConsolePrintDynamicTable,
+    ConsolePrintChart,
+    ConsolePrintProfile,
+    ReadJsonl(Ident),
+    OpenSqlite,
+    ReadCsvEx {
+        schema: Ident,
+        error_on_bad_rows: bool,
+        coerce_integral_floats: bool,
+        require_verified: bool,
+    },
+    ReadParquetVerified(Ident),
+    ReadXlsx {
+        schema: Ident,
+        sheet: Option<String>,
+    },
+    WriteCsv,
+    WriteJsonl,
+    WriteReportMarkdown,
+    WriteChartSvg,
+    WriteTableUpsert {
+        key_col: Ident,
+        allows: TagSet,
+    },
+    RawSqlQuery {
+        db: Ident,
+        sql: String,
+        out_schema: TableTy,
+    },
+    FakeHttps {
+        host: String,
+        allows: TagSet,
+    },
+    FakeHttpsRequests,
+    FakeHttpsBodies,
+    HttpsGetJsonEx,
+    HttpsPostJson,
+    HttpsPutJson,
+    FakeLocalHttp {
+        target: LocalHttpTarget,
+        allows: TagSet,
+    },
+    FakeLocalSocket {
+        target: LocalSocketTarget,
+        allows: TagSet,
+    },
+    FakeLocalHttpRequests,
+    FakeLocalHttpBodies,
+    FakeLocalSocketRequests,
+    FakeLocalSocketBodies,
+    LocalHttpGetJson,
+    LocalHttpPostJson,
+    LocalHttpPutJson,
+    LocalHttpDeleteJson,
+    FakeS3 {
+        target: String,
+        allows: TagSet,
+    },
+    S3List,
+    S3ReadParquet(TableTy),
+    LocalSocketGetJson,
+    LocalSocketPostJson,
+    LocalSocketPutJson,
+    LocalSocketDeleteJson,
+    JsonParseTable(Ident),
+    JsonHas,
+    JsonBoolAt,
+    JsonTextAt,
+    JsonIntAt,
+    RebindFakeSecret(String),
+    RebindFakeHttps {
+        host: String,
+        allows: TagSet,
+    },
+    RebindFakeLocalHttp {
+        target: LocalHttpTarget,
+        allows: TagSet,
+    },
+    RebindFakeLocalSocket {
+        target: LocalSocketTarget,
+        allows: TagSet,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1242,13 +1932,16 @@ pub enum HostOp {
     RawSqlQuery { db: Ident, out_schema: TableTy },
     HttpsGetJson,
     ReadParquet(TableTy),
+    ReadArrow(TableTy),
     WriteParquet,
+    WriteArrow,
     WriteXlsx,
     FakeConsole(TagSet),
     FakeFiles(TagSet),
     FakeDB(Ident),
     FakeHttps { host: String, allows: TagSet },
     FakeSecret(String),
+    Ext(Box<ExtHostOp>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1258,6 +1951,7 @@ pub enum BugKind {
     DecimalOverflow,
     DivByZero,
     UnwrapNone,
+    BoundsOutOfRange,
     JoinCardinality,
     PromiseViolation,
     SchemaConstraint,
@@ -1295,6 +1989,7 @@ pub enum JoinOn {
 pub enum AggOp {
     #[default]
     Count,
+    CountIf,
     CountDistinct,
     Sum,
     Mean,
@@ -1313,6 +2008,7 @@ impl AggOp {
     pub const fn is_blending(self) -> bool {
         match self {
             Self::Count
+            | Self::CountIf
             | Self::CountDistinct
             | Self::Sum
             | Self::Mean
@@ -1331,6 +2027,13 @@ impl AggOp {
     pub const fn is_order_sensitive(self) -> bool {
         matches!(self, Self::First | Self::Last)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DedupeKeep {
+    #[default]
+    First,
+    Last,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1531,6 +2234,12 @@ pub enum Plan {
         input: Box<Plan>,
         cols: Vec<Ident>,
     },
+    DedupeBy {
+        input: Box<Plan>,
+        keys: Vec<Ident>,
+        order_by: Vec<(Ident, SortDir)>,
+        keep: DedupeKeep,
+    },
     Sort {
         input: Box<Plan>,
         keys: Vec<(Ident, SortDir)>,
@@ -1559,11 +2268,20 @@ pub enum Plan {
         aggs: Vec<AggItem>,
         distinct_key: Option<Ident>,
     },
+    SummaryPost {
+        input: Box<Plan>,
+        derives: Vec<(Ident, RowExpr, AggKind)>,
+        drops: Vec<Ident>,
+    },
     SuppressSmallGroups {
         input: Box<Plan>,
         min_k: BigInt,
         distinct_by: Option<Ident>,
         mode: SuppressMode,
+    },
+    Shuffle {
+        input: Box<Plan>,
+        seed: Box<Expr>,
     },
     /// Row-level `k`-anonymity suppression (`suppress_small_cells(by: [...], min: k)`).
     SuppressSmallCells {
@@ -1590,6 +2308,14 @@ pub enum Plan {
         static_cols: Vec<Ident>,
         fill: Literal,
     },
+    PivotLonger {
+        input: Box<Plan>,
+        cols: Vec<Ident>,
+        names_to: Ident,
+        values_to: Ident,
+        value_ty: ScalarTy,
+        value_tags: TagSet,
+    },
     Crosstab {
         input: Box<Plan>,
         rows_col: Ident,
@@ -1606,6 +2332,8 @@ pub enum Plan {
         input: Box<Plan>,
         col: Ident,
         secret: Box<Expr>,
+        version: Option<String>,
+        clears: Vec<Tag>,
     },
 }
 
@@ -1633,6 +2361,8 @@ pub struct Policy {
     pub allow_export: Vec<(String, TagSet)>,
     pub allow_https: Vec<(String, TagSet)>,
     pub allow_local_http: Vec<(String, TagSet)>,
+    pub allow_s3_list: Vec<(String, TagSet)>,
+    pub allow_s3_read: Vec<(String, TagSet)>,
     pub allow_local_socket: Vec<(String, TagSet)>,
     pub allow_write: Vec<PolicyWriteRule>,
 }
@@ -1655,9 +2385,29 @@ impl Default for Policy {
             allow_export: Vec::new(),
             allow_https: Vec::new(),
             allow_local_http: Vec::new(),
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
             allow_local_socket: Vec::new(),
             allow_write: Vec::new(),
         }
+    }
+}
+
+impl Policy {
+    #[must_use]
+    pub fn is_legacy_compatible(&self) -> bool {
+        !self.forbid_local_http
+            && !self.forbid_local_socket
+            && !self.forbid_raw_sql
+            && !self.forbid_https
+            && !self.forbid_write_files
+            && !self.forbid_secret
+            && !self.require_attestation
+            && self.trusted_pubkeys.is_empty()
+            && self.allow_local_http.is_empty()
+            && self.allow_s3_list.is_empty()
+            && self.allow_s3_read.is_empty()
+            && self.allow_local_socket.is_empty()
     }
 }
 
@@ -1671,6 +2421,73 @@ pub struct CtorDecl {
 pub struct DataDecl {
     pub name: Ident,
     pub ctors: Vec<CtorDecl>,
+}
+
+impl DataDecl {
+    #[must_use]
+    pub fn direct_tag_bound(&self) -> TagSet {
+        TagSet::union_owned(
+            self.ctors
+                .iter()
+                .flat_map(|c| c.fields.iter().map(LTy::all_tags)),
+        )
+    }
+}
+
+fn lookup_data_tag_bound(bounds: &[(Ident, TagSet)], d_name: &str) -> TagSet {
+    bounds
+        .iter()
+        .find(|(n, _)| n == d_name)
+        .map_or_else(TagSet::empty, |(_, ts)| ts.clone())
+}
+
+#[must_use]
+pub fn datas_tag_bound(datas: &[DataDecl], d_name: &str) -> TagSet {
+    let mut cur: Vec<(Ident, TagSet)> = datas
+        .iter()
+        .map(|d| (d.name.clone(), d.direct_tag_bound()))
+        .collect();
+    for _ in 0..datas.len() {
+        cur = datas
+            .iter()
+            .map(|d| {
+                let mut child_tags = TagSet::empty();
+                for c in &d.ctors {
+                    for f in &c.fields {
+                        for n in f.ty.data_names() {
+                            child_tags = child_tags.union(&lookup_data_tag_bound(&cur, &n));
+                        }
+                    }
+                }
+                (
+                    d.name.clone(),
+                    lookup_data_tag_bound(&cur, &d.name).union(&child_tags),
+                )
+            })
+            .collect();
+    }
+    lookup_data_tag_bound(&cur, d_name)
+}
+
+#[must_use]
+pub fn is_data_field_tag_closed(datas: &[DataDecl], d_name: &str, f: &LTy) -> bool {
+    let bound = datas_tag_bound(datas, d_name);
+    f.all_tags().is_subset(&bound)
+        && f.ty
+            .data_names()
+            .iter()
+            .all(|n| datas_tag_bound(datas, n).is_subset(&bound))
+}
+
+#[must_use]
+pub fn is_datas_tag_closed(datas: &[DataDecl]) -> bool {
+    datas.iter().all(|d| {
+        d.ctors.iter().all(|c| {
+            c.fields
+                .iter()
+                .all(|f| is_data_field_tag_closed(datas, &d.name, f))
+        })
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1744,9 +2561,14 @@ pub struct CoreVersion {
     pub minor: u64,
 }
 
+impl CoreVersion {
+    pub const V0_1: Self = Self { major: 0, minor: 1 };
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+}
+
 impl Default for CoreVersion {
     fn default() -> Self {
-        Self { major: 0, minor: 1 }
+        Self::V0_1
     }
 }
 
@@ -1791,6 +2613,31 @@ impl Program {
             None => default_floor,
             Some(p) => p.min_group_size.clone().max(default_floor),
         }
+    }
+
+    #[must_use]
+    pub fn data_tag_bound(&self, d_name: &str) -> TagSet {
+        datas_tag_bound(&self.datas, d_name)
+    }
+
+    #[must_use]
+    pub fn is_data_tag_closed(&self) -> bool {
+        is_datas_tag_closed(&self.datas)
+    }
+
+    #[must_use]
+    pub fn ty_full_tags(&self, ty: &Ty) -> TagSet {
+        ty.full_tags(&self.datas)
+    }
+
+    #[must_use]
+    pub fn lty_full_tags(&self, lty: &LTy) -> TagSet {
+        lty.full_tags(&self.datas)
+    }
+
+    #[must_use]
+    pub fn col_full_tags(&self, col: &ColSpec) -> TagSet {
+        col.full_tags(&self.datas)
     }
 }
 
@@ -2087,15 +2934,18 @@ fn push_plan_children(plan: &mut Plan, stack: &mut Vec<DropNode>) {
         | Plan::Derive { input, .. }
         | Plan::Filter { input, .. }
         | Plan::Distinct { input, .. }
+        | Plan::DedupeBy { input, .. }
         | Plan::Sort { input, .. }
         | Plan::Limit { input, .. }
         | Plan::GroupBy { input, .. }
         | Plan::Summarize { input, .. }
+        | Plan::SummaryPost { input, .. }
         | Plan::SuppressSmallGroups { input, .. }
         | Plan::SuppressSmallCells { input, .. }
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::PivotLonger { input, .. }
         | Plan::Crosstab { input, .. }
         | Plan::Redact { input, .. } => {
             push_plan_box(input, stack);
@@ -2104,9 +2954,14 @@ fn push_plan_children(plan: &mut Plan, stack: &mut Vec<DropNode>) {
             push_plan_box(left, stack);
             push_plan_box(right, stack);
         }
-        Plan::Pseudonymize { input, secret, .. } => {
+        Plan::Shuffle { input, seed: expr }
+        | Plan::Pseudonymize {
+            input,
+            secret: expr,
+            ..
+        } => {
             push_plan_box(input, stack);
-            push_expr_box(secret, stack);
+            push_expr_box(expr, stack);
         }
     }
 }

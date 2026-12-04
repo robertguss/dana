@@ -1215,7 +1215,7 @@ pub fn detect_outliers_vm_table(
         }
         out_b.cols.push(Column {
             spec: flag_spec.clone(),
-            data: ColumnData::Bool(flags),
+            data: ColumnData::Bool(flags.into()),
             validity: None,
         });
         out_batches.push(out_b);

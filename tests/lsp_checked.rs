@@ -201,17 +201,16 @@ end
     for label in &labels[..2] {
         assert!(label.contains("SQL (sqlite)"), "{labels:?}");
     }
-    // The checker commutes the filter through the grouping; first-seen group order
-    // blocks the complete aggregate from going to SQL without blocking the filter.
+    for label in &labels[2..5] {
+        assert!(
+            label.contains("SQL (postgres)") && label.contains("[pii]"),
+            "{labels:?}"
+        );
+    }
     assert!(
-        labels[2].contains("VM") && labels[3].contains("SQL (postgres)"),
+        labels[5].contains("VM") && labels[5].contains("declassifies -> [public]"),
         "{labels:?}"
     );
-    assert!(
-        labels[4].contains("VM") && labels[4].contains("[pii]"),
-        "{labels:?}"
-    );
-    assert!(labels[5].contains("declassifies -> [public]"), "{labels:?}");
     assert!(
         labels[8].contains("[pii]") && !labels[8].contains("declassifies"),
         "{labels:?}"

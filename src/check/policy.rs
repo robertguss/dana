@@ -180,6 +180,43 @@ pub fn parse_policy(file: FileId, src: &str) -> Result<Policy, Diagnostic> {
                 policy.allow_export.push((prefix, tags));
                 continue;
             }
+            if let Some(after) = rest.strip_prefix("s3")
+                && after.starts_with(char::is_whitespace)
+            {
+                let (target, tail) = parse_quoted_string(after.trim(), span)?;
+                let invalid = |message: &str| {
+                    Diagnostic::error(DiagCode::PolicyError, message).with_span(span)
+                };
+                crate::net::s3::Scope::parse(&target).map_err(|e| invalid(&e.message))?;
+                let tail = tail.trim();
+                let (list, read, tail) = if let Some(ops) = tail.strip_prefix("ops") {
+                    let (ops, tail) = ops
+                        .trim()
+                        .strip_prefix('[')
+                        .and_then(|s| s.split_once(']'))
+                        .ok_or_else(|| invalid("expected ops [list, read_parquet]"))?;
+                    let mut list = false;
+                    let mut read = false;
+                    for op in ops.split(',').map(str::trim) {
+                        match op {
+                            "list" if !list => list = true,
+                            "read_parquet" if !read => read = true,
+                            _ => return Err(invalid("invalid or duplicate S3 operation")),
+                        }
+                    }
+                    (list, read, tail.trim())
+                } else {
+                    (true, true, tail)
+                };
+                let tags = parse_tags_clause(tail, span)?;
+                if list {
+                    policy.allow_s3_list.push((target.clone(), tags.clone()));
+                }
+                if read {
+                    policy.allow_s3_read.push((target, tags));
+                }
+                continue;
+            }
             if let Some(after) = rest.strip_prefix("https")
                 && after.starts_with(char::is_whitespace)
             {

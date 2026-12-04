@@ -1,7 +1,7 @@
 /-
   DanaCore/Check.lean
   Decidable static schema, type, sensitivity-taint, declassification, capability,
-  policy, and spec-code checker for Dana Core IR v0.1.
+  policy, and spec-code checker for Dana Core IR v1.0.
 -/
 import DanaCore.Syntax
 
@@ -33,10 +33,13 @@ def validScalarTy (prog : Program) : ScalarTy → Bool
   | .data name => (prog.findData? name).isSome
   | .option inner => !inner.isOption && validScalarTy prog inner
 
+def validBucketedTy (ty : ScalarTy) : Bool :=
+  decide (ty = .text) || decide (ty = .float) || decide (ty = .option .float)
+
 def validColSpec (prog : Program) (c : ColSpec) : Bool :=
   validScalarTy prog c.ty &&
   validTagSet prog c.tags &&
-  (if c.bucketed then decide (c.ty = .text) else true)
+  (if c.bucketed then validBucketedTy c.ty else true)
 
 def validTableTy (prog : Program) (tt : TableTy) : Bool :=
   let gks := tt.groupedBy.getD []
@@ -49,6 +52,22 @@ def validTableTy (prog : Program) (tt : TableTy) : Bool :=
   match tt.groupedBy with
   | none => true
   | some ks => distinctIdents ks && ks.all (fun k => (tt.findCol? k).isSome)
+
+def validS3Target (target : String) : Bool :=
+  match target.splitOn "/" with
+  | bucket :: rest@(_ :: _) =>
+    let dnsChar := fun (c : Char) => (c >= 'a' && c <= 'z') || c.isDigit
+    let dnsLabel := fun (label : String) =>
+      (label.toList.head?.any dnsChar) && (label.toList.getLast?.any dnsChar) &&
+      label.toList.all (fun c => dnsChar c || c == '-')
+    let root := String.intercalate "/" rest
+    bucket.length >= 3 && bucket.length <= 63 &&
+    (bucket.splitOn ".").all dnsLabel &&
+    (root.isEmpty || root.endsWith "/") && !root.startsWith "/" &&
+    !root.toList.any (fun c => c.toNat < 32 || (c.toNat >= 127 && c.toNat <= 159) || c == '\\') &&
+    (root.splitOn "://").length == 1 &&
+    !rest.any (fun p => p == "." || p == "..")
+  | _ => false
 
 mutual
 def validTy (prog : Program) : Ty → Bool
@@ -64,7 +83,9 @@ def validTy (prog : Program) : Ty → Bool
   | .table tt => validTableTy prog tt
   | .dynamicTable ts | .chart ts | .report ts | .profile ts
   | .console ts | .declassify ts => validTagSet prog ts
-  | .writeFiles _ ts | .httpsAllow _ ts => validTagSet prog ts
+  | .writeFiles _ ts | .httpsAllow _ ts
+  | .localHttpAllow _ ts | .localSocketAllow _ ts => validTagSet prog ts
+  | .s3Allow target ts => validS3Target target && validTagSet prog ts
   | .writeTable _ _ cols rt allows =>
     distinctIdents (cols.map ColSpec.name) &&
     cols.all (validColSpec prog) &&
@@ -124,6 +145,21 @@ def baseOfScalar : ScalarTy → ScalarTy
 def ensureOptionScalar : ScalarTy → ScalarTy
   | .option inner => .option inner
   | s => .option s
+
+def canCoerceScalarTy (src dst : ScalarTy) : Bool :=
+  if decide (src = dst) then true
+  else
+    match src, dst with
+    | .option sIn, .option dIn => canCoerceScalarTy sIn dIn
+    | _, .option dIn => canCoerceScalarTy src dIn
+    | .int, .decimal => true
+    | .int, .float => true
+    | .decimal, .float => true
+    | _, _ => false
+
+def isNumericTy : Ty → Bool
+  | .int | .decimal | .float => true
+  | _ => false
 
 /-! ## Environments & Subtyping -/
 
@@ -204,13 +240,14 @@ def noFreeJumpsPlan : Plan → Bool
   | .sourceExpr e => noFreeJumps [] e
   | .sourceDB cap _ _ => noFreeJumps [] cap
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
-  | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
-  | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
-  | .redact p _ _ => noFreeJumpsPlan p
+  | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
+  | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
+  | .suppressSmallCells p _ _ _ | .window p _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _
+  | .crosstab p _ _ _ _ | .redact p _ _ => noFreeJumpsPlan p
+  | .shuffle p seed => noFreeJumpsPlan p && noFreeJumps [] seed
   | .join _ l r _ _ | .union l r => noFreeJumpsPlan l && noFreeJumpsPlan r
-  | .pseudonymize p _ sec => noFreeJumpsPlan p && noFreeJumps [] sec
+  | .pseudonymize p _ sec _ _ => noFreeJumpsPlan p && noFreeJumps [] sec
 end
 
 /-! ## Literal & Primitive Type Checking -/
@@ -243,6 +280,414 @@ def checkRowLit (prog : Program) (cols : List ColSpec) (r : RowLit) : Bool :=
       | .error _ => false
     | _, _ => false
   go cols r.cells
+
+def parseChartExOptArgs (hasTitle hasTrend hasBins : Bool) (rest : List LTy) :
+    Option TagSet :=
+  match hasTitle, hasTrend, hasBins, rest with
+  | true, true, true, [.mk .text t1, .mk .linearModel t2, .mk .int t3] => some ((t1.union t2).union t3)
+  | true, true, false, [.mk .text t1, .mk .linearModel t2] => some (t1.union t2)
+  | true, false, true, [.mk .text t1, .mk .int t3] => some (t1.union t3)
+  | true, false, false, [.mk .text t1] => some t1
+  | false, true, true, [.mk .linearModel t2, .mk .int t3] => some (t2.union t3)
+  | false, true, false, [.mk .linearModel t2] => some t2
+  | false, false, true, [.mk .int t3] => some t3
+  | false, false, false, [] => some TagSet.empty
+  | _, _, _, _ => none
+
+def checkTableBuildRow (prog : Program) (rowTags : TagSet) : List ColSpec → List LTy → Bool
+  | [], [] => true
+  | c :: cs, a :: rest =>
+    decide (a.ty = c.ty.toTy) &&
+    (prog.ltyFullTags a).subset (c.tags.union rowTags) &&
+    checkTableBuildRow prog rowTags cs rest
+  | _, _ => false
+
+def checkTableBuildArgs (prog : Program) (cols : List ColSpec) (rowTags : TagSet)
+    (args : List LTy) : Bool :=
+  if cols.isEmpty then args.isEmpty
+  else
+    let rec go : Nat → List LTy → Bool
+      | 0, _ => false
+      | _ + 1, [] => true
+      | k + 1, xs =>
+        if xs.length < cols.length then false
+        else
+          checkTableBuildRow prog rowTags cols (xs.take cols.length) &&
+          go k (xs.drop cols.length)
+    go (args.length + 1) args
+
+def validReportKpiElem (el : LTy) : Bool :=
+  match el.ty with
+  | .tuple elems =>
+    (elems.length == 2 || elems.length == 3) &&
+    elems.all (fun e => !hasCapOrFnTy e.ty)
+  | _ => false
+
+def checkExtPrimOpArith1 (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .addFloat, [.mk .float t1, .mk .float t2]
+  | .subFloat, [.mk .float t1, .mk .float t2]
+  | .mulFloat, [.mk .float t1, .mk .float t2]
+  | .divFloat, [.mk .float t1, .mk .float t2] =>
+    .ok (.mk .float ((t1.union t2).union pc))
+  | .negFloat, [.mk .float t1]
+  | .absFloat, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .absDecimal, [.mk .decimal t1] =>
+    .ok (.mk .decimal (t1.union pc))
+  | .absInt, [.mk .int t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .roundFloat, [.mk .float t1, .mk .int t2]
+  | .roundFloatEven, [.mk .float t1, .mk .int t2] =>
+    .ok (.mk .float ((t1.union t2).union pc))
+  | .roundDecimal, [.mk .decimal t1, .mk .int t2]
+  | .roundDecimalEven, [.mk .decimal t1, .mk .int t2] =>
+    .ok (.mk .decimal ((t1.union t2).union pc))
+  | .ceilFloat, [.mk .float t1]
+  | .floorFloat, [.mk .float t1] =>
+    .ok (.mk .int (t1.union pc))
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOpArith2 (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .truncFloat, [.mk .float t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .ceilDecimal, [.mk .decimal t1]
+  | .floorDecimal, [.mk .decimal t1]
+  | .truncDecimal, [.mk .decimal t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .intToFloat, [.mk .int t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .decToFloat, [.mk .decimal t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .clampInt, [.mk .int t1, .mk .int t2, .mk .int t3] =>
+    .ok (.mk .int (((t1.union t2).union t3).union pc))
+  | .clampFloat, [.mk .float t1, .mk .float t2, .mk .float t3] =>
+    .ok (.mk .float (((t1.union t2).union t3).union pc))
+  | .clampDecimal, [.mk .decimal t1, .mk .decimal t2, .mk .decimal t3] =>
+    .ok (.mk .decimal (((t1.union t2).union t3).union pc))
+  | .roundToFloat, [.mk .float t1, .mk .float t2]
+  | .roundToFloatEven, [.mk .float t1, .mk .float t2] =>
+    .ok (.mk .float ((t1.union t2).union pc))
+  | .optSubInt, [.mk .int t1, .mk (.option .int) t2] =>
+    .ok (.mk (.option .int) ((t1.union t2).union pc))
+  | .optSubDec, [.mk .decimal t1, .mk (.option .decimal) t2] =>
+    .ok (.mk (.option .decimal) ((t1.union t2).union pc))
+  | .optSubFloat, [.mk .float t1, .mk (.option .float) t2] =>
+    .ok (.mk (.option .float) ((t1.union t2).union pc))
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOpText1 (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .valToText, [a] =>
+    match a.ty with
+    | .secret _ =>
+      .ok (.mk .text (((prog.ltyFullTags a).union (TagSet.singleton "secret")).union pc))
+    | _ =>
+      if !hasCapOrFnTy a.ty then .ok (.mk .text ((prog.ltyFullTags a).union pc))
+      else .error "valToText cannot inspect capability or closure"
+  | .lowerText, [.mk .text t1]
+  | .upperText, [.mk .text t1] =>
+    .ok (.mk .text (t1.union pc))
+  | .textLen, [.mk .text t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .sliceText, [.mk .text t1, .mk .int t2, .mk .int t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .startsWithText, [.mk .text t1, .mk .text t2]
+  | .endsWithText, [.mk .text t1, .mk .text t2]
+  | .regexMatch, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk .bool ((t1.union t2).union pc))
+  | .regexExtract, [.mk .text t1, .mk .text t2, .mk .int t3] =>
+    .ok (.mk (.option .text) (((t1.union t2).union t3).union pc))
+  | .regexReplace, [.mk .text t1, .mk .text t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .jsonGet, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .text) ((t1.union t2).union pc))
+  | .tryParseDate, [.mk .text t1] =>
+    .ok (.mk (.option .date) (t1.union pc))
+  | .tryParseInt, [.mk .text t1] =>
+    .ok (.mk (.option .int) (t1.union pc))
+  | .tryParseDecimal, [.mk .text t1] =>
+    .ok (.mk (.option .decimal) (t1.union pc))
+  | .tryParseFloat, [.mk .text t1] =>
+    .ok (.mk (.option .float) (t1.union pc))
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOpTimeColl (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .dateTruncUnit _, [.mk .date t1] =>
+    .ok (.mk .date (t1.union pc))
+  | .dateTruncUnit _, [.mk .timestamp t1] =>
+    .ok (.mk .timestamp (t1.union pc))
+  | .dateTruncDuration, [.mk .timestamp t1, .mk .duration t2] =>
+    .ok (.mk .timestamp ((t1.union t2).union pc))
+  | .monthsBetween, [.mk .date t1, .mk .date t2] =>
+    .ok (.mk .int ((t1.union t2).union pc))
+  | .inTz, [.mk .timestamp t1, .mk .text t2] =>
+    .ok (.mk .text ((t1.union t2).union pc))
+  | .dateInTz, [.mk .timestamp t1, .mk .text t2] =>
+    .ok (.mk .date ((t1.union t2).union pc))
+  | .addDays, [.mk .date t1, .mk .int t2] =>
+    .ok (.mk .date ((t1.union t2).union pc))
+  | .daysBetween, [.mk .date t1, .mk .date t2] =>
+    .ok (.mk .int ((t1.union t2).union pc))
+  | .dateYear, [.mk .date t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .atMidnightInTz, [.mk .date t1, .mk .text t2] =>
+    .ok (.mk .timestamp ((t1.union t2).union pc))
+  | .makeDuration, [.mk .int t1, .mk .int t2] =>
+    .ok (.mk .duration ((t1.union t2).union pc))
+  | .inList, [a, .mk (.list el) lTs] =>
+    let tyOk :=
+      match a.ty with
+      | .option inner => decide (inner = el.ty)
+      | _ => decide (a.ty = el.ty)
+    if tyOk && isEquatableTy a.ty then
+      .ok (.mk .bool (((prog.ltyFullTags a).union (prog.ltyFullTags (.mk (.list el) lTs))).union pc))
+    else .error "inList element type mismatch"
+  | .isVariant _, [a] =>
+    if isEquatableTy a.ty then .ok (.mk .bool (a.tags.union pc))
+    else .error "isVariant operand must be first-order data value"
+  | .listFirst, [.mk (.list el) lTs] =>
+    if !el.ty.isOption then .ok (.mk (.option el.ty) ((el.tags.union lTs).union pc))
+    else .error "listFirst on nested Option not permitted"
+  | .listFirstBang, [.mk (.list el) lTs] =>
+    .ok (el.addTags (lTs.union pc))
+  | .tableEmpty, [.mk (.table tt) tTs] =>
+    .ok (.mk .bool ((tt.rowTags.union tTs).union pc))
+  | .tableFirstBang rowType, [.mk (.table tt) tTs] =>
+    match prog.findData? rowType with
+    | some dDecl =>
+      match dDecl.ctors with
+      | [cDecl] =>
+        if cDecl.name == "__TableRow" && cDecl.fields.length == tt.cols.length &&
+           (List.zip cDecl.fields tt.cols).all (fun (f, c) => decide (f.ty = c.ty.toTy) && c.tags.subset f.tags) then
+          .ok (.mk (.data rowType) (((tt.rowTags.union tt.orderTags).union tTs).union pc))
+        else .error "tableFirstBang rowType schema mismatch"
+      | _ => .error "tableFirstBang rowType must have single constructor"
+    | none => .error s!"unknown table row type '{rowType}'"
+  | .tableRowsToList rowType, [.mk (.table tt) tTs] =>
+    match prog.findData? rowType with
+    | some dDecl =>
+      match dDecl.ctors with
+      | [cDecl] =>
+        if cDecl.name == "__TableRow" && cDecl.fields.length == tt.cols.length &&
+           (List.zip cDecl.fields tt.cols).all (fun (f, c) => decide (f.ty = c.ty.toTy) && c.tags.subset f.tags) then
+          let rTs := ((tt.rowTags.union tt.orderTags).union tTs).union pc
+          .ok (.mk (.list (.mk (.data rowType) rTs)) rTs)
+        else .error "tableRowsToList rowType schema mismatch"
+      | _ => .error "tableRowsToList rowType must have single constructor"
+    | none => .error s!"unknown table row type '{rowType}'"
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOpStats (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .tableColSum col, [.mk (.table tt) tTs] =>
+    match tt.findCol? col with
+    | some c =>
+      match numericCoreOfScalar? c.ty with
+      | some nTy => .ok (.mk nTy.toTy (((tt.rowTags.union (prog.colFullTags c)).union tTs).union pc))
+      | none => .error "tableColSum requires numeric column"
+    | none => .error s!"unknown column '{col}' in tableColSum"
+  | .tableColMean col, [.mk (.table tt) tTs] =>
+    match tt.findCol? col with
+    | some c =>
+      match numericCoreOfScalar? c.ty with
+      | some .decimal =>
+        .ok (.mk (.option .decimal) (((tt.rowTags.union (prog.colFullTags c)).union tTs).union pc))
+      | some _ =>
+        .ok (.mk (.option .float) (((tt.rowTags.union (prog.colFullTags c)).union tTs).union pc))
+      | none => .error "tableColMean requires numeric column"
+    | none => .error s!"unknown column '{col}' in tableColMean"
+  | .tableColStddev col, [.mk (.table tt) tTs] =>
+    match tt.findCol? col with
+    | some c =>
+      if (numericCoreOfScalar? c.ty).isSome then
+        .ok (.mk (.option .float) (((tt.rowTags.union (prog.colFullTags c)).union tTs).union pc))
+      else .error "tableColStddev requires numeric column"
+    | none => .error s!"unknown column '{col}' in tableColStddev"
+  | .tableBuildDynamic schema, _ =>
+    if validTableTy prog schema && !schema.summarized && schema.groupedBy.isNone &&
+       schema.distinctBy.isNone &&
+       schema.cols.all (fun c => !c.bucketed && decide (c.aggKind = .raw)) &&
+       checkTableBuildArgs prog schema.cols schema.rowTags args then
+      let outTT := { schema with
+        rowTags := schema.rowTags.union pc
+        orderTags := schema.orderTags.union pc }
+      .ok (.mk (.table outTT) pc)
+    else .error "invalid schema or cells in tableBuildDynamic"
+  | .tableCoerce target, [.mk (.table tt) tTs] =>
+    if validTableTy prog target &&
+       target.cols.all (fun dc =>
+         match tt.findCol? dc.name with
+         | some sc => canCoerceScalarTy sc.ty dc.ty && sc.tags.subset dc.tags
+         | none => false) &&
+       tt.rowTags.subset target.rowTags &&
+       tt.orderTags.subset target.orderTags &&
+       !target.summarized &&
+       target.groupedBy.isNone &&
+       target.distinctBy.isNone &&
+       target.cols.all (fun c => !c.bucketed && decide (c.aggKind = .raw)) then
+      .ok (.mk (.table target) (tTs.union pc))
+    else .error "invalid tableCoerce target schema"
+  | .recordField _ _ idx, [.mk .linearModel ts] =>
+    if idx < 3 then .ok (.mk .float (ts.union pc))
+    else .error "LinearModel field index out of bounds"
+  | .recordField _ _ idx, [.mk .statTest ts] =>
+    if idx < 2 then .ok (.mk .float (ts.union pc))
+    else .error "StatTest field index out of bounds"
+  | .recordField typeName _ idx, [.mk (.data dName) ts] =>
+    if decide (typeName = dName) then
+      match prog.findData? dName with
+      | some dDecl =>
+        match dDecl.ctors with
+        | [cDecl] =>
+          match cDecl.fields[idx]? with
+          | some fLTy => .ok (fLTy.addTags (ts.union pc))
+          | none => .error "recordField index out of bounds"
+        | _ => .error "recordField requires single-constructor Data type"
+      | none => .error s!"unknown data type '{dName}' in recordField"
+    else .error "recordField typeName mismatch"
+  | .statsWelchTTest col, [.mk (.table ttA) tsA, .mk (.table ttB) tsB] =>
+    match ttA.findCol? col, ttB.findCol? col with
+    | some cA, some cB =>
+      if (numericCoreOfScalar? cA.ty).isSome && (numericCoreOfScalar? cB.ty).isSome then
+        let sTags := (((((ttA.rowTags.union (prog.colFullTags cA)).union tsA).union
+          (ttB.rowTags.union (prog.colFullTags cB))).union tsB).union pc)
+        .ok (.mk .statTest sTags)
+      else .error "statsWelchTTest requires numeric column"
+    | _, _ => .error "statsWelchTTest missing column"
+  | .statsCorrSpearman colX colY, [.mk (.table tt) tTs] =>
+    match tt.findCol? colX, tt.findCol? colY with
+    | some cX, some cY =>
+      if (numericCoreOfScalar? cX.ty).isSome && (numericCoreOfScalar? cY.ty).isSome then
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cX)).union (prog.colFullTags cY)).union pc
+        .ok (.mk .float sTags)
+      else .error "statsCorrSpearman requires numeric columns"
+    | _, _ => .error "statsCorrSpearman missing column"
+  | .linearModelPredict, [.mk .linearModel mTs, .mk xTy xTs] =>
+    if isNumericTy xTy then .ok (.mk .float ((mTs.union xTs).union pc))
+    else .error "linearModelPredict requires numeric x"
+  | .statsChiSquareIndependence colX colY, [.mk (.table tt) tTs] =>
+    match tt.findCol? colX, tt.findCol? colY with
+    | some cX, some cY =>
+      if isEquatableTy cX.ty.toTy && isEquatableTy cY.ty.toTy then
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cX)).union (prog.colFullTags cY)).union pc
+        .ok (.mk .statTest sTags)
+      else .error "statsChiSquareIndependence requires equatable columns"
+    | _, _ => .error "statsChiSquareIndependence missing column"
+  | .statsChiSquareGof obs expCol, [.mk (.table tt) tTs] =>
+    match tt.findCol? obs, tt.findCol? expCol with
+    | some cO, some cE =>
+      if (numericCoreOfScalar? cO.ty).isSome && (numericCoreOfScalar? cE.ty).isSome then
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cO)).union (prog.colFullTags cE)).union pc
+        .ok (.mk .statTest sTags)
+      else .error "statsChiSquareGof requires numeric columns"
+    | _, _ => .error "statsChiSquareGof missing column"
+  | .statsOutliers col _ flagCol flagTags, [.mk (.table tt) tTs, .mk thTy thTs] =>
+    match tt.findCol? col with
+    | some c =>
+      if (numericCoreOfScalar? c.ty).isSome && isNumericTy thTy &&
+         validTagSet prog flagTags && (tt.findCol? flagCol).isNone then
+        let effTags := ((prog.colFullTags c).union (flagTags.union thTs)).union tt.rowTags
+        let outCols := (tt.cols.map (fun col => { col with aggKind := .raw })) ++ [{
+          name := flagCol, ty := .bool, tags := effTags, bucketed := false, aggKind := .raw }]
+        .ok (.mk (.table {
+          cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags,
+          groupedBy := none, summarized := false, distinctBy := none }) (tTs.union pc))
+      else .error "invalid statsOutliers column, threshold, or flag column"
+    | none => .error s!"missing column '{col}' in statsOutliers"
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOpReportMisc (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .tableProfileEx rowTags colTags, [.mk (.table tt) tTs] =>
+    if validTagSet prog rowTags && colTags.all (fun (_, ts) => validTagSet prog ts) then
+      let allExTags := (((tt.fullTags prog.datas).union tTs).union rowTags).union
+        (TagSet.unionList (colTags.map Prod.snd))
+      .ok (.mk (.profile (allExTags.union pc)) pc)
+    else .error "invalid tags in tableProfileEx"
+  | .chartMakeEx _ xCol yCol cCol vCol hasTitle hasTrend hasBins, (.mk (.table tt) tTs) :: rest =>
+    let reqCols := [xCol, yCol, cCol, vCol].filterMap id
+    if reqCols.all (fun cn => (tt.findCol? cn).isSome) then
+      match parseChartExOptArgs hasTitle hasTrend hasBins rest with
+      | some optTags =>
+        let colTags := TagSet.unionList (reqCols.filterMap (fun cn => (tt.findCol? cn).map (prog.colFullTags)))
+        let cTags := ((((tt.rowTags.union tt.orderTags).union tTs).union colTags).union optTags).union pc
+        .ok (.mk (.chart cTags) pc)
+      | none => .error "chartMakeEx argument mismatch"
+    else .error "chartMakeEx missing column"
+  | .tableEq, [.mk (.table tt1) tTs1, .mk (.table tt2) tTs2] =>
+    if tt1.cols.length == tt2.cols.length &&
+       (List.zip tt1.cols tt2.cols).all (fun (c1, c2) => decide (c1.name = c2.name) && decide (c1.ty = c2.ty)) then
+      let eqTags := ((((tt1.fullTags prog.datas).union (tt2.fullTags prog.datas)).union tTs1).union tTs2).union pc
+      .ok (.mk .bool eqTags)
+    else .error "tableEq schema mismatch"
+  | .tableEq, [.mk (.dynamicTable dt1) tTs1, .mk (.table tt2) tTs2] =>
+    .ok (.mk .bool ((((dt1.union (tt2.fullTags prog.datas)).union tTs1).union tTs2).union pc))
+  | .tableEq, [.mk (.table tt1) tTs1, .mk (.dynamicTable dt2) tTs2] =>
+    .ok (.mk .bool (((((tt1.fullTags prog.datas).union dt2).union tTs1).union tTs2).union pc))
+  | .tableEq, [.mk (.dynamicTable dt1) tTs1, .mk (.dynamicTable dt2) tTs2] =>
+    .ok (.mk .bool ((((dt1.union dt2).union tTs1).union tTs2).union pc))
+  | .formatCsv, [.mk (.table tt) tTs, .mk .bool sTs] =>
+    .ok (.mk .text ((((tt.fullTags prog.datas).union tTs).union sTs).union pc))
+  | .jsonEncode _, [a] =>
+    if !hasCapOrFnTy a.ty then .ok (.mk .text ((prog.ltyFullTags a).union pc))
+    else .error "jsonEncode cannot serialize capability or closure"
+  | .listJoin, [.mk (.list (.mk .text elTs)) lTs, .mk .text sTs] =>
+    .ok (.mk .text (((elTs.union lTs).union sTs).union pc))
+  | .promiseAll, [.mk (.table _) tTs] =>
+    .ok (.mk .bool (tTs.union pc))
+  | .reportAddHeading _, [.mk (.report rTs) roTs, .mk .text sTs]
+  | .reportAddMarkdown, [.mk (.report rTs) roTs, .mk .text sTs]
+  | .reportAddCallout _, [.mk (.report rTs) roTs, .mk .text sTs] =>
+    .ok (.mk (.report (((rTs.union roTs).union sTs).union pc)) pc)
+  | .reportAddProfile, [.mk (.report rTs) roTs, .mk (.profile pTs) poTs] =>
+    .ok (.mk (.report ((((rTs.union roTs).union pTs).union poTs).union pc)) pc)
+  | .reportAddKpiRow, [.mk (.report rTs) roTs, .mk (.list el) loTs] =>
+    if validReportKpiElem el then
+      .ok (.mk (.report ((((rTs.union roTs).union (prog.ltyFullTags el)).union loTs).union pc)) pc)
+    else .error "reportAddKpiRow requires List((Text, Text[, Text]))"
+  | .reportAddTabs, [.mk (.report rTs) roTs, .mk (.list el) loTs] =>
+    match el.ty with
+    | .tuple [.mk .text _, .mk (.report _) _] =>
+      .ok (.mk (.report ((((rTs.union roTs).union (prog.ltyFullTags el)).union loTs).union pc)) pc)
+    | _ => .error "reportAddTabs requires List((Text, Report))"
+  | _, _ => .error "ill-typed ExtPrimOp"
+
+def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op with
+  | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
+  | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
+    checkExtPrimOpArith1 pc op args
+  | .truncFloat | .ceilDecimal | .floorDecimal | .truncDecimal | .intToFloat | .decToFloat
+  | .clampInt | .clampFloat | .clampDecimal | .roundToFloat | .roundToFloatEven
+  | .optSubInt | .optSubDec | .optSubFloat =>
+    checkExtPrimOpArith2 pc op args
+  | .valToText | .lowerText | .upperText | .textLen | .sliceText | .startsWithText | .endsWithText
+  | .regexMatch | .regexExtract | .regexReplace | .jsonGet
+  | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
+    checkExtPrimOpText1 prog pc op args
+  | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
+  | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
+  | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty
+  | .tableFirstBang _ | .tableRowsToList _ =>
+    checkExtPrimOpTimeColl prog pc op args
+  | .tableColSum _ | .tableColMean _ | .tableColStddev _ | .tableBuildDynamic _ | .tableCoerce _
+  | .recordField _ _ _ | .statsWelchTTest _ | .statsCorrSpearman _ _ | .linearModelPredict
+  | .statsChiSquareIndependence _ _ | .statsChiSquareGof _ _ | .statsOutliers _ _ _ _ =>
+    checkExtPrimOpStats prog pc op args
+  | .tableProfileEx _ _ | .chartMakeEx _ _ _ _ _ _ _ _ | .tableEq | .formatCsv | .jsonEncode _
+  | .listJoin | .promiseAll | .reportAddHeading _ | .reportAddMarkdown | .reportAddKpiRow
+  | .reportAddCallout _ | .reportAddProfile | .reportAddTabs =>
+    checkExtPrimOpReportMisc prog pc op args 
 
 def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
     Except String LTy :=
@@ -287,14 +732,14 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
   | .eq, [a1, a2]
   | .ne, [a1, a2] =>
     if decide (a1.ty = a2.ty) && isEquatableTy a1.ty then
-      .ok (.mk .bool ((a1.effectiveTags.union a2.effectiveTags).union pc))
+      .ok (.mk .bool (((prog.ltyFullTags a1).union (prog.ltyFullTags a2)).union pc))
     else .error "eq/ne requires matching equatable types"
   | .lt, [a1, a2]
   | .le, [a1, a2]
   | .gt, [a1, a2]
   | .ge, [a1, a2] =>
     if decide (a1.ty = a2.ty) && isOrderedScalarTy a1.ty then
-      .ok (.mk .bool ((a1.effectiveTags.union a2.effectiveTags).union pc))
+      .ok (.mk .bool (((prog.ltyFullTags a1).union (prog.ltyFullTags a2)).union pc))
     else .error "comparison requires matching ordered scalar types"
   | .notBool, [.mk .bool t1] =>
     .ok (.mk .bool (t1.union pc))
@@ -344,7 +789,7 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
     else .error "mapLit key/value type mismatch"
   | .mapGet, [.mk (.map kLTy vLTy) mapTs, .mk qTy qTs] =>
     if decide (qTy = kLTy.ty) && isEquatableTy qTy && !vLTy.ty.isOption then
-      let resTags := (((mapTs.union kLTy.effectiveTags).union vLTy.tags).union qTs).union pc
+      let resTags := (((mapTs.union (prog.ltyFullTags kLTy)).union vLTy.tags).union qTs).union pc
       .ok (.mk (.option vLTy.ty) resTags)
     else .error "mapGet key type mismatch"
   | .tableCount, [.mk (.table tt) tTs] =>
@@ -363,12 +808,12 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
       .ok (.mk (.table outTT) pc)
     else .error "tableConcat schema annotation mismatch"
   | .tableProfile, [.mk (.table tt) tTs] =>
-    .ok (.mk (.profile ((tt.totalTags.union tTs).union pc)) pc)
+    .ok (.mk (.profile (((tt.fullTags prog.datas).union tTs).union pc)) pc)
   | .statsCorr colX colY, [.mk (.table tt) tTs] =>
     match tt.findCol? colX, tt.findCol? colY with
     | some cX, some cY =>
       if (numericCoreOfScalar? cX.ty).isSome && (numericCoreOfScalar? cY.ty).isSome then
-        let sTags := (((tt.rowTags.union tTs).union cX.tags).union cY.tags).union pc
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cX)).union (prog.colFullTags cY)).union pc
         .ok (.mk (.option .float) sTags)
       else .error "statsCorr requires numeric columns"
     | _, _ => .error "statsCorr missing column"
@@ -376,7 +821,7 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
     match tt.findCol? colX, tt.findCol? colY with
     | some cX, some cY =>
       if (numericCoreOfScalar? cX.ty).isSome && (numericCoreOfScalar? cY.ty).isSome then
-        let sTags := (((tt.rowTags.union tTs).union cX.tags).union cY.tags).union pc
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cX)).union (prog.colFullTags cY)).union pc
         .ok (.mk .linearModel sTags)
       else .error "statsLinReg requires numeric columns"
     | _, _ => .error "statsLinReg missing column"
@@ -384,13 +829,13 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
     match tt.findCol? colX, tt.findCol? colY with
     | some cX, some cY =>
       if (numericCoreOfScalar? cX.ty).isSome && (numericCoreOfScalar? cY.ty).isSome then
-        let sTags := (((tt.rowTags.union tTs).union cX.tags).union cY.tags).union pc
+        let sTags := (((tt.rowTags.union tTs).union (prog.colFullTags cX)).union (prog.colFullTags cY)).union pc
         .ok (.mk .statTest sTags)
       else .error "statsTTest requires numeric columns"
     | _, _ => .error "statsTTest missing column"
   | .chartMake _ cols _, [.mk (.table tt) tTs] =>
     if !cols.isEmpty && cols.all (fun cn => (tt.findCol? cn).isSome) then
-      let colTags := TagSet.unionList (cols.filterMap (fun cn => (tt.findCol? cn).map ColSpec.tags))
+      let colTags := TagSet.unionList (cols.filterMap (fun cn => (tt.findCol? cn).map (prog.colFullTags)))
       let cTags := (((tt.rowTags.union tt.orderTags).union tTs).union colTags).union pc
       .ok (.mk (.chart cTags) pc)
     else .error "chartMake references unknown or empty columns"
@@ -401,7 +846,24 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
   | .reportAddChart, [.mk (.report rTs) roTs, .mk (.chart cTs) coTs] =>
     .ok (.mk (.report ((((rTs.union roTs).union cTs).union coTs).union pc)) pc)
   | .reportAddTable, [.mk (.report rTs) roTs, .mk (.table tt) toTs] =>
-    .ok (.mk (.report ((((rTs.union roTs).union tt.totalTags).union toTs).union pc)) pc)
+    .ok (.mk (.report ((((rTs.union roTs).union (tt.fullTags prog.datas)).union toTs).union pc)) pc)
+  | .upcastLTy target, [a] =>
+    if !hasCapOrFnTy a.ty && validLTy prog target &&
+       tyTagSubtype a.ty target.ty && (a.tags.union pc).subset target.tags then
+      .ok (target.addTags pc)
+    else .error "upcastLTy type or tag widening invalid"
+  | .assertCond _, [.mk .bool bTs] =>
+    .ok (.mk .unit (bTs.union pc))
+  | .promiseUnique cols, [.mk (.table tt) tTs] =>
+    if !cols.isEmpty && distinctIdents cols && cols.all (fun cn =>
+        match tt.findCol? cn with
+        | some c => isEquatableTy c.ty.toTy
+        | none => false) then
+      .ok (.mk .unit (tTs.union pc))
+    else .error "promiseUnique requires non-empty distinct equatable columns"
+  | .listNth, [.mk (.list elemLTy) lTs, .mk .int iTs] =>
+    .ok (elemLTy.addTags ((lTs.union iTs).union pc))
+  | .ext extOp, _ => checkExtPrimOp prog pc extOp args
   | _, _ => .error "ill-typed primitive operation"
 
 /-! ## `RowExpr` Static Checker -/
@@ -426,7 +888,7 @@ def checkRowExpr (prog : Program) (env : TyEnv) (cols : List ColSpec) (re : RowE
     | some lty =>
       match lty.ty.toScalarTy? with
       | some sTy =>
-        if validScalarTy prog sTy then .ok (sTy, lty.effectiveTags)
+        if validScalarTy prog sTy then .ok (sTy, prog.ltyFullTags lty)
         else .error s!"outer variable '{name}' in RowExpr has invalid scalar type"
       | none => .error s!"outer variable '{name}' in RowExpr is not a scalar type"
     | none => .error s!"unbound outer variable '{name}' in RowExpr"
@@ -435,7 +897,7 @@ def checkRowExpr (prog : Program) (env : TyEnv) (cols : List ColSpec) (re : RowE
     | some cDecl =>
       match cDecl.lty.ty.toScalarTy? with
       | some sTy =>
-        if validScalarTy prog sTy then .ok (sTy, cDecl.lty.effectiveTags)
+        if validScalarTy prog sTy then .ok (sTy, prog.ltyFullTags cDecl.lty)
         else .error s!"constant '{name}' has invalid scalar type"
       | none => .error s!"constant '{name}' is not scalar"
     | none => .error s!"unknown constant '{name}'"
@@ -445,7 +907,7 @@ def checkRowExpr (prog : Program) (env : TyEnv) (cols : List ColSpec) (re : RowE
     let resLTy ← checkPrimOp prog TagSet.empty op argLTys
     match resLTy.ty.toScalarTy? with
     | some sTy =>
-      if validScalarTy prog sTy then .ok (sTy, resLTy.effectiveTags)
+      if validScalarTy prog sTy then .ok (sTy, prog.ltyFullTags resLTy)
       else .error "PrimOp in RowExpr produced nested Option or invalid scalar type"
     | none => .error "PrimOp in RowExpr did not produce a scalar column type"
   | .ifE cond tBr eBr => do
@@ -484,7 +946,7 @@ def checkRowExpr (prog : Program) (env : TyEnv) (cols : List ColSpec) (re : RowE
           | some retSTy =>
             if validScalarTy prog retSTy then
               let argUnion := TagSet.unionList (argPairs.map Prod.snd)
-              .ok (retSTy, fDecl.ret.effectiveTags.union argUnion)
+              .ok (retSTy, (prog.ltyFullTags fDecl.ret).union argUnion)
             else .error s!"pure function '{fnName}' returns invalid scalar type"
           | none => .error s!"pure function '{fnName}' does not return a scalar type"
     | none => .error s!"unknown function '{fnName}' in RowExpr"
@@ -534,13 +996,30 @@ def pathMatchesExportPrefix (policyRoot reqRoot : String) : Bool :=
     (!policyRoot.endsWith "/" && reqRoot.startsWith (policyRoot ++ "/")))
 
 def policyAllowsExport (p : Policy) (root : String) (allows : TagSet) : Bool :=
+  !p.forbidWriteFiles &&
   isSafeRelativePath root &&
   ((allows.isEmpty && p.allowExport.isEmpty) ||
     p.allowExport.any (fun (r, polTags) => pathMatchesExportPrefix r root && allows.subset polTags))
 
 def policyAllowsHttps (p : Policy) (host : String) (allows : TagSet) : Bool :=
-  (allows.isEmpty && p.allowHttps.isEmpty) ||
-  p.allowHttps.any (fun (h, polTags) => h == host && allows.subset polTags)
+  !p.forbidHttps &&
+  ((allows.isEmpty && p.allowHttps.isEmpty) ||
+    p.allowHttps.any (fun (h, polTags) => h == host && allows.subset polTags))
+
+def policyAllowsLocalHttp (p : Policy) (target : LocalHttpTarget) (allows : TagSet) : Bool :=
+  !p.forbidLocalHttp &&
+  let key := target.policyKey.toLower
+  ((allows.isEmpty && p.allowLocalHttp.isEmpty) ||
+    p.allowLocalHttp.any (fun (t, polTags) => t.toLower == key && allows.subset polTags))
+
+def policyAllowsLocalSocket (p : Policy) (target : LocalSocketTarget) (allows : TagSet) : Bool :=
+  !p.forbidLocalSocket &&
+  let key := target.policyKey
+  ((allows.isEmpty && p.allowLocalSocket.isEmpty) ||
+    p.allowLocalSocket.any (fun (t, polTags) => t == key && allows.subset polTags))
+
+def s3RulesAllow (rules : List (String × TagSet)) (target : String) (allows : TagSet) : Bool :=
+  rules.any (fun (root, ts) => target.startsWith root && allows.subset ts)
 
 def policyAllowsWrite (p : Policy) (db : Ident) (tbl : Ident) (allows : TagSet) : Bool :=
   (allows.isEmpty && p.allowWrite.isEmpty) ||
@@ -549,12 +1028,25 @@ def policyAllowsWrite (p : Policy) (db : Ident) (tbl : Ident) (allows : TagSet) 
 /-- Verify a capability type against optional repository `dana.policy` upper bound. -/
 def checkCapAgainstPolicy (pol? : Option Policy) (ty : Ty) : Except String Unit :=
   match pol? with
-  | none => .ok ()
+  | none => match ty with
+    | .s3Allow _ _ => .error "S3Allow capability exceeds dana.policy"
+    | _ => .ok ()
   | some p =>
     match ty with
+    | .s3Allow target allows =>
+      if s3RulesAllow p.allowS3List target allows || s3RulesAllow p.allowS3Read target allows then .ok ()
+      else .error "S3Allow capability exceeds dana.policy"
     | .declassify _ =>
       if p.forbidManualDeclassify then
         .error "dana.policy forbids manual Declassify capabilities"
+      else .ok ()
+    | .rawReadDB _ =>
+      if p.forbidRawSql then
+        .error "dana.policy forbids RawReadDB capabilities (forbid raw_sql)"
+      else .ok ()
+    | .secret _ =>
+      if p.forbidSecret then
+        .error "dana.policy forbids Secret capabilities (forbid secret)"
       else .ok ()
     | .console allows =>
       if allows.isEmpty || allows.subset p.allowConsole then .ok ()
@@ -565,6 +1057,12 @@ def checkCapAgainstPolicy (pol? : Option Policy) (ty : Ty) : Except String Unit 
     | .httpsAllow host allows =>
       if policyAllowsHttps p host allows then .ok ()
       else .error s!"HttpsAllow(\"{host}\") capability exceeds dana.policy"
+    | .localHttpAllow target allows =>
+      if policyAllowsLocalHttp p target allows then .ok ()
+      else .error s!"LocalHttpAllow({target.policyKey}) capability exceeds dana.policy"
+    | .localSocketAllow target allows =>
+      if policyAllowsLocalSocket p target allows then .ok ()
+      else .error s!"LocalSocketAllow({target.policyKey}) capability exceeds dana.policy"
     | .writeTable db tbl _ _ allows =>
       if policyAllowsWrite p db tbl allows then .ok ()
       else .error s!"WriteTable({db}.{tbl}) capability exceeds dana.policy"
@@ -582,6 +1080,423 @@ def checkWriteTableCols (srcCols destCols : List ColSpec) (effRowTags destRowTag
     | _, _ => false
   go srcCols destCols
 
+def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivateTarget)
+    (args : List LTy) : Except String LTy :=
+  match tg, args with
+  | .writeFile, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk .text cTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := ctxTs.union cTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for sensitivity tags"
+  | .writeReportHtml, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+  | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet table tags"
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Arrow table tags"
+  | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, privLTy] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    if hasCapOrFnTy privLTy.ty then
+      .error "write option/private flag cannot be a capability or function"
+    else
+      let ctxTs := ((pc.union capTs).union pTs).union (prog.ltyFullTags privLTy)
+      let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+      if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+      else .error s!"WriteFiles(\"{root}\") unauthorized for XLSX table tags"
+  | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.tuple sheets) srcTs, privLTy] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    if hasCapOrFnTy (.tuple sheets) || hasCapOrFnTy privLTy.ty then
+      .error "write sheets/private flag cannot contain a capability or function"
+    else
+      let ctxTs := ((pc.union capTs).union pTs).union (prog.ltyFullTags privLTy)
+      let eff := (ctxTs.union srcTs).union (prog.ltyFullTags (.mk (.tuple sheets) TagSet.empty))
+      if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+      else .error s!"WriteFiles(\"{root}\") unauthorized for XLSX sheets tags"
+  | _, _ => .error "ill-typed ExtHostOp"
+
+def checkExtHostOpFakeIO (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
+    (args : List LTy) : Except String LTy :=
+  match op, args with
+  | .fakeArgsOf, [.mk (.list (.mk .text elTs)) lTs] =>
+    if inSpec then .ok (.mk .args ((elTs.union lTs).union pc))
+    else .error "fakeArgsOf is only permitted in spec functions"
+  | .argsFirst, [.mk .args capTs] =>
+    .ok (.mk (.option .text) (capTs.union pc))
+  | .fakeFilesInMemory, [.mk (.map kLTy vLTy) mTs] =>
+    if inSpec && decide (kLTy.ty = .text) && (decide (vLTy.ty = .text) || decide (vLTy.ty = .bytes)) then
+      .ok (.mk .readFiles (((mTs.union kLTy.tags).union vLTy.tags).union pc))
+    else .error "fakeFilesInMemory requires Map(Text, Text|Bytes) in spec functions"
+  | .fakeFilesInMemory, [.mk .unit mTs] =>
+    if inSpec then .ok (.mk .readFiles (mTs.union pc))
+    else .error "fakeFilesInMemory is only permitted in spec functions"
+  | .fakeWriteFiles root allows, [] =>
+    if inSpec && validTagSet prog allows then .ok (.mk (.writeFiles root allows) pc)
+    else .error "fakeWriteFiles is only permitted in spec functions"
+  | .fakeFilesMakeWriter root allows, [.mk .readFiles capTs] =>
+    if inSpec && validTagSet prog allows then .ok (.mk (.writeFiles root allows) (capTs.union pc))
+    else .error "fakeFilesMakeWriter is only permitted in spec functions"
+  | .fakeWriteFilesMap, [.mk (.writeFiles _ _) capTs] =>
+    if inSpec then .ok (.mk (.map (.mk .text TagSet.empty) (.mk .text TagSet.empty)) (capTs.union pc))
+    else .error "fakeWriteFilesMap is only permitted in spec functions"
+  | .fakeWriteFilesPaths, [.mk (.writeFiles _ _) capTs] =>
+    if inSpec then .ok (.mk (.list (.mk .text TagSet.empty)) (capTs.union pc))
+    else .error "fakeWriteFilesPaths is only permitted in spec functions"
+  | .fakeDbInMemory db tableNames, tblArgs =>
+    if inSpec && tblArgs.length == tableNames.length &&
+       tblArgs.all (fun a => match a.ty with | .table _ => true | _ => false) then
+      let argTags := TagSet.unionList (tblArgs.map LTy.tags)
+      .ok (.mk (.readDB db) (argTags.union pc))
+    else .error "fakeDbInMemory requires Table arguments in spec functions"
+  | .fakeWriteTable db tbl destCols destRowTags allows, tblArgs =>
+    if inSpec && validTagSet prog allows && validTagSet prog destRowTags &&
+       distinctIdents (destCols.map ColSpec.name) && destCols.all (validColSpec prog) &&
+       tblArgs.all (fun a => match a.ty with | .table _ => true | _ => false) then
+      let argTags := TagSet.unionList (tblArgs.map LTy.tags)
+      .ok (.mk (.writeTable db tbl destCols destRowTags allows) (argTags.union pc))
+    else .error "fakeWriteTable invalid schema or non-spec context"
+  | .fakeWriteTableUpsertCount, [.mk (.writeTable _ _ _ _ _) capTs]
+  | .fakeWriteTableRowCount, [.mk (.writeTable _ _ _ _ _) capTs] =>
+    if inSpec then .ok (.mk .int (capTs.union pc))
+    else .error "fakeWriteTable inspection is only permitted in spec functions"
+  | .fakeConsoleLines, [.mk (.console _) capTs]
+  | .fakeConsoleErrors, [.mk (.console _) capTs] =>
+    if inSpec then .ok (.mk (.list (.mk .text TagSet.empty)) (capTs.union pc))
+    else .error "fakeConsole inspection is only permitted in spec functions"
+  | .fakeConsoleTables, [.mk (.console _) capTs] =>
+    if inSpec then .ok (.mk (.list (.mk (.dynamicTable TagSet.empty) TagSet.empty)) (capTs.union pc))
+    else .error "fakeConsoleTables is only permitted in spec functions"
+  | _, _ => .error "ill-typed ExtHostOp"
+
+def checkExtHostOpFakeNet (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
+    (args : List LTy) : Except String LTy :=
+  match op, args with
+  | .fakeHttps host allows, [respLTy] =>
+    if inSpec && validTagSet prog allows && !hasCapOrFnTy respLTy.ty then
+      .ok (.mk (.httpsAllow host allows) ((prog.ltyFullTags respLTy).union pc))
+    else .error "fakeHttps invalid or outside spec function"
+  | .fakeHttps host allows, [] =>
+    if inSpec && validTagSet prog allows then
+      .ok (.mk (.httpsAllow host allows) pc)
+    else .error "fakeHttps invalid or outside spec function"
+  | .fakeHttpsRequests, [.mk (.httpsAllow _ _) capTs]
+  | .fakeHttpsBodies, [.mk (.httpsAllow _ _) capTs] =>
+    if inSpec then .ok (.mk (.list (.mk .text TagSet.empty)) (capTs.union pc))
+    else .error "fakeHttps inspection only permitted in spec functions"
+  | .fakeLocalHttp target allows, [respLTy] =>
+    if inSpec && validTagSet prog allows && !hasCapOrFnTy respLTy.ty then
+      .ok (.mk (.localHttpAllow target allows) ((prog.ltyFullTags respLTy).union pc))
+    else .error "fakeLocalHttp invalid or outside spec function"
+  | .fakeLocalHttp target allows, [] =>
+    if inSpec && validTagSet prog allows then
+      .ok (.mk (.localHttpAllow target allows) pc)
+    else .error "fakeLocalHttp invalid or outside spec function"
+  | .fakeLocalSocket target allows, [respLTy] =>
+    if inSpec && validTagSet prog allows && !hasCapOrFnTy respLTy.ty then
+      .ok (.mk (.localSocketAllow target allows) ((prog.ltyFullTags respLTy).union pc))
+    else .error "fakeLocalSocket invalid or outside spec function"
+  | .fakeLocalSocket target allows, [] =>
+    if inSpec && validTagSet prog allows then
+      .ok (.mk (.localSocketAllow target allows) pc)
+    else .error "fakeLocalSocket invalid or outside spec function"
+  | .fakeLocalHttpRequests, [.mk (.localHttpAllow _ _) capTs]
+  | .fakeLocalHttpBodies, [.mk (.localHttpAllow _ _) capTs]
+  | .fakeLocalSocketRequests, [.mk (.localSocketAllow _ _) capTs]
+  | .fakeLocalSocketBodies, [.mk (.localSocketAllow _ _) capTs] =>
+    if inSpec then .ok (.mk (.list (.mk .text TagSet.empty)) (capTs.union pc))
+    else .error "fake local net inspection only permitted in spec functions"
+  | .rebindFakeSecret name, [.mk (.secret _) sTs] =>
+    if inSpec then .ok (.mk (.secret name) ((sTs.union (TagSet.singleton "secret")).union pc))
+    else .error "rebindFakeSecret is only permitted in spec functions"
+  | .rebindFakeHttps host allows, [.mk (.httpsAllow _ _) hTs] =>
+    if inSpec && validTagSet prog allows then .ok (.mk (.httpsAllow host allows) (hTs.union pc))
+    else .error "rebindFakeHttps is only permitted in spec functions"
+  | .rebindFakeLocalHttp tgt allows, [.mk (.localHttpAllow _ _) hTs] =>
+    if inSpec && validTagSet prog allows then .ok (.mk (.localHttpAllow tgt allows) (hTs.union pc))
+    else .error "rebindFakeLocalHttp is only permitted in spec functions"
+  | .rebindFakeLocalSocket tgt allows, [.mk (.localSocketAllow _ _) hTs] =>
+    if inSpec && validTagSet prog allows then .ok (.mk (.localSocketAllow tgt allows) (hTs.union pc))
+    else .error "rebindFakeLocalSocket is only permitted in spec functions"
+  | _, _ => .error "ill-typed ExtHostOp"
+
+def checkExtHostOpFilesDb (prog : Program) (pc : TagSet) (op : ExtHostOp)
+    (args : List LTy) : Except String LTy :=
+  match op, args with
+  | .consolePrintDynamicTable, [.mk (.console allows) capTs, .mk (.dynamicTable dtTs) valTs] => do
+    checkCapAgainstPolicy prog.policy (.console allows)
+    let eff := ((pc.union capTs).union dtTs).union valTs
+    if eff.subset allows then .ok (.mk .unit pc)
+    else .error "Console.printTable unauthorized for DynamicTable sensitivity tags"
+  | .consolePrintChart, [.mk (.console allows) capTs, .mk (.chart cTs) valTs] => do
+    checkCapAgainstPolicy prog.policy (.console allows)
+    let eff := ((pc.union capTs).union cTs).union valTs
+    if eff.subset allows then .ok (.mk .unit pc)
+    else .error "Console.printChart unauthorized for Chart sensitivity tags"
+  | .consolePrintProfile, [.mk (.console allows) capTs, .mk (.profile pTs) valTs] => do
+    checkCapAgainstPolicy prog.policy (.console allows)
+    let eff := ((pc.union capTs).union pTs).union valTs
+    if eff.subset allows then .ok (.mk .unit pc)
+    else .error "Console.printProfile unauthorized for Profile sensitivity tags"
+  | .readJsonl schemaName, [.mk .readFiles capTs, .mk .text pathTs]
+  | .readCsvEx schemaName _ _ _, [.mk .readFiles capTs, .mk .text pathTs] =>
+    match prog.findSchema? schemaName with
+    | some sDecl =>
+      let ctxTs := (pc.union capTs).union pathTs
+      let goodTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+      let baseBad := quarantineBadRowTableTy sDecl.schema
+      let badTT := { baseBad with rowTags := baseBad.rowTags.union ctxTs, orderTags := baseBad.orderTags.union ctxTs }
+      .ok (.mk (.result (.tuple [.mk (.table goodTT) TagSet.empty, .mk (.table badTT) TagSet.empty]) .text) ctxTs)
+    | none => .error s!"unknown schema '{schemaName}' in readJsonl/readCsvEx"
+  | .openSqlite, [.mk .readFiles capTs, .mk .text pathTs] =>
+    .ok (.mk (.readDB "SqliteFile") ((capTs.union pathTs).union pc))
+  | .readParquetVerified schemaName, [.mk .readFiles capTs, .mk .text pathTs] =>
+    match prog.findSchema? schemaName with
+    | some sDecl =>
+      let ctxTs := (pc.union capTs).union pathTs
+      let outTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+      .ok (.mk (.result (.table outTT) .text) ctxTs)
+    | none => .error s!"unknown schema '{schemaName}' in readParquetVerified"
+  | .readXlsx schemaName _, [.mk .readFiles capTs, .mk .text pathTs] =>
+    match prog.findSchema? schemaName with
+    | some sDecl =>
+      let ctxTs := (pc.union capTs).union pathTs
+      let goodTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+      let baseBad := quarantineBadRowTableTy sDecl.schema
+      let badTT := { baseBad with rowTags := baseBad.rowTags.union ctxTs, orderTags := baseBad.orderTags.union ctxTs }
+      .ok (.mk (.result (.tuple [.mk (.table goodTT) TagSet.empty, .mk (.table badTT) TagSet.empty]) .text) ctxTs)
+    | none => .error s!"unknown schema '{schemaName}' in readXlsx"
+  | .readXlsx schemaName _, [.mk .readFiles capTs, .mk .text pathTs, .mk .text sTs] =>
+    match prog.findSchema? schemaName with
+    | some sDecl =>
+      let ctxTs := ((pc.union capTs).union pathTs).union sTs
+      let goodTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+      let baseBad := quarantineBadRowTableTy sDecl.schema
+      let badTT := { baseBad with rowTags := baseBad.rowTags.union ctxTs, orderTags := baseBad.orderTags.union ctxTs }
+      .ok (.mk (.result (.tuple [.mk (.table goodTT) TagSet.empty, .mk (.table badTT) TagSet.empty]) .text) ctxTs)
+    | none => .error s!"unknown schema '{schemaName}' in readXlsx"
+  | .writeCsv, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for CSV table tags"
+  | .writeCsv, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs, .mk .bool sanTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := (((pc.union capTs).union pTs).union privTs).union sanTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for CSV table tags"
+  | .writeJsonl, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for JSONL table tags"
+  | .writeJsonl, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for JSONL table tags"
+  | .writeReportMarkdown, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+  | .writeReportMarkdown, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+  | .writeChartSvg, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.chart cTs) coTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union cTs).union coTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
+  | .writeChartSvg, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.chart cTs) coTs, .mk .bool privTs] => do
+    checkCapAgainstPolicy prog.policy (.writeFiles root allows)
+    let ctxTs := ((pc.union capTs).union pTs).union privTs
+    let eff := (ctxTs.union cTs).union coTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
+    else .error s!"WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
+  | .writeTableUpsert keyCol allows, [.mk (.writeTable db tbl destCols destRowTags capAllows) capTs, .mk (.table srcTT) srcTs] => do
+    checkCapAgainstPolicy prog.policy (.writeTable db tbl destCols destRowTags capAllows)
+    if (prog.findData? "__UpsertStats").isNone then
+      .error "missing __UpsertStats data declaration"
+    else if (srcTT.findCol? keyCol).isNone then
+      .error s!"unknown upsert key column '{keyCol}'"
+    else
+      let ctxTs := (pc.union capTs).union srcTs
+      let effRow := ctxTs.union (srcTT.rowTags.union srcTT.orderTags)
+      let effAll := effRow.union (TagSet.unionList (srcTT.cols.map (prog.colFullTags)))
+      if effAll.subset allows && effAll.subset capAllows then
+        .ok (.mk (.result (.data "__UpsertStats") .text) ctxTs)
+      else .error s!"WriteTable.upsert({db}.{tbl}) unauthorized for source sensitivity tags"
+  | .rawSqlQuery reqDb _ outSchema, [.mk (.rawReadDB capDb) capTs, paramsLTy] => do
+    checkCapAgainstPolicy prog.policy (.rawReadDB capDb)
+    if !decide (reqDb = capDb) || !validTableTy prog outSchema || hasCapOrFnTy paramsLTy.ty then
+      .error "rawSqlQuery DB mismatch, invalid schema, or invalid parameter type"
+    else
+      let ctxTs := (capTs.union (prog.ltyFullTags paramsLTy)).union pc
+      let outTT := { outSchema with
+        rowTags := outSchema.rowTags.union ctxTs
+        orderTags := outSchema.orderTags.union ctxTs }
+      .ok (.mk (.result (.table outTT) .text) ctxTs)
+  | _, _ => .error "ill-typed ExtHostOp"
+
+def checkExtHostOpNetJson (prog : Program) (pc : TagSet) (op : ExtHostOp)
+    (args : List LTy) : Except String LTy :=
+  let nonSecretHdrTags := fun hdrLTy => (prog.ltyFullTags hdrLTy).diff (TagSet.singleton "secret")
+  match op, args with
+  | .httpsGetJsonEx, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.httpsAllow host allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in httpsGetJsonEx"
+    else
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error s!"HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
+  | .httpsPostJson, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
+  | .httpsPutJson, [.mk (.httpsAllow host allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.httpsAllow host allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in httpsPostJson/PutJson"
+    else
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error s!"HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
+  | .localHttpGetJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, hdrLTy]
+  | .localHttpDeleteJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.localHttpAllow tgt allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in localHttp"
+    else
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error "LocalHttpAllow unauthorized for request sensitivity tags"
+  | .localHttpPostJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
+  | .localHttpPutJson, [.mk (.localHttpAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.localHttpAllow tgt allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in localHttp"
+    else
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error "LocalHttpAllow unauthorized for request sensitivity tags"
+  | .localSocketGetJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, hdrLTy]
+  | .localSocketDeleteJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.localSocketAllow tgt allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in localSocket"
+    else
+      let eff := ((pc.union capTs).union urlTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error "LocalSocketAllow unauthorized for request sensitivity tags"
+  | .localSocketPostJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy]
+  | .localSocketPutJson, [.mk (.localSocketAllow tgt allows) capTs, .mk .text urlTs, .mk .text bodyTs, hdrLTy] => do
+    checkCapAgainstPolicy prog.policy (.localSocketAllow tgt allows)
+    if hasCapOrFnTy hdrLTy.ty || (prog.findData? "__JsonResponse").isNone then
+      .error "invalid headers or missing __JsonResponse in localSocket"
+    else
+      let eff := (((pc.union capTs).union urlTs).union bodyTs).union (nonSecretHdrTags hdrLTy)
+      if eff.subset allows then .ok (.mk (.result (.data "__JsonResponse") .text) eff)
+      else .error "LocalSocketAllow unauthorized for request sensitivity tags"
+  | .jsonParseTable schemaName, [.mk (.data "__JsonResponse") rTs, .mk .text fTs, fieldsLTy] =>
+    if hasCapOrFnTy fieldsLTy.ty then
+      .error "jsonParseTable fields cannot be capability or function"
+    else
+      match prog.findSchema? schemaName with
+      | some sDecl =>
+        let ctxTs := ((pc.union rTs).union fTs).union (prog.ltyFullTags fieldsLTy)
+        let goodTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+        let baseBad := quarantineBadRowTableTy sDecl.schema
+        let badTT := { baseBad with rowTags := baseBad.rowTags.union ctxTs, orderTags := baseBad.orderTags.union ctxTs }
+        .ok (.mk (.tuple [.mk (.table goodTT) TagSet.empty, .mk (.table badTT) TagSet.empty]) ctxTs)
+      | none => .error s!"unknown schema '{schemaName}' in jsonParseTable"
+  | .jsonParseTable schemaName, [.mk (.data "__JsonResponse") rTs, .mk .text fTs] =>
+    match prog.findSchema? schemaName with
+    | some sDecl =>
+      let ctxTs := (pc.union rTs).union fTs
+      let goodTT := { sDecl.schema with rowTags := sDecl.schema.rowTags.union ctxTs, orderTags := sDecl.schema.orderTags.union ctxTs }
+      let baseBad := quarantineBadRowTableTy sDecl.schema
+      let badTT := { baseBad with rowTags := baseBad.rowTags.union ctxTs, orderTags := baseBad.orderTags.union ctxTs }
+      .ok (.mk (.tuple [.mk (.table goodTT) TagSet.empty, .mk (.table badTT) TagSet.empty]) ctxTs)
+    | none => .error s!"unknown schema '{schemaName}' in jsonParseTable"
+  | .jsonHas, [.mk (.data "__JsonResponse") rTs, .mk .text fTs]
+  | .jsonBoolAt, [.mk (.data "__JsonResponse") rTs, .mk .text fTs] =>
+    .ok (.mk .bool ((rTs.union fTs).union pc))
+  | .jsonTextAt, [.mk (.data "__JsonResponse") rTs, .mk .text fTs] =>
+    .ok (.mk .text ((rTs.union fTs).union pc))
+  | .jsonIntAt, [.mk (.data "__JsonResponse") rTs, .mk .text fTs] =>
+    .ok (.mk .int ((rTs.union fTs).union pc))
+  | _, _ => .error "ill-typed ExtHostOp"
+
+def checkExtHostOpS3 (prog : Program) (pc : TagSet) (inSpec : Bool)
+    (op : ExtHostOp) (args : List LTy) : Except String LTy :=
+  match op, args with
+  | .fakeS3 target allows, [objects] =>
+    if inSpec && validS3Target target && validTagSet prog allows &&
+        (match objects.ty with
+        | .unit => true
+        | .map k v => k.ty == .text && v.ty == .text
+        | _ => false) then
+      .ok (.mk (.s3Allow target allows) ((prog.ltyFullTags objects).union pc))
+    else .error "ill-typed S3 operation or S3.fake outside spec"
+  | .s3List, [.mk (.s3Allow target allows) cap, .mk .text path] =>
+    let eff := (pc.union cap).union path
+    if (inSpec || prog.policy.any (fun p => s3RulesAllow p.allowS3List target allows)) &&
+        eff.subset allows then
+      .ok (.mk (.result (.list (.mk .text TagSet.empty)) .text) eff)
+    else .error "S3 operation exceeds dana.policy or request sensitivity tags"
+  | .s3ReadParquet table, [.mk (.s3Allow target allows) cap, .mk .text path] =>
+    let eff := (pc.union cap).union path
+    if (inSpec || prog.policy.any (fun p => s3RulesAllow p.allowS3Read target allows)) &&
+        eff.subset allows && validTableTy prog table then
+      let projected := { table with
+        rowTags := table.rowTags.union eff
+        orderTags := table.orderTags.union eff }
+      .ok (.mk (.result (.table projected) .text) eff)
+    else .error "S3 operation exceeds dana.policy or request sensitivity tags"
+  | _, _ => .error "ill-typed S3 operation or S3.fake outside spec"
+
+def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
+    (args : List LTy) : Except String LTy :=
+  match op with
+  | .fakeS3 _ _ | .s3List | .s3ReadParquet _ => checkExtHostOpS3 prog pc inSpec op args
+  | .writePrivate tg => checkExtHostOpWritePrivate prog pc tg args
+  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
+  | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
+  | .fakeConsoleTables =>
+    checkExtHostOpFakeIO prog pc inSpec op args
+  | .fakeHttps _ _ | .fakeHttpsRequests | .fakeHttpsBodies | .fakeLocalHttp _ _ | .fakeLocalSocket _ _
+  | .fakeLocalHttpRequests | .fakeLocalHttpBodies | .fakeLocalSocketRequests | .fakeLocalSocketBodies
+  | .rebindFakeSecret _ | .rebindFakeHttps _ _ | .rebindFakeLocalHttp _ _ | .rebindFakeLocalSocket _ _ =>
+    checkExtHostOpFakeNet prog pc inSpec op args
+  | .consolePrintDynamicTable | .consolePrintChart | .consolePrintProfile | .readJsonl _ | .openSqlite
+  | .readCsvEx _ _ _ _ | .readParquetVerified _ | .readXlsx _ _ | .writeCsv | .writeJsonl
+  | .writeReportMarkdown | .writeChartSvg | .writeTableUpsert _ _ | .rawSqlQuery _ _ _ =>
+    checkExtHostOpFilesDb prog pc op args
+  | .httpsGetJsonEx | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
+  | .localHttpDeleteJson | .localSocketGetJson | .localSocketPostJson | .localSocketPutJson
+  | .localSocketDeleteJson | .jsonParseTable _ | .jsonHas | .jsonBoolAt | .jsonTextAt | .jsonIntAt =>
+    checkExtHostOpNetJson prog pc op args 
+
 def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (args : List LTy) :
     Except String LTy :=
   match op, args with
@@ -597,7 +1512,7 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
     else .error "Console sink unauthorized for value or pc sensitivity tags"
   | .consolePrintTable, [.mk (.console allows) capTs, .mk (.table tt) tTs] => do
     checkCapAgainstPolicy prog.policy (.console allows)
-    let eff := ((pc.union capTs).union tTs).union tt.totalTags
+    let eff := ((pc.union capTs).union tTs).union (tt.fullTags prog.datas)
     if eff.subset allows then .ok (.mk .unit pc)
     else .error "Console.printTable unauthorized for table sensitivity tags"
   | .readCsv schemaName, [.mk .readFiles capTs, .mk .text pathTs] =>
@@ -620,18 +1535,20 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
     | none => .error s!"unknown schema '{schemaName}' in readCsv"
   | .writeFile, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk .text cTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := ((pc.union capTs).union pTs).union cTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := ctxTs.union cTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for sensitivity tags"
   | .writeReportHtml, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.report rTs) roTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union rTs).union roTs
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union rTs).union roTs
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
   | .writeTable, [.mk (.writeTable db tbl destCols destRowTags allows) capTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeTable db tbl destCols destRowTags allows)
     let effRow := ((pc.union capTs).union srcTs).union (srcTT.rowTags.union srcTT.orderTags)
-    let effAll := effRow.union srcTT.allColTags
+    let effAll := effRow.union (TagSet.unionList (srcTT.cols.map (prog.colFullTags)))
     if !effAll.subset allows then
       .error s!"WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
     else if !checkWriteTableCols srcTT.cols destCols effRow destRowTags then
@@ -646,14 +1563,15 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
       .error "declassifyApprove clearTags exceeds Declassify capability allows"
     else if !reasonTs.isEmpty then
       .error "declassifyApprove audit reason must be public"
+    else if hasCapOrFnTy valLTy.ty then
+      .error "declassifyApprove cannot operate on closures or capabilities"
     else
       let baseTags := (valLTy.tags.union capTs).union pc
-      -- Only allowed on scalar/non-table values so column tags cannot be bypassed without clearing
-      match valLTy.ty with
-      | .table _ => .error "declassifyApprove operates on scalar/composite values, not raw Tables"
-      | _ => .ok (.mk valLTy.ty ((baseTags.diff clearTags).union pc))
+      let outTy := stripTagsFromTy clearTags valLTy.ty
+      .ok (.mk outTy ((baseTags.diff clearTags).union pc))
   -- Outside boundary ops (type-checked & capability-checked identically to local ops)
-  | .rawSqlQuery reqDb outSchema, [.mk (.rawReadDB capDb) capTs, .mk .text sqlTs] =>
+  | .rawSqlQuery reqDb outSchema, [.mk (.rawReadDB capDb) capTs, .mk .text sqlTs] => do
+    checkCapAgainstPolicy prog.policy (.rawReadDB capDb)
     if decide (reqDb = capDb) && validTableTy prog outSchema && sqlTs.isEmpty then
       let ctxTs := capTs.union pc
       let outTT := { outSchema with
@@ -674,11 +1592,21 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
         orderTags := outSchema.orderTags.union ctxTs }
       .ok (.mk (.result (.table outTT) .text) ctxTs)
     else .error "invalid schema in readParquet"
+  | .readArrow outSchema, [.mk .readFiles capTs, .mk .text pathTs] =>
+    if validTableTy prog outSchema then
+      let ctxTs := (pc.union capTs).union pathTs
+      let outTT := { outSchema with
+        rowTags := outSchema.rowTags.union ctxTs
+        orderTags := outSchema.orderTags.union ctxTs }
+      .ok (.mk (.result (.table outTT) .text) ctxTs)
+    else .error "invalid schema in readArrow"
   | .writeParquet, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
+  | .writeArrow, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs]
   | .writeXlsx, [.mk (.writeFiles root allows) capTs, .mk .text pTs, .mk (.table srcTT) srcTs] => do
     checkCapAgainstPolicy prog.policy (.writeFiles root allows)
-    let eff := (((pc.union capTs).union pTs).union srcTs).union srcTT.totalTags
-    if eff.subset allows then .ok (.mk (.result .unit .text) eff)
+    let ctxTs := (pc.union capTs).union pTs
+    let eff := (ctxTs.union srcTs).union (srcTT.fullTags prog.datas)
+    if eff.subset allows then .ok (.mk (.result .unit .text) ctxTs)
     else .error s!"WriteFiles(\"{root}\") unauthorized for Parquet/XLSX table tags"
   -- Spec-only fake constructors
   | .fakeConsole allows, [] =>
@@ -696,6 +1624,7 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
   | .fakeSecret name, [.mk .text valTs] =>
     if inSpec && valTs.isEmpty then .ok (.mk (.secret name) (pc.union (TagSet.singleton "secret")))
     else .error "fakeSecret is only permitted in spec functions with public fixture text"
+  | .ext extOp, _ => checkExtHostOp prog pc inSpec extOp args
   | _, _ => .error "ill-typed HostOp"
 
 /-! ## Relational Plan Helper Functions -/
@@ -782,10 +1711,15 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
   match item.op, item.arg with
   | .count, none =>
     .ok { name := item.name, ty := .int, tags := baseCtx, bucketed := false, aggKind := kind }
+  | .countIf, some re => do
+    let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
+    if decide (sTy = .bool) then
+      .ok { name := item.name, ty := .int, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+    else .error "countIf requires Bool predicate argument"
   | .countDistinct, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     if isEquatableTy sTy.toTy then
-      .ok { name := item.name, ty := .int, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .int, tags := (rTags.union (sTy.fullTags prog.datas)).union baseCtx, bucketed := false, aggKind := kind }
     else .error "countDistinct requires equatable argument"
   | .sum, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
@@ -833,12 +1767,36 @@ def isTextTy : ScalarTy → Bool
   | .text | .option .text => true
   | _ => false
 
+def isConstRowExpr : RowExpr → Bool
+  | .lit _ | .constRef _ => true
+  | .prim (.someVal _) [a] => isConstRowExpr a
+  | _ => false
+
+def isRowExprCoarsened : RowExpr → Bool
+  | .prim op args =>
+    match op with
+    | .ext .roundToFloat | .ext .roundToFloatEven => true
+    | .ext .clampInt | .ext .clampFloat | .ext .clampDecimal | .someVal _ =>
+      match args with
+      | a :: _ => isRowExprCoarsened a
+      | [] => false
+    | _ => false
+  | .coalesce optExpr defaultExpr =>
+    isRowExprCoarsened optExpr &&
+    (isRowExprCoarsened defaultExpr || isConstRowExpr defaultExpr)
+  | .ifE _ thenBr elseBr =>
+    let tc := isRowExprCoarsened thenBr
+    let ec := isRowExprCoarsened elseBr
+    (tc && ec) || (tc && isConstRowExpr elseBr) || (ec && isConstRowExpr thenBr)
+  | _ => false
+
 def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item : DeriveItem) :
     Except String (List ColSpec) :=
   match item with
   | .colExpr name expr => do
     let (sTy, rTags) ← checkRowExpr prog env cols expr
-    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+    let bkt := isRowExprCoarsened expr && validBucketedTy sTy
+    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := bkt, aggKind := .raw }
     if (cols.find? (fun c => c.name == name)).isSome then
       .ok (cols.map (fun c => if c.name == name then newCol else c))
     else
@@ -949,11 +1907,11 @@ def inferJumpPc (prog : Program) (target : Ident) (env : TyEnv) (curPc : TagSet)
     (inferJumpPc prog target env curPc bnd).union
       (inferJumpPc prog target ((x, xLTy) :: env) curPc body)
   | .ifE cond tBr eBr =>
-    let condGuess := exprQuickTags prog env cond
+    let condGuess := exprQuickOuterTags prog env cond
     let brPc := curPc.union condGuess
     (inferJumpPc prog target env brPc tBr).union (inferJumpPc prog target env brPc eBr)
   | .caseE scrut arms =>
-    let scrutGuess := exprQuickTags prog env scrut
+    let scrutGuess := exprQuickOuterTags prog env scrut
     let armPc := curPc.union scrutGuess
     inferJumpPcArms prog target env armPc arms
   | .join lbl params rhs body =>
@@ -974,6 +1932,39 @@ def inferJumpPcArms (prog : Program) (target : Ident) (env : TyEnv) (armPc : Tag
   | .mk _ _ body :: rest =>
     (inferJumpPc prog target env armPc body).union
       (inferJumpPcArms prog target env armPc rest)
+
+def exprQuickOuterTags (prog : Program) (env : TyEnv) : Expr → TagSet
+  | .lit _ | .tableLit _ _ | .lam _ _ _ _ => TagSet.empty
+  | .var x => match lookupTyEnv env x with | some l => l.tags | none => TagSet.empty
+  | .constRef c => match prog.findConst? c with | some d => d.lty.tags | none => TagSet.empty
+  | .letE x xLTy bnd body => (exprQuickOuterTags prog env bnd).union (exprQuickOuterTags prog ((x, xLTy) :: env) body)
+  | .ifE c t e => (exprQuickOuterTags prog env c).union ((exprQuickOuterTags prog env t).union (exprQuickOuterTags prog env e))
+  | .caseE s _ => exprQuickOuterTags prog env s
+  | .app f as1 =>
+    let rTags := match f with
+      | .var fv => match lookupTyEnv env fv with | some (.mk (.fn _ _ r) _) => r.tags | _ => TagSet.empty
+      | _ => TagSet.empty
+    ((exprQuickOuterTags prog env f).union rTags).union (exprQuickOuterTagsList prog env as1)
+  | .call fn as1 =>
+    let fTags := match prog.findFun? fn with | some d => d.ret.tags | none => TagSet.empty
+    fTags.union (exprQuickOuterTagsList prog env as1)
+  | .join _ _ r b => (exprQuickOuterTags prog env r).union (exprQuickOuterTags prog env b)
+  | .jump _ as1 => exprQuickOuterTagsList prog env as1
+  | .tuple _ => TagSet.empty
+  | .proj e _ => exprQuickOuterTags prog env e
+  | .ctor _ _ as1 => exprQuickOuterTagsList prog env as1
+  | .prim op as1 =>
+    match op with
+    | .someVal _ | .okVal _ | .errVal _ | .listLit _ | .mapLit _ _ | .tableConcat _
+    | .upcastLTy _ => exprQuickOuterTagsList prog env as1
+    | _ => exprQuickTagsList prog env as1
+  | .rel _ => TagSet.empty
+  | .host _ as1 => exprQuickOuterTagsList prog env as1
+  | .stop _ _ | .fail _ => TagSet.empty
+
+def exprQuickOuterTagsList (prog : Program) (env : TyEnv) : List Expr → TagSet
+  | [] => TagSet.empty
+  | e :: es => (exprQuickOuterTags prog env e).union (exprQuickOuterTagsList prog env es)
 
 def exprQuickTags (prog : Program) (env : TyEnv) : Expr → TagSet
   | .lit _ | .tableLit _ _ | .lam _ _ _ _ => TagSet.empty
@@ -1030,6 +2021,17 @@ def applyWindowItems (orderTags : TagSet) :
     let nextCols ← applyWindowItem cols orderTags it
     applyWindowItems orderTags nextCols rest
 
+def fillGapsOutCol (col : Ident) (over : List Ident) (fill : List (Ident × Literal))
+    (newRowTags orderTags : TagSet) (c : ColSpec) : ColSpec :=
+  if c.name == col || over.contains c.name then
+    { c with aggKind := .raw, bucketed := false }
+  else
+    { c with
+      ty := if (fill.find? (fun (fn, _) => fn == c.name)).isSome then c.ty else ensureOptionScalar c.ty
+      tags := (c.tags.union newRowTags).union orderTags
+      aggKind := .raw
+      bucketed := false }
+
 def checkAggItemList (prog : Program) (env : TyEnv) (inTT : TableTy) :
     List AggItem → Except String (List ColSpec)
   | [] => .ok []
@@ -1062,7 +2064,7 @@ def inferBranchLTy (prog : Program) (env : TyEnv) (jenv : JoinEnv) (curPc : TagS
   | .letE x dLTy _ body =>
     inferBranchLTy prog ((x, dLTy.addTags curPc) :: env) jenv curPc skipLabels body
   | .ifE cond tBr eBr =>
-    let brPc := curPc.union (exprQuickTags prog env cond)
+    let brPc := curPc.union (exprQuickOuterTags prog env cond)
     match inferBranchLTy prog env jenv brPc skipLabels tBr,
           inferBranchLTy prog env jenv brPc skipLabels eBr with
     | some l1, some l2 => some (.mk l1.ty ((l1.tags.union l2.tags).union brPc))
@@ -1070,7 +2072,7 @@ def inferBranchLTy (prog : Program) (env : TyEnv) (jenv : JoinEnv) (curPc : TagS
     | none, some l2 => some (l2.addTags brPc)
     | none, none => none
   | .caseE scrut arms =>
-    let armPc := curPc.union (exprQuickTags prog env scrut)
+    let armPc := curPc.union (exprQuickOuterTags prog env scrut)
     inferBranchArms prog env jenv armPc skipLabels arms
   | .lam params fnPc retLTy _ => some (.mk (.fn (params.map Prod.snd) fnPc retLTy) curPc)
   | .call fn _ => (prog.findFun? fn).map (·.ret.addTags curPc)
@@ -1185,17 +2187,36 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
       let keyNames := if cols.isEmpty then tt.cols.map ColSpec.name else cols
-      let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+      let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
       let ordDep := if keyNames.length == tt.cols.length then TagSet.empty else tt.orderTags
       some (PlanTy.toLTy curPc (.table {
         cols := tt.cols.map (fun c => { c with aggKind := .raw })
         rowTags := (tt.rowTags.union keyTags).union ordDep
         orderTags := tt.orderTags }))
     | _ => none
+  | .dedupeBy p keys orderBy _ =>
+    match inferQuickPlanLTy prog env curPc skipLabels p with
+    | some (.mk (.table tt) _) =>
+      let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
+      let ordTags := TagSet.unionList ((orderBy.map Prod.fst).filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
+      some (PlanTy.toLTy curPc (.table {
+        cols := tt.cols.map (fun c => { c with aggKind := .raw })
+        rowTags := ((tt.rowTags.union keyTags).union ordTags).union tt.orderTags
+        orderTags := tt.orderTags }))
+    | _ => none
+  | .shuffle p seed =>
+    match inferQuickPlanLTy prog env curPc skipLabels p,
+          inferBranchLTy prog env [] curPc skipLabels seed with
+    | some (.mk (.table tt) _), some sLTy =>
+      some (PlanTy.toLTy curPc (.table {
+        cols := tt.cols.map (fun c => { c with aggKind := .raw })
+        rowTags := tt.rowTags
+        orderTags := (tt.orderTags.union sLTy.tags).union curPc }))
+    | _, _ => none
   | .sort p keys =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
-      let sortKeyTags := TagSet.unionList ((keys.map Prod.fst).filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+      let sortKeyTags := TagSet.unionList ((keys.map Prod.fst).filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
       some (PlanTy.toLTy curPc (.table {
         cols := tt.cols.map (fun c => { c with aggKind := .raw })
         rowTags := tt.rowTags
@@ -1215,7 +2236,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
     | some (.mk (.table lTT) _), some (.mk (.table rTT) _) =>
       match resolveJoinPairs lTT rTT on, buildJoinedCols kind lTT.cols rTT.cols on suffixes with
       | .ok keyPairs, .ok joinedCols =>
-        let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => lc.tags.union rc.tags))
+        let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => (prog.colFullTags lc).union (prog.colFullTags rc)))
         let newOrderTags := match kind with | .semi | .anti => lTT.orderTags | _ => lTT.orderTags.union rTT.orderTags
         some (PlanTy.toLTy curPc (.table {
           cols := joinedCols
@@ -1236,7 +2257,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
   | .groupBy p keys =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
-      let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+      let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
       let outCols := tt.cols.map (fun c =>
         if keys.contains c.name then { c with aggKind := .groupKey } else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table {
@@ -1248,7 +2269,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
       let groupKeys := tt.groupedBy.getD []
       let dkTags := match distinctKey with
         | none => TagSet.empty
-        | some dk => match tt.findCol? dk with | some c => c.tags | none => TagSet.empty
+        | some dk => match tt.findCol? dk with | some c => prog.colFullTags c | none => TagSet.empty
       let keyCols := (tt.cols.filter (fun c => groupKeys.contains c.name)).map (fun c => { c with aggKind := .groupKey })
       match checkAggItemList prog env tt aggs with
       | .ok aggCols =>
@@ -1265,7 +2286,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
       let rawKeyTags := TagSet.unionList
-        ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map ColSpec.tags)
+        ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map (prog.colFullTags))
       let outCols := tt.cols.map (fun c =>
         match c.aggKind with
         | .groupKey => if c.bucketed then { c with tags := curPc, aggKind := .raw } else { c with aggKind := .raw }
@@ -1277,21 +2298,19 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
   | .window p items =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
-      match applyWindowItems tt.orderTags (tt.cols.map (fun c => { c with aggKind := .raw })) items with
+      match applyWindowItems (tt.rowTags.union tt.orderTags) (tt.cols.map (fun c => { c with aggKind := .raw })) items with
       | .ok outCols =>
         some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
       | .error _ => none
     | _ => none
-  | .fillGaps p col _ over _ =>
+  | .fillGaps p col _ over fill =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
       match tt.findCol? col with
       | some tCol =>
         let overTags := TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
         let newRowTags := (tt.rowTags.union tCol.tags).union overTags
-        let outCols := tt.cols.map (fun c =>
-          if c.name == col || over.contains c.name then { c with aggKind := .raw, bucketed := false }
-          else { c with tags := (c.tags.union newRowTags).union tt.orderTags, aggKind := .raw, bucketed := false })
+        let outCols := tt.cols.map (fillGapsOutCol col over fill newRowTags tt.orderTags)
         some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := newRowTags, orderTags := TagSet.empty }))
       | none => none
     | _ => none
@@ -1328,14 +2347,37 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
     | _ => none
-  | .pseudonymize p col _ =>
+  | .pseudonymize p col _ _ clears =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
+      let clearSet := TagSet.ofList clears
       let outCols := tt.cols.map (fun c =>
         if c.name == col then
-          { c with ty := .text, tags := (c.tags.remove "pii").union curPc, bucketed := false, aggKind := .raw }
+          { c with ty := .text, tags := (c.tags.diff clearSet).union curPc, bucketed := false, aggKind := .raw }
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
+    | _ => none
+  | .pivotLonger p cols namesTo valuesTo valueTy valueTags =>
+    match inferQuickPlanLTy prog env curPc skipLabels p with
+    | some (.mk (.table tt) _) =>
+      let idCols := (tt.cols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw })
+      let outCols := idCols ++ [
+        { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+        { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]
+      some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
+    | _ => none
+  | .summaryPost p derives drops =>
+    match inferQuickPlanLTy prog env curPc skipLabels p with
+    | some (.mk (.table tt) _) =>
+      let finalCols := derives.foldl (fun cols (n, re, k) =>
+        let rTags := match checkRowExpr prog env cols re with | .ok (_, t) => t | .error _ => TagSet.empty
+        let sTy := match checkRowExpr prog env cols re with | .ok (s, _) => s | .error _ => .unit
+        let nc : ColSpec := { name := n, ty := sTy, tags := rTags, bucketed := false, aggKind := k }
+        if (cols.find? (fun c => c.name == n)).isSome then
+          cols.map (fun c => if c.name == n then nc else c)
+        else cols ++ [nc]) tt.cols
+      let outCols := finalCols.filter (fun c => !drops.contains c.name)
+      some (PlanTy.toLTy curPc (.table { tt with cols := outCols }))
     | _ => none
 end
 
@@ -1387,7 +2429,7 @@ def checkExpr (prog : Program) (env : TyEnv) (jenv : JoinEnv) (pc : TagSet) (inS
       .error "non-tail jump inside case scrutinee"
     else do
       let scrutLTy ← checkExpr prog env [] pc inSpec scrut
-      let scrutTags := scrutLTy.effectiveTags
+      let scrutTags := scrutLTy.tags
       let armPc := pc.union scrutTags
       let specs ← expectedCaseSpecs prog scrutLTy.ty scrutTags
       if !distinctIdents (arms.map (fun (.mk c _ _) => c)) || arms.length != specs.length then
@@ -1538,9 +2580,10 @@ def checkExpr (prog : Program) (env : TyEnv) (jenv : JoinEnv) (pc : TagSet) (inS
               decide (a.ty = f.ty)) then
             .error s!"constructor '{ctorName}' field type mismatch"
           else
-            -- Propagate any excess argument sensitivity tags onto the enclosing Data value
-            -- and enforce declared field tag bounds when argument tags fit
-            let extraArgTags := TagSet.unionList (argLTys.map LTy.effectiveTags)
+            -- Propagate only excess argument tags beyond declared field tags onto the enclosing Data value;
+            -- full transitive field tags live in `prog.dataTagBound typeName` and are checked on whole-value inspection.
+            let extraArgTags := TagSet.unionList
+              ((List.zip argLTys cDecl.fields).map (fun (a, f) => a.tags.diff f.tags))
             .ok (.mk (.data typeName) (extraArgTags.union pc))
         | none => .error s!"unknown constructor '{ctorName}' for '{typeName}'"
       | none => .error s!"unknown data type '{typeName}'"
@@ -1585,13 +2628,11 @@ def checkExpr (prog : Program) (env : TyEnv) (jenv : JoinEnv) (pc : TagSet) (inS
         if isEquatableTy dLTy.ty then .ok (.mk .unit pc)
         else .error "stop detail must be a printable/redacted value type"
   | .fail msg => do
-    if !inSpec then
-      .error "Fail is only permitted inside spec functions (test/example/promise)"
-    else if !noFreeJumps [] msg then
+    if !noFreeJumps [] msg then
       .error "non-tail jump inside fail message"
     else do
       let mLTy ← checkExpr prog env [] pc inSpec msg
-      if decide (mLTy.ty = .text) && mLTy.tags.subset pc then
+      if decide (mLTy.ty = .text) && (prog.ltyFullTags mLTy).subset pc then
         .ok (.mk .unit pc)
       else .error "Fail message must be Text with tags bounded by pc"
   termination_by structural expr
@@ -1646,8 +2687,40 @@ def distinctByEquatable (tt : TableTy) : Option Ident → Bool
 def suppressSmallCellsRowSensitive (tt : TableTy) : Bool :=
   tt.rowTags.mem "pii" || tt.rowTags.mem "secret"
 
-def suppressSmallCellsColSensitive (tt : TableTy) : Bool :=
-  tt.cols.any (fun c => c.tags.mem "pii" || c.tags.mem "secret")
+def suppressSmallCellsColSensitive (prog : Program) (tt : TableTy) : Bool :=
+  tt.cols.any (fun c => (prog.colFullTags c).mem "pii" || (prog.colFullTags c).mem "secret")
+
+def rowExprColRefs : RowExpr → List Ident
+  | .col name => [name]
+  | .prim _ args | .callPure _ args => args.flatMap rowExprColRefs
+  | .ifE c t e => rowExprColRefs c ++ rowExprColRefs t ++ rowExprColRefs e
+  | .coalesce o d => rowExprColRefs o ++ rowExprColRefs d
+  | _ => []
+
+def applySummaryDerives (prog : Program) (env : TyEnv) :
+    List ColSpec → List (Ident × RowExpr × AggKind) → Except String (List ColSpec)
+  | cols, [] => .ok cols
+  | cols, (name, re, kind) :: rest =>
+    if decide (kind = .groupKey) || (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome then
+      .error s!"summaryPost cannot manufacture or overwrite groupKey column '{name}'"
+    else do
+      let (sTy, rTags) ← checkRowExpr prog env cols re
+      let blendingDepsOk :=
+        if decide (kind = .blending) then
+          (rowExprColRefs re).all (fun u =>
+            match cols.find? (fun c => c.name == u) with
+            | some uc => decide (uc.aggKind = .blending) || (decide (uc.aggKind = .groupKey) && uc.bucketed)
+            | none => false)
+        else true
+      if !blendingDepsOk then
+        .error s!"summaryPost blending column '{name}' cannot depend on non-blending inputs"
+      else
+        let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }
+        let nextCols :=
+          if (cols.find? (fun c => c.name == name)).isSome then
+            cols.map (fun c => if c.name == name then newCol else c)
+          else cols ++ [newCol]
+        applySummaryDerives prog env nextCols rest
 
 def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
     (plan : Plan) : Except String PlanTy :=
@@ -1777,7 +2850,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           | none => false) then
         .error "Distinct references missing or non-equatable columns"
       else
-        let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+        let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
         -- If `cols` is a strict subset of `tt.cols`, which duplicate row survives depends on `orderTags`
         let ordDep := if keyNames.length == tt.cols.length then TagSet.empty else tt.orderTags
         .ok (.table {
@@ -1788,6 +2861,34 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           summarized := false
           distinctBy := none })
     | .dynamic _ => .error "cannot Distinct on DynamicTable"
+  | .dedupeBy input keys orderBy _ => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      let ordNames := orderBy.map Prod.fst
+      if keys.isEmpty || !distinctIdents keys || !distinctIdents ordNames then
+        .error "DedupeBy requires non-empty distinct keys and distinct order_by columns"
+      else if !keys.all (fun k =>
+          match tt.findCol? k with
+          | some c => isEquatableTy c.ty.toTy
+          | none => false) then
+        .error "DedupeBy keys must exist and be equatable"
+      else if !ordNames.all (fun k =>
+          match tt.findCol? k with
+          | some c => isOrderedScalarTy (baseOfScalar c.ty).toTy
+          | none => false) then
+        .error "DedupeBy order_by columns must exist and be ordered"
+      else
+        let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
+        let ordTags := TagSet.unionList (ordNames.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
+        .ok (.table {
+          cols := tt.cols.map (fun c => { c with aggKind := .raw })
+          rowTags := ((tt.rowTags.union keyTags).union ordTags).union tt.orderTags
+          orderTags := tt.orderTags
+          groupedBy := none
+          summarized := false
+          distinctBy := none })
+    | .dynamic _ => .error "cannot DedupeBy on DynamicTable"
   | .sort input keys => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -1800,7 +2901,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
             | none => false) then
         .error "Sort requires non-empty distinct ordered columns"
       else
-        let sortKeyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+        let sortKeyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
         -- Stable sort preserves prior relative tie order, so `orderTags` accumulates `tt.orderTags`
         .ok (.table {
           cols := tt.cols.map (fun c => { c with aggKind := .raw })
@@ -1828,7 +2929,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
     match lPlan, rPlan with
     | .table lTT, .table rTT => do
       let keyPairs ← resolveJoinPairs lTT rTT on
-      let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => lc.tags.union rc.tags))
+      let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => (prog.colFullTags lc).union (prog.colFullTags rc)))
       let joinedCols ← buildJoinedCols kind lTT.cols rTT.cols on suffixes
       let newRowTags := (lTT.rowTags.union rTT.rowTags).union onTags
       let newOrderTags :=
@@ -1869,7 +2970,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           | none => false) then
         .error "GroupBy references duplicate, missing, or non-equatable key columns"
       else
-        let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+        let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map (prog.colFullTags)))
         let outCols := tt.cols.map (fun c =>
           if keys.contains c.name then { c with aggKind := .groupKey }
           else { c with aggKind := .raw })
@@ -1894,7 +2995,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           | some dk =>
             match tt.findCol? dk with
             | some c =>
-              if isEquatableTy c.ty.toTy then .ok c.tags
+              if isEquatableTy c.ty.toTy then .ok (prog.colFullTags c)
               else .error s!"distinctKey '{dk}' must be equatable"
             | none => .error s!"unknown distinctKey '{dk}' in Summarize"
         let keyCols := (tt.cols.filter (fun c => groupKeys.contains c.name)).map
@@ -1913,6 +3014,31 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
             summarized := true
             distinctBy := distinctKey })
     | .dynamic _ => .error "cannot Summarize on DynamicTable"
+  | .summaryPost input derives drops => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      if !tt.summarized then
+        .error "summaryPost requires immediately summarized input table"
+      else do
+        let outCols0 ← applySummaryDerives prog env tt.cols derives
+        let gks := tt.groupedBy.getD []
+        if !distinctIdents drops ||
+           !drops.all (fun d => !gks.contains d && (outCols0.find? (fun c => c.name == d)).isSome) then
+          .error "summaryPost drops must be distinct existing non-group-key columns"
+        else
+          let outCols := outCols0.filter (fun c => !drops.contains c.name)
+          if outCols.isEmpty || !distinctIdents (outCols.map ColSpec.name) then
+            .error "summaryPost output columns must be non-empty and distinct"
+          else
+            .ok (.table {
+              cols := outCols
+              rowTags := tt.rowTags
+              orderTags := tt.orderTags
+              groupedBy := tt.groupedBy
+              summarized := true
+              distinctBy := tt.distinctBy })
+    | .dynamic _ => .error "cannot summaryPost on DynamicTable"
   | .suppressSmallGroups input minK distinctBy mode => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -1933,7 +3059,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
         -- 5. `rowTags` clears to the union of remaining non-bucketed group-by key tags (plus outer `pc`)
         -- 6. In `maskComplementary` mode, aggregate columns become optional (`T?`) so suppressed cells mask to `none`
         let rawKeyTags := TagSet.unionList
-          ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map ColSpec.tags)
+          ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map (prog.colFullTags))
         let newRowTags := rawKeyTags.union pc
         let outCols := tt.cols.map (fun c =>
           let base :=
@@ -1955,6 +3081,20 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           summarized := false
           distinctBy := none })
     | .dynamic _ => .error "cannot SuppressSmallGroups on DynamicTable"
+  | .shuffle input seed => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    let seedLTy ← checkExpr prog env [] pc inSpec seed
+    match inPlan, seedLTy.ty with
+    | .table tt, .int =>
+      .ok (.table {
+        cols := tt.cols.map (fun c => { c with aggKind := .raw })
+        rowTags := tt.rowTags
+        orderTags := seedLTy.tags.union pc
+        groupedBy := none
+        summarized := false
+        distinctBy := none })
+    | .dynamic _, _ => .error "cannot Shuffle on DynamicTable"
+    | _, _ => .error "Shuffle seed must have type Int"
   | .suppressSmallCells input byCols minK distinctBy => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -1975,7 +3115,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
           .error s!"SuppressSmallCells min_k ({minK}) is below required minimum floor ({floor})"
         else if suppressSmallCellsRowSensitive tt then
           .error "SuppressSmallCells cannot run while row-level [pii] or [secret] tags remain"
-        else if suppressSmallCellsColSensitive tt then
+        else if suppressSmallCellsColSensitive prog tt then
           .error "SuppressSmallCells cannot run while any column still carries [pii] or [secret]"
         else
           .ok (.table {
@@ -1992,7 +3132,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
     | .table tt =>
       if items.isEmpty then .error "Window requires at least one WindowItem"
       else
-        let outCols ← applyWindowItems tt.orderTags (tt.cols.map (fun c => { c with aggKind := .raw })) items
+        let outCols ← applyWindowItems (tt.rowTags.union tt.orderTags) (tt.cols.map (fun c => { c with aggKind := .raw })) items
         if distinctIdents (outCols.map ColSpec.name) then
           .ok (.table {
             cols := outCols
@@ -2023,20 +3163,15 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
               match fill.find? (fun (fn, _) => fn == c.name) with
               | some (_, lit) =>
                 match checkLiteral prog TagSet.empty lit with
-                | .ok lty => decide (lty.ty = c.ty.toTy)
+                | .ok lty => decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)
                 | .error _ => false
-              | none => decide (c.ty = ensureOptionScalar c.ty))
+              | none => true)
             if !fillOk then
               .error "FillGaps requires type-matching fill literals for non-nullable non-key columns"
             else
               let overTags := TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
               let newRowTags := (tt.rowTags.union tCol.tags).union overTags
-              -- Duplicate timestamps within a partition pick the first row, reflecting `orderTags`
-              let outCols := tt.cols.map (fun c =>
-                if c.name == col || over.contains c.name then
-                  { c with aggKind := .raw, bucketed := false }
-                else
-                  { c with tags := (c.tags.union newRowTags).union tt.orderTags, aggKind := .raw, bucketed := false })
+              let outCols := tt.cols.map (fillGapsOutCol col over fill newRowTags tt.orderTags)
               .ok (.table {
                 cols := outCols
                 rowTags := newRowTags
@@ -2086,6 +3221,34 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
                 else .error "PivotWider staticCols collide with remaining id columns"
         | _, _ => .error "PivotWider missing namesFrom or valuesFrom column"
     | .dynamic _ => .error "cannot PivotWider on DynamicTable"
+  | .pivotLonger input cols namesTo valuesTo valueTy valueTags => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      if cols.isEmpty || !distinctIdents cols || namesTo.isEmpty || valuesTo.isEmpty || namesTo == valuesTo then
+        .error "PivotLonger requires non-empty distinct cols and distinct non-empty namesTo/valuesTo"
+      else if !validScalarTy prog valueTy || !validTagSet prog valueTags then
+        .error "PivotLonger invalid value type or tags"
+      else if !cols.all (fun cn =>
+          match tt.findCol? cn with
+          | some c => canCoerceScalarTy c.ty valueTy && c.tags.subset valueTags
+          | none => false) then
+        .error "PivotLonger columns missing, non-coercible, or exceed valueTags"
+      else
+        let idCols := (tt.cols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw })
+        let outCols := idCols ++ [
+          { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+          { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]
+        if distinctIdents (outCols.map ColSpec.name) then
+          .ok (.table {
+            cols := outCols
+            rowTags := tt.rowTags
+            orderTags := tt.orderTags
+            groupedBy := none
+            summarized := false
+            distinctBy := none })
+        else .error "PivotLonger output names collide with retained ID columns"
+    | .dynamic _ => .error "cannot PivotLonger on DynamicTable"
   | .crosstab input rowsCol colsCol valuesCol fill => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -2123,31 +3286,33 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
         else .error s!"Redact column '{col}' must be Text or Text?"
       | none => .error s!"unknown column '{col}' in Redact"
     | .dynamic _ => .error "cannot Redact on DynamicTable"
-  | .pseudonymize input col secretExpr => do
+  | .pseudonymize input col secretExpr _ clears => do
     let inPlan ← checkPlan prog env pc inSpec input
     let secLTy ← checkExpr prog env [] pc inSpec secretExpr
+    let clearSet := TagSet.ofList clears
     match inPlan, secLTy.ty with
     | .table tt, .secret _ =>
-      match tt.findCol? col with
-      | some targetCol =>
-        if isEquatableTy targetCol.ty.toTy &&
-           secLTy.tags.subset ((TagSet.singleton "secret").union pc) then
-          -- Audited declassifier: replaces `.col` with keyed deterministic HMAC token (`Text`),
-          -- clearing `[pii]` while preserving any non-PII domain tags (e.g. `[ferpa]`) + `pc`.
-          let clearedTags := (targetCol.tags.remove "pii").union pc
-          let outCols := tt.cols.map (fun c =>
-            if c.name == col then
-              { c with ty := .text, tags := clearedTags, bucketed := false, aggKind := .raw }
-            else { c with aggKind := .raw })
-          .ok (.table {
-            cols := outCols
-            rowTags := tt.rowTags
-            orderTags := tt.orderTags
-            groupedBy := none
-            summarized := false
-            distinctBy := none })
-        else .error s!"Pseudonymize column '{col}' must be equatable"
-      | none => .error s!"unknown column '{col}' in Pseudonymize"
+      if clears.isEmpty || !validTagSet prog clearSet then
+        .error "Pseudonymize clears list must be non-empty and valid"
+      else
+        match tt.findCol? col with
+        | some targetCol =>
+          if isEquatableTy targetCol.ty.toTy &&
+             secLTy.tags.subset ((TagSet.singleton "secret").union pc) then
+            let clearedTags := ((prog.colFullTags targetCol).diff clearSet).union pc
+            let outCols := tt.cols.map (fun c =>
+              if c.name == col then
+                { c with ty := .text, tags := clearedTags, bucketed := false, aggKind := .raw }
+              else { c with aggKind := .raw })
+            .ok (.table {
+              cols := outCols
+              rowTags := tt.rowTags
+              orderTags := tt.orderTags
+              groupedBy := none
+              summarized := false
+              distinctBy := none })
+          else .error s!"Pseudonymize column '{col}' must be equatable"
+        | none => .error s!"unknown column '{col}' in Pseudonymize"
     | .dynamic _, _ => .error "cannot Pseudonymize on DynamicTable"
     | _, _ => .error "Pseudonymize requires a Secret capability key (hardcoded strings forbidden)"
   termination_by structural plan
@@ -2158,6 +3323,8 @@ end
 def checkDataDecls (prog : Program) : Except String Unit :=
   if !distinctIdents (prog.datas.map DataDecl.name) then
     .error "duplicate data type names"
+  else if !prog.isDataTagClosed then
+    .error "data type recursive tag closure violated"
   else
     let ok := prog.datas.all (fun d =>
       !d.ctors.isEmpty &&
@@ -2221,19 +3388,21 @@ def exprIsPureArms : List CaseArm → Bool
 
 def planIsPure : Plan → Bool
   | .sourceExpr e => exprIsPure e
-  | .sourceDB _ _ _ | .pseudonymize _ _ _ => false
+  | .sourceDB _ _ _ | .pseudonymize _ _ _ _ _ => false
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
-  | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
+  | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
+  | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
   | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planIsPure p
+  | .shuffle p s => planIsPure p && exprIsPure s
   | .join _ l r _ _ | .union l r => planIsPure l && planIsPure r
 end
 
 def isCapabilityTy : Ty → Bool
   | .args | .clock | .console _ | .readFiles | .writeFiles _ _
   | .readDB _ | .writeTable _ _ _ _ _ | .rawReadDB _ | .httpsAllow _ _
+  | .localHttpAllow _ _ | .localSocketAllow _ _ | .s3Allow _ _
   | .secret _ | .declassify _ => true
   | _ => false
 
@@ -2278,14 +3447,18 @@ def checkPolicyWf (prog : Program) : Except String Unit :=
        validTagSet prog p.allowConsole &&
        p.allowExport.all (fun (_, ts) => validTagSet prog ts) &&
        p.allowHttps.all (fun (_, ts) => validTagSet prog ts) &&
+       p.allowLocalHttp.all (fun (_, ts) => validTagSet prog ts) &&
+       p.allowLocalSocket.all (fun (_, ts) => validTagSet prog ts) &&
+       p.allowS3List.all (fun (target, ts) => validS3Target target && validTagSet prog ts) &&
+       p.allowS3Read.all (fun (target, ts) => validS3Target target && validTagSet prog ts) &&
        p.allowWrite.all (fun r => validTagSet prog r.tags) then
       .ok ()
     else .error "invalid tags or min_group_size in Policy"
 
-/-- Complete decidable static checker for Dana Core IR v0.1 programs.
+/-- Complete decidable static checker for Dana Core IR v0.1 / v1.0 programs.
     Note: `prog.metadata` is intentionally never inspected. -/
 def checkProgram (prog : Program) : Except String Unit := do
-  if prog.version != { major := 0, minor := 1 } then
+  if prog.version != { major := 1, minor := 0 } && prog.version != { major := 0, minor := 1 } then
     .error s!"unsupported Dana Core version {prog.version.major}.{prog.version.minor}"
   else if !distinctIdents prog.tags || prog.tags.any (fun t => builtInTags.contains t) then
     .error "duplicate or built-in-shadowing custom tag declarations"

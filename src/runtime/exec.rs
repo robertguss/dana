@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::hash::BuildHasherDefault;
-use std::io::{self, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -19,9 +19,13 @@ use crate::core::check::{check_cap_against_policy, is_safe_relative_path, join_c
 use crate::core::syntax::*;
 use crate::db::schema_lock::{SchemaLockFile, to_snake_case};
 use crate::db::{DbError, DbRegistry, DbUri, SqlDialect, SqlParam, quote_sql_ident};
+use crate::formats::arrow_ipc::{
+    ArrowCompression, ArrowFraming, read_arrow_bytes, read_arrow_file, read_arrow_stream,
+    write_arrow, write_arrow_bytes,
+};
 use crate::formats::compress::{
     AutoDecodeReader, AutoEncodeWriter, CompressionKind, detect_compression_path,
-    strip_compression_ext,
+    open_auto_decoded_file, strip_compression_ext,
 };
 use crate::formats::constraint::FastColConstraint;
 use crate::formats::crypto::{
@@ -39,7 +43,7 @@ use crate::formats::json::{
     write_jsonl_vm_table,
 };
 use crate::formats::parquet::{
-    ParquetCompression, read_parquet_bytes_to_vm_table, read_parquet_bytes_with_schema,
+    ParquetCompression, ParquetInput, read_parquet_source_to_vm, read_parquet_source_with_schema,
     write_parquet_bytes, write_parquet_vm_table_bytes,
 };
 use crate::formats::time::{
@@ -59,8 +63,9 @@ use crate::net::{
 };
 use crate::oracle::eval::{PrimResult, eval_literal, eval_prim_op, pseudonymize_token};
 use crate::oracle::value::{
-    Bug, CapHandle, GroupMeta, TableRow, TableVal, Val, render_decimal, render_decimal_i128_into,
-    render_public_val, val_cmp, val_eq, val_list_eq, val_list_lt, val_lt,
+    Bug, CapHandle, EnvEntry, EnvList, GroupMeta, TableRow, TableVal, Val, render_decimal,
+    render_decimal_i128_into, render_public_val, val_cmp, val_eq, val_list_cmp, val_list_eq,
+    val_list_lt, val_lt,
 };
 use crate::oracle::world::{
     DeclassifyAuditEntry, FakeConsoleState, FakeDBState, FakeFilesState, FakeHttpsState,
@@ -94,6 +99,7 @@ pub struct AttestCollector {
 /// Configuration for running an [`ExecProgram`].
 #[derive(Clone, Debug)]
 pub struct RunConfig {
+    pub memory_limit: Option<usize>,
     pub args: Vec<String>,
     pub allow_export: TagSet,
     pub work_dir: Option<std::path::PathBuf>,
@@ -124,6 +130,7 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             args: Vec::new(),
+            memory_limit: None,
             allow_export: TagSet::empty(),
             work_dir: None,
             live_io: true,
@@ -210,9 +217,11 @@ type FakeWrittenFileEntry = (String, Vec<u8>, Option<String>);
 
 #[derive(Debug)]
 struct ExecWorld {
+    memory_limit: Option<usize>,
     world: World,
     fake_args: Vec<Vec<String>>,
     fake_console_tables: Vec<Vec<TableVal>>,
+    fake_s3: Vec<Vec<(String, Vec<u8>)>>,
     fake_binary_files: HashMap<usize, Vec<(String, Vec<u8>)>>,
     fake_written_files: HashMap<usize, Vec<FakeWrittenFileEntry>>,
     fake_write_tables: Vec<FakeWriteTableState>,
@@ -259,8 +268,10 @@ impl ExecWorld {
         let previous = ATTEST_WRITTEN_PATHS.with(|slot| slot.replace(cfg.attest_sink.clone()));
         Self {
             world,
+            memory_limit: cfg.memory_limit,
             fake_args: Vec::new(),
             fake_console_tables: Vec::new(),
+            fake_s3: Vec::new(),
             fake_binary_files: HashMap::new(),
             fake_written_files: HashMap::new(),
             fake_write_tables: Vec::new(),
@@ -599,6 +610,11 @@ fn real_cap_for_ty(ty: &Ty) -> Val {
             target: target.clone(),
             allows: allows.clone(),
         },
+        Ty::S3Allow { target, allows } => Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        },
         Ty::Secret(name) => Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -809,6 +825,10 @@ impl crate::vm::exec::ExecPlanBridge for Evaluator<'_> {
         }
     }
 
+    fn memory_limit(&self) -> Option<usize> {
+        self.ew.memory_limit
+    }
+
     fn schema_lock(&self) -> Option<&SchemaLockFile> {
         self.ew.schema_lock.as_ref()
     }
@@ -860,7 +880,6 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_expr(&mut self, expr: &ExecExpr, env: &RTEnv) -> EvalOut {
-        // Tail-iterate `LetE` chains so long sequential blocks run in O(1) call stack.
         let mut cur_expr = expr;
         let mut owned_env: Option<RTEnv> = None;
         loop {
@@ -872,6 +891,9 @@ impl<'a> Evaluator<'a> {
                 ExecExpr::LetE {
                     name, bound, body, ..
                 } => {
+                    if let Some(result) = self.try_csv_count_sink(name, bound, body, cur_env) {
+                        return result;
+                    }
                     let val = match self.eval_expr(bound, cur_env) {
                         EvalOut::Ok(v) => v,
                         other => return other,
@@ -944,22 +966,63 @@ impl<'a> Evaluator<'a> {
                         message: "non-exhaustive `case` match at runtime".to_string(),
                     });
                 }
-                ExecExpr::Lam { .. } => {
-                    return EvalOut::Stopped(Bug {
-                        kind: BugKind::OutsideBoundary,
-                        message: "lambda execution not yet lowered in Slice 2A".to_string(),
-                    });
+                ExecExpr::Lam {
+                    params,
+                    pc: fn_pc,
+                    ret,
+                    body,
+                } => {
+                    let entries: Vec<EnvEntry> = cur_env
+                        .iter()
+                        .map(|(k, v)| EnvEntry {
+                            name: k.clone(),
+                            lty: LTy::public(Ty::Unit),
+                            val: (**v).clone(),
+                        })
+                        .collect();
+                    return EvalOut::Ok(Val::Closure(Box::new(crate::oracle::value::ClosureVal {
+                        params: params.clone(),
+                        fn_pc: fn_pc.clone(),
+                        ret_lty: ret.clone(),
+                        body: Arc::new(Expr::Lit(Literal::Unit)),
+                        exec_body: Some(Arc::new((**body).clone())),
+                        captured_env: EnvList::empty().prepend_entries(entries),
+                    })));
                 }
-                ExecExpr::App { .. } => {
-                    return EvalOut::Stopped(Bug {
-                        kind: BugKind::OutsideBoundary,
-                        message: "higher-order function application not yet supported in Slice 2A"
-                            .to_string(),
-                    });
+                ExecExpr::App { fn_expr, args } => {
+                    let fn_val = match self.eval_expr(fn_expr, cur_env) {
+                        EvalOut::Ok(v) => v,
+                        other => return other,
+                    };
+                    let Val::Closure(ref cl) = fn_val else {
+                        return EvalOut::Failed("App target is not a closure".to_string());
+                    };
+                    let Some(ref exec_body) = cl.exec_body else {
+                        return EvalOut::Failed("closure missing executable body".to_string());
+                    };
+                    if args.len() != cl.params.len() {
+                        return EvalOut::Failed("closure argument arity mismatch".to_string());
+                    }
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        match self.eval_expr(a, cur_env) {
+                            EvalOut::Ok(v) => arg_vals.push(Arc::new(v)),
+                            other => return other,
+                        }
+                    }
+                    if let Some(stop) = self.tick() {
+                        return stop;
+                    }
+                    let mut fenv: RTEnv = HashMap::new();
+                    for entry in cl.captured_env.to_vec().into_iter().rev() {
+                        fenv.insert(entry.name, Arc::new(entry.val));
+                    }
+                    for ((pname, _), aval) in cl.params.iter().zip(arg_vals) {
+                        fenv.insert(pname.clone(), aval);
+                    }
+                    return self.eval_expr(exec_body, &fenv);
                 }
                 ExecExpr::Call { fn_name, args } => {
-                    // Iteratively flatten deep left-leaning call chains (`x |> f() |> f() |> ...`)
-                    // so 200,000-stage generic pipe chains run in O(1) call stack.
                     if let Some(ExecExpr::Call { .. }) = args.first() {
                         let mut chain: Vec<(&str, &[ExecExpr])> = Vec::new();
                         chain.push((fn_name.as_str(), &args[1..]));
@@ -1202,8 +1265,6 @@ impl<'a> Evaluator<'a> {
                     {
                         return self.eval_exec_prim(op, std::slice::from_ref(val.as_ref()));
                     }
-                    // Iteratively flatten deep left-leaning primitive chains (`1 + 1 + ...`)
-                    // so 200,000-term arithmetic/field chains run in O(1) call stack.
                     if let Some(ExecExpr::Prim { .. }) = args.first() {
                         let mut chain: Vec<(&ExecPrimOp, &[ExecExpr])> = Vec::new();
                         chain.push((op, &args[1..]));
@@ -2335,7 +2396,7 @@ impl<'a> Evaluator<'a> {
                 [Val::Columnar(vm)] => EvalOut::Ok(Val::Bool(vm.total_rows() == 0)),
                 _ => EvalOut::Failed("TableEmpty requires Table".to_string()),
             },
-            ExecPrimOp::TableFirstBang => match args {
+            ExecPrimOp::TableFirstBang(_) => match args {
                 [Val::Table(tv)] => match tv.rows.first() {
                     Some(r) => EvalOut::Ok(Val::Ctor {
                         type_name: "__TableRow".to_string(),
@@ -2360,7 +2421,7 @@ impl<'a> Evaluator<'a> {
                 },
                 _ => EvalOut::Failed("TableFirstBang requires Table".to_string()),
             },
-            ExecPrimOp::TableRowsToList => match args {
+            ExecPrimOp::TableRowsToList(_) => match args {
                 [Val::Table(tv)] => {
                     let rows = tv
                         .rows
@@ -2890,6 +2951,46 @@ impl<'a> Evaluator<'a> {
                     None => EvalOut::Ok(Val::OptNone),
                 }
             }
+            ExecHostOp::FakeS3 { target, allows } => {
+                let scope = match crate::net::s3::Scope::parse(target) {
+                    Ok(scope) => scope,
+                    Err(error) => return EvalOut::Failed(error.message),
+                };
+                let mut objects = Vec::new();
+                match args {
+                    [Val::Unit] => {}
+                    [Val::Map(entries)] => {
+                        for (key, value) in entries {
+                            let (Val::Text(path), Val::Text(hex)) = (key, value) else {
+                                return EvalOut::Failed("S3.fake requires Map(Text, Text)".into());
+                            };
+                            let key = match scope.key(path) {
+                                Ok(key) if !key.is_empty() => key,
+                                _ => return EvalOut::Failed("invalid S3.fake object key".into()),
+                            };
+                            if objects.iter().any(|(existing, _)| existing == &key) {
+                                return EvalOut::Failed("duplicate S3.fake object key".into());
+                            }
+                            let Some(bytes) = decode_s3_fixture(hex) else {
+                                return EvalOut::Failed(
+                                    "S3.fake object data must be hexadecimal pairs".into(),
+                                );
+                            };
+                            objects.push((key, bytes));
+                        }
+                        objects.sort_by(|a, b| a.0.cmp(&b.0));
+                    }
+                    _ => return EvalOut::Failed("S3.fake requires Map(Text, Text)".into()),
+                }
+                let id = self.ew.fake_s3.len();
+                self.ew.fake_s3.push(objects);
+                EvalOut::Ok(Val::CapS3Allow {
+                    handle: CapHandle::Fake(id),
+                    target: target.clone(),
+                    allows: allows.clone(),
+                })
+            }
+            ExecHostOp::S3List | ExecHostOp::S3ReadParquet { .. } => self.eval_s3(op, args),
             ExecHostOp::FakeFilesInMemory => match args {
                 [Val::Map(pairs)] => {
                     let mut text_files = Vec::new();
@@ -3016,7 +3117,7 @@ impl<'a> Evaluator<'a> {
                     db: db.clone(),
                 })
             }
-            ExecHostOp::FakeWriteTable { db, table } => {
+            ExecHostOp::FakeWriteTable { db, table, .. } => {
                 let mut rows = Vec::new();
                 if let Some(tv_val) = args.first()
                     && let Some(tv) = tv_val.to_table_val()
@@ -3746,6 +3847,12 @@ impl<'a> Evaluator<'a> {
                 ),
                 _ => EvalOut::Failed("read_csv expects (ReadFiles, path)".to_string()),
             },
+            ExecHostOp::ReadArrow { schema, table } => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    self.eval_read_arrow(table, Some(schema), *handle, path)
+                }
+                _ => EvalOut::Failed("read_arrow expects (ReadFiles, path)".to_string()),
+            },
             ExecHostOp::ReadParquetVerified(schema_name) => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
                     let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
@@ -3766,7 +3873,7 @@ impl<'a> Evaluator<'a> {
                 ] => self.eval_read_xlsx(schema, *handle, path, Some(dyn_sheet.as_str())),
                 _ => EvalOut::Failed("read_xlsx expects (ReadFiles, path[, sheet])".to_string()),
             },
-            ExecHostOp::FakeHttps { host } => {
+            ExecHostOp::FakeHttps { host, allows } => {
                 let responses: Vec<(String, String)> = match args {
                     [Val::Map(pairs)] => pairs
                         .iter()
@@ -3788,7 +3895,7 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapHttpsAllow {
                     handle: CapHandle::Fake(idx),
                     host: host.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
             ExecHostOp::FakeHttpsRequests => match args {
@@ -3850,7 +3957,7 @@ impl<'a> Evaluator<'a> {
                     )),
                 }
             }
-            ExecHostOp::FakeLocalHttp { target } => {
+            ExecHostOp::FakeLocalHttp { target, allows } => {
                 let responses = match parse_fake_responses_arg(args) {
                     Ok(r) => r,
                     Err(e) => return EvalOut::Failed(format!("LocalHttp.fake {e}")),
@@ -3864,10 +3971,10 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapLocalHttpAllow {
                     handle: CapHandle::Fake(idx),
                     target: target.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
-            ExecHostOp::FakeLocalSocket { target } => {
+            ExecHostOp::FakeLocalSocket { target, allows } => {
                 let responses = match parse_fake_responses_arg(args) {
                     Ok(r) => r,
                     Err(e) => return EvalOut::Failed(format!("LocalSocket.fake {e}")),
@@ -3881,9 +3988,52 @@ impl<'a> Evaluator<'a> {
                 EvalOut::Ok(Val::CapLocalSocketAllow {
                     handle: CapHandle::Fake(idx),
                     target: target.clone(),
-                    allows: TagSet::empty(),
+                    allows: allows.remove("__fake_net_default"),
                 })
             }
+            ExecHostOp::RebindFakeHttps { host, allows } => match args {
+                [
+                    Val::CapHttpsAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapHttpsAllow {
+                    handle: *handle,
+                    host: host.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => EvalOut::Failed("RebindFakeHttps requires fake HttpsAllow".to_string()),
+            },
+            ExecHostOp::RebindFakeLocalHttp { target, allows } => match args {
+                [
+                    Val::CapLocalHttpAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapLocalHttpAllow {
+                    handle: *handle,
+                    target: target.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => {
+                    EvalOut::Failed("RebindFakeLocalHttp requires fake LocalHttpAllow".to_string())
+                }
+            },
+            ExecHostOp::RebindFakeLocalSocket { target, allows } => match args {
+                [
+                    Val::CapLocalSocketAllow {
+                        handle: handle @ CapHandle::Fake(_),
+                        ..
+                    },
+                ] => EvalOut::Ok(Val::CapLocalSocketAllow {
+                    handle: *handle,
+                    target: target.clone(),
+                    allows: allows.clone(),
+                }),
+                _ => EvalOut::Failed(
+                    "RebindFakeLocalSocket requires fake LocalSocketAllow".to_string(),
+                ),
+            },
             ExecHostOp::FakeLocalHttpRequests | ExecHostOp::FakeLocalHttpBodies => {
                 let want_bodies = matches!(op, ExecHostOp::FakeLocalHttpBodies);
                 match args {
@@ -4177,6 +4327,7 @@ impl<'a> Evaluator<'a> {
                 HostOp::WriteFile
                 | HostOp::WriteReportHtml
                 | HostOp::WriteParquet
+                | HostOp::WriteArrow
                 | HostOp::WriteXlsx,
                 [cap, path, payload],
             ) => self.eval_core_write_host(op.clone(), cap, path, payload, false),
@@ -4199,6 +4350,9 @@ impl<'a> Evaluator<'a> {
                     handle: CapHandle::Fake(idx),
                     name: name.clone(),
                 })
+            }
+            (HostOp::ReadArrow(schema), [Val::CapReadFiles(handle), Val::Text(path)]) => {
+                self.eval_read_arrow(schema, None, *handle, path)
             }
             (HostOp::ReadParquet(schema_tt), [Val::CapReadFiles(handle), Val::Text(path)]) => {
                 self.eval_read_parquet(schema_tt, *handle, path, false)
@@ -4226,6 +4380,38 @@ impl<'a> Evaluator<'a> {
                     reason
                 ));
                 EvalOut::Ok(strip_declassify_tags(v, allows))
+            }
+            (HostOp::Ext(ext_op), args) => {
+                let moved_w = std::mem::take(&mut self.ew.world);
+                match crate::oracle::eval::eval_ext_host_op_with_schema(
+                    |s| self.prog.find_schema(s).is_some(),
+                    ext_op,
+                    args,
+                    moved_w,
+                ) {
+                    crate::oracle::world::Outcome::Ok(v, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Ok(v)
+                    }
+                    crate::oracle::world::Outcome::Stopped(b, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Stopped(b)
+                    }
+                    crate::oracle::world::Outcome::Failed(m, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Failed(m)
+                    }
+                    crate::oracle::world::Outcome::Jumped(_, _, next_w) => {
+                        self.ew.world = next_w;
+                        EvalOut::Failed("unexpected jump in core ext host op".to_string())
+                    }
+                    crate::oracle::world::Outcome::OutOfFuel => {
+                        EvalOut::Failed("out of fuel in core ext host op".to_string())
+                    }
+                    crate::oracle::world::Outcome::Wrong => {
+                        EvalOut::Failed(format!("unsupported core ext host op `{ext_op:?}`"))
+                    }
+                }
             }
             (HostOp::WriteTable | HostOp::RawSqlQuery { .. }, _) => EvalOut::Stopped(Bug {
                 kind: BugKind::OutsideBoundary,
@@ -4472,6 +4658,164 @@ impl<'a> Evaluator<'a> {
             File::open(self.resolve_read_path(path))
                 .map(|file| Box::new(file) as Box<dyn Read>)
                 .map_err(|err| format!("{path}: {err}"))
+        }
+    }
+
+    fn try_csv_count_sink(
+        &mut self,
+        tuple: &str,
+        bound: &ExecExpr,
+        body: &ExecExpr,
+        env: &RTEnv,
+    ) -> Option<EvalOut> {
+        use crate::formats::csv::CsvScanOptions;
+        use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts};
+
+        let cfg = self.vm_cfg?;
+        const SUCCESS_STEPS: usize = 15;
+        const ERROR_STEPS: usize = 4;
+        if !cfg.optimize || !self.ew.live_io || self.fuel < SUCCESS_STEPS {
+            return None;
+        }
+        let ExecExpr::CaseE { scrut, arms } = bound else {
+            return None;
+        };
+        let ExecExpr::Host {
+            op: ExecHostOp::Core(HostOp::ReadCsv(schema_name)),
+            args,
+        } = scrut.as_ref()
+        else {
+            return None;
+        };
+        let [ExecExpr::Var(files), path_expr] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(env.get(files)?.as_ref(), Val::CapReadFiles(CapHandle::Real)) {
+            return None;
+        }
+        let path = match path_expr {
+            ExecExpr::Lit(Literal::Text(path)) => path,
+            ExecExpr::Var(name) => match env.get(name)?.as_ref() {
+                Val::Text(path) => path,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let schema = self.prog.find_schema(schema_name)?;
+        if schema.constraints.iter().any(Option::is_some) {
+            return None;
+        }
+        let projection_at = |expr: &ExecExpr, at| {
+            matches!(expr, ExecExpr::Proj { tup, idx }
+                if idx.to_usize() == Some(at) && matches!(tup.as_ref(), ExecExpr::Var(name) if name == tuple))
+        };
+        let ExecExpr::LetE {
+            name: good,
+            bound,
+            body,
+            ..
+        } = body
+        else {
+            return None;
+        };
+        if !projection_at(bound, 0) {
+            return None;
+        }
+        let ExecExpr::LetE { bound, body, .. } = body.as_ref() else {
+            return None;
+        };
+        if !projection_at(bound, 1) {
+            return None;
+        }
+        let ExecExpr::LetE {
+            bound, body: tail, ..
+        } = body.as_ref()
+        else {
+            return None;
+        };
+        if !matches!(tail.as_ref(), ExecExpr::Lit(_)) {
+            return None;
+        }
+        let ExecExpr::Host {
+            op: ExecHostOp::Core(HostOp::ConsolePrintTable),
+            args,
+        } = bound.as_ref()
+        else {
+            return None;
+        };
+        let [ExecExpr::Var(console), ExecExpr::Rel(plan)] = args.as_slice() else {
+            return None;
+        };
+        let cap = env.get(console)?.clone();
+        if !matches!(cap.as_ref(), Val::CapConsole { .. }) {
+            return None;
+        }
+        let (count, leaf) = CountPlan::from_plan(plan, good)?;
+        if !matches!(leaf, ExecPlan::SourceExpr(_)) {
+            return None;
+        }
+        let [ok, err] = arms.as_slice() else {
+            return None;
+        };
+        if !matches!((&ok.pattern, &ok.body),
+            (ExecPattern::Ctor { ctor, args }, ExecExpr::Var(var))
+            if ctor == "Ok" && matches!(args.as_slice(), [ExecPattern::Bind(name)] if name == var))
+            || !matches!(&err.pattern, ExecPattern::Ctor { ctor, args }
+                if ctor == "Error" && matches!(args.as_slice(), [ExecPattern::Bind(_)]))
+        {
+            return None;
+        }
+        let resolved = self.resolve_read_path(path);
+        let read = || {
+            let reader = open_auto_decoded_file(&resolved).map_err(|e| format!("{path}: {e}"))?;
+            record_thread_input_file(path, &resolved);
+            let pool = MorselPool::new(cfg.max_threads).map_err(|e| e.to_string())?;
+            let scan = CountScan {
+                schema: &schema.decl.schema,
+                projection: &count.keys,
+                options: CsvScanOptions {
+                    delimiter: if strip_compression_ext(path).ends_with(".tsv") {
+                        b'\t'
+                    } else {
+                        b','
+                    },
+                    batch_size: cfg.batch_size,
+                    read: CsvReadOptions::default(),
+                    collect_bad: false,
+                },
+                pool: &pool,
+                inferred: None,
+                memory_limit: self.ew.memory_limit,
+                output_schema: &schema.decl.schema,
+            };
+            if let Some(out) = scan_plain_counts(&resolved, &scan, &count)? {
+                return Ok(out.table);
+            }
+            scan_counts(reader, scan, &count, |table, _| Ok(table)).map(|out| out.table)
+        };
+        match read() {
+            Ok(summary) => {
+                self.fuel -= SUCCESS_STEPS;
+                match self.eval_core_host(
+                    &HostOp::ConsolePrintTable,
+                    &[cap.as_ref().clone(), Val::Columnar(Arc::new(summary))],
+                ) {
+                    EvalOut::Ok(_) => Some(self.eval_expr(tail, env)),
+                    other => Some(other),
+                }
+            }
+            Err(message) => {
+                self.fuel -= ERROR_STEPS;
+                let mut val = Val::ResErr(Box::new(Val::Text(message)));
+                let bindings = match_pattern_take(&err.pattern, &mut val)?;
+                let mut extended = env.clone();
+                extended.extend(
+                    bindings
+                        .into_iter()
+                        .map(|(name, val)| (name, Arc::new(val))),
+                );
+                Some(self.eval_expr(&err.body, &extended))
+            }
         }
     }
 
@@ -4845,6 +5189,18 @@ impl<'a> Evaluator<'a> {
                     Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
                 }
             }
+            (HostOp::WriteArrow, Val::Table(_) | Val::Columnar(_)) => {
+                let table;
+                let vm = match payload {
+                    Val::Columnar(vm) => vm.as_ref(),
+                    Val::Table(tv) => {
+                        table = VmTable::from_table_val(tv, crate::vm::batch::BATCH_SIZE);
+                        &table
+                    }
+                    _ => return EvalOut::Failed("write_arrow expects a Table".to_string()),
+                };
+                self.write_arrow_output(*handle, &full_rel, vm, is_private)
+            }
             (HostOp::WriteXlsx, payload) => {
                 let sheets: Vec<(String, TableVal)> = match payload {
                     Val::Table(tv) => vec![("Sheet1".to_string(), tv.clone())],
@@ -5149,6 +5505,209 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn open_binary_input(&self, path: &str) -> Result<File, String> {
+        if !self.ew.live_io {
+            return Err(format!("file I/O disabled in spec mode: {path}"));
+        }
+        let resolved = self.resolve_read_path(path);
+        let mut file = File::open(&resolved).map_err(|e| format!("{path}: {e}"))?;
+        if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+            let digest = hash_attested_input(&mut file).map_err(|e| format!("{path}: {e}"))?;
+            file.rewind().map_err(|e| format!("{path}: {e}"))?;
+            record_thread_input_digest(path, digest);
+        }
+        Ok(file)
+    }
+
+    fn eval_read_arrow(
+        &mut self,
+        schema: &TableTy,
+        schema_name: Option<&str>,
+        handle: CapHandle,
+        path: &str,
+    ) -> EvalOut {
+        let result = if handle == CapHandle::Real {
+            self.open_binary_input(path).and_then(|file| {
+                let mut reader = BufReader::new(file);
+                if reader
+                    .fill_buf()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(b"ARROW1")
+                {
+                    read_arrow_file(&mut reader, Some(schema))
+                } else {
+                    read_arrow_stream(&mut reader, Some(schema))
+                }
+            })
+        } else {
+            self.read_file_bytes(handle, path)
+                .and_then(|bytes| read_arrow_bytes(&bytes, Some(schema)))
+        };
+        let table = match result {
+            Ok(table) => table,
+            Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+        };
+        if let Some(schema_name) = schema_name
+            && let Some(decl) = self.prog.find_schema(schema_name)
+            && decl.constraints.iter().any(Option::is_some)
+        {
+            let constraints = decl.constraints.clone();
+            let cols = build_constraint_self_cols(schema);
+            let env = RTEnv::new();
+            let mut global_row = 0;
+            for batch in &table.batches {
+                for row in 0..batch.len {
+                    global_row += 1;
+                    for (ci, col) in batch.cols.iter().enumerate() {
+                        if constraints[ci].is_some()
+                            && let Some(val) = unwrap_opt_cell(&col.get_val(row))
+                            && !self.eval_schema_constraint(&cols, &constraints, ci, val, &env)
+                        {
+                            return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(format!(
+                                "Arrow row {global_row} column `{}` failed schema `where` constraint",
+                                col.spec.name
+                            )))));
+                        }
+                    }
+                }
+            }
+        }
+        let val = if self.vm_cfg.is_some() {
+            Val::Columnar(Arc::new(table))
+        } else {
+            Val::Table(table.into_table_val())
+        };
+        EvalOut::Ok(Val::ResOk(Box::new(val)))
+    }
+
+    fn write_arrow_output(
+        &mut self,
+        handle: CapHandle,
+        path: &str,
+        table: &VmTable,
+        private: bool,
+    ) -> EvalOut {
+        if handle == CapHandle::Real && self.ew.dry_run {
+            self.ew
+                .world
+                .stdout
+                .push(format!("[DRY-RUN] would write Arrow IPC \"{path}\""));
+            return EvalOut::Ok(Val::ResOk(Box::new(Val::Unit)));
+        }
+        if handle == CapHandle::Real && self.ew.live_io {
+            let result =
+                write_file_maybe_private(self.ew.work_dir.as_deref(), path, private, |file| {
+                    let mut writer = BufWriter::new(file);
+                    write_arrow(
+                        &mut writer,
+                        table,
+                        ArrowFraming::File,
+                        ArrowCompression::Uncompressed,
+                    )
+                    .map_err(io::Error::other)?;
+                    writer.flush()
+                });
+            return match result {
+                Ok(()) => EvalOut::Ok(Val::ResOk(Box::new(Val::Unit))),
+                Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e.to_string())))),
+            };
+        }
+        match write_arrow_bytes(table, ArrowFraming::File, ArrowCompression::Uncompressed) {
+            Ok(bytes) => self.write_confined_bytes(handle, path, bytes, private),
+            Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+        }
+    }
+
+    fn eval_s3(&mut self, op: &ExecHostOp, args: &[Val]) -> EvalOut {
+        let [
+            Val::CapS3Allow {
+                handle,
+                target,
+                allows,
+            },
+            Val::Text(path),
+        ] = args
+        else {
+            return EvalOut::Failed("invalid S3 arguments".into());
+        };
+        let error = |message: String| EvalOut::Ok(Val::ResErr(Box::new(Val::Text(message))));
+        let list = |keys: Vec<String>| {
+            EvalOut::Ok(Val::ResOk(Box::new(Val::List(
+                keys.into_iter().map(Val::Text).collect(),
+            ))))
+        };
+        let scope = match crate::net::s3::Scope::parse(target) {
+            Ok(scope) => scope,
+            Err(e) => return error(e.message),
+        };
+        let key = match scope.key(path) {
+            Ok(key) => key,
+            Err(e) => return error(e.message),
+        };
+        let schema = match op {
+            ExecHostOp::S3List => None,
+            ExecHostOp::S3ReadParquet { schema, table } => Some((schema.as_str(), table)),
+            _ => return EvalOut::Failed("invalid S3 operation".into()),
+        };
+        if let CapHandle::Fake(id) = handle {
+            let Some(objects) = self.ew.fake_s3.get(*id) else {
+                return EvalOut::Failed("invalid S3.fake handle".into());
+            };
+            return if let Some((name, table)) = schema {
+                let Some((_, bytes)) = objects.iter().find(|(name, _)| name == &key) else {
+                    return error("S3.fake object not found".into());
+                };
+                self.eval_read_parquet_from(table, Some(name), Cursor::new(bytes.clone()), true)
+            } else {
+                list(
+                    objects
+                        .iter()
+                        .filter(|(name, _)| name.starts_with(&key))
+                        .map(|(name, _)| scope.uri(name))
+                        .collect(),
+                )
+            };
+        }
+        let operation = if schema.is_some() {
+            crate::core::check::S3Operation::ReadParquet
+        } else {
+            crate::core::check::S3Operation::List
+        };
+        if !crate::core::check::s3_policy_allows(
+            self.prog.policy.as_ref(),
+            target,
+            allows,
+            operation,
+        ) {
+            return EvalOut::Stopped(Bug {
+                kind: BugKind::ExportGateDenied,
+                message: "S3 operation exceeds dana.policy".into(),
+            });
+        }
+        if let Some(bug) = self.check_export_gate(*handle, allows, "S3Allow") {
+            return EvalOut::Stopped(bug);
+        }
+        if self.ew.dry_run || !self.ew.live_io {
+            return error("live S3 I/O disabled in dry-run or spec mode".into());
+        }
+        let client = match crate::net::s3::Client::from_env() {
+            Ok(client) => client,
+            Err(e) => return error(e.message),
+        };
+        match schema {
+            Some((name, table)) => {
+                record_untracked_input();
+                match client.open(scope, path) {
+                    Ok(reader) => self.eval_read_parquet_from(table, Some(name), reader, true),
+                    Err(e) => error(e.message),
+                }
+            }
+            None => client
+                .list(scope, path)
+                .map_or_else(|e| error(e.message), list),
+        }
+    }
+
     fn eval_read_parquet(
         &mut self,
         schema_tt: &TableTy,
@@ -5156,37 +5715,61 @@ impl<'a> Evaluator<'a> {
         path: &str,
         require_verified: bool,
     ) -> EvalOut {
-        let input = if require_verified && handle == CapHandle::Real {
-            self.read_verified_input(path)
-                .inspect(|bytes| record_thread_input_bytes(path, bytes))
+        if handle != CapHandle::Real {
+            return match self.read_file_bytes(handle, path) {
+                Ok(bytes) => {
+                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                }
+                Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+            };
+        }
+        if require_verified {
+            return match self.read_verified_input(path) {
+                Ok(bytes) => {
+                    record_thread_input_bytes(path, &bytes);
+                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                }
+                Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+            };
+        }
+        match self.open_binary_input(path) {
+            Ok(reader) => self.eval_read_parquet_from(schema_tt, None, reader, false),
+            Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
+        }
+    }
+
+    fn eval_read_parquet_from(
+        &mut self,
+        schema_tt: &TableTy,
+        schema_name: Option<&str>,
+        reader: impl Read + Seek,
+        tail_only: bool,
+    ) -> EvalOut {
+        let mut reader = ParquetInput { reader, tail_only };
+        let schema = if let Some(name) = schema_name {
+            self.prog.find_schema(name)
         } else {
-            self.read_file_bytes(handle, path)
-        };
-        let bytes = match input {
-            Ok(b) => b,
-            Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
-        };
-        let constraints: Vec<Option<ExecRowExpr>> = self
-            .prog
-            .schemas
-            .iter()
-            .find(|cs| cs.decl.schema == *schema_tt)
-            .or_else(|| {
-                self.prog.schemas.iter().find(|cs| {
-                    cs.decl.schema.cols.len() == schema_tt.cols.len()
-                        && cs
-                            .decl
-                            .schema
-                            .cols
-                            .iter()
-                            .zip(&schema_tt.cols)
-                            .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+            self.prog
+                .schemas
+                .iter()
+                .find(|cs| cs.decl.schema == *schema_tt)
+                .or_else(|| {
+                    self.prog.schemas.iter().find(|cs| {
+                        cs.decl.schema.cols.len() == schema_tt.cols.len()
+                            && cs
+                                .decl
+                                .schema
+                                .cols
+                                .iter()
+                                .zip(&schema_tt.cols)
+                                .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                    })
                 })
-            })
-            .map_or_else(
-                || vec![None; schema_tt.cols.len()],
-                |cs| cs.constraints.clone(),
-            );
+        };
+        let constraints = schema.map_or_else(
+            || vec![None; schema_tt.cols.len()],
+            |cs| cs.constraints.clone(),
+        );
         let self_cols = build_constraint_self_cols(schema_tt);
         let empty_env = RTEnv::new();
         if let Some(vm_cfg) = self.vm_cfg {
@@ -5199,20 +5782,21 @@ impl<'a> Evaluator<'a> {
                     })
                 })
                 .collect();
-            return match read_parquet_bytes_to_vm_table(
-                &bytes,
+            return match read_parquet_source_to_vm(
+                &mut reader,
                 schema_tt,
                 vm_cfg.batch_size,
                 &fast_constraints,
                 |ci, val| {
                     self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
                 },
+                &[],
             ) {
                 Ok(vm_tbl) => EvalOut::Ok(Val::ResOk(Box::new(Val::Columnar(Arc::new(vm_tbl))))),
                 Err(msg) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(msg)))),
             };
         }
-        match read_parquet_bytes_with_schema(&bytes, schema_tt, |ci, val| {
+        match read_parquet_source_with_schema(&mut reader, schema_tt, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
@@ -6911,7 +7495,6 @@ impl<'a> Evaluator<'a> {
             .collect();
         let dk_idx = distinct_key.and_then(|k| tv.cols.iter().position(|c| c.name == k));
 
-        // Partition rows into groups preserving first-seen key order.
         let mut groups: Vec<(Vec<Val>, Vec<&TableRow>)> = Vec::new();
         if gkeys.is_empty() {
             if !tv.rows.is_empty() || !aggs.is_empty() {
@@ -6927,6 +7510,16 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+
+        let mut key_order: Vec<usize> = (0..gidxs.len()).collect();
+        key_order.sort_unstable_by_key(|&slot| gidxs[slot]);
+        groups.sort_by(|a, b| {
+            key_order
+                .iter()
+                .map(|&slot| val_cmp(&a.0[slot], &b.0[slot]))
+                .find(|&ord| ord != std::cmp::Ordering::Equal)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let mut out_cols: Vec<ColSpec> = gidxs
             .iter()
@@ -7024,7 +7617,7 @@ pub(crate) fn infer_exec_agg_output_ty(
         ExecAggOp::Core(op) => op,
     };
     match core {
-        AggOp::Count | AggOp::CountDistinct => ScalarTy::Int,
+        AggOp::Count | AggOp::CountDistinct | AggOp::CountIf => ScalarTy::Int,
         AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
         AggOp::Mean => {
             if matches!(base_ty, Some(ScalarTy::Decimal)) {
@@ -7057,6 +7650,13 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
     };
     match op {
         AggOp::Count => EvalOut::Ok(Val::Int(BigInt::from(row_count))),
+        AggOp::CountIf => {
+            let cnt = vals
+                .iter()
+                .filter(|v| matches!(unwrap_opt_ref(v), Some(Val::Bool(true))))
+                .count();
+            EvalOut::Ok(Val::Int(BigInt::from(cnt)))
+        }
         AggOp::CountDistinct => {
             let mut seen: Vec<&Val> = Vec::new();
             for v in vals {
@@ -7727,133 +8327,16 @@ fn eval_join(
 }
 
 fn eval_window(mut tv: TableVal, items: &[WindowItem]) -> EvalOut {
-    for item in items {
-        let over_idxs: Vec<usize> = item
-            .over
-            .iter()
-            .filter_map(|c| tv.cols.iter().position(|cs| cs.name == *c))
-            .collect();
-        let order_specs: Vec<(usize, SortDir)> = item
-            .order
-            .iter()
-            .filter_map(|(c, d)| tv.cols.iter().position(|cs| cs.name == *c).map(|i| (i, *d)))
-            .collect();
-
-        // Partition row indices by `over` keys.
-        let mut parts: Vec<(Vec<Val>, Vec<usize>)> = Vec::new();
-        for (ridx, row) in tv.rows.iter().enumerate() {
-            let key: Vec<Val> = over_idxs.iter().map(|&i| row.cells[i].clone()).collect();
-            if let Some((_, list)) = parts.iter_mut().find(|(k, _)| val_list_eq(k, &key)) {
-                list.push(ridx);
-            } else {
-                parts.push((key, vec![ridx]));
-            }
-        }
-
-        let mut results: Vec<Val> = vec![Val::OptNone; tv.rows.len()];
-        for (_, mut ridxs) in parts {
-            if !order_specs.is_empty() {
-                ridxs.sort_by(|&ia, &ib| {
-                    for &(cidx, dir) in &order_specs {
-                        let o = val_cmp(&tv.rows[ia].cells[cidx], &tv.rows[ib].cells[cidx]);
-                        let d = match dir {
-                            SortDir::Asc => o,
-                            SortDir::Desc => o.reverse(),
-                        };
-                        if d != std::cmp::Ordering::Equal {
-                            return d;
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-            for (pos, &ridx) in ridxs.iter().enumerate() {
-                let v = match &item.win_fn {
-                    WindowFn::RowNumber => Val::Int(BigInt::from(pos + 1)),
-                    WindowFn::Lag { col, offset } => {
-                        let off = offset.to_u64().unwrap_or(1) as usize;
-                        let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
-                            return EvalOut::Failed(format!("lag: missing col `{col}`"));
-                        };
-                        if pos >= off {
-                            wrap_opt_if_needed(tv.rows[ridxs[pos - off]].cells[cidx].clone())
-                        } else {
-                            Val::OptNone
-                        }
-                    }
-                    WindowFn::Lead { col, offset } => {
-                        let off = offset.to_u64().unwrap_or(1) as usize;
-                        let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
-                            return EvalOut::Failed(format!("lead: missing col `{col}`"));
-                        };
-                        if pos + off < ridxs.len() {
-                            wrap_opt_if_needed(tv.rows[ridxs[pos + off]].cells[cidx].clone())
-                        } else {
-                            Val::OptNone
-                        }
-                    }
-                    WindowFn::Rank { col } => {
-                        let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
-                            return EvalOut::Failed(format!("rank: missing col `{col}`"));
-                        };
-                        let cur = &tv.rows[ridx].cells[cidx];
-                        let rank = ridxs
-                            .iter()
-                            .take(pos)
-                            .filter(|&&prev| val_lt(&tv.rows[prev].cells[cidx], cur))
-                            .count()
-                            + 1;
-                        Val::Int(BigInt::from(rank))
-                    }
-                    WindowFn::RunningSum { col } => {
-                        let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
-                            return EvalOut::Failed(format!("running_sum: missing col `{col}`"));
-                        };
-                        let slice: Vec<Val> = ridxs[..=pos]
-                            .iter()
-                            .map(|&i| tv.rows[i].cells[cidx].clone())
-                            .collect();
-                        match eval_agg_values(ExecAggOp::Core(AggOp::Sum), &slice, slice.len()) {
-                            EvalOut::Ok(s) => s,
-                            other => return other,
-                        }
-                    }
-                    WindowFn::RollingMean { col, window_size } => {
-                        let Some(cidx) = tv.cols.iter().position(|c| c.name == *col) else {
-                            return EvalOut::Failed(format!("rolling_mean: missing col `{col}`"));
-                        };
-                        let w = window_size.to_u64().unwrap_or(1).max(1) as usize;
-                        let start = (pos + 1).saturating_sub(w);
-                        let slice: Vec<Val> = ridxs[start..=pos]
-                            .iter()
-                            .map(|&i| tv.rows[i].cells[cidx].clone())
-                            .collect();
-                        let non_null: Vec<&Val> = slice.iter().filter_map(unwrap_opt_ref).collect();
-                        if non_null.is_empty() {
-                            Val::OptNone
-                        } else {
-                            let fs = to_f64_vec(&non_null);
-                            let m = fs.iter().sum::<f64>() / (fs.len() as f64);
-                            Val::OptSome(Box::new(Val::Float(Float64::from_f64(m))))
-                        }
-                    }
-                };
-                results[ridx] = v;
-            }
-        }
-
-        tv.cols.push(ColSpec {
-            name: item.name.clone(),
-            ty: ScalarTy::Unit,
-            tags: TagSet::empty(),
-            bucketed: false,
-            agg_kind: AggKind::Raw,
-        });
-        for (row, val) in tv.rows.iter_mut().zip(results) {
-            row.cells.push(val);
-        }
+    for col in &mut tv.cols {
+        col.agg_kind = AggKind::Raw;
     }
-    EvalOut::Ok(Val::Table(tv))
+    for row in &mut tv.rows {
+        row.group_meta = None;
+    }
+    match crate::oracle::eval::eval_window_items(tv, items) {
+        Some(win_tv) => EvalOut::Ok(Val::Table(win_tv)),
+        None => EvalOut::Failed("window evaluation failed".to_string()),
+    }
 }
 
 fn eval_fill_gaps(
@@ -7866,7 +8349,9 @@ fn eval_fill_gaps(
     let Some(t_idx) = tv.cols.iter().position(|c| c.name == col) else {
         return EvalOut::Failed(format!("fill_gaps: missing col `{col}`"));
     };
-    let is_date = tv.cols[t_idx].ty == ScalarTy::Date;
+    let col_ty = tv.cols[t_idx].ty.clone();
+    let is_date = col_ty == ScalarTy::Date;
+    let is_int = col_ty == ScalarTy::Int;
     let step = if is_date {
         step_micros / crate::formats::time::MICROS_PER_DAY
     } else {
@@ -7874,6 +8359,9 @@ fn eval_fill_gaps(
     };
     tv.cols = fill_gaps_output_cols(&tv.cols, col, over, fill);
     if step <= 0 || tv.rows.is_empty() {
+        for r in &mut tv.rows {
+            r.group_meta = None;
+        }
         return EvalOut::Ok(Val::Table(tv));
     }
     let over_idxs: Vec<usize> = over
@@ -7894,32 +8382,34 @@ fn eval_fill_gaps(
             groups.push((key, vec![r]));
         }
     }
+    groups.sort_by(|a, b| val_list_cmp(&a.0, &b.0));
 
     let mut out_rows = Vec::new();
     for (gkey, grows) in groups {
         let ts_vals: Vec<i64> = grows
             .iter()
             .filter_map(|r| match &r.cells[t_idx] {
-                Val::Timestamp(t) => t.to_i64(),
-                Val::Date(d) => d.to_i64(),
+                Val::Timestamp(t) | Val::Date(t) | Val::Int(t) => t.to_i64(),
                 _ => None,
             })
             .collect();
         let (Some(&min_t), Some(&max_t)) = (ts_vals.iter().min(), ts_vals.iter().max()) else {
-            for r in grows {
-                out_rows.push(r.clone());
-            }
             continue;
         };
         let mut cur = min_t;
         while cur <= max_t {
             let t_val = if is_date {
                 Val::Date(BigInt::from(cur))
+            } else if is_int {
+                Val::Int(BigInt::from(cur))
             } else {
                 Val::Timestamp(BigInt::from(cur))
             };
             if let Some(existing) = grows.iter().find(|r| val_eq(&r.cells[t_idx], &t_val)) {
-                out_rows.push((*existing).clone());
+                out_rows.push(TableRow {
+                    cells: existing.cells.clone(),
+                    group_meta: None,
+                });
             } else {
                 let mut cells = Vec::with_capacity(tv.cols.len());
                 for (ci, cs) in tv.cols.iter().enumerate() {
@@ -7976,7 +8466,13 @@ fn eval_pivot_wider(
     let key_idxs: Vec<usize> = (0..tv.cols.len())
         .filter(|&i| i != n_idx && i != v_idx)
         .collect();
-    let mut out_cols: Vec<ColSpec> = key_idxs.iter().map(|&i| tv.cols[i].clone()).collect();
+    let mut out_cols: Vec<ColSpec> = key_idxs
+        .iter()
+        .map(|&i| ColSpec {
+            agg_kind: AggKind::Raw,
+            ..tv.cols[i].clone()
+        })
+        .collect();
     let val_spec = tv.cols[v_idx].clone();
     for sc in static_cols {
         out_cols.push(ColSpec {
@@ -7988,27 +8484,30 @@ fn eval_pivot_wider(
         });
     }
 
-    let mut groups: Vec<(Vec<Val>, Vec<Val>)> = Vec::new();
+    let mut groups: Vec<(Vec<Val>, Vec<Option<Val>>)> = Vec::new();
     for r in &tv.rows {
         let key: Vec<Val> = key_idxs.iter().map(|&i| r.cells[i].clone()).collect();
-        let col_name = format_display_val(&r.cells[n_idx]);
         let cell_val = r.cells[v_idx].clone();
         let entry = if let Some((_, vals)) = groups.iter_mut().find(|(k, _)| val_list_eq(k, &key)) {
             vals
         } else {
-            groups.push((key, vec![fill.clone(); static_cols.len()]));
+            groups.push((key, vec![None; static_cols.len()]));
             let last_idx = groups.len() - 1;
             &mut groups[last_idx].1
         };
-        if let Some(pos) = static_cols.iter().position(|c| *c == col_name) {
-            entry[pos] = cell_val;
+        if let Val::Text(col_name) = &r.cells[n_idx]
+            && let Some(pos) = static_cols.iter().position(|c| c == col_name)
+            && entry[pos].is_none()
+        {
+            entry[pos] = Some(cell_val);
         }
     }
+    groups.sort_by(|a, b| val_list_cmp(&a.0, &b.0));
 
     let out_rows = groups
         .into_iter()
         .map(|(mut k, vals)| {
-            k.extend(vals);
+            k.extend(vals.into_iter().map(|v| v.unwrap_or_else(|| fill.clone())));
             TableRow {
                 cells: k,
                 group_meta: None,
@@ -8391,7 +8890,7 @@ fn coerce_vm_column_data(
             }
             Some(Column {
                 spec: spec.clone(),
-                data: ColumnData::Float(out),
+                data: ColumnData::Float(out.into()),
                 validity,
             })
         }
@@ -8538,7 +9037,7 @@ fn dyn_table_to_table_val(headers: &[String], rows: &[Vec<Val>]) -> TableVal {
     }
 }
 
-fn format_display_val(v: &Val) -> String {
+pub(crate) fn format_display_val(v: &Val) -> String {
     match v {
         Val::Text(s) => s.clone(),
         Val::Date(d) => d.to_i64().map_or_else(|| d.to_string(), format_iso_date),
@@ -8867,23 +9366,7 @@ fn ensure_private_dir_chain(work_dir: Option<&Path>, full_rel: &str) -> io::Resu
 }
 
 fn strip_declassify_tags(val: &Val, allows: &TagSet) -> Val {
-    match val {
-        Val::Table(tv) => {
-            let mut out = tv.clone();
-            for col in &mut out.cols {
-                col.tags = col.tags.diff(allows);
-            }
-            Val::Table(out)
-        }
-        Val::Columnar(vm) => {
-            let mut out = (**vm).clone();
-            for col in &mut out.cols {
-                col.tags = col.tags.diff(allows);
-            }
-            Val::Columnar(Arc::new(out))
-        }
-        other => other.clone(),
-    }
+    crate::oracle::eval::strip_tags_from_val(allows, val)
 }
 
 fn write_file_maybe_private(
@@ -8988,13 +9471,34 @@ fn decode_input<T>(
     let parsed = AutoDecodeReader::new(&mut input as &mut dyn Read)
         .map_err(|err| format!("{path}: {err}"))
         .and_then(parse);
-    // Decoder EOF may precede raw EOF. Finish the digest on the same handle.
     io::copy(&mut input, &mut io::sink()).map_err(|err| {
         record_untracked_input();
         format!("{path}: failed to finish attestation digest: {err}")
     })?;
     record_thread_input_digest(path, to_hex_lower(&input.sha.finalize()));
     parsed
+}
+
+fn hash_attested_input(reader: &mut impl Read) -> io::Result<String> {
+    let mut hasher = crate::formats::crypto::Sha256::new();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(crate::formats::crypto::to_hex_lower(&hasher.finalize())),
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn record_thread_input_file(display_path: &str, disk_path: &Path) {
+    if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some())
+        && let Ok(mut file) = File::open(disk_path)
+        && let Ok(digest) = hash_attested_input(&mut file)
+    {
+        record_thread_input_digest(display_path, digest);
+    }
 }
 
 fn record_thread_input_digest(display_path: &str, digest: String) {
@@ -9039,6 +9543,24 @@ pub fn record_thread_suppressed_rows(count: usize) {
             guard.suppressed_rows = guard.suppressed_rows.saturating_add(count);
         }
     });
+}
+
+pub(crate) fn write_arrow_signature(
+    path: &Path,
+    receipt: &crate::attest::SignedReceipt,
+    private: bool,
+) -> io::Result<()> {
+    let bytes = format!("{}\n", crate::attest::receipt_to_json(receipt));
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".sig");
+    let sidecar = PathBuf::from(name);
+    let relative = sidecar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("invalid Arrow signature path"))?;
+    write_file_maybe_private_inner(&sidecar, sidecar.parent(), relative, private, |file| {
+        file.write_all(bytes.as_bytes())
+    })
 }
 
 fn write_file_maybe_private_inner(
@@ -9235,6 +9757,21 @@ fn extract_http_headers(
             "`{cap_label}.{method}` `headers:` must be a Map(Text, Text)"
         )),
     }
+}
+
+fn decode_s3_fixture(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[hi, lo]| {
+            let hi = char::from(hi).to_digit(16)?;
+            let lo = char::from(lo).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
 }
 
 fn encode_http_json_body(body_val: &Val, cap_label: &str, method: &str) -> Result<String, String> {

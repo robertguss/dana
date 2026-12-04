@@ -28,6 +28,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Console",
     "Https",
     "LocalHttp",
+    "S3",
     "LocalSocket",
     "Secret",
     "Math",

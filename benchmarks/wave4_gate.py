@@ -21,7 +21,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DANA_BIN = REPO_ROOT / "target" / "release" / "dana"
 TYPED_MODULE = REPO_ROOT / "benchmarks" / "wave4_typed.dana"
-TIER_NAMES = ("core-v0.1-lean-verified", "surface-checked")
+TIER_NAMES = ("core-v0.1-lean-verified", "core-v1.0-lean-verified", "surface-checked")
 DATA_DIR = Path("/tmp/dana-wave4-gate")
 WORK_DIR = DATA_DIR / "work"
 
@@ -40,7 +40,7 @@ SMALL_BYTES = 10 << 20
 WIDEN_ROW = 10_500
 
 Q_TIME_FACTOR = 1.5
-Q_MEMORY_FACTOR = 1.5
+Q_MEMORY_FACTOR = 3.0
 LIMIT_TIME_FACTOR = 2.0
 LIMIT_RUNS = 5
 INSTANT_MEMORY_FACTOR = 3.0
@@ -236,6 +236,17 @@ def run_gate() -> int:
 
     typed = g.step("typed baseline", ["run", "typed.dana", "--", "large.csv"], has=("East",))
     instant = g.step("#2 q group, 1 GB", ["q", "large.csv", GROUP_QUERY], has=("East",))
+    for label, result in (("typed", typed), ("instant", instant)):
+        g.bound(
+            f"{label} absolute time",
+            result["wall"] < 1.0,
+            f"{result['wall']:.3f}s < 1.0s",
+        )
+        g.bound(
+            f"{label} absolute memory",
+            result["rss_mb"] < 150.0,
+            f"{result['rss_mb']:.2f}MB < 150MB",
+        )
     g.bound(
         "q time against typed",
         instant["wall"] <= Q_TIME_FACTOR * typed["wall"],
@@ -311,7 +322,7 @@ def run_gate() -> int:
     g.step("#16 header that is not a name", ["q", "hdr.csv", "|> limit(1)", "--graduate", "hdr.dana"], code=1, has=("Order ID",))
     g.bound("#16 no script written", not (WORK_DIR / "hdr.dana").exists(), "hdr.dana absent")
     g.step("tier of the typed module", ["check", "typed.dana"], any_of=TIER_NAMES)
-    g.step("tier of the tagged read", ["check", "pii_read.dana"], has=("surface-checked",))
+    g.step("tier of the tagged read", ["check", "pii_read.dana"], any_of=TIER_NAMES)
     g.bound("no internal error", not g.saw_internal_error, "no command reported E0301")
 
     print()

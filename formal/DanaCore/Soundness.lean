@@ -24,7 +24,7 @@ def TableSchemaWf (prog : Program) (tt : TableTy) : Bool :=
   distinctIdents (tt.cols.map ColSpec.name) &&
   tt.cols.all (fun c =>
     validScalarTy prog c.ty &&
-    (if c.bucketed then decide (c.ty = .text) else true) &&
+    (if c.bucketed then validBucketedTy c.ty else true) &&
     decide (decide (c.aggKind = .groupKey) = gks.contains c.name)) &&
   match tt.groupedBy with
   | none => true
@@ -119,6 +119,12 @@ inductive ValWf (prog : Program) : Val → Ty → Prop where
       ValWf prog (.capRawReadDB db) (.rawReadDB db)
   | capHttpsAllow (h : CapHandle) (host : String) (allows : TagSet) :
       ValWf prog (.capHttpsAllow h host allows) (.httpsAllow host allows)
+  | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet) :
+      ValWf prog (.capLocalHttpAllow h target allows) (.localHttpAllow target allows)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet) :
+      ValWf prog (.capS3Allow h target allows) (.s3Allow target allows)
+  | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet) :
+      ValWf prog (.capLocalSocketAllow h target allows) (.localSocketAllow target allows)
   | capSecret (h : CapHandle) (name : String) :
       ValWf prog (.capSecret h name) (.secret name)
   | capDeclassify (allows : TagSet) :
@@ -273,7 +279,7 @@ theorem distinctIdents_filter (p : ColSpec → Bool) :
 
 theorem resetRawTableSchemaWf {prog : Program} {cols : List ColSpec}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (rt ot : TagSet) :
     TableSchemaWf prog {
       cols := cols.map (fun c => { c with aggKind := .raw })
@@ -294,7 +300,7 @@ theorem resetRawTableSchemaWf {prog : Program} {cols : List ColSpec}
 theorem tableSchemaWf_cols_props {prog : Program} {tt : TableTy}
     (h : TableSchemaWf prog tt = true) :
     distinctIdents (tt.cols.map ColSpec.name) = true ∧
-    ∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) := by
+    ∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) := by
   simp only [TableSchemaWf, Bool.and_eq_true, List.all_eq_true] at h
   refine ⟨h.1.1, fun c hc => ?_⟩
   have h1 := h.1.2 c hc
@@ -365,6 +371,13 @@ theorem RowsWf.of_forall_raw {prog : Program} {cols : List ColSpec} :
   | r :: rs, hall =>
     .cons (hall r (.head _)) (fun h => by simp at h)
       (RowsWf.of_forall_raw (fun r' hr' => hall r' (.tail _ hr')))
+
+theorem RowsWf.congr_cols_ty {prog : Program} {c1 c2 : List ColSpec}
+    (hty : c1.map ColSpec.ty = c2.map ColSpec.ty) :
+    ∀ {rs : List TableRow} {s d : Bool}, RowsWf prog rs c1 s d → RowsWf prog rs c2 s d
+  | [], s, d, .nil _ _ _ => .nil _ s d
+  | _ :: _, _, _, .cons hcells hmeta htl =>
+    .cons (hcells.congr_ty hty) hmeta (RowsWf.congr_cols_ty hty htl)
 
 theorem RowsWf.congr_ty_raw {prog : Program} {c1 c2 : List ColSpec}
     (hty : c1.map ColSpec.ty = c2.map ColSpec.ty) {rs : List TableRow} {s d : Bool}
@@ -473,13 +486,81 @@ theorem envToTyEnv_reverse (e : Env) :
 
 /-! ## Monotonicity of `inSpec` (`false → true`) in `checkExpr` and `checkPlan` -/
 
+private theorem checkExtHostOpFakeIO_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (h : checkExtHostOpFakeIO prog pc inSpec op args = .ok lty) :
+    checkExtHostOpFakeIO prog pc true op args = .ok lty := by
+  cases inSpec
+  · unfold checkExtHostOpFakeIO at h ⊢
+    split at h <;> first
+      | exact h
+      | contradiction
+      | (simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h; contradiction)
+  · exact h
+
+private theorem checkExtHostOpFakeNet_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (h : checkExtHostOpFakeNet prog pc inSpec op args = .ok lty) :
+    checkExtHostOpFakeNet prog pc true op args = .ok lty := by
+  cases inSpec
+  · unfold checkExtHostOpFakeNet at h ⊢
+    split at h <;> first
+      | exact h
+      | contradiction
+      | (simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h; contradiction)
+  · exact h
+
+private theorem checkExtHostOpS3_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (h : checkExtHostOpS3 prog pc inSpec op args = .ok lty) :
+    checkExtHostOpS3 prog pc true op args = .ok lty := by
+  cases inSpec
+  · unfold checkExtHostOpS3 at h ⊢
+    split at h <;> try contradiction
+    all_goals simp only [Bool.false_or] at h
+    all_goals try contradiction
+    all_goals split at h
+    all_goals try contradiction
+    all_goals rename_i hcond
+    all_goals simp_all
+  · exact h
+
+theorem checkExtHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (h : checkExtHostOp prog pc inSpec op args = .ok lty) :
+    checkExtHostOp prog pc true op args = .ok lty := by
+  cases op with
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact checkExtHostOpS3_inSpec_mono h
+  | writePrivate _
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile
+  | readJsonl _ | openSqlite | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _
+  | writeCsv | writeJsonl | writeReportMarkdown | writeChartSvg
+  | writeTableUpsert _ _ | rawSqlQuery _ _ _
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact h
+  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
+    dsimp only [checkExtHostOp] at h ⊢
+    exact checkExtHostOpFakeIO_inSpec_mono h
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    dsimp only [checkExtHostOp] at h ⊢
+    exact checkExtHostOpFakeNet_inSpec_mono h
+
 theorem checkHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : HostOp} {args : List LTy} {lty : LTy}
     (h : checkHostOp prog pc inSpec op args = .ok lty) :
     checkHostOp prog pc true op args = .ok lty := by
   cases inSpec
   · unfold checkHostOp at h ⊢
-    split at h <;> simp_all
+    split at h <;> first | simp_all | exact checkExtHostOp_inSpec_mono h
   · exact h
 
 mutual
@@ -530,7 +611,7 @@ theorem checkExpr_inSpec_true {prog : Program} :
         | error _ => simp [hs] at h
         | ok sLTy =>
           rw [checkExpr_inSpec_true hs]; simp only [hs] at h ⊢
-          cases hsp : expectedCaseSpecs prog sLTy.ty sLTy.effectiveTags with
+          cases hsp : expectedCaseSpecs prog sLTy.ty sLTy.tags with
           | error _ => simp [hsp] at h
           | ok specs =>
             simp only [hsp] at h ⊢
@@ -538,7 +619,7 @@ theorem checkExpr_inSpec_true {prog : Program} :
             · contradiction
             · rename_i hgood
               simp only [hgood, Bool.false_eq_true, ↓reduceIte]
-              cases ha : checkCaseArms prog env jenv (pc.union sLTy.effectiveTags) false specs arms with
+              cases ha : checkCaseArms prog env jenv (pc.union sLTy.tags) false specs arms with
               | error _ => rw [ha] at h; contradiction
               | ok armLTys =>
                 rw [checkCaseArms_inSpec_true ha]
@@ -708,7 +789,14 @@ theorem checkExpr_inSpec_true {prog : Program} :
         · cases hd : checkExpr prog env [] pc false dE with
           | error _ => simp [hd] at h
           | ok dLTy => rw [checkExpr_inSpec_true hd]; simpa [hd] using h
-    | fail _ => unfold checkExpr at h; simp at h
+    | fail msg =>
+      unfold checkExpr at h ⊢
+      cases h1 : noFreeJumps [] msg <;>
+        simp only [h1, Bool.not_false, Bool.not_true, ↓reduceIte, bind, Except.bind] at h ⊢
+      · contradiction
+      · cases hm : checkExpr prog env [] pc false msg with
+        | error _ => simp [hm] at h
+        | ok mLTy => rw [checkExpr_inSpec_true hm]; simpa [hm] using h
 
 theorem checkExprList_inSpec_true {prog : Program} :
     ∀ {env : TyEnv} {pc : TagSet} {inSpec : Bool} {es : List Expr} {ltys : List LTy},
@@ -778,7 +866,16 @@ theorem checkPlan_inSpec_true {prog : Program} :
         cases hr : checkPlan prog env pc false r with
         | error _ => simp [hr] at h
         | ok rP => rw [checkPlan_inSpec_true hr]; simpa [hr] using h
-    | pseudonymize inp _ sec =>
+    | shuffle inp seed =>
+      unfold checkPlan at h ⊢; simp only [bind, Except.bind] at h ⊢
+      cases hi : checkPlan prog env pc false inp with
+      | error _ => simp [hi] at h
+      | ok inP =>
+        rw [checkPlan_inSpec_true hi]; simp only [hi] at h
+        cases hs : checkExpr prog env [] pc false seed with
+        | error _ => simp [hs] at h
+        | ok sLTy => rw [checkExpr_inSpec_true hs]; simpa [hs] using h
+    | pseudonymize inp _ sec _ _ =>
       unfold checkPlan at h ⊢; simp only [bind, Except.bind] at h ⊢
       cases hi : checkPlan prog env pc false inp with
       | error _ => simp [hi] at h
@@ -788,10 +885,11 @@ theorem checkPlan_inSpec_true {prog : Program} :
         | error _ => simp [hs] at h
         | ok sLTy => rw [checkExpr_inSpec_true hs]; simpa [hs] using h
     | select inp _ | drop inp _ | rename inp _ | derive inp _ | filter inp _
-    | distinct inp _ | sort inp _ | limit inp _ | groupBy inp _
-    | summarize inp _ _ | suppressSmallGroups inp _ _ _ | suppressSmallCells inp _ _ _ | window inp _
-    | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ | crosstab inp _ _ _ _
-    | redact inp _ _ =>
+    | distinct inp _ | dedupeBy inp _ _ _ | sort inp _ | limit inp _ | groupBy inp _
+    | summarize inp _ _ | summaryPost inp _ _ | suppressSmallGroups inp _ _ _
+    | suppressSmallCells inp _ _ _ | window inp _
+    | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ | pivotLonger inp _ _ _ _ _
+    | crosstab inp _ _ _ _ | redact inp _ _ =>
       unfold checkPlan at h ⊢; simp only [bind, Except.bind] at h ⊢
       cases hi : checkPlan prog env pc false inp with
       | error _ => simp [hi] at h
@@ -1002,6 +1100,39 @@ theorem valListWf_three {prog : Program} {vs : List Val} {l1 l2 l3 : LTy}
         cases hnil
         exact ⟨_, _, _, rfl, hv1, hv2, hv3⟩
 
+theorem valListWf_four {prog : Program} {vs : List Val} {l1 l2 l3 l4 : LTy}
+    (h : ValListWf prog vs [l1, l2, l3, l4]) :
+    ∃ v1 v2 v3 v4, vs = [v1, v2, v3, v4] ∧
+      ValWf prog v1 l1.ty ∧ ValWf prog v2 l2.ty ∧ ValWf prog v3 l3.ty ∧ ValWf prog v4 l4.ty := by
+  cases h with
+  | cons hv1 h2 =>
+    cases h2 with
+    | cons hv2 h3 =>
+      cases h3 with
+      | cons hv3 h4 =>
+        cases h4 with
+        | cons hv4 hnil =>
+          cases hnil
+          exact ⟨_, _, _, _, rfl, hv1, hv2, hv3, hv4⟩
+
+theorem valListWf_five {prog : Program} {vs : List Val} {l1 l2 l3 l4 l5 : LTy}
+    (h : ValListWf prog vs [l1, l2, l3, l4, l5]) :
+    ∃ v1 v2 v3 v4 v5, vs = [v1, v2, v3, v4, v5] ∧
+      ValWf prog v1 l1.ty ∧ ValWf prog v2 l2.ty ∧ ValWf prog v3 l3.ty ∧ ValWf prog v4 l4.ty ∧
+      ValWf prog v5 l5.ty := by
+  cases h with
+  | cons hv1 h2 =>
+    cases h2 with
+    | cons hv2 h3 =>
+      cases h3 with
+      | cons hv3 h4 =>
+        cases h4 with
+        | cons hv4 h5 =>
+          cases h5 with
+          | cons hv5 hnil =>
+            cases hnil
+            exact ⟨_, _, _, _, _, rfl, hv1, hv2, hv3, hv4, hv5⟩
+
 theorem valAllWf_of_ltySubtype {prog : Program} {elemLTy : LTy} :
     ∀ {vs : List Val} {ls : List LTy},
       ValListWf prog vs ls →
@@ -1090,6 +1221,1438 @@ theorem gatherChartSeries_some {prog : Program} {tv : TableVal} {tt : TableTy}
     rcases projectColCells_sound hcols hrows hfind with ⟨vals, hp, _⟩
     rcases gatherChartSeries_some hcols hrows rest (fun x hx => hcns x (.tail _ hx)) with ⟨tl, htl⟩
     exact ⟨vals :: tl, by simp [gatherChartSeries, hp, htl]⟩
+
+theorem findCol?_map_stripTags (clear : TagSet) (cols : List ColSpec) (k : Ident) :
+    ((cols.map (stripTagsFromColSpec clear)).find? (fun c => c.name == k)).isSome =
+    (cols.find? (fun c => c.name == k)).isSome := by
+  induction cols with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [List.map_cons, List.find?, stripTagsFromColSpec]
+    cases (c.name == k)
+    · exact ih
+    · rfl
+
+theorem tableSchemaWf_stripTags {prog : Program} (clear : TagSet) {tt : TableTy}
+    (h : TableSchemaWf prog tt = true) :
+    TableSchemaWf prog (stripTagsFromTableTy clear tt) = true := by
+  have hnames : (tt.cols.map (stripTagsFromColSpec clear)).map ColSpec.name = tt.cols.map ColSpec.name := by
+    induction tt.cols with
+    | nil => rfl
+    | cons _ _ ih => simp [stripTagsFromColSpec, ih]
+  unfold stripTagsFromTableTy
+  unfold TableSchemaWf at h ⊢
+  dsimp only at h ⊢
+  rw [hnames]
+  simp only [List.all_map, Function.comp_def, stripTagsFromColSpec] at ⊢
+  cases hg : tt.groupedBy with
+  | none =>
+    simp only [hg] at h ⊢
+    exact h
+  | some ks =>
+    simp only [hg, Bool.and_eq_true, List.all_eq_true] at h ⊢
+    refine ⟨h.1, h.2.1, fun k hk => ?_⟩
+    unfold TableTy.findCol?
+    dsimp only
+    rw [findCol?_map_stripTags]
+    exact h.2.2 k hk
+
+theorem CellsWf_stripTags {prog : Program} (clear : TagSet) :
+    ∀ {vs : List Val} {cs : List ColSpec},
+      CellsWf prog vs cs → CellsWf prog vs (cs.map (stripTagsFromColSpec clear)) := by
+  intro vs cs hcells
+  apply CellsWf.congr_ty _ hcells
+  induction cs with
+  | nil => rfl
+  | cons _ _ ih => simp [stripTagsFromColSpec]
+
+theorem RowsWf_stripTags {prog : Program} (clear : TagSet) :
+    ∀ {rs : List TableRow} {cols : List ColSpec} {sumB dkB : Bool},
+      RowsWf prog rs cols sumB dkB →
+      RowsWf prog rs (cols.map (stripTagsFromColSpec clear)) sumB dkB
+  | [], _, _, _, .nil _ _ _ => .nil _ _ _
+  | _ :: _, _, _, _, .cons hc hm htl =>
+    .cons (CellsWf_stripTags clear hc) hm (RowsWf_stripTags clear htl)
+
+mutual
+theorem stripTagsFromVal_wf {prog : Program} (clear : TagSet) :
+    ∀ {v : Val} {ty : Ty},
+      ValWf prog v ty →
+      ValWf prog (stripTagsFromVal clear v) (stripTagsFromTy clear ty)
+  | _, _, .unit => .unit
+  | _, _, .bool _ => .bool _
+  | _, _, .int h => .int h
+  | _, _, .decimal h => .decimal h
+  | _, _, .float _ => .float _
+  | _, _, .text _ => .text _
+  | _, _, .bytes _ => .bytes _
+  | _, _, .date _ => .date _
+  | _, _, .timestamp _ => .timestamp _
+  | _, _, .duration _ => .duration _
+  | _, _, .optNone _ => .optNone _
+  | _, _, .optSome hv => .optSome (stripTagsFromVal_wf clear hv)
+  | _, _, .resOk hv => .resOk (stripTagsFromVal_wf clear hv)
+  | _, _, .resErr he => .resErr (stripTagsFromVal_wf clear he)
+  | _, _, .tuple hvs => .tuple (stripTagsFromValList_wf clear hvs)
+  | _, .list (.mk _ _), .list hvs => .list (stripTagsFromValAll_wf clear hvs)
+  | _, .map (.mk _ _) (.mk _ _), .map hkvs => .map (stripTagsFromValPairs_wf clear hkvs)
+  | _, _, .ctor hd hc hvs => .ctor hd hc hvs
+  | _, _, .table hcols hschema hrows =>
+    .table (by simp [stripTagsFromTableTy, hcols]) (tableSchemaWf_stripTags clear hschema)
+      (RowsWf_stripTags clear hrows)
+  | _, _, .dynTable _ _ _ => .dynTable _ _ _
+  | _, _, .chart _ _ => .chart _ _
+  | _, _, .report _ _ => .report _ _
+  | _, _, .profile _ _ => .profile _ _
+  | _, _, .linearModel _ _ _ => .linearModel _ _ _
+  | _, _, .statTest _ _ => .statTest _ _
+  | _, _, .closure henv hchk hsub => .closure henv hchk hsub
+  | _, _, .capArgs => .capArgs
+  | _, _, .capClock => .capClock
+  | _, _, .capConsole _ _ => .capConsole _ _
+  | _, _, .capReadFiles _ => .capReadFiles _
+  | _, _, .capWriteFiles _ _ _ => .capWriteFiles _ _ _
+  | _, _, .capReadDB _ _ => .capReadDB _ _
+  | _, _, .capWriteTable _ _ _ _ _ _ => .capWriteTable _ _ _ _ _ _
+  | _, _, .capRawReadDB _ => .capRawReadDB _
+  | _, _, .capHttpsAllow _ _ _ => .capHttpsAllow _ _ _
+  | _, _, .capLocalHttpAllow _ _ _ => .capLocalHttpAllow _ _ _
+  | _, _, .capS3Allow _ _ _ => .capS3Allow _ _ _
+  | _, _, .capLocalSocketAllow _ _ _ => .capLocalSocketAllow _ _ _
+  | _, _, .capSecret _ _ => .capSecret _ _
+  | _, _, .capDeclassify _ => .capDeclassify _
+
+theorem stripTagsFromValList_wf {prog : Program} (clear : TagSet) :
+    ∀ {vs : List Val} {ltys : List LTy},
+      ValListWf prog vs ltys →
+      ValListWf prog (stripTagsFromValList clear vs) (stripTagsFromLTyList clear ltys)
+  | [], [], .nil => .nil
+  | _ :: _, .mk _ _ :: _, .cons hv htl =>
+    .cons (stripTagsFromVal_wf clear hv) (stripTagsFromValList_wf clear htl)
+
+theorem stripTagsFromValAll_wf {prog : Program} (clear : TagSet) :
+    ∀ {vs : List Val} {ty : Ty},
+      ValAllWf prog vs ty →
+      ValAllWf prog (stripTagsFromValList clear vs) (stripTagsFromTy clear ty)
+  | [], _, .nil _ => .nil _
+  | _ :: _, _, .cons hv htl =>
+    .cons (stripTagsFromVal_wf clear hv) (stripTagsFromValAll_wf clear htl)
+
+theorem stripTagsFromValPairs_wf {prog : Program} (clear : TagSet) :
+    ∀ {kvs : List (Val × Val)} {kTy vTy : Ty},
+      ValPairsWf prog kvs kTy vTy →
+      ValPairsWf prog (stripTagsFromValPairs clear kvs) (stripTagsFromTy clear kTy) (stripTagsFromTy clear vTy)
+  | [], _, _, .nil _ _ => .nil _ _
+  | _ :: _, _, _, .cons hk hv htl =>
+    .cons (stripTagsFromVal_wf clear hk) (stripTagsFromVal_wf clear hv) (stripTagsFromValPairs_wf clear htl)
+end
+
+theorem tableTyTagSubtype_cols_ty :
+    ∀ {c1 c2 : List ColSpec},
+      c1.length = c2.length →
+      (List.zip c1 c2).all (fun (a, b) => colSpecTagSubtype a b) = true →
+      c1.map ColSpec.ty = c2.map ColSpec.ty
+  | [], [], _, _ => rfl
+  | a :: as1, b :: bs1, hlen, hall => by
+    simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true, colSpecTagSubtype, decide_eq_true_eq] at hall
+    simp only [List.map_cons, List.cons.injEq]
+    exact ⟨hall.1.1.1.1.2, tableTyTagSubtype_cols_ty (by simpa using hlen) hall.2⟩
+
+mutual
+theorem retagValToTy_wf {prog : Program} :
+    ∀ {v : Val} {t1 t2 : Ty},
+      validTy prog t2 = true →
+      tyTagSubtype t1 t2 = true →
+      ValWf prog v t1 →
+      ValWf prog (retagValToTy t2 v) t2
+  | v, t1, t2, hval2, hsub, hv => by
+    cases hv with
+    | unit => cases t2 <;> simp [tyTagSubtype] at hsub; exact .unit
+    | bool _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .bool _
+    | int hr => cases t2 <;> simp [tyTagSubtype] at hsub; exact .int hr
+    | decimal hr => cases t2 <;> simp [tyTagSubtype] at hsub; exact .decimal hr
+    | float _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .float _
+    | text _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .text _
+    | bytes _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .bytes _
+    | date _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .date _
+    | timestamp _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .timestamp _
+    | duration _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .duration _
+    | optNone _ =>
+      cases t2 <;> simp [tyTagSubtype, retagValToTy] at hsub ⊢
+      exact .optNone _
+    | optSome hin =>
+      cases t2 <;> simp [tyTagSubtype, validTy] at hsub hval2
+      case option in2 => exact .optSome (retagValToTy_wf hval2.2 hsub hin)
+    | resOk hok =>
+      cases t2 <;> simp [tyTagSubtype, validTy, Bool.and_eq_true] at hsub hval2
+      case result ok2 err2 => exact .resOk (retagValToTy_wf hval2.1 hsub.1 hok)
+    | resErr herr =>
+      cases t2 <;> simp [tyTagSubtype, validTy, Bool.and_eq_true] at hsub hval2
+      case result ok2 err2 => exact .resErr (retagValToTy_wf hval2.2 hsub.2 herr)
+    | tuple hvs =>
+      cases t2 <;> simp [tyTagSubtype, validTy] at hsub hval2
+      case tuple ls2 => exact .tuple (retagValToLTyList_wf hval2 hsub hvs)
+    | @list _ elem hvs =>
+      cases t2 <;> simp [tyTagSubtype, validTy] at hsub hval2
+      case list el2 =>
+        cases elem with | mk el1Ty _ =>
+        cases el2 with | mk el2Ty _ =>
+        simp only [ltyTagSubtype, validLTy, Bool.and_eq_true] at hsub hval2
+        exact .list (retagValToSameTyList_wf hval2.1 hsub.1 hvs)
+    | @map _ kLTy vLTy hkvs =>
+      cases t2 <;> simp [tyTagSubtype, validTy, Bool.and_eq_true] at hsub hval2
+      case map k2 v2 =>
+        cases kLTy with | mk k1Ty _ =>
+        cases vLTy with | mk v1Ty _ =>
+        cases k2 with | mk k2Ty _ =>
+        cases v2 with | mk v2Ty _ =>
+        simp only [ltyTagSubtype, validLTy, Bool.and_eq_true] at hsub hval2
+        exact .map (retagValToPairs_wf hval2.1.1 hval2.2.1 hsub.1.1 hsub.2.1 hkvs)
+    | @ctor d1 cName vs dDecl cDecl hd hc hvs =>
+      cases t2 <;> simp [tyTagSubtype, decide_eq_true_eq] at hsub
+      subst hsub
+      exact .ctor hd hc hvs
+    | @table tv t1tt hcols hschema hrows =>
+      cases t2 <;> simp [tyTagSubtype, validTy] at hsub hval2
+      case table t2tt =>
+        simp only [tableTyTagSubtype, Bool.and_eq_true, decide_eq_true_eq] at hsub
+        rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨hlen, hzip⟩, _⟩, _⟩, _⟩, hsumEq⟩, hdkEq⟩, _⟩, _⟩
+        have htysEq : t1tt.cols.map ColSpec.ty = t2tt.cols.map ColSpec.ty :=
+          tableTyTagSubtype_cols_ty hlen hzip
+        have hrows2 : RowsWf prog tv.rows t2tt.cols t2tt.summarized t2tt.distinctBy.isSome :=
+          RowsWf.congr_cols_ty htysEq (hsumEq ▸ hdkEq ▸ hrows)
+        exact .table rfl (validTableTy_imp_schemaWf hval2) hrows2
+    | dynTable _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .dynTable _ _ _
+    | chart _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .chart _ _
+    | report _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .report _ _
+    | profile _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .profile _ _
+    | linearModel _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .linearModel _ _ _
+    | statTest _ _ => cases t2 <;> simp [tyTagSubtype] at hsub; exact .statTest _ _
+    | closure _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capArgs => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capClock => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capConsole _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capReadFiles _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capWriteFiles _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capReadDB _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capWriteTable _ _ _ _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capRawReadDB _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capHttpsAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capLocalHttpAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capS3Allow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capLocalSocketAllow _ _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capSecret _ _ => cases t2 <;> simp [tyTagSubtype] at hsub
+    | capDeclassify _ => cases t2 <;> simp [tyTagSubtype] at hsub
+
+theorem retagValToSameTyList_wf {prog : Program} {t1 t2 : Ty}
+    (hval2 : validTy prog t2 = true) (hsub : tyTagSubtype t1 t2 = true) :
+    ∀ {vs : List Val}, ValAllWf prog vs t1 → ValAllWf prog (retagValToSameTyList t2 vs) t2
+  | [], .nil _ => .nil _
+  | _ :: _, .cons hv htl => .cons (retagValToTy_wf hval2 hsub hv) (retagValToSameTyList_wf hval2 hsub htl)
+
+theorem retagValToLTyList_wf {prog : Program} :
+    ∀ {ls1 ls2 : List LTy} {vs : List Val},
+      validLTyList prog ls2 = true →
+      ltyListTagSubtype ls1 ls2 = true →
+      ValListWf prog vs ls1 →
+      ValListWf prog (retagValToLTyList ls2 vs) ls2
+  | [], [], [], _, _, .nil => .nil
+  | .mk _ _ :: _, .mk _ _ :: _, _ :: _, hval, hsub, .cons hv htl => by
+    simp only [validLTyList, validLTy, Bool.and_eq_true] at hval
+    simp only [ltyListTagSubtype, ltyTagSubtype, Bool.and_eq_true] at hsub
+    exact .cons (retagValToTy_wf hval.1.1 hsub.1.1 hv) (retagValToLTyList_wf hval.2 hsub.2 htl)
+  | [], _ :: _, _, _, hsub, _ => by simp [ltyListTagSubtype] at hsub
+  | _ :: _, [], _, _, hsub, _ => by simp [ltyListTagSubtype] at hsub
+
+theorem retagValToPairs_wf {prog : Program} {k1 v1 k2 v2 : Ty}
+    (hkVal : validTy prog k2 = true) (hvVal : validTy prog v2 = true)
+    (hkSub : tyTagSubtype k1 k2 = true) (hvSub : tyTagSubtype v1 v2 = true) :
+    ∀ {kvs : List (Val × Val)},
+      ValPairsWf prog kvs k1 v1 → ValPairsWf prog (retagValToPairs k2 v2 kvs) k2 v2
+  | [], .nil _ _ => .nil _ _
+  | _ :: _, .cons hk hv htl =>
+    .cons (retagValToTy_wf hkVal hkSub hk) (retagValToTy_wf hvVal hvSub hv)
+      (retagValToPairs_wf hkVal hvVal hkSub hvSub htl)
+end
+
+theorem coerceCellToScalar_id {prog : Program} :
+    ∀ {s : ScalarTy} {v : Val}, ValWf prog v s.toTy → coerceCellToScalar v s = v
+  | .option _inner, .optNone, _ => rfl
+  | .option _inner, .optSome _iv, .optSome hv =>
+    congrArg Val.optSome (coerceCellToScalar_id hv)
+  | .unit, _, .unit => rfl
+  | .bool, _, .bool _ => rfl
+  | .int, _, .int _ => rfl
+  | .decimal, _, .decimal _ => rfl
+  | .float, _, .float _ => rfl
+  | .text, _, .text _ => rfl
+  | .bytes, _, .bytes _ => rfl
+  | .date, _, .date _ => rfl
+  | .timestamp, _, .timestamp _ => rfl
+  | .duration, _, .duration _ => rfl
+  | .data _, _, .ctor _ _ _ => rfl
+
+theorem coerceCellToScalar_wf {prog : Program} :
+    ∀ {dst src : ScalarTy} {v : Val},
+      canCoerceScalarTy src dst = true →
+      ValWf prog v src.toTy →
+      ValWf prog (coerceCellToScalar v dst) dst.toTy := by
+  intro dst src v hcan hv
+  by_cases heq : src = dst
+  · subst heq; rw [coerceCellToScalar_id hv]; exact hv
+  · unfold canCoerceScalarTy at hcan
+    have hdF : decide (src = dst) = false := decide_eq_false heq
+    rw [hdF] at hcan
+    cases dst with
+    | option dIn =>
+      cases hsrc : src with
+      | option sIn =>
+        subst hsrc
+        cases hv with
+        | optNone => exact .optNone _
+        | optSome hiv => exact .optSome (coerceCellToScalar_wf hcan hiv)
+      | unit | bool | int | decimal | float | text | bytes | date | timestamp | duration | data _ =>
+        subst hsrc
+        have hstep := coerceCellToScalar_wf hcan hv
+        cases hv <;> exact .optSome hstep
+    | decimal =>
+      cases src <;> simp at hcan
+      case int =>
+        cases hv with | @int n hn =>
+        apply ValWf.decimal
+        simp only [inInt64Range, decide_eq_true_eq] at hn
+        simp only [inDecimalRange, decide_eq_true_eq]
+        have h1 : decMin ≤ int64Min * decScale := by decide
+        have h2 : int64Max * decScale ≤ decMax := by decide
+        have hscPos : (0 : Int) < decScale := by decide
+        exact ⟨Int.le_trans h1 (Int.mul_le_mul_of_nonneg_right hn.1 (Int.le_of_lt hscPos)),
+          Int.le_trans (Int.mul_le_mul_of_nonneg_right hn.2 (Int.le_of_lt hscPos)) h2⟩
+    | float =>
+      cases src <;> simp at hcan <;> cases hv <;> exact .float _
+    | unit | bool | int | text | bytes | date | timestamp | duration | data _ =>
+      cases src <;> simp at hcan
+
+theorem coerceTableRows_sound {prog : Program} {srcCols dstCols : List ColSpec}
+    (hmap : ∀ dc ∈ dstCols, ∃ sc, srcCols.find? (fun c => c.name == dc.name) = some sc ∧
+      canCoerceScalarTy sc.ty dc.ty = true) :
+    ∀ {rows : List TableRow},
+      (∀ r ∈ rows, CellsWf prog r.cells srcCols) →
+      ∃ outRows, coerceTableRows srcCols dstCols rows = some outRows ∧
+        ∀ r ∈ outRows, CellsWf prog r.cells dstCols
+  | [], _ => ⟨[], rfl, fun _ hm => nomatch hm⟩
+  | r :: rs, hrows => by
+    have hcells := hrows r (.head _)
+    have hrow : ∃ cs, dstCols.mapM (fun dc => do
+        let (si, _) ← lookupColIdx? srcCols dc.name
+        let cell ← r.cells[si]?
+        some (coerceCellToScalar cell dc.ty)) = some cs ∧ CellsWf prog cs dstCols := by
+      clear hrows
+      induction dstCols with
+      | nil => exact ⟨[], rfl, .nil⟩
+      | cons dc dcs ih =>
+        rcases hmap dc (.head _) with ⟨sc, hsc, hcan⟩
+        rcases lookupColIdx?_of_find? hsc with ⟨si, hlook, hget⟩
+        rcases hcells.getElem?_wf hget with ⟨cell, hcGet, hcWf⟩
+        rcases ih (fun d hd => hmap d (.tail _ hd)) with ⟨tlCs, htlEq, htlWf⟩
+        refine ⟨coerceCellToScalar cell dc.ty :: tlCs, ?_, .cons (coerceCellToScalar_wf hcan hcWf) htlWf⟩
+        rw [List.mapM_cons, hlook]; dsimp only [bind, Option.bind, pure]
+        rw [hcGet]; dsimp only; erw [htlEq]
+    rcases hrow with ⟨cells, hrowEq, hcellsWf⟩
+    rcases coerceTableRows_sound hmap (fun r' hr' => hrows r' (.tail _ hr')) with ⟨tlRows, htlEq, htlWf⟩
+    refine ⟨{ cells := cells, groupMeta := none } :: tlRows, ?_, ?_⟩
+    · unfold coerceTableRows; rw [hrowEq]; dsimp only [bind, Option.bind]; rw [htlEq]
+    · intro r' hr'; rcases List.mem_cons.mp hr' with rfl | hrest
+      · exact hcellsWf
+      · exact htlWf r' hrest
+
+theorem valListWf_take {prog : Program} :
+    ∀ (n : Nat) {vs : List Val} {ls : List LTy},
+      ValListWf prog vs ls → ValListWf prog (vs.take n) (ls.take n)
+  | 0, _, _, _ => .nil
+  | _ + 1, [], [], .nil => .nil
+  | k + 1, _ :: _, _ :: _, .cons hv htl => .cons hv (valListWf_take k htl)
+
+theorem valListWf_drop {prog : Program} :
+    ∀ (n : Nat) {vs : List Val} {ls : List LTy},
+      ValListWf prog vs ls → ValListWf prog (vs.drop n) (ls.drop n)
+  | 0, _, _, h => h
+  | _ + 1, [], [], .nil => .nil
+  | k + 1, _ :: _, _ :: _, .cons _ htl => valListWf_drop k htl
+
+theorem checkTableBuildRow_wf {prog : Program} {rt : TagSet} :
+    ∀ {cols : List ColSpec} {args : List LTy} {vals : List Val},
+      checkTableBuildRow prog rt cols args = true →
+      ValListWf prog vals args →
+      CellsWf prog vals cols
+  | [], [], [], _, .nil => .nil
+  | c :: cs, a :: rest, v :: vs, hchk, .cons hv htl => by
+    simp only [checkTableBuildRow, Bool.and_eq_true, decide_eq_true_eq] at hchk
+    exact .cons (hchk.1.1 ▸ hv) (checkTableBuildRow_wf hchk.2 htl)
+  | _ :: _, [], _, hchk, _ => by simp [checkTableBuildRow] at hchk
+  | [], _ :: _, _, hchk, _ => by simp [checkTableBuildRow] at hchk
+
+theorem buildDynamicTableRows_sound {prog : Program} {cols : List ColSpec} {rt : TagSet}
+    {args : List LTy} {vals : List Val}
+    (hargs : checkTableBuildArgs prog cols rt args = true)
+    (hvals : ValListWf prog vals args) :
+    ∃ rows, buildDynamicTableRows cols.length vals = some rows ∧
+      ∀ r ∈ rows, CellsWf prog r.cells cols := by
+  unfold checkTableBuildArgs at hargs
+  unfold buildDynamicTableRows
+  cases hemp : cols.isEmpty with
+  | true =>
+    have h0 : cols.length = 0 := List.length_eq_zero_iff.mpr (List.isEmpty_iff.mp hemp)
+    rw [h0]; simp only [hemp] at hargs
+    have haNil : args = [] := List.isEmpty_iff.mp hargs
+    subst haNil; cases hvals
+    exact ⟨[], rfl, fun _ hm => nomatch hm⟩
+  | false =>
+    have hne : cols.length ≠ 0 := by intro hz; simp [List.length_eq_zero_iff.mp hz] at hemp
+    have hbeqF : (cols.length == 0) = false := beq_false_of_ne hne
+    simp only [hbeqF, Bool.false_eq_true, ↓reduceIte]
+    have hgo : ∀ (k : Nat) (as1 : List LTy) (vs1 : List Val),
+        k ≥ as1.length + 1 →
+        ValListWf prog vs1 as1 →
+        checkTableBuildArgs.go prog cols rt k as1 = true →
+        ∃ rows, buildDynamicTableRows.go cols.length k vs1 = some rows ∧
+          ∀ r ∈ rows, CellsWf prog r.cells cols := by
+      intro k
+      induction k with
+      | zero => intro _ _ hge; omega
+      | succ k' ih =>
+        intro as1 vs1 hge hvs hck
+        cases as1 with
+        | nil =>
+          cases hvs
+          exact ⟨[], rfl, fun _ hm => nomatch hm⟩
+        | cons a' asRest =>
+          cases vs1 with
+          | nil => cases hvs
+          | cons v' vsRest =>
+            have hlen : (v' :: vsRest).length = (a' :: asRest).length := hvs.length_eq
+            cases hvs with | cons hv' htl =>
+            unfold checkTableBuildArgs.go at hck
+            split at hck
+            · contradiction
+            · rename_i hnlt
+              simp only [Nat.not_lt] at hnlt
+              have hvnlt : ¬((v' :: vsRest).length < cols.length) := by rw [hlen]; omega
+              simp only [Bool.and_eq_true] at hck
+              have hge' : k' ≥ ((a' :: asRest).drop cols.length).length + 1 := by
+                simp only [List.length_drop, List.length_cons] at hge ⊢; omega
+              rcases ih ((a' :: asRest).drop cols.length) ((v' :: vsRest).drop cols.length) hge'
+                (valListWf_drop cols.length (.cons hv' htl)) hck.2 with ⟨tlR, htlEq, htlWf⟩
+              refine ⟨{ cells := (v' :: vsRest).take cols.length, groupMeta := none } :: tlR, ?_, ?_⟩
+              · unfold buildDynamicTableRows.go
+                simp only [hvnlt, ↓reduceIte, htlEq, bind, Option.bind]
+              · intro r hr
+                rcases List.mem_cons.mp hr with rfl | hrest
+                · exact checkTableBuildRow_wf hck.1 (valListWf_take cols.length (.cons hv' htl))
+                · exact htlWf r hrest
+    have hbase : checkTableBuildArgs.go prog cols rt (vals.length + 1) args = true := by
+      rw [hvals.length_eq]; simpa [hemp] using hargs
+    exact hgo (vals.length + 1) args vals (by rw [hvals.length_eq]; omega) hvals hbase
+
+theorem mem_dedupPreserveIdents {x : Ident} :
+    ∀ {xs : List Ident}, x ∈ dedupPreserveIdents xs → x ∈ xs := by
+  intro xs hx
+  unfold dedupPreserveIdents at hx
+  have hfold : ∀ (acc rest : List Ident), (∀ a ∈ acc, a ∈ acc ∨ a ∈ rest) →
+      x ∈ rest.foldl (fun a y => if a.contains y then a else a ++ [y]) acc →
+      x ∈ acc ∨ x ∈ rest := by
+    intro acc rest
+    induction rest generalizing acc with
+    | nil => intro _ h; exact Or.inl h
+    | cons r rs ih =>
+      intro _ hxF
+      dsimp only [List.foldl] at hxF
+      have hsub : x ∈ (if acc.contains r then acc else acc ++ [r]) ∨ x ∈ rs :=
+        ih _ (fun _ h => Or.inl h) hxF
+      rcases hsub with hl | hr
+      · split at hl
+        · exact Or.inl hl
+        · rw [List.mem_append] at hl
+          rcases hl with h1 | h2
+          · exact Or.inl h1
+          · simp only [List.mem_singleton] at h2; subst h2; exact Or.inr (.head _)
+      · exact Or.inr (.tail _ hr)
+  rcases hfold [] xs (fun _ h => nomatch h) hx with hn | hm
+  · nomatch hn
+  · exact hm
+
+theorem parseChartExArgs_some {prog : Program} :
+    ∀ (hasTitle hasTrend hasBins : Bool) {ltys : List LTy} {vs : List Val} {ts : TagSet},
+      parseChartExOptArgs hasTitle hasTrend hasBins ltys = some ts →
+      ValListWf prog vs ltys →
+      ∃ t, parseChartExArgs hasTitle hasTrend hasBins vs = some t
+  | true, true, true, [.mk .text _, .mk .linearModel _, .mk .int _], _, _, _, hvs => by
+    rcases valListWf_three hvs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; exact ⟨_, rfl⟩
+  | true, true, false, [.mk .text _, .mk .linearModel _], _, _, _, hvs => by
+    rcases valListWf_two hvs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact ⟨_, rfl⟩
+  | true, false, true, [.mk .text _, .mk .int _], _, _, _, hvs => by
+    rcases valListWf_two hvs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact ⟨_, rfl⟩
+  | true, false, false, [.mk .text _], _, _, _, hvs => by
+    rcases valListWf_one hvs with ⟨_, rfl, h1⟩
+    cases h1; exact ⟨_, rfl⟩
+  | false, true, true, [.mk .linearModel _, .mk .int _], _, _, _, hvs => by
+    rcases valListWf_two hvs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact ⟨_, rfl⟩
+  | false, true, false, [.mk .linearModel _], _, _, _, hvs => by
+    rcases valListWf_one hvs with ⟨_, rfl, h1⟩
+    cases h1; exact ⟨_, rfl⟩
+  | false, false, true, [.mk .int _], _, _, _, hvs => by
+    rcases valListWf_one hvs with ⟨_, rfl, h1⟩
+    cases h1; exact ⟨_, rfl⟩
+  | false, false, false, [], _, _, _, hvs => by
+    cases hvs; exact ⟨_, rfl⟩
+
+theorem joinTextVals_some {prog : Program} (sep : String) :
+    ∀ {xs : List Val}, ValAllWf prog xs .text → ∃ s, joinTextVals sep xs = some s
+  | [], .nil _ => ⟨"", rfl⟩
+  | [_], .cons (.text s) (.nil _) => ⟨s, rfl⟩
+  | _ :: x2 :: xs, .cons (.text s) htl => by
+    rcases joinTextVals_some sep htl with ⟨sTl, hsTl⟩
+    exact ⟨s ++ sep ++ sTl, by simp [joinTextVals, hsTl]⟩
+
+theorem evalReportKpiItems_some {prog : Program} {el : LTy}
+    (hvalid : validReportKpiElem el = true) :
+    ∀ {xs : List Val}, ValAllWf prog xs el.ty → ∃ ks, evalReportKpiItems xs = some ks
+  | [], .nil _ => ⟨[], rfl⟩
+  | _ :: _, .cons hv htl => by
+    rcases evalReportKpiItems_some hvalid htl with ⟨ksTl, htlEq⟩
+    cases el with | mk elTy elTs =>
+    dsimp only [LTy.ty] at hv
+    cases elTy <;> simp only [validReportKpiElem] at hvalid <;> try contradiction
+    case tuple elems =>
+      cases hv with | tuple hels =>
+      dsimp only [validReportKpiElem, LTy.ty] at hvalid
+      rcases elems with _ | ⟨e1, _ | ⟨e2, _ | ⟨e3, _ | ⟨e4, rest⟩⟩⟩⟩
+      · simp at hvalid
+      · simp at hvalid
+      · rcases valListWf_two hels with ⟨_, _, rfl, _, _⟩
+        simp only [evalReportKpiItems, htlEq, Option.map_some]; exact ⟨_, rfl⟩
+      · rcases valListWf_three hels with ⟨_, _, _, rfl, _, _, _⟩
+        simp only [evalReportKpiItems, htlEq, Option.map_some]; exact ⟨_, rfl⟩
+      · simp at hvalid
+
+theorem evalReportTabsItems_some {prog : Program} {ts1 ts2 ts3 : TagSet} :
+    ∀ {xs : List Val},
+      ValAllWf prog xs (.tuple [.mk .text ts1, .mk (.report ts2) ts3]) →
+      ∃ acc, evalReportTabsItems xs = some acc
+  | [], .nil _ => ⟨_, rfl⟩
+  | _ :: _, .cons hv htl => by
+    rcases evalReportTabsItems_some htl with ⟨accTl, htlEq⟩
+    cases hv with | tuple hels =>
+    cases hels with | cons h1 hrest =>
+    cases hrest with | cons h2 hnil =>
+    cases hnil; cases h1; cases h2
+    simp only [evalReportTabsItems, htlEq]; exact ⟨_, rfl⟩
+
+theorem nonNull_wf {prog : Program} {sTy : ScalarTy} {rawVals : List Val}
+    (hval : validScalarTy prog sTy = true)
+    (hraw : ∀ v ∈ rawVals, ValWf prog v sTy.toTy) :
+    ∀ u ∈ rawVals.filterMap (fun v =>
+      match v with
+      | .optNone => none
+      | .optSome inner => some inner
+      | other => some other),
+      ValWf prog u (baseOfScalar sTy).toTy := by
+  intro u hu
+  rw [List.mem_filterMap] at hu
+  rcases hu with ⟨v, hvMem, hvMap⟩
+  have hvWf := hraw v hvMem
+  cases sTy with
+  | option inner =>
+    simp only [validScalarTy, Bool.and_eq_true, Bool.not_eq_true'] at hval
+    dsimp only [ScalarTy.toTy, baseOfScalar] at hvWf ⊢
+    cases hvWf with
+    | optNone => simp at hvMap
+    | optSome hinner => injection hvMap with heq; subst heq; exact hinner
+  | unit | bool | int | decimal | float | text | bytes | date | timestamp | duration | data _ =>
+    dsimp only [ScalarTy.toTy, baseOfScalar] at hvWf ⊢
+    cases hvWf <;> (injection hvMap with heq; subst heq; constructor <;> assumption)
+
+theorem sumSortedInts_sound {prog : Program} :
+    ∀ (xs : List Val), (∀ u ∈ xs, ValWf prog u .int) → PrimResultWf prog .int (sumSortedInts xs)
+  | [], _ => .ok (.int (by decide))
+  | x :: xs, hxs => by
+    have hx := hxs x (.head _)
+    cases hx with | int _ =>
+    have ih := sumSortedInts_sound xs (fun u hu => hxs u (.tail _ hu))
+    unfold sumSortedInts
+    cases hs : sumSortedInts xs with
+    | stopped b => exact .stopped b
+    | outOfFuel => exact .outOfFuel
+    | wrong => rw [hs] at ih; nomatch ih
+    | ok rv =>
+      rw [hs] at ih
+      cases ih with | ok hrv =>
+      cases hrv with | int _ =>
+      exact checkedInt_sound _
+
+theorem sumSortedDecimals_sound {prog : Program} :
+    ∀ (xs : List Val), (∀ u ∈ xs, ValWf prog u .decimal) → PrimResultWf prog .decimal (sumSortedDecimals xs)
+  | [], _ => .ok (.decimal (by decide))
+  | x :: xs, hxs => by
+    have hx := hxs x (.head _)
+    cases hx with | decimal _ =>
+    have ih := sumSortedDecimals_sound xs (fun u hu => hxs u (.tail _ hu))
+    unfold sumSortedDecimals
+    cases hs : sumSortedDecimals xs with
+    | stopped b => exact .stopped b
+    | outOfFuel => exact .outOfFuel
+    | wrong => rw [hs] at ih; nomatch ih
+    | ok rv =>
+      rw [hs] at ih
+      cases ih with | ok hrv =>
+      cases hrv with | decimal _ =>
+      exact checkedDecimal_sound _
+
+theorem ensureOptionScalar_eq_option_base {prog : Program} {sTy : ScalarTy}
+    (h : validScalarTy prog sTy = true) :
+    ensureOptionScalar sTy = .option (baseOfScalar sTy) ∧
+    validScalarTy prog (ensureOptionScalar sTy) = true := by
+  cases sTy with
+  | option inner =>
+    exact ⟨rfl, h⟩
+  | data name =>
+    exact ⟨rfl, h⟩
+  | _ =>
+    exact ⟨rfl, rfl⟩
+
+theorem wrapIntoOptionVal_sound {prog : Program} {sTy : ScalarTy} {v : Val}
+    (hs : validScalarTy prog sTy = true)
+    (hv : ValWf prog v sTy.toTy) :
+    ValWf prog (wrapIntoOptionVal sTy v) (ensureOptionScalar sTy).toTy := by
+  cases sTy with
+  | option inner => exact hv
+  | _ =>
+    have _ := hs
+    exact .optSome hv
+
+theorem optNone_ensureOption_sound {prog : Program} (sTy : ScalarTy) :
+    ValWf prog .optNone (ensureOptionScalar sTy).toTy := by
+  cases sTy <;> exact .optNone _
+
+theorem numericCoreOfScalar?_props {sTy nTy : ScalarTy}
+    (hn : numericCoreOfScalar? sTy = some nTy) :
+    baseOfScalar sTy = nTy ∧ (nTy = .int ∨ nTy = .decimal ∨ nTy = .float) := by
+  cases sTy <;> try contradiction
+  case int => injection hn with h; subst h; exact ⟨rfl, Or.inl rfl⟩
+  case decimal => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inl rfl)⟩
+  case float => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inr rfl)⟩
+  case option inner =>
+    cases inner <;> try contradiction
+    case int => injection hn with h; subst h; exact ⟨rfl, Or.inl rfl⟩
+    case decimal => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inl rfl)⟩
+    case float => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inr rfl)⟩
+
+theorem mem_of_head?_eq_some {α : Type} : ∀ {xs : List α} {x : α}, xs.head? = some x → x ∈ xs
+  | _ :: _, _, h => by injection h with h'; subst h'; exact .head _
+
+theorem mem_of_getLast?_eq_some {α : Type} : ∀ {xs : List α} {x : α}, xs.getLast? = some x → x ∈ xs
+  | [a], _, h => by injection h with h'; subst h'; exact .head _
+  | _ :: b :: bs, _, h => .tail _ (mem_of_getLast?_eq_some (xs := b :: bs) h)
+
+theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} {rawVals : List Val}
+    (hval : validScalarTy prog sTy = true)
+    (hraw : ∀ v ∈ rawVals, ValWf prog v sTy.toTy)
+    (hop :
+      (op = .count ∧ outTy = .int) ∨
+      ((op = .countIf ∨ op = .countDistinct) ∧ outTy = .int) ∨
+      (op = .sum ∧ numericCoreOfScalar? sTy = some outTy) ∨
+      ((op = .mean ∨ op = .median) ∧
+        match numericCoreOfScalar? sTy with
+        | some .int => outTy = .option .float
+        | some nTy => outTy = .option nTy
+        | none => False) ∨
+      ((op = .stddev ∨ op = .variance ∨ ∃ p, op = .percentile p) ∧ outTy = .option .float) ∨
+      ((op = .min ∨ op = .max) ∧ outTy = .option (baseOfScalar sTy)) ∨
+      ((op = .first ∨ op = .last) ∧ outTy = ensureOptionScalar sTy)) :
+    PrimResultWf prog outTy.toTy (evalAggClean op outTy rawVals) := by
+  have hnn := nonNull_wf hval hraw
+  have hsorted : ∀ u ∈ insertionSortBy valLt (rawVals.filterMap (fun v =>
+      match v with | .optNone => none | .optSome inner => some inner | other => some other)),
+      ValWf prog u (baseOfScalar sTy).toTy :=
+    fun u hu => hnn u (mem_insertionSortBy valLt u _ hu)
+  have hCore : ∀ {nTy : ScalarTy}, numericCoreOfScalar? sTy = some nTy → baseOfScalar sTy = nTy ∧
+      (nTy = .int ∨ nTy = .decimal ∨ nTy = .float) := fun hn => numericCoreOfScalar?_props hn
+  rcases hop with ⟨rfl, rfl⟩ | ⟨hcOp, rfl⟩ | ⟨rfl, hsum⟩ | ⟨hmed, hmmTy⟩ | ⟨hstat, rfl⟩ | ⟨hminMax, rfl⟩ | ⟨hfirstLast, rfl⟩
+  · exact checkedInt_sound _
+  · rcases hcOp with rfl | rfl <;> exact checkedInt_sound _
+  · rcases hCore hsum with ⟨hbase, hcases⟩
+    rw [hbase] at hsorted
+    unfold evalAggClean
+    rcases hcases with rfl | rfl | rfl
+    · exact sumSortedInts_sound _ hsorted
+    · exact sumSortedDecimals_sound _ hsorted
+    · exact .ok (.float _)
+  · cases hn : numericCoreOfScalar? sTy with
+    | none => rw [hn] at hmmTy; exact False.elim hmmTy
+    | some nTy =>
+      rw [hn] at hmmTy
+      rcases hCore hn with ⟨hbase, hcases⟩
+      rw [hbase] at hsorted
+      rcases hmed with rfl | rfl
+      · -- mean
+        unfold evalAggClean
+        simp only
+        generalize hsortEq : insertionSortBy valLt (rawVals.filterMap (fun v =>
+          match v with | .optNone => none | .optSome inner => some inner | other => some other)) = sorted at hsorted ⊢
+        split
+        · rcases hcases with rfl | rfl | rfl <;> (subst hmmTy; exact .ok (.optNone _))
+        · rcases hcases with rfl | rfl | rfl
+          · subst hmmTy; exact .ok (.optSome (.float _))
+          · subst hmmTy
+            have hds := sumSortedDecimals_sound sorted hsorted
+            cases hs : sumSortedDecimals sorted with
+            | stopped b => exact .stopped b
+            | outOfFuel => exact .outOfFuel
+            | wrong => rw [hs] at hds; nomatch hds
+            | ok tv =>
+              rw [hs] at hds; cases hds with | ok htv => cases htv with | decimal _ =>
+              simp only
+              cases havg : inDecimalRange _
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact .stopped _
+              · simp only [↓reduceIte]; exact .ok (.optSome (.decimal havg))
+          · subst hmmTy; exact .ok (.optSome (.float _))
+      · -- median
+        unfold evalAggClean
+        simp only
+        generalize hsortEq : insertionSortBy valLt (rawVals.filterMap (fun v =>
+          match v with | .optNone => none | .optSome inner => some inner | other => some other)) = sorted at hsorted ⊢
+        cases hemp : sorted.isEmpty
+        · have hne : sorted.length > 0 := by
+            cases sorted with
+            | nil => simp at hemp
+            | cons _ _ => simp
+          have hdivLt : sorted.length / 2 < sorted.length := Nat.div_lt_self hne (by decide)
+          have hgetEx : ∃ midV, sorted[sorted.length / 2]? = some midV :=
+            ⟨sorted[sorted.length / 2], List.getElem?_eq_getElem hdivLt⟩
+          rcases hgetEx with ⟨midV, hmidEq⟩
+          have hmMem : midV ∈ sorted := List.mem_of_getElem? hmidEq
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          rcases hcases with rfl | rfl | rfl
+          · subst hmmTy; exact .ok (.optSome (.float _))
+          · subst hmmTy
+            cases hmod : (sorted.length % 2 == 1)
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              have hge2 : sorted.length ≥ 2 := by
+                have hne1 : sorted.length % 2 ≠ 1 := by simpa using hmod
+                omega
+              have hloLt : sorted.length / 2 - 1 < sorted.length := by omega
+              have hloEq : ∃ loV, sorted[sorted.length / 2 - 1]? = some loV :=
+                ⟨sorted[sorted.length / 2 - 1], List.getElem?_eq_getElem hloLt⟩
+              rcases hloEq with ⟨loV, hloEq⟩
+              have hloMem : loV ∈ sorted := List.mem_of_getElem? hloEq
+              have hloWf := hsorted loV hloMem
+              have hmidWf := hsorted midV hmMem
+              cases hloWf with | decimal _ =>
+              cases hmidWf with | decimal _ =>
+              rw [hloEq, hmidEq]
+              simp only
+              cases havg : inDecimalRange _
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact .stopped _
+              · simp only [↓reduceIte]; exact .ok (.optSome (.decimal havg))
+            · simp only [↓reduceIte, hmidEq]
+              cases hsorted midV hmMem with | decimal hr =>
+              exact .ok (.optSome (.decimal hr))
+          · subst hmmTy; exact .ok (.optSome (.float _))
+        · simp only [↓reduceIte]
+          rcases hcases with rfl | rfl | rfl <;> (subst hmmTy; exact .ok (.optNone _))
+  · rcases hstat with rfl | rfl | ⟨p, rfl⟩
+    · unfold evalAggClean; simp only; split
+      · exact .ok (.optNone _)
+      · exact .ok (.optSome (.float _))
+    · unfold evalAggClean; simp only; split
+      · exact .ok (.optNone _)
+      · exact .ok (.optSome (.float _))
+    · unfold evalAggClean; simp only; split
+      · exact .ok (.optNone _)
+      · exact .ok (.optSome (.float _))
+  · rcases hminMax with rfl | rfl
+    · unfold evalAggClean; simp only
+      cases hh : (insertionSortBy valLt _).head? with
+      | none => exact .ok (.optNone _)
+      | some v => exact .ok (.optSome (hsorted v (mem_of_head?_eq_some hh)))
+    · unfold evalAggClean; simp only
+      cases hl : (insertionSortBy valLt _).getLast? with
+      | none => exact .ok (.optNone _)
+      | some v => exact .ok (.optSome (hsorted v (mem_of_getLast?_eq_some hl)))
+  · have heqOpt := (ensureOptionScalar_eq_option_base hval).1
+    rcases hfirstLast with rfl | rfl
+    · unfold evalAggClean; simp only
+      rw [heqOpt]
+      cases hh : (rawVals.filterMap _).head? with
+      | none => exact .ok (.optNone _)
+      | some v => exact .ok (.optSome (hnn v (mem_of_head?_eq_some hh)))
+    · unfold evalAggClean; simp only
+      rw [heqOpt]
+      cases hl : (rawVals.filterMap _).getLast? with
+      | none => exact .ok (.optNone _)
+      | some v => exact .ok (.optSome (hnn v (mem_of_getLast?_eq_some hl)))
+
+private theorem tryParseDateText_wf (prog : Program) (s : String) :
+    ValWf prog (tryParseDateText s) (.option .date) := by
+  unfold tryParseDateText
+  dsimp only
+  split
+  · exact .optNone _
+  · split
+    · split
+      · split
+        · exact .optSome (.date _)
+        · exact .optNone _
+      · exact .optNone _
+    · exact .optNone _
+
+private theorem decimalCheck_wf (prog : Program) (scaled : Int) :
+    ValWf prog (if inDecimalRange scaled then .optSome (.decimal scaled) else .optNone) (.option .decimal) := by
+  split
+  · exact .optSome (.decimal ‹_›)
+  · exact .optNone _
+
+private theorem tryParseDecimalText_wf (prog : Program) (s : String) :
+    ValWf prog (tryParseDecimalText s) (.option .decimal) := by
+  unfold tryParseDecimalText
+  dsimp only
+  cases ((if (trimAsciiString s).startsWith "-" then
+      (true, String.ofList (List.drop 1 (trimAsciiString s).toList))
+    else if (trimAsciiString s).startsWith "+" then
+      (false, String.ofList (List.drop 1 (trimAsciiString s).toList))
+    else (false, trimAsciiString s))).2.splitOn "." with
+  | nil => exact .optNone _
+  | cons wholeStr rest =>
+    cases rest with
+    | nil =>
+      dsimp only
+      cases parseAsciiNatDigits wholeStr.toList
+      · exact .optNone _
+      · exact decimalCheck_wf prog _
+    | cons fracStr rest2 =>
+      cases rest2 with
+      | nil =>
+        dsimp only
+        split
+        · exact .optNone _
+        · cases (if wholeStr.isEmpty then some 0 else parseAsciiNatDigits wholeStr.toList) <;>
+            cases parseAsciiNatDigits fracStr.toList
+          · exact .optNone _
+          · exact .optNone _
+          · exact .optNone _
+          · exact decimalCheck_wf prog _
+      | cons _ _ => exact .optNone _
+
+private theorem checkedInt_optSome_wf (prog : Program) (n : Int) :
+    PrimResultWf prog (.option .int)
+      (match checkedInt n with | .ok v => .ok (.optSome v) | other => other) := by
+  have hc := checkedInt_sound (prog := prog) n
+  cases h : checkedInt n with
+  | ok v => rw [h] at hc; cases hc with | ok hv => exact .ok (.optSome hv)
+  | stopped b => exact .stopped b
+  | outOfFuel => exact .outOfFuel
+  | wrong => rw [h] at hc; nomatch hc
+
+private theorem checkedDecimal_optSome_wf (prog : Program) (d : Int) :
+    PrimResultWf prog (.option .decimal)
+      (match checkedDecimal d with | .ok v => .ok (.optSome v) | other => other) := by
+  have hc := checkedDecimal_sound (prog := prog) d
+  cases h : checkedDecimal d with
+  | ok v => rw [h] at hc; cases hc with | ok hv => exact .ok (.optSome hv)
+  | stopped b => exact .stopped b
+  | outOfFuel => exact .outOfFuel
+  | wrong => rw [h] at hc; nomatch hc
+
+private theorem floatToIntChecked_wf (prog : Program) (x : Float64) (kind : Nat) (opName : String) :
+    PrimResultWf prog .int (floatToIntChecked x kind opName) := by
+  unfold floatToIntChecked
+  dsimp only
+  split
+  · exact .stopped _
+  · generalize (if kind == 0 then (f64ToFloat x).ceil
+      else if kind == 1 then (f64ToFloat x).floor
+      else if f64ToFloat x ≥ 0.0 then (f64ToFloat x).floor else (f64ToFloat x).ceil) = v
+    split
+    · exact .stopped _
+    · exact checkedInt_sound _
+
+private theorem roundToFloatVal_wf (prog : Program) (x step : Float64) (even : Bool) :
+    PrimResultWf prog .float (roundToFloatVal x step even) := by
+  unfold roundToFloatVal
+  dsimp only
+  split
+  · exact .stopped _
+  · split
+    · exact .stopped _
+    · generalize ((if even then roundHalfEvenScalar (f64ToFloat x / f64ToFloat step)
+        else (f64ToFloat x / f64ToFloat step).round) * f64ToFloat step) = q
+      split
+      · exact .stopped _
+      · exact .ok (.float _)
+
+private theorem evalExtPrimOpArith1_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpArith1 pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpArith1 op argVals) := by
+  unfold checkExtPrimOpArith1 at hchk
+  split at hchk <;> try contradiction
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    simp only [evalExtPrimOpArith1]; split; exact .stopped _; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedDecimal_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    dsimp only [evalExtPrimOpArith1, roundDecimalVal]; split; exact checkedDecimal_sound _; split <;> exact checkedDecimal_sound _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    dsimp only [evalExtPrimOpArith1, roundDecimalVal]; split; exact checkedDecimal_sound _; split <;> exact checkedDecimal_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    exact floatToIntChecked_wf _ _ _ _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    exact floatToIntChecked_wf _ _ _ _
+
+private theorem evalExtPrimOpArith2_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpArith2 pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpArith2 op argVals) := by
+  unfold checkExtPrimOpArith2 at hchk
+  split at hchk <;> try contradiction
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    exact floatToIntChecked_wf _ _ _ _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1 with | int _ => cases h2 with | int _ => cases h3 with | int _ =>
+    dsimp only [evalExtPrimOpArith2]
+    split; exact .stopped _
+    split; exact .ok (.int ‹_›)
+    split <;> exact .ok (.int ‹_›)
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtPrimOpArith2]; split; exact .stopped _; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1 with | decimal _ => cases h2 with | decimal _ => cases h3 with | decimal _ =>
+    dsimp only [evalExtPrimOpArith2]
+    split; exact .stopped _
+    split; exact .ok (.decimal ‹_›)
+    split <;> exact .ok (.decimal ‹_›)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact roundToFloatVal_wf _ _ _ _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact roundToFloatVal_wf _ _ _ _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2 with
+    | optNone => exact .ok (.optNone _)
+    | optSome hin =>
+      cases hin; dsimp only [evalExtPrimOpArith2]; exact checkedInt_optSome_wf prog _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2 with
+    | optNone => exact .ok (.optNone _)
+    | optSome hin =>
+      cases hin; dsimp only [evalExtPrimOpArith2]; exact checkedDecimal_optSome_wf prog _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2 with | optNone => exact .ok (.optNone _) | optSome hin => cases hin; exact .ok (.optSome (.float _))
+
+private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpText1 prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpText1 op argVals) := by
+  unfold checkExtPrimOpText1 at hchk
+  split at hchk <;> try contradiction
+  · split at hchk
+    · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.text _)
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.text _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.text _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.text _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .ok (.text _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.bool _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.bool _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    exact .ok (tryParseDateText_wf prog _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    dsimp only [evalExtPrimOpText1, tryParseIntText]
+    split
+    · split; exact .ok (.optSome (.int ‹_›)); exact .ok (.optNone _)
+    · exact .ok (.optNone _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    exact .ok (tryParseDecimalText_wf prog _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _
+
+private theorem evalExtPrimOpTimeColl_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpTimeColl prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpTimeColl op argVals) := by
+  unfold checkExtPrimOpTimeColl at hchk
+  split at hchk <;> try contradiction
+  · -- dateTruncUnit (.date)
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    dsimp only [evalExtPrimOpTimeColl]; cases dateTruncDays _ _; exact .stopped _; exact .ok (.date _)
+  · -- dateTruncUnit (.timestamp)
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    dsimp only [evalExtPrimOpTimeColl]; cases dateTruncTsUnit _ _; exact .stopped _; exact .ok (.timestamp _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    dsimp only [evalExtPrimOpTimeColl]; split; exact .stopped _; exact .ok (.timestamp _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    dsimp only [evalExtPrimOpTimeColl]; split; exact .ok (.date _); exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact checkedInt_sound _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    dsimp only [evalExtPrimOpTimeColl]; split; exact .ok (.duration _); exact .stopped _
+  · -- inList
+    split at hchk <;> try contradiction
+    all_goals
+      dsimp only at hchk
+      split at hchk <;> try contradiction
+      injection hchk with h; subst h
+      rcases valListWf_two hargs with ⟨_, _, rfl, _, h2⟩; cases h2; exact .ok (.bool _)
+  · -- isVariant
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .ok (.bool _)
+  · -- listFirst
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | @list xs _ hxs =>
+    dsimp only [evalExtPrimOpTimeColl]
+    cases hx : xs with
+    | nil => exact .ok (.optNone _)
+    | cons y ys => rw [hx] at hxs; cases hxs with | cons hy _ => exact .ok (.optSome hy)
+  · -- listFirstBang
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | @list xs _ hxs =>
+    dsimp only [evalExtPrimOpTimeColl]
+    cases hxs with | nil => exact .stopped _ | cons hy _ => exact .ok (by simpa [LTy.addTags_ty] using hy)
+  · -- tableEmpty
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.bool _)
+  · -- tableFirstBang
+    rename_i rowType tt _
+    cases hd : prog.findData? rowType with
+    | none => simp [hd] at hchk
+    | some dDecl =>
+      rw [hd] at hchk; dsimp only at hchk
+      cases hct : dDecl.ctors with
+      | nil => simp [hct] at hchk
+      | cons cDecl rest =>
+        cases rest
+        · simp only [hct, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hchk
+          split at hchk <;> try contradiction
+          rename_i hcond
+          injection hchk with h; subst h
+          rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+          cases hv1 with | @table tv _ hcols _ hrows =>
+          dsimp only [evalExtPrimOpTimeColl]
+          cases hr : tv.rows with
+          | nil => exact .stopped _
+          | cons r0 _ =>
+            have hcWf : CellsWf prog r0.cells tt.cols :=
+              hcols ▸ hrows.to_forall r0 (by simp [hr])
+            have hlWf : ValListWf prog r0.cells cDecl.fields := by
+              have hz : ∀ (fs : List LTy) (cs : List ColSpec) (vs : List Val),
+                  fs.length = cs.length →
+                  (∀ p ∈ List.zip fs cs, decide (p.1.ty = p.2.ty.toTy) = true) →
+                  CellsWf prog vs cs → ValListWf prog vs fs := by
+                intro fs
+                induction fs with
+                | nil => intro cs vs hl _ hcw; cases cs <;> simp at hl; cases hcw; exact .nil
+                | cons f fs' ih =>
+                  intro cs vs hl hall hcw
+                  cases cs <;> simp at hl
+                  cases hcw with | cons hcv hct' =>
+                  have hf0 := of_decide_eq_true (hall _ (.head _))
+                  exact .cons (hf0.symm ▸ hcv) (ih _ _ hl (fun p hp => hall p (.tail _ hp)) hct')
+              have hzipAll : ∀ p ∈ List.zip cDecl.fields tt.cols, decide (p.1.ty = p.2.ty.toTy) = true := by
+                intro p hp; exact decide_eq_true (hcond.2 p hp).1
+              exact hz cDecl.fields tt.cols r0.cells hcond.1.2 hzipAll hcWf
+            exact .ok (.ctor hd (by simp [hct, hcond.1.1]) hlWf)
+        · simp [hct] at hchk
+  · -- tableRowsToList
+    rename_i rowType tt _
+    cases hd : prog.findData? rowType with
+    | none => simp [hd] at hchk
+    | some dDecl =>
+      rw [hd] at hchk; dsimp only at hchk
+      cases hct : dDecl.ctors with
+      | nil => simp [hct] at hchk
+      | cons cDecl rest =>
+        cases rest
+        · simp only [hct, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hchk
+          split at hchk <;> try contradiction
+          rename_i hcond
+          injection hchk with h; subst h
+          rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+          cases hv1 with | @table tv _ hcols _ hrows =>
+          dsimp only [evalExtPrimOpTimeColl]
+          apply PrimResultWf.ok; apply ValWf.list; apply ValAllWf.of_forall
+          intro v hvMem; rw [List.mem_map] at hvMem; rcases hvMem with ⟨r0, hr0, rfl⟩
+          have hcWf : CellsWf prog r0.cells tt.cols := hcols ▸ hrows.to_forall r0 hr0
+          have hz : ∀ (fs : List LTy) (cs : List ColSpec) (vs : List Val),
+              fs.length = cs.length →
+              (∀ p ∈ List.zip fs cs, decide (p.1.ty = p.2.ty.toTy) = true) →
+              CellsWf prog vs cs → ValListWf prog vs fs := by
+            intro fs
+            induction fs with
+            | nil => intro cs vs hl _ hcw; cases cs <;> simp at hl; cases hcw; exact .nil
+            | cons f fs' ih =>
+              intro cs vs hl hall hcw
+              cases cs <;> simp at hl
+              cases hcw with | cons hcv hct' =>
+              have hf0 := of_decide_eq_true (hall _ (.head _))
+              exact .cons (hf0.symm ▸ hcv) (ih _ _ hl (fun p hp => hall p (.tail _ hp)) hct')
+          have hlWf := hz cDecl.fields tt.cols r0.cells hcond.1.2
+            (fun p hp => (hcond.2 p hp).1) hcWf
+          exact .ctor hd (by simp [hct, hcond.1.1]) hlWf
+        · simp [hct] at hchk
+
+private theorem evalExtPrimOpStats_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpStats prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpStats op argVals) := by
+  unfold checkExtPrimOpStats at hchk
+  split at hchk <;> try contradiction
+  · -- tableColSum
+    rename_i col tt _
+    cases hf : tt.findCol? col with
+    | none => simp [hf] at hchk
+    | some cSpec =>
+      rw [hf] at hchk; dsimp only at hchk
+      cases hn : numericCoreOfScalar? cSpec.ty with
+      | none => simp [hn] at hchk
+      | some nTy =>
+        rw [hn] at hchk; injection hchk with h; subst h
+        rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+        cases hv1 with | @table tv _ hcols hschema hrows =>
+        rcases projectColCells_sound hcols hrows hf with ⟨vals, hpEq, hvWf⟩
+        rcases tableSchemaWf_cols_props (by simpa using hschema) with ⟨_, hprops⟩
+        have hcIn : cSpec ∈ tt.cols := List.mem_of_find?_eq_some hf
+        simp only [evalExtPrimOpStats, hpEq, hn]
+        exact evalAggClean_sound (hprops cSpec hcIn).1 hvWf (Or.inr (Or.inr (Or.inl ⟨rfl, hn⟩)))
+  · -- tableColMean
+    rename_i col tt _
+    cases hf : tt.findCol? col with
+    | none => simp [hf] at hchk
+    | some cSpec =>
+      rw [hf] at hchk; dsimp only at hchk
+      cases hn : numericCoreOfScalar? cSpec.ty with
+      | none => simp [hn] at hchk
+      | some nTy =>
+        rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+        cases hv1 with | @table tv _ hcols hschema hrows =>
+        rcases projectColCells_sound hcols hrows hf with ⟨vals, hpEq, hvWf⟩
+        rcases tableSchemaWf_cols_props (by simpa using hschema) with ⟨_, hprops⟩
+        have hcIn : cSpec ∈ tt.cols := List.mem_of_find?_eq_some hf
+        cases nTy with
+        | int =>
+          rw [hn] at hchk; injection hchk with h; subst h; simp only [evalExtPrimOpStats, hpEq, hn]
+          exact evalAggClean_sound (outTy := .option .float) (hprops cSpec hcIn).1 hvWf (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, by simp [hn]⟩))))
+        | decimal =>
+          rw [hn] at hchk; injection hchk with h; subst h; simp only [evalExtPrimOpStats, hpEq, hn]
+          exact evalAggClean_sound (outTy := .option .decimal) (hprops cSpec hcIn).1 hvWf (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, by simp [hn]⟩))))
+        | float =>
+          rw [hn] at hchk; injection hchk with h; subst h; simp only [evalExtPrimOpStats, hpEq, hn]
+          exact evalAggClean_sound (outTy := .option .float) (hprops cSpec hcIn).1 hvWf (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, by simp [hn]⟩))))
+        | unit | bool | text | bytes | date | timestamp | duration | data _ =>
+          exfalso; cases hc : cSpec.ty <;> simp [hc, numericCoreOfScalar?] at hn
+          case option inner => cases inner <;> simp at hn
+        | option _ =>
+          exfalso; cases hc : cSpec.ty <;> simp [hc, numericCoreOfScalar?] at hn
+          case option inner => cases inner <;> simp at hn
+  · -- tableColStddev
+    rename_i col tt _
+    cases hf : tt.findCol? col with
+    | none => simp [hf] at hchk
+    | some cSpec =>
+      rw [hf] at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      rename_i hnSome
+      rw [Option.isSome_iff_exists] at hnSome
+      rcases hnSome with ⟨nTy, hn⟩
+      injection hchk with h; subst h
+      rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+      cases hv1 with | @table tv _ hcols hschema hrows =>
+      rcases projectColCells_sound hcols hrows hf with ⟨vals, hpEq, hvWf⟩
+      rcases tableSchemaWf_cols_props (by simpa using hschema) with ⟨_, hprops⟩
+      have hcIn : cSpec ∈ tt.cols := List.mem_of_find?_eq_some hf
+      simp only [evalExtPrimOpStats, hpEq, hn]
+      exact evalAggClean_sound (hprops cSpec hcIn).1 hvWf (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, rfl⟩)))))
+  · -- tableBuildDynamic
+    rename_i schema _
+    split at hchk <;> try contradiction
+    rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none] at hcond
+    rcases hcond with ⟨⟨⟨⟨⟨hvalS, hsumF⟩, hgrpN⟩, hdkN⟩, hrawAll⟩, hbuild⟩
+    injection hchk with h; subst h
+    rcases buildDynamicTableRows_sound hbuild hargs with ⟨rows, hbEq, hbWf⟩
+    simp only [evalExtPrimOpStats, hbEq]
+    rcases tableSchemaWf_cols_props (validTableTy_imp_schemaWf hvalS) with ⟨huniq, hcProps⟩
+    refine .ok (.table rfl ?_ ?_)
+    · simp only [TableSchemaWf, huniq, hgrpN, Bool.true_and, Bool.and_true]
+      rw [List.all_eq_true]
+      intro c hc
+      have hcP := hcProps c hc
+      have hraw := (List.all_eq_true.mp hrawAll) c hc
+      simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hraw
+      simp [hcP.1, hraw.1, hraw.2]
+    · simp only [hsumF, hdkN, Option.isSome_none]; exact RowsWf.of_forall_raw hbWf
+  · -- tableCoerce
+    rename_i target tt _
+    split at hchk <;> try contradiction
+    rename_i hcond
+    simp only [Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨⟨⟨⟨⟨hvalTgt, hcolsMap⟩, _⟩, _⟩, hsumF⟩, _⟩, hdkNone⟩, _⟩
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+    cases hv1 with | @table tv _ hcols _ hrows =>
+    have hmap : ∀ dc ∈ target.cols, ∃ sc, tv.cols.find? (fun c => c.name == dc.name) = some sc ∧
+        canCoerceScalarTy sc.ty dc.ty = true := by
+      intro dc hdc
+      have hdcCond := hcolsMap dc hdc
+      cases hf : tt.findCol? dc.name with
+      | none => simp [hf] at hdcCond
+      | some sc =>
+        rw [hf] at hdcCond; simp only [Bool.and_eq_true] at hdcCond
+        unfold TableTy.findCol? at hf
+        exact ⟨sc, hcols.symm ▸ hf, hdcCond.1⟩
+    rcases coerceTableRows_sound hmap (hcols ▸ hrows.to_forall) with ⟨outRows, hcoEq, hcoWf⟩
+    simp only [evalExtPrimOpStats, hcoEq]
+    have hsch := validTableTy_imp_schemaWf hvalTgt
+    refine .ok (.table rfl hsch ?_)
+    rw [hsumF, hdkNone]; simp only [Option.isSome_none]; exact RowsWf.of_forall_raw hcoWf
+  · -- recordField (LinearModel)
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩; cases hv1
+    dsimp only [evalExtPrimOpStats]
+    split; exact .ok (.float _)
+    split; exact .ok (.float _)
+    split; exact .ok (.float _)
+    exfalso; simp only [beq_iff_eq] at *; omega
+  · -- recordField (StatTest)
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩; cases hv1
+    dsimp only [evalExtPrimOpStats]
+    split; exact .ok (.float _)
+    split; exact .ok (.float _)
+    exfalso; simp only [beq_iff_eq] at *; omega
+  · -- recordField (Data)
+    rename_i typeName _ idx dName _
+    split at hchk <;> try contradiction
+    rename_i hdnEq
+    have htypeEq : typeName = dName := of_decide_eq_true hdnEq
+    subst htypeEq
+    cases hd : prog.findData? typeName with
+    | none => simp [hd] at hchk
+    | some dDecl =>
+      rw [hd] at hchk; dsimp only at hchk
+      cases hct : dDecl.ctors with
+      | nil => simp [hct] at hchk
+      | cons cDecl rest =>
+        cases rest
+        · cases hf : cDecl.fields[idx]? with
+          | none => simp [hct, hf] at hchk
+          | some fLTy =>
+            simp only [hct, hf] at hchk; injection hchk with h; subst h
+            rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+            cases hv1 with | @ctor _ _ fields dD cD hfd hfc hfl =>
+            rw [hd] at hfd; injection hfd with hfd'; subst hfd'
+            rw [hct] at hfc
+            have hcd : cD = cDecl := List.mem_singleton.mp (List.mem_of_find?_eq_some hfc)
+            subst hcd
+            rcases hfl.getElem?_wf hf with ⟨fv, hfvGet, hfvWf⟩
+            rw [LTy.addTags_ty]
+            simp only [evalExtPrimOpStats, beq_self_eq_true, ↓reduceIte, hfvGet]
+            exact .ok hfvWf
+        · simp [hct] at hchk
+  · -- statsWelchTTest
+    rename_i col ttA _ ttB _
+    cases hfa : ttA.findCol? col <;> cases hfb : ttB.findCol? col <;> simp [hfa, hfb] at hchk
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1 with | table ha _ _ => cases h2 with | table hb _ _ =>
+    unfold TableTy.findCol? at hfa hfb
+    rcases lookupColIdx?_of_find? (ha.symm ▸ hfa) with ⟨ia, hia, _⟩
+    rcases lookupColIdx?_of_find? (hb.symm ▸ hfb) with ⟨ib, hib, _⟩
+    simp only [evalExtPrimOpStats, hia, hib]; exact .stopped _
+  · -- statsCorrSpearman
+    rename_i colX colY tt _
+    cases hx : tt.findCol? colX <;> cases hy : tt.findCol? colY <;> simp [hx, hy] at hchk
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | table hc _ _ =>
+    unfold TableTy.findCol? at hx hy
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hx) with ⟨ix, hix, _⟩
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hy) with ⟨iy, hiy, _⟩
+    simp only [evalExtPrimOpStats, hix, hiy]; exact .stopped _
+  · -- linearModelPredict
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1
+    cases h2 <;> simp [isNumericTy] at *; all_goals (dsimp only [evalExtPrimOpStats, valToFloat]; exact .ok (.float _))
+  · -- statsChiSquareIndependence
+    rename_i colX colY tt _
+    cases hx : tt.findCol? colX <;> cases hy : tt.findCol? colY <;> simp [hx, hy] at hchk
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | table hc _ _ =>
+    unfold TableTy.findCol? at hx hy
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hx) with ⟨ix, hix, _⟩
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hy) with ⟨iy, hiy, _⟩
+    simp only [evalExtPrimOpStats, hix, hiy]; exact .stopped _
+  · -- statsChiSquareGof
+    rename_i obs expCol tt _
+    cases hx : tt.findCol? obs <;> cases hy : tt.findCol? expCol <;> simp [hx, hy] at hchk
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | table hc _ _ =>
+    unfold TableTy.findCol? at hx hy
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hx) with ⟨ix, hix, _⟩
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hy) with ⟨iy, hiy, _⟩
+    simp only [evalExtPrimOpStats, hix, hiy]; exact .stopped _
+  · -- statsOutliers
+    rename_i col _ _ _ tt _ thTy _
+    cases hx : tt.findCol? col <;> simp [hx] at hchk
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1 with | table hc _ _ =>
+    unfold TableTy.findCol? at hx
+    rcases lookupColIdx?_of_find? (hc.symm ▸ hx) with ⟨ix, hix, _⟩
+    cases h2 <;> simp [isNumericTy] at *; all_goals (simp [evalExtPrimOpStats, valToFloat, hix]; exact .stopped _)
+
+private theorem evalExtPrimOpReportMisc_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpReportMisc prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpReportMisc op argVals) := by
+  unfold checkExtPrimOpReportMisc at hchk
+  split at hchk <;> try contradiction
+  · -- tableProfileEx
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+    cases hv1 with | @table tv _ hcols _ hrows =>
+    have hall : ∀ r ∈ tv.rows, CellsWf prog r.cells tv.cols := hcols ▸ hrows.to_forall
+    rcases buildProfileCols_some hall with ⟨sums, hsEq⟩
+    simp only [evalExtPrimOpReportMisc, hsEq]; exact .ok (.profile _ _)
+  · -- chartMakeEx
+    rename_i xCol yCol cCol vCol hasTitle hasTrend hasBins tt _ restL
+    dsimp only at hchk
+    split at hchk <;> try contradiction
+    rename_i hcolsAll
+    cases hp : parseChartExOptArgs hasTitle hasTrend hasBins restL with
+    | none => simp [hp] at hchk
+    | some _ =>
+      rw [hp] at hchk; dsimp only at hchk; injection hchk with h; subst h
+      cases hargs with | cons hv1 hrest =>
+      cases hv1 with | @table tv _ hcols _ hrows =>
+      rcases parseChartExArgs_some hasTitle hasTrend hasBins hp hrest with ⟨title, htEq⟩
+      have hmemAll : ∀ cn ∈ dedupPreserveIdents ([xCol, yCol, cCol, vCol].filterMap id),
+          ∃ c, TableTy.findCol? tt cn = some c := by
+        intro cn hcn
+        have hreq := (List.all_eq_true.mp hcolsAll) cn (mem_dedupPreserveIdents hcn)
+        exact Option.isSome_iff_exists.mp hreq
+      rcases gatherChartSeries_some hcols hrows _ hmemAll with ⟨series, hsEq⟩
+      simp only [evalExtPrimOpReportMisc, htEq, hsEq]; exact .ok (.chart _ _)
+  · -- tableEq
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.bool _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · -- formatCsv
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · -- jsonEncode
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, _⟩; exact .stopped _
+  · -- listJoin
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1 with | list hxs => cases h2 with | text sep =>
+    rcases joinTextVals_some sep hxs with ⟨s, hsEq⟩
+    simp only [evalExtPrimOpReportMisc, hsEq]; exact .ok (.text s)
+  · -- promiseAll
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.bool _)
+  · -- reportAddHeading
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.report _ _)
+  · -- reportAddMarkdown
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.report _ _)
+  · -- reportAddCallout
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.report _ _)
+  · -- reportAddProfile
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.report _ _)
+  · -- reportAddKpiRow
+    split at hchk <;> try contradiction
+    rename_i hvk
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2 with | list hxs =>
+    rcases evalReportKpiItems_some hvk hxs with ⟨ks, hksEq⟩
+    simp only [evalExtPrimOpReportMisc, hksEq]; exact .ok (.report _ _)
+  · -- reportAddTabs
+    rename_i el _
+    split at hchk <;> try contradiction
+    rename_i _ _ _ _ _ _ heqTabs
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2 with | @list xs _ hxs =>
+    rcases evalReportTabsItems_some (heqTabs ▸ hxs) with ⟨acc, haEq⟩
+    simp only [evalExtPrimOpReportMisc, haEq]; exact .ok (.report _ _)
+
+theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOp prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOp op argVals) := by
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact evalExtPrimOpArith1_sound hchk hargs
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact evalExtPrimOpArith2_sound hchk hargs
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact evalExtPrimOpText1_sound hchk hargs
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact evalExtPrimOpTimeColl_sound hchk hargs
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    dsimp only [checkExtPrimOp] at hchk
+    dsimp only [evalExtPrimOp]
+    exact evalExtPrimOpStats_sound hchk hargs
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact evalExtPrimOpReportMisc_sound hchk hargs
 
 theorem evalPrimOp_sound {prog : Program} {pc : TagSet} {op : PrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
@@ -1344,7 +2907,83 @@ theorem evalPrimOp_sound {prog : Program} {pc : TagSet} {op : PrimOp}
     rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩; cases hv1; cases hv2; exact .ok (.report _ _)
   · injection hchk with hret; subst hret
     rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩; cases hv1; cases hv2; exact .ok (.report _ _)
-  -- 58. catch-all error
+  -- 58. upcastLTy
+  · rename_i target _
+    split at hchk <;> try contradiction
+    rename_i hc
+    cases target with | mk tTy tTs =>
+    simp only [Bool.and_eq_true, validLTy] at hc
+    injection hchk with hret; subst hret
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+    simp only [LTy.addTags, LTy.ty]
+    exact .ok (retagValToTy_wf hc.1.1.2.1 hc.1.2 hv1)
+  -- 59. assertCond
+  · injection hchk with hret; subst hret
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+    cases hv1 with | bool b =>
+    dsimp only [evalPrimOp]; cases b; exact .stopped _; exact .ok .unit
+  -- 60. promiseUnique
+  · rename_i cols tt _
+    split at hchk <;> try contradiction
+    rename_i hcond
+    injection hchk with hret; subst hret
+    rcases valListWf_one hargs with ⟨_, rfl, hv1⟩
+    cases hv1 with | @table tv _ hcols _ hrows =>
+    dsimp only [evalPrimOp]
+    have hcolsAll : ∀ cn ∈ cols, ∃ c, tv.cols.find? (fun c => c.name == cn) = some c := by
+      intro cn hcn
+      simp only [Bool.and_eq_true, List.all_eq_true] at hcond
+      have hall := hcond.2 cn hcn
+      cases hf : tt.findCol? cn <;> simp [hf] at hall
+      unfold TableTy.findCol? at hf
+      exact ⟨_, hcols.symm ▸ hf⟩
+    have hdup : ∃ b, hasDupKeyTuples tv.cols cols [] tv.rows = some b := by
+      have aux : ∀ (seen : List (List Val)) (rs : List TableRow),
+          (∀ r ∈ rs, CellsWf prog r.cells tv.cols) →
+          ∃ b, hasDupKeyTuples tv.cols cols seen rs = some b := by
+        intro seen rs hrs
+        induction rs generalizing seen with
+        | nil => exact ⟨false, rfl⟩
+        | cons r0 rest ih =>
+          have hex : ∃ kv, extractKeyVals tv.cols cols r0 = some kv := by
+            have auxK : ∀ (ks : List Ident), (∀ cn ∈ ks, ∃ c, tv.cols.find? (fun c => c.name == cn) = some c) →
+                ∃ kv, extractKeyVals tv.cols ks r0 = some kv := by
+              intro ks hks
+              induction ks with
+              | nil => exact ⟨[], rfl⟩
+              | cons k ks' ihk =>
+                rcases hks k (.head _) with ⟨c, hc⟩
+                rcases lookupColIdx?_of_find? hc with ⟨idx, hlook, hget⟩
+                rcases (hrs r0 (.head _)).getElem?_wf hget with ⟨cell, hcGet, _⟩
+                rcases ihk (fun k' hk' => hks k' (.tail _ hk')) with ⟨tl, htl⟩
+                refine ⟨cell :: tl, ?_⟩
+                unfold extractKeyVals at htl ⊢
+                unfold extractKeyVals.go
+                simp only [hlook, hcGet, htl, bind, Option.bind]
+            exact auxK _ hcolsAll
+          rcases hex with ⟨kv, hkv⟩
+          simp only [hasDupKeyTuples, hkv, bind, Option.bind]
+          split
+          · exact ⟨true, rfl⟩
+          · exact ih _ (fun r' hr' => hrs r' (.tail _ hr'))
+      exact aux [] tv.rows (hcols ▸ hrows.to_forall)
+    rcases hdup with ⟨b, hb⟩
+    simp only [hb]; cases b; exact .ok .unit; exact .stopped _
+  -- 61. listNth
+  · injection hchk with hret; subst hret
+    rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩
+    cases hv1 with | @list xs _ hxs => cases hv2 with | @int idx _ =>
+    dsimp only [evalPrimOp]
+    split
+    · exact .stopped _
+    · cases hget : xs[idx.toNat]? with
+      | none => exact .stopped _
+      | some v =>
+        have hvWf := hxs.to_forall v (List.mem_of_getElem? hget)
+        exact .ok (by simpa [LTy.addTags_ty] using hvWf)
+  -- 62. ext
+  · exact evalExtPrimOp_sound hchk hargs
+  -- 63. catch-all error
   · contradiction
 
 /-! ## Host Capability Soundness -/
@@ -1373,6 +3012,481 @@ theorem checkSchema_valid {prog : Program} {sName : Ident} {sDecl : SchemaDecl}
 theorem quarantineBadRow_schemaWf {prog : Program} (s : TableTy) :
     TableSchemaWf prog (quarantineBadRowTableTy s) = true := by
   simp [quarantineBadRowTableTy, TableSchemaWf, distinctIdents, validScalarTy]
+
+private theorem evalExtHostOpWritePrivate_sound {prog : Program} {pc : TagSet}
+    {tg : WritePrivateTarget} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hchk : checkExtHostOpWritePrivate prog pc tg argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOpWritePrivate tg argVals w) := by
+  unfold checkExtHostOpWritePrivate at hchk
+  split at hchk <;> try contradiction
+  all_goals
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | text _ => cases h4 with | bool _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | report _ _ => cases h4 with | bool _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | table _ _ _ => cases h4 with | bool _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .stopped _ hw
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | table _ _ _ => cases h4 with | bool _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .stopped _ hw
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1 with | capWriteFiles h _ _ => cases h2 with | text _ => cases h3 with | table _ _ _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw
+    cases h with
+    | real => exact .stopped _ hw
+    | fake id => dsimp only; cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1 with | capWriteFiles _ _ _ => cases h2 with | text _ => cases h3 with | tuple _ =>
+    dsimp only [evalExtHostOpWritePrivate]; split; exact .stopped _ hw; split; exact .ok (.resErr (.text _)) hw; exact .stopped _ hw
+
+private theorem evalExtHostOpFakeIO_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hchk : checkExtHostOpFakeIO prog pc inSpec op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOpFakeIO op argVals w) := by
+  unfold checkExtHostOpFakeIO at hchk
+  split at hchk <;> try contradiction
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    dsimp only [evalExtHostOpFakeIO, LTy.ty]
+    cases w.args
+    · exact .ok (.optNone _) hw
+    · exact .ok (.optSome (.text _)) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    have hz := valListWf_zero hargs; subst hz; dsimp only [LTy.ty]
+    exact .ok (.capWriteFiles _ _ _) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; dsimp only [LTy.ty]
+    exact .ok (.capWriteTable _ _ _ _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | capConsole ch _ =>
+    cases ch <;> dsimp only [evalExtHostOpFakeIO, LTy.ty] <;> apply OutcomeWf.ok _ hw <;> apply ValWf.list <;> apply ValAllWf.of_forall <;> intro v hv
+    · nomatch hv
+    · rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; exact .text _
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | capConsole ch _ =>
+    cases ch <;> dsimp only [evalExtHostOpFakeIO, LTy.ty] <;> apply OutcomeWf.ok _ hw <;> apply ValWf.list <;> apply ValAllWf.of_forall <;> intro v hv
+    · nomatch hv
+    · rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; exact .text _
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+
+private theorem evalExtHostOpFakeNet_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hchk : checkExtHostOpFakeNet prog pc inSpec op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOpFakeNet op argVals w) := by
+  unfold checkExtHostOpFakeNet at hchk
+  split at hchk <;> try contradiction
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, _⟩; dsimp only [LTy.ty]
+    exact .ok (.capHttpsAllow _ _ _) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    have hz := valListWf_zero hargs; subst hz; dsimp only [LTy.ty]
+    exact .ok (.capHttpsAllow _ _ _) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1 with | capHttpsAllow ch _ _ =>
+    cases ch <;> dsimp only [evalExtHostOpFakeNet, LTy.ty] <;> apply OutcomeWf.ok _ hw <;> apply ValWf.list <;> apply ValAllWf.of_forall <;> intro v hv
+    · nomatch hv
+    · rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; exact .text _
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, _⟩; dsimp only [LTy.ty]; exact .ok (.capLocalHttpAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    have hz := valListWf_zero hargs; subst hz; dsimp only [LTy.ty]; exact .ok (.capLocalHttpAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, _⟩; dsimp only [LTy.ty]; exact .ok (.capLocalSocketAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    have hz := valListWf_zero hargs; subst hz; dsimp only [LTy.ty]; exact .ok (.capLocalSocketAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; dsimp only [LTy.ty]; exact .ok (.capSecret _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; dsimp only [LTy.ty]; exact .ok (.capHttpsAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; dsimp only [LTy.ty]; exact .ok (.capLocalHttpAllow _ _ _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; dsimp only [LTy.ty]; exact .ok (.capLocalSocketAllow _ _ _) hw
+
+private theorem evalExtHostOpFilesDb_sound {prog : Program} {pc : TagSet}
+    {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hchk : checkExtHostOpFilesDb prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOpFilesDb prog op argVals w) := by
+  unfold checkExtHostOpFilesDb at hchk
+  split at hchk <;> try contradiction
+  · -- consolePrintDynamicTable
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1 with | capConsole ch _ => cases h2 with | dynTable _ _ _ =>
+    dsimp only [evalExtHostOpFilesDb]; split; exact .stopped _ hw
+    cases ch with
+    | real => exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+    | fake id => dsimp only; cases w.fakeConsoles[id]? <;> exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · -- consolePrintChart
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1 with | capConsole ch _ => cases h2 with | chart _ _ =>
+    dsimp only [evalExtHostOpFilesDb]; split; exact .stopped _ hw
+    cases ch with
+    | real => exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+    | fake id => dsimp only; cases w.fakeConsoles[id]? <;> exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · -- consolePrintProfile
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1 with | capConsole ch _ => cases h2 with | profile _ _ =>
+    dsimp only [evalExtHostOpFilesDb]; split; exact .stopped _ hw
+    cases ch with
+    | real => exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+    | fake id => dsimp only; cases w.fakeConsoles[id]? <;> exact .ok .unit ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
+  · -- readJsonl
+    rename_i schemaName _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+      cases h1; cases h2; simp only [evalExtHostOpFilesDb, hfs]; exact .stopped _ hw
+  · -- readCsvEx
+    rename_i schemaName _ _ _ _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+      cases h1; cases h2; simp only [evalExtHostOpFilesDb, hfs]; exact .stopped _ hw
+  · -- openSqlite
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; dsimp only [LTy.ty]; exact .ok (.capReadDB _ _) hw
+  · -- readParquetVerified
+    rename_i schemaName _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+      cases h1; cases h2; simp only [evalExtHostOpFilesDb, hfs]; exact .stopped _ hw
+  · -- readXlsx (2 args)
+    rename_i schemaName _ _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+      cases h1; cases h2; simp only [evalExtHostOpFilesDb, hfs]; exact .stopped _ hw
+  · -- readXlsx (3 args)
+    rename_i schemaName _ _ _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+      cases h1; cases h2; cases h3; simp only [evalExtHostOpFilesDb, hfs]; exact .stopped _ hw
+  · -- writeCsv (3 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeCsv (5 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_five hargs with ⟨_, _, _, _, _, rfl, h1, h2, h3, h4, h5⟩
+    cases h1; cases h2; cases h3; cases h4; cases h5; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeJsonl (3 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeJsonl (4 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1; cases h2; cases h3; cases h4; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeReportMarkdown (3 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeReportMarkdown (4 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1; cases h2; cases h3; cases h4; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeChartSvg (3 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeChartSvg (4 args)
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, h4⟩
+    cases h1; cases h2; cases h3; cases h4; dsimp only [evalExtHostOpFilesDb]; split <;> exact .stopped _ hw
+  · -- writeTableUpsert
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; exact .stopped _ hw
+  · -- rawSqlQuery
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; exact .stopped _ hw
+
+private theorem evalExtHostOpNetJson_sound {prog : Program} {pc : TagSet}
+    {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hchk : checkExtHostOpNetJson prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOpNetJson prog op argVals w) := by
+  unfold checkExtHostOpNetJson at hchk
+  split at hchk <;> try contradiction
+  · -- httpsGetJsonEx
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- httpsPostJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- httpsPutJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localHttpGetJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localHttpDeleteJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localHttpPostJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localHttpPutJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localSocketGetJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localSocketDeleteJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+    cases h1; cases h2; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localSocketPostJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- localSocketPutJson
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with h; subst h; rcases valListWf_four hargs with ⟨_, _, _, _, rfl, h1, h2, h3, _⟩
+    cases h1; cases h2; cases h3; dsimp only [evalExtHostOpNetJson]; split <;> exact .stopped _ hw
+  · -- jsonParseTable (3 args)
+    rename_i schemaName _ _ _
+    split at hchk <;> try contradiction
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, _⟩
+      cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, hfs, Option.isSome_some]
+      exact .stopped _ hw
+  · -- jsonParseTable (2 args)
+    rename_i schemaName _ _
+    cases hfs : prog.findSchema? schemaName with
+    | none => simp [hfs] at hchk
+    | some _ =>
+      rw [hfs] at hchk; dsimp only at hchk
+      injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+      cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, hfs, Option.isSome_some, Bool.and_self, ↓reduceIte]
+      exact .stopped _ hw
+  · -- jsonHas
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, ↓reduceIte]; exact .stopped _ hw
+  · -- jsonBoolAt
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, ↓reduceIte]; exact .stopped _ hw
+  · -- jsonTextAt
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, ↓reduceIte]; exact .stopped _ hw
+  · -- jsonIntAt
+    injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
+    cases h1; cases h2; simp only [evalExtHostOpNetJson, beq_self_eq_true, ↓reduceIte]; exact .stopped _ hw
+
+theorem evalExtHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
+    (hprog : checkProgram prog = .ok ())
+    (hchk : checkExtHostOp prog pc inSpec op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys)
+    (hw : WorldWf prog w) :
+    OutcomeWf prog [] retLTy.ty (evalExtHostOp prog op argVals w) := by
+  have _ := hprog
+  cases op with
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact .stopped _ hw
+  | writePrivate tg => exact evalExtHostOpWritePrivate_sound hchk hargs hw
+  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
+    dsimp only [checkExtHostOp] at hchk
+    dsimp only [evalExtHostOp]
+    exact evalExtHostOpFakeIO_sound hchk hargs hw
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    dsimp only [checkExtHostOp] at hchk
+    dsimp only [evalExtHostOp]
+    exact evalExtHostOpFakeNet_sound hchk hargs hw
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact evalExtHostOpFilesDb_sound hchk hargs hw
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact evalExtHostOpNetJson_sound hchk hargs hw
 
 theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : HostOp} {argLTys : List LTy} {argVals : List Val} {retLTy : LTy} {w : World}
@@ -1532,9 +3646,11 @@ theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     · injection hchk with hret; subst hret
       rcases valListWf_three hargs with ⟨_, _, _, rfl, hv1, hv2, hv3⟩
       cases hv1; cases hv3
-      exact .ok hv2 hw
+      exact .ok (stripTagsFromVal_wf _ hv2) hw
   -- 11. rawSqlQuery
-  · split at hchk <;> try contradiction
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
     injection hchk with hret; subst hret
     rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩
     cases hv1; cases hv2; exact .stopped _ hw
@@ -1566,7 +3682,30 @@ theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     cases h with
     | real => exact .stopped _ hw
     | fake _ => exact .ok (.resErr (.text _)) hw
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_two hargs with ⟨_, _, rfl, hv1, hv2⟩
+    cases hv1 with | capReadFiles h => cases hv2 with | text _ =>
+    cases h with
+    | real => exact .stopped _ hw
+    | fake _ => exact .ok (.resErr (.text _)) hw
   -- 14..15. writeParquet, writeXlsx
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListWf_three hargs with ⟨_, _, _, rfl, hv1, hv2, hv3⟩
+    cases hv1 with | capWriteFiles h _ _ => cases hv2 with | text _ => cases hv3 with | table _ _ _ =>
+    dsimp only [evalHostOp]
+    split
+    · exact .stopped _ hw
+    · split
+      · exact .ok (.resErr (.text _)) hw
+      · cases h with
+        | real => exact .stopped _ hw
+        | fake id =>
+          dsimp only
+          cases w.fakeFiles[id]? <;> exact .ok (.resOk .unit) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
     split at hchk <;> try contradiction
@@ -1625,7 +3764,9 @@ theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     injection hchk with hret; subst hret
     rcases valListWf_one hargs with ⟨_, rfl, hv1⟩; cases hv1
     exact .ok (.capSecret _ _) ⟨hw.csvWf, hw.realDbWf, hw.fakeDbWf⟩
-  -- 21. catch-all error
+  -- 21. ext
+  · exact evalExtHostOp_sound hprog hchk hargs hw
+  -- 22. catch-all error
   · contradiction
 
 /-! ## Whole-Program Declaration Extraction & Pigeonhole Exhaustiveness -/
@@ -1662,6 +3803,7 @@ theorem checkDataDecls_valid {prog : Program} {dName : Ident} {dDecl : DataDecl}
   have hd := (checkProgram_parts hprog).1
   have hmem := List.mem_of_find?_eq_some hfind
   unfold checkDataDecls at hd
+  split at hd <;> try contradiction
   split at hd <;> try contradiction
   simp only at hd
   split at hd
@@ -1894,7 +4036,7 @@ theorem find_data_ctor_in_specs {sTags : TagSet} :
 theorem matchCaseVal_sound {prog : Program} {sVal : Val} {scrutLTy : LTy} {armPc : TagSet}
     {specs : List (Ident × List LTy)}
     (hv : ValWf prog sVal scrutLTy.ty)
-    (hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags = .ok specs) :
+    (hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags = .ok specs) :
     ∃ cName fieldLTys typedVals,
       matchCaseVal prog sVal scrutLTy armPc = some (cName, typedVals) ∧
       specs.find? (fun p => p.1 == cName) = some (cName, fieldLTys) ∧
@@ -1925,18 +4067,18 @@ theorem matchCaseVal_sound {prog : Program} {sVal : Val} {scrutLTy : LTy} {armPc
     have hlenEq : (vs.length == cDecl.fields.length) = true := beq_iff_eq.mpr hvs.length_eq
     have hbne : (dName != dName) = false := by simp
     have hmatchEq : matchCaseVal prog (.ctor dName cName vs) (.mk (.data dName) sOuter) armPc =
-        some (cName, List.zip (cDecl.fields.map (fun f => f.addTags ((LTy.mk (.data dName) sOuter).effectiveTags.union armPc))) vs) := by
+        some (cName, List.zip (cDecl.fields.map (fun f => f.addTags (sOuter.union armPc))) vs) := by
       unfold matchCaseVal
-      simp only [LTy.ty, hbne, Bool.false_eq_true, ↓reduceIte, hd, hc, hlenEq]
+      simp only [LTy.ty, LTy.tags, hbne, Bool.false_eq_true, ↓reduceIte, hd, hc, hlenEq]
     have hfindSpec := find_data_ctor_in_specs dDecl.ctors hc
-      (sTags := (LTy.mk (.data dName) sOuter).effectiveTags)
-    rcases zip_addTags_wf ((LTy.mk (.data dName) sOuter).effectiveTags.union armPc) hvs with ⟨hfst, hsnd⟩
-    have hmapEq : (cDecl.fields.map (fun f => f.addTags (LTy.mk (.data dName) sOuter).effectiveTags)).map
+      (sTags := (LTy.mk (.data dName) sOuter).tags)
+    rcases zip_addTags_wf (sOuter.union armPc) hvs with ⟨hfst, hsnd⟩
+    have hmapEq : (cDecl.fields.map (fun f => f.addTags (LTy.mk (.data dName) sOuter).tags)).map
         (fun f => f.addTags armPc) =
-        cDecl.fields.map (fun f => f.addTags ((LTy.mk (.data dName) sOuter).effectiveTags.union armPc)) := by
+        cDecl.fields.map (fun f => f.addTags (sOuter.union armPc)) := by
       induction cDecl.fields with
       | nil => rfl
-      | cons f fs ih => simp [addTags_addTags, ih]
+      | cons f fs ih => simp [LTy.tags, addTags_addTags]
     refine ⟨cName, _, _, hmatchEq, hfindSpec, ?_, ?_⟩
     · rw [hmapEq]; exact hfst
     · rw [hmapEq]; exact hsnd
@@ -2336,12 +4478,12 @@ theorem distinctIdents_replace_or_append (newCol : ColSpec) :
         · simp at hr; exact hcne hr
 
 theorem colProps_replace_or_append {prog : Program} {cols : List ColSpec} {newCol : ColSpec}
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
-    (hnew : validScalarTy prog newCol.ty = true ∧ (newCol.bucketed = true → newCol.ty = .text)) :
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
+    (hnew : validScalarTy prog newCol.ty = true ∧ (newCol.bucketed = true → validBucketedTy newCol.ty = true)) :
     ∀ c ∈ (if (cols.find? (fun x => x.name == newCol.name)).isSome then
         cols.map (fun x => if x.name == newCol.name then newCol else x)
       else cols ++ [newCol]),
-      validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) := by
+      validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) := by
   intro c hc
   split at hc
   · rw [List.mem_map] at hc
@@ -2368,10 +4510,10 @@ theorem lookupColIdx?_none_iff_find?_none (cols : List ColSpec) (name : Ident) :
 theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : List ColSpec}
     {item : DeriveItem}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (happly : applyDeriveItem prog tEnv cols item = .ok nextCols) :
     distinctIdents (nextCols.map ColSpec.name) = true ∧
-    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text)) := by
+    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true)) := by
   cases item with
   | colExpr name re =>
     unfold applyDeriveItem at happly; simp only [bind, Except.bind] at happly
@@ -2382,7 +4524,8 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
       simp only [hre] at happly
       have hsv : validScalarTy prog sTy = true :=
         checkRowExpr_validScalarTy (fun c hc => (hcols c hc).1) hre
-      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+      let bkt := isRowExprCoarsened re && validBucketedTy sTy
+      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := bkt, aggKind := .raw }
       have heq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c)
         else cols ++ [nc]) := by
@@ -2391,7 +4534,10 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
           (simp only [hex, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at happly ⊢; exact happly.symm)
       rw [heq]
       exact ⟨distinctIdents_replace_or_append nc cols huniq,
-        colProps_replace_or_append hcols ⟨hsv, fun hb => by simp [nc] at hb⟩⟩
+        colProps_replace_or_append hcols ⟨hsv, fun hb => by
+          dsimp only [nc, bkt] at hb
+          cases hbt : validBucketedTy sTy <;> simp [hbt] at hb
+          rfl⟩⟩
   | bucketCol name src cuts labels =>
     unfold applyDeriveItem at happly
     cases hs : cols.find? (fun c => c.name == src) with
@@ -2410,7 +4556,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
             (simp only [hex, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at happly ⊢; exact happly.symm)
         rw [heq]
         exact ⟨distinctIdents_replace_or_append nc cols huniq,
-          colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+          colProps_replace_or_append hcols ⟨rfl, fun _ => by change validBucketedTy .text = true; decide⟩⟩
   | coarsenCol name src allow other =>
     unfold applyDeriveItem at happly
     cases hs : cols.find? (fun c => c.name == src) with
@@ -2432,7 +4578,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
             exact h.symm
         rw [heq]
         exact ⟨distinctIdents_replace_or_append nc cols huniq,
-          colProps_replace_or_append hcols ⟨rfl, fun _ => rfl⟩⟩
+          colProps_replace_or_append hcols ⟨rfl, fun _ => by change validBucketedTy .text = true; decide⟩⟩
       · simp_all
 
 def deriveItemName : DeriveItem → Ident
@@ -2502,7 +4648,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
       | ok pair =>
         rcases pair with ⟨sTy, rTags⟩
         simp only [hre] at happly
-        refine ⟨{ name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }, rfl, ?_, ?_⟩
+        refine ⟨{ name := name, ty := sTy, tags := rTags, bucketed := isRowExprCoarsened re && validBucketedTy sTy, aggKind := .raw }, rfl, ?_, ?_⟩
         · dsimp only [itemName, deriveItemName]
           split at happly <;> simp_all
         · exact hreSound r re sTy rTags hrCells hre
@@ -2581,7 +4727,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
 
 theorem rawTableSchemaWf_of_props {prog : Program} {cols : List ColSpec} (rt ot : TagSet)
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) :
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) :
     TableSchemaWf prog {
       cols := cols, rowTags := rt, orderTags := ot,
       groupedBy := none, summarized := false, distinctBy := none
@@ -2666,7 +4812,7 @@ theorem evalDeriveItems_sound {prog : Program} {tEnv : TyEnv}
       PrimResultWf prog sTy.toTy (evalRE cols r re)) :
     ∀ (items : List DeriveItem) (curTV : TableVal) (outCols : List ColSpec) (rt ot : TagSet),
       distinctIdents (curTV.cols.map ColSpec.name) = true →
-      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV.rows curTV.cols false false →
       applyDeriveItems prog tEnv curTV.cols items = .ok outCols →
       OutcomeWf prog [] (.table {
@@ -2708,7 +4854,7 @@ theorem evalFilterRows_sound {prog : Program} {tEnv : TyEnv}
     {inCols : List ColSpec} {pred : RowExpr} {pTags : TagSet} (rt ot : TagSet)
     (w : World) (hw : WorldWf prog w)
     (huniq : distinctIdents (inCols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ inCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hcols : ∀ c ∈ inCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (hpred : checkRowExpr prog tEnv inCols pred = .ok (.bool, pTags))
     (hreSound : ∀ r, CellsWf prog r.cells inCols → PrimResultWf prog .bool (evalRE inCols r pred)) :
     ∀ (rs : List TableRow),
@@ -2933,104 +5079,303 @@ theorem dedupTableRows_sound {prog : Program} {cols outCols : List ColSpec} {key
         .cons ((hrs r (.head _)).congr_ty hty) (fun h => by simp at h) htlWf⟩
     · exact dedupTableRows_sound hty hkeys seen rs (fun r' hr' => hrs r' (.tail _ hr'))
 
-theorem nonNull_wf {prog : Program} {sTy : ScalarTy} {rawVals : List Val}
-    (hval : validScalarTy prog sTy = true)
-    (hraw : ∀ v ∈ rawVals, ValWf prog v sTy.toTy) :
-    ∀ u ∈ rawVals.filterMap (fun v =>
-      match v with
-      | .optNone => none
-      | .optSome inner => some inner
-      | other => some other),
-      ValWf prog u (baseOfScalar sTy).toTy := by
-  intro u hu
-  rw [List.mem_filterMap] at hu
-  rcases hu with ⟨v, hvMem, hvMap⟩
-  have hvWf := hraw v hvMem
-  cases sTy with
-  | option inner =>
-    simp only [validScalarTy, Bool.and_eq_true, Bool.not_eq_true'] at hval
-    dsimp only [ScalarTy.toTy, baseOfScalar] at hvWf ⊢
-    cases hvWf with
-    | optNone => simp at hvMap
-    | optSome hinner => injection hvMap with heq; subst heq; exact hinner
-  | unit | bool | int | decimal | float | text | bytes | date | timestamp | duration | data _ =>
-    dsimp only [ScalarTy.toTy, baseOfScalar] at hvWf ⊢
-    cases hvWf <;> (injection hvMap with heq; subst heq; constructor <;> assumption)
+theorem dedupeOrderLt_some {prog : Program} {cols : List ColSpec}
+    (hords : ∀ (k : Ident) (d : SortDir), (k, d) ∈ orderBy → (cols.find? (fun c => c.name == k)).isSome = true)
+    {rNew rOld : TableRow}
+    (hn : CellsWf prog rNew.cells cols) (ho : CellsWf prog rOld.cells cols) :
+    ∃ ord, dedupeOrderLt cols orderBy rNew rOld = some ord := by
+  induction orderBy with
+  | nil => exact ⟨.eq, rfl⟩
+  | cons kd rest ih =>
+    rcases kd with ⟨k, dir⟩
+    have hk := hords k dir (.head _)
+    rw [Option.isSome_iff_exists] at hk
+    rcases hk with ⟨c, hc⟩
+    rcases lookupColIdx?_of_find? hc with ⟨idx, hlook, hget⟩
+    rcases hn.getElem?_wf hget with ⟨vn, hvn, _⟩
+    rcases ho.getElem?_wf hget with ⟨vo, hvo, _⟩
+    rcases ih (fun k' d' hm => hords k' d' (.tail _ hm)) with ⟨ordTl, htl⟩
+    cases dir <;> simp only [dedupeOrderLt, hlook, hvn, hvo, bind, Option.bind]
+    · cases valCmp vn vo <;> first | exact ⟨ordTl, htl⟩ | exact ⟨_, rfl⟩
+    · cases valCmp vo vn <;> first | exact ⟨ordTl, htl⟩ | exact ⟨_, rfl⟩
 
-theorem sumSortedInts_sound {prog : Program} :
-    ∀ (xs : List Val), (∀ u ∈ xs, ValWf prog u .int) → PrimResultWf prog .int (sumSortedInts xs)
-  | [], _ => .ok (.int (by decide))
-  | x :: xs, hxs => by
-    have hx := hxs x (.head _)
-    cases hx with | int _ =>
-    have ih := sumSortedInts_sound xs (fun u hu => hxs u (.tail _ hu))
-    unfold sumSortedInts
-    cases hs : sumSortedInts xs with
-    | stopped b => exact .stopped b
-    | outOfFuel => exact .outOfFuel
-    | wrong => rw [hs] at ih; nomatch ih
-    | ok rv =>
-      rw [hs] at ih
-      cases ih with | ok hrv =>
-      cases hrv with | int _ =>
-      exact checkedInt_sound _
+theorem dedupeWinnersInsert_sound {prog : Program} {cols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} (keep : DedupeKeep)
+    (hkeys : ∀ k ∈ keyNames, (cols.find? (fun c => c.name == k)).isSome = true)
+    (hords : ∀ kd ∈ orderBy, (cols.find? (fun c => c.name == kd.1)).isSome = true)
+    {rNew : TableRow} (ri : Nat) (hrNew : CellsWf prog rNew.cells cols) :
+    ∀ (acc : List (List Val × Nat × TableRow)),
+      (∀ w ∈ acc, CellsWf prog w.2.2.cells cols) →
+      ∃ acc', dedupeWinnersInsert cols keyNames orderBy keep rNew ri acc = some acc' ∧
+        ∀ w ∈ acc', CellsWf prog w.2.2.cells cols
+  | [], _ => by
+    rcases extractKeyVals_some hrNew keyNames hkeys with ⟨kv, hkv⟩
+    refine ⟨[(kv, ri, rNew)], by simp [dedupeWinnersInsert, hkv, bind, Option.bind], ?_⟩
+    intro w hw; simp only [List.mem_singleton] at hw; subst hw; exact hrNew
+  | (wKv, wIdx, wRow) :: rest, hacc => by
+    rcases extractKeyVals_some hrNew keyNames hkeys with ⟨kv, hkv⟩
+    have hwRow : CellsWf prog wRow.cells cols := hacc (wKv, wIdx, wRow) (.head _)
+    simp only [dedupeWinnersInsert, hkv, bind, Option.bind]
+    split
+    · rcases dedupeOrderLt_some (fun k d hm => hords (k, d) hm) hrNew hwRow with ⟨ord, hord⟩
+      simp only [hord]
+      cases keep <;> cases ord <;>
+        (refine ⟨_, rfl, ?_⟩; intro w hw; rcases List.mem_cons.mp hw with rfl | htl <;>
+          first | exact hrNew | exact hwRow | exact hacc w (.tail _ htl))
+    · rcases dedupeWinnersInsert_sound keep hkeys hords ri hrNew rest (fun w hw => hacc w (.tail _ hw)) with
+        ⟨tl', htlEq, htlWf⟩
+      refine ⟨(wKv, wIdx, wRow) :: tl', ?_, ?_⟩
+      · rw [htlEq]
+      · intro w hw; rcases List.mem_cons.mp hw with rfl | htl
+        · exact hwRow
+        · exact htlWf w htl
 
-theorem sumSortedDecimals_sound {prog : Program} :
-    ∀ (xs : List Val), (∀ u ∈ xs, ValWf prog u .decimal) → PrimResultWf prog .decimal (sumSortedDecimals xs)
-  | [], _ => .ok (.decimal (by decide))
-  | x :: xs, hxs => by
-    have hx := hxs x (.head _)
-    cases hx with | decimal _ =>
-    have ih := sumSortedDecimals_sound xs (fun u hu => hxs u (.tail _ hu))
-    unfold sumSortedDecimals
-    cases hs : sumSortedDecimals xs with
-    | stopped b => exact .stopped b
-    | outOfFuel => exact .outOfFuel
-    | wrong => rw [hs] at ih; nomatch ih
-    | ok rv =>
-      rw [hs] at ih
-      cases ih with | ok hrv =>
-      cases hrv with | decimal _ =>
-      exact checkedDecimal_sound _
+theorem dedupeWinnersFold_sound {prog : Program} {cols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} (keep : DedupeKeep)
+    (hkeys : ∀ k ∈ keyNames, (cols.find? (fun c => c.name == k)).isSome = true)
+    (hords : ∀ kd ∈ orderBy, (cols.find? (fun c => c.name == kd.1)).isSome = true) :
+    ∀ (acc : List (List Val × Nat × TableRow)) (rs : List (TableRow × Nat)),
+      (∀ w ∈ acc, CellsWf prog w.2.2.cells cols) →
+      (∀ p ∈ rs, CellsWf prog p.1.cells cols) →
+      ∃ res, dedupeWinnersFold cols keyNames orderBy keep acc rs = some res ∧
+        ∀ w ∈ res, CellsWf prog w.2.2.cells cols
+  | acc, [], hacc, _ => ⟨acc, rfl, hacc⟩
+  | acc, (r, ri) :: rest, hacc, hrs => by
+    rcases dedupeWinnersInsert_sound keep hkeys hords ri (hrs (r, ri) (.head _)) acc hacc with
+      ⟨acc', haccEq, haccWf⟩
+    rcases dedupeWinnersFold_sound keep hkeys hords acc' rest haccWf (fun p hp => hrs p (.tail _ hp)) with
+      ⟨res, hresEq, hresWf⟩
+    refine ⟨res, ?_, hresWf⟩
+    unfold dedupeWinnersFold; rw [haccEq]; dsimp only [bind, Option.bind]; exact hresEq
 
-theorem ensureOptionScalar_eq_option_base {prog : Program} {sTy : ScalarTy}
-    (h : validScalarTy prog sTy = true) :
-    ensureOptionScalar sTy = .option (baseOfScalar sTy) ∧
-    validScalarTy prog (ensureOptionScalar sTy) = true := by
-  cases sTy with
-  | option inner =>
-    exact ⟨rfl, h⟩
-  | data name =>
-    exact ⟨rfl, h⟩
-  | _ =>
-    exact ⟨rfl, rfl⟩
+theorem dedupeByTableRows_sound {prog : Program} {cols outCols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} (keep : DedupeKeep)
+    (hty : cols.map ColSpec.ty = outCols.map ColSpec.ty)
+    (hkeys : ∀ k ∈ keyNames, (cols.find? (fun c => c.name == k)).isSome = true)
+    (hords : ∀ kd ∈ orderBy, (cols.find? (fun c => c.name == kd.1)).isSome = true)
+    (rows : List TableRow) (hrows : ∀ r ∈ rows, CellsWf prog r.cells cols) :
+    ∃ outRows, dedupeByTableRows cols keyNames orderBy keep rows = some outRows ∧
+      RowsWf prog outRows outCols false false := by
+  have hzip : ∀ p ∈ rows.zipIdx, CellsWf prog p.1.cells cols := by
+    intro p hp
+    have := List.mem_zipIdx hp
+    exact hrows p.1 (by
+      have hm : p.1 ∈ (rows.zipIdx.map Prod.fst) := List.mem_map_of_mem hp
+      simpa using hm)
+  rcases dedupeWinnersFold_sound keep hkeys hords [] rows.zipIdx (fun _ h => nomatch h) hzip with
+    ⟨winners, hwEq, hwWf⟩
+  refine ⟨(insertionSortBy (fun a b => decide (a.2.1 < b.2.1)) winners).map (fun (_, _, r) => { r with groupMeta := none }),
+    ?_, RowsWf.of_forall_raw ?_⟩
+  · unfold dedupeByTableRows; rw [hwEq]; rfl
+  · intro r hr
+    rw [List.mem_map] at hr; rcases hr with ⟨w, hwMem, rfl⟩
+    have hwIn := hwWf w (mem_insertionSortBy _ w winners hwMem)
+    exact hwIn.congr_ty hty
 
-theorem wrapIntoOptionVal_sound {prog : Program} {sTy : ScalarTy} {v : Val}
-    (hs : validScalarTy prog sTy = true)
-    (hv : ValWf prog v sTy.toTy) :
-    ValWf prog (wrapIntoOptionVal sTy v) (ensureOptionScalar sTy).toTy := by
-  cases sTy with
-  | option inner => exact hv
-  | _ =>
-    have _ := hs
-    exact .optSome hv
+theorem list_find?_of_mem_name {α : Type} (getName : α → Ident) :
+    ∀ {xs : List α} {x : α}, distinctIdents (xs.map getName) = true →
+      x ∈ xs → xs.find? (fun y => getName y == getName x) = some x
+  | [], _, _, h => nomatch h
+  | y :: ys, x, hdist, hmem => by
+    rcases distinctIdents_not_mem hdist with ⟨hnot, htl⟩
+    simp only [List.find?]
+    rcases List.mem_cons.mp hmem with rfl | hrest
+    · simp
+    · have hne : (getName y == getName x) = false := by
+        cases hc : (getName y == getName x)
+        · rfl
+        · exfalso; exact hnot ((beq_iff_eq.mp hc) ▸ List.mem_map_of_mem hrest)
+      simp [hne, list_find?_of_mem_name getName htl hrest]
 
-theorem optNone_ensureOption_sound {prog : Program} (sTy : ScalarTy) :
-    ValWf prog .optNone (ensureOptionScalar sTy).toTy := by
-  cases sTy <;> exact .optNone _
+theorem applySummaryDeriveStep_props {prog : Program} {env : TyEnv} {gks : List Ident}
+    {cols : List ColSpec} {name : Ident} {re : RowExpr} {kind : AggKind} {sTy : ScalarTy} {rTags : TagSet}
+    (huniq : distinctIdents (cols.map ColSpec.name) = true)
+    (hgksFind : ∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true)
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+      (decide (c.aggKind = .groupKey) ↔ gks.contains c.name))
+    (hnotGk : (decide (kind = .groupKey) ||
+      (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome) = false)
+    (hre : checkRowExpr prog env cols re = .ok (sTy, rTags)) :
+    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }
+    let cols1 := if (cols.find? (fun c => c.name == name)).isSome then
+      cols.map (fun c => if c.name == name then newCol else c) else cols ++ [newCol]
+    distinctIdents (cols1.map ColSpec.name) = true ∧
+    (∀ k ∈ gks, (cols1.find? (fun c => c.name == k)).isSome = true) ∧
+    (∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+      (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) := by
+  intro newCol cols1
+  simp only [Bool.or_eq_false_iff] at hnotGk
+  have huniq1 : distinctIdents (cols1.map ColSpec.name) = true :=
+    distinctIdents_replace_or_append newCol cols huniq
+  have hsv : validScalarTy prog sTy = true :=
+    checkRowExpr_validScalarTy (fun c hc => (hcols c hc).1) hre
+  have hnotInGks : gks.contains name = false := by
+    cases hmem : gks.contains name with
+    | false => rfl
+    | true =>
+      exfalso
+      have hkSome := hgksFind name (List.contains_iff_mem.mp hmem)
+      rw [Option.isSome_iff_exists] at hkSome
+      rcases hkSome with ⟨orig, horigFind⟩
+      have horigIn := List.mem_of_find?_eq_some horigFind
+      have horigName : orig.name = name := find?_name_eq ColSpec.name horigFind
+      have horigGk : decide (orig.aggKind = .groupKey) = true :=
+        (hcols orig horigIn).2.2.mpr (horigName.symm ▸ hmem)
+      have hfindGk : (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome = true := by
+        cases hf : cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey)) with
+        | some _ => rfl
+        | none =>
+          exfalso
+          exact absurd (List.find?_eq_none.mp hf orig horigIn) (by simp [horigName, horigGk])
+      exact absurd hfindGk (by rw [hnotGk.2]; simp)
+  have hkindNe : kind ≠ .groupKey := fun heq => by subst heq; simp at hnotGk
+  have hgksFind1 : ∀ k ∈ gks, (cols1.find? (fun c => c.name == k)).isSome = true := by
+    intro k hk
+    have hkNe : k ≠ name := fun heq => by
+      subst heq
+      have hkCont : gks.contains k = true := List.contains_iff_mem.mpr hk
+      rw [hnotInGks] at hkCont; contradiction
+    have hsomeK := hgksFind k hk
+    rw [Option.isSome_iff_exists] at hsomeK
+    rcases hsomeK with ⟨orig, horigFind⟩
+    have horigIn := List.mem_of_find?_eq_some horigFind
+    have horigName := find?_name_eq ColSpec.name horigFind
+    have hOrigNotName : (orig.name == name) = false := by
+      cases hq : (orig.name == name); rfl; exact absurd (beq_iff_eq.mp hq) (horigName ▸ hkNe)
+    have horigIn1 : orig ∈ cols1 := by
+      dsimp only [cols1]; split
+      · rw [List.mem_map]; exact ⟨orig, horigIn, by simp [hOrigNotName]⟩
+      · exact List.mem_append.mpr (Or.inl horigIn)
+    have hfind1 := list_find?_of_mem_name ColSpec.name huniq1 horigIn1
+    rw [horigName] at hfind1; simp [hfind1]
+  have hcols1 : ∀ c ∈ cols1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+      (decide (c.aggKind = .groupKey) ↔ gks.contains c.name) := by
+    intro c hc
+    have hcOr : c = newCol ∨ c ∈ cols := by
+      dsimp only [cols1] at hc; split at hc
+      · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
+        split; exact Or.inl rfl; exact Or.inr ho
+      · rw [List.mem_append] at hc; rcases hc with hl | hr
+        · exact Or.inr hl
+        · simp only [List.mem_singleton] at hr; exact Or.inl hr
+    rcases hcOr with rfl | hmem
+    · refine ⟨hsv, fun h => by simp [newCol] at h, ?_⟩
+      dsimp only [newCol]
+      simp only [hnotGk.1, hnotInGks]
+    · exact hcols c hmem
+  exact ⟨huniq1, hgksFind1, hcols1⟩
 
-theorem numericCoreOfScalar?_props {sTy nTy : ScalarTy}
-    (hn : numericCoreOfScalar? sTy = some nTy) :
-    baseOfScalar sTy = nTy ∧ (nTy = .int ∨ nTy = .decimal ∨ nTy = .float) := by
-  cases sTy <;> try contradiction
-  case int => injection hn with h; subst h; exact ⟨rfl, Or.inl rfl⟩
-  case decimal => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inl rfl)⟩
-  case float => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inr rfl)⟩
-  case option inner =>
-    cases inner <;> try contradiction
-    case int => injection hn with h; subst h; exact ⟨rfl, Or.inl rfl⟩
-    case decimal => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inl rfl)⟩
-    case float => injection hn with h; subst h; exact ⟨rfl, Or.inr (Or.inr rfl)⟩
+
+
+theorem pivotLonger_meltPairs_some {cols : List ColSpec} {valueTy : ScalarTy} :
+    ∀ {meltCols : List Ident},
+      (∀ cn ∈ meltCols, ∃ c, cols.find? (fun x => x.name == cn) = some c ∧
+        canCoerceScalarTy c.ty valueTy = true) →
+      ∃ pairs, meltCols.mapM (fun cn => (lookupColIdx? cols cn).map (fun (i, _) => (cn, i))) = some pairs ∧
+        ∀ p ∈ pairs, ∃ c, cols[p.2]? = some c ∧ canCoerceScalarTy c.ty valueTy = true
+  | [], _ => ⟨[], rfl, fun _ hm => nomatch hm⟩
+  | cn :: rest, hall => by
+    rcases hall cn (.head _) with ⟨c, hcFind, hcan⟩
+    rcases lookupColIdx?_of_find? hcFind with ⟨idx, hlook, hget⟩
+    rcases pivotLonger_meltPairs_some (fun c' hc' => hall c' (.tail _ hc')) with ⟨tlPs, htlEq, htlProp⟩
+    refine ⟨(cn, idx) :: tlPs, ?_, ?_⟩
+    · rw [List.mapM_cons, hlook]; dsimp only [Option.map_some, bind, Option.bind, pure]; erw [htlEq]
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hrest
+      · exact ⟨c, hget, hcan⟩
+      · exact htlProp p hrest
+
+theorem evalPivotLongerRows_sound {prog : Program} {cols : List ColSpec}
+    {meltCols : List Ident} {valueTy : ScalarTy} {namesTo valuesTo : Ident}
+    {ntTags vtTags : TagSet}
+    (hmelt : ∀ cn ∈ meltCols, ∃ c, cols.find? (fun x => x.name == cn) = some c ∧
+      canCoerceScalarTy c.ty valueTy = true) :
+    ∀ {rows : List TableRow},
+      (∀ r ∈ rows, CellsWf prog r.cells cols) →
+      ∃ outRows, evalPivotLongerRows { cols := cols, rows := rows } meltCols valueTy = some outRows ∧
+        RowsWf prog outRows
+          ((cols.filter (fun c => !meltCols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+            { name := namesTo, ty := .text, tags := ntTags, bucketed := false, aggKind := .raw },
+            { name := valuesTo, ty := valueTy, tags := vtTags, bucketed := false, aggKind := .raw }])
+          false false := by
+  intro rows hrows
+  rcases pivotLonger_meltPairs_some hmelt with ⟨meltPairs, hmEq, hmProp⟩
+  let idIdxs := (cols.zipIdx.filter (fun (c, _) => !meltCols.contains c.name)).map Prod.snd
+  have hidInfo : ∀ (r : TableRow), CellsWf prog r.cells cols →
+      ∃ idCells, idIdxs.mapM (fun i => r.cells[i]?) = some idCells ∧
+        CellsWf prog idCells ((cols.filter (fun c => !meltCols.contains c.name)).map (fun c => { c with aggKind := .raw })) := by
+    intro r hcells
+    rcases zipIdx_filter_props (fun c => !meltCols.contains c.name) cols with ⟨hfst, hgetAll⟩
+    have haux : ∀ (ps : List (ColSpec × Nat)),
+        (∀ p ∈ ps, cols[p.2]? = some p.1) →
+        ∃ idCells, (ps.map Prod.snd).mapM (fun i => r.cells[i]?) = some idCells ∧
+          CellsWf prog idCells ((ps.map Prod.fst).map (fun c => { c with aggKind := .raw })) := by
+      intro ps hps
+      induction ps with
+      | nil => exact ⟨[], rfl, .nil⟩
+      | cons p rest ih =>
+        rcases hcells.getElem?_wf (hps p (.head _)) with ⟨cell, hcGet, hcWf⟩
+        rcases ih (fun q hq => hps q (.tail _ hq)) with ⟨tlCells, htlEq, htlWf⟩
+        refine ⟨cell :: tlCells, ?_, .cons hcWf htlWf⟩
+        rw [List.map_cons, List.mapM_cons, hcGet]; dsimp only [bind, Option.bind, pure]; rw [htlEq]
+    rcases haux _ hgetAll with ⟨idCells, hidEq, hidWf⟩
+    rw [hfst] at hidWf
+    exact ⟨idCells, hidEq, hidWf⟩
+  have hgoRow : ∀ (r : TableRow), CellsWf prog r.cells cols →
+      ∃ rowList, evalPivotLongerRow idIdxs meltPairs valueTy r = some rowList ∧
+        ∀ ro ∈ rowList, CellsWf prog ro.cells
+          ((cols.filter (fun c => !meltCols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+            { name := namesTo, ty := .text, tags := ntTags, bucketed := false, aggKind := .raw },
+            { name := valuesTo, ty := valueTy, tags := vtTags, bucketed := false, aggKind := .raw }]) := by
+    intro r hrCells
+    rcases hidInfo r hrCells with ⟨idCells, hidEq, hidWf⟩
+    have hmRows : ∃ rlist, meltPairs.mapM (fun (cn, mi) => do
+        let v ← r.cells[mi]?
+        some ({ cells := idCells ++ [.text cn, coerceCellToScalar v valueTy], groupMeta := none } : TableRow)) = some rlist ∧
+        ∀ (ro : TableRow), ro ∈ rlist → CellsWf prog ro.cells
+          ((cols.filter (fun c => !meltCols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+            { name := namesTo, ty := .text, tags := ntTags, bucketed := false, aggKind := .raw },
+            { name := valuesTo, ty := valueTy, tags := vtTags, bucketed := false, aggKind := .raw }]) := by
+      clear hmelt hidInfo hidEq hmEq
+      induction meltPairs with
+      | nil => exact ⟨[], rfl, fun _ hm => nomatch hm⟩
+      | cons p ps ih =>
+        rcases p with ⟨cn, mi⟩
+        rcases hmProp (cn, mi) (.head _) with ⟨c, hgetC, hcan⟩
+        rcases hrCells.getElem?_wf hgetC with ⟨cell, hcellGet, hcellWf⟩
+        rcases ih (fun q hq => hmProp q (.tail _ hq)) with ⟨tlR, htlEq, htlWf⟩
+        refine ⟨{ cells := idCells ++ [.text cn, coerceCellToScalar cell valueTy], groupMeta := none } :: tlR, ?_, ?_⟩
+        · rw [List.mapM_cons]; dsimp only; rw [hcellGet]; erw [htlEq]; rfl
+        · intro ro hro; rcases List.mem_cons.mp hro with rfl | hrest
+          · exact hidWf.append (.cons (.text _) (.cons (coerceCellToScalar_wf hcan hcellWf) .nil))
+          · exact htlWf ro hrest
+    rcases hmRows with ⟨rlist, hrEq, hrWf⟩
+    exact ⟨rlist, by unfold evalPivotLongerRow; rw [hidEq]; dsimp only [bind, Option.bind]; exact hrEq, hrWf⟩
+  have hmapRows : ∀ (rs : List TableRow),
+      (∀ r ∈ rs, CellsWf prog r.cells cols) →
+      ∃ nested, rs.mapM (evalPivotLongerRow idIdxs meltPairs valueTy) = some nested ∧
+        ∀ rowList ∈ nested, ∀ ro ∈ rowList, CellsWf prog ro.cells
+          ((cols.filter (fun c => !meltCols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+            { name := namesTo, ty := .text, tags := ntTags, bucketed := false, aggKind := .raw },
+            { name := valuesTo, ty := valueTy, tags := vtTags, bucketed := false, aggKind := .raw }]) := by
+    intro rs hrs
+    induction rs with
+    | nil => exact ⟨[], rfl, fun _ hm => nomatch hm⟩
+    | cons r rest ih =>
+      rcases hgoRow r (hrs r (.head _)) with ⟨hd, hhdEq, hhdWf⟩
+      rcases ih (fun r' hr' => hrs r' (.tail _ hr')) with ⟨tl, htlEq, htlWf⟩
+      refine ⟨hd :: tl, by rw [List.mapM_cons, hhdEq]; dsimp only [bind, Option.bind, pure]; rw [htlEq], ?_⟩
+      intro rl hrl ro hro
+      rcases List.mem_cons.mp hrl with rfl | hrest
+      · exact hhdWf ro hro
+      · exact htlWf rl hrest ro hro
+  rcases hmapRows rows hrows with ⟨nested, hnEq, hnWf⟩
+  refine ⟨nested.flatten, by simp only [evalPivotLongerRows, hmEq, bind, Option.bind]; rw [hnEq],
+    RowsWf.of_forall_raw ?_⟩
+  intro ro hro
+  rw [List.mem_flatten] at hro
+  rcases hro with ⟨rl, hrl, hm⟩
+  exact hnWf rl hrl ro hm
 
 theorem checkAggItem_props {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
     {item : AggItem} {cSpec : ColSpec}
@@ -3041,6 +5386,12 @@ theorem checkAggItem_props {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
   cases hop : item.op <;> cases harg : item.arg <;> simp only [hop, harg, bind, Except.bind] at hchk <;> try contradiction
   · -- count, none
     injection hchk with hc; subst hc; exact ⟨rfl, rfl, by dsimp only [AggOp.isBlending]; decide⟩
+  · -- countIf, some re
+    rename_i re
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p => simp only [hre] at hchk; split at hchk <;> try contradiction
+              injection hchk with hc; subst hc; exact ⟨rfl, rfl, by dsimp only [AggOp.isBlending]; decide⟩
   · -- countDistinct, some re
     rename_i re
     cases hre : checkRowExpr prog tEnv inTT.cols re with
@@ -3139,150 +5490,6 @@ theorem checkAggItem_props {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
       have hsv := checkRowExpr_validScalarTy hcols hre
       exact ⟨(ensureOptionScalar_eq_option_base hsv).2, rfl, by dsimp only [AggOp.isBlending]; decide⟩
 
-theorem mem_of_head?_eq_some {α : Type} : ∀ {xs : List α} {x : α}, xs.head? = some x → x ∈ xs
-  | _ :: _, _, h => by injection h with h'; subst h'; exact .head _
-
-theorem mem_of_getLast?_eq_some {α : Type} : ∀ {xs : List α} {x : α}, xs.getLast? = some x → x ∈ xs
-  | [a], _, h => by injection h with h'; subst h'; exact .head _
-  | _ :: b :: bs, _, h => .tail _ (mem_of_getLast?_eq_some (xs := b :: bs) h)
-
-theorem evalAggClean_sound {prog : Program} {op : AggOp} {sTy outTy : ScalarTy} {rawVals : List Val}
-    (hval : validScalarTy prog sTy = true)
-    (hraw : ∀ v ∈ rawVals, ValWf prog v sTy.toTy)
-    (hop :
-      (op = .count ∧ outTy = .int) ∨
-      (op = .countDistinct ∧ outTy = .int) ∨
-      (op = .sum ∧ numericCoreOfScalar? sTy = some outTy) ∨
-      ((op = .mean ∨ op = .median) ∧
-        match numericCoreOfScalar? sTy with
-        | some .int => outTy = .option .float
-        | some nTy => outTy = .option nTy
-        | none => False) ∨
-      ((op = .stddev ∨ op = .variance ∨ ∃ p, op = .percentile p) ∧ outTy = .option .float) ∨
-      ((op = .min ∨ op = .max) ∧ outTy = .option (baseOfScalar sTy)) ∨
-      ((op = .first ∨ op = .last) ∧ outTy = ensureOptionScalar sTy)) :
-    PrimResultWf prog outTy.toTy (evalAggClean op outTy rawVals) := by
-  have hnn := nonNull_wf hval hraw
-  have hsorted : ∀ u ∈ insertionSortBy valLt (rawVals.filterMap (fun v =>
-      match v with | .optNone => none | .optSome inner => some inner | other => some other)),
-      ValWf prog u (baseOfScalar sTy).toTy :=
-    fun u hu => hnn u (mem_insertionSortBy valLt u _ hu)
-  have hCore : ∀ {nTy : ScalarTy}, numericCoreOfScalar? sTy = some nTy → baseOfScalar sTy = nTy ∧
-      (nTy = .int ∨ nTy = .decimal ∨ nTy = .float) := fun hn => numericCoreOfScalar?_props hn
-  rcases hop with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, hsum⟩ | ⟨hmed, hmmTy⟩ | ⟨hstat, rfl⟩ | ⟨hminMax, rfl⟩ | ⟨hfirstLast, rfl⟩
-  · exact checkedInt_sound _
-  · exact checkedInt_sound _
-  · rcases hCore hsum with ⟨hbase, hcases⟩
-    rw [hbase] at hsorted
-    unfold evalAggClean
-    rcases hcases with rfl | rfl | rfl
-    · exact sumSortedInts_sound _ hsorted
-    · exact sumSortedDecimals_sound _ hsorted
-    · exact .ok (.float _)
-  · cases hn : numericCoreOfScalar? sTy with
-    | none => rw [hn] at hmmTy; exact False.elim hmmTy
-    | some nTy =>
-      rw [hn] at hmmTy
-      rcases hCore hn with ⟨hbase, hcases⟩
-      rw [hbase] at hsorted
-      rcases hmed with rfl | rfl
-      · -- mean
-        unfold evalAggClean
-        simp only
-        generalize hsortEq : insertionSortBy valLt (rawVals.filterMap (fun v =>
-          match v with | .optNone => none | .optSome inner => some inner | other => some other)) = sorted at hsorted ⊢
-        split
-        · rcases hcases with rfl | rfl | rfl <;> (subst hmmTy; exact .ok (.optNone _))
-        · rcases hcases with rfl | rfl | rfl
-          · subst hmmTy; exact .ok (.optSome (.float _))
-          · subst hmmTy
-            have hds := sumSortedDecimals_sound sorted hsorted
-            cases hs : sumSortedDecimals sorted with
-            | stopped b => exact .stopped b
-            | outOfFuel => exact .outOfFuel
-            | wrong => rw [hs] at hds; nomatch hds
-            | ok tv =>
-              rw [hs] at hds; cases hds with | ok htv => cases htv with | decimal _ =>
-              simp only
-              cases havg : inDecimalRange _
-              · simp only [Bool.false_eq_true, ↓reduceIte]; exact .stopped _
-              · simp only [↓reduceIte]; exact .ok (.optSome (.decimal havg))
-          · subst hmmTy; exact .ok (.optSome (.float _))
-      · -- median
-        unfold evalAggClean
-        simp only
-        generalize hsortEq : insertionSortBy valLt (rawVals.filterMap (fun v =>
-          match v with | .optNone => none | .optSome inner => some inner | other => some other)) = sorted at hsorted ⊢
-        cases hemp : sorted.isEmpty
-        · have hne : sorted.length > 0 := by
-            cases sorted with
-            | nil => simp at hemp
-            | cons _ _ => simp
-          have hdivLt : sorted.length / 2 < sorted.length := Nat.div_lt_self hne (by decide)
-          have hgetEx : ∃ midV, sorted[sorted.length / 2]? = some midV :=
-            ⟨sorted[sorted.length / 2], List.getElem?_eq_getElem hdivLt⟩
-          rcases hgetEx with ⟨midV, hmidEq⟩
-          have hmMem : midV ∈ sorted := List.mem_of_getElem? hmidEq
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          rcases hcases with rfl | rfl | rfl
-          · subst hmmTy; exact .ok (.optSome (.float _))
-          · subst hmmTy
-            cases hmod : (sorted.length % 2 == 1)
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hge2 : sorted.length ≥ 2 := by
-                have hne1 : sorted.length % 2 ≠ 1 := by simpa using hmod
-                omega
-              have hloLt : sorted.length / 2 - 1 < sorted.length := by omega
-              have hloEq : ∃ loV, sorted[sorted.length / 2 - 1]? = some loV :=
-                ⟨sorted[sorted.length / 2 - 1], List.getElem?_eq_getElem hloLt⟩
-              rcases hloEq with ⟨loV, hloEq⟩
-              have hloMem : loV ∈ sorted := List.mem_of_getElem? hloEq
-              have hloWf := hsorted loV hloMem
-              have hmidWf := hsorted midV hmMem
-              cases hloWf with | decimal _ =>
-              cases hmidWf with | decimal _ =>
-              rw [hloEq, hmidEq]
-              simp only
-              cases havg : inDecimalRange _
-              · simp only [Bool.false_eq_true, ↓reduceIte]; exact .stopped _
-              · simp only [↓reduceIte]; exact .ok (.optSome (.decimal havg))
-            · simp only [↓reduceIte, hmidEq]
-              cases hsorted midV hmMem with | decimal hr =>
-              exact .ok (.optSome (.decimal hr))
-          · subst hmmTy; exact .ok (.optSome (.float _))
-        · simp only [↓reduceIte]
-          rcases hcases with rfl | rfl | rfl <;> (subst hmmTy; exact .ok (.optNone _))
-  · rcases hstat with rfl | rfl | ⟨p, rfl⟩
-    · unfold evalAggClean; simp only; split
-      · exact .ok (.optNone _)
-      · exact .ok (.optSome (.float _))
-    · unfold evalAggClean; simp only; split
-      · exact .ok (.optNone _)
-      · exact .ok (.optSome (.float _))
-    · unfold evalAggClean; simp only; split
-      · exact .ok (.optNone _)
-      · exact .ok (.optSome (.float _))
-  · rcases hminMax with rfl | rfl
-    · unfold evalAggClean; simp only
-      cases hh : (insertionSortBy valLt _).head? with
-      | none => exact .ok (.optNone _)
-      | some v => exact .ok (.optSome (hsorted v (mem_of_head?_eq_some hh)))
-    · unfold evalAggClean; simp only
-      cases hl : (insertionSortBy valLt _).getLast? with
-      | none => exact .ok (.optNone _)
-      | some v => exact .ok (.optSome (hsorted v (mem_of_getLast?_eq_some hl)))
-  · have heqOpt := (ensureOptionScalar_eq_option_base hval).1
-    rcases hfirstLast with rfl | rfl
-    · unfold evalAggClean; simp only
-      rw [heqOpt]
-      cases hh : (rawVals.filterMap _).head? with
-      | none => exact .ok (.optNone _)
-      | some v => exact .ok (.optSome (hnn v (mem_of_head?_eq_some hh)))
-    · unfold evalAggClean; simp only
-      rw [heqOpt]
-      cases hl : (rawVals.filterMap _).getLast? with
-      | none => exact .ok (.optNone _)
-      | some v => exact .ok (.optSome (hnn v (mem_of_getLast?_eq_some hl)))
 
 theorem evalArgOnGroupRows_sound {prog : Program}
     (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
@@ -3317,6 +5524,208 @@ theorem evalArgOnGroupRows_sound {prog : Program}
         · exact hcv
         · exact ih v hrest
 
+theorem applySummaryDerives_props {prog : Program} {env : TyEnv} {gks : List Ident} :
+    ∀ {cols nextCols : List ColSpec} {derives : List (Ident × RowExpr × AggKind)},
+      distinctIdents (cols.map ColSpec.name) = true →
+      (∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true) →
+      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+        (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) →
+      applySummaryDerives prog env cols derives = .ok nextCols →
+      distinctIdents (nextCols.map ColSpec.name) = true ∧
+      (∀ k ∈ gks, (nextCols.find? (fun c => c.name == k)).isSome = true) ∧
+      (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+        (decide (c.aggKind = .groupKey) ↔ gks.contains c.name))
+  | cols, _, [], huniq, hgksFind, hcols, happly => by
+    injection happly with h; subst h; exact ⟨huniq, hgksFind, hcols⟩
+  | cols, nextCols, (name, re, kind) :: rest, huniq, hgksFind, hcols, happly => by
+    unfold applySummaryDerives at happly
+    split at happly
+    · contradiction
+    · rename_i hnotGk
+      simp only [bind, Except.bind] at happly
+      cases hre : checkRowExpr prog env cols re with
+      | error _ => simp [hre] at happly
+      | ok pair =>
+        rcases pair with ⟨sTy, rTags⟩
+        simp only [hre] at happly
+        have hnotGkFalse : (decide (kind = .groupKey) ||
+            (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome) = false := by
+          cases hb : (decide (kind = .groupKey) ||
+              (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome)
+          · rfl
+          · exact absurd hb hnotGk
+        rcases applySummaryDeriveStep_props huniq hgksFind hcols hnotGkFalse hre with
+          ⟨huniq1, hgksFind1, hcols1⟩
+        cases hkind : decide (kind = .blending) with
+        | false =>
+          simp only [hkind, Bool.false_eq_true, ↓reduceIte, Bool.not_true] at happly
+          exact applySummaryDerives_props huniq1 hgksFind1 hcols1 happly
+        | true =>
+          simp only [hkind, ↓reduceIte] at happly
+          split at happly
+          · contradiction
+          · exact applySummaryDerives_props huniq1 hgksFind1 hcols1 happly
+
+theorem dropColsFromRow_sound {prog : Program} (drops : List Ident) :
+    ∀ {cols : List ColSpec} {cells : List Val},
+      CellsWf prog cells cols →
+      CellsWf prog (List.zip cols cells |>.filterMap (fun (c, v) => if drops.contains c.name then none else some v))
+        (cols.filter (fun c => !drops.contains c.name))
+  | [], [], .nil => .nil
+  | c :: cs, v :: vs, .cons hv htl => by
+    simp only [List.zip_cons_cons, List.filterMap_cons, List.filter_cons]
+    cases hd : drops.contains c.name <;> simp only [Bool.false_eq_true, Bool.not_false, Bool.not_true, ↓reduceIte]
+    · exact .cons hv (dropColsFromRow_sound drops htl)
+    · exact dropColsFromRow_sound drops htl
+
+theorem applySummaryPostColRows_sound {prog : Program} {cols : List ColSpec}
+    {name : Ident} {sTy : ScalarTy} {rTags : TagSet} {kind : AggKind}
+    {newVals : List Val} {rows : List TableRow} {dkB : Bool}
+    (huniq : distinctIdents (cols.map ColSpec.name) = true)
+    (hrows : RowsWf prog rows cols true dkB)
+    (hvals : ∀ v ∈ newVals, ValWf prog v sTy.toTy)
+    (hlen : newVals.length = rows.length) :
+    ∃ cols' rows', applySummaryPostColRows cols name sTy rTags kind newVals rows = some (cols', rows') ∧
+      cols' = (if (cols.find? (fun c => c.name == name)).isSome then
+        cols.map (fun c => if c.name == name then { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind } else c)
+      else cols ++ [{ name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }]) ∧
+      RowsWf prog rows' cols' true dkB := by
+  let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }
+  have hneLen : (newVals.length != rows.length) = false := bne_eq_false_iff_eq.mpr hlen
+  unfold applySummaryPostColRows
+  simp only [hneLen, Bool.false_eq_true, ↓reduceIte]
+  cases hf : cols.find? (fun c => c.name == name) with
+  | none =>
+    have hlNone := (lookupColIdx?_none_iff_find?_none cols name).mpr hf
+    simp only [hlNone, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨cols ++ [newCol], (List.zip rows newVals).map (fun (r, v) => { r with cells := r.cells ++ [v] }),
+      rfl, rfl, ?_⟩
+    clear hneLen hlNone hf
+    induction rows generalizing newVals with
+    | nil => cases newVals <;> simp at hlen ⊢; exact .nil _ true dkB
+    | cons r rs ih =>
+      cases newVals with
+      | nil => simp at hlen
+      | cons v vs =>
+        cases hrows with | cons hcells hmeta htl =>
+        simp only [List.zip_cons_cons, List.map_cons]
+        exact .cons (hcells.append (.cons (hvals v (.head _)) .nil)) hmeta
+          (ih htl (fun u hu => hvals u (.tail _ hu)) (by simpa using hlen))
+  | some oldC =>
+    rcases lookupColIdx?_of_find? hf with ⟨idx, hlook, hget⟩
+    simp only [hlook, Option.isSome_some, ↓reduceIte]
+    refine ⟨cols.map (fun c => if c.name == name then newCol else c),
+      (List.zip rows newVals).map (fun (r, v) => { r with cells := r.cells.set idx v }), rfl, rfl, ?_⟩
+    clear hneLen hf
+    induction rows generalizing newVals with
+    | nil => cases newVals <;> simp at hlen ⊢; exact .nil _ true dkB
+    | cons r rs ih =>
+      cases newVals with
+      | nil => simp at hlen
+      | cons v vs =>
+        cases hrows with | cons hcells hmeta htl =>
+        simp only [List.zip_cons_cons, List.map_cons]
+        have hcSet : CellsWf prog (r.cells.set idx v) (cols.map (fun c => if c.name == name then newCol else c)) := by
+          apply cellsWf_set_by_name (fun c => if c.name == name then newCol else c) huniq hlook hcells
+          intro c _
+          split
+          · exact hvals v (.head _)
+          · rfl
+        exact .cons hcSet hmeta (ih htl (fun u hu => hvals u (.tail _ hu)) (by simpa using hlen))
+
+theorem evalSummaryPost_sound {prog : Program} {tEnv : TyEnv} {gks : List Ident}
+    (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
+    (hreSound : ∀ cols r re sTy rTags,
+      (∀ c ∈ cols, validScalarTy prog c.ty = true) →
+      CellsWf prog r.cells cols →
+      checkRowExpr prog tEnv cols re = .ok (sTy, rTags) →
+      PrimResultWf prog sTy.toTy (evalRE cols r re)) :
+    ∀ {derives : List (Ident × RowExpr × AggKind)} {drops : List Ident}
+      {cols outCols0 : List ColSpec} {rows : List TableRow} {dkB : Bool},
+      distinctIdents (cols.map ColSpec.name) = true →
+      (∀ k ∈ gks, (cols.find? (fun c => c.name == k)).isSome = true) →
+      (∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+        (decide (c.aggKind = .groupKey) ↔ gks.contains c.name)) →
+      RowsWf prog rows cols true dkB →
+      applySummaryDerives prog tEnv cols derives = .ok outCols0 →
+      match evalSummaryPost prog tEnv evalRE cols rows derives drops with
+      | .ok (.table resTV) _ =>
+        resTV.cols = outCols0.filter (fun c => !drops.contains c.name) ∧
+        RowsWf prog resTV.rows (outCols0.filter (fun c => !drops.contains c.name)) true dkB
+      | .ok _ _ => False
+      | .stopped _ _ => True
+      | .outOfFuel => True
+      | .jumped _ _ _ => False
+      | .failed _ _ => False
+      | .wrong => False
+  | [], drops, cols, _, rows, dkB, _, _, _, hrows, happly => by
+    unfold applySummaryDerives at happly; injection happly with hc; subst hc
+    unfold evalSummaryPost
+    dsimp only
+    refine ⟨rfl, ?_⟩
+    induction rows with
+    | nil => exact .nil _ true dkB
+    | cons r rs ih =>
+      cases hrows with | cons hcells hmeta htl =>
+      exact .cons (dropColsFromRow_sound drops hcells) hmeta (ih htl)
+  | (name, re, kind) :: rest, drops, cols, outCols0, rows, dkB, huniq, hgksFind, hcols, hrows, happly => by
+    unfold applySummaryDerives at happly
+    split at happly
+    · contradiction
+    · rename_i hnotGk
+      simp only [bind, Except.bind] at happly
+      cases hre : checkRowExpr prog tEnv cols re with
+      | error _ => simp [hre] at happly
+      | ok pair =>
+        rcases pair with ⟨sTy, rTags⟩
+        simp only [hre] at happly
+        have hnotGkFalse : (decide (kind = .groupKey) ||
+            (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome) = false := by
+          cases hb : (decide (kind = .groupKey) ||
+              (cols.find? (fun c => c.name == name && decide (c.aggKind = .groupKey))).isSome)
+          · rfl
+          · exact absurd hb hnotGk
+        have happlyRest : applySummaryDerives prog tEnv
+            (if (cols.find? (fun c => c.name == name)).isSome then
+              cols.map (fun c => if c.name == name then { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind } else c)
+            else cols ++ [{ name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }]) rest = .ok outCols0 := by
+          cases hkind : decide (kind = .blending) with
+          | false => simp only [hkind, Bool.false_eq_true, ↓reduceIte, Bool.not_true] at happly; exact happly
+          | true =>
+            simp only [hkind, ↓reduceIte] at happly
+            split at happly
+            · contradiction
+            · exact happly
+        have hargWf := evalArgOnGroupRows_sound evalRE
+          (fun r hr => hreSound cols r re sTy rTags (fun c hc => (hcols c hc).1) hr hre)
+          rows hrows.to_forall
+        have hargLen : ∀ {vs : List Val}, evalArgOnGroupRows evalRE cols re rows = .ok vs → vs.length = rows.length := by
+          clear happlyRest happly hargWf hreSound
+          intro vs hok
+          induction rows generalizing vs with
+          | nil => simp [evalArgOnGroupRows] at hok; subst hok; rfl
+          | cons r rs ihr =>
+            cases hrows with | cons _ _ hrowsTail =>
+            simp only [evalArgOnGroupRows] at hok
+            cases he1 : evalRE cols r re <;> simp [he1] at hok
+            cases he2 : evalArgOnGroupRows evalRE cols re rs <;> simp [he2] at hok
+            subst hok; simp [ihr hrowsTail he2]
+        unfold evalSummaryPost
+        simp only [hre]
+        cases ha : evalArgOnGroupRows evalRE cols re rows with
+        | stopped _ => trivial
+        | outOfFuel => trivial
+        | wrong => rw [ha] at hargWf; exact hargWf
+        | ok newVals =>
+          rw [ha] at hargWf
+          rcases applySummaryPostColRows_sound huniq hrows hargWf (hargLen ha) (name := name) (sTy := sTy) (rTags := rTags) (kind := kind) with
+            ⟨cols1, rows1, hspEq, hcols1Eq, hrows1⟩
+          simp only [hspEq]
+          rcases applySummaryDeriveStep_props huniq hgksFind hcols hnotGkFalse hre with ⟨huniq1, hgksFind1, hcols1⟩
+          rw [← hcols1Eq] at huniq1 hgksFind1 hcols1
+          rw [← hcols1Eq] at happlyRest
+          exact evalSummaryPost_sound evalRE hreSound huniq1 hgksFind1 hcols1 hrows1 happlyRest
+
 theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
     {aItem : AggItem} {aSpec : ColSpec}
     (hcols : ∀ c ∈ inTT.cols, validScalarTy prog c.ty = true)
@@ -3326,7 +5735,7 @@ theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
       aItem.arg = some re ∧
       checkRowExpr prog tEnv inTT.cols re = .ok (sTy, rTags) ∧
       validScalarTy prog sTy = true ∧
-      ((aItem.op = .countDistinct ∧ aSpec.ty = .int) ∨
+      (((aItem.op = .countIf ∨ aItem.op = .countDistinct) ∧ aSpec.ty = .int) ∨
        (aItem.op = .sum ∧ numericCoreOfScalar? sTy = some aSpec.ty) ∨
        ((aItem.op = .mean ∨ aItem.op = .median) ∧
          match numericCoreOfScalar? sTy with
@@ -3348,7 +5757,15 @@ theorem checkAggItem_op_spec {prog : Program} {tEnv : TyEnv} {inTT : TableTy}
     | ok p =>
       rcases p with ⟨sTy, rTags⟩; simp only [hre] at hchk; split at hchk <;> try contradiction
       injection hchk with hc; subst hc
-      exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre, Or.inl ⟨rfl, rfl⟩⟩
+      exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre, Or.inl ⟨Or.inl rfl, rfl⟩⟩
+  · rename_i re
+    simp only [bind, Except.bind] at hchk
+    cases hre : checkRowExpr prog tEnv inTT.cols re with
+    | error _ => simp [hre] at hchk
+    | ok p =>
+      rcases p with ⟨sTy, rTags⟩; simp only [hre] at hchk; split at hchk <;> try contradiction
+      injection hchk with hc; subst hc
+      exact Or.inr ⟨re, sTy, rTags, rfl, hre, checkRowExpr_validScalarTy hcols hre, Or.inl ⟨Or.inr rfl, rfl⟩⟩
   · rename_i re
     simp only [bind, Except.bind] at hchk
     cases hre : checkRowExpr prog tEnv inTT.cols re with
@@ -3884,11 +6301,11 @@ theorem buildJoinedColsCore_props {prog : Program} {lUpdated rPrepared joinedCol
     {suffixes : Suffixes}
     (hlUniq : distinctIdents (lUpdated.map ColSpec.name) = true)
     (hrUniq : distinctIdents (rPrepared.map ColSpec.name) = true)
-    (hlCProps : ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
-    (hrCProps : ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hlCProps : ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
+    (hrCProps : ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hb : buildJoinedColsCore lUpdated rPrepared suffixes = .ok joinedCols) :
     distinctIdents (joinedCols.map ColSpec.name) = true ∧
-    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     joinedCols.map ColSpec.ty = lUpdated.map ColSpec.ty ++ rPrepared.map ColSpec.ty := by
   unfold buildJoinedColsCore at hb
   dsimp only at hb
@@ -3934,11 +6351,11 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
     {on : JoinOn} {suffixes : Suffixes}
     (hlUniq : distinctIdents (lCols.map ColSpec.name) = true)
     (hrUniq : distinctIdents (rCols.map ColSpec.name) = true)
-    (hlProps : ∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
-    (hrProps : ∀ c ∈ rCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text))
+    (hlProps : ∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
+    (hrProps : ∀ c ∈ rCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true))
     (hb : buildJoinedCols kind lCols rCols on suffixes = .ok joinedCols) :
     distinctIdents (joinedCols.map ColSpec.name) = true ∧
-    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ joinedCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     (match kind with
      | .semi | .anti => joinedCols.map ColSpec.ty = lCols.map ColSpec.ty
      | _ =>
@@ -3957,7 +6374,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
         else { lc with aggKind := .raw })
       lUpdated.map ColSpec.name = lCols.map ColSpec.name ∧
       lUpdated.map ColSpec.ty = lCols.map ColSpec.ty ∧
-      ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+      ∀ c ∈ lUpdated, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
     intro sks
     have hnt : ∀ (cs : List ColSpec),
         (cs.map (fun lc =>
@@ -3995,7 +6412,7 @@ theorem buildJoinedCols_props {prog : Program} {kind : JoinKind} {lCols rCols jo
           aggKind := .raw })
       distinctIdents (rPrepared.map ColSpec.name) = true ∧
       rPrepared.map ColSpec.ty = rFiltered.map (fun rc => if isLO then ensureOptionScalar rc.ty else rc.ty) ∧
-      ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+      ∀ c ∈ rPrepared, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
     intro sks isLO rFiltered rPrepared
     have hnames : rPrepared.map ColSpec.name = rFiltered.map ColSpec.name := by
       dsimp only [rPrepared]; induction rFiltered <;> simp [*]
@@ -4161,12 +6578,12 @@ theorem joinTableRows_sound {prog : Program} (kind : JoinKind)
 theorem mergeUnionCols_props {prog : Program} :
     ∀ {lCols rCols outCols : List ColSpec},
       distinctIdents (lCols.map ColSpec.name) = true →
-      (∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text)) →
+      (∀ c ∈ lCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true)) →
       mergeUnionCols lCols rCols = some outCols →
       outCols.map ColSpec.name = lCols.map ColSpec.name ∧
       outCols.map ColSpec.ty = lCols.map ColSpec.ty ∧
       distinctIdents (outCols.map ColSpec.name) = true ∧
-      (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+      (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
       rCols.map ColSpec.ty = outCols.map ColSpec.ty
   | [], [], _, _, _, hm => by
     unfold mergeUnionCols at hm; injection hm with h'; subst h'
@@ -4300,15 +6717,15 @@ theorem windowFnSpec?_ot_congr {prog : Program} {cols : List ColSpec} {ot1 : Tag
 theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
     {ot1 : TagSet} (ot2 : TagSet) {item : WindowItem}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (happly1 : applyWindowItem cols ot1 item = .ok next1) :
     ∃ next2,
       applyWindowItem cols ot2 item = .ok next2 ∧
       next2.map ColSpec.name = next1.map ColSpec.name ∧
       next2.map ColSpec.ty = next1.map ColSpec.ty ∧
       distinctIdents (next1.map ColSpec.name) = true ∧
-      (∀ c ∈ next1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
-      (∀ c ∈ next2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) := by
+      (∀ c ∈ next1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
+      (∀ c ∈ next2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) := by
   rw [applyWindowItem_eq] at happly1 ⊢
   split at happly1
   · contradiction
@@ -4324,7 +6741,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
       let nc1 : ColSpec := { name := item.name, ty := wTy, tags := ts1, bucketed := false, aggKind := .raw }
       let nc2 : ColSpec := { name := item.name, ty := wTy, tags := ts2, bucketed := false, aggKind := .raw }
       have hncProps1 : ∀ c ∈ (if (cols.find? (fun c => c.name == item.name)).isSome then cols.map (fun c => if c.name == item.name then nc1 else c) else cols ++ [nc1]),
-          validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+          validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
         intro c hc; split at hc
         · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
           split; exact ⟨hwVal, fun h => by simp at h, rfl⟩; exact hcols o ho
@@ -4332,7 +6749,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
           · exact hcols c hl
           · simp at hr; subst hr; exact ⟨hwVal, fun h => by simp at h, rfl⟩
       have hncProps2 : ∀ c ∈ (if (cols.find? (fun c => c.name == item.name)).isSome then cols.map (fun c => if c.name == item.name then nc2 else c) else cols ++ [nc2]),
-          validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+          validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
         intro c hc; split at hc
         · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
           split; exact ⟨hwVal, fun h => by simp at h, rfl⟩; exact hcols o ho
@@ -4364,7 +6781,7 @@ theorem applyWindowItem_props {prog : Program} {cols next1 : List ColSpec}
 theorem evalWindowOnTable_sound {prog : Program} {tv : TableVal} {item : WindowItem}
     {nextCols : List ColSpec}
     (huniq : distinctIdents (tv.cols.map ColSpec.name) = true)
-    (hcols : ∀ c ∈ tv.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcols : ∀ c ∈ tv.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hrows : RowsWf prog tv.rows tv.cols false false)
     (happly : applyWindowItem tv.cols TagSet.empty item = .ok nextCols) :
     ∃ nextTV, evalWindowOnTable tv item nextCols = some nextTV ∧
@@ -4649,12 +7066,12 @@ theorem windowFnSpec?_cols_congr {c1 c2 : List ColSpec} {ot : TagSet} {w : Windo
 theorem evalWindowItems_sound {prog : Program} {ot : TagSet} :
     ∀ (items : List WindowItem) (curTV : TableVal) (outCols : List ColSpec),
       distinctIdents (curTV.cols.map ColSpec.name) = true →
-      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curTV.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV.rows curTV.cols false false →
       applyWindowItems ot curTV.cols items = .ok outCols →
       ∃ winTV, evalWindowItems curTV items = some winTV ∧
         RowsWf prog winTV.rows outCols false false ∧
-        (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+        (∀ c ∈ outCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
   | [], curTV, outCols, _, hcols, hrows, happly => by
     unfold applyWindowItems at happly; injection happly with h'; subst h'
     exact ⟨curTV, rfl, hrows, hcols⟩
@@ -4671,11 +7088,11 @@ theorem evalWindowItems_sound {prog : Program} {ot : TagSet} :
           c2.map ColSpec.name = c1.map ColSpec.name →
           c2.map ColSpec.ty = c1.map ColSpec.ty →
           distinctIdents (c1.map ColSpec.name) = true →
-          (∀ c ∈ c1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
-          (∀ c ∈ c2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+          (∀ c ∈ c1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
+          (∀ c ∈ c2, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
           applyWindowItems ot c1 rem = .ok oc1 →
           ∃ oc2, applyWindowItems ot c2 rem = .ok oc2 ∧ oc2.map ColSpec.ty = oc1.map ColSpec.ty ∧
-            (∀ c ∈ oc1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) := by
+            (∀ c ∈ oc1, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) := by
         intro rem
         induction rem with
         | nil =>
@@ -4816,12 +7233,12 @@ theorem evalWindowItems_sound {prog : Program} {ot : TagSet} :
         RowsWf.of_forall_raw (fun r hr => (hwinRows2.to_forall r hr).congr_ty houtTysEq)
       exact ⟨winTV, rfl, hrowsCast, houtProps⟩
 
-theorem mapPseudonymizeRows_sound {prog : Program} {pc : TagSet} (keyMat : String) {cols outCols : List ColSpec}
+theorem mapPseudonymizeRows_sound {prog : Program} (newTags : ColSpec → TagSet) (keyMat : String) {cols outCols : List ColSpec}
     {cIdx : Nat} {origCol : ColSpec} {col : Ident}
     (huniq : distinctIdents (cols.map ColSpec.name) = true)
     (hlook : lookupColIdx? cols col = some (cIdx, origCol))
     (houtCols : outCols = cols.map (fun c =>
-      if c.name == col then { c with ty := .text, tags := (c.tags.remove "pii").union pc, bucketed := false, aggKind := .raw }
+      if c.name == col then { c with ty := .text, tags := newTags c, bucketed := false, aggKind := .raw }
       else { c with aggKind := .raw })) :
     ∀ (rows : List TableRow),
       (∀ r ∈ rows, CellsWf prog r.cells cols) →
@@ -4832,7 +7249,7 @@ theorem mapPseudonymizeRows_sound {prog : Program} {pc : TagSet} (keyMat : Strin
     have hrWf := hrs r (.head _)
     rcases lookupColIdx?_props hlook with ⟨hgetCol, _⟩
     rcases hrWf.getElem?_wf hgetCol with ⟨origVal, hgetCell, _⟩
-    rcases mapPseudonymizeRows_sound (pc := pc) keyMat huniq hlook houtCols rs
+    rcases mapPseudonymizeRows_sound newTags keyMat huniq hlook houtCols rs
       (fun r' hr' => hrs r' (.tail _ hr')) with ⟨tlRows, htlEq, htlWf⟩
     unfold mapPseudonymizeRows
     simp only [hgetCell, htlEq, bind, Option.bind]
@@ -5003,6 +7420,357 @@ theorem checkSuppressSmallCells_ok {prog : Program} {env : TyEnv} {pc : TagSet}
       repeat (split at h <;> try contradiction)
       injection h with hp
       exact ⟨tt, rfl, hp.symm⟩
+
+theorem fillLiteral_wf {prog : Program} {cTy : ScalarTy} {lit : Literal} {lty : LTy}
+    (hchk : checkLiteral prog TagSet.empty lit = .ok lty)
+    (hty : (decide (lty.ty = cTy.toTy) || decide (lty.ty = (baseOfScalar cTy).toTy)) = true) :
+    ValWf prog (coerceCellToScalar (evalLiteral lit) cTy) cTy.toTy := by
+  have hv := checkLiteral_sound hchk
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at hty
+  rcases hty with h1 | h2
+  · rw [coerceCellToScalar_id (h1 ▸ hv)]; exact h1 ▸ hv
+  · cases cTy with
+    | option inner =>
+      dsimp only [baseOfScalar] at h2
+      have hvin : ValWf prog (evalLiteral lit) inner.toTy := h2 ▸ hv
+      cases lit with
+      | unit =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | bool b =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | int n =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | decimal d =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | float f =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | text s =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | bytes bs =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | date d =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | timestamp ts =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | duration dur =>
+        simp only [evalLiteral] at hvin
+        simp only [evalLiteral, coerceCellToScalar, coerceCellToScalar_id hvin]
+        exact .optSome hvin
+      | noneLit t =>
+        simp only [evalLiteral, coerceCellToScalar]
+        exact .optNone inner.toTy
+    | _ =>
+      dsimp only [baseOfScalar] at h2
+      rw [coerceCellToScalar_id (h2 ▸ hv)]; exact h2 ▸ hv
+
+theorem fillGapsMakeTimeVal_wf {prog : Program} {tTy : ScalarTy} {n : Int} {v : Val}
+    (h : fillGapsMakeTimeVal tTy n = some v) :
+    ValWf prog v tTy.toTy := by
+  cases tTy <;> simp only [fillGapsMakeTimeVal] at h <;> try contradiction
+  · split at h
+    · injection h with e; subst e; exact .int ‹_›
+    · contradiction
+  · injection h with e; subst e; exact .date n
+  · injection h with e; subst e; exact .timestamp n
+
+private theorem str_beq_symm (a b : String) : (a == b) = (b == a) := by
+  cases ha : (a == b) <;> cases hb : (b == a)
+  · rfl
+  · rw [beq_iff_eq.mp hb] at ha; simp at ha
+  · rw [beq_iff_eq.mp ha] at hb; simp at hb
+  · rfl
+
+theorem overZip_find?_props {prog : Program} :
+    ∀ (overCols : List ColSpec) (overKey : List Val) (name : Ident),
+      CellsWf prog overKey overCols →
+      (overCols.map ColSpec.name).contains name = true →
+      ∃ kv, ((overCols.map ColSpec.name).zip overKey).find? (fun p => p.1 == name) = some (name, kv) ∧
+        ∃ oc ∈ overCols, oc.name = name ∧ ValWf prog kv oc.ty.toTy
+  | [], _, _, .nil, hmem => by simp at hmem
+  | oc :: ocs, v :: vs, name, .cons hv htl, hmem => by
+    simp only [List.map_cons, List.contains_cons, List.zip_cons_cons, List.find?] at hmem ⊢
+    by_cases h : (oc.name == name) = true
+    · simp only [h]
+      have hne : oc.name = name := beq_iff_eq.mp h
+      exact ⟨v, by subst hne; rfl, oc, .head _, hne, hv⟩
+    · have hf : (oc.name == name) = false := by cases he : (oc.name == name) <;> simp_all
+      have hf2 : (name == oc.name) = false := str_beq_symm name oc.name ▸ hf
+      simp only [hf2, Bool.false_or] at hmem
+      simp only [hf]
+      rcases overZip_find?_props ocs vs name htl hmem with ⟨kv, hfind, ocf, hocMem, hocName, hkv⟩
+      exact ⟨kv, hfind, ocf, .tail _ hocMem, hocName, hkv⟩
+
+theorem overZip_find?_eq_none :
+    ∀ (over : List Ident) (overKey : List Val) (name : Ident),
+      over.contains name = false →
+      (over.zip overKey).find? (fun p => p.1 == name) = none
+  | [], _, _, _ => by simp
+  | _, [], _, _ => by simp
+  | k :: ks, v :: vs, name, hnot => by
+    simp only [List.contains_cons, Bool.or_eq_false_iff] at hnot
+    have hk : (k == name) = false := str_beq_symm k name ▸ hnot.1
+    simp only [List.zip_cons_cons, List.find?, hk]
+    exact overZip_find?_eq_none ks vs name hnot.2
+
+theorem filterMap_find?_col_props (cols : List ColSpec) :
+    ∀ (over : List Ident),
+      (∀ k ∈ over, (cols.find? (fun c => c.name == k)).isSome = true) →
+      let overCols := over.filterMap (fun k => cols.find? (fun c => c.name == k))
+      overCols.map ColSpec.name = over ∧
+      ∀ oc ∈ overCols, ∃ origC, cols.find? (fun c => c.name == oc.name) = some origC ∧ origC.ty = oc.ty
+  | [], _ => ⟨rfl, fun _ hm => nomatch hm⟩
+  | k :: ks, hall => by
+    have hk := hall k (.head _)
+    rw [Option.isSome_iff_exists] at hk
+    rcases hk with ⟨c, hfind⟩
+    have hcname : c.name = k :=
+      beq_iff_eq.mp (List.find?_some (p := fun (x : ColSpec) => x.name == k) hfind)
+    rcases filterMap_find?_col_props cols ks (fun m hm => hall m (.tail _ hm)) with ⟨ihMap, ihProps⟩
+    refine ⟨?_, ?_⟩
+    · simp only [List.filterMap_cons, hfind, List.map_cons, hcname, ihMap]
+    · intro oc hoc
+      simp only [List.filterMap_cons, hfind, List.mem_cons] at hoc
+      rcases hoc with rfl | hrest
+      · exact ⟨_, hcname ▸ hfind, rfl⟩
+      · exact ihProps oc hrest
+
+private theorem find_unique_of_mem_s {c : ColSpec} :
+    ∀ {cols : List ColSpec},
+      distinctIdents (cols.map ColSpec.name) = true →
+      c ∈ cols →
+      cols.find? (fun x => x.name == c.name) = some c
+  | [], _, hm => nomatch hm
+  | d :: ds, huniq, hm => by
+    rcases distinctIdents_not_mem huniq with ⟨hdnot, hds⟩
+    simp only [List.find?]
+    rcases List.mem_cons.mp hm with rfl | htl
+    · simp
+    · have hne : (d.name == c.name) = false := by
+        cases hdo : (d.name == c.name)
+        · rfl
+        · exfalso; exact hdnot ((beq_iff_eq.mp hdo) ▸ List.mem_map_of_mem htl)
+      simp only [hne]
+      exact find_unique_of_mem_s hds htl
+
+theorem fillGapsRowCells_sound {prog : Program} {cols : List ColSpec}
+    {timeCol : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tCol : ColSpec} {tVal : Val}
+    {overCols : List ColSpec} {overKey : List Val} {existing? : Option TableRow}
+    (huniq : distinctIdents (cols.map ColSpec.name) = true)
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true)
+    (htFind : cols.find? (fun c => c.name == timeCol) = some tCol)
+    (htValWf : ValWf prog tVal tCol.ty.toTy)
+    (hoverNames : overCols.map ColSpec.name = over)
+    (hoverFind : ∀ oc ∈ overCols, ∃ origC, cols.find? (fun c => c.name == oc.name) = some origC ∧ origC.ty = oc.ty)
+    (hoverKeyWf : CellsWf prog overKey overCols)
+    (hfillOk : ∀ c ∈ cols.filter (fun c => c.name != timeCol && !over.contains c.name),
+      match fill.find? (fun (fn, _) => fn == c.name) with
+      | some (_, lit) => ∃ lty, checkLiteral prog TagSet.empty lit = .ok lty ∧
+        (decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)) = true
+      | none => True)
+    (hexWf : ∀ r, existing? = some r → CellsWf prog r.cells cols) :
+    ∀ (pairs : List (ColSpec × Nat)),
+      (∀ p ∈ pairs, cols[p.2]? = some p.1) →
+      ∃ cells,
+        fillGapsRowCells timeCol over fill overKey tVal existing? pairs = some cells ∧
+        CellsWf prog cells ((pairs.map Prod.fst).map (fillGapsOutCol timeCol over fill newRowTags orderTags))
+  | [], _ => ⟨[], rfl, .nil⟩
+  | (c, ci) :: rest, hpairs => by
+    have hcGet : cols[ci]? = some c := hpairs (c, ci) (.head _)
+    have hcMem : c ∈ cols := List.mem_of_getElem? hcGet
+    have hcValid : validScalarTy prog c.ty = true := hcols c hcMem
+    rcases fillGapsRowCells_sound huniq hcols htFind htValWf hoverNames hoverFind hoverKeyWf hfillOk hexWf
+      rest (fun p hp => hpairs p (.tail _ hp)) with ⟨tl, htlEq, htlWf⟩
+    unfold fillGapsRowCells
+    by_cases htime : (c.name == timeCol) = true
+    · have hceq : c = tCol := by
+        have hf1 := find_unique_of_mem_s huniq hcMem
+        have hname : c.name = timeCol := beq_iff_eq.mp htime
+        rw [hname, htFind] at hf1; injection hf1 with hc; exact hc.symm
+      refine ⟨tVal :: tl, by simp only [htime, ↓reduceIte, bind, Option.bind]; rw [htlEq], ?_⟩
+      change CellsWf prog (tVal :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+      unfold fillGapsOutCol; simp only [htime, Bool.true_or, ↓reduceIte]
+      exact .cons (hceq ▸ htValWf) htlWf
+    · have htimeF : (c.name == timeCol) = false := by cases he : (c.name == timeCol) <;> simp_all
+      by_cases hover : over.contains c.name = true
+      · have hover' : (overCols.map ColSpec.name).contains c.name = true := hoverNames ▸ hover
+        rcases overZip_find?_props overCols overKey c.name hoverKeyWf hover' with
+          ⟨kv, hfindZip, oc, hocMem, hocName, hkvWf⟩
+        rw [hoverNames] at hfindZip
+        rcases hoverFind oc hocMem with ⟨origC, horigFind, horigTy⟩
+        have hceq : origC = c := by
+          have hf1 := find_unique_of_mem_s huniq hcMem
+          rw [hocName] at horigFind; rw [hf1] at horigFind; injection horigFind with hc; exact hc.symm
+        have hkvWfC : ValWf prog kv c.ty.toTy := by
+          rw [← hceq, horigTy]; exact hkvWf
+        refine ⟨kv :: tl, by simp only [htimeF, Bool.false_eq_true, ↓reduceIte]; rw [hfindZip]; dsimp only [bind, Option.bind]; rw [htlEq], ?_⟩
+        change CellsWf prog (kv :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+        unfold fillGapsOutCol; simp only [htimeF, hover, Bool.or_true, ↓reduceIte]
+        exact .cons hkvWfC htlWf
+      · have hoverF : over.contains c.name = false := by cases he : over.contains c.name <;> simp_all
+        have hzipNone := overZip_find?_eq_none over overKey c.name hoverF
+        have hfltMem : c ∈ cols.filter (fun x => x.name != timeCol && !over.contains x.name) := by
+          rw [List.mem_filter]; refine ⟨hcMem, ?_⟩
+          simp only [bne, htimeF, Bool.not_false, Bool.true_and, Bool.not_eq_true']
+          exact hoverF
+        have hfc := hfillOk c hfltMem
+        cases hfillFind : fill.find? (fun (fn, _) => fn == c.name) with
+        | some p =>
+          rcases p with ⟨fn, lit⟩
+          rw [hfillFind] at hfc
+          rcases hfc with ⟨lty, hlitChk, hlitTy⟩
+          cases hex : existing? with
+          | none =>
+            refine ⟨coerceCellToScalar (evalLiteral lit) c.ty :: tl,
+              by simp only [htimeF, Bool.false_eq_true, ↓reduceIte]; rw [hzipNone]; dsimp only [bind, Option.bind]; rw [← hex, htlEq], ?_⟩
+            change CellsWf prog (_ :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+            unfold fillGapsOutCol; simp only [htimeF, hoverF, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hfillFind, Option.isSome_some]
+            exact .cons (fillLiteral_wf hlitChk hlitTy) htlWf
+          | some r =>
+            rcases (hexWf r hex).getElem?_wf hcGet with ⟨cell, hgetCell, hcellWf⟩
+            refine ⟨cell :: tl,
+              by simp only [htimeF, Bool.false_eq_true, ↓reduceIte]; rw [hzipNone]; dsimp only [bind, Option.bind]; rw [hgetCell]; dsimp only [bind, Option.bind]; rw [← hex, htlEq], ?_⟩
+            change CellsWf prog (cell :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+            unfold fillGapsOutCol; simp only [htimeF, hoverF, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hfillFind, Option.isSome_some]
+            exact .cons hcellWf htlWf
+        | none =>
+          cases hex : existing? with
+          | none =>
+            refine ⟨.optNone :: tl,
+              by simp only [htimeF, Bool.false_eq_true, ↓reduceIte]; rw [hzipNone]; dsimp only [bind, Option.bind]; rw [← hex, htlEq], ?_⟩
+            change CellsWf prog (.optNone :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+            unfold fillGapsOutCol; simp only [htimeF, hoverF, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hfillFind, Option.isSome_none]
+            exact .cons (optNone_ensureOption_sound c.ty) htlWf
+          | some r =>
+            rcases (hexWf r hex).getElem?_wf hcGet with ⟨raw, hgetRaw, hrawWf⟩
+            refine ⟨wrapIntoOptionVal c.ty raw :: tl,
+              by simp only [htimeF, Bool.false_eq_true, ↓reduceIte]; rw [hzipNone]; dsimp only [bind, Option.bind]; rw [hgetRaw]; dsimp only [bind, Option.bind]; rw [← hex, htlEq], ?_⟩
+            change CellsWf prog (_ :: tl) (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _)
+            unfold fillGapsOutCol; simp only [htimeF, hoverF, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hfillFind, Option.isSome_none]
+            exact .cons (wrapIntoOptionVal_sound hcValid hrawWf) htlWf
+
+theorem fillGapsRange_sound {prog : Program} {cols : List ColSpec}
+    {timeCol : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tCol : ColSpec} {tIdx : Nat}
+    {step maxT : Int} {overCols : List ColSpec} {overKey : List Val}
+    {grows : List TableRow}
+    (huniq : distinctIdents (cols.map ColSpec.name) = true)
+    (hcols : ∀ c ∈ cols, validScalarTy prog c.ty = true)
+    (htFind : cols.find? (fun c => c.name == timeCol) = some tCol)
+    (hoverNames : overCols.map ColSpec.name = over)
+    (hoverFind : ∀ oc ∈ overCols, ∃ origC, cols.find? (fun c => c.name == oc.name) = some origC ∧ origC.ty = oc.ty)
+    (hoverKeyWf : CellsWf prog overKey overCols)
+    (hfillOk : ∀ c ∈ cols.filter (fun c => c.name != timeCol && !over.contains c.name),
+      match fill.find? (fun (fn, _) => fn == c.name) with
+      | some (_, lit) => ∃ lty, checkLiteral prog TagSet.empty lit = .ok lty ∧
+        (decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)) = true
+      | none => True)
+    (hgrowsWf : ∀ r ∈ grows, CellsWf prog r.cells cols) :
+    ∀ (budget : Nat) (cur : Int),
+      fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows budget cur = .error true ∨
+      ∃ rows rem',
+        fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows budget cur = .ok (rows, rem') ∧
+        ∀ r ∈ rows, CellsWf prog r.cells (cols.map (fillGapsOutCol timeCol over fill newRowTags orderTags))
+  | 0, _ => Or.inl rfl
+  | rem + 1, cur => by
+    unfold fillGapsRange
+    by_cases hgt : cur > maxT
+    · simp only [hgt, ↓reduceIte]
+      exact Or.inr ⟨[], rem + 1, rfl, fun _ hm => nomatch hm⟩
+    · simp only [hgt, ↓reduceIte]
+      cases hm : fillGapsMakeTimeVal tCol.ty cur with
+      | none => exact Or.inr ⟨[], rem + 1, rfl, fun _ hm => nomatch hm⟩
+      | some tVal =>
+        dsimp only
+        have htValWf : ValWf prog tVal tCol.ty.toTy := fillGapsMakeTimeVal_wf hm
+        have hexWf : ∀ r, grows.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false) = some r → CellsWf prog r.cells cols :=
+          fun r hr => hgrowsWf r (List.mem_of_find?_eq_some hr)
+        have hzip := zipIdx_props_aux 0 cols
+        rcases fillGapsRowCells_sound (existing? := grows.find? (fun r =>
+            match r.cells[tIdx]? with
+            | some v => valEq v tVal
+            | none => false))
+          huniq hcols htFind htValWf hoverNames hoverFind hoverKeyWf hfillOk hexWf
+          cols.zipIdx (fun p hp => (hzip.2 p hp).2) with ⟨cells, hcellsEq, hcellsWf⟩
+        have hmapCols : (cols.zipIdx.map Prod.fst).map (fillGapsOutCol timeCol over fill newRowTags orderTags) =
+            cols.map (fillGapsOutCol timeCol over fill newRowTags orderTags) := by
+          rw [hzip.1]
+        rw [hmapCols] at hcellsWf
+        erw [hcellsEq]
+        dsimp only
+        rcases fillGapsRange_sound huniq hcols htFind hoverNames hoverFind hoverKeyWf hfillOk hgrowsWf rem (cur + step) with
+          hoof | ⟨tl, rem', htlEq, htlWf⟩
+        · rw [hoof]; exact Or.inl rfl
+        · rw [htlEq]; refine Or.inr ⟨_ :: tl, rem', rfl, ?_⟩
+          intro r hr; rcases List.mem_cons.mp hr with rfl | hrest
+          · exact hcellsWf
+          · exact htlWf r hrest
+
+theorem evalFillGapsPartitions_sound {prog : Program} {tv : TableVal}
+    {col : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tCol : ColSpec} {tIdx : Nat}
+    {step : Int} {overCols : List ColSpec}
+    (huniq : distinctIdents (tv.cols.map ColSpec.name) = true)
+    (hcols : ∀ c ∈ tv.cols, validScalarTy prog c.ty = true)
+    (hrows : ∀ r ∈ tv.rows, CellsWf prog r.cells tv.cols)
+    (htFind : tv.cols.find? (fun c => c.name == col) = some tCol)
+    (hoverNames : overCols.map ColSpec.name = over)
+    (hoverFind : ∀ oc ∈ overCols, ∃ origC, tv.cols.find? (fun c => c.name == oc.name) = some origC ∧ origC.ty = oc.ty)
+    (hfillOk : ∀ c ∈ tv.cols.filter (fun c => c.name != col && !over.contains c.name),
+      match fill.find? (fun (fn, _) => fn == c.name) with
+      | some (_, lit) => ∃ lty, checkLiteral prog TagSet.empty lit = .ok lty ∧
+        (decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)) = true
+      | none => True) :
+    ∀ (parts : List (List Val)) (budget : Nat),
+      (∀ ok ∈ parts, CellsWf prog ok overCols) →
+      evalFillGapsPartitions tv col tCol tIdx step over fill budget parts = .error true ∨
+      ∃ outRows,
+        evalFillGapsPartitions tv col tCol tIdx step over fill budget parts = .ok outRows ∧
+        ∀ r ∈ outRows, CellsWf prog r.cells (tv.cols.map (fillGapsOutCol col over fill newRowTags orderTags))
+  | [], _, _ => Or.inr ⟨[], rfl, fun _ hm => nomatch hm⟩
+  | overKey :: rest, budget, hparts => by
+    unfold evalFillGapsPartitions
+    dsimp only
+    cases hts : insertionSortBy (fun a b => decide (a < b))
+        ((tv.rows.filter (fun r => match extractKeyVals tv.cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+          (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)) with
+    | nil =>
+      exact evalFillGapsPartitions_sound (newRowTags := newRowTags) (orderTags := orderTags) huniq hcols hrows htFind hoverNames hoverFind hfillOk rest budget
+        (fun k hk => hparts k (.tail _ hk))
+    | cons minT tl =>
+      dsimp only
+      have hgrowsWf : ∀ r ∈ tv.rows.filter (fun r => match extractKeyVals tv.cols over r with | some kv => valListEq kv overKey | none => false),
+          CellsWf prog r.cells tv.cols := fun r hr => hrows r (List.mem_filter.mp hr).1
+      rcases fillGapsRange_sound (newRowTags := newRowTags) (orderTags := orderTags) (tIdx := tIdx) (step := step) (maxT := tl.getLastD minT)
+        huniq hcols htFind hoverNames hoverFind (hparts overKey (.head _)) hfillOk hgrowsWf
+        budget minT with hoof | ⟨partRows, rem', hpartEq, hpartWf⟩
+      · erw [hoof]; exact Or.inl rfl
+      · erw [hpartEq]; dsimp only
+        rcases evalFillGapsPartitions_sound (newRowTags := newRowTags) (orderTags := orderTags) huniq hcols hrows htFind hoverNames hoverFind hfillOk rest rem'
+          (fun k hk => hparts k (.tail _ hk)) with hoof2 | ⟨restRows, hrestEq, hrestWf⟩
+        · rw [hoof2]; exact Or.inl rfl
+        · rw [hrestEq]; refine Or.inr ⟨partRows ++ restRows, rfl, ?_⟩
+          intro r hr; rcases List.mem_append.mp hr with hp | hrest
+          · exact hpartWf r hp
+          · exact hrestWf r hrest
 
 def PlanSoundAt (fuel : Nat) (prog : Program) : Prop :=
   checkProgram prog = .ok () →
@@ -5390,14 +8158,14 @@ theorem eval_fuel_sound (prog : Program) :
         | error _ => simp [hs] at hchk
         | ok scrutLTy =>
           simp only [hs] at hchk
-          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags with
+          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags with
           | error _ => simp [hsp] at hchk
           | ok specs =>
             simp only [hsp] at hchk
             split at hchk <;> try contradiction
             rename_i harmsExhaust
             simp only [Bool.not_eq_true, Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq] at harmsExhaust
-            cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.effectiveTags) inSpec specs arms with
+            cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec specs arms with
             | error _ => simp [ha] at hchk
             | ok armLTys =>
               simp only [ha] at hchk
@@ -5419,7 +8187,7 @@ theorem eval_fuel_sound (prog : Program) :
                 | ok sVal w1 =>
                   dsimp only
                   rw [houtS] at hevS; cases hevS with | ok hsWf hw1 =>
-                  rcases matchCaseVal_sound hsWf hsp (armPc := pc.union scrutLTy.effectiveTags) with
+                  rcases matchCaseVal_sound hsWf hsp (armPc := pc.union scrutLTy.tags) with
                     ⟨cName, fieldLTys, typedVals, hmatch, hspecFind, htvFst, htvWf⟩
                   rw [hmatch]; dsimp only
                   rcases checkCaseArms_props ha with ⟨harmsInSpecs, harmFindProp⟩
@@ -5439,7 +8207,7 @@ theorem eval_fuel_sound (prog : Program) :
                   have hneF : (binders.length != typedVals.length) = false :=
                     bne_eq_false_iff_eq.mpr (hbindLen.trans htvLen.symm)
                   simp only [hneF, Bool.false_eq_true, ↓reduceIte]
-                  rcases envWf_armEntries binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags)))
+                  rcases envWf_armEntries binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))
                     (typedVals.map Prod.snd) typedVals env (by simp [hbindLen]) htvFst rfl htvWf henv with
                     ⟨harmEnvWf, harmTyEq⟩
                   have haTyEq : aLTy.ty = firstLTy.ty := by
@@ -5447,7 +8215,7 @@ theorem eval_fuel_sound (prog : Program) :
                     · rfl
                     · exact of_decide_eq_true ((List.all_eq_true.mp hallSameTy) aLTy hrest)
                   rw [extendTyEnv, ← harmTyEq] at haChk
-                  exact (ihE hprog _ jenv (pc.union scrutLTy.effectiveTags) inSpec w1 armBody aLTy
+                  exact (ihE hprog _ jenv (pc.union scrutLTy.tags) inSpec w1 armBody aLTy
                     harmEnvWf hw1 haChk).cast_ty haTyEq
       | lam params fnPc retLTy body =>
         dsimp only
@@ -5869,7 +8637,6 @@ theorem eval_fuel_sound (prog : Program) :
         dsimp only
         unfold checkExpr at hchk
         split at hchk <;> try contradiction
-        split at hchk <;> try contradiction
         simp only [bind, Except.bind] at hchk
         cases hm : checkExpr prog (envToTyEnv env) [] pc inSpec msgExpr with
         | error _ => simp [hm] at hchk
@@ -6213,7 +8980,7 @@ theorem eval_fuel_sound (prog : Program) :
                     induction tt.cols <;> simp [*]
                   rw [hn]; exact httUniq
                 have hinitProps : ∀ c ∈ tv.cols.map (fun c => { c with aggKind := .raw }),
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   rw [hcolsEq]; intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                   exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
                 have hinitRows : RowsWf prog (tv.rows.map (fun r => { r with groupMeta := none }))
@@ -6297,6 +9064,50 @@ theorem eval_fuel_sound (prog : Program) :
                 · rfl
               rcases dedupTableRows_sound (outCols := tt.cols.map (fun c => { c with aggKind := .raw }))
                 (by rw [hcolsEq]; exact (map_ty_with_aggKind tt.cols .raw).symm) hkeysExist [] tv.rows
+                (hcolsEq ▸ hrows.to_forall) with ⟨outRows, hdedup, houtRowsWf⟩
+              simp only [hdedup]
+              exact .ok (.table (by rw [hcolsEq]) (resetRawTableSchemaWf httUniq httProps _ _) houtRowsWf) hw1
+      | dedupeBy inp keys orderBy keep =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases inP <;> try contradiction
+          case table tt =>
+            dsimp only at hchk
+            split at hchk <;> try contradiction
+            split at hchk <;> try contradiction
+            rename_i hkeysOk
+            split at hchk <;> try contradiction
+            rename_i hordsOk
+            injection hchk with hp; subst hp
+            simp only [Bool.not_eq_true, Bool.not_eq_false', List.all_eq_true] at hkeysOk hordsOk
+            have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+            cases houtI : evalPlan fuel' prog env pc w inp with
+            | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+            | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+            | outOfFuel => exact .outOfFuel
+            | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+            | wrong => rw [houtI] at hevI; nomatch hevI
+            | ok iv w1 =>
+              rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+              cases hiv with | @table tv _ hcols hschema hrows =>
+              have hcolsEq : tv.cols = tt.cols := hcols
+              rcases tableSchemaWf_cols_props (by simpa [PlanTy.toLTy] using hschema) with ⟨httUniq, httProps⟩
+              have hkeysExist : ∀ k ∈ keys, (tv.cols.find? (fun c => c.name == k)).isSome = true := by
+                rw [hcolsEq]; intro k hk
+                have hk0 := hkeysOk k hk
+                unfold TableTy.findCol? at hk0
+                cases hfk : tt.cols.find? (fun c => c.name == k) <;> simp [hfk] at hk0 ⊢
+              have hordsExist : ∀ kd ∈ orderBy, (tv.cols.find? (fun c => c.name == kd.1)).isSome = true := by
+                rw [hcolsEq]; intro kd hkd
+                have hk0 := hordsOk kd.1 (List.mem_map_of_mem hkd)
+                unfold TableTy.findCol? at hk0
+                cases hfk : tt.cols.find? (fun c => c.name == kd.1) <;> simp [hfk] at hk0 ⊢
+              rcases dedupeByTableRows_sound keep (outCols := tt.cols.map (fun c => { c with aggKind := .raw }))
+                (by rw [hcolsEq]; exact (map_ty_with_aggKind tt.cols .raw).symm) hkeysExist hordsExist tv.rows
                 (hcolsEq ▸ hrows.to_forall) with ⟨outRows, hdedup, houtRowsWf⟩
               simp only [hdedup]
               exact .ok (.table (by rw [hcolsEq]) (resetRawTableSchemaWf httUniq httProps _ _) houtRowsWf) hw1
@@ -6753,7 +9564,7 @@ theorem eval_fuel_sound (prog : Program) :
                     split at hchk <;> try contradiction
                     rename_i hd; simp only [Bool.not_eq_true', Bool.not_eq_false] at hd
                     injection hchk with hp
-                    exact ⟨aggCols, c.tags, rfl, hd, hp.symm, fun _ => ⟨dk, rfl, by simp [hfc]⟩⟩
+                    exact ⟨aggCols, prog.colFullTags c, rfl, hd, hp.symm, fun _ => ⟨dk, rfl, by simp [hfc]⟩⟩
             rcases hsumExtract with ⟨aggCols, dkTags, hagg, houtDist, hp, hdkSomeProp⟩
             subst hp
             rw [hchkTrue]; dsimp only
@@ -6814,6 +9625,175 @@ theorem eval_fuel_sound (prog : Program) :
                 (fun c hc => (httProps c hc).1) hrows.to_forall rfl rfl rfl houtSchemaWf hdkIdxSome hagg
                 (fun r re sTy rTags hrC hre => ihRE hprog env tt.cols r re sTy rTags henv (fun c hc => (httProps c hc).1) hrC hre)
                 _ hsortedGksWf
+      | summaryPost inp derives drops =>
+        have hchkTrue := checkPlan_inSpec_true hchk
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases inP <;> try contradiction
+          case table tt =>
+            dsimp only at hchk
+            split at hchk <;> try contradiction
+            rename_i httSumTrue
+            simp only [Bool.not_eq_true'] at httSumTrue
+            have httSum : tt.summarized = true := by
+              cases hb : tt.summarized; simp [hb] at httSumTrue; rfl
+            cases ha : applySummaryDerives prog (envToTyEnv env) tt.cols derives with
+            | error _ => rw [ha] at hchk; contradiction
+            | ok outCols0 =>
+              rw [ha] at hchk; dsimp only at hchk
+              split at hchk <;> try contradiction
+              rename_i hdropsOk
+              split at hchk <;> try contradiction
+              rename_i houtOk
+              injection hchk with hp; subst hp
+              rw [hchkTrue]; dsimp only
+              have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+              cases houtI : evalPlan fuel' prog env pc w inp with
+              | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | outOfFuel => exact .outOfFuel
+              | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+              | wrong => rw [houtI] at hevI; nomatch hevI
+              | ok iv w1 =>
+                rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+                cases hiv with | @table tv _ hcols hschema hrows =>
+                have hcolsEq : tv.cols = tt.cols := hcols
+                have httWf : TableSchemaWf prog tt = true := by simpa [PlanTy.toLTy] using hschema
+                have httInvs : distinctIdents (tt.cols.map ColSpec.name) = true ∧
+                    (∀ k ∈ tt.groupedBy.getD [], (tt.cols.find? (fun c => c.name == k)).isSome = true) ∧
+                    (∀ c ∈ tt.cols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧
+                      (decide (c.aggKind = .groupKey) ↔ (tt.groupedBy.getD []).contains c.name)) ∧
+                    distinctIdents (tt.groupedBy.getD []) = true := by
+                  rcases tableSchemaWf_cols_props httWf with ⟨huniq, hcp⟩
+                  unfold TableSchemaWf at httWf
+                  dsimp only at httWf
+                  simp only [Bool.and_eq_true, List.all_eq_true] at httWf
+                  cases hg : tt.groupedBy with
+                  | none =>
+                    simp only [hg, Option.getD_none, List.contains_nil] at httWf ⊢
+                    refine ⟨huniq, (fun _ hm => nomatch hm), fun c hc => ?_, rfl⟩
+                    rcases hcp c hc with ⟨hv, hb⟩
+                    exact ⟨hv, hb, by simpa [hg] using (httWf.1.2 c hc).2⟩
+                  | some ks =>
+                    simp only [hg, Bool.and_eq_true, List.all_eq_true, Option.getD_some] at httWf ⊢
+                    refine ⟨huniq, httWf.2.2, fun c hc => ?_, httWf.2.1⟩
+                    rcases hcp c hc with ⟨hv, hb⟩
+                    exact ⟨hv, hb, by simpa [hg] using (httWf.1.2 c hc).2⟩
+                rcases applySummaryDerives_props httInvs.1 httInvs.2.1 httInvs.2.2.1 ha with
+                  ⟨hu0, hgks0, hc0⟩
+                have hdropsNotGks : ∀ k ∈ tt.groupedBy.getD [], drops.contains k = false := by
+                  simp only [Bool.not_eq_true, Bool.or_eq_false_iff, Bool.not_eq_false',
+                    List.all_eq_true, Bool.and_eq_true] at hdropsOk
+                  intro k hk
+                  cases hd : drops.contains k with
+                  | false => rfl
+                  | true =>
+                    exfalso
+                    have hkd := (hdropsOk.2 k (List.contains_iff_mem.mp hd)).1
+                    simp only [List.contains_iff_mem.mpr hk, Bool.not_true] at hkd
+                    contradiction
+                simp only [Bool.not_eq_true, Bool.or_eq_false_iff, Bool.not_eq_false'] at houtOk
+                have houtUniq : distinctIdents ((outCols0.filter (fun c => !drops.contains c.name)).map ColSpec.name) = true := houtOk.2
+                have houtSchemaWf : TableSchemaWf prog {
+                    cols := outCols0.filter (fun c => !drops.contains c.name)
+                    rowTags := tt.rowTags
+                    orderTags := tt.orderTags
+                    groupedBy := tt.groupedBy
+                    summarized := true
+                    distinctBy := tt.distinctBy } = true := by
+                  unfold TableSchemaWf
+                  dsimp only
+                  cases hg : tt.groupedBy with
+                  | none =>
+                    simp only [hg, Option.getD_none, List.contains_nil, Bool.and_eq_true, List.all_eq_true, Bool.and_true] at httInvs ⊢
+                    refine ⟨houtUniq, fun c hc => ?_⟩
+                    rcases hc0 c (List.mem_filter.mp hc).1 with ⟨hv, hb, hgk⟩
+                    refine ⟨⟨hv, ?_⟩, decide_eq_true (by simpa [hg] using hgk)⟩
+                    cases hbk : c.bucketed <;> simp [hbk, hb]
+                  | some ks =>
+                    simp only [hg, Option.getD_some, Bool.and_eq_true, List.all_eq_true] at httInvs ⊢
+                    refine ⟨⟨houtUniq, fun c hc => ?_⟩, httInvs.2.2.2, fun k hk => ?_⟩
+                    · rcases hc0 c (List.mem_filter.mp hc).1 with ⟨hv, hb, hgk⟩
+                      refine ⟨⟨hv, ?_⟩, decide_eq_true (Bool.eq_iff_iff.mpr (by simpa [hg] using hgk))⟩
+                      cases hbk : c.bucketed <;> simp [hbk, hb]
+                    · have hsk := hgks0 k (by simp [hg, hk])
+                      rw [Option.isSome_iff_exists] at hsk
+                      rcases hsk with ⟨orig, horigFind⟩
+                      have horigIn := List.mem_of_find?_eq_some horigFind
+                      have horigName := find?_name_eq ColSpec.name horigFind
+                      have hnotD : !drops.contains orig.name = true := by rw [horigName, hdropsNotGks k (by simp [hg, hk])]; rfl
+                      have horigF : orig ∈ outCols0.filter (fun c => !drops.contains c.name) :=
+                        List.mem_filter.mpr ⟨horigIn, hnotD⟩
+                      have hfind := list_find?_of_mem_name ColSpec.name houtUniq horigF
+                      rw [horigName] at hfind; unfold TableTy.findCol?; rw [hfind]; rfl
+                have hrowsSum : RowsWf prog tv.rows tt.cols true tt.distinctBy.isSome := by
+                  simpa [PlanTy.toLTy, httSum, hcolsEq] using hrows
+                have hpost := evalSummaryPost_sound (gks := tt.groupedBy.getD []) (drops := drops) (evalRowExpr fuel' prog env)
+                  (fun cols r re sTy rTags hcv hrC hre => ihRE hprog env cols r re sTy rTags henv hcv hrC hre)
+                  httInvs.1 httInvs.2.1 httInvs.2.2.1 hrowsSum ha
+                dsimp only; rw [hcolsEq]
+                cases hpOut : evalSummaryPost prog (envToTyEnv env) (evalRowExpr fuel' prog env) tt.cols tv.rows derives drops with
+                | stopped b _ => rw [hpOut] at hpost; exact .stopped b hw1
+                | outOfFuel => exact .outOfFuel
+                | jumped _ _ _ => rw [hpOut] at hpost; exact False.elim hpost
+                | failed _ _ => rw [hpOut] at hpost; exact False.elim hpost
+                | wrong => rw [hpOut] at hpost; exact False.elim hpost
+                | ok resV _ =>
+                  rw [hpOut] at hpost
+                  cases resV with
+                  | table resTV =>
+                    rcases hpost with ⟨_, hresRows⟩
+                    exact .ok (.table rfl houtSchemaWf (by simpa [PlanTy.toLTy] using hresRows)) hw1
+                  | _ => exact False.elim hpost
+      | shuffle inp seedExpr =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases hs : checkExpr prog (envToTyEnv env) [] pc inSpec seedExpr with
+          | error _ => simp [hs] at hchk
+          | ok seedLTy =>
+            simp only [hs] at hchk
+            cases inP <;> cases hsty : seedLTy.ty <;> simp only [hsty] at hchk <;> try contradiction
+            case table.int tt =>
+              injection hchk with hp; subst hp
+              have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+              cases houtI : evalPlan fuel' prog env pc w inp with
+              | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+              | outOfFuel => exact .outOfFuel
+              | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+              | wrong => rw [houtI] at hevI; nomatch hevI
+              | ok iv w1 =>
+                rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+                cases hiv with | @table tv _ hcols hschema hrows =>
+                dsimp only
+                have hevS := ihE hprog env [] pc inSpec w1 seedExpr seedLTy henv hw1 hs
+                rw [hsty] at hevS
+                cases houtS : eval fuel' prog env pc w1 seedExpr with
+                | stopped b w2 => rw [houtS] at hevS; exact hevS.abort_non_ok (by simp)
+                | failed m w2 => rw [houtS] at hevS; exact hevS.abort_non_ok (by simp)
+                | outOfFuel => exact .outOfFuel
+                | jumped _ _ _ => exact absurd houtS hevS.not_jumped_nil
+                | wrong => rw [houtS] at hevS; nomatch hevS
+                | ok sv w2 =>
+                  rw [houtS] at hevS; cases hevS with | ok hsv hw2 =>
+                  cases hsv with | @int seedVal _ =>
+                  rcases tableSchemaWf_cols_props (by simpa [PlanTy.toLTy] using hschema) with ⟨httUniq, httProps⟩
+                  apply OutcomeWf.ok _ hw2
+                  refine .table (by dsimp only [PlanTy.toLTy]; rw [hcols]) (resetRawTableSchemaWf httUniq httProps _ _) (RowsWf.of_forall_raw ?_)
+                  intro r hr
+                  dsimp only at hr
+                  have hperm := shuffleTableRows_perm seedVal tv.rows
+                  have hrMem := hperm.symm.subset hr
+                  rw [List.mem_map] at hrMem; rcases hrMem with ⟨orig, horig, rfl⟩
+                  exact (hrows.to_forall orig horig).congr_ty (hcols ▸ (map_ty_with_aggKind tt.cols .raw).symm)
       | suppressSmallGroups inp minK distinctBy mode =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -6858,7 +9838,7 @@ theorem eval_fuel_sound (prog : Program) :
                   cases mode <;> cases c.aggKind <;> try simp
                   all_goals (cases c.bucketed <;> simp)
               have hsupProps : ∀ c ∈ tt.cols.map (supF mode),
-                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                 intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                 rcases httProps o ho with ⟨hv, hb⟩
                 dsimp only [supF]
@@ -6952,7 +9932,7 @@ theorem eval_fuel_sound (prog : Program) :
             | nil => rfl
             | cons c cs ih => simp [suppressSmallCellsCols, suppressSmallCellsCol]
           have houtProps : ∀ c ∈ suppressSmallCellsCols pc byCols tt.cols,
-              validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+              validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
             intro c hc; rw [suppressSmallCellsCols, List.mem_map] at hc
             rcases hc with ⟨o, ho, rfl⟩
             rcases httProps o ho with ⟨hv, hb⟩
@@ -6985,7 +9965,7 @@ theorem eval_fuel_sound (prog : Program) :
           case table tt =>
             dsimp only at hchk
             split at hchk <;> try contradiction
-            cases ha : applyWindowItems tt.orderTags (tt.cols.map (fun c => { c with aggKind := .raw })) items with
+            cases ha : applyWindowItems (tt.rowTags.union tt.orderTags) (tt.cols.map (fun c => { c with aggKind := .raw })) items with
             | error _ => rw [ha] at hchk; contradiction
             | ok outCols =>
               rw [ha] at hchk; dsimp only at hchk
@@ -7011,13 +9991,13 @@ theorem eval_fuel_sound (prog : Program) :
                     induction tt.cols <;> simp [*]
                   rw [hn]; exact httUniq
                 have hinitProps : ∀ c ∈ tv.cols.map (fun c => { c with aggKind := .raw }),
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   rw [hcolsEq]; intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
                   exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
                 have hinitRows : RowsWf prog (tv.rows.map (fun r => { r with groupMeta := none }))
                     (tv.cols.map (fun c => { c with aggKind := .raw })) false false := by
                   rw [hcolsEq]; exact hrows.congr_ty_raw (map_ty_with_aggKind tt.cols .raw).symm
-                rcases evalWindowItems_sound (ot := tt.orderTags) items
+                rcases evalWindowItems_sound (ot := tt.rowTags.union tt.orderTags) items
                   { cols := tv.cols.map (fun c => { c with aggKind := .raw })
                     rows := tv.rows.map (fun r => { r with groupMeta := none }) }
                   outCols hinitUniq hinitProps hinitRows
@@ -7042,7 +10022,11 @@ theorem eval_fuel_sound (prog : Program) :
               rw [htc] at hchk; dsimp only at hchk
               split at hchk <;> try contradiction
               split at hchk <;> try contradiction
+              rename_i hoverOk
+              simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true, Bool.and_eq_true] at hoverOk
               split at hchk <;> try contradiction
+              rename_i hfillOkRaw
+              simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at hfillOkRaw
               injection hchk with hp; subst hp
               rw [hchkTrue]; dsimp only
               have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
@@ -7054,29 +10038,80 @@ theorem eval_fuel_sound (prog : Program) :
               | wrong => rw [houtI] at hevI; nomatch hevI
               | ok iv w1 =>
                 rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
-                cases hiv with | @table tv _ _ hschema hrows =>
+                cases hiv with | @table tv _ hcolsEq hschema hrows =>
                 rcases tableSchemaWf_cols_props (by simpa [PlanTy.toLTy] using hschema) with ⟨httUniq, httProps⟩
-                let fgF : ColSpec → ColSpec := fun c =>
-                  if c.name == col || over.contains c.name then { c with aggKind := .raw, bucketed := false }
-                  else { c with tags := (c.tags.union ((tt.rowTags.union tCol.tags).union (TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))))).union tt.orderTags, aggKind := .raw, bucketed := false }
+                unfold TableTy.findCol? at htc
+                have htcTv : tv.cols.find? (fun c => c.name == col) = some tCol := hcolsEq ▸ htc
+                rcases lookupColIdx?_of_find? htcTv with ⟨tIdx, hlookT, _⟩
+                let newRowTags := (tt.rowTags.union tCol.tags).union (TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags)))
+                let fgF := fillGapsOutCol col over fill newRowTags tt.orderTags
                 have hfgNames : (tt.cols.map fgF).map ColSpec.name = tt.cols.map ColSpec.name := by
                   induction tt.cols with
                   | nil => rfl
-                  | cons c cs ih => simp only [List.map_cons, ih, fgF]; split <;> simp
-                have hfgTys : tt.cols.map ColSpec.ty = (tt.cols.map fgF).map ColSpec.ty := by
-                  induction tt.cols with
-                  | nil => rfl
-                  | cons c cs ih => simp only [List.map_cons, ih, fgF]; split <;> simp
+                  | cons c cs ih =>
+                    simp only [List.map_cons, ih, fgF, fillGapsOutCol]
+                    split <;> simp
                 have hfgProps : ∀ c ∈ tt.cols.map fgF,
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   intro c hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
-                  dsimp only [fgF]; split <;> exact ⟨(httProps o ho).1, fun h => by simp at h, rfl⟩
-                apply OutcomeWf.ok _ hw1
-                refine .table rfl (rawTableSchemaWf_of_props _ _ (hfgNames ▸ httUniq) hfgProps) (RowsWf.of_forall_raw ?_)
-                intro r hr
-                have hmem := mem_insertionSortBy _ r _ hr
-                rw [List.mem_map] at hmem; rcases hmem with ⟨orig, horig, rfl⟩
-                exact (hrows.to_forall orig horig).congr_ty hfgTys
+                  dsimp only [fgF, fillGapsOutCol]; split
+                  · exact ⟨(httProps o ho).1, fun h => by simp at h, rfl⟩
+                  · split
+                    · exact ⟨(httProps o ho).1, fun h => by simp at h, rfl⟩
+                    · exact ⟨(ensureOptionScalar_eq_option_base (httProps o ho).1).2, fun h => by simp at h, rfl⟩
+                have hoverEx : ∀ k ∈ over, (tv.cols.find? (fun c => c.name == k)).isSome = true := by
+                  intro k hk; unfold TableTy.findCol? at hoverOk
+                  rw [hcolsEq]; exact (hoverOk k hk).2
+                rcases filterMap_find?_col_props tv.cols over hoverEx with ⟨hoverNames, hoverFind⟩
+                let overCols := over.filterMap (fun k => tv.cols.find? (fun c => c.name == k))
+                rcases extractAllRowsKeyVals_typed hoverFind tv.rows (hcolsEq ▸ hrows.to_forall) with
+                  ⟨rawOver, hrawOverEq, hrawOverWf⟩
+                have huniqOverWf : ∀ ok ∈ dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver), CellsWf prog ok overCols := by
+                  intro ok hok
+                  exact hrawOverWf ok (mem_insertionSortBy _ ok _ (mem_dedupAdjacentBy _ ok _ hok))
+                have hfillOk : ∀ c ∈ tv.cols.filter (fun c => c.name != col && !over.contains c.name),
+                    match fill.find? (fun (fn, _) => fn == c.name) with
+                    | some (_, lit) => ∃ lty, checkLiteral prog TagSet.empty lit = .ok lty ∧
+                      (decide (lty.ty = c.ty.toTy) || decide (lty.ty = (baseOfScalar c.ty).toTy)) = true
+                    | none => True := by
+                  intro c hc
+                  rw [hcolsEq] at hc
+                  have hcOk := hfillOkRaw c hc
+                  cases hfl : fill.find? (fun (fn, _) => fn == c.name) with
+                  | none => trivial
+                  | some p =>
+                    rcases p with ⟨fn, lit⟩
+                    rw [hfl] at hcOk; dsimp only at hcOk
+                    cases hcl : checkLiteral prog TagSet.empty lit with
+                    | error _ => rw [hcl] at hcOk; contradiction
+                    | ok lty =>
+                      rw [hcl] at hcOk; exact ⟨lty, hcl, hcOk⟩
+                have hpart := evalFillGapsPartitions_sound
+                  (tv := tv) (col := col) (over := over) (fill := fill)
+                  (newRowTags := newRowTags) (orderTags := tt.orderTags)
+                  (tCol := tCol) (tIdx := tIdx) (step := stepMicros) (overCols := overCols)
+                  (hcolsEq ▸ httUniq)
+                  (fun c hc => (httProps c (hcolsEq ▸ hc)).1)
+                  (hcolsEq ▸ hrows.to_forall)
+                  htcTv hoverNames hoverFind hfillOk
+                  (dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver))
+                  ((fuel' + 1) * 1024) huniqOverWf
+                have hfgCall : evalFillGapsRows ((fuel' + 1) * 1024) tv col stepMicros over fill =
+                    evalFillGapsPartitions tv col tCol tIdx stepMicros over fill ((fuel' + 1) * 1024)
+                      (dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver)) := by
+                  unfold evalFillGapsRows
+                  rw [hlookT]; dsimp only
+                  have hr2 : extractAllRowsKeyVals tv.cols (overCols.map ColSpec.name) tv.rows = some rawOver := hrawOverEq
+                  rw [hoverNames] at hr2
+                  rw [hr2]
+                dsimp only
+                rw [hfgCall]
+                rcases hpart with hoof | ⟨outRows, houtEq, houtWf⟩
+                · rw [hoof]; exact .outOfFuel
+                · rw [houtEq]
+                  apply OutcomeWf.ok _ hw1
+                  refine .table rfl (rawTableSchemaWf_of_props _ _ (hfgNames ▸ httUniq) hfgProps)
+                    (RowsWf.of_forall_raw (fun r hr => hcolsEq ▸ houtWf r hr))
       | pivotWider inp namesFrom valuesFrom staticCols fill =>
         have hchkTrue := checkPlan_inSpec_true hchk
         dsimp only
@@ -7150,7 +10185,7 @@ theorem eval_fuel_sound (prog : Program) :
                     hfillTy ▸ checkLiteral_sound hfill
                   have houtProps : ∀ c ∈ ((tt.cols.filter (fun c => c.name != namesFrom && c.name != valuesFrom)).map (fun c => { c with aggKind := .raw }) ++
                       staticCols.map (fun sc => { name := sc, ty := vCol.ty, tags := ((nCol.tags.union vCol.tags).union ((tt.rowTags.union nCol.tags).union (TagSet.unionList (((tt.cols.filter (fun c => c.name != namesFrom && c.name != valuesFrom)).map (fun c => { c with aggKind := .raw })).map ColSpec.tags)))).union tt.orderTags, bucketed := false, aggKind := .raw })),
-                      validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                      validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                     intro c hc; rw [List.mem_append] at hc
                     rcases hc with hl | hr
                     · rw [List.mem_map] at hl; rcases hl with ⟨o, hoF, rfl⟩
@@ -7186,6 +10221,68 @@ theorem eval_fuel_sound (prog : Program) :
                         rw [hmvGet]; exact hmvWf
                       · exact hfillValWf
                   exact hidWf.append (hpivWf staticCols _)
+      | pivotLonger inp cols namesTo valuesTo valueTy valueTags =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases inP <;> try contradiction
+          case table tt =>
+            dsimp only at hchk
+            split at hchk <;> try contradiction
+            split at hchk <;> try contradiction
+            rename_i hvalSpec
+            split at hchk <;> try contradiction
+            rename_i hmeltOk
+            split at hchk <;> try contradiction
+            rename_i houtDist
+            injection hchk with hp; subst hp
+            simp only [Bool.not_eq_true, Bool.or_eq_false_iff, Bool.not_eq_false'] at hvalSpec
+            simp only [Bool.not_eq_true, Bool.not_eq_false', List.all_eq_true] at hmeltOk
+            have hevI := ihP hprog env pc inSpec w inp (.table tt) henv hw hi
+            cases houtI : evalPlan fuel' prog env pc w inp with
+            | stopped b w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+            | failed m w1 => rw [houtI] at hevI; exact hevI.abort_non_ok (by simp)
+            | outOfFuel => exact .outOfFuel
+            | jumped _ _ _ => exact absurd houtI hevI.not_jumped_nil
+            | wrong => rw [houtI] at hevI; nomatch hevI
+            | ok iv w1 =>
+              rw [houtI] at hevI; cases hevI with | ok hiv hw1 =>
+              cases hiv with | @table tv _ hcols hschema hrows =>
+              have hcolsEq : tv.cols = tt.cols := hcols
+              rcases tableSchemaWf_cols_props (by simpa [PlanTy.toLTy] using hschema) with ⟨httUniq, httProps⟩
+              have hmelt : ∀ cn ∈ cols, ∃ c, tv.cols.find? (fun x => x.name == cn) = some c ∧
+                  canCoerceScalarTy c.ty valueTy = true := by
+                intro cn hcn
+                have hc0 := hmeltOk cn hcn
+                rw [hcolsEq]
+                cases hf : tt.findCol? cn with
+                | none => simp [hf] at hc0
+                | some c =>
+                  rw [hf] at hc0; simp only [Bool.and_eq_true] at hc0
+                  exact ⟨c, hf, hc0.1⟩
+              rcases evalPivotLongerRows_sound (namesTo := namesTo) (valuesTo := valuesTo)
+                (ntTags := TagSet.empty) (vtTags := valueTags) hmelt (hcolsEq ▸ hrows.to_forall) with
+                ⟨outRows, hpEq, houtRows⟩
+              have hpEq' : evalPivotLongerRows tv cols valueTy = some outRows := hpEq
+              dsimp only; rw [hpEq']; dsimp only
+              have houtProps : ∀ c ∈ ((tt.cols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+                  { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+                  { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]),
+                  validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
+                intro c hc; rw [List.mem_append] at hc
+                rcases hc with hl | hr
+                · rw [List.mem_map] at hl; rcases hl with ⟨o, hoF, rfl⟩
+                  rcases httProps o (List.mem_filter.mp hoF).1 with ⟨hv, hb⟩
+                  exact ⟨hv, hb, rfl⟩
+                · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hr
+                  rcases hr with rfl | rfl
+                  · exact ⟨rfl, fun h => by simp at h, rfl⟩
+                  · exact ⟨hvalSpec.1, fun h => by simp at h, rfl⟩
+              exact .ok (.table (by dsimp only [PlanTy.toLTy]; rw [hcolsEq]) (rawTableSchemaWf_of_props _ _ houtDist houtProps)
+                (by dsimp only [PlanTy.toLTy]; rw [hcolsEq] at houtRows; exact houtRows)) hw1
       | crosstab inp rowsCol colsCol valuesCol fill =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -7258,7 +10355,7 @@ theorem eval_fuel_sound (prog : Program) :
                   | nil => rfl
                   | cons c cs ih => simp only [List.map_cons, ih, redF]; split <;> simp
                 have hredProps : ∀ c ∈ tt.cols.map redF,
-                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                    validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                   intro c hc0; rw [List.mem_map] at hc0; rcases hc0 with ⟨o, ho, rfl⟩
                   dsimp only [redF]; split
                   · exact ⟨rfl, fun h => by simp at h, rfl⟩
@@ -7272,7 +10369,7 @@ theorem eval_fuel_sound (prog : Program) :
                 intro c _; dsimp only [redF]; split
                 · exact .text _
                 · rfl
-      | pseudonymize inp col secretExpr =>
+      | pseudonymize inp col secretExpr ver clears =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
         cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
@@ -7285,6 +10382,7 @@ theorem eval_fuel_sound (prog : Program) :
             simp only [hs] at hchk
             cases inP <;> cases hsty : secLTy.ty <;> simp only [hsty] at hchk <;> try contradiction
             case table.secret tt _ =>
+              split at hchk <;> try contradiction
               cases hc : tt.findCol? col with
               | none => simp [hc] at hchk
               | some targetCol =>
@@ -7320,10 +10418,10 @@ theorem eval_fuel_sound (prog : Program) :
                     rcases lookupColIdx?_of_find? hc with ⟨cIdx, hlook, _⟩
                     simp only [hlook]
                     have htargetEqCols : tv.cols.map (fun c =>
-                        if c.name == col then { c with ty := .text, tags := (c.tags.remove "pii").union pc, bucketed := false, aggKind := .raw }
+                        if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                         else { c with aggKind := .raw }) =
                         tt.cols.map (fun c =>
-                          if c.name == col then { c with ty := .text, tags := (targetCol.tags.remove "pii").union pc, bucketed := false, aggKind := .raw }
+                          if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                           else { c with aggKind := .raw }) := by
                       rw [hcolsEq]
                       have htIn : targetCol ∈ tt.cols := List.mem_of_find?_eq_some (hcolsEq ▸ hc)
@@ -7346,8 +10444,8 @@ theorem eval_fuel_sound (prog : Program) :
                             · exfalso; exact hdnot (hceqt.symm ▸ List.mem_map_of_mem hctl)
                             · exact ih hdtl httl hctl
                       have hmapCongr : ∀ (cs : List ColSpec), (∀ x ∈ cs, x ∈ tt.cols) →
-                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := (c.tags.remove "pii").union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) =
-                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := (targetCol.tags.remove "pii").union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) := by
+                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) =
+                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) := by
                         intro cs hsub
                         induction cs with
                         | nil => rfl
@@ -7358,24 +10456,24 @@ theorem eval_fuel_sound (prog : Program) :
                           · rw [huniqEq d (hsub d (.head _)) hdn]
                       exact hmapCongr tt.cols (fun _ h => h)
                     let psF : ColSpec → ColSpec := fun c =>
-                      if c.name == col then { c with ty := .text, tags := (targetCol.tags.remove "pii").union pc, bucketed := false, aggKind := .raw }
+                      if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                       else { c with aggKind := .raw }
                     have hpsNames : (tt.cols.map psF).map ColSpec.name = tt.cols.map ColSpec.name := by
                       induction tt.cols with
                       | nil => rfl
                       | cons c cs ih => simp only [List.map_cons, ih, psF]; split <;> simp
                     have hpsProps : ∀ c ∈ tt.cols.map psF,
-                        validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+                        validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
                       intro c hc0; rw [List.mem_map] at hc0; rcases hc0 with ⟨o, ho, rfl⟩
                       dsimp only [psF]; split
                       · exact ⟨rfl, fun h => by simp at h, rfl⟩
                       · exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
-                    rcases mapPseudonymizeRows_sound (pc := pc) _ (hcolsEq ▸ httUniq) hlook rfl tv.rows
+                    rcases mapPseudonymizeRows_sound (fun c => ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc) _ (hcolsEq ▸ httUniq) hlook rfl tv.rows
                       (hcolsEq ▸ hrows.to_forall) with ⟨outRows, hpsEq, houtRowsWf⟩
-                    erw [hpsEq]
-                    exact .ok (.table htargetEqCols
+                    rw [hpsEq]
+                    exact .ok (.table (by dsimp only [PlanTy.toLTy]; exact htargetEqCols)
                       (rawTableSchemaWf_of_props _ _ (hpsNames ▸ httUniq) hpsProps)
-                      (htargetEqCols ▸ houtRowsWf)) hw2
+                      (by dsimp only [PlanTy.toLTy]; exact htargetEqCols ▸ houtRowsWf)) hw2
 
 /-! ## Theorem 1 — Exported Top-Level Soundness Theorems -/
 
@@ -7440,8 +10538,11 @@ theorem mkEntryEnv_sound (prog : Program) :
       · exact ⟨_, rfl, .capWriteTable .real _ _ _ _ _⟩
       · exact ⟨_, rfl, .capRawReadDB _⟩
       · exact ⟨_, rfl, .capHttpsAllow .real _ _⟩
+      · exact ⟨_, rfl, .capLocalHttpAllow .real _ _⟩
+      · exact ⟨_, rfl, .capLocalSocketAllow .real _ _⟩
       · exact ⟨_, rfl, .capSecret .real _⟩
       · exact ⟨_, rfl, .capDeclassify _⟩
+      · exact ⟨_, rfl, .capS3Allow .real _ _⟩
     rcases hbuild with ⟨cv, hcvEq, hcvWf⟩
     rcases mkEntryEnv_sound prog rest (fun q hq => hall q (.tail _ hq)) with ⟨tlEnv, htlEq, htlWf, htlTy⟩
     refine ⟨{ name := pName, lty := pLTy, val := cv } :: tlEnv,

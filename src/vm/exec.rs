@@ -45,7 +45,7 @@ use crate::vm::ops::agg::{
 use crate::vm::ops::join::op_hash_join;
 use crate::vm::ops::sort_win::{
     op_crosstab, op_dedupe_by, op_distinct, op_fill_gaps, op_pivot_longer, op_pivot_wider,
-    op_shuffle, op_sort, op_window, seed_from_bigint,
+    op_shuffle, op_sort, op_sort_limit, op_window, seed_from_bigint,
 };
 use crate::vm::ops::{
     OpErr, OpExecConfig, VmMode, VmTable, op_derive_bucket, op_derive_coarsen, op_derive_col_expr,
@@ -158,6 +158,10 @@ pub trait ExecPlanBridge {
 
     /// Return the optional offline [`SchemaLockFile`] configured for this run.
     fn schema_lock(&self) -> Option<&SchemaLockFile>;
+
+    fn memory_limit(&self) -> Option<usize> {
+        None
+    }
 
     /// Resolve a Dana `from: "..."` table name for live `db_name` (handling SQLite `--attach`
     /// namespaces and unattached `schema.table` / `schema_table` fallbacks).
@@ -463,7 +467,6 @@ fn eval_exec_plan_to_table(
         }
     }
 
-    // Iteratively peel deep unary chains so 200,000-stage relational pipelines run in O(1) stack!
     let mut unary_stack: Vec<&ExecPlan> = Vec::new();
     let mut leaf = plan;
     while let Some(child) = exec_unary_input(leaf) {
@@ -482,8 +485,6 @@ fn eval_exec_plan_to_table(
             {
                 match val.as_ref() {
                     Val::Columnar(vm_arc) => {
-                        // Fast-path `tbl |> limit(n)` directly on a shared columnar table
-                        // without cloning batches past `n`.
                         if let Some(ExecPlan::Limit { n, .. }) = unary_stack.last() {
                             let lim = n.to_u64().unwrap_or(0) as usize;
                             unary_stack.pop();
@@ -564,7 +565,6 @@ fn eval_exec_plan_to_table(
             on,
             suffixes,
         } => {
-            // Borrow `Val::Columnar` inputs directly from `env` without cloning full tables!
             enum JoinInput<'a> {
                 Borrowed(&'a VmTable),
                 Owned(VmTable),
@@ -700,7 +700,17 @@ fn eval_exec_plan_to_table(
                 keep,
                 ..
             } => op_dedupe_by(cur, keys, order_by, *keep, cfg)?,
-            ExecPlan::Sort { keys, .. } => op_sort(cur, keys, cfg),
+            ExecPlan::Sort { keys, .. } => {
+                let limit = match unary_stack.last() {
+                    Some(ExecPlan::Limit { n, .. }) => {
+                        let limit = n.to_u64().unwrap_or(0) as usize;
+                        unary_stack.pop();
+                        Some(limit)
+                    }
+                    _ => None,
+                };
+                crate::vm::spill::sort_with_budget(cur, keys, limit, bridge.memory_limit(), cfg)?
+            }
             ExecPlan::Limit { n, .. } => {
                 let lim = n.to_u64().unwrap_or(0) as usize;
                 op_limit(cur, lim, cfg.mode)
@@ -1194,6 +1204,20 @@ fn eval_core_plan_direct(
             Ok(op_sort(t, keys, cfg))
         }
         Plan::Limit { input, n } => {
+            if let Plan::Sort { input, keys } = input.as_ref() {
+                let t = eval_core_plan_direct(
+                    fuel,
+                    prog,
+                    env,
+                    pc,
+                    world,
+                    input,
+                    cfg,
+                    source_var,
+                    source_slot,
+                )?;
+                return Ok(op_sort_limit(t, keys, n.to_usize_saturating(), cfg));
+            }
             let t = eval_core_plan_direct(
                 fuel,
                 prog,
@@ -1752,8 +1776,15 @@ fn eval_core_plan_to_table(
             Ok(op_sort(t, keys, cfg))
         }
         Plan::Limit { input, n } => {
+            let limit = n.to_usize_saturating();
+            if let Plan::Sort { input, keys } = input.as_ref()
+                && let Some(sort_fuel) = fuel_next.checked_sub(1)
+            {
+                let t = eval_core_plan_to_table(sort_fuel, prog, env, pc, world, input, cfg)?;
+                return Ok(op_sort_limit(t, keys, limit, cfg));
+            }
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
-            Ok(op_limit(t, n.to_usize_saturating(), cfg.mode))
+            Ok(op_limit(t, limit, cfg.mode))
         }
         Plan::Join {
             kind,
@@ -1894,6 +1925,74 @@ fn eval_core_plan_to_table(
             )
             .map_err(VmStep::boxed_op_err)
         }
+        Plan::DedupeBy {
+            input,
+            keys,
+            order_by,
+            keep,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_dedupe_by(t, keys, order_by, *keep, cfg).map_err(VmStep::boxed_op_err)
+        }
+        Plan::SummaryPost {
+            input,
+            derives,
+            drops,
+        } => {
+            let Ok(PlanTy::Table(out_tt)) =
+                check_plan_arc(prog, env.as_arc_ty_env(), pc, true, plan, false)
+            else {
+                return Err(Box::new(VmStep::Wrong));
+            };
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            let tv = t.into_table_val();
+            match crate::oracle::eval::eval_summary_post(
+                fuel_next, prog, env, tv.cols, tv.rows, derives, drops,
+            ) {
+                crate::oracle::eval::EvalStep::Ok(v) => {
+                    let Some(res_tv) = v.into_table() else {
+                        return Err(Box::new(VmStep::Wrong));
+                    };
+                    Ok(VmTable::from_table_val(
+                        &TableVal {
+                            cols: out_tt.cols,
+                            rows: res_tv.rows,
+                        },
+                        cfg.batch_size,
+                    ))
+                }
+                crate::oracle::eval::EvalStep::Stopped(b) => Err(Box::new(VmStep::Stopped(b))),
+                crate::oracle::eval::EvalStep::OutOfFuel => Err(Box::new(VmStep::OutOfFuel)),
+                crate::oracle::eval::EvalStep::Failed(m) => Err(Box::new(VmStep::Failed(m))),
+                crate::oracle::eval::EvalStep::Jumped(l, vs) => {
+                    Err(Box::new(VmStep::Jumped(l, vs)))
+                }
+                crate::oracle::eval::EvalStep::Wrong => Err(Box::new(VmStep::Wrong)),
+            }
+        }
+        Plan::Shuffle { input, seed } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            let seed_val = match eval_core_expr_vm(fuel_next, prog, env, pc, world, seed, cfg) {
+                VmStep::Ok(v) => v,
+                other => return Err(Box::new(other)),
+            };
+            let Val::Int(ref n) = seed_val else {
+                return Err(Box::new(VmStep::Wrong));
+            };
+            Ok(op_shuffle(t, seed_from_bigint(n), cfg))
+        }
+        Plan::PivotLonger {
+            input,
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+        } => {
+            let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
+            op_pivot_longer(t, cols, names_to, values_to, value_ty, value_tags, cfg)
+                .map_err(VmStep::boxed_op_err)
+        }
         Plan::Redact {
             input,
             col,
@@ -1902,7 +2001,18 @@ fn eval_core_plan_to_table(
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
             op_redact(t, col, replacement, pc, cfg).map_err(VmStep::boxed_op_err)
         }
-        Plan::Pseudonymize { input, col, secret } => {
+        Plan::Pseudonymize {
+            input,
+            col,
+            secret,
+            version,
+            clears,
+        } => {
+            let Ok(PlanTy::Table(out_tt)) =
+                check_plan_arc(prog, env.as_arc_ty_env(), pc, true, plan, false)
+            else {
+                return Err(Box::new(VmStep::Wrong));
+            };
             let t = eval_core_plan_to_table(fuel_next, prog, env, pc, world, input, cfg)?;
             let sec_val = match eval_core_expr_vm(fuel_next, prog, env, pc, world, secret, cfg) {
                 VmStep::Ok(v) => v,
@@ -1915,7 +2025,7 @@ fn eval_core_plan_to_table(
             else {
                 return Err(Box::new(VmStep::Wrong));
             };
-            let key_mat = match h {
+            let base_key = match h {
                 CapHandle::Real => world
                     .real_secrets
                     .iter()
@@ -1927,7 +2037,19 @@ fn eval_core_plan_to_table(
                     .cloned()
                     .unwrap_or_else(|| s_name.clone()),
             };
-            op_pseudonymize(t, col, &key_mat, None, &[], pc, cfg).map_err(VmStep::boxed_op_err)
+            let key_mat = match version {
+                None => base_key,
+                Some(v) => format!("{v}:{base_key}"),
+            };
+            let mut out = op_pseudonymize(t, col, &key_mat, None, clears, pc, cfg)
+                .map_err(VmStep::boxed_op_err)?;
+            out.cols = out_tt.cols.clone();
+            for b in &mut out.batches {
+                for (c, spec) in b.cols.iter_mut().zip(&out_tt.cols) {
+                    c.spec = spec.clone();
+                }
+            }
+            Ok(out)
         }
         Plan::Crosstab { .. } => Err(Box::new(VmStep::Wrong)),
     }
@@ -2085,7 +2207,7 @@ fn eval_core_expr_vm(
                     else {
                         return VmStep::Wrong;
                     };
-                    let arm_pc = pc.union(&scrut_lty.effective_tags());
+                    let arm_pc = pc.union(&scrut_lty.tags);
                     frames.push(Frame::CaseScrut {
                         fuel_next,
                         env: env.clone(),
@@ -2106,6 +2228,7 @@ fn eval_core_expr_vm(
                         fn_pc: fn_pc.clone(),
                         ret_lty: ret.clone(),
                         body: Arc::clone(body),
+                        exec_body: None,
                         captured_env: env,
                     }))));
                 }
@@ -2280,7 +2403,7 @@ fn eval_core_expr_vm(
                         else {
                             return VmStep::Wrong;
                         };
-                        let eff_tags = d_lty.effective_tags().union(&pc);
+                        let eff_tags = prog.lty_full_tags(&d_lty).union(&pc);
                         frames.push(Frame::StopDetail {
                             kind: *kind,
                             eff_tags,
@@ -2605,7 +2728,7 @@ fn match_core_case_val(
     scrut_lty: &LTy,
     arm_pc: &TagSet,
 ) -> Option<(Ident, Vec<(LTy, Val)>)> {
-    let s_tags = scrut_lty.effective_tags().union(arm_pc);
+    let s_tags = scrut_lty.tags.union(arm_pc);
     match (&scrut_lty.ty, scrut_val) {
         (Ty::Bool, Val::Bool(true)) => Some(("true".to_string(), Vec::new())),
         (Ty::Bool, Val::Bool(false)) => Some(("false".to_string(), Vec::new())),
@@ -2884,7 +3007,30 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                 tags: allows.clone(),
                 reason: reason.clone(),
             });
-            VmStep::Ok(v.clone())
+            VmStep::Ok(crate::oracle::eval::strip_tags_from_val(allows, v))
+        }
+        (HostOp::Ext(ext_op), args) => {
+            let moved_w = std::mem::take(w);
+            match crate::oracle::eval::eval_ext_host_op(prog, ext_op, args, moved_w) {
+                crate::oracle::world::Outcome::Ok(v, next_w) => {
+                    *w = next_w;
+                    VmStep::Ok(v)
+                }
+                crate::oracle::world::Outcome::Stopped(b, next_w) => {
+                    *w = next_w;
+                    VmStep::Stopped(b)
+                }
+                crate::oracle::world::Outcome::Failed(m, next_w) => {
+                    *w = next_w;
+                    VmStep::Failed(m)
+                }
+                crate::oracle::world::Outcome::Jumped(l, vs, next_w) => {
+                    *w = next_w;
+                    VmStep::Jumped(l, vs)
+                }
+                crate::oracle::world::Outcome::OutOfFuel => VmStep::OutOfFuel,
+                crate::oracle::world::Outcome::Wrong => VmStep::Wrong,
+            }
         }
         (HostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), Val::Text(_)]) => {
             VmStep::Stopped(Bug {
@@ -2929,17 +3075,29 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                 }
             }
         },
-        (HostOp::ReadParquet(_), [Val::CapReadFiles(h), Val::Text(_)]) => match *h {
-            CapHandle::Real => VmStep::Stopped(Bug {
-                kind: BugKind::OutsideBoundary,
-                message: "outside boundary: binary Parquet decoder".to_string(),
-            }),
-            CapHandle::Fake(_) => VmStep::Ok(Val::ResErr(Box::new(Val::Text(
-                "in-memory Parquet fixture not found".to_string(),
-            )))),
-        },
+        (HostOp::ReadParquet(_) | HostOp::ReadArrow(_), [Val::CapReadFiles(h), Val::Text(_)]) => {
+            match *h {
+                CapHandle::Real => VmStep::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: if matches!(op, HostOp::ReadArrow(_)) {
+                        "outside boundary: binary Arrow IPC decoder"
+                    } else {
+                        "outside boundary: binary Parquet decoder"
+                    }
+                    .to_string(),
+                }),
+                CapHandle::Fake(_) => VmStep::Ok(Val::ResErr(Box::new(Val::Text(
+                    if matches!(op, HostOp::ReadArrow(_)) {
+                        "in-memory Arrow IPC fixture not found"
+                    } else {
+                        "in-memory Parquet fixture not found"
+                    }
+                    .to_string(),
+                )))),
+            }
+        }
         (
-            HostOp::WriteParquet | HostOp::WriteXlsx,
+            HostOp::WriteParquet | HostOp::WriteArrow | HostOp::WriteXlsx,
             [
                 Val::CapWriteFiles {
                     handle: h,
@@ -2963,6 +3121,8 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
                     kind: BugKind::OutsideBoundary,
                     message: if matches!(op, HostOp::WriteParquet) {
                         "outside boundary: binary Parquet encoder".to_string()
+                    } else if matches!(op, HostOp::WriteArrow) {
+                        "outside boundary: binary Arrow IPC encoder".to_string()
                     } else {
                         "outside boundary: binary XLSX encoder".to_string()
                     },
@@ -3069,6 +3229,11 @@ fn build_core_entry_cap(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -3084,6 +3249,7 @@ fn check_core_entry_export_gate(params: &[(Ident, LTy)], w: &World) -> Option<Bu
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }));
@@ -3096,4 +3262,202 @@ fn check_core_entry_export_gate(params: &[(Ident, LTy)], w: &World) -> Option<Bu
                 .to_string(),
         })
     }
+}
+
+#[derive(Debug)]
+enum MorselOp {
+    Filter(crate::vm::expr::RowProgram),
+    Select(Vec<String>),
+    Drop(Vec<String>),
+    Rename(Vec<(String, String)>),
+    Derive(Vec<(ColSpec, crate::vm::expr::RowProgram)>),
+}
+
+#[derive(Debug)]
+pub(crate) struct MorselPipeline {
+    program: Option<ExecProgram>,
+    steps: Vec<MorselOp>,
+    pub(crate) projection: Vec<String>,
+    pub(crate) schema: TableTy,
+}
+
+impl MorselPipeline {
+    pub(crate) fn compile(
+        mut plan: &ExecPlan,
+        keys: &[String],
+        input_schema: &TableTy,
+        prog: &ExecProgram,
+    ) -> Option<Self> {
+        let mut steps = Vec::new();
+        let mut projection = keys.to_vec();
+        loop {
+            match plan {
+                ExecPlan::SourceExpr(_) => break,
+                ExecPlan::Filter { input, pred } => {
+                    let row = compile_exec_row_expr(pred, prog);
+                    add_morsel_columns(&row, &mut projection)?;
+                    steps.push(MorselOp::Filter(row));
+                    plan = input;
+                }
+                ExecPlan::Select { input, cols } => {
+                    let keep = cols
+                        .iter()
+                        .filter(|name| projection.contains(name))
+                        .cloned()
+                        .collect();
+                    steps.push(MorselOp::Select(keep));
+                    plan = input;
+                }
+                ExecPlan::Drop { input, cols } => {
+                    steps.push(MorselOp::Drop(cols.clone()));
+                    plan = input;
+                }
+                ExecPlan::Rename { input, pairs } => {
+                    for required in &mut projection {
+                        if let Some((src, _)) = pairs.iter().find(|(_, dest)| dest == required) {
+                            required.clone_from(src);
+                        }
+                    }
+                    steps.push(MorselOp::Rename(pairs.clone()));
+                    plan = input;
+                }
+                ExecPlan::Derive { input, items } => {
+                    let mut compiled = Vec::new();
+                    for item in items.iter().rev() {
+                        let ExecDeriveItem::ColExpr { expr, spec, .. } = item else {
+                            return None;
+                        };
+                        projection.retain(|name| name != &spec.name);
+                        let row = compile_exec_row_expr(expr, prog);
+                        add_morsel_columns(&row, &mut projection)?;
+                        compiled.push((spec.clone(), row));
+                    }
+                    compiled.reverse();
+                    steps.push(MorselOp::Derive(compiled));
+                    plan = input;
+                }
+                _ => return None,
+            }
+        }
+        steps.reverse();
+        if !projection
+            .iter()
+            .all(|name| input_schema.cols.iter().any(|col| &col.name == name))
+        {
+            return None;
+        }
+        let mut cols = input_schema
+            .cols
+            .iter()
+            .filter(|col| projection.contains(&col.name))
+            .cloned()
+            .collect();
+        for step in &steps {
+            let empty = VmTable {
+                cols,
+                batches: Vec::new(),
+            };
+            cols = match step {
+                MorselOp::Filter(_) => empty.cols,
+                MorselOp::Select(names) => op_select(empty, names, VmMode::ExecSurface).ok()?.cols,
+                MorselOp::Drop(names) => op_drop(empty, names, VmMode::ExecSurface).ok()?.cols,
+                MorselOp::Rename(pairs) => op_rename(empty, pairs, VmMode::ExecSurface).cols,
+                MorselOp::Derive(items) => {
+                    let mut cols = empty.cols;
+                    for (spec, _) in items {
+                        if let Some(col) = cols.iter_mut().find(|col| col.name == spec.name) {
+                            *col = spec.clone();
+                        } else {
+                            cols.push(spec.clone());
+                        }
+                    }
+                    cols
+                }
+            };
+        }
+        if !keys
+            .iter()
+            .all(|key| cols.iter().any(|col| &col.name == key))
+        {
+            return None;
+        }
+        let schema = TableTy {
+            cols,
+            ..input_schema.clone()
+        };
+        let program = (!steps.is_empty()).then(|| prog.clone());
+        Some(Self {
+            program,
+            steps,
+            projection,
+            schema,
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        mut table: VmTable,
+        rows: &mut Vec<usize>,
+    ) -> Result<VmTable, OpErr> {
+        let Some(prog) = self.program.as_ref() else {
+            return Ok(table);
+        };
+        let cfg = OpExecConfig {
+            batch_size: crate::vm::BATCH_SIZE,
+            parallel_threshold_rows: usize::MAX,
+            max_threads: Some(1),
+            mode: VmMode::ExecSurface,
+            pseudonymize_mode: crate::runtime::ir::PseudonymizeMode::HmacSha256,
+        };
+        let env = HashMap::new();
+        let host = ExecRowHost {
+            prog,
+            outer_env: &env,
+            fuel: usize::MAX,
+        };
+        for step in &self.steps {
+            table = match step {
+                MorselOp::Filter(pred) => op_filter(table, pred, &host, &cfg)?,
+                MorselOp::Select(names) => op_select(table, names, cfg.mode)?,
+                MorselOp::Drop(names) => op_drop(table, names, cfg.mode)?,
+                MorselOp::Rename(pairs) => op_rename(table, pairs, cfg.mode),
+                MorselOp::Derive(items) => {
+                    let mut derived = table;
+                    for (spec, expr) in items {
+                        derived = op_derive_col_expr(derived, spec.clone(), expr, &host, &cfg)?;
+                    }
+                    derived
+                }
+            };
+            rows.push(table.total_rows());
+        }
+        Ok(table)
+    }
+}
+
+fn add_morsel_columns(program: &crate::vm::expr::RowProgram, cols: &mut Vec<String>) -> Option<()> {
+    use crate::vm::expr::RowInstr;
+    let mut pending = vec![program];
+    while let Some(program) = pending.pop() {
+        for instruction in &program.instrs {
+            match instruction {
+                RowInstr::LoadOuter { .. } => return None,
+                RowInstr::LoadCol { name, .. } if !cols.contains(name) => cols.push(name.clone()),
+                RowInstr::If {
+                    then_prog,
+                    else_prog,
+                    ..
+                } => {
+                    pending.push(then_prog);
+                    pending.push(else_prog);
+                }
+                RowInstr::Coalesce { default_prog, .. } => pending.push(default_prog),
+                RowInstr::ShortAnd { rhs_prog, .. } | RowInstr::ShortOr { rhs_prog, .. } => {
+                    pending.push(rhs_prog)
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(())
 }

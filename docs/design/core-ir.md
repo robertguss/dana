@@ -1,8 +1,6 @@
-# Dana Core IR Specification (v0.1)
+# Dana Core IR Specification (v1.0)
 
-**Status:** Phase 0 design specification. Dana Core is the small, explicitly typed internal
-language that every surface feature of Dana lowers to. It is the single formal contract
-connecting four parts of the toolchain:
+**Status:** Active Core IR v1.0 specification (`dana-core 1.0`, backward-compatible with `dana-core 0.1` wire inputs). Dana Core is the small, explicitly typed internal language that every surface feature of Dana lowers to totally (`src/runtime/lower_core.rs`). It is the single formal contract connecting four parts of the toolchain:
 
 1. **The Rust front end** (`src/lower/`, `src/core/`)
 2. **The Lean 4 formalization & `danacore` oracle** (`formal/`)
@@ -70,8 +68,7 @@ TableTy  ::= {
 1. Column names within `TableTy.cols` are strictly unique.
 2. Every `Tag` in any `TagSet` is either built-in (`pii`, `ferpa`, `financial`, `health`,
    `secret`) or declared in the program's `tags` header.
-3. `bucketed = true` is valid only on `Text` columns produced by `RelOp.Bucket` (or preserved
-   unchanged through `Select`/`Rename`/`GroupBy`).
+3. `bucketed = true` (`validBucketedTy`) is valid only on `Text`, `Float`, or `Option(Float)` columns produced by `BucketCol`, `CoarsenCol`, or `.round_to` coarseners (or preserved unchanged through `Select`/`Rename`/`GroupBy`/`Sort`/`Shuffle`/`SuppressSmallCells`).
 4. `SuppressSmallGroups` is valid **only** when the input table has `summarized = true`.
 
 ---
@@ -139,63 +136,24 @@ Expr ::=
   like Mo Core: only `spec` functions may call `Fail` or construct `DB.in_memory`,
   `Files.in_memory`, `Console.fake`, `Https.fake`, `Secret.fake`).
 
-### `Case` on a Value with a Tagged Payload: Two Rules and the Gap Between Them
+### `Case` on a Value with a Tagged Payload (Unified in Core IR v1.0)
 
-The surface checker and the Core verifier label the code after a `case` or `try` differently
-when the scrutinee's payload carries tags that its own label does not. The usual instance is
-`try files.read_csv(path, as: S)` where `S` has a `[pii]` column: the `Result` is public, and
-the table inside it has a tagged column.
+Prior Core IR v0.1 elevated `pc` on `Case` by the scrutinee's entire deep payload (`full_tags`),
+which caused programs reading a tagged schema through `try files.read_csv(path, as: S)` to
+fall back to `surface-checked`.
 
-- **Surface rule:** the branch elevates `pc` by the scrutinee's own label, `tags(scrut)`.
-  Payload tags stay on the values the arms bind.
-- **Core rule:** `Case` elevates `pc` by the scrutinee's effective tags: its own label joined
-  with every tag in its payload (column tags, `row_tags`, tuple elements). The arms, and every
-  join point they jump to, are checked under that `pc`.
+In **Core IR v1.0**, the Lean 4 Core (`formal/DanaCore/`) and Rust Core verifier (`src/core/check.rs`)
+agree cleanly with the surface rule:
 
-The Core rule rejects the program above. The early return in the `Error` arm jumps from a `pc`
-above the join point's bound, and a public sink after the branch is not authorised for the
-payload's tags. The surface rule accepts it, because no value with a tagged label reaches a
-public sink.
-
-The Core rule is not wrong. It also covers the outcome of the read: whether a row was
-quarantined, or whether the read failed, can depend on a tagged cell. The surface rule treats
-that outcome as public (see the trust boundary in [privacy.md](privacy.md)).
-
-The compiler reports this gap. The surface checker records each function in which a `try` or
-`case` scrutinee has payload tags outside its own label. A rejection by the Core verifier is
-downgraded only when both hold:
-
-1. it is a flow rejection: a jump from a `pc` above the join point's bound, or a sink that is
-   not authorised for the tags of a value or of the `pc`;
-2. it was raised in a function that holds such a record.
-
-A table sink (`Console.printTable`, `WriteTable`, `WriteParquet`, `WriteXlsx`) that is not
-authorised for a tag on one of the table's own columns is not a flow rejection under this
-rule. Core types the columns of a table without the `pc`, so the branch cannot be the cause.
-
-The program then compiles as `surface-checked`, and the reason names the function and the
-branch. Every other Core rejection is still the internal error `E0301`: a type or structural
-rejection, a tagged column at a table sink, and a flow rejection in a function with no record.
-A scalar sink cannot be told apart this way, because the label of a scalar value includes the
-`pc`: in a function with a record, a Core rejection at `Console.print` or `WriteFile` is
-downgraded whether or not the branch caused it. Separately, for a function
-that constructs a value with tagged fields, the compiler can diagnose a known
-disagreement about the constructor's outer label. It does so only if checking
-the entire program with the surface constructor-label rule succeeds. That
-diagnostic never certifies the program.
-
-Executable `fill_gaps`, `pivot_wider`, and `window` remain surface-checked
-because their executable and Core v0.1 rules are not equivalent. The compiler
-also reports surface-only type coercions explicitly rather than passing them to
-the Core checker as if it supported them. A program that passes the Core
-verifier stays `core-v0.1-lean-verified`. The Core verifier stops at its first rejection, so a
-downgraded program gets no Core checking past that point; the surface checker is its guard, as
-it is for every program outside Core IR v0.1.
-
-**Follow-up (Core IR v0.2):** a `Case` rule that elevates `pc` by the scrutinee's own label and
-leaves payload tags on the bound variables. It changes a typing rule the Lean theorems depend
-on, so it needs the non-interference proof redone and an audit of every construct that lowers
-to `Case`.
+- **`Case` rule (Core IR v1.0 & surface):** `Case` elevates `pc` by `tags(scrut)` (the scrutinee's
+  own label), while payload tags (`col_tags`, `row_tags`, `order_tags`, inner tuple elements) stay
+  attached to the arm binder variables.
+- **Total lowering:** `src/runtime/lower_core.rs` lowers **every** surface construct (`for`/`while`
+  loops via tail `Join`/`Jump`, nested pattern matrices, `UpcastLTy`, `promise`/`assert`, `ExtPrimOp`,
+  `ExtHostOp`, `CoarsenCol`, and `SuppressSmallCells`) into Core IR v1.0, and `lower_program`
+  enforces `core::check_program` unconditionally. Every valid surface program compiles as
+  `core-v1.0-lean-verified` (all 13 verified examples and 6 benchmarks pass both `dana check`
+  and `danacore check`); internal Core rejections surface only as compiler defects (`E0301`).
 
 ---
 
@@ -305,12 +263,12 @@ Where:
 
 ---
 
-## 7. Canonical Wire Format (`(dana-core 0.1 ...)`)
+## 7. Canonical Wire Format (`(dana-core 1.0 ...)` / `0.1`)
 
 Following Mo Core's `TEXT.md`, Rust and Lean exchange Core programs and execution reports
 using a strict, canonical S-expression text protocol:
 
-- **Header:** Every file begins with `(dana-core 0.1 PAYLOAD)` followed by a single LF (`\n`).
+- **Header:** Every Core program begins with `(dana-core 1.0 PAYLOAD)` (or `(dana-core 0.1 PAYLOAD)` for legacy Core IR v0.1) followed by a single LF (`\n`).
   Unknown versions are rejected immediately.
 - **Formatting:** Single ASCII space between elements, no internal line breaks, no padding
   inside parentheses, case-sensitive constructor names matching Lean (`(unit)`, `(none)`,

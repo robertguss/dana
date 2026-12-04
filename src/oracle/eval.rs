@@ -611,6 +611,1188 @@ pub fn eval_prim_op(op: &PrimOp, args: &[Val]) -> PrimResult {
             out.push_table(headers, raw_rows);
             PrimResult::Ok(Val::Report(Box::new(out)))
         }
+        (PrimOp::UpcastLTy(target), [v]) => PrimResult::Ok(retag_val_to_ty(&target.ty, v)),
+        (PrimOp::AssertCond(msg), [Val::Bool(b)]) => {
+            if *b {
+                PrimResult::Ok(Val::Unit)
+            } else {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::PromiseViolation,
+                    message: msg.clone(),
+                })
+            }
+        }
+        (PrimOp::PromiseUnique(cols), [Val::Table(tv)]) => {
+            match has_dup_key_tuples(&tv.cols, cols, &tv.rows) {
+                Some(true) => PrimResult::Stopped(Bug {
+                    kind: BugKind::PromiseViolation,
+                    message: "promise unique violated".to_string(),
+                }),
+                Some(false) => PrimResult::Ok(Val::Unit),
+                None => PrimResult::Wrong,
+            }
+        }
+        (PrimOp::ListNth, [Val::List(xs), Val::Int(idx)]) => {
+            if idx.is_negative() {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::BoundsOutOfRange,
+                    message: "list index out of bounds".to_string(),
+                })
+            } else if let Some(item) = idx.to_usize().and_then(|i| xs.get(i)) {
+                PrimResult::Ok(item.clone())
+            } else {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::BoundsOutOfRange,
+                    message: "list index out of bounds".to_string(),
+                })
+            }
+        }
+        (PrimOp::Ext(ext_op), args) => eval_ext_prim_op(ext_op, args),
+        _ => PrimResult::Wrong,
+    }
+}
+
+/// Recursively strip cleared sensitivity tags from `Table`/`Columnar` column types nested in `Val`.
+#[must_use]
+pub fn strip_tags_from_val(clear: &TagSet, val: &Val) -> Val {
+    match val {
+        Val::OptSome(inner) => Val::OptSome(Box::new(strip_tags_from_val(clear, inner))),
+        Val::ResOk(ok_v) => Val::ResOk(Box::new(strip_tags_from_val(clear, ok_v))),
+        Val::ResErr(err_v) => Val::ResErr(Box::new(strip_tags_from_val(clear, err_v))),
+        Val::Tuple(xs) => Val::Tuple(xs.iter().map(|v| strip_tags_from_val(clear, v)).collect()),
+        Val::List(xs) => Val::List(xs.iter().map(|v| strip_tags_from_val(clear, v)).collect()),
+        Val::Map(pairs) => Val::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (strip_tags_from_val(clear, k), strip_tags_from_val(clear, v)))
+                .collect(),
+        ),
+        Val::Table(tv) => Val::Table(TableVal {
+            cols: tv
+                .cols
+                .iter()
+                .map(|c| crate::core::syntax::strip_tags_from_col_spec(clear, c))
+                .collect(),
+            rows: tv.rows.clone(),
+        }),
+        Val::Columnar(vm) => {
+            let mut out = (**vm).clone();
+            for c in &mut out.cols {
+                *c = crate::core::syntax::strip_tags_from_col_spec(clear, c);
+            }
+            for b in &mut out.batches {
+                for c in &mut b.cols {
+                    c.spec = crate::core::syntax::strip_tags_from_col_spec(clear, &c.spec);
+                }
+            }
+            Val::Columnar(Arc::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Retag nested `Table`/`Columnar` column descriptors according to `target_ty` after `UpcastLTy`.
+#[must_use]
+pub fn retag_val_to_ty(target_ty: &Ty, val: &Val) -> Val {
+    match (target_ty, val) {
+        (Ty::Option(inner), Val::OptSome(iv)) => Val::OptSome(Box::new(retag_val_to_ty(inner, iv))),
+        (Ty::Result { ok_ty, .. }, Val::ResOk(ov)) => {
+            Val::ResOk(Box::new(retag_val_to_ty(ok_ty, ov)))
+        }
+        (Ty::Result { err_ty, .. }, Val::ResErr(ev)) => {
+            Val::ResErr(Box::new(retag_val_to_ty(err_ty, ev)))
+        }
+        (Ty::Tuple(tys), Val::Tuple(vs)) => Val::Tuple(
+            vs.iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    tys.get(i)
+                        .map_or_else(|| v.clone(), |lt| retag_val_to_ty(&lt.ty, v))
+                })
+                .collect(),
+        ),
+        (Ty::List(el), Val::List(vs)) => {
+            Val::List(vs.iter().map(|v| retag_val_to_ty(&el.ty, v)).collect())
+        }
+        (Ty::Map { key, val: v_lty }, Val::Map(pairs)) => Val::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (retag_val_to_ty(&key.ty, k), retag_val_to_ty(&v_lty.ty, v)))
+                .collect(),
+        ),
+        (Ty::Table(tt), Val::Table(tv)) => Val::Table(TableVal {
+            cols: tt.cols.clone(),
+            rows: tv.rows.clone(),
+        }),
+        (Ty::Table(tt), Val::Columnar(vm)) => {
+            let mut out = (**vm).clone();
+            out.cols = tt.cols.clone();
+            for b in &mut out.batches {
+                for (c, spec) in b.cols.iter_mut().zip(&tt.cols) {
+                    c.spec = spec.clone();
+                }
+            }
+            Val::Columnar(Arc::new(out))
+        }
+        _ => val.clone(),
+    }
+}
+
+fn has_dup_key_tuples(cols: &[ColSpec], key_names: &[Ident], rows: &[TableRow]) -> Option<bool> {
+    let mut seen: Vec<Vec<Val>> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let kv = extract_key_vals(cols, key_names, r)?;
+        if seen
+            .iter()
+            .any(|s| crate::oracle::value::val_list_eq(s, &kv))
+        {
+            return Some(true);
+        }
+        seen.push(kv);
+    }
+    Some(false)
+}
+
+fn clamp_places_usize(places: &BigInt, max_places: usize) -> usize {
+    if places.is_negative() {
+        0
+    } else {
+        places.to_usize().map_or(max_places, |u| u.min(max_places))
+    }
+}
+
+fn oracle_round_half_even(x: f64) -> f64 {
+    let fl = x.floor();
+    let frac = x - fl;
+    if frac < 0.5 {
+        fl
+    } else if frac > 0.5 {
+        fl + 1.0
+    } else if (fl / 2.0) == (fl / 2.0).floor() {
+        fl
+    } else {
+        fl + 1.0
+    }
+}
+
+fn oracle_round_float_val(a: Float64, places: &BigInt, even: bool) -> Float64 {
+    let xf = a.to_f64();
+    if !xf.is_finite() || xf.abs() >= 4_503_599_627_370_496.0 {
+        return a;
+    }
+    let p = clamp_places_usize(places, 15) as i32;
+    let factor = 10f64.powi(p);
+    let scaled = xf * factor;
+    if !scaled.is_finite() {
+        return a;
+    }
+    let rounded = if even {
+        oracle_round_half_even(scaled)
+    } else {
+        scaled.round()
+    };
+    let r = rounded / factor;
+    Float64::from_f64(if r == 0.0 { 0.0 } else { r })
+}
+
+fn oracle_round_to_float_val(x: Float64, step: Float64, even: bool) -> PrimResult {
+    let xf = x.to_f64();
+    let sf = step.to_f64();
+    if !sf.is_finite() || sf <= 0.0 {
+        return PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "DomainError: round_to step must be positive finite".to_string(),
+        });
+    }
+    if !xf.is_finite() {
+        return PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "DomainError: round_to input is non-finite".to_string(),
+        });
+    }
+    let ratio = xf / sf;
+    let q = (if even {
+        oracle_round_half_even(ratio)
+    } else {
+        ratio.round()
+    }) * sf;
+    if !q.is_finite() {
+        PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "DomainError: round_to overflowed f64".to_string(),
+        })
+    } else {
+        PrimResult::Ok(Val::Float(Float64::from_f64(if q == 0.0 {
+            0.0
+        } else {
+            q
+        })))
+    }
+}
+
+fn oracle_float_to_int_checked(x: Float64, kind: u8, op_name: &str) -> PrimResult {
+    let xf = x.to_f64();
+    if !xf.is_finite() {
+        return PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: format!("DomainError: {op_name} input is non-finite"),
+        });
+    }
+    let v = match kind {
+        0 => xf.ceil(),
+        1 => xf.floor(),
+        _ => {
+            if xf >= 0.0 {
+                xf.floor()
+            } else {
+                xf.ceil()
+            }
+        }
+    };
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v) {
+        PrimResult::Stopped(Bug {
+            kind: BugKind::IntOverflow,
+            message: format!("Int64 overflow in {op_name}"),
+        })
+    } else {
+        checked_int(BigInt::from(v as i64))
+    }
+}
+
+fn oracle_round_decimal_val(d: &BigInt, places: &BigInt, even: bool) -> PrimResult {
+    let p = clamp_places_usize(places, 18) as u32;
+    if p == 18 {
+        return checked_decimal(d.clone());
+    }
+    let factor_i128 = 10i128.pow(18 - p);
+    let factor = BigInt::from(factor_i128);
+    let half = BigInt::from(factor_i128 / 2);
+    let mag = d.abs();
+    let res_mag = if even {
+        let Some((q, r)) = mag.div_rem_euclid(&factor) else {
+            return PrimResult::Wrong;
+        };
+        let two = BigInt::from(2i64);
+        let round_up = if r > half {
+            true
+        } else if r < half {
+            false
+        } else {
+            q.rem_euclid(&two).is_some_and(|rem| !rem.is_zero())
+        };
+        let q_adj = if round_up { &q + &BigInt::one() } else { q };
+        &q_adj * &factor
+    } else {
+        (&mag + &half)
+            .div_euclid(&factor)
+            .map_or(BigInt::ZERO, |q| &q * &factor)
+    };
+    checked_decimal(if d.is_negative() { -res_mag } else { res_mag })
+}
+
+fn oracle_decimal_to_int_checked(d: &BigInt, kind: u8) -> PrimResult {
+    let scale = BigInt::from(DEC_SCALE);
+    let Some((q, r)) = d.div_rem_euclid(&scale) else {
+        return PrimResult::Wrong;
+    };
+    let res = if kind == 1 {
+        q
+    } else if kind == 0 {
+        if r.is_zero() { q } else { &q + &BigInt::one() }
+    } else if d.is_negative() && !r.is_zero() {
+        &q + &BigInt::one()
+    } else {
+        q
+    };
+    checked_int(res)
+}
+
+fn parse_ascii_nat_digits(s: &str) -> Option<BigInt> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<BigInt>().ok()
+}
+
+fn is_leap_year_bigint(y: &BigInt) -> bool {
+    let f4 = BigInt::from(4i64);
+    let f100 = BigInt::from(100i64);
+    let f400 = BigInt::from(400i64);
+    (y.rem_euclid(&f4).is_some_and(|r| r.is_zero())
+        && !y.rem_euclid(&f100).is_some_and(|r| r.is_zero()))
+        || y.rem_euclid(&f400).is_some_and(|r| r.is_zero())
+}
+
+fn days_in_month_bigint(y: &BigInt, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year_bigint(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil_bigint(year: &BigInt, month: u32, day: u32) -> BigInt {
+    let one = BigInt::one();
+    let y = if month <= 2 {
+        year - &one
+    } else {
+        year.clone()
+    };
+    let c400 = BigInt::from(400i64);
+    let era = y.div_euclid(&c400).unwrap_or(BigInt::ZERO);
+    let yoe = &y - &(&era * &c400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2).div_euclid(5) + d - 1;
+    let doe = &(&(&yoe * &BigInt::from(365i64))
+        + &yoe.div_euclid(&BigInt::from(4i64)).unwrap_or(BigInt::ZERO))
+        - &yoe
+            .div_euclid(&BigInt::from(100i64))
+            .unwrap_or(BigInt::ZERO)
+        + BigInt::from(doy);
+    &(&era * &BigInt::from(146_097i64)) + &doe - BigInt::from(719_468i64)
+}
+
+fn civil_from_days_bigint(days: &BigInt) -> (BigInt, u32, u32) {
+    let z = days + &BigInt::from(719_468i64);
+    let c146097 = BigInt::from(146_097i64);
+    let era = z.div_euclid(&c146097).unwrap_or(BigInt::ZERO);
+    let doe = (&z - &(&era * &c146097)).to_i64().unwrap_or(0);
+    let yoe = (doe - doe.div_euclid(1460) + doe.div_euclid(36524) - doe.div_euclid(146_096))
+        .div_euclid(365);
+    let y = BigInt::from(yoe) + (&era * &BigInt::from(400i64));
+    let doy = doe - (365 * yoe + yoe.div_euclid(4) - yoe.div_euclid(100));
+    let mp = (5 * doy + 2).div_euclid(153);
+    let d = doy - (153 * mp + 2).div_euclid(5) + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { &y + &BigInt::one() } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn oracle_try_parse_date_text(s: &str) -> Val {
+    let t = trim_ascii_string(s);
+    if t.starts_with("0000-") {
+        return Val::OptNone;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Val::OptNone;
+    }
+    let (Some(y), Some(m_bi), Some(d_bi)) = (
+        parse_ascii_nat_digits(&t[0..4]),
+        parse_ascii_nat_digits(&t[5..7]),
+        parse_ascii_nat_digits(&t[8..10]),
+    ) else {
+        return Val::OptNone;
+    };
+    let (Some(m), Some(d)) = (
+        m_bi.to_u64().and_then(|u| u32::try_from(u).ok()),
+        d_bi.to_u64().and_then(|u| u32::try_from(u).ok()),
+    ) else {
+        return Val::OptNone;
+    };
+    if (1..=12).contains(&m) && (1..=days_in_month_bigint(&y, m)).contains(&d) {
+        Val::OptSome(Box::new(Val::Date(days_from_civil_bigint(&y, m, d))))
+    } else {
+        Val::OptNone
+    }
+}
+
+fn oracle_try_parse_int_text(s: &str) -> Val {
+    let t = trim_ascii_string(s);
+    let parsed = if let Some(rest) = t.strip_prefix('+') {
+        parse_ascii_nat_digits(rest)
+    } else if let Some(rest) = t.strip_prefix('-') {
+        parse_ascii_nat_digits(rest).map(|n| -n)
+    } else {
+        parse_ascii_nat_digits(&t)
+    };
+    match parsed {
+        Some(n) if n.in_int64_range() => Val::OptSome(Box::new(Val::Int(n))),
+        _ => Val::OptNone,
+    }
+}
+
+fn oracle_try_parse_decimal_text(s: &str) -> Val {
+    let t = trim_ascii_string(s);
+    let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t.as_str())
+    };
+    let scale = BigInt::from(DEC_SCALE);
+    let parts: Vec<&str> = body.split('.').collect();
+    let scaled_opt = match parts.as_slice() {
+        [whole_str] => parse_ascii_nat_digits(whole_str).map(|w| {
+            let signed = if neg { -w } else { w };
+            &signed * &scale
+        }),
+        [whole_str, frac_str] => {
+            if frac_str.is_empty() || frac_str.len() > 18 {
+                None
+            } else {
+                let w_opt = if whole_str.is_empty() {
+                    Some(BigInt::ZERO)
+                } else {
+                    parse_ascii_nat_digits(whole_str)
+                };
+                match (w_opt, parse_ascii_nat_digits(frac_str)) {
+                    (Some(w), Some(f)) => {
+                        let pow10 = BigInt::from(10i128.pow((18 - frac_str.len()) as u32));
+                        let mag = &(&w * &scale) + &(&f * &pow10);
+                        Some(if neg { -mag } else { mag })
+                    }
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    };
+    match scaled_opt {
+        Some(v) if v.in_decimal_range() => Val::OptSome(Box::new(Val::Decimal(v))),
+        _ => Val::OptNone,
+    }
+}
+
+fn oracle_date_trunc_days(days: &BigInt, unit: &str) -> Option<BigInt> {
+    let (y, m, _) = civil_from_days_bigint(days);
+    match unit {
+        "year" => Some(days_from_civil_bigint(&y, 1, 1)),
+        "quarter" => Some(days_from_civil_bigint(&y, ((m - 1) / 3) * 3 + 1, 1)),
+        "month" => Some(days_from_civil_bigint(&y, m, 1)),
+        "week" => {
+            let three = BigInt::from(3i64);
+            let seven = BigInt::from(7i64);
+            let shifted = days + &three;
+            let q = shifted.div_euclid(&seven).unwrap_or(BigInt::ZERO);
+            let dow = &shifted - &(&q * &seven);
+            Some(days - &dow)
+        }
+        "day" => Some(days.clone()),
+        _ => None,
+    }
+}
+
+fn oracle_date_trunc_ts_unit(micros: &BigInt, unit: &str) -> Option<BigInt> {
+    let us_day = BigInt::from(86_400_000_000i64);
+    let us_hour = BigInt::from(3_600_000_000i64);
+    let us_min = BigInt::from(60_000_000i64);
+    let us_sec = BigInt::from(1_000_000i64);
+    match unit {
+        "year" | "quarter" | "month" | "week" | "day" => {
+            let days = micros.div_euclid(&us_day)?;
+            oracle_date_trunc_days(&days, unit).map(|d| &d * &us_day)
+        }
+        "hour" => micros.div_euclid(&us_hour).map(|q| &q * &us_hour),
+        "minute" => micros.div_euclid(&us_min).map(|q| &q * &us_min),
+        "second" => micros.div_euclid(&us_sec).map(|q| &q * &us_sec),
+        _ => None,
+    }
+}
+
+fn val_variant_name(v: &Val) -> &str {
+    match v {
+        Val::OptNone => "None",
+        Val::OptSome(_) => "Some",
+        Val::ResOk(_) => "Ok",
+        Val::ResErr(_) => "Error",
+        Val::Ctor { ctor_name, .. } => ctor_name.as_str(),
+        _ => "",
+    }
+}
+
+fn oracle_coerce_cell_to_scalar(v: Val, dst: &ScalarTy) -> Val {
+    match dst {
+        ScalarTy::Option(t) => match v {
+            Val::OptNone => Val::OptNone,
+            Val::OptSome(ref inner) => {
+                Val::OptSome(Box::new(oracle_coerce_cell_to_scalar((**inner).clone(), t)))
+            }
+            other => Val::OptSome(Box::new(oracle_coerce_cell_to_scalar(other, t))),
+        },
+        ScalarTy::Decimal => match v {
+            Val::Int(ref n) => Val::Decimal(n * &BigInt::from(DEC_SCALE)),
+            other => other,
+        },
+        ScalarTy::Float => match v {
+            Val::Int(ref n) => Val::Float(Float64::from_f64(n.to_f64())),
+            Val::Decimal(ref d) => Val::Float(Float64::from_f64(d.to_f64() / (DEC_SCALE as f64))),
+            other => other,
+        },
+        _ => v,
+    }
+}
+
+fn numeric_core_of_scalar(ty: &ScalarTy) -> Option<ScalarTy> {
+    match ty {
+        ScalarTy::Int => Some(ScalarTy::Int),
+        ScalarTy::Decimal => Some(ScalarTy::Decimal),
+        ScalarTy::Float => Some(ScalarTy::Float),
+        ScalarTy::Option(inner) => numeric_core_of_scalar(inner),
+        _ => None,
+    }
+}
+
+fn join_text_vals(sep: &str, xs: &[Val]) -> Option<String> {
+    let mut parts = Vec::with_capacity(xs.len());
+    for item in xs {
+        let Val::Text(s) = item else {
+            return None;
+        };
+        parts.push(s.as_str());
+    }
+    Some(parts.join(sep))
+}
+
+fn eval_report_kpi_items(xs: &[Val]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(xs.len());
+    for item in xs {
+        let Val::Tuple(elems) = item else {
+            return None;
+        };
+        match elems.as_slice() {
+            [k, v] => out.push(format!(
+                "{}: {}",
+                render_public_val(k),
+                render_public_val(v)
+            )),
+            [k, v, d] => out.push(format!(
+                "{}: {} ({})",
+                render_public_val(k),
+                render_public_val(v),
+                render_public_val(d)
+            )),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn eval_report_tabs_items(xs: &[Val]) -> Option<ReportVal> {
+    let mut acc = ReportVal::default();
+    for item in xs {
+        let Val::Tuple(elems) = item else {
+            return None;
+        };
+        let [Val::Text(lbl), Val::Report(sub)] = elems.as_slice() else {
+            return None;
+        };
+        acc.summaries.push(lbl.clone());
+        acc.summaries.extend(sub.summaries.iter().cloned());
+        acc.charts.extend(sub.charts.iter().cloned());
+        acc.tables.extend(sub.tables.iter().cloned());
+    }
+    Some(acc)
+}
+
+fn parse_chart_ex_args(
+    has_title: bool,
+    has_trend: bool,
+    has_bins: bool,
+    rest: &[Val],
+) -> Option<String> {
+    match (has_title, has_trend, has_bins, rest) {
+        (true, true, true, [Val::Text(t), Val::LinearModel { .. }, Val::Int(_)])
+        | (true, true, false, [Val::Text(t), Val::LinearModel { .. }])
+        | (true, false, true, [Val::Text(t), Val::Int(_)])
+        | (true, false, false, [Val::Text(t)]) => Some(t.clone()),
+        (false, true, true, [Val::LinearModel { .. }, Val::Int(_)])
+        | (false, true, false, [Val::LinearModel { .. }])
+        | (false, false, true, [Val::Int(_)])
+        | (false, false, false, []) => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimResult {
+    use crate::core::syntax::ExtPrimOp;
+    match (op, args) {
+        (ExtPrimOp::AddFloat, [Val::Float(a), Val::Float(b)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() + b.to_f64())))
+        }
+        (ExtPrimOp::SubFloat, [Val::Float(a), Val::Float(b)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() - b.to_f64())))
+        }
+        (ExtPrimOp::MulFloat, [Val::Float(a), Val::Float(b)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() * b.to_f64())))
+        }
+        (ExtPrimOp::DivFloat, [Val::Float(a), Val::Float(b)]) => {
+            if b.to_f64() == 0.0 {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::DivByZero,
+                    message: "Float division by zero".to_string(),
+                })
+            } else {
+                PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() / b.to_f64())))
+            }
+        }
+        (ExtPrimOp::NegFloat, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(-a.to_f64())))
+        }
+        (ExtPrimOp::AbsFloat, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().abs())))
+        }
+        (ExtPrimOp::AbsDecimal, [Val::Decimal(d)]) => checked_decimal(d.abs()),
+        (ExtPrimOp::AbsInt, [Val::Int(n)]) => checked_int(n.abs()),
+        (ExtPrimOp::RoundFloat, [Val::Float(a), Val::Int(p)]) => {
+            PrimResult::Ok(Val::Float(oracle_round_float_val(*a, p, false)))
+        }
+        (ExtPrimOp::RoundFloatEven, [Val::Float(a), Val::Int(p)]) => {
+            PrimResult::Ok(Val::Float(oracle_round_float_val(*a, p, true)))
+        }
+        (ExtPrimOp::RoundDecimal, [Val::Decimal(d), Val::Int(p)]) => {
+            oracle_round_decimal_val(d, p, false)
+        }
+        (ExtPrimOp::RoundDecimalEven, [Val::Decimal(d), Val::Int(p)]) => {
+            oracle_round_decimal_val(d, p, true)
+        }
+        (ExtPrimOp::CeilFloat, [Val::Float(a)]) => oracle_float_to_int_checked(*a, 0, "ceil"),
+        (ExtPrimOp::FloorFloat, [Val::Float(a)]) => oracle_float_to_int_checked(*a, 1, "floor"),
+        (ExtPrimOp::TruncFloat, [Val::Float(a)]) => oracle_float_to_int_checked(*a, 2, "trunc"),
+        (ExtPrimOp::CeilDecimal, [Val::Decimal(d)]) => oracle_decimal_to_int_checked(d, 0),
+        (ExtPrimOp::FloorDecimal, [Val::Decimal(d)]) => oracle_decimal_to_int_checked(d, 1),
+        (ExtPrimOp::TruncDecimal, [Val::Decimal(d)]) => oracle_decimal_to_int_checked(d, 2),
+        (ExtPrimOp::IntToFloat, [Val::Int(n)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(n.to_f64())))
+        }
+        (ExtPrimOp::DecToFloat, [Val::Decimal(d)]) => PrimResult::Ok(Val::Float(
+            Float64::from_f64(d.to_f64() / (DEC_SCALE as f64)),
+        )),
+        (ExtPrimOp::ClampInt, [Val::Int(x), Val::Int(lo), Val::Int(hi)]) => {
+            if lo > hi {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "DomainError: clamp bounds invalid".to_string(),
+                })
+            } else {
+                let res = if x < lo {
+                    lo
+                } else if x > hi {
+                    hi
+                } else {
+                    x
+                };
+                PrimResult::Ok(Val::Int(res.clone()))
+            }
+        }
+        (ExtPrimOp::ClampFloat, [Val::Float(x), Val::Float(lo), Val::Float(hi)]) => {
+            let (xf, lof, hif) = (x.to_f64(), lo.to_f64(), hi.to_f64());
+            if !lof.is_finite() || !hif.is_finite() || lof > hif || !xf.is_finite() {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "DomainError: invalid float clamp inputs".to_string(),
+                })
+            } else {
+                PrimResult::Ok(Val::Float(Float64::from_f64(xf.clamp(lof, hif))))
+            }
+        }
+        (ExtPrimOp::ClampDecimal, [Val::Decimal(x), Val::Decimal(lo), Val::Decimal(hi)]) => {
+            if lo > hi {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "DomainError: clamp bounds invalid".to_string(),
+                })
+            } else {
+                let res = if x < lo {
+                    lo
+                } else if x > hi {
+                    hi
+                } else {
+                    x
+                };
+                PrimResult::Ok(Val::Decimal(res.clone()))
+            }
+        }
+        (ExtPrimOp::RoundToFloat, [Val::Float(x), Val::Float(step)]) => {
+            oracle_round_to_float_val(*x, *step, false)
+        }
+        (ExtPrimOp::RoundToFloatEven, [Val::Float(x), Val::Float(step)]) => {
+            oracle_round_to_float_val(*x, *step, true)
+        }
+        (ExtPrimOp::OptSubInt, [Val::Int(_), Val::OptNone])
+        | (ExtPrimOp::OptSubDec, [Val::Decimal(_), Val::OptNone])
+        | (ExtPrimOp::OptSubFloat, [Val::Float(_), Val::OptNone]) => PrimResult::Ok(Val::OptNone),
+        (ExtPrimOp::OptSubInt, [Val::Int(a), Val::OptSome(b)]) => match b.as_ref() {
+            Val::Int(bv) => match checked_int(a - bv) {
+                PrimResult::Ok(v) => PrimResult::Ok(Val::OptSome(Box::new(v))),
+                other => other,
+            },
+            _ => PrimResult::Wrong,
+        },
+        (ExtPrimOp::OptSubDec, [Val::Decimal(a), Val::OptSome(b)]) => match b.as_ref() {
+            Val::Decimal(bv) => match checked_decimal(a - bv) {
+                PrimResult::Ok(v) => PrimResult::Ok(Val::OptSome(Box::new(v))),
+                other => other,
+            },
+            _ => PrimResult::Wrong,
+        },
+        (ExtPrimOp::OptSubFloat, [Val::Float(a), Val::OptSome(b)]) => match b.as_ref() {
+            Val::Float(bv) => PrimResult::Ok(Val::OptSome(Box::new(Val::Float(
+                Float64::from_f64(a.to_f64() - bv.to_f64()),
+            )))),
+            _ => PrimResult::Wrong,
+        },
+        (ExtPrimOp::ValToText, [v]) => PrimResult::Ok(Val::Text(render_public_val(v))),
+        (ExtPrimOp::LowerText, [Val::Text(s)]) => PrimResult::Ok(Val::Text(s.to_ascii_lowercase())),
+        (ExtPrimOp::UpperText, [Val::Text(s)]) => PrimResult::Ok(Val::Text(s.to_ascii_uppercase())),
+        (ExtPrimOp::TextLen, [Val::Text(s)]) => checked_int(BigInt::from(s.chars().count())),
+        (ExtPrimOp::SliceText, [Val::Text(s), Val::Int(st), Val::Int(ln)]) => {
+            if !ln.is_positive() {
+                PrimResult::Ok(Val::Text(String::new()))
+            } else {
+                let start_idx = if st.is_negative() || st.is_zero() {
+                    0usize
+                } else {
+                    st.to_usize_saturating()
+                };
+                let take_len = ln.to_usize_saturating();
+                PrimResult::Ok(Val::Text(
+                    s.chars().skip(start_idx).take(take_len).collect(),
+                ))
+            }
+        }
+        (ExtPrimOp::StartsWithText, [Val::Text(s), Val::Text(p)]) => {
+            PrimResult::Ok(Val::Bool(s.starts_with(p.as_str())))
+        }
+        (ExtPrimOp::EndsWithText, [Val::Text(s), Val::Text(p)]) => {
+            PrimResult::Ok(Val::Bool(s.ends_with(p.as_str())))
+        }
+        (ExtPrimOp::RegexMatch, [Val::Text(_), Val::Text(_)])
+        | (ExtPrimOp::RegexExtract, [Val::Text(_), Val::Text(_), Val::Int(_)])
+        | (ExtPrimOp::RegexReplace, [Val::Text(_), Val::Text(_), Val::Text(_)])
+        | (ExtPrimOp::JsonGet, [Val::Text(_), Val::Text(_)]) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: regex/json text parsing is outside the Lean Core oracle"
+                .to_string(),
+        }),
+        (ExtPrimOp::TryParseDate, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_date_text(s)),
+        (ExtPrimOp::TryParseInt, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_int_text(s)),
+        (ExtPrimOp::TryParseDecimal, [Val::Text(s)]) => {
+            PrimResult::Ok(oracle_try_parse_decimal_text(s))
+        }
+        (ExtPrimOp::TryParseFloat, [Val::Text(_)]) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: try_parse_float is outside the Lean Core oracle"
+                .to_string(),
+        }),
+        (ExtPrimOp::DateTruncUnit(unit), [Val::Date(d)]) => match oracle_date_trunc_days(d, unit) {
+            Some(r) => PrimResult::Ok(Val::Date(r)),
+            None => PrimResult::Stopped(Bug {
+                kind: BugKind::OutsideBoundary,
+                message: format!("unsupported date_trunc unit :{unit}"),
+            }),
+        },
+        (ExtPrimOp::DateTruncUnit(unit), [Val::Timestamp(ts)]) => {
+            match oracle_date_trunc_ts_unit(ts, unit) {
+                Some(r) => PrimResult::Ok(Val::Timestamp(r)),
+                None => PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: format!("unsupported date_trunc unit :{unit}"),
+                }),
+            }
+        }
+        (ExtPrimOp::DateTruncDuration, [Val::Timestamp(ts), Val::Duration(dur)]) => {
+            if dur.is_negative() || dur.is_zero() {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "date_trunc duration step must be positive".to_string(),
+                })
+            } else {
+                let Some(q) = ts.div_euclid(dur) else {
+                    return PrimResult::Wrong;
+                };
+                PrimResult::Ok(Val::Timestamp(&q * dur))
+            }
+        }
+        (ExtPrimOp::MonthsBetween, [Val::Date(d1), Val::Date(d2)]) => {
+            let (y1, m1, _) = civil_from_days_bigint(d1);
+            let (y2, m2, _) = civil_from_days_bigint(d2);
+            let diff =
+                &(y2 - y1) * &BigInt::from(12i64) + BigInt::from(i64::from(m2) - i64::from(m1));
+            checked_int(diff)
+        }
+        (ExtPrimOp::InTz | ExtPrimOp::DateInTz, [Val::Timestamp(_), Val::Text(_)])
+        | (ExtPrimOp::AtMidnightInTz, [Val::Date(_), Val::Text(_)]) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message:
+                "outside boundary: TZif timezone database lookup is outside the Lean Core oracle"
+                    .to_string(),
+        }),
+        (ExtPrimOp::AddDays, [Val::Date(d), Val::Int(delta)]) => {
+            let next = d + delta;
+            if next.in_int64_range() {
+                PrimResult::Ok(Val::Date(next))
+            } else {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::IntOverflow,
+                    message: "date arithmetic overflow".to_string(),
+                })
+            }
+        }
+        (ExtPrimOp::DaysBetween, [Val::Date(d1), Val::Date(d2)]) => checked_int(d2 - d1),
+        (ExtPrimOp::DateYear, [Val::Date(d)]) => checked_int(civil_from_days_bigint(d).0),
+        (ExtPrimOp::MakeDuration, [Val::Int(n), Val::Int(mult)]) => {
+            let us = n * mult;
+            if us.in_int64_range() {
+                PrimResult::Ok(Val::Duration(us))
+            } else {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::IntOverflow,
+                    message: "duration arithmetic overflow".to_string(),
+                })
+            }
+        }
+        (ExtPrimOp::InList, [v, Val::List(xs)]) => PrimResult::Ok(Val::Bool(match v {
+            Val::OptNone => false,
+            Val::OptSome(inner) => xs.iter().any(|x| val_eq(inner.as_ref(), x)),
+            other => xs.iter().any(|x| val_eq(other, x)),
+        })),
+        (ExtPrimOp::IsVariant(ctor), [v]) => PrimResult::Ok(Val::Bool(val_variant_name(v) == ctor)),
+        (ExtPrimOp::ListFirst, [Val::List(xs)]) => match xs.first() {
+            Some(v) => PrimResult::Ok(Val::OptSome(Box::new(v.clone()))),
+            None => PrimResult::Ok(Val::OptNone),
+        },
+        (ExtPrimOp::ListFirstBang, [Val::List(xs)]) => match xs.first() {
+            Some(v) => PrimResult::Ok(v.clone()),
+            None => PrimResult::Stopped(Bug {
+                kind: BugKind::UnwrapNone,
+                message: "called .first! on an empty list".to_string(),
+            }),
+        },
+        (ExtPrimOp::TableEmpty, [Val::Table(tv)]) => PrimResult::Ok(Val::Bool(tv.rows.is_empty())),
+        (ExtPrimOp::TableFirstBang(row_ty), [Val::Table(tv)]) => match tv.rows.first() {
+            Some(r) => PrimResult::Ok(Val::Ctor {
+                type_name: row_ty.clone(),
+                ctor_name: "__TableRow".to_string(),
+                fields: r.cells.clone(),
+            }),
+            None => PrimResult::Stopped(Bug {
+                kind: BugKind::UnwrapNone,
+                message: "called .first! on an empty table".to_string(),
+            }),
+        },
+        (ExtPrimOp::TableRowsToList(row_ty), [Val::Table(tv)]) => {
+            let rows = tv
+                .rows
+                .iter()
+                .map(|r| Val::Ctor {
+                    type_name: row_ty.clone(),
+                    ctor_name: "__TableRow".to_string(),
+                    fields: r.cells.clone(),
+                })
+                .collect();
+            PrimResult::Ok(Val::List(rows))
+        }
+        (ExtPrimOp::TableColSum(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
+            Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
+                Some(n_ty) => eval_agg_clean(AggOp::Sum, &n_ty, &vals),
+                None => PrimResult::Wrong,
+            },
+            None => PrimResult::Wrong,
+        },
+        (ExtPrimOp::TableColMean(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
+            Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
+                Some(ScalarTy::Decimal) => eval_agg_clean(
+                    AggOp::Mean,
+                    &ScalarTy::Option(Box::new(ScalarTy::Decimal)),
+                    &vals,
+                ),
+                Some(_) => eval_agg_clean(
+                    AggOp::Mean,
+                    &ScalarTy::Option(Box::new(ScalarTy::Float)),
+                    &vals,
+                ),
+                None => PrimResult::Wrong,
+            },
+            None => PrimResult::Wrong,
+        },
+        (ExtPrimOp::TableColStddev(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
+            Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
+                Some(_) => eval_agg_clean(
+                    AggOp::Stddev,
+                    &ScalarTy::Option(Box::new(ScalarTy::Float)),
+                    &vals,
+                ),
+                None => PrimResult::Wrong,
+            },
+            None => PrimResult::Wrong,
+        },
+        (ExtPrimOp::TableBuildDynamic(schema), vs) => {
+            let ncols = schema.cols.len();
+            if ncols == 0 {
+                if vs.is_empty() {
+                    PrimResult::Ok(Val::Table(TableVal {
+                        cols: schema.cols.clone(),
+                        rows: Vec::new(),
+                    }))
+                } else {
+                    PrimResult::Wrong
+                }
+            } else if !vs.len().is_multiple_of(ncols) {
+                PrimResult::Wrong
+            } else {
+                let rows = vs
+                    .chunks_exact(ncols)
+                    .map(|c| TableRow {
+                        cells: c.to_vec(),
+                        group_meta: None,
+                    })
+                    .collect();
+                PrimResult::Ok(Val::Table(TableVal {
+                    cols: schema.cols.clone(),
+                    rows,
+                }))
+            }
+        }
+        (ExtPrimOp::TableCoerce(target), [Val::Table(tv)]) => {
+            let mut src_idxs = Vec::with_capacity(target.cols.len());
+            for dc in &target.cols {
+                let Some((si, _)) = lookup_col_idx(&tv.cols, &dc.name) else {
+                    return PrimResult::Wrong;
+                };
+                src_idxs.push(si);
+            }
+            let mut rows = Vec::with_capacity(tv.rows.len());
+            for r in &tv.rows {
+                let mut cells = Vec::with_capacity(target.cols.len());
+                for (&si, dc) in src_idxs.iter().zip(&target.cols) {
+                    let Some(cell) = r.cells.get(si) else {
+                        return PrimResult::Wrong;
+                    };
+                    cells.push(oracle_coerce_cell_to_scalar(cell.clone(), &dc.ty));
+                }
+                rows.push(TableRow {
+                    cells,
+                    group_meta: None,
+                });
+            }
+            PrimResult::Ok(Val::Table(TableVal {
+                cols: target.cols.clone(),
+                rows,
+            }))
+        }
+        (
+            ExtPrimOp::RecordField {
+                type_name,
+                field_idx,
+                ..
+            },
+            [v],
+        ) => match v {
+            Val::LinearModel {
+                slope,
+                intercept,
+                r2,
+            } => match field_idx.to_usize() {
+                Some(0) => PrimResult::Ok(Val::Float(*slope)),
+                Some(1) => PrimResult::Ok(Val::Float(*intercept)),
+                Some(2) => PrimResult::Ok(Val::Float(*r2)),
+                _ => PrimResult::Wrong,
+            },
+            Val::StatTest { stat, p_value } => match field_idx.to_usize() {
+                Some(0) => PrimResult::Ok(Val::Float(*stat)),
+                Some(1) => PrimResult::Ok(Val::Float(*p_value)),
+                _ => PrimResult::Wrong,
+            },
+            Val::Ctor {
+                type_name: d_name,
+                fields,
+                ..
+            } if d_name == type_name => match field_idx.to_usize().and_then(|i| fields.get(i)) {
+                Some(f) => PrimResult::Ok(f.clone()),
+                None => PrimResult::Wrong,
+            },
+            _ => PrimResult::Wrong,
+        },
+        (ExtPrimOp::StatsWelchTTest(col), [Val::Table(ta), Val::Table(tb)]) => {
+            if lookup_col_idx(&ta.cols, col).is_some() && lookup_col_idx(&tb.cols, col).is_some() {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: statsWelchTTest is outside the Lean Core oracle"
+                        .to_string(),
+                })
+            } else {
+                PrimResult::Wrong
+            }
+        }
+        (ExtPrimOp::StatsCorrSpearman { col_x, col_y }, [Val::Table(tv)]) => {
+            if lookup_col_idx(&tv.cols, col_x).is_some()
+                && lookup_col_idx(&tv.cols, col_y).is_some()
+            {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: statsCorrSpearman is outside the Lean Core oracle"
+                        .to_string(),
+                })
+            } else {
+                PrimResult::Wrong
+            }
+        }
+        (
+            ExtPrimOp::LinearModelPredict,
+            [
+                Val::LinearModel {
+                    slope, intercept, ..
+                },
+                xv,
+            ],
+        ) => match val_to_float(xv) {
+            Some(x) => PrimResult::Ok(Val::Float(Float64::from_f64(
+                slope.to_f64() * x + intercept.to_f64(),
+            ))),
+            None => PrimResult::Wrong,
+        },
+        (
+            ExtPrimOp::StatsChiSquareIndependence { col_x, col_y }
+            | ExtPrimOp::StatsChiSquareGof {
+                observed: col_x,
+                expected: col_y,
+            },
+            [Val::Table(tv)],
+        ) => {
+            if lookup_col_idx(&tv.cols, col_x).is_some()
+                && lookup_col_idx(&tv.cols, col_y).is_some()
+            {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: chi-square test is outside the Lean Core oracle"
+                        .to_string(),
+                })
+            } else {
+                PrimResult::Wrong
+            }
+        }
+        (ExtPrimOp::StatsOutliers { col, .. }, [Val::Table(tv), th]) => {
+            if lookup_col_idx(&tv.cols, col).is_some() && val_to_float(th).is_some() {
+                PrimResult::Stopped(Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: statsOutliers is outside the Lean Core oracle"
+                        .to_string(),
+                })
+            } else {
+                PrimResult::Wrong
+            }
+        }
+        (ExtPrimOp::TableProfileEx { .. }, [Val::Table(tv)]) => match build_profile_cols(tv) {
+            Some(cols) => PrimResult::Ok(Val::Profile(ProfileVal { cols })),
+            None => PrimResult::Wrong,
+        },
+        (
+            ExtPrimOp::ChartMakeEx {
+                kind,
+                x_col,
+                y_col,
+                color_col,
+                value_col,
+                has_title_expr,
+                has_trendline_expr,
+                has_bins_expr,
+            },
+            args_all,
+        ) => {
+            let Some((Val::Table(tv), rest)) = args_all.split_first() else {
+                return PrimResult::Wrong;
+            };
+            let Some(title) =
+                parse_chart_ex_args(*has_title_expr, *has_trendline_expr, *has_bins_expr, rest)
+            else {
+                return PrimResult::Wrong;
+            };
+            let mut col_names: Vec<Ident> = Vec::new();
+            for opt_c in [x_col, y_col, color_col, value_col] {
+                if let Some(cn) = opt_c
+                    && !col_names.contains(cn)
+                {
+                    col_names.push(cn.clone());
+                }
+            }
+            let mut series = Vec::with_capacity(col_names.len());
+            for cn in &col_names {
+                let Some((_, vals)) = project_col_cells(tv, cn) else {
+                    return PrimResult::Wrong;
+                };
+                series.push(vals);
+            }
+            PrimResult::Ok(Val::Chart(Box::new(ChartVal {
+                kind: *kind,
+                title,
+                col_names,
+                series,
+                ..ChartVal::default()
+            })))
+        }
+        (ExtPrimOp::TableEq, [Val::Table(tv1), Val::Table(tv2)]) => PrimResult::Ok(Val::Bool(
+            val_eq(&Val::Table(tv1.clone()), &Val::Table(tv2.clone())),
+        )),
+        (
+            ExtPrimOp::TableEq,
+            [Val::DynTable { .. }, Val::Table(_)]
+            | [Val::Table(_), Val::DynTable { .. }]
+            | [Val::DynTable { .. }, Val::DynTable { .. }],
+        ) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: DynamicTable equality is outside the Lean Core oracle"
+                .to_string(),
+        }),
+        (ExtPrimOp::FormatCsv, [Val::Table(_), Val::Bool(_)]) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: formatCsv is outside the Lean Core oracle".to_string(),
+        }),
+        (ExtPrimOp::JsonEncode(_), [_]) => PrimResult::Stopped(Bug {
+            kind: BugKind::OutsideBoundary,
+            message: "outside boundary: jsonEncode is outside the Lean Core oracle".to_string(),
+        }),
+        (ExtPrimOp::ListJoin, [Val::List(xs), Val::Text(sep)]) => match join_text_vals(sep, xs) {
+            Some(s) => PrimResult::Ok(Val::Text(s)),
+            None => PrimResult::Wrong,
+        },
+        (ExtPrimOp::PromiseAll, [Val::Table(_)]) => PrimResult::Ok(Val::Bool(true)),
+        (
+            ExtPrimOp::ReportAddHeading(_)
+            | ExtPrimOp::ReportAddMarkdown
+            | ExtPrimOp::ReportAddCallout(_),
+            [Val::Report(rv), Val::Text(s)],
+        ) => {
+            let mut out = rv.as_ref().clone();
+            out.push_summary(s.clone());
+            PrimResult::Ok(Val::Report(Box::new(out)))
+        }
+        (ExtPrimOp::ReportAddProfile, [Val::Report(rv), Val::Profile(pv)]) => {
+            let mut out = rv.as_ref().clone();
+            out.summaries.push(format!("profile({})", pv.cols.len()));
+            PrimResult::Ok(Val::Report(Box::new(out)))
+        }
+        (ExtPrimOp::ReportAddKpiRow, [Val::Report(rv), Val::List(xs)]) => {
+            match eval_report_kpi_items(xs) {
+                Some(ks) => {
+                    let mut out = rv.as_ref().clone();
+                    out.summaries.extend(ks);
+                    PrimResult::Ok(Val::Report(Box::new(out)))
+                }
+                None => PrimResult::Wrong,
+            }
+        }
+        (ExtPrimOp::ReportAddTabs, [Val::Report(rv), Val::List(xs)]) => {
+            match eval_report_tabs_items(xs) {
+                Some(acc) => {
+                    let mut out = rv.as_ref().clone();
+                    out.summaries.extend(acc.summaries);
+                    out.charts.extend(acc.charts);
+                    out.tables.extend(acc.tables);
+                    PrimResult::Ok(Val::Report(Box::new(out)))
+                }
+                None => PrimResult::Wrong,
+            }
+        }
         _ => PrimResult::Wrong,
     }
 }
@@ -887,7 +2069,7 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 tags: allows.clone(),
                 reason: reason.clone(),
             });
-            Outcome::Ok(v.clone(), w)
+            Outcome::Ok(strip_tags_from_val(allows, v), w)
         }
         (HostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), Val::Text(_)]) => Outcome::Stopped(
             Bug {
@@ -938,23 +2120,35 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 }
             }
         },
-        (HostOp::ReadParquet(_), [Val::CapReadFiles(h), Val::Text(_)]) => match *h {
-            CapHandle::Real => Outcome::Stopped(
-                Bug {
-                    kind: BugKind::OutsideBoundary,
-                    message: "outside boundary: binary Parquet decoder".to_string(),
-                },
-                w,
-            ),
-            CapHandle::Fake(_) => Outcome::Ok(
-                Val::ResErr(Box::new(Val::Text(
-                    "in-memory Parquet fixture not found".to_string(),
-                ))),
-                w,
-            ),
-        },
+        (HostOp::ReadParquet(_) | HostOp::ReadArrow(_), [Val::CapReadFiles(h), Val::Text(_)]) => {
+            match *h {
+                CapHandle::Real => Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: if matches!(op, HostOp::ReadArrow(_)) {
+                            "outside boundary: binary Arrow IPC decoder"
+                        } else {
+                            "outside boundary: binary Parquet decoder"
+                        }
+                        .to_string(),
+                    },
+                    w,
+                ),
+                CapHandle::Fake(_) => Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(
+                        if matches!(op, HostOp::ReadArrow(_)) {
+                            "in-memory Arrow IPC fixture not found"
+                        } else {
+                            "in-memory Parquet fixture not found"
+                        }
+                        .to_string(),
+                    ))),
+                    w,
+                ),
+            }
+        }
         (
-            HostOp::WriteParquet,
+            HostOp::WriteParquet | HostOp::WriteArrow,
             [
                 Val::CapWriteFiles {
                     handle: h,
@@ -980,7 +2174,12 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 CapHandle::Real => Outcome::Stopped(
                     Bug {
                         kind: BugKind::OutsideBoundary,
-                        message: "outside boundary: binary Parquet encoder".to_string(),
+                        message: if matches!(op, HostOp::WriteArrow) {
+                            "outside boundary: binary Arrow IPC encoder"
+                        } else {
+                            "outside boundary: binary Parquet encoder"
+                        }
+                        .to_string(),
                     },
                     w,
                 ),
@@ -1098,6 +2297,785 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
                 },
                 w,
             )
+        }
+        (HostOp::Ext(ext_op), args) => eval_ext_host_op(prog, ext_op, args, w),
+        _ => Outcome::Wrong,
+    }
+}
+
+fn repr_chart_kind(kind: crate::core::syntax::ChartKind) -> &'static str {
+    use crate::core::syntax::ChartKind;
+    match kind {
+        ChartKind::Bar => "DanaCore.ChartKind.bar",
+        ChartKind::Line => "DanaCore.ChartKind.line",
+        ChartKind::Scatter => "DanaCore.ChartKind.scatter",
+        ChartKind::Histogram => "DanaCore.ChartKind.histogram",
+        ChartKind::Heatmap => "DanaCore.ChartKind.heatmap",
+    }
+}
+
+fn eval_ext_host_write_private(
+    tg: crate::core::syntax::WritePrivateTarget,
+    args: &[Val],
+    mut w: World,
+) -> Outcome {
+    use crate::core::syntax::WritePrivateTarget;
+    let outside = if tg == WritePrivateTarget::WriteArrow {
+        "outside boundary: binary Arrow IPC encoder"
+    } else {
+        "outside boundary: binary Parquet/XLSX encoder"
+    };
+    match (tg, args) {
+        (
+            WritePrivateTarget::WriteFile,
+            [
+                Val::CapWriteFiles {
+                    handle: h,
+                    root,
+                    allows,
+                },
+                Val::Text(rel_path),
+                Val::Text(content),
+                Val::Bool(_),
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*h, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            if !is_safe_relative_path(rel_path) {
+                return Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(format!(
+                        "invalid relative export path '{rel_path}'"
+                    )))),
+                    w,
+                );
+            }
+            let full_path = join_confined_path(root, rel_path);
+            match *h {
+                CapHandle::Real => w.written_files.push((full_path, content.clone())),
+                CapHandle::Fake(id) => {
+                    if let Some(ff) = w.fake_files.get_mut(id) {
+                        ff.files.push((full_path, content.clone()));
+                    }
+                }
+            }
+            Outcome::Ok(Val::ResOk(Box::new(Val::Unit)), w)
+        }
+        (
+            WritePrivateTarget::WriteReportHtml,
+            [
+                Val::CapWriteFiles {
+                    handle: h,
+                    root,
+                    allows,
+                },
+                Val::Text(rel_path),
+                Val::Report(rv),
+                Val::Bool(_),
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*h, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            if !is_safe_relative_path(rel_path) {
+                return Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(format!(
+                        "invalid relative export path '{rel_path}'"
+                    )))),
+                    w,
+                );
+            }
+            let full_path = join_confined_path(root, rel_path);
+            let html = render_report_html(rv);
+            match *h {
+                CapHandle::Real => w.written_files.push((full_path, html)),
+                CapHandle::Fake(id) => {
+                    if let Some(ff) = w.fake_files.get_mut(id) {
+                        ff.files.push((full_path, html));
+                    }
+                }
+            }
+            Outcome::Ok(Val::ResOk(Box::new(Val::Unit)), w)
+        }
+        (
+            WritePrivateTarget::WriteParquet | WritePrivateTarget::WriteArrow,
+            [
+                Val::CapWriteFiles {
+                    handle: h,
+                    root,
+                    allows,
+                },
+                Val::Text(rel_path),
+                Val::Table(src_tv),
+                Val::Bool(_),
+            ],
+        )
+        | (
+            WritePrivateTarget::WriteXlsx,
+            [
+                Val::CapWriteFiles {
+                    handle: h,
+                    root,
+                    allows,
+                },
+                Val::Text(rel_path),
+                Val::Table(src_tv),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*h, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            if !is_safe_relative_path(rel_path) {
+                return Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(format!(
+                        "invalid relative export path '{rel_path}'"
+                    )))),
+                    w,
+                );
+            }
+            match *h {
+                CapHandle::Real => Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: outside.to_string(),
+                    },
+                    w,
+                ),
+                CapHandle::Fake(id) => {
+                    let full_path = join_confined_path(root, rel_path);
+                    let repr_content = render_table_text(src_tv);
+                    if let Some(ff) = w.fake_files.get_mut(id) {
+                        ff.files.push((full_path, repr_content));
+                    }
+                    Outcome::Ok(Val::ResOk(Box::new(Val::Unit)), w)
+                }
+            }
+        }
+        (
+            WritePrivateTarget::WriteXlsx,
+            [
+                Val::CapWriteFiles {
+                    handle: h, allows, ..
+                },
+                Val::Text(rel_path),
+                Val::Tuple(_),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*h, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            if !is_safe_relative_path(rel_path) {
+                return Outcome::Ok(
+                    Val::ResErr(Box::new(Val::Text(format!(
+                        "invalid relative export path '{rel_path}'"
+                    )))),
+                    w,
+                );
+            }
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: outside.to_string(),
+                },
+                w,
+            )
+        }
+        _ => Outcome::Wrong,
+    }
+}
+
+/// Evaluate extended Core 1.0 host operations mirroring `formal/DanaCore/Eval.lean:evalExtHostOp`.
+pub fn eval_ext_host_op(
+    prog: &Program,
+    op: &crate::core::syntax::ExtHostOp,
+    args: &[Val],
+    w: World,
+) -> Outcome {
+    eval_ext_host_op_with_schema(|name| prog.find_schema(name).is_some(), op, args, w)
+}
+
+/// Evaluate extended Core 1.0 host operations using a caller-supplied schema lookup predicate.
+pub(crate) fn eval_ext_host_op_with_schema(
+    has_schema: impl Fn(&str) -> bool,
+    op: &crate::core::syntax::ExtHostOp,
+    args: &[Val],
+    mut w: World,
+) -> Outcome {
+    use crate::core::syntax::ExtHostOp;
+    match (op, args) {
+        (ExtHostOp::FakeS3 { .. } | ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_), _) => {
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: S3 I/O is outside the Lean Core oracle".into(),
+                },
+                w,
+            )
+        }
+        (ExtHostOp::WritePrivate(tg), _) => eval_ext_host_write_private(*tg, args, w),
+        (ExtHostOp::FakeArgsOf, [Val::List(_)]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeArgsOf is outside the Lean Core oracle".to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::ArgsFirst, [Val::CapArgs]) => Outcome::Ok(
+            w.args.first().map_or(Val::OptNone, |s| {
+                Val::OptSome(Box::new(Val::Text(s.clone())))
+            }),
+            w,
+        ),
+        (ExtHostOp::FakeFilesInMemory, [_]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeFilesInMemory is outside the Lean Core oracle"
+                    .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeWriteFiles { root, allows }, []) => {
+            let id = w.fake_files.len();
+            w.fake_files.push(FakeFilesState::default());
+            Outcome::Ok(
+                Val::CapWriteFiles {
+                    handle: CapHandle::Fake(id),
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+                w,
+            )
+        }
+        (ExtHostOp::FakeFilesMakeWriter { .. }, [Val::CapReadFiles(_)]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeFilesMakeWriter is outside the Lean Core oracle"
+                    .to_string(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::FakeWriteFilesMap | ExtHostOp::FakeWriteFilesPaths,
+            [Val::CapWriteFiles { .. }],
+        ) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message:
+                    "outside boundary: FakeWriteFiles inspection is outside the Lean Core oracle"
+                        .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeDbInMemory { .. }, _) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeDbInMemory is outside the Lean Core oracle"
+                    .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeWriteTable { db, table, .. }, _) => Outcome::Ok(
+            Val::CapWriteTable {
+                handle: CapHandle::Fake(0),
+                db: db.clone(),
+                table_name: table.clone(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::FakeWriteTableUpsertCount | ExtHostOp::FakeWriteTableRowCount,
+            [Val::CapWriteTable { .. }],
+        ) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message:
+                    "outside boundary: FakeWriteTable inspection is outside the Lean Core oracle"
+                        .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeConsoleLines, [Val::CapConsole { handle, .. }]) => {
+            let lines = match *handle {
+                CapHandle::Fake(id) => w
+                    .fake_consoles
+                    .get(id)
+                    .map(|fc| fc.stdout.iter().cloned().map(Val::Text).collect())
+                    .unwrap_or_default(),
+                CapHandle::Real => Vec::new(),
+            };
+            Outcome::Ok(Val::List(lines), w)
+        }
+        (ExtHostOp::FakeConsoleErrors, [Val::CapConsole { handle, .. }]) => {
+            let lines = match *handle {
+                CapHandle::Fake(id) => w
+                    .fake_consoles
+                    .get(id)
+                    .map(|fc| fc.stderr.iter().cloned().map(Val::Text).collect())
+                    .unwrap_or_default(),
+                CapHandle::Real => Vec::new(),
+            };
+            Outcome::Ok(Val::List(lines), w)
+        }
+        (ExtHostOp::FakeConsoleTables, [Val::CapConsole { .. }]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeConsoleTables is outside the Lean Core oracle"
+                    .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeHttps { host, allows }, _) => {
+            let id = w.fake_https.len();
+            w.fake_https.push(FakeHttpsState {
+                host: host.clone(),
+                responses: Vec::new(),
+                requests: Vec::new(),
+            });
+            Outcome::Ok(
+                Val::CapHttpsAllow {
+                    handle: CapHandle::Fake(id),
+                    host: host.clone(),
+                    allows: allows.clone(),
+                },
+                w,
+            )
+        }
+        (ExtHostOp::FakeHttpsRequests, [Val::CapHttpsAllow { handle, .. }]) => {
+            let reqs = match *handle {
+                CapHandle::Fake(id) => w
+                    .fake_https
+                    .get(id)
+                    .map(|fh| fh.requests.iter().cloned().map(Val::Text).collect())
+                    .unwrap_or_default(),
+                CapHandle::Real => Vec::new(),
+            };
+            Outcome::Ok(Val::List(reqs), w)
+        }
+        (ExtHostOp::FakeHttpsBodies, [Val::CapHttpsAllow { .. }]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: FakeHttpsBodies is outside the Lean Core oracle"
+                    .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeLocalHttp { target, allows }, _) => Outcome::Ok(
+            Val::CapLocalHttpAllow {
+                handle: CapHandle::Fake(0),
+                target: target.clone(),
+                allows: allows.clone(),
+            },
+            w,
+        ),
+        (ExtHostOp::FakeLocalSocket { target, allows }, _) => Outcome::Ok(
+            Val::CapLocalSocketAllow {
+                handle: CapHandle::Fake(0),
+                target: target.clone(),
+                allows: allows.clone(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::FakeLocalHttpRequests | ExtHostOp::FakeLocalHttpBodies,
+            [Val::CapLocalHttpAllow { .. }],
+        )
+        | (
+            ExtHostOp::FakeLocalSocketRequests | ExtHostOp::FakeLocalSocketBodies,
+            [Val::CapLocalSocketAllow { .. }],
+        ) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message:
+                    "outside boundary: FakeLocalNet inspection is outside the Lean Core oracle"
+                        .to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::RebindFakeSecret(name), [Val::CapSecret { handle, .. }]) => Outcome::Ok(
+            Val::CapSecret {
+                handle: *handle,
+                name: name.clone(),
+            },
+            w,
+        ),
+        (ExtHostOp::RebindFakeHttps { host, allows }, [Val::CapHttpsAllow { handle, .. }]) => {
+            Outcome::Ok(
+                Val::CapHttpsAllow {
+                    handle: *handle,
+                    host: host.clone(),
+                    allows: allows.clone(),
+                },
+                w,
+            )
+        }
+        (
+            ExtHostOp::RebindFakeLocalHttp { target, allows },
+            [Val::CapLocalHttpAllow { handle, .. }],
+        ) => Outcome::Ok(
+            Val::CapLocalHttpAllow {
+                handle: *handle,
+                target: target.clone(),
+                allows: allows.clone(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::RebindFakeLocalSocket { target, allows },
+            [Val::CapLocalSocketAllow { handle, .. }],
+        ) => Outcome::Ok(
+            Val::CapLocalSocketAllow {
+                handle: *handle,
+                target: target.clone(),
+                allows: allows.clone(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::ConsolePrintDynamicTable,
+            [
+                Val::CapConsole { handle, allows },
+                Val::DynTable { headers, rows },
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            let line = format!("DynamicTable(cols={}, rows={})", headers.len(), rows.len());
+            match *handle {
+                CapHandle::Real => w.stdout.push(line),
+                CapHandle::Fake(id) => {
+                    if let Some(fc) = w.fake_consoles.get_mut(id) {
+                        fc.stdout.push(line);
+                    }
+                }
+            }
+            Outcome::Ok(Val::Unit, w)
+        }
+        (ExtHostOp::ConsolePrintChart, [Val::CapConsole { handle, allows }, Val::Chart(cv)]) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            let line = format!("Chart({}, {})", repr_chart_kind(cv.kind), cv.title);
+            match *handle {
+                CapHandle::Real => w.stdout.push(line),
+                CapHandle::Fake(id) => {
+                    if let Some(fc) = w.fake_consoles.get_mut(id) {
+                        fc.stdout.push(line);
+                    }
+                }
+            }
+            Outcome::Ok(Val::Unit, w)
+        }
+        (
+            ExtHostOp::ConsolePrintProfile,
+            [Val::CapConsole { handle, allows }, Val::Profile(pv)],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                return Outcome::Stopped(bug, w);
+            }
+            let line = format!("Profile(cols={})", pv.cols.len());
+            match *handle {
+                CapHandle::Real => w.stdout.push(line),
+                CapHandle::Fake(id) => {
+                    if let Some(fc) = w.fake_consoles.get_mut(id) {
+                        fc.stdout.push(line);
+                    }
+                }
+            }
+            Outcome::Ok(Val::Unit, w)
+        }
+        (
+            ExtHostOp::ReadJsonl(schema_name)
+            | ExtHostOp::ReadCsvEx {
+                schema: schema_name,
+                ..
+            }
+            | ExtHostOp::ReadParquetVerified(schema_name),
+            [Val::CapReadFiles(_), Val::Text(_)],
+        ) => {
+            if !has_schema(schema_name) {
+                Outcome::Wrong
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: file format reader is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (ExtHostOp::OpenSqlite, [Val::CapReadFiles(_), Val::Text(_)]) => Outcome::Ok(
+            Val::CapReadDB {
+                handle: CapHandle::Real,
+                db: "SqliteFile".to_string(),
+            },
+            w,
+        ),
+        (ExtHostOp::ReadXlsx { schema, .. }, [Val::CapReadFiles(_), Val::Text(_)])
+        | (
+            ExtHostOp::ReadXlsx { schema, .. },
+            [Val::CapReadFiles(_), Val::Text(_), Val::Text(_)],
+        ) => {
+            if !has_schema(schema) {
+                Outcome::Wrong
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: "outside boundary: XLSX reader is outside the Lean Core oracle"
+                            .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (
+            ExtHostOp::WriteCsv,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Table(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteCsv,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Table(_),
+                Val::Bool(_),
+                Val::Bool(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteJsonl,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Table(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteJsonl,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Table(_),
+                Val::Bool(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteReportMarkdown,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Report(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteReportMarkdown,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Report(_),
+                Val::Bool(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteChartSvg,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Chart(_),
+            ],
+        )
+        | (
+            ExtHostOp::WriteChartSvg,
+            [
+                Val::CapWriteFiles { handle, allows, .. },
+                Val::Text(_),
+                Val::Chart(_),
+                Val::Bool(_),
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: CSV/JSONL/Markdown/SVG serializer is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (ExtHostOp::WriteTableUpsert { .. }, [Val::CapWriteTable { .. }, Val::Table(_)]) => {
+            Outcome::Stopped(
+                Bug {
+                    kind: BugKind::OutsideBoundary,
+                    message: "outside boundary: table upsert is outside the Lean Core oracle"
+                        .to_string(),
+                },
+                w,
+            )
+        }
+        (ExtHostOp::RawSqlQuery { .. }, [Val::CapRawReadDB(_), _]) => Outcome::Stopped(
+            Bug {
+                kind: BugKind::OutsideBoundary,
+                message:
+                    "outside boundary: parameterized SQL wire query is outside the Lean Core oracle"
+                        .to_string(),
+            },
+            w,
+        ),
+        (
+            ExtHostOp::HttpsGetJsonEx,
+            [Val::CapHttpsAllow { handle, allows, .. }, Val::Text(_), _],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: "outside boundary: HTTPS get_json is outside the Lean Core oracle"
+                            .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (
+            ExtHostOp::HttpsPostJson | ExtHostOp::HttpsPutJson,
+            [
+                Val::CapHttpsAllow { handle, allows, .. },
+                Val::Text(_),
+                Val::Text(_),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message: "outside boundary: HTTPS write is outside the Lean Core oracle"
+                            .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (
+            ExtHostOp::LocalHttpGetJson | ExtHostOp::LocalHttpDeleteJson,
+            [
+                Val::CapLocalHttpAllow { handle, allows, .. },
+                Val::Text(_),
+                _,
+            ],
+        )
+        | (
+            ExtHostOp::LocalHttpPostJson | ExtHostOp::LocalHttpPutJson,
+            [
+                Val::CapLocalHttpAllow { handle, allows, .. },
+                Val::Text(_),
+                Val::Text(_),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: local HTTP/socket I/O is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (
+            ExtHostOp::LocalSocketGetJson | ExtHostOp::LocalSocketDeleteJson,
+            [
+                Val::CapLocalSocketAllow { handle, allows, .. },
+                Val::Text(_),
+                _,
+            ],
+        )
+        | (
+            ExtHostOp::LocalSocketPostJson | ExtHostOp::LocalSocketPutJson,
+            [
+                Val::CapLocalSocketAllow { handle, allows, .. },
+                Val::Text(_),
+                Val::Text(_),
+                _,
+            ],
+        ) => {
+            if let Some(bug) = check_runtime_export_gate(*handle, allows, &w) {
+                Outcome::Stopped(bug, w)
+            } else {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: local HTTP/socket I/O is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            }
+        }
+        (ExtHostOp::JsonParseTable(schema_name), [Val::Ctor { type_name, .. }, Val::Text(_)])
+        | (
+            ExtHostOp::JsonParseTable(schema_name),
+            [Val::Ctor { type_name, .. }, Val::Text(_), _],
+        ) => {
+            if type_name == "__JsonResponse" && has_schema(schema_name) {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: JsonResponse.parse_table is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            } else {
+                Outcome::Wrong
+            }
+        }
+        (
+            ExtHostOp::JsonHas
+            | ExtHostOp::JsonBoolAt
+            | ExtHostOp::JsonTextAt
+            | ExtHostOp::JsonIntAt,
+            [Val::Ctor { type_name, .. }, Val::Text(_)],
+        ) => {
+            if type_name == "__JsonResponse" {
+                Outcome::Stopped(
+                    Bug {
+                        kind: BugKind::OutsideBoundary,
+                        message:
+                            "outside boundary: JsonResponse accessor is outside the Lean Core oracle"
+                                .to_string(),
+                    },
+                    w,
+                )
+            } else {
+                Outcome::Wrong
+            }
         }
         _ => Outcome::Wrong,
     }
@@ -1300,6 +3278,13 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
     let sorted = insertion_sort_by(&non_null, val_lt);
     match op {
         AggOp::Count => checked_int(BigInt::from(raw_vals.len())),
+        AggOp::CountIf => {
+            let cnt = raw_vals
+                .iter()
+                .filter(|v| matches!(v, Val::Bool(true)))
+                .count();
+            checked_int(BigInt::from(cnt))
+        }
         AggOp::CountDistinct => {
             let dedup = dedup_adjacent_by(&sorted, val_eq);
             checked_int(BigInt::from(dedup.len()))
@@ -1674,7 +3659,7 @@ fn eval_window_on_table(
     })
 }
 
-fn eval_window_items(mut cur_tv: TableVal, items: &[WindowItem]) -> Option<TableVal> {
+pub(crate) fn eval_window_items(mut cur_tv: TableVal, items: &[WindowItem]) -> Option<TableVal> {
     for it in items {
         let next_cols = apply_window_item(&cur_tv.cols, &TagSet::empty(), it).ok()?;
         cur_tv = eval_window_on_table(&cur_tv, it, next_cols)?;
@@ -1844,7 +3829,7 @@ fn match_case_val(
     scrut_lty: &LTy,
     arm_pc: &TagSet,
 ) -> Option<(Ident, Vec<(LTy, Val)>)> {
-    let s_tags = scrut_lty.effective_tags().union(arm_pc);
+    let s_tags = scrut_lty.tags.union(arm_pc);
     match (&scrut_lty.ty, scrut_val) {
         (Ty::Bool, Val::Bool(true)) => Some(("true".to_string(), Vec::new())),
         (Ty::Bool, Val::Bool(false)) => Some(("false".to_string(), Vec::new())),
@@ -1899,7 +3884,7 @@ fn match_case_val(
 
 /// Internal evaluation result that threads `World` by `&mut World` rather than
 /// returning a ~400-byte `World` by value on every stack frame.
-enum EvalStep {
+pub(crate) enum EvalStep {
     Ok(Val),
     Stopped(Bug),
     Failed(String),
@@ -2461,10 +4446,23 @@ enum EvalFrame<'a> {
         pc: TagSet,
         col: &'a Ident,
         secret: &'a Expr,
+        version: &'a Option<String>,
+        clears: &'a [String],
     },
     PlanPseudoSecret {
         pc: TagSet,
         col: &'a Ident,
+        version: &'a Option<String>,
+        clears: &'a [String],
+        tv: TableVal,
+    },
+    PlanShuffleInput {
+        fuel_next: usize,
+        env: EnvList,
+        pc: TagSet,
+        seed: &'a Expr,
+    },
+    PlanShuffleSeed {
         tv: TableVal,
     },
     PlanUnary {
@@ -2759,7 +4757,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                             else {
                                 return EvalStep::Wrong;
                             };
-                            let arm_pc = pc.union(&scrut_lty.effective_tags());
+                            let arm_pc = pc.union(&scrut_lty.tags);
                             frames.push(EvalFrame::CaseScrut {
                                 fuel_next,
                                 env: env.clone(),
@@ -2787,6 +4785,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                                     fn_pc: fn_pc.clone(),
                                     ret_lty: ret_lty.clone(),
                                     body: Arc::clone(body),
+                                    exec_body: None,
                                     captured_env: env,
                                 },
                             ))));
@@ -2986,7 +4985,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                                 ) else {
                                     return EvalStep::Wrong;
                                 };
-                                let eff_tags = d_lty.effective_tags().union(&pc);
+                                let eff_tags = prog.lty_full_tags(&d_lty).union(&pc);
                                 frames.push(EvalFrame::StopDetail {
                                     kind: *kind,
                                     eff_tags,
@@ -3079,13 +5078,35 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                                 plan: left,
                             });
                         }
-                        Plan::Pseudonymize { input, col, secret } => {
+                        Plan::Pseudonymize {
+                            input,
+                            col,
+                            secret,
+                            version,
+                            clears,
+                        } => {
                             frames.push(EvalFrame::PlanPseudoInput {
                                 fuel_next,
                                 env: env.clone(),
                                 pc: pc.clone(),
                                 col,
                                 secret,
+                                version,
+                                clears,
+                            });
+                            cur_target = Some(EvalTarget::Plan {
+                                fuel: fuel_next,
+                                env,
+                                pc,
+                                plan: input,
+                            });
+                        }
+                        Plan::Shuffle { input, seed } => {
+                            frames.push(EvalFrame::PlanShuffleInput {
+                                fuel_next,
+                                env: env.clone(),
+                                pc: pc.clone(),
+                                seed,
                             });
                             cur_target = Some(EvalTarget::Plan {
                                 fuel: fuel_next,
@@ -3095,6 +5116,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                             });
                         }
                         Plan::Summarize { input, .. }
+                        | Plan::SummaryPost { input, .. }
                         | Plan::Window { input, .. }
                         | Plan::FillGaps { input, .. }
                         | Plan::PivotWider { input, .. } => {
@@ -3122,11 +5144,13 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         | Plan::Derive { input, .. }
                         | Plan::Filter { input, .. }
                         | Plan::Distinct { input, .. }
+                        | Plan::DedupeBy { input, .. }
                         | Plan::Sort { input, .. }
                         | Plan::Limit { input, .. }
                         | Plan::GroupBy { input, .. }
                         | Plan::SuppressSmallGroups { input, .. }
                         | Plan::SuppressSmallCells { input, .. }
+                        | Plan::PivotLonger { input, .. }
                         | Plan::Crosstab { input, .. }
                         | Plan::Redact { input, .. } => {
                             frames.push(EvalFrame::PlanUnary {
@@ -3530,6 +5554,8 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         pc,
                         col,
                         secret,
+                        version,
+                        clears,
                     } => {
                         let Some(tv) = v.into_table() else {
                             return EvalStep::Wrong;
@@ -3537,6 +5563,8 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         frames.push(EvalFrame::PlanPseudoSecret {
                             pc: pc.clone(),
                             col,
+                            version,
+                            clears,
                             tv,
                         });
                         cur_target = Some(EvalTarget::Expr {
@@ -3546,8 +5574,62 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                             expr: secret,
                         });
                     }
-                    EvalFrame::PlanPseudoSecret { pc, col, tv } => {
-                        cur_step = Some(eval_plan_pseudo_finish(&pc, col, tv, &v, world));
+                    EvalFrame::PlanPseudoSecret {
+                        pc,
+                        col,
+                        version,
+                        clears,
+                        tv,
+                    } => {
+                        cur_step = Some(eval_plan_pseudo_finish(
+                            prog,
+                            &pc,
+                            col,
+                            (version.as_deref(), clears),
+                            tv,
+                            (&v, world),
+                        ));
+                    }
+                    EvalFrame::PlanShuffleInput {
+                        fuel_next,
+                        env,
+                        pc,
+                        seed,
+                    } => {
+                        let Some(tv) = v.into_table() else {
+                            return EvalStep::Wrong;
+                        };
+                        frames.push(EvalFrame::PlanShuffleSeed { tv });
+                        cur_target = Some(EvalTarget::Expr {
+                            fuel: fuel_next,
+                            env,
+                            pc,
+                            expr: seed,
+                        });
+                    }
+                    EvalFrame::PlanShuffleSeed { mut tv } => {
+                        let Val::Int(ref seed_val) = v else {
+                            return EvalStep::Wrong;
+                        };
+                        let out_cols = tv
+                            .cols
+                            .into_iter()
+                            .map(|c| ColSpec {
+                                agg_kind: AggKind::Raw,
+                                ..c
+                            })
+                            .collect();
+                        for r in &mut tv.rows {
+                            r.group_meta = None;
+                        }
+                        crate::vm::ops::sort_win::fisher_yates_shuffle(
+                            &mut tv.rows,
+                            crate::vm::ops::sort_win::seed_from_bigint(seed_val),
+                        );
+                        cur_step = Some(EvalStep::Ok(Val::Table(TableVal {
+                            cols: out_cols,
+                            rows: tv.rows,
+                        })));
                     }
                     EvalFrame::PlanUnary {
                         fuel_next,
@@ -3648,11 +5730,12 @@ fn eval_plan_join_finish(
 }
 
 fn eval_plan_pseudo_finish(
+    prog: &Program,
     pc: &TagSet,
     col: &Ident,
+    (version, clears): (Option<&str>, &[String]),
     tv: TableVal,
-    sec_val: &Val,
-    world: &World,
+    (sec_val, world): (&Val, &World),
 ) -> EvalStep {
     let Val::CapSecret {
         handle: h,
@@ -3664,7 +5747,7 @@ fn eval_plan_pseudo_finish(
     let Some((c_idx, _)) = lookup_col_idx(&tv.cols, col) else {
         return EvalStep::Wrong;
     };
-    let key_mat: String = match *h {
+    let base_key_mat: String = match *h {
         CapHandle::Real => world
             .real_secrets
             .iter()
@@ -3676,6 +5759,11 @@ fn eval_plan_pseudo_finish(
             .cloned()
             .unwrap_or_else(|| s_name.clone()),
     };
+    let key_mat = match version {
+        None => base_key_mat,
+        Some(v_str) => format!("{v_str}:{base_key_mat}"),
+    };
+    let clear_set = TagSet::of_list(clears.to_vec());
     let out_cols = tv
         .cols
         .into_iter()
@@ -3683,7 +5771,7 @@ fn eval_plan_pseudo_finish(
             if c.name == *col {
                 ColSpec {
                     ty: ScalarTy::Text,
-                    tags: c.tags.remove("pii").union(pc),
+                    tags: prog.col_full_tags(&c).diff(&clear_set).union(pc),
                     bucketed: false,
                     agg_kind: AggKind::Raw,
                     ..c
@@ -4091,31 +6179,7 @@ fn eval_plan_unary_step(
                 },
                 None => None,
             };
-            let out_cols = tv
-                .cols
-                .iter()
-                .map(|c| {
-                    let clear = by_cols.contains(&c.name) || c.bucketed;
-                    let tags = if clear {
-                        TagSet::of_list(
-                            c.tags
-                                .elems()
-                                .iter()
-                                .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                                .cloned()
-                                .collect(),
-                        )
-                        .union(pc)
-                    } else {
-                        c.tags.clone()
-                    };
-                    ColSpec {
-                        tags,
-                        agg_kind: AggKind::Raw,
-                        ..c.clone()
-                    }
-                })
-                .collect();
+            let out_cols = crate::core::syntax::suppress_small_cells_cols(pc, by_cols, &tv.cols);
             // Two-pass count then filter in original row order (matching Lean `evalSuppressSmallCells` and VM).
             let mut group_keys: Vec<Vec<Val>> = Vec::new();
             let mut group_counts: Vec<usize> = Vec::new();
@@ -4229,6 +6293,68 @@ fn eval_plan_unary_step(
                 rows: matrix,
             })
         }
+        Plan::DedupeBy {
+            keys,
+            order_by,
+            keep,
+            ..
+        } => {
+            let out_cols = tv
+                .cols
+                .iter()
+                .map(|c| ColSpec {
+                    agg_kind: AggKind::Raw,
+                    ..c.clone()
+                })
+                .collect();
+            match dedupe_by_table_rows(&tv.cols, keys, order_by, *keep, &tv.rows) {
+                Some(out_rows) => EvalStep::Ok(Val::Table(TableVal {
+                    cols: out_cols,
+                    rows: out_rows,
+                })),
+                None => EvalStep::Wrong,
+            }
+        }
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => {
+            let id_cols: Vec<ColSpec> = tv
+                .cols
+                .iter()
+                .filter(|c| !cols.contains(&c.name))
+                .map(|c| ColSpec {
+                    agg_kind: AggKind::Raw,
+                    ..c.clone()
+                })
+                .collect();
+            let mut out_cols = id_cols;
+            out_cols.push(ColSpec {
+                name: names_to.clone(),
+                ty: ScalarTy::Text,
+                tags: TagSet::empty(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            out_cols.push(ColSpec {
+                name: values_to.clone(),
+                ty: value_ty.clone(),
+                tags: value_tags.clone(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            match eval_pivot_longer_rows(&tv, cols, value_ty) {
+                Some(out_rows) => EvalStep::Ok(Val::Table(TableVal {
+                    cols: out_cols,
+                    rows: out_rows,
+                })),
+                None => EvalStep::Wrong,
+            }
+        }
         Plan::Redact {
             col, replacement, ..
         } => {
@@ -4275,6 +6401,103 @@ fn eval_plan_unary_step(
         }
         _ => EvalStep::Wrong,
     }
+}
+
+fn dedupe_order_lt(
+    cols: &[ColSpec],
+    order_by: &[(Ident, SortDir)],
+    r_new: &TableRow,
+    r_old: &TableRow,
+) -> Option<std::cmp::Ordering> {
+    for (k, dir) in order_by {
+        let (idx, _) = lookup_col_idx(cols, k)?;
+        let v_new = r_new.cells.get(idx)?;
+        let v_old = r_old.cells.get(idx)?;
+        let ord = match dir {
+            SortDir::Asc => crate::oracle::value::val_cmp(v_new, v_old),
+            SortDir::Desc => crate::oracle::value::val_cmp(v_old, v_new),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+fn dedupe_by_table_rows(
+    cols: &[ColSpec],
+    key_names: &[Ident],
+    order_by: &[(Ident, SortDir)],
+    keep: crate::core::syntax::DedupeKeep,
+    rows: &[TableRow],
+) -> Option<Vec<TableRow>> {
+    use crate::core::syntax::DedupeKeep;
+    let mut winners: Vec<(Vec<Val>, usize, TableRow)> = Vec::new();
+    for (ri, r) in rows.iter().enumerate() {
+        let kv = extract_key_vals(cols, key_names, r)?;
+        if let Some(slot) = winners
+            .iter_mut()
+            .find(|(w_kv, _, _)| val_list_eq(w_kv, &kv))
+        {
+            let ord = dedupe_order_lt(cols, order_by, r, &slot.2)?;
+            let take_new = match keep {
+                DedupeKeep::First => ord == std::cmp::Ordering::Less,
+                DedupeKeep::Last => ord != std::cmp::Ordering::Less,
+            };
+            if take_new {
+                *slot = (slot.0.clone(), ri, r.clone());
+            }
+        } else {
+            winners.push((kv, ri, r.clone()));
+        }
+    }
+    winners.sort_by_key(|(_, idx, _)| *idx);
+    Some(
+        winners
+            .into_iter()
+            .map(|(_, _, r)| TableRow {
+                cells: r.cells,
+                group_meta: None,
+            })
+            .collect(),
+    )
+}
+
+fn eval_pivot_longer_rows(
+    tv: &TableVal,
+    cols: &[Ident],
+    value_ty: &ScalarTy,
+) -> Option<Vec<TableRow>> {
+    let id_idxs: Vec<usize> = tv
+        .cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !cols.contains(&c.name))
+        .map(|(i, _)| i)
+        .collect();
+    let mut melt_pairs = Vec::with_capacity(cols.len());
+    for cn in cols {
+        let (idx, _) = lookup_col_idx(&tv.cols, cn)?;
+        melt_pairs.push((cn.clone(), idx));
+    }
+    let mut out = Vec::with_capacity(tv.rows.len().saturating_mul(melt_pairs.len()));
+    for r in &tv.rows {
+        let mut id_cells = Vec::with_capacity(id_idxs.len());
+        for &i in &id_idxs {
+            id_cells.push(r.cells.get(i)?.clone());
+        }
+        for (cn, mi) in &melt_pairs {
+            let v = r.cells.get(*mi)?.clone();
+            let mut cells = id_cells.clone();
+            cells.push(Val::Text(cn.clone()));
+            cells.push(oracle_coerce_cell_to_scalar(v, value_ty));
+            out.push(TableRow {
+                cells,
+                group_meta: None,
+            });
+        }
+    }
+    Some(out)
 }
 
 fn eval_plan_checked_unary_step(
@@ -4360,24 +6583,113 @@ fn eval_plan_checked_unary_step(
                 None => EvalStep::Wrong,
             }
         }
-        Plan::FillGaps { col, over, .. } => {
-            let mut sort_spec: Vec<(Ident, SortDir)> =
-                over.iter().map(|k| (k.clone(), SortDir::Asc)).collect();
-            sort_spec.push((col.clone(), SortDir::Asc));
-            let clean_rows: Vec<TableRow> = tv
-                .rows
-                .into_iter()
-                .map(|r| TableRow {
-                    cells: r.cells,
-                    group_meta: None,
-                })
-                .collect();
-            let sorted = insertion_sort_by(&clean_rows, |a, b| {
-                row_lt_by_keys(&tv.cols, &sort_spec, a, b)
-            });
+        Plan::FillGaps {
+            col,
+            step_micros,
+            over,
+            fill,
+            ..
+        } => {
+            let Some((t_idx, t_col)) = lookup_col_idx(&tv.cols, col) else {
+                return EvalStep::Wrong;
+            };
+            let Some(raw_over) = extract_all_rows_key_vals(&tv.cols, over, &tv.rows) else {
+                return EvalStep::Wrong;
+            };
+            let unique_over = dedup_adjacent_by(
+                &insertion_sort_by(&raw_over, |a, b| val_list_lt(a, b)),
+                |a, b| val_list_eq(a, b),
+            );
+            let mut rem_budget = (fuel_next + 1).saturating_mul(1024);
+            let mut out_rows = Vec::new();
+            for over_key in unique_over {
+                let grows: Vec<&TableRow> = tv
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        extract_key_vals(&tv.cols, over, r)
+                            .is_some_and(|kv| val_list_eq(&kv, &over_key))
+                    })
+                    .collect();
+                let ts: Vec<&BigInt> = grows
+                    .iter()
+                    .filter_map(|r| match r.cells.get(t_idx)? {
+                        Val::Int(n) | Val::Date(n) | Val::Timestamp(n) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                let (Some(min_t), Some(max_t)) =
+                    (ts.iter().copied().min(), ts.iter().copied().max())
+                else {
+                    continue;
+                };
+                let mut cur = min_t.clone();
+                let max_t = max_t.clone();
+                while cur <= max_t {
+                    if rem_budget == 0 {
+                        return EvalStep::OutOfFuel;
+                    }
+                    rem_budget -= 1;
+                    let t_val = match t_col.ty {
+                        ScalarTy::Int => {
+                            if !cur.in_int64_range() {
+                                break;
+                            }
+                            Val::Int(cur.clone())
+                        }
+                        ScalarTy::Date => Val::Date(cur.clone()),
+                        ScalarTy::Timestamp => Val::Timestamp(cur.clone()),
+                        _ => break,
+                    };
+                    let existing = grows
+                        .iter()
+                        .copied()
+                        .find(|r| r.cells.get(t_idx).is_some_and(|v| val_eq(v, &t_val)));
+                    let mut cells = Vec::with_capacity(tv.cols.len());
+                    for (ci, c) in tv.cols.iter().enumerate() {
+                        if c.name == *col {
+                            cells.push(t_val.clone());
+                        } else if let Some((_, kv)) =
+                            over.iter().zip(&over_key).find(|(k, _)| *k == &c.name)
+                        {
+                            cells.push(kv.clone());
+                        } else if let Some((_, lit)) = fill.iter().find(|(fn_, _)| *fn_ == c.name) {
+                            match existing {
+                                Some(r) => {
+                                    let Some(v) = r.cells.get(ci).cloned() else {
+                                        return EvalStep::Wrong;
+                                    };
+                                    cells.push(v);
+                                }
+                                None => {
+                                    cells.push(oracle_coerce_cell_to_scalar(
+                                        eval_literal(lit),
+                                        &c.ty,
+                                    ));
+                                }
+                            }
+                        } else {
+                            match existing {
+                                Some(r) => {
+                                    let Some(v) = r.cells.get(ci).cloned() else {
+                                        return EvalStep::Wrong;
+                                    };
+                                    cells.push(wrap_into_option_val(&c.ty, v));
+                                }
+                                None => cells.push(Val::OptNone),
+                            }
+                        }
+                    }
+                    out_rows.push(TableRow {
+                        cells,
+                        group_meta: None,
+                    });
+                    cur = &cur + step_micros;
+                }
+            }
             EvalStep::Ok(Val::Table(TableVal {
                 cols: out_tt.cols,
-                rows: sorted,
+                rows: out_rows,
             }))
         }
         Plan::PivotWider {
@@ -4439,8 +6751,97 @@ fn eval_plan_checked_unary_step(
                 rows: out_rows,
             }))
         }
+        Plan::SummaryPost { derives, drops, .. } => {
+            match eval_summary_post(fuel_next, prog, env, tv.cols, tv.rows, derives, drops) {
+                EvalStep::Ok(v) => match v.into_table() {
+                    Some(res_tv) => EvalStep::Ok(Val::Table(TableVal {
+                        cols: out_tt.cols,
+                        rows: res_tv.rows,
+                    })),
+                    None => EvalStep::Wrong,
+                },
+                other => other,
+            }
+        }
         _ => EvalStep::Wrong,
     }
+}
+
+pub(crate) fn eval_summary_post(
+    fuel: usize,
+    prog: &Program,
+    env: &EnvList,
+    mut cols: Vec<ColSpec>,
+    mut rows: Vec<TableRow>,
+    derives: &[(Ident, RowExpr, AggKind)],
+    drops: &[Ident],
+) -> EvalStep {
+    for (name, re, kind) in derives {
+        let Ok((s_ty, r_tags)) =
+            crate::core::check::check_row_expr_arc(prog, env.as_arc_ty_env(), &cols, re)
+        else {
+            return EvalStep::Wrong;
+        };
+        let mut new_vals = Vec::with_capacity(rows.len());
+        for r in &rows {
+            match eval_row_expr_inner(fuel, prog, env, &cols, r, re) {
+                PrimResult::Ok(v) => new_vals.push(v),
+                PrimResult::Stopped(b) => return EvalStep::Stopped(b),
+                PrimResult::OutOfFuel => return EvalStep::OutOfFuel,
+                PrimResult::Wrong => return EvalStep::Wrong,
+            }
+        }
+        let new_col = ColSpec {
+            name: name.clone(),
+            ty: s_ty,
+            tags: r_tags,
+            bucketed: false,
+            agg_kind: *kind,
+        };
+        if let Some((idx, _)) = lookup_col_idx(&cols, name) {
+            for c in &mut cols {
+                if c.name == *name {
+                    *c = new_col.clone();
+                }
+            }
+            for (r, v) in rows.iter_mut().zip(new_vals) {
+                let Some(slot) = r.cells.get_mut(idx) else {
+                    return EvalStep::Wrong;
+                };
+                *slot = v;
+            }
+        } else {
+            cols.push(new_col);
+            for (r, v) in rows.iter_mut().zip(new_vals) {
+                r.cells.push(v);
+            }
+        }
+    }
+    let keep_mask: Vec<bool> = cols.iter().map(|c| !drops.contains(&c.name)).collect();
+    let out_cols: Vec<ColSpec> = cols
+        .into_iter()
+        .zip(&keep_mask)
+        .filter_map(|(c, &keep)| keep.then_some(c))
+        .collect();
+    let out_rows: Vec<TableRow> = rows
+        .into_iter()
+        .map(|r| {
+            let cells = r
+                .cells
+                .into_iter()
+                .zip(&keep_mask)
+                .filter_map(|(v, &keep)| keep.then_some(v))
+                .collect();
+            TableRow {
+                cells,
+                group_meta: r.group_meta,
+            }
+        })
+        .collect();
+    EvalStep::Ok(Val::Table(TableVal {
+        cols: out_cols,
+        rows: out_rows,
+    }))
 }
 
 #[expect(
@@ -4572,6 +6973,11 @@ fn build_entry_cap_val(ty: &Ty) -> Option<Val> {
             target: target.clone(),
             allows: allows.clone(),
         }),
+        Ty::S3Allow { target, allows } => Some(Val::CapS3Allow {
+            handle: CapHandle::Real,
+            target: target.clone(),
+            allows: allows.clone(),
+        }),
         Ty::Secret(name) => Some(Val::CapSecret {
             handle: CapHandle::Real,
             name: name.clone(),
@@ -4587,6 +6993,7 @@ fn entry_cap_required_export_tags(ty: &Ty) -> TagSet {
         | Ty::WriteFiles { allows, .. }
         | Ty::HttpsAllow { allows, .. }
         | Ty::LocalHttpAllow { allows, .. }
+        | Ty::S3Allow { allows, .. }
         | Ty::LocalSocketAllow { allows, .. } => allows.clone(),
         _ => TagSet::empty(),
     }
