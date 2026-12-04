@@ -19,8 +19,10 @@ pub mod exec;
 pub mod expr;
 pub(crate) mod instant;
 pub mod key;
+pub mod morsel;
 pub mod ops;
 pub mod parallel;
+pub mod spill;
 pub mod trace;
 
 use crate::runtime::ir::PseudonymizeMode;

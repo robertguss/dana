@@ -31,11 +31,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::core::bigint::BigInt;
-use crate::core::check::{base_of_scalar, build_joined_cols, merge_union_cols, resolve_join_pairs};
+use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN, DEC_SCALE};
+use crate::core::check::{
+    apply_window_item, base_of_scalar, build_joined_cols, merge_union_cols, resolve_join_pairs,
+};
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, ColSpec, DeriveItem, Expr, Float64, HostOp, Ident, JoinKind, JoinOn,
     LTy, Literal, Plan, PrimOp, Program, RowExpr, ScalarTy, SortDir, Suffixes, TableTy, TagSet, Ty,
+    WindowFn, WindowItem,
 };
 use crate::db::schema_lock::SchemaLockFile;
 use crate::db::{
@@ -758,6 +761,16 @@ enum SqlExpr {
         subquery: Box<SqlQuery>,
     },
     CountStar,
+    CountFilter(Box<SqlExpr>),
+    PercentileDisc {
+        arg: Box<SqlExpr>,
+        fraction: Float64,
+        descending: bool,
+    },
+    InterpolatedPercentile {
+        arg: Box<SqlExpr>,
+        fraction: Float64,
+    },
     Agg {
         func: &'static str,
         distinct: bool,
@@ -789,7 +802,9 @@ enum SqlExpr {
         expr: Box<SqlExpr>,
         tz: Box<SqlExpr>,
     },
-    RowNumber {
+    Window {
+        function: Box<SqlExpr>,
+        frame: Option<i64>,
         partition_by: Vec<SqlExpr>,
         order_by: Vec<SqlOrderItem>,
     },
@@ -843,6 +858,7 @@ enum SqlQuery {
         from: Box<SqlFrom>,
         where_clause: Option<SqlExpr>,
         group_by: Vec<SqlExpr>,
+        having: Option<Box<SqlExpr>>,
         order_by: Vec<SqlOrderItem>,
         limit: Option<SqlParamSlot>,
     },
@@ -882,7 +898,10 @@ fn sql_expr_contains_expensive_pg_eval(expr: &SqlExpr) -> bool {
         | SqlExpr::CountStar
         | SqlExpr::BoolLit(_)
         | SqlExpr::IntLit(_) => false,
-        SqlExpr::Unary { arg, .. }
+        SqlExpr::CountFilter(arg)
+        | SqlExpr::PercentileDisc { arg, .. }
+        | SqlExpr::InterpolatedPercentile { arg, .. }
+        | SqlExpr::Unary { arg, .. }
         | SqlExpr::IsNull { arg, .. }
         | SqlExpr::CollateC(arg)
         | SqlExpr::Cast { expr: arg, .. }
@@ -915,11 +934,14 @@ fn sql_expr_contains_expensive_pg_eval(expr: &SqlExpr) -> bool {
             sql_expr_contains_expensive_pg_eval(expr)
                 || items.iter().any(sql_expr_contains_expensive_pg_eval)
         }
-        SqlExpr::RowNumber {
+        SqlExpr::Window {
+            function,
             partition_by,
             order_by,
+            ..
         } => {
-            partition_by.iter().any(sql_expr_contains_expensive_pg_eval)
+            sql_expr_contains_expensive_pg_eval(function)
+                || partition_by.iter().any(sql_expr_contains_expensive_pg_eval)
                 || order_by
                     .iter()
                     .any(|item| sql_expr_contains_expensive_pg_eval(&item.expr))
@@ -998,6 +1020,7 @@ fn lift_query(query: &SqlQuery, ctes: &mut Vec<(String, SqlQuery)>) -> SqlQuery 
             from,
             where_clause,
             group_by,
+            having,
             order_by,
             limit,
         } => SqlQuery::Select {
@@ -1007,6 +1030,7 @@ fn lift_query(query: &SqlQuery, ctes: &mut Vec<(String, SqlQuery)>) -> SqlQuery 
             from: Box::new(lift_from(from, ctes)),
             where_clause: where_clause.clone(),
             group_by: group_by.clone(),
+            having: having.clone(),
             order_by: order_by.clone(),
             limit: limit.clone(),
         },
@@ -1098,6 +1122,7 @@ impl<'a> SqlRenderState<'a> {
                 from,
                 where_clause,
                 group_by,
+                having,
                 order_by,
                 limit,
             } => {
@@ -1136,6 +1161,10 @@ impl<'a> SqlRenderState<'a> {
                         }
                         self.render_expr(g);
                     }
+                }
+                if let Some(pred) = having {
+                    self.sql.push_str(" HAVING ");
+                    self.render_expr(pred);
                 }
                 if !order_by.is_empty() {
                     self.sql.push_str(" ORDER BY ");
@@ -1276,9 +1305,10 @@ impl<'a> SqlRenderState<'a> {
             }
             SqlExpr::CollateC(inner) => {
                 self.render_expr(inner);
-                if self.dialect == SqlDialect::Postgres {
-                    self.sql.push_str(" COLLATE \"C\"");
-                }
+                self.sql.push_str(match self.dialect {
+                    SqlDialect::Postgres => " COLLATE \"C\"",
+                    SqlDialect::Sqlite => " COLLATE BINARY",
+                });
             }
             SqlExpr::Func { name, args } => {
                 self.sql.push_str(name);
@@ -1327,6 +1357,35 @@ impl<'a> SqlRenderState<'a> {
                 self.sql.push(')');
             }
             SqlExpr::CountStar => self.sql.push_str("COUNT(*)"),
+            SqlExpr::CountFilter(pred) => {
+                self.sql.push_str("COUNT(*) FILTER (WHERE ");
+                self.render_expr(pred);
+                self.sql.push(')');
+            }
+            SqlExpr::PercentileDisc {
+                arg,
+                fraction,
+                descending,
+            } => {
+                self.sql.push_str("PERCENTILE_DISC(");
+                self.emit_param(
+                    &SqlParamSlot::Literal(SqlParam::Float(*fraction)),
+                    Some("DOUBLE PRECISION"),
+                );
+                self.sql.push_str(") WITHIN GROUP (ORDER BY ");
+                self.render_expr(arg);
+                if *descending {
+                    self.sql.push_str(" DESC");
+                }
+                self.sql.push(')');
+            }
+            SqlExpr::InterpolatedPercentile { arg, fraction } => {
+                self.sql.push('(');
+                self.render_percentile_term(arg, *fraction, false);
+                self.sql.push_str(" + ");
+                self.render_percentile_term(arg, *fraction, true);
+                self.sql.push(')');
+            }
             SqlExpr::Agg {
                 func,
                 distinct,
@@ -1415,11 +1474,14 @@ impl<'a> SqlRenderState<'a> {
                 self.render_expr(tz);
                 self.sql.push(')');
             }
-            SqlExpr::RowNumber {
+            SqlExpr::Window {
+                function,
+                frame,
                 partition_by,
                 order_by,
             } => {
-                self.sql.push_str("ROW_NUMBER() OVER (");
+                self.render_expr(function);
+                self.sql.push_str(" OVER (");
                 if !partition_by.is_empty() {
                     self.sql.push_str("PARTITION BY ");
                     for (i, e) in partition_by.iter().enumerate() {
@@ -1445,9 +1507,50 @@ impl<'a> SqlRenderState<'a> {
                         }
                     }
                 }
+                if let Some(preceding) = frame {
+                    let _ = write!(
+                        self.sql,
+                        " ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW"
+                    );
+                }
                 self.sql.push(')');
             }
         }
+    }
+
+    fn render_percentile_position(&mut self, arg: &SqlExpr, fraction: Float64) {
+        self.sql.push('(');
+        self.emit_param(
+            &SqlParamSlot::Literal(SqlParam::Float(fraction)),
+            Some("DOUBLE PRECISION"),
+        );
+        self.sql.push_str(" * CAST((COUNT(");
+        self.render_expr(arg);
+        self.sql.push_str(") - 1) AS DOUBLE PRECISION))");
+    }
+
+    fn render_percentile_term(&mut self, arg: &SqlExpr, fraction: Float64, upper: bool) {
+        self.sql.push_str("(ARRAY_AGG(CAST(");
+        self.render_expr(arg);
+        self.sql.push_str(" AS DOUBLE PRECISION) ORDER BY ");
+        self.render_expr(arg);
+        self.sql.push_str(") FILTER (WHERE ");
+        self.render_expr(arg);
+        self.sql.push_str(" IS NOT NULL))[CAST(");
+        self.sql.push_str(if upper { "CEIL(" } else { "FLOOR(" });
+        self.render_percentile_position(arg, fraction);
+        self.sql.push_str(") AS INTEGER) + 1] * (");
+        if !upper {
+            self.sql.push_str("1 - (");
+        }
+        self.render_percentile_position(arg, fraction);
+        self.sql.push_str(" - FLOOR(");
+        self.render_percentile_position(arg, fraction);
+        self.sql.push(')');
+        if !upper {
+            self.sql.push(')');
+        }
+        self.sql.push(')');
     }
 
     fn render_trimmed_ascii(&mut self, inner: &SqlExpr) {
@@ -1812,7 +1915,9 @@ impl PushedNode {
         table_refs: Option<&HashMap<String, String>>,
     ) -> SqlPushdownQuery {
         let mut renderer = SqlRenderState::with_table_refs(dialect, table_refs);
-        renderer.render_root_query(&self.query);
+        let mut query = self.query;
+        prune_sql_query(&mut query, None);
+        renderer.render_root_query(&query);
         SqlPushdownQuery {
             db_name: self.db_name,
             dialect,
@@ -1855,6 +1960,7 @@ impl PushedNode {
             }),
             where_clause: None,
             group_by: Vec::new(),
+            having: None,
             order_by: Vec::new(),
             limit: None,
         };
@@ -1890,9 +1996,6 @@ impl PushedNode {
                     table_alias: None,
                     name: c.name.clone(),
                 };
-                // Normalize Postgres text-mapped columns (`ENUM`, `UUID`, `JSONB`, `VARCHAR`,
-                // `TEXT`) to `TEXT` at the scan boundary so pushed filters, collations, and
-                // string functions never fail on custom type OIDs.
                 let expr = if dialect == SqlDialect::Postgres
                     && matches!(base_of_scalar(&c.ty), ScalarTy::Text)
                 {
@@ -1943,6 +2046,7 @@ impl PushedNode {
                 }),
                 where_clause: None,
                 group_by: Vec::new(),
+                having: None,
                 order_by: Vec::new(),
                 limit: None,
             },
@@ -2160,18 +2264,37 @@ impl PushedNode {
         collect_filter_not_null_cols(&pred_expr, &mut self.known_not_null);
         let (wrapped, pred_expr) = self.hoist_try_parse_iso_dates(pred_expr);
         self = wrapped;
-        if self.needs_wrap_for_filter {
+        let having_pred = match &self.query {
+            SqlQuery::Select {
+                group_by,
+                items,
+                limit: None,
+                ..
+            } if !group_by.is_empty() => substitute_having_refs(&pred_expr, items),
+            _ => None,
+        };
+        if having_pred.is_none() && self.needs_wrap_for_filter {
             self = self.wrap_as_subquery();
         }
-        if let SqlQuery::Select { where_clause, .. } = &mut self.query {
-            *where_clause = Some(match where_clause.take() {
-                None => pred_expr,
+        if let SqlQuery::Select {
+            where_clause,
+            having,
+            ..
+        } = &mut self.query
+        {
+            let combine = |prev: Option<SqlExpr>, pred| match prev {
+                None => pred,
                 Some(prev) => SqlExpr::Binary {
                     op: "AND",
                     left: Box::new(prev),
-                    right: Box::new(pred_expr),
+                    right: Box::new(pred),
                 },
-            });
+            };
+            if let Some(pred) = having_pred {
+                *having = Some(Box::new(combine(having.take().map(|prev| *prev), pred)));
+            } else {
+                *where_clause = Some(combine(where_clause.take(), pred_expr));
+            }
         }
         self.schema = TableTy {
             cols: self
@@ -2312,14 +2435,24 @@ impl PushedNode {
             }
         }
         let covers_all = self.schema.cols.iter().all(|c| key_names.contains(&c.name));
+        let group_order = match &self.query {
+            SqlQuery::Select {
+                group_by,
+                order_by,
+                limit: None,
+                ..
+            } if !group_by.is_empty() => Some(order_by.clone()),
+            _ => None,
+        };
+        let canonical_group_sort = group_order.is_some();
         let is_tie_free = covers_all || self.keys_proven_unique(&key_names);
-        if !is_tie_free {
+        if !is_tie_free && !canonical_group_sort {
             return Err(
                 "stable sort on non-unique keys requires local VM to preserve tie order"
                     .to_string(),
             );
         }
-        if self.needs_wrap_for_proj || self.needs_wrap_for_filter {
+        if !canonical_group_sort && (self.needs_wrap_for_proj || self.needs_wrap_for_filter) {
             self = self.wrap_as_subquery();
         }
         let mut order_items = Vec::with_capacity(keys.len());
@@ -2335,12 +2468,29 @@ impl PushedNode {
             };
             if dialect == SqlDialect::Postgres && matches!(base_of_scalar(&spec.ty), ScalarTy::Text)
             {
-                col_expr = SqlExpr::CollateC(Box::new(col_expr));
+                if canonical_group_sort
+                    && let SqlQuery::Select { items, .. } = &self.query
+                    && let Some(item) = items.iter().find(|item| item.alias == *k)
+                {
+                    col_expr = item.expr.clone();
+                }
+                if !matches!(col_expr, SqlExpr::CollateC(_)) {
+                    col_expr = SqlExpr::CollateC(Box::new(col_expr));
+                }
             }
             order_items.push(SqlOrderItem {
                 expr: col_expr,
                 dir: *dir,
             });
+        }
+        if let Some(group_order) = group_order {
+            order_items.extend(group_order.into_iter().filter(|o| {
+                let col = match &o.expr {
+                    SqlExpr::CollateC(inner) => inner.as_ref(),
+                    expr => expr,
+                };
+                !matches!(col, SqlExpr::Col { name, .. } if key_names.contains(name))
+            }));
         }
         if let SqlQuery::Select { order_by, .. } = &mut self.query {
             *order_by = order_items;
@@ -2599,7 +2749,12 @@ impl PushedNode {
                     })
                     .collect();
                 win_items.push(SqlSelectItem {
-                    expr: SqlExpr::RowNumber {
+                    expr: SqlExpr::Window {
+                        function: Box::new(SqlExpr::Func {
+                            name: "ROW_NUMBER",
+                            args: Vec::new(),
+                        }),
+                        frame: None,
                         partition_by: key_exprs,
                         order_by: ord_items,
                     },
@@ -2615,6 +2770,7 @@ impl PushedNode {
                     }),
                     where_clause: None,
                     group_by: Vec::new(),
+                    having: None,
                     order_by: Vec::new(),
                     limit: None,
                 };
@@ -2647,6 +2803,7 @@ impl PushedNode {
                         right: Box::new(SqlExpr::IntLit(1)),
                     }),
                     group_by: Vec::new(),
+                    having: None,
                     order_by: Vec::new(),
                     limit: None,
                 };
@@ -2750,7 +2907,6 @@ impl PushedNode {
         let l_keys: Vec<Ident> = key_pairs.iter().map(|(lc, _)| lc.name.clone()).collect();
         let r_keys: Vec<Ident> = key_pairs.iter().map(|(_, rc)| rc.name.clone()).collect();
 
-        // Enforce explicit cardinality checks FIRST so the barrier reason is always exact.
         let need_left_unique = matches!(kind, JoinKind::InnerOne | JoinKind::LeftOne);
         let need_right_unique = matches!(
             kind,
@@ -2876,6 +3032,7 @@ impl PushedNode {
                     }),
                     where_clause: Some(join_cond),
                     group_by: Vec::new(),
+                    having: None,
                     order_by: Vec::new(),
                     limit: None,
                 };
@@ -2892,6 +3049,7 @@ impl PushedNode {
                         subquery: Box::new(exists_sub),
                     }),
                     group_by: Vec::new(),
+                    having: None,
                     order_by: Vec::new(),
                     limit: None,
                 };
@@ -2983,6 +3141,7 @@ impl PushedNode {
                     }),
                     where_clause: None,
                     group_by: Vec::new(),
+                    having: None,
                     order_by: Vec::new(),
                     limit: None,
                 };
@@ -3014,6 +3173,175 @@ impl PushedNode {
             needs_wrap_for_proj: true,
             next_alias_id: next_alias_base + 2,
         })
+    }
+
+    fn apply_window(
+        mut self,
+        window: &WindowItem,
+        dialect: SqlDialect,
+        order_insensitive: bool,
+    ) -> Result<Self, String> {
+        let ordered =
+            matches!(&self.query, SqlQuery::Select {order_by, ..} if !order_by.is_empty());
+        if !order_insensitive && !ordered {
+            return Err("window requires an outer sort or an explicitly ordered input".to_string());
+        }
+        if self.schema.find_col(&window.name).is_some() {
+            return Err("window overwriting an existing column requires local VM".to_string());
+        }
+        let keys = window
+            .over
+            .iter()
+            .chain(window.order.iter().map(|(key, _)| key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let rank = matches!(&window.win_fn, WindowFn::Rank { col }
+            if window.order.first().is_some_and(|(key, dir)| key == col && *dir == SortDir::Asc));
+        let total = self.keys_proven_unique(&keys)
+            || self.schema.cols.iter().all(|col| keys.contains(&col.name));
+        if !rank && !total {
+            return Err("window order ties require the local VM's stable input order".to_string());
+        }
+        let column = |name: &str| SqlExpr::Col {
+            table_alias: None,
+            name: name.to_string(),
+        };
+        let mut partition_by = Vec::new();
+        for key in &window.over {
+            let spec = self
+                .schema
+                .find_col(key)
+                .ok_or_else(|| format!("missing partition key `{key}`"))?;
+            if !is_dialect_exact_eq(dialect, &spec.ty) {
+                return Err(non_exact_type_reason(dialect, &spec.ty, "Window partition"));
+            }
+            let expr = column(key);
+            partition_by.push(if base_of_scalar(&spec.ty) == &ScalarTy::Text {
+                SqlExpr::CollateC(Box::new(expr))
+            } else {
+                expr
+            });
+        }
+        let mut order_by = Vec::new();
+        for (key, dir) in window
+            .order
+            .iter()
+            .take(if rank { 1 } else { window.order.len() })
+        {
+            let spec = self
+                .schema
+                .find_col(key)
+                .ok_or_else(|| format!("missing window sort key `{key}`"))?;
+            if !is_dialect_exact_ord(dialect, &spec.ty) {
+                return Err(non_exact_type_reason(dialect, &spec.ty, "Window order"));
+            }
+            let mut expr = column(key);
+            if base_of_scalar(&spec.ty) == &ScalarTy::Text {
+                expr = SqlExpr::CollateC(Box::new(expr));
+            }
+            order_by.push(SqlOrderItem { expr, dir: *dir });
+        }
+
+        let singleton = self.keys_proven_unique(&window.over);
+        let (name, args, frame) = match &window.win_fn {
+            WindowFn::RowNumber => ("ROW_NUMBER", Vec::new(), None),
+            WindowFn::Rank { .. } if rank => ("RANK", Vec::new(), None),
+            WindowFn::Lag { col, offset } | WindowFn::Lead { col, offset } => {
+                let offset = offset
+                    .to_i64()
+                    .filter(|n| i32::try_from(*n).is_ok() && *n >= 0)
+                    .ok_or_else(|| "window offset requires local VM".to_string())?;
+                let name = if matches!(window.win_fn, WindowFn::Lag { .. }) {
+                    "LAG"
+                } else {
+                    "LEAD"
+                };
+                (name, vec![column(col), SqlExpr::IntLit(offset)], None)
+            }
+            WindowFn::RunningSum { col }
+                if singleton
+                    && self.schema.find_col(col).is_some_and(|spec| {
+                        base_of_scalar(&spec.ty) == &ScalarTy::Int
+                            || (dialect == SqlDialect::Postgres && spec.ty == ScalarTy::Decimal)
+                    }) =>
+            {
+                ("SUM", vec![column(col)], Some(0))
+            }
+            WindowFn::RollingMean { col, window_size }
+                if (singleton || window_size.to_i64() == Some(1))
+                    && self
+                        .schema
+                        .find_col(col)
+                        .is_some_and(|spec| base_of_scalar(&spec.ty) == &ScalarTy::Int) =>
+            {
+                (
+                    "AVG",
+                    vec![SqlExpr::Cast {
+                        expr: Box::new(column(col)),
+                        ty: if dialect == SqlDialect::Postgres {
+                            "DOUBLE PRECISION"
+                        } else {
+                            "REAL"
+                        },
+                    }],
+                    Some(0),
+                )
+            }
+            _ => return Err("window function requires local VM for exact evaluation".to_string()),
+        };
+        let mut next_cols = apply_window_item(&self.schema.cols, &self.schema.order_tags, window)
+            .map_err(|_| "invalid SQL window columns".to_string())?;
+        for col in &mut next_cols {
+            col.agg_kind = AggKind::Raw;
+        }
+
+        let can_append_in_order = ordered
+            && matches!(&self.query,
+                SqlQuery::Select { distinct: false, distinct_on, group_by, limit: None, items, .. }
+                if distinct_on.is_empty() && group_by.is_empty()
+                    && items.iter().all(|item| matches!(&item.expr, SqlExpr::Col { table_alias: None, name } if *name == item.alias)));
+        if (self.needs_wrap_for_filter || self.needs_wrap_for_proj) && !can_append_in_order {
+            if !order_insensitive {
+                return Err(
+                    "SQL window cannot preserve order across a materialized input".to_string(),
+                );
+            }
+            self = self.wrap_as_subquery();
+        }
+        let SqlQuery::Select { items, .. } = &mut self.query else {
+            return Err("window requires a SELECT".to_string());
+        };
+        let mut expr = SqlExpr::Window {
+            function: Box::new(SqlExpr::Func { name, args }),
+            frame,
+            partition_by,
+            order_by,
+        };
+        if matches!(window.win_fn, WindowFn::RunningSum { .. }) {
+            expr = SqlExpr::Coalesce(Box::new(expr), Box::new(SqlExpr::IntLit(0)));
+            if dialect == SqlDialect::Postgres
+                && next_cols
+                    .iter()
+                    .any(|col| col.name == window.name && col.ty == ScalarTy::Int)
+            {
+                expr = SqlExpr::Cast {
+                    expr: Box::new(expr),
+                    ty: "BIGINT",
+                };
+            }
+        }
+        items.push(SqlSelectItem {
+            expr,
+            alias: window.name.clone(),
+        });
+        self.schema.cols = next_cols;
+        self.schema.grouped_by = None;
+        self.schema.summarized = false;
+        self.schema.distinct_by = None;
+        self.needs_wrap_for_proj = true;
+        self.needs_wrap_for_filter = true;
+        self.pushed_ops.push(format!("Window({})", window.name));
+        Ok(self)
     }
 
     fn apply_summarize(
@@ -3053,9 +3381,7 @@ impl PushedNode {
             return Err("GroupBy references missing or duplicate key column".to_string());
         }
         for gc in &ordered_group_cols {
-            if !is_dialect_exact_eq(dialect, &gc.ty)
-                || (sort_groups_core && !is_dialect_exact_ord(dialect, &gc.ty))
-            {
+            if !is_dialect_exact_eq(dialect, &gc.ty) || !is_dialect_exact_ord(dialect, &gc.ty) {
                 return Err(non_exact_type_reason(dialect, &gc.ty, "GroupBy"));
             }
         }
@@ -3107,9 +3433,40 @@ impl PushedNode {
                 agg_items_owned[idx].2 = Some((hoisted_e, ty, ts));
             }
         }
+        let inline_scan = match &self.query {
+            SqlQuery::Select {
+                items,
+                from,
+                where_clause: None,
+                limit: None,
+                ..
+            } if self.needs_wrap_for_filter
+                && !self.needs_wrap_for_proj
+                && matches!(from.as_ref(), SqlFrom::Table { .. })
+                && emit_group_meta.flatten().is_none() =>
+            {
+                let args = agg_items_owned
+                    .iter()
+                    .map(|(_, _, arg)| match arg {
+                        Some((expr, ty, tags)) => substitute_having_refs(expr, items)
+                            .map(|sql| Some((sql, ty.clone(), tags.clone()))),
+                        None => Some(None),
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(args) = args {
+                    for (item, arg) in agg_items_owned.iter_mut().zip(args) {
+                        item.2 = arg;
+                    }
+                    Some(items.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let agg_items = agg_items_owned.as_slice();
 
-        if self.needs_wrap_for_proj || self.needs_wrap_for_filter {
+        if inline_scan.is_none() && (self.needs_wrap_for_proj || self.needs_wrap_for_filter) {
             self = self.wrap_as_subquery();
         }
 
@@ -3125,29 +3482,41 @@ impl PushedNode {
         let mut out_cols = ordered_group_cols.clone();
 
         for gc in &ordered_group_cols {
-            let col_e = SqlExpr::Col {
-                table_alias: None,
-                name: gc.name.clone(),
-            };
+            let mut col_e = inline_scan
+                .as_ref()
+                .and_then(|items| items.iter().find(|item| item.alias == gc.name))
+                .map_or_else(
+                    || SqlExpr::Col {
+                        table_alias: None,
+                        name: gc.name.clone(),
+                    },
+                    |item| item.expr.clone(),
+                );
+            if base_of_scalar(&gc.ty) == &ScalarTy::Text {
+                col_e = SqlExpr::CollateC(Box::new(col_e));
+            }
             select_items.push(SqlSelectItem {
                 expr: col_e.clone(),
                 alias: gc.name.clone(),
             });
             group_by_exprs.push(col_e.clone());
-            if sort_groups_core {
-                let ord_e = if dialect == SqlDialect::Postgres
-                    && matches!(base_of_scalar(&gc.ty), ScalarTy::Text)
-                {
-                    SqlExpr::CollateC(Box::new(col_e))
-                } else {
-                    col_e
-                };
-                order_by_items.push(SqlOrderItem {
-                    expr: ord_e,
-                    dir: SortDir::Asc,
-                });
-            }
+            order_by_items.push(SqlOrderItem {
+                expr: col_e,
+                dir: SortDir::Asc,
+            });
         }
+
+        let mut canonical_keys: Vec<usize> = (0..ordered_group_cols.len()).collect();
+        canonical_keys.sort_unstable_by_key(|&index| {
+            self.schema
+                .cols
+                .iter()
+                .position(|col| col.name == ordered_group_cols[index].name)
+        });
+        let order_by_items = canonical_keys
+            .into_iter()
+            .map(|index| order_by_items[index].clone())
+            .collect();
 
         for (name, op, arg_opt) in agg_items {
             let kind = if op.is_blending() {
@@ -3159,31 +3528,86 @@ impl PushedNode {
                 (ExecAggOp::Core(AggOp::Count), None) => {
                     (SqlExpr::CountStar, ScalarTy::Int, TagSet::empty())
                 }
-                (ExecAggOp::CountIf, Some((cond_e, ScalarTy::Bool, cond_tags))) => {
-                    let case_e = SqlExpr::Case {
-                        whens: vec![(cond_e.clone(), SqlExpr::IntLit(1))],
-                        else_br: Box::new(SqlExpr::IntLit(0)),
+                (ExecAggOp::CountIf, Some((pred, ScalarTy::Bool, tags))) => (
+                    SqlExpr::Coalesce(
+                        Box::new(SqlExpr::Agg {
+                            func: "SUM",
+                            distinct: false,
+                            arg: Box::new(SqlExpr::Case {
+                                whens: vec![(pred.clone(), SqlExpr::IntLit(1))],
+                                else_br: Box::new(SqlExpr::IntLit(0)),
+                            }),
+                        }),
+                        Box::new(SqlExpr::IntLit(0)),
+                    ),
+                    ScalarTy::Int,
+                    tags.clone(),
+                ),
+                (ExecAggOp::Core(AggOp::CountIf), Some((cond_e, ScalarTy::Bool, cond_tags))) => (
+                    SqlExpr::CountFilter(Box::new(cond_e.clone())),
+                    ScalarTy::Int,
+                    cond_tags.clone(),
+                ),
+                (
+                    ExecAggOp::Core(op @ (AggOp::Median | AggOp::Percentile(_))),
+                    Some((arg, ty, tags)),
+                ) if dialect == SqlDialect::Postgres
+                    && matches!(base_of_scalar(ty), ScalarTy::Int) =>
+                {
+                    let q = match op {
+                        AggOp::Percentile(q) => q.to_f64().clamp(0.0, 1.0),
+                        _ => 0.5,
                     };
-                    let sum_e = SqlExpr::Agg {
-                        func: "SUM",
-                        distinct: false,
-                        arg: Box::new(case_e),
+                    let disc = |descending| SqlExpr::Cast {
+                        expr: Box::new(SqlExpr::PercentileDisc {
+                            arg: Box::new(arg.clone()),
+                            fraction: Float64::from_f64(q),
+                            descending,
+                        }),
+                        ty: "DOUBLE PRECISION",
+                    };
+                    let expr = if q == 0.5 {
+                        let half = |expr| SqlExpr::Binary {
+                            op: "/",
+                            left: Box::new(expr),
+                            right: Box::new(SqlExpr::IntLit(2)),
+                        };
+                        SqlExpr::Binary {
+                            op: "+",
+                            left: Box::new(half(disc(false))),
+                            right: Box::new(half(disc(true))),
+                        }
+                    } else if q == 0.0 || q == 1.0 {
+                        disc(false)
+                    } else {
+                        if q.is_nan() {
+                            return Err("NaN percentile requires local VM".to_string());
+                        }
+                        SqlExpr::InterpolatedPercentile {
+                            arg: Box::new(arg.clone()),
+                            fraction: Float64::from_f64(q),
+                        }
                     };
                     (
-                        SqlExpr::Coalesce(Box::new(sum_e), Box::new(SqlExpr::IntLit(0))),
-                        ScalarTy::Int,
-                        cond_tags.clone(),
+                        expr,
+                        ScalarTy::Option(Box::new(ScalarTy::Float)),
+                        tags.clone(),
                     )
                 }
                 (ExecAggOp::Core(AggOp::CountDistinct), Some((arg_e, arg_ty, arg_ts))) => {
                     if !is_dialect_exact_eq(dialect, arg_ty) {
                         return Err(non_exact_type_reason(dialect, arg_ty, "CountDistinct"));
                     }
+                    let arg = if base_of_scalar(arg_ty) == &ScalarTy::Text {
+                        SqlExpr::CollateC(Box::new(arg_e.clone()))
+                    } else {
+                        arg_e.clone()
+                    };
                     (
                         SqlExpr::Agg {
                             func: "COUNT",
                             distinct: true,
-                            arg: Box::new(arg_e.clone()),
+                            arg: Box::new(arg),
                         },
                         ScalarTy::Int,
                         arg_ts.clone(),
@@ -3326,7 +3750,6 @@ impl PushedNode {
                     if !is_dialect_exact_ord(dialect, b_ty) {
                         return Err(non_exact_type_reason(dialect, b_ty, "Min/Max"));
                     }
-                    // PostgreSQL does not implement MIN(boolean) / MAX(boolean).
                     if dialect == SqlDialect::Postgres && matches!(b_ty, ScalarTy::Bool) {
                         return Err("PostgreSQL lacks native MIN/MAX on Bool; requires local VM"
                             .to_string());
@@ -3365,7 +3788,7 @@ impl PushedNode {
             });
             if matches!(
                 op,
-                ExecAggOp::Core(AggOp::Count | AggOp::CountDistinct | AggOp::Sum)
+                ExecAggOp::Core(AggOp::Count | AggOp::CountIf | AggOp::CountDistinct | AggOp::Sum)
                     | ExecAggOp::CountIf
             ) {
                 out_known_not_null.insert(name.clone());
@@ -3447,7 +3870,7 @@ impl PushedNode {
             summarized: true,
             distinct_by: distinct_key.map(str::to_string),
         };
-        self.deterministic_order = sort_groups_core || ordered_key_names.is_empty();
+        self.deterministic_order = true;
         self.needs_wrap_for_filter = true;
         self.needs_wrap_for_proj = true;
         if !ordered_key_names.is_empty() {
@@ -3482,6 +3905,9 @@ fn expr_has_untrimmed_try_parse_date(expr: &SqlExpr) -> bool {
             inner,
             already_trimmed: true,
         }
+        | SqlExpr::CountFilter(inner)
+        | SqlExpr::PercentileDisc { arg: inner, .. }
+        | SqlExpr::InterpolatedPercentile { arg: inner, .. }
         | SqlExpr::Unary { arg: inner, .. }
         | SqlExpr::IsNull { arg: inner, .. }
         | SqlExpr::CollateC(inner)
@@ -3516,11 +3942,14 @@ fn expr_has_untrimmed_try_parse_date(expr: &SqlExpr) -> bool {
             expr_has_untrimmed_try_parse_date(expr)
                 || items.iter().any(expr_has_untrimmed_try_parse_date)
         }
-        SqlExpr::RowNumber {
+        SqlExpr::Window {
+            function,
             partition_by,
             order_by,
+            ..
         } => {
-            partition_by.iter().any(expr_has_untrimmed_try_parse_date)
+            expr_has_untrimmed_try_parse_date(function)
+                || partition_by.iter().any(expr_has_untrimmed_try_parse_date)
                 || order_by
                     .iter()
                     .any(|o| expr_has_untrimmed_try_parse_date(&o.expr))
@@ -3531,6 +3960,113 @@ fn expr_has_untrimmed_try_parse_date(expr: &SqlExpr) -> bool {
         | SqlExpr::CountStar
         | SqlExpr::BoolLit(_)
         | SqlExpr::IntLit(_) => false,
+    }
+}
+
+fn substitute_having_refs(expr: &SqlExpr, items: &[SqlSelectItem]) -> Option<SqlExpr> {
+    let replace = |arg| substitute_having_refs(arg, items).map(Box::new);
+    Some(match expr {
+        SqlExpr::Col {
+            name,
+            table_alias: None,
+        } => items.iter().find(|item| item.alias == *name)?.expr.clone(),
+        SqlExpr::Param { .. } | SqlExpr::BoolLit(_) | SqlExpr::IntLit(_) => expr.clone(),
+        SqlExpr::Binary { op, left, right } => SqlExpr::Binary {
+            op,
+            left: replace(left)?,
+            right: replace(right)?,
+        },
+        SqlExpr::NullSafeEq {
+            negated,
+            left,
+            right,
+        } => SqlExpr::NullSafeEq {
+            negated: *negated,
+            left: replace(left)?,
+            right: replace(right)?,
+        },
+        SqlExpr::IsNull { negated, arg } => SqlExpr::IsNull {
+            negated: *negated,
+            arg: replace(arg)?,
+        },
+        SqlExpr::Unary { op, arg } => SqlExpr::Unary {
+            op,
+            arg: replace(arg)?,
+        },
+        SqlExpr::CollateC(arg) => SqlExpr::CollateC(replace(arg)?),
+        _ => return None,
+    })
+}
+
+fn prune_sql_from(from: &mut SqlFrom, needed: &HashSet<String>) {
+    match from {
+        SqlFrom::Subquery { query, .. } => prune_sql_query(query, Some(needed)),
+        SqlFrom::Join {
+            left, right, on, ..
+        } => {
+            let mut needed = needed.clone();
+            collect_sql_expr_col_refs(on, &mut needed);
+            prune_sql_from(left, &needed);
+            prune_sql_from(right, &needed);
+        }
+        SqlFrom::Table { .. } | SqlFrom::CteRef { .. } => {}
+    }
+}
+
+fn prune_sql_query(query: &mut SqlQuery, needed: Option<&HashSet<String>>) {
+    match query {
+        SqlQuery::Select {
+            distinct,
+            distinct_on,
+            items,
+            from,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            ..
+        } => {
+            let mut refs = HashSet::new();
+            for expr in distinct_on
+                .iter()
+                .chain(where_clause.iter())
+                .chain(group_by.iter())
+                .chain(having.as_deref())
+                .chain(order_by.iter().map(|item| &item.expr))
+            {
+                collect_sql_expr_col_refs(expr, &mut refs);
+            }
+            if let Some(needed) = needed
+                && !*distinct
+                && distinct_on.is_empty()
+            {
+                items.retain(|item| {
+                    needed.contains(&item.alias)
+                        || refs.contains(&item.alias)
+                        || match &item.expr {
+                            SqlExpr::Col { .. } => false,
+                            SqlExpr::Cast { expr, ty: "TEXT" } => {
+                                !matches!(expr.as_ref(), SqlExpr::Col { .. })
+                            }
+                            _ => true,
+                        }
+                });
+                if items.is_empty() {
+                    items.push(SqlSelectItem {
+                        expr: SqlExpr::IntLit(1),
+                        alias: "_dana_row".to_string(),
+                    });
+                }
+            }
+            for item in items {
+                collect_sql_expr_col_refs(&item.expr, &mut refs);
+            }
+            prune_sql_from(from, &refs);
+        }
+        SqlQuery::UnionAll { left, right, .. } => {
+            prune_sql_query(left, None);
+            prune_sql_query(right, None);
+        }
     }
 }
 
@@ -3556,6 +4092,7 @@ fn collect_sql_query_col_refs(query: &SqlQuery, out: &mut HashSet<String>) {
             from,
             where_clause,
             group_by,
+            having,
             order_by,
             ..
         } => {
@@ -3569,7 +4106,7 @@ fn collect_sql_query_col_refs(query: &SqlQuery, out: &mut HashSet<String>) {
             if let Some(w) = where_clause {
                 collect_sql_expr_col_refs(w, out);
             }
-            for g in group_by {
+            for g in group_by.iter().chain(having.as_deref()) {
                 collect_sql_expr_col_refs(g, out);
             }
             for o in order_by {
@@ -3589,7 +4126,10 @@ fn collect_sql_expr_col_refs(expr: &SqlExpr, out: &mut HashSet<String>) {
             out.insert(name.clone());
         }
         SqlExpr::Param { .. } | SqlExpr::CountStar | SqlExpr::BoolLit(_) | SqlExpr::IntLit(_) => {}
-        SqlExpr::Unary { arg: inner, .. }
+        SqlExpr::CountFilter(inner)
+        | SqlExpr::PercentileDisc { arg: inner, .. }
+        | SqlExpr::InterpolatedPercentile { arg: inner, .. }
+        | SqlExpr::Unary { arg: inner, .. }
         | SqlExpr::IsNull { arg: inner, .. }
         | SqlExpr::CollateC(inner)
         | SqlExpr::Cast { expr: inner, .. }
@@ -3637,10 +4177,13 @@ fn collect_sql_expr_col_refs(expr: &SqlExpr, out: &mut HashSet<String>) {
                 collect_sql_expr_col_refs(item, out);
             }
         }
-        SqlExpr::RowNumber {
+        SqlExpr::Window {
+            function,
             partition_by,
             order_by,
+            ..
         } => {
+            collect_sql_expr_col_refs(function, out);
             for p in partition_by {
                 collect_sql_expr_col_refs(p, out);
             }
@@ -3939,14 +4482,17 @@ fn simplify_coalesce_pred(expr: SqlExpr) -> SqlExpr {
             expr: Box::new(simplify_coalesce_pred(*expr)),
             tz: Box::new(simplify_coalesce_pred(*tz)),
         },
-        other @ (SqlExpr::Col { .. }
+        other @ (SqlExpr::CountFilter(_)
+        | SqlExpr::PercentileDisc { .. }
+        | SqlExpr::InterpolatedPercentile { .. }
+        | SqlExpr::Col { .. }
         | SqlExpr::Param { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::CountStar
         | SqlExpr::Agg { .. }
         | SqlExpr::BoolLit(_)
         | SqlExpr::IntLit(_)
-        | SqlExpr::RowNumber { .. }) => other,
+        | SqlExpr::Window { .. }) => other,
     }
 }
 
@@ -4120,14 +4666,17 @@ fn simplify_known_not_null(expr: SqlExpr, known_not_null: &HashSet<Ident>) -> Sq
             expr: Box::new(simplify_known_not_null(*expr, known_not_null)),
             tz: Box::new(simplify_known_not_null(*tz, known_not_null)),
         },
-        other @ (SqlExpr::Col { .. }
+        other @ (SqlExpr::CountFilter(_)
+        | SqlExpr::PercentileDisc { .. }
+        | SqlExpr::InterpolatedPercentile { .. }
+        | SqlExpr::Col { .. }
         | SqlExpr::Param { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::CountStar
         | SqlExpr::Agg { .. }
         | SqlExpr::BoolLit(_)
         | SqlExpr::IntLit(_)
-        | SqlExpr::RowNumber { .. }) => other,
+        | SqlExpr::Window { .. }) => other,
     }
 }
 
@@ -4411,10 +4960,19 @@ fn rewrite_leaf_try_parse_dates(
                 hoisted,
             )),
         },
-        SqlExpr::RowNumber {
+        SqlExpr::Window {
+            function,
+            frame,
             partition_by,
             order_by,
-        } => SqlExpr::RowNumber {
+        } => SqlExpr::Window {
+            function: Box::new(rewrite_leaf_try_parse_dates(
+                *function,
+                schema,
+                next_alias_id,
+                hoisted,
+            )),
+            frame,
             partition_by: partition_by
                 .into_iter()
                 .map(|p| rewrite_leaf_try_parse_dates(p, schema, next_alias_id, hoisted))
@@ -4427,7 +4985,10 @@ fn rewrite_leaf_try_parse_dates(
                 })
                 .collect(),
         },
-        other @ (SqlExpr::Col { .. }
+        other @ (SqlExpr::CountFilter(_)
+        | SqlExpr::PercentileDisc { .. }
+        | SqlExpr::InterpolatedPercentile { .. }
+        | SqlExpr::Col { .. }
         | SqlExpr::Param { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::CountStar
@@ -4563,6 +5124,95 @@ fn translate_coarsen_col(
 // Shared Core PrimOp SQL Translation
 // ===========================================================================
 
+fn int_bounds(expr: &SqlExpr) -> (i128, i128) {
+    match expr {
+        SqlExpr::IntLit(n)
+        | SqlExpr::Param {
+            slot: SqlParamSlot::Literal(SqlParam::Int(n)),
+            ..
+        } => (i128::from(*n), i128::from(*n)),
+        SqlExpr::Func {
+            name: "LEAST" | "MIN",
+            args,
+        } if let [inner, cap] = args.as_slice() => {
+            let (_, upper) = int_bounds(cap);
+            let (min, max) = int_bounds(inner);
+            (min.min(upper), max.min(upper))
+        }
+        SqlExpr::Func {
+            name: "GREATEST" | "MAX",
+            args,
+        } if let [inner, floor] = args.as_slice() => {
+            let (lower, _) = int_bounds(floor);
+            let (min, max) = int_bounds(inner);
+            (min.max(lower), max.max(lower))
+        }
+        _ => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    }
+}
+
+fn bounded_int_arithmetic(
+    op: &PrimOp,
+    left: &SqlExpr,
+    right: &SqlExpr,
+    dialect: SqlDialect,
+) -> Option<SqlExpr> {
+    let (lmin, lmax) = int_bounds(left);
+    let (rmin, rmax) = int_bounds(right);
+    let (operator, min, max) = match op {
+        PrimOp::AddInt => ("+", lmin + rmin, lmax + rmax),
+        PrimOp::SubInt => ("-", lmin - rmax, lmax - rmin),
+        PrimOp::MulInt => {
+            let bounds = [lmin * rmin, lmin * rmax, lmax * rmin, lmax * rmax];
+            ("*", bounds.into_iter().min()?, bounds.into_iter().max()?)
+        }
+        PrimOp::DivInt | PrimOp::ModInt if lmin >= 0 && (rmin > 0 || rmax < 0) => (
+            if matches!(op, PrimOp::DivInt) {
+                "/"
+            } else {
+                "%"
+            },
+            -lmax,
+            lmax,
+        ),
+        _ => return None,
+    };
+    i64::try_from(min).ok()?;
+    i64::try_from(max).ok()?;
+    let widen = |expr: &SqlExpr| {
+        Box::new(if dialect == SqlDialect::Postgres {
+            SqlExpr::Cast {
+                expr: Box::new(expr.clone()),
+                ty: "BIGINT",
+            }
+        } else {
+            expr.clone()
+        })
+    };
+    Some(SqlExpr::Binary {
+        op: operator,
+        left: widen(left),
+        right: widen(right),
+    })
+}
+
+fn decimal_bounds(expr: &SqlExpr) -> (i128, i128) {
+    match expr {
+        SqlExpr::Param {
+            slot: SqlParamSlot::Literal(SqlParam::Decimal(value)),
+            ..
+        } if let Some(scaled) = value.to_i128() => (scaled, scaled),
+        SqlExpr::Cast {
+            expr,
+            ty: "NUMERIC",
+        } => {
+            let (min, max) = int_bounds(expr);
+            (min * DEC_SCALE, max * DEC_SCALE)
+        }
+        _ => (DEC_MIN, DEC_MAX),
+    }
+}
+
 fn translate_core_prim_sql(
     op: &PrimOp,
     args: Vec<(SqlExpr, ScalarTy, TagSet)>,
@@ -4570,6 +5220,63 @@ fn translate_core_prim_sql(
 ) -> Result<(SqlExpr, ScalarTy, TagSet), String> {
     let union_tags = TagSet::union_list(args.iter().map(|(_, _, ts)| ts));
     match (op, args.as_slice()) {
+        (
+            PrimOp::AddInt | PrimOp::SubInt | PrimOp::MulInt | PrimOp::DivInt | PrimOp::ModInt,
+            [(left, ScalarTy::Int, _), (right, ScalarTy::Int, _)],
+        ) => {
+            let expr = bounded_int_arithmetic(op, left, right, dialect).ok_or_else(|| {
+                "Int arithmetic may overflow or divide by zero and requires local VM".to_string()
+            })?;
+            Ok((expr, ScalarTy::Int, union_tags))
+        }
+        (PrimOp::IntToDec, [(arg, ScalarTy::Int, _)]) if dialect == SqlDialect::Postgres => Ok((
+            SqlExpr::Cast {
+                expr: Box::new(arg.clone()),
+                ty: "NUMERIC",
+            },
+            ScalarTy::Decimal,
+            union_tags,
+        )),
+        (
+            PrimOp::AddDec | PrimOp::SubDec,
+            [(left, ScalarTy::Decimal, _), (right, ScalarTy::Decimal, _)],
+        ) => {
+            let (lmin, lmax) = decimal_bounds(left);
+            let (rmin, rmax) = decimal_bounds(right);
+            let add = matches!(op, PrimOp::AddDec);
+            let (min, max) = if add {
+                (lmin.checked_add(rmin), lmax.checked_add(rmax))
+            } else {
+                (lmin.checked_sub(rmax), lmax.checked_sub(rmin))
+            };
+            let (Some(min), Some(max)) = (min, max) else {
+                return Err("Decimal arithmetic may overflow and requires local VM".to_string());
+            };
+            if min < DEC_MIN {
+                return Err("Decimal arithmetic may overflow and requires local VM".to_string());
+            }
+            let expr = if min == max {
+                SqlExpr::Param {
+                    slot: SqlParamSlot::Literal(SqlParam::Decimal(BigInt::from(min))),
+                    pg_cast: Some("NUMERIC"),
+                }
+            } else if rmin == 0 && rmax == 0 {
+                left.clone()
+            } else if add && lmin == 0 && lmax == 0 {
+                right.clone()
+            } else if dialect == SqlDialect::Postgres {
+                SqlExpr::Binary {
+                    op: if add { "+" } else { "-" },
+                    left: Box::new(left.clone()),
+                    right: Box::new(right.clone()),
+                }
+            } else {
+                return Err(
+                    "SQLite Decimal arithmetic requires local VM for exact precision".to_string(),
+                );
+            };
+            Ok((expr, ScalarTy::Decimal, union_tags))
+        }
         (PrimOp::SomeVal(inner_ty), [(e, ty, _)]) => {
             let Some(sty) = inner_ty.to_scalar_ty() else {
                 return Err("SomeVal non-scalar type requires local VM".to_string());
@@ -4985,6 +5692,10 @@ fn core_plan_has_source_db(plan: &Plan, ctx: &CoreSplitCtx<'_>, filter_db: Optio
             | Plan::Window { input, .. }
             | Plan::FillGaps { input, .. }
             | Plan::PivotWider { input, .. }
+            | Plan::PivotLonger { input, .. }
+            | Plan::DedupeBy { input, .. }
+            | Plan::SummaryPost { input, .. }
+            | Plan::Shuffle { input, .. }
             | Plan::Crosstab { input, .. }
             | Plan::Redact { input, .. }
             | Plan::Pseudonymize { input, .. } => stack.push(input),
@@ -5177,6 +5888,14 @@ fn core_plan_cols_and_uqs_hint(
         Plan::Redact { input, col, .. } | Plan::Pseudonymize { input, col, .. } => {
             let (cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
             uqs.retain(|uk| !uk.contains(col));
+            Some((cols, uqs))
+        }
+        Plan::Shuffle { input, .. } => core_plan_cols_and_uqs_hint(input, ctx),
+        Plan::DedupeBy { input, keys, .. } => {
+            let (cols, mut uqs) = core_plan_cols_and_uqs_hint(input, ctx)?;
+            if !keys.is_empty() {
+                uqs.push(keys.clone());
+            }
             Some((cols, uqs))
         }
         Plan::Summarize { input, aggs, .. } => {
@@ -5446,6 +6165,41 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             values_col: values_col.clone(),
             fill: fill.clone(),
         },
+        Plan::DedupeBy {
+            keys,
+            order_by,
+            keep,
+            ..
+        } => Plan::DedupeBy {
+            input: Box::new(new_input),
+            keys: keys.clone(),
+            order_by: order_by.clone(),
+            keep: *keep,
+        },
+        Plan::SummaryPost { derives, drops, .. } => Plan::SummaryPost {
+            input: Box::new(new_input),
+            derives: derives.clone(),
+            drops: drops.clone(),
+        },
+        Plan::Shuffle { seed, .. } => Plan::Shuffle {
+            input: Box::new(new_input),
+            seed: seed.clone(),
+        },
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => Plan::PivotLonger {
+            input: Box::new(new_input),
+            cols: cols.clone(),
+            names_to: names_to.clone(),
+            values_to: values_to.clone(),
+            value_ty: value_ty.clone(),
+            value_tags: value_tags.clone(),
+        },
         Plan::Redact {
             col, replacement, ..
         } => Plan::Redact {
@@ -5453,10 +6207,18 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
             col: col.clone(),
             replacement: replacement.clone(),
         },
-        Plan::Pseudonymize { col, secret, .. } => Plan::Pseudonymize {
+        Plan::Pseudonymize {
+            col,
+            secret,
+            version,
+            clears,
+            ..
+        } => Plan::Pseudonymize {
             input: Box::new(new_input),
             col: col.clone(),
             secret: secret.clone(),
+            version: version.clone(),
+            clears: clears.clone(),
         },
         other => other.clone(),
     }
@@ -6141,6 +6903,38 @@ fn split_core_node(
             false,
             "crosstab operator requires local VM",
         ),
+        Plan::DedupeBy { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "dedupe_by operator requires local VM",
+        ),
+        Plan::SummaryPost { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "summary post-derives require local VM",
+        ),
+        Plan::Shuffle { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "shuffle operator requires local VM",
+        ),
+        Plan::PivotLonger { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "pivot_longer operator requires local VM",
+        ),
         Plan::Pseudonymize { input, .. } => split_core_local_barrier(
             plan,
             input,
@@ -6342,6 +7136,10 @@ fn core_unary_child(plan: &Plan) -> Option<&Plan> {
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::PivotLonger { input, .. }
+        | Plan::DedupeBy { input, .. }
+        | Plan::SummaryPost { input, .. }
+        | Plan::Shuffle { input, .. }
         | Plan::Crosstab { input, .. }
         | Plan::Redact { input, .. }
         | Plan::Pseudonymize { input, .. } => Some(input),
@@ -6997,6 +7795,17 @@ fn translate_exec_row_expr(
                 if s_ty != ScalarTy::Text || p_ty != ScalarTy::Text {
                     return Err("StartsWithText expects (Text, Text)".to_string());
                 }
+                if ctx.dialect == SqlDialect::Postgres {
+                    return Ok((
+                        SqlExpr::Binary {
+                            op: "^@",
+                            left: Box::new(s_e),
+                            right: Box::new(p_e),
+                        },
+                        ScalarTy::Bool,
+                        s_tags.union(&p_tags),
+                    ));
+                }
                 let sub = SqlExpr::Substring {
                     str_expr: Box::new(s_e),
                     start: Box::new(SqlExpr::Param {
@@ -7147,20 +7956,20 @@ fn translate_exec_row_expr(
                     slot: SqlParamSlot::Literal(SqlParam::Int(hi)),
                     pg_cast: Some("BIGINT"),
                 };
-                let lt_lo = SqlExpr::Binary {
-                    op: "<",
-                    left: Box::new(x_e.clone()),
-                    right: Box::new(lo_param()),
-                };
-                let gt_hi = SqlExpr::Binary {
-                    op: ">",
-                    left: Box::new(x_e.clone()),
-                    right: Box::new(hi_param()),
+                let (min, max) = match ctx.dialect {
+                    SqlDialect::Sqlite => ("MIN", "MAX"),
+                    SqlDialect::Postgres => ("LEAST", "GREATEST"),
                 };
                 Ok((
-                    SqlExpr::Case {
-                        whens: vec![(lt_lo, lo_param()), (gt_hi, hi_param())],
-                        else_br: Box::new(x_e),
+                    SqlExpr::Func {
+                        name: max,
+                        args: vec![
+                            SqlExpr::Func {
+                                name: min,
+                                args: vec![x_e, hi_param()],
+                            },
+                            lo_param(),
+                        ],
                     },
                     ScalarTy::Int,
                     x_tags,
@@ -7482,7 +8291,6 @@ fn exec_plan_cols_and_uqs_hint(
         }
         ExecPlan::Rename { input, pairs } => {
             let (cols, uqs) = exec_plan_cols_and_uqs_hint(input, ctx)?;
-            // ExecPlan::Rename pairs are `(old_name, new_name)`.
             let map_name = |c: Ident| {
                 pairs
                     .iter()
@@ -7530,6 +8338,16 @@ fn exec_plan_cols_and_uqs_hint(
         ExecPlan::Redact { input, col, .. } | ExecPlan::Pseudonymize { input, col, .. } => {
             let (cols, mut uqs) = exec_plan_cols_and_uqs_hint(input, ctx)?;
             uqs.retain(|uk| !uk.contains(col));
+            Some((cols, uqs))
+        }
+        ExecPlan::Window { input, items } => {
+            let (mut cols, mut uqs) = exec_plan_cols_and_uqs_hint(input, ctx)?;
+            for item in items {
+                uqs.retain(|key| !key.contains(&item.name));
+                if !cols.contains(&item.name) {
+                    cols.push(item.name.clone());
+                }
+            }
             Some((cols, uqs))
         }
         ExecPlan::Summarize { input, aggs, .. } => {
@@ -7669,13 +8487,10 @@ fn split_exec_node(
                 SuppressPushCtx::None,
                 parent_has_sort,
             ) {
-                NodeSplit::Pushed(node) => {
-                    // Phase 2 `ExecPlan::Rename` stores `(old_name, new_name)` directly.
-                    match node.apply_rename(pairs) {
-                        Ok(next) => NodeSplit::Pushed(next),
-                        Err(reason) => NodeSplit::LocalOnly { reason },
-                    }
-                }
+                NodeSplit::Pushed(node) => match node.apply_rename(pairs) {
+                    Ok(next) => NodeSplit::Pushed(next),
+                    Err(reason) => NodeSplit::LocalOnly { reason },
+                },
                 NodeSplit::Hybrid {
                     pushed,
                     placeholder_var,
@@ -8097,8 +8912,7 @@ fn split_exec_node(
                 other => (other, &[][..], false),
             };
             let aggs_order_free = !aggs.iter().any(|a| a.op.is_order_sensitive());
-            let child_ord_insens =
-                aggs_order_free && (order_insensitive || group_keys.is_empty() || parent_has_sort);
+            let child_ord_insens = aggs_order_free;
             let wrap_local = |inner_local: ExecPlan| {
                 let mid = if has_gb {
                     ExecPlan::GroupBy {
@@ -8131,19 +8945,6 @@ fn split_exec_node(
                             };
                         }
                     };
-                    if !group_keys.is_empty() && !order_insensitive {
-                        let reason = if matches!(suppress_ctx, SuppressPushCtx::Direct(_)) {
-                            "grouped ExecPlan summarize under suppress_small_groups preserves first-seen order unless followed by total sort"
-                        } else {
-                            "grouped ExecPlan summarize preserves first-seen order unless followed by total sort"
-                        };
-                        return NodeSplit::Hybrid {
-                            pushed: node,
-                            placeholder_var: PLACEHOLDER.to_string(),
-                            local_plan: wrap_local(exec_placeholder_plan(PLACEHOLDER)),
-                            reason: reason.to_string(),
-                        };
-                    }
                     let orig = node.clone();
                     let mut translated_aggs = Vec::with_capacity(aggs.len());
                     for ExecAggItem { name, op, arg } in aggs {
@@ -8312,7 +9113,7 @@ fn split_exec_node(
             } else {
                 SuppressPushCtx::Indirect
             };
-            split_exec_local_barrier(
+            let mut split = split_exec_local_barrier(
                 plan,
                 input,
                 ctx,
@@ -8320,7 +9121,14 @@ fn split_exec_node(
                 child_suppress_ctx,
                 parent_has_sort,
                 "suppress_small_groups enforces k-anonymity locally over SQL-aggregated groups",
-            )
+            );
+            if let NodeSplit::Hybrid { reason, .. } = &mut split
+                && !reason.contains("suppress_small_groups")
+            {
+                reason
+                    .push_str("; suppress_small_groups consumes local group cardinality metadata");
+            }
+            split
         }
         ExecPlan::Shuffle { input, .. } => split_exec_local_barrier(
             plan,
@@ -8340,15 +9148,38 @@ fn split_exec_node(
             parent_has_sort,
             "suppress_small_cells requires local VM",
         ),
-        ExecPlan::Window { input, .. } => split_exec_local_barrier(
-            plan,
-            input,
-            ctx,
-            false,
-            SuppressPushCtx::None,
-            false,
-            "window operator requires local VM",
-        ),
+        ExecPlan::Window { input, items } => {
+            match split_exec_node(input, ctx, false, SuppressPushCtx::None, false) {
+                NodeSplit::Pushed(node) => {
+                    match items.iter().try_fold(node.clone(), |node, item| {
+                        node.apply_window(item, ctx.dialect, order_insensitive)
+                    }) {
+                        Ok(pushed) => NodeSplit::Pushed(pushed),
+                        Err(reason) => NodeSplit::Hybrid {
+                            pushed: node,
+                            placeholder_var: PLACEHOLDER.to_string(),
+                            local_plan: rebuild_exec_unary(
+                                plan,
+                                exec_placeholder_plan(PLACEHOLDER),
+                            ),
+                            reason,
+                        },
+                    }
+                }
+                NodeSplit::Hybrid {
+                    pushed,
+                    placeholder_var,
+                    local_plan,
+                    reason,
+                } => NodeSplit::Hybrid {
+                    pushed,
+                    placeholder_var,
+                    local_plan: rebuild_exec_unary(plan, local_plan),
+                    reason,
+                },
+                NodeSplit::LocalOnly { reason } => NodeSplit::LocalOnly { reason },
+            }
+        }
         ExecPlan::FillGaps { input, .. } => split_exec_local_barrier(
             plan,
             input,

@@ -30,7 +30,7 @@ use crate::formats::time::{
 use crate::oracle::value::{TableRow, TableVal, Val};
 use crate::vm::ops::VmTable;
 
-const INSTANT_SAMPLE_ROWS: usize = 10_000;
+pub(crate) const INSTANT_SAMPLE_ROWS: usize = 10_000;
 pub(crate) const TAG_SCAN_VALUES: usize = 2048;
 
 pub type RowCap<'a> = &'a dyn Fn(&InferredSchema) -> Option<usize>;
@@ -553,7 +553,7 @@ pub fn looks_like_pii_column(name: &str) -> bool {
     !scan_column_name(name).is_empty()
 }
 
-fn infer_csv_sample<R: Read>(
+pub(crate) fn infer_csv_sample<R: Read>(
     reader: R,
     schema_name: &str,
     delim: u8,
@@ -890,7 +890,7 @@ fn date_cell_as_timestamp(raw: &str, ty: &ScalarTy) -> Option<Val> {
     })
 }
 
-fn fitting_slot(ty: InferredTy, trimmed: &str, field: usize) -> Option<CsvRowSlot> {
+pub(crate) fn fitting_slot(ty: InferredTy, trimmed: &str, field: usize) -> Option<CsvRowSlot> {
     match ty {
         InferredTy::Text => Some(CsvRowSlot::TextField(field)),
         InferredTy::Bool if trimmed.eq_ignore_ascii_case("true") => Some(CsvRowSlot::Bool(true)),

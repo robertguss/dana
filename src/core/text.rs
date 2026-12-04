@@ -10,10 +10,11 @@ use crate::core::bigint::BigInt;
 use crate::core::stack::with_large_stack;
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, BugKind, CaseArm, ChartKind, ColSpec, CompilerMetadata, ConstDecl,
-    CoreVersion, CtorDecl, DataDecl, DeriveItem, Expr, Float64, FunDecl, FunKind, HostOp, Ident,
-    JoinKind, JoinOn, LTy, Literal, MetaEntry, Plan, Policy, PolicyWriteRule, PrimOp, Program,
+    CoreVersion, CtorDecl, DataDecl, DedupeKeep, DeriveItem, Expr, ExtHostOp, ExtPrimOp, Float64,
+    FunDecl, FunKind, HostOp, Ident, JoinKind, JoinOn, LTy, Literal, LocalHttpTarget,
+    LocalSocketTarget, MetaEntry, OutlierMethod, Plan, Policy, PolicyWriteRule, PrimOp, Program,
     RowExpr, RowLit, ScalarTy, SchemaDecl, SortDir, SourceSpan, SuppressMode, TableTy, TagSet, Ty,
-    WindowFn, WindowItem,
+    WindowFn, WindowItem, WritePrivateTarget,
 };
 use crate::oracle::world::{ExecReport, ExitStatus};
 
@@ -626,6 +627,40 @@ enum EncodeTyBuild<'a> {
     LTy(&'a TagSet),
 }
 
+fn encode_local_http_target(tgt: &LocalHttpTarget) -> SExp {
+    match tgt {
+        LocalHttpTarget::Pinned(s) => SExp::List(vec![atom("pinned"), SExp::Str(s.clone())]),
+        LocalHttpTarget::Named(n) => SExp::List(vec![atom("named"), encode_ident(n)]),
+    }
+}
+
+fn decode_local_http_target(s: &SExp) -> Result<LocalHttpTarget, WireError> {
+    match as_list(s)? {
+        [SExp::Atom(t), SExp::Str(auth)] if t == "pinned" => {
+            Ok(LocalHttpTarget::Pinned(auth.clone()))
+        }
+        [SExp::Atom(t), n] if t == "named" => Ok(LocalHttpTarget::Named(decode_ident(n)?)),
+        _ => err("expected LocalHttpTarget"),
+    }
+}
+
+fn encode_local_socket_target(tgt: &LocalSocketTarget) -> SExp {
+    match tgt {
+        LocalSocketTarget::Pinned(s) => SExp::List(vec![atom("pinned"), SExp::Str(s.clone())]),
+        LocalSocketTarget::Named(n) => SExp::List(vec![atom("named"), encode_ident(n)]),
+    }
+}
+
+fn decode_local_socket_target(s: &SExp) -> Result<LocalSocketTarget, WireError> {
+    match as_list(s)? {
+        [SExp::Atom(t), SExp::Str(path)] if t == "pinned" => {
+            Ok(LocalSocketTarget::Pinned(path.clone()))
+        }
+        [SExp::Atom(t), n] if t == "named" => Ok(LocalSocketTarget::Named(decode_ident(n)?)),
+        _ => err("expected LocalSocketTarget"),
+    }
+}
+
 enum EncodeTyTask<'a> {
     Ty(&'a Ty),
     LTy(&'a LTy),
@@ -736,12 +771,17 @@ fn encode_ty_iter(init: EncodeTyTask<'_>) -> SExp {
                 ])),
                 Ty::LocalHttpAllow { target, allows } => vals.push(SExp::List(vec![
                     atom("local-http-allow"),
-                    SExp::Str(target.display_label()),
+                    encode_local_http_target(target),
                     encode_tag_set(allows),
                 ])),
                 Ty::LocalSocketAllow { target, allows } => vals.push(SExp::List(vec![
                     atom("local-socket-allow"),
-                    SExp::Str(target.display_label()),
+                    encode_local_socket_target(target),
+                    encode_tag_set(allows),
+                ])),
+                Ty::S3Allow { target, allows } => vals.push(SExp::List(vec![
+                    atom("s3-allow"),
+                    SExp::Str(target.clone()),
                     encode_tag_set(allows),
                 ])),
                 Ty::Secret(name) => {
@@ -934,6 +974,18 @@ fn decode_ty_iter(init: DecodeTyTask<'_>) -> Result<DecodedTyVal, WireError> {
                         })),
                         "https-allow" => vals.push(DecodedTyVal::Ty(Ty::HttpsAllow {
                             host: decode_str_only(a)?,
+                            allows: decode_tag_set(b)?,
+                        })),
+                        "local-http-allow" => vals.push(DecodedTyVal::Ty(Ty::LocalHttpAllow {
+                            target: decode_local_http_target(a)?,
+                            allows: decode_tag_set(b)?,
+                        })),
+                        "local-socket-allow" => vals.push(DecodedTyVal::Ty(Ty::LocalSocketAllow {
+                            target: decode_local_socket_target(a)?,
+                            allows: decode_tag_set(b)?,
+                        })),
+                        "s3-allow" => vals.push(DecodedTyVal::Ty(Ty::S3Allow {
+                            target: decode_str_only(a)?,
                             allows: decode_tag_set(b)?,
                         })),
                         _ => return err("invalid Ty S-expression"),
@@ -1133,6 +1185,373 @@ fn decode_chart_kind(s: &SExp) -> Result<ChartKind, WireError> {
     }
 }
 
+fn encode_outlier_method(m: OutlierMethod) -> SExp {
+    match m {
+        OutlierMethod::ZScore => atom("z-score"),
+        OutlierMethod::Iqr => atom("iqr"),
+    }
+}
+
+fn decode_outlier_method(s: &SExp) -> Result<OutlierMethod, WireError> {
+    match s {
+        SExp::Atom(a) if a == "z-score" => Ok(OutlierMethod::ZScore),
+        SExp::Atom(a) if a == "iqr" => Ok(OutlierMethod::Iqr),
+        _ => err("invalid OutlierMethod"),
+    }
+}
+
+fn encode_write_private_target(tg: WritePrivateTarget) -> SExp {
+    match tg {
+        WritePrivateTarget::WriteFile => atom("write-file"),
+        WritePrivateTarget::WriteReportHtml => atom("write-report-html"),
+        WritePrivateTarget::WriteParquet => atom("write-parquet"),
+        WritePrivateTarget::WriteArrow => atom("write-arrow"),
+        WritePrivateTarget::WriteXlsx => atom("write-xlsx"),
+    }
+}
+
+fn decode_write_private_target(s: &SExp) -> Result<WritePrivateTarget, WireError> {
+    match s {
+        SExp::Atom(a) => match a.as_str() {
+            "write-file" => Ok(WritePrivateTarget::WriteFile),
+            "write-report-html" => Ok(WritePrivateTarget::WriteReportHtml),
+            "write-parquet" => Ok(WritePrivateTarget::WriteParquet),
+            "write-arrow" => Ok(WritePrivateTarget::WriteArrow),
+            "write-xlsx" => Ok(WritePrivateTarget::WriteXlsx),
+            _ => err("invalid WritePrivateTarget"),
+        },
+        _ => err("invalid WritePrivateTarget"),
+    }
+}
+
+fn encode_dedupe_keep(k: DedupeKeep) -> SExp {
+    match k {
+        DedupeKeep::First => atom("first"),
+        DedupeKeep::Last => atom("last"),
+    }
+}
+
+fn decode_dedupe_keep(s: &SExp) -> Result<DedupeKeep, WireError> {
+    match s {
+        SExp::Atom(a) if a == "first" => Ok(DedupeKeep::First),
+        SExp::Atom(a) if a == "last" => Ok(DedupeKeep::Last),
+        _ => err("invalid DedupeKeep"),
+    }
+}
+
+fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
+    match op {
+        ExtPrimOp::AddFloat => atom("add-float"),
+        ExtPrimOp::SubFloat => atom("sub-float"),
+        ExtPrimOp::MulFloat => atom("mul-float"),
+        ExtPrimOp::DivFloat => atom("div-float"),
+        ExtPrimOp::NegFloat => atom("neg-float"),
+        ExtPrimOp::AbsFloat => atom("abs-float"),
+        ExtPrimOp::AbsDecimal => atom("abs-decimal"),
+        ExtPrimOp::AbsInt => atom("abs-int"),
+        ExtPrimOp::RoundFloat => atom("round-float"),
+        ExtPrimOp::RoundFloatEven => atom("round-float-even"),
+        ExtPrimOp::RoundDecimal => atom("round-decimal"),
+        ExtPrimOp::RoundDecimalEven => atom("round-decimal-even"),
+        ExtPrimOp::CeilFloat => atom("ceil-float"),
+        ExtPrimOp::FloorFloat => atom("floor-float"),
+        ExtPrimOp::TruncFloat => atom("trunc-float"),
+        ExtPrimOp::CeilDecimal => atom("ceil-decimal"),
+        ExtPrimOp::FloorDecimal => atom("floor-decimal"),
+        ExtPrimOp::TruncDecimal => atom("trunc-decimal"),
+        ExtPrimOp::IntToFloat => atom("int-to-float"),
+        ExtPrimOp::DecToFloat => atom("dec-to-float"),
+        ExtPrimOp::ValToText => atom("val-to-text"),
+        ExtPrimOp::LowerText => atom("lower-text"),
+        ExtPrimOp::UpperText => atom("upper-text"),
+        ExtPrimOp::TextLen => atom("text-len"),
+        ExtPrimOp::SliceText => atom("slice-text"),
+        ExtPrimOp::StartsWithText => atom("starts-with-text"),
+        ExtPrimOp::EndsWithText => atom("ends-with-text"),
+        ExtPrimOp::RegexMatch => atom("regex-match"),
+        ExtPrimOp::RegexExtract => atom("regex-extract"),
+        ExtPrimOp::RegexReplace => atom("regex-replace"),
+        ExtPrimOp::JsonGet => atom("json-get"),
+        ExtPrimOp::TryParseDate => atom("try-parse-date"),
+        ExtPrimOp::TryParseInt => atom("try-parse-int"),
+        ExtPrimOp::TryParseDecimal => atom("try-parse-decimal"),
+        ExtPrimOp::TryParseFloat => atom("try-parse-float"),
+        ExtPrimOp::InList => atom("in-list"),
+        ExtPrimOp::IsVariant(c) => SExp::List(vec![atom("is-variant"), encode_ident(c)]),
+        ExtPrimOp::ClampInt => atom("clamp-int"),
+        ExtPrimOp::ClampFloat => atom("clamp-float"),
+        ExtPrimOp::ClampDecimal => atom("clamp-decimal"),
+        ExtPrimOp::RoundToFloat => atom("round-to-float"),
+        ExtPrimOp::RoundToFloatEven => atom("round-to-float-even"),
+        ExtPrimOp::DateTruncUnit(u) => {
+            SExp::List(vec![atom("date-trunc-unit"), SExp::Str(u.clone())])
+        }
+        ExtPrimOp::DateTruncDuration => atom("date-trunc-duration"),
+        ExtPrimOp::MonthsBetween => atom("months-between"),
+        ExtPrimOp::InTz => atom("in-tz"),
+        ExtPrimOp::DateInTz => atom("date-in-tz"),
+        ExtPrimOp::AddDays => atom("add-days"),
+        ExtPrimOp::DaysBetween => atom("days-between"),
+        ExtPrimOp::DateYear => atom("date-year"),
+        ExtPrimOp::AtMidnightInTz => atom("at-midnight-in-tz"),
+        ExtPrimOp::MakeDuration => atom("make-duration"),
+        ExtPrimOp::ListFirst => atom("list-first"),
+        ExtPrimOp::ListFirstBang => atom("list-first-bang"),
+        ExtPrimOp::TableEmpty => atom("table-empty"),
+        ExtPrimOp::TableFirstBang(rt) => {
+            SExp::List(vec![atom("table-first-bang"), encode_ident(rt)])
+        }
+        ExtPrimOp::TableRowsToList(rt) => {
+            SExp::List(vec![atom("table-rows-to-list"), encode_ident(rt)])
+        }
+        ExtPrimOp::TableColSum(c) => SExp::List(vec![atom("table-col-sum"), encode_ident(c)]),
+        ExtPrimOp::TableColMean(c) => SExp::List(vec![atom("table-col-mean"), encode_ident(c)]),
+        ExtPrimOp::TableColStddev(c) => SExp::List(vec![atom("table-col-stddev"), encode_ident(c)]),
+        ExtPrimOp::TableBuildDynamic(s) => {
+            SExp::List(vec![atom("table-build-dynamic"), encode_table_ty(s)])
+        }
+        ExtPrimOp::TableCoerce(s) => SExp::List(vec![atom("table-coerce"), encode_table_ty(s)]),
+        ExtPrimOp::RecordField {
+            type_name,
+            field_name,
+            field_idx,
+        } => SExp::List(vec![
+            atom("record-field"),
+            encode_ident(type_name),
+            encode_ident(field_name),
+            encode_big_nat(field_idx),
+        ]),
+        ExtPrimOp::StatsWelchTTest(col) => {
+            SExp::List(vec![atom("stats-welch-ttest"), encode_ident(col)])
+        }
+        ExtPrimOp::StatsCorrSpearman { col_x, col_y } => SExp::List(vec![
+            atom("stats-corr-spearman"),
+            encode_ident(col_x),
+            encode_ident(col_y),
+        ]),
+        ExtPrimOp::LinearModelPredict => atom("linear-model-predict"),
+        ExtPrimOp::StatsChiSquareIndependence { col_x, col_y } => SExp::List(vec![
+            atom("stats-chi-square-independence"),
+            encode_ident(col_x),
+            encode_ident(col_y),
+        ]),
+        ExtPrimOp::StatsChiSquareGof { observed, expected } => SExp::List(vec![
+            atom("stats-chi-square-gof"),
+            encode_ident(observed),
+            encode_ident(expected),
+        ]),
+        ExtPrimOp::StatsOutliers {
+            col,
+            method,
+            flag_col,
+            flag_tags,
+        } => SExp::List(vec![
+            atom("stats-outliers"),
+            encode_ident(col),
+            encode_outlier_method(*method),
+            encode_ident(flag_col),
+            encode_tag_set(flag_tags),
+        ]),
+        ExtPrimOp::TableProfileEx { row_tags, col_tags } => SExp::List(vec![
+            atom("table-profile-ex"),
+            encode_tag_set(row_tags),
+            SExp::List(
+                col_tags
+                    .iter()
+                    .map(|(c, ts)| SExp::List(vec![encode_ident(c), encode_tag_set(ts)]))
+                    .collect(),
+            ),
+        ]),
+        ExtPrimOp::ChartMakeEx {
+            kind,
+            x_col,
+            y_col,
+            color_col,
+            value_col,
+            has_title_expr,
+            has_trendline_expr,
+            has_bins_expr,
+        } => SExp::List(vec![
+            atom("chart-make-ex"),
+            encode_chart_kind(*kind),
+            encode_opt(x_col, |c| encode_ident(c)),
+            encode_opt(y_col, |c| encode_ident(c)),
+            encode_opt(color_col, |c| encode_ident(c)),
+            encode_opt(value_col, |c| encode_ident(c)),
+            encode_bool(*has_title_expr),
+            encode_bool(*has_trendline_expr),
+            encode_bool(*has_bins_expr),
+        ]),
+        ExtPrimOp::OptSubInt => atom("opt-sub-int"),
+        ExtPrimOp::OptSubDec => atom("opt-sub-dec"),
+        ExtPrimOp::OptSubFloat => atom("opt-sub-float"),
+        ExtPrimOp::TableEq => atom("table-eq"),
+        ExtPrimOp::FormatCsv => atom("format-csv"),
+        ExtPrimOp::JsonEncode(rf) => SExp::List(vec![
+            atom("json-encode"),
+            encode_opt(rf, |xs| {
+                SExp::List(xs.iter().map(|x| encode_ident(x)).collect())
+            }),
+        ]),
+        ExtPrimOp::ListJoin => atom("list-join"),
+        ExtPrimOp::PromiseAll => atom("promise-all"),
+        ExtPrimOp::ReportAddHeading(lvl) => {
+            SExp::List(vec![atom("report-add-heading"), encode_big_nat(lvl)])
+        }
+        ExtPrimOp::ReportAddMarkdown => atom("report-add-markdown"),
+        ExtPrimOp::ReportAddKpiRow => atom("report-add-kpi-row"),
+        ExtPrimOp::ReportAddCallout(k) => {
+            SExp::List(vec![atom("report-add-callout"), SExp::Str(k.clone())])
+        }
+        ExtPrimOp::ReportAddProfile => atom("report-add-profile"),
+        ExtPrimOp::ReportAddTabs => atom("report-add-tabs"),
+    }
+}
+
+fn decode_ext_prim_op(s: &SExp) -> Result<ExtPrimOp, WireError> {
+    match s {
+        SExp::Atom(a) => match a.as_str() {
+            "add-float" => Ok(ExtPrimOp::AddFloat),
+            "sub-float" => Ok(ExtPrimOp::SubFloat),
+            "mul-float" => Ok(ExtPrimOp::MulFloat),
+            "div-float" => Ok(ExtPrimOp::DivFloat),
+            "neg-float" => Ok(ExtPrimOp::NegFloat),
+            "abs-float" => Ok(ExtPrimOp::AbsFloat),
+            "abs-decimal" => Ok(ExtPrimOp::AbsDecimal),
+            "abs-int" => Ok(ExtPrimOp::AbsInt),
+            "round-float" => Ok(ExtPrimOp::RoundFloat),
+            "round-float-even" => Ok(ExtPrimOp::RoundFloatEven),
+            "round-decimal" => Ok(ExtPrimOp::RoundDecimal),
+            "round-decimal-even" => Ok(ExtPrimOp::RoundDecimalEven),
+            "ceil-float" => Ok(ExtPrimOp::CeilFloat),
+            "floor-float" => Ok(ExtPrimOp::FloorFloat),
+            "trunc-float" => Ok(ExtPrimOp::TruncFloat),
+            "ceil-decimal" => Ok(ExtPrimOp::CeilDecimal),
+            "floor-decimal" => Ok(ExtPrimOp::FloorDecimal),
+            "trunc-decimal" => Ok(ExtPrimOp::TruncDecimal),
+            "int-to-float" => Ok(ExtPrimOp::IntToFloat),
+            "dec-to-float" => Ok(ExtPrimOp::DecToFloat),
+            "val-to-text" => Ok(ExtPrimOp::ValToText),
+            "lower-text" => Ok(ExtPrimOp::LowerText),
+            "upper-text" => Ok(ExtPrimOp::UpperText),
+            "text-len" => Ok(ExtPrimOp::TextLen),
+            "slice-text" => Ok(ExtPrimOp::SliceText),
+            "starts-with-text" => Ok(ExtPrimOp::StartsWithText),
+            "ends-with-text" => Ok(ExtPrimOp::EndsWithText),
+            "regex-match" => Ok(ExtPrimOp::RegexMatch),
+            "regex-extract" => Ok(ExtPrimOp::RegexExtract),
+            "regex-replace" => Ok(ExtPrimOp::RegexReplace),
+            "json-get" => Ok(ExtPrimOp::JsonGet),
+            "try-parse-date" => Ok(ExtPrimOp::TryParseDate),
+            "try-parse-int" => Ok(ExtPrimOp::TryParseInt),
+            "try-parse-decimal" => Ok(ExtPrimOp::TryParseDecimal),
+            "try-parse-float" => Ok(ExtPrimOp::TryParseFloat),
+            "in-list" => Ok(ExtPrimOp::InList),
+            "clamp-int" => Ok(ExtPrimOp::ClampInt),
+            "clamp-float" => Ok(ExtPrimOp::ClampFloat),
+            "clamp-decimal" => Ok(ExtPrimOp::ClampDecimal),
+            "round-to-float" => Ok(ExtPrimOp::RoundToFloat),
+            "round-to-float-even" => Ok(ExtPrimOp::RoundToFloatEven),
+            "date-trunc-duration" => Ok(ExtPrimOp::DateTruncDuration),
+            "months-between" => Ok(ExtPrimOp::MonthsBetween),
+            "in-tz" => Ok(ExtPrimOp::InTz),
+            "date-in-tz" => Ok(ExtPrimOp::DateInTz),
+            "add-days" => Ok(ExtPrimOp::AddDays),
+            "days-between" => Ok(ExtPrimOp::DaysBetween),
+            "date-year" => Ok(ExtPrimOp::DateYear),
+            "at-midnight-in-tz" => Ok(ExtPrimOp::AtMidnightInTz),
+            "make-duration" => Ok(ExtPrimOp::MakeDuration),
+            "list-first" => Ok(ExtPrimOp::ListFirst),
+            "list-first-bang" => Ok(ExtPrimOp::ListFirstBang),
+            "table-empty" => Ok(ExtPrimOp::TableEmpty),
+            "linear-model-predict" => Ok(ExtPrimOp::LinearModelPredict),
+            "opt-sub-int" => Ok(ExtPrimOp::OptSubInt),
+            "opt-sub-dec" => Ok(ExtPrimOp::OptSubDec),
+            "opt-sub-float" => Ok(ExtPrimOp::OptSubFloat),
+            "table-eq" => Ok(ExtPrimOp::TableEq),
+            "format-csv" => Ok(ExtPrimOp::FormatCsv),
+            "list-join" => Ok(ExtPrimOp::ListJoin),
+            "promise-all" => Ok(ExtPrimOp::PromiseAll),
+            "report-add-markdown" => Ok(ExtPrimOp::ReportAddMarkdown),
+            "report-add-kpi-row" => Ok(ExtPrimOp::ReportAddKpiRow),
+            "report-add-profile" => Ok(ExtPrimOp::ReportAddProfile),
+            "report-add-tabs" => Ok(ExtPrimOp::ReportAddTabs),
+            _ => err("invalid ExtPrimOp"),
+        },
+        SExp::List(xs) => match xs.as_slice() {
+            [SExp::Atom(t), x] => match t.as_str() {
+                "is-variant" => Ok(ExtPrimOp::IsVariant(decode_ident(x)?)),
+                "date-trunc-unit" => Ok(ExtPrimOp::DateTruncUnit(decode_str_only(x)?)),
+                "table-first-bang" => Ok(ExtPrimOp::TableFirstBang(decode_ident(x)?)),
+                "table-rows-to-list" => Ok(ExtPrimOp::TableRowsToList(decode_ident(x)?)),
+                "table-col-sum" => Ok(ExtPrimOp::TableColSum(decode_ident(x)?)),
+                "table-col-mean" => Ok(ExtPrimOp::TableColMean(decode_ident(x)?)),
+                "table-col-stddev" => Ok(ExtPrimOp::TableColStddev(decode_ident(x)?)),
+                "table-build-dynamic" => Ok(ExtPrimOp::TableBuildDynamic(decode_table_ty(x)?)),
+                "table-coerce" => Ok(ExtPrimOp::TableCoerce(decode_table_ty(x)?)),
+                "stats-welch-ttest" => Ok(ExtPrimOp::StatsWelchTTest(decode_ident(x)?)),
+                "json-encode" => Ok(ExtPrimOp::JsonEncode(decode_opt(x, |lst| {
+                    map_decode(as_list(lst)?, decode_ident)
+                })?)),
+                "report-add-heading" => Ok(ExtPrimOp::ReportAddHeading(decode_big_nat(x)?)),
+                "report-add-callout" => Ok(ExtPrimOp::ReportAddCallout(decode_str_only(x)?)),
+                _ => err("invalid ExtPrimOp"),
+            },
+            [SExp::Atom(t), a, b] => match t.as_str() {
+                "stats-corr-spearman" => Ok(ExtPrimOp::StatsCorrSpearman {
+                    col_x: decode_ident(a)?,
+                    col_y: decode_ident(b)?,
+                }),
+                "stats-chi-square-independence" => Ok(ExtPrimOp::StatsChiSquareIndependence {
+                    col_x: decode_ident(a)?,
+                    col_y: decode_ident(b)?,
+                }),
+                "stats-chi-square-gof" => Ok(ExtPrimOp::StatsChiSquareGof {
+                    observed: decode_ident(a)?,
+                    expected: decode_ident(b)?,
+                }),
+                "table-profile-ex" => Ok(ExtPrimOp::TableProfileEx {
+                    row_tags: decode_tag_set(a)?,
+                    col_tags: map_decode(as_list(b)?, |pair| {
+                        let [c, ts] = as_list(pair)? else {
+                            return err("expected (col, tags) pair");
+                        };
+                        Ok((decode_ident(c)?, decode_tag_set(ts)?))
+                    })?,
+                }),
+                _ => err("invalid ExtPrimOp"),
+            },
+            [SExp::Atom(t), a, b, c] if t == "record-field" => Ok(ExtPrimOp::RecordField {
+                type_name: decode_ident(a)?,
+                field_name: decode_ident(b)?,
+                field_idx: decode_big_nat(c)?,
+            }),
+            [SExp::Atom(t), col, m, fc, fts] if t == "stats-outliers" => {
+                Ok(ExtPrimOp::StatsOutliers {
+                    col: decode_ident(col)?,
+                    method: decode_outlier_method(m)?,
+                    flag_col: decode_ident(fc)?,
+                    flag_tags: decode_tag_set(fts)?,
+                })
+            }
+            [SExp::Atom(t), k, xc, yc, cc, vc, ht, htr, hb] if t == "chart-make-ex" => {
+                Ok(ExtPrimOp::ChartMakeEx {
+                    kind: decode_chart_kind(k)?,
+                    x_col: decode_opt(xc, decode_ident)?,
+                    y_col: decode_opt(yc, decode_ident)?,
+                    color_col: decode_opt(cc, decode_ident)?,
+                    value_col: decode_opt(vc, decode_ident)?,
+                    has_title_expr: decode_bool(ht)?,
+                    has_trendline_expr: decode_bool(htr)?,
+                    has_bins_expr: decode_bool(hb)?,
+                })
+            }
+            _ => err("invalid ExtPrimOp"),
+        },
+        SExp::Str(_) => err("invalid ExtPrimOp"),
+    }
+}
+
 fn encode_prim_op(op: &PrimOp) -> SExp {
     match op {
         PrimOp::SomeVal(t) => SExp::List(vec![atom("some-val"), encode_ty(t)]),
@@ -1213,6 +1632,14 @@ fn encode_prim_op(op: &PrimOp) -> SExp {
         PrimOp::ReportAddSummary => atom("report-add-summary"),
         PrimOp::ReportAddChart => atom("report-add-chart"),
         PrimOp::ReportAddTable => atom("report-add-table"),
+        PrimOp::UpcastLTy(tgt) => SExp::List(vec![atom("upcast-lty"), encode_lty(tgt)]),
+        PrimOp::AssertCond(msg) => SExp::List(vec![atom("assert-cond"), SExp::Str(msg.clone())]),
+        PrimOp::PromiseUnique(cols) => SExp::List(vec![
+            atom("promise-unique"),
+            SExp::List(cols.iter().map(|c| encode_ident(c)).collect()),
+        ]),
+        PrimOp::ListNth => atom("list-nth"),
+        PrimOp::Ext(ext_op) => SExp::List(vec![atom("ext"), encode_ext_prim_op(ext_op)]),
     }
 }
 
@@ -1266,6 +1693,7 @@ fn decode_prim_op(s: &SExp) -> Result<PrimOp, WireError> {
             "report-add-summary" => Ok(PrimOp::ReportAddSummary),
             "report-add-chart" => Ok(PrimOp::ReportAddChart),
             "report-add-table" => Ok(PrimOp::ReportAddTable),
+            "list-nth" => Ok(PrimOp::ListNth),
             _ => err("invalid PrimOp"),
         },
         SExp::List(xs) => match xs.as_slice() {
@@ -1275,6 +1703,13 @@ fn decode_prim_op(s: &SExp) -> Result<PrimOp, WireError> {
                 "err-val" => Ok(PrimOp::ErrVal(decode_ty(x)?)),
                 "list-lit" => Ok(PrimOp::ListLit(decode_lty(x)?)),
                 "table-concat" => Ok(PrimOp::TableConcat(decode_table_ty(x)?)),
+                "upcast-lty" => Ok(PrimOp::UpcastLTy(decode_lty(x)?)),
+                "assert-cond" => Ok(PrimOp::AssertCond(decode_str_only(x)?)),
+                "promise-unique" => Ok(PrimOp::PromiseUnique(map_decode(
+                    as_list(x)?,
+                    decode_ident,
+                )?)),
+                "ext" => Ok(PrimOp::Ext(Box::new(decode_ext_prim_op(x)?))),
                 _ => err("invalid PrimOp"),
             },
             [SExp::Atom(t), a, b] => match t.as_str() {
@@ -1307,6 +1742,294 @@ fn decode_prim_op(s: &SExp) -> Result<PrimOp, WireError> {
     }
 }
 
+fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
+    match op {
+        ExtHostOp::WritePrivate(tg) => SExp::List(vec![
+            atom("write-private"),
+            encode_write_private_target(*tg),
+        ]),
+        ExtHostOp::FakeArgsOf => atom("fake-args-of"),
+        ExtHostOp::ArgsFirst => atom("args-first"),
+        ExtHostOp::FakeFilesInMemory => atom("fake-files-in-memory"),
+        ExtHostOp::FakeWriteFiles { root, allows } => SExp::List(vec![
+            atom("fake-write-files"),
+            SExp::Str(root.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeFilesMakeWriter { root, allows } => SExp::List(vec![
+            atom("fake-files-make-writer"),
+            SExp::Str(root.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeWriteFilesMap => atom("fake-write-files-map"),
+        ExtHostOp::FakeWriteFilesPaths => atom("fake-write-files-paths"),
+        ExtHostOp::FakeDbInMemory { db, table_names } => SExp::List(vec![
+            atom("fake-db-in-memory"),
+            encode_ident(db),
+            SExp::List(table_names.iter().map(|t| encode_ident(t)).collect()),
+        ]),
+        ExtHostOp::FakeWriteTable {
+            db,
+            table,
+            dest_cols,
+            dest_row_tags,
+            allows,
+        } => SExp::List(vec![
+            atom("fake-write-table"),
+            encode_ident(db),
+            encode_ident(table),
+            SExp::List(dest_cols.iter().map(encode_col_spec).collect()),
+            encode_tag_set(dest_row_tags),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeWriteTableUpsertCount => atom("fake-write-table-upsert-count"),
+        ExtHostOp::FakeWriteTableRowCount => atom("fake-write-table-row-count"),
+        ExtHostOp::FakeConsoleLines => atom("fake-console-lines"),
+        ExtHostOp::FakeConsoleErrors => atom("fake-console-errors"),
+        ExtHostOp::FakeConsoleTables => atom("fake-console-tables"),
+        ExtHostOp::ConsolePrintDynamicTable => atom("console-print-dynamic-table"),
+        ExtHostOp::ConsolePrintChart => atom("console-print-chart"),
+        ExtHostOp::ConsolePrintProfile => atom("console-print-profile"),
+        ExtHostOp::ReadJsonl(s) => SExp::List(vec![atom("read-jsonl"), encode_ident(s)]),
+        ExtHostOp::OpenSqlite => atom("open-sqlite"),
+        ExtHostOp::ReadCsvEx {
+            schema,
+            error_on_bad_rows,
+            coerce_integral_floats,
+            require_verified,
+        } => SExp::List(vec![
+            atom("read-csv-ex"),
+            encode_ident(schema),
+            encode_bool(*error_on_bad_rows),
+            encode_bool(*coerce_integral_floats),
+            encode_bool(*require_verified),
+        ]),
+        ExtHostOp::ReadParquetVerified(s) => {
+            SExp::List(vec![atom("read-parquet-verified"), encode_ident(s)])
+        }
+        ExtHostOp::ReadXlsx { schema, sheet } => SExp::List(vec![
+            atom("read-xlsx"),
+            encode_ident(schema),
+            encode_opt(sheet, |sh| SExp::Str(sh.clone())),
+        ]),
+        ExtHostOp::WriteCsv => atom("write-csv"),
+        ExtHostOp::WriteJsonl => atom("write-jsonl"),
+        ExtHostOp::WriteReportMarkdown => atom("write-report-markdown"),
+        ExtHostOp::WriteChartSvg => atom("write-chart-svg"),
+        ExtHostOp::WriteTableUpsert { key_col, allows } => SExp::List(vec![
+            atom("write-table-upsert"),
+            encode_ident(key_col),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::RawSqlQuery {
+            db,
+            sql,
+            out_schema,
+        } => SExp::List(vec![
+            atom("raw-sql-query"),
+            encode_ident(db),
+            SExp::Str(sql.clone()),
+            encode_table_ty(out_schema),
+        ]),
+        ExtHostOp::FakeHttps { host, allows } => SExp::List(vec![
+            atom("fake-https-ext"),
+            SExp::Str(host.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeHttpsRequests => atom("fake-https-requests"),
+        ExtHostOp::FakeHttpsBodies => atom("fake-https-bodies"),
+        ExtHostOp::HttpsGetJsonEx => atom("https-get-json-ex"),
+        ExtHostOp::HttpsPostJson => atom("https-post-json"),
+        ExtHostOp::HttpsPutJson => atom("https-put-json"),
+        ExtHostOp::FakeLocalHttp { target, allows } => SExp::List(vec![
+            atom("fake-local-http"),
+            encode_local_http_target(target),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeLocalSocket { target, allows } => SExp::List(vec![
+            atom("fake-local-socket"),
+            encode_local_socket_target(target),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::FakeLocalHttpRequests => atom("fake-local-http-requests"),
+        ExtHostOp::FakeLocalHttpBodies => atom("fake-local-http-bodies"),
+        ExtHostOp::FakeLocalSocketRequests => atom("fake-local-socket-requests"),
+        ExtHostOp::FakeLocalSocketBodies => atom("fake-local-socket-bodies"),
+        ExtHostOp::LocalHttpGetJson => atom("local-http-get-json"),
+        ExtHostOp::LocalHttpPostJson => atom("local-http-post-json"),
+        ExtHostOp::LocalHttpPutJson => atom("local-http-put-json"),
+        ExtHostOp::LocalHttpDeleteJson => atom("local-http-delete-json"),
+        ExtHostOp::FakeS3 { target, allows } => SExp::List(vec![
+            atom("fake-s3"),
+            SExp::Str(target.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::S3List => atom("s3-list"),
+        ExtHostOp::S3ReadParquet(tt) => {
+            SExp::List(vec![atom("s3-read-parquet"), encode_table_ty(tt)])
+        }
+        ExtHostOp::LocalSocketGetJson => atom("local-socket-get-json"),
+        ExtHostOp::LocalSocketPostJson => atom("local-socket-post-json"),
+        ExtHostOp::LocalSocketPutJson => atom("local-socket-put-json"),
+        ExtHostOp::LocalSocketDeleteJson => atom("local-socket-delete-json"),
+        ExtHostOp::JsonParseTable(s) => SExp::List(vec![atom("json-parse-table"), encode_ident(s)]),
+        ExtHostOp::JsonHas => atom("json-has"),
+        ExtHostOp::JsonBoolAt => atom("json-bool-at"),
+        ExtHostOp::JsonTextAt => atom("json-text-at"),
+        ExtHostOp::JsonIntAt => atom("json-int-at"),
+        ExtHostOp::RebindFakeSecret(name) => {
+            SExp::List(vec![atom("rebind-fake-secret"), SExp::Str(name.clone())])
+        }
+        ExtHostOp::RebindFakeHttps { host, allows } => SExp::List(vec![
+            atom("rebind-fake-https"),
+            SExp::Str(host.clone()),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::RebindFakeLocalHttp { target, allows } => SExp::List(vec![
+            atom("rebind-fake-local-http"),
+            encode_local_http_target(target),
+            encode_tag_set(allows),
+        ]),
+        ExtHostOp::RebindFakeLocalSocket { target, allows } => SExp::List(vec![
+            atom("rebind-fake-local-socket"),
+            encode_local_socket_target(target),
+            encode_tag_set(allows),
+        ]),
+    }
+}
+
+fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
+    match s {
+        SExp::Atom(a) => match a.as_str() {
+            "fake-args-of" => Ok(ExtHostOp::FakeArgsOf),
+            "args-first" => Ok(ExtHostOp::ArgsFirst),
+            "fake-files-in-memory" => Ok(ExtHostOp::FakeFilesInMemory),
+            "fake-write-files-map" => Ok(ExtHostOp::FakeWriteFilesMap),
+            "fake-write-files-paths" => Ok(ExtHostOp::FakeWriteFilesPaths),
+            "fake-write-table-upsert-count" => Ok(ExtHostOp::FakeWriteTableUpsertCount),
+            "fake-write-table-row-count" => Ok(ExtHostOp::FakeWriteTableRowCount),
+            "fake-console-lines" => Ok(ExtHostOp::FakeConsoleLines),
+            "fake-console-errors" => Ok(ExtHostOp::FakeConsoleErrors),
+            "fake-console-tables" => Ok(ExtHostOp::FakeConsoleTables),
+            "console-print-dynamic-table" => Ok(ExtHostOp::ConsolePrintDynamicTable),
+            "console-print-chart" => Ok(ExtHostOp::ConsolePrintChart),
+            "console-print-profile" => Ok(ExtHostOp::ConsolePrintProfile),
+            "open-sqlite" => Ok(ExtHostOp::OpenSqlite),
+            "write-csv" => Ok(ExtHostOp::WriteCsv),
+            "write-jsonl" => Ok(ExtHostOp::WriteJsonl),
+            "write-report-markdown" => Ok(ExtHostOp::WriteReportMarkdown),
+            "write-chart-svg" => Ok(ExtHostOp::WriteChartSvg),
+            "fake-https-requests" => Ok(ExtHostOp::FakeHttpsRequests),
+            "fake-https-bodies" => Ok(ExtHostOp::FakeHttpsBodies),
+            "https-get-json-ex" => Ok(ExtHostOp::HttpsGetJsonEx),
+            "https-post-json" => Ok(ExtHostOp::HttpsPostJson),
+            "https-put-json" => Ok(ExtHostOp::HttpsPutJson),
+            "fake-local-http-requests" => Ok(ExtHostOp::FakeLocalHttpRequests),
+            "fake-local-http-bodies" => Ok(ExtHostOp::FakeLocalHttpBodies),
+            "fake-local-socket-requests" => Ok(ExtHostOp::FakeLocalSocketRequests),
+            "fake-local-socket-bodies" => Ok(ExtHostOp::FakeLocalSocketBodies),
+            "local-http-get-json" => Ok(ExtHostOp::LocalHttpGetJson),
+            "local-http-post-json" => Ok(ExtHostOp::LocalHttpPostJson),
+            "local-http-put-json" => Ok(ExtHostOp::LocalHttpPutJson),
+            "local-http-delete-json" => Ok(ExtHostOp::LocalHttpDeleteJson),
+            "s3-list" => Ok(ExtHostOp::S3List),
+            "local-socket-get-json" => Ok(ExtHostOp::LocalSocketGetJson),
+            "local-socket-post-json" => Ok(ExtHostOp::LocalSocketPostJson),
+            "local-socket-put-json" => Ok(ExtHostOp::LocalSocketPutJson),
+            "local-socket-delete-json" => Ok(ExtHostOp::LocalSocketDeleteJson),
+            "json-has" => Ok(ExtHostOp::JsonHas),
+            "json-bool-at" => Ok(ExtHostOp::JsonBoolAt),
+            "json-text-at" => Ok(ExtHostOp::JsonTextAt),
+            "json-int-at" => Ok(ExtHostOp::JsonIntAt),
+            _ => err("invalid ExtHostOp"),
+        },
+        SExp::List(xs) => match xs.as_slice() {
+            [SExp::Atom(t), x] => match t.as_str() {
+                "write-private" => Ok(ExtHostOp::WritePrivate(decode_write_private_target(x)?)),
+                "read-jsonl" => Ok(ExtHostOp::ReadJsonl(decode_ident(x)?)),
+                "s3-read-parquet" => Ok(ExtHostOp::S3ReadParquet(decode_table_ty(x)?)),
+                "read-parquet-verified" => Ok(ExtHostOp::ReadParquetVerified(decode_ident(x)?)),
+                "json-parse-table" => Ok(ExtHostOp::JsonParseTable(decode_ident(x)?)),
+                "rebind-fake-secret" => Ok(ExtHostOp::RebindFakeSecret(decode_str_only(x)?)),
+                _ => err("invalid ExtHostOp"),
+            },
+            [SExp::Atom(t), a, b] => match t.as_str() {
+                "fake-write-files" => Ok(ExtHostOp::FakeWriteFiles {
+                    root: decode_str_only(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-files-make-writer" => Ok(ExtHostOp::FakeFilesMakeWriter {
+                    root: decode_str_only(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-db-in-memory" => Ok(ExtHostOp::FakeDbInMemory {
+                    db: decode_ident(a)?,
+                    table_names: map_decode(as_list(b)?, decode_ident)?,
+                }),
+                "read-xlsx" => Ok(ExtHostOp::ReadXlsx {
+                    schema: decode_ident(a)?,
+                    sheet: decode_opt(b, decode_str_only)?,
+                }),
+                "write-table-upsert" => Ok(ExtHostOp::WriteTableUpsert {
+                    key_col: decode_ident(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-https-ext" => Ok(ExtHostOp::FakeHttps {
+                    host: decode_str_only(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-local-http" => Ok(ExtHostOp::FakeLocalHttp {
+                    target: decode_local_http_target(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-s3" => Ok(ExtHostOp::FakeS3 {
+                    target: decode_str_only(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "fake-local-socket" => Ok(ExtHostOp::FakeLocalSocket {
+                    target: decode_local_socket_target(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "rebind-fake-https" => Ok(ExtHostOp::RebindFakeHttps {
+                    host: decode_str_only(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "rebind-fake-local-http" => Ok(ExtHostOp::RebindFakeLocalHttp {
+                    target: decode_local_http_target(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                "rebind-fake-local-socket" => Ok(ExtHostOp::RebindFakeLocalSocket {
+                    target: decode_local_socket_target(a)?,
+                    allows: decode_tag_set(b)?,
+                }),
+                _ => err("invalid ExtHostOp"),
+            },
+            [SExp::Atom(t), db, sql, s] if t == "raw-sql-query" => Ok(ExtHostOp::RawSqlQuery {
+                db: decode_ident(db)?,
+                sql: decode_str_only(sql)?,
+                out_schema: decode_table_ty(s)?,
+            }),
+            [SExp::Atom(t), s, eob, cif, rv] if t == "read-csv-ex" => Ok(ExtHostOp::ReadCsvEx {
+                schema: decode_ident(s)?,
+                error_on_bad_rows: decode_bool(eob)?,
+                coerce_integral_floats: decode_bool(cif)?,
+                require_verified: decode_bool(rv)?,
+            }),
+            [SExp::Atom(t), db, tbl, cs, rt, allows] if t == "fake-write-table" => {
+                Ok(ExtHostOp::FakeWriteTable {
+                    db: decode_ident(db)?,
+                    table: decode_ident(tbl)?,
+                    dest_cols: map_decode(as_list(cs)?, decode_col_spec)?,
+                    dest_row_tags: decode_tag_set(rt)?,
+                    allows: decode_tag_set(allows)?,
+                })
+            }
+            _ => err("invalid ExtHostOp"),
+        },
+        SExp::Str(_) => err("invalid ExtHostOp"),
+    }
+}
+
 fn encode_host_op(op: &HostOp) -> SExp {
     match op {
         HostOp::ArgsGet => atom("args-get"),
@@ -1328,7 +2051,9 @@ fn encode_host_op(op: &HostOp) -> SExp {
         ]),
         HostOp::HttpsGetJson => atom("https-get-json"),
         HostOp::ReadParquet(s) => SExp::List(vec![atom("read-parquet"), encode_table_ty(s)]),
+        HostOp::ReadArrow(s) => SExp::List(vec![atom("read-arrow"), encode_table_ty(s)]),
         HostOp::WriteParquet => atom("write-parquet"),
+        HostOp::WriteArrow => atom("write-arrow"),
         HostOp::WriteXlsx => atom("write-xlsx"),
         HostOp::FakeConsole(allows) => {
             SExp::List(vec![atom("fake-console"), encode_tag_set(allows)])
@@ -1341,6 +2066,7 @@ fn encode_host_op(op: &HostOp) -> SExp {
             encode_tag_set(allows),
         ]),
         HostOp::FakeSecret(name) => SExp::List(vec![atom("fake-secret"), SExp::Str(name.clone())]),
+        HostOp::Ext(ext_op) => SExp::List(vec![atom("ext"), encode_ext_host_op(ext_op)]),
     }
 }
 
@@ -1357,6 +2083,7 @@ fn decode_host_op(s: &SExp) -> Result<HostOp, WireError> {
             "write-table-op" => Ok(HostOp::WriteTable),
             "https-get-json" => Ok(HostOp::HttpsGetJson),
             "write-parquet" => Ok(HostOp::WriteParquet),
+            "write-arrow" => Ok(HostOp::WriteArrow),
             "write-xlsx" => Ok(HostOp::WriteXlsx),
             _ => err("invalid HostOp"),
         },
@@ -1365,10 +2092,12 @@ fn decode_host_op(s: &SExp) -> Result<HostOp, WireError> {
                 "read-csv" => Ok(HostOp::ReadCsv(decode_ident(x)?)),
                 "declassify-approve" => Ok(HostOp::DeclassifyApprove(decode_tag_set(x)?)),
                 "read-parquet" => Ok(HostOp::ReadParquet(decode_table_ty(x)?)),
+                "read-arrow" => Ok(HostOp::ReadArrow(decode_table_ty(x)?)),
                 "fake-console" => Ok(HostOp::FakeConsole(decode_tag_set(x)?)),
                 "fake-files" => Ok(HostOp::FakeFiles(decode_tag_set(x)?)),
                 "fake-db" => Ok(HostOp::FakeDB(decode_ident(x)?)),
                 "fake-secret" => Ok(HostOp::FakeSecret(decode_str_only(x)?)),
+                "ext" => Ok(HostOp::Ext(Box::new(decode_ext_host_op(x)?))),
                 _ => err("invalid HostOp"),
             },
             [SExp::Atom(t), a, b] => match t.as_str() {
@@ -1394,6 +2123,7 @@ fn encode_bug_kind(k: BugKind) -> SExp {
         BugKind::DecimalOverflow => atom("decimal-overflow"),
         BugKind::DivByZero => atom("div-by-zero"),
         BugKind::UnwrapNone => atom("unwrap-none"),
+        BugKind::BoundsOutOfRange => atom("bounds-out-of-range"),
         BugKind::JoinCardinality => atom("join-cardinality"),
         BugKind::PromiseViolation => atom("promise-violation"),
         BugKind::SchemaConstraint => atom("schema-constraint"),
@@ -1410,6 +2140,7 @@ fn decode_bug_kind(s: &SExp) -> Result<BugKind, WireError> {
             "decimal-overflow" => Ok(BugKind::DecimalOverflow),
             "div-by-zero" => Ok(BugKind::DivByZero),
             "unwrap-none" => Ok(BugKind::UnwrapNone),
+            "bounds-out-of-range" => Ok(BugKind::BoundsOutOfRange),
             "join-cardinality" => Ok(BugKind::JoinCardinality),
             "promise-violation" => Ok(BugKind::PromiseViolation),
             "schema-constraint" => Ok(BugKind::SchemaConstraint),
@@ -1761,6 +2492,7 @@ fn decode_join_on(s: &SExp) -> Result<JoinOn, WireError> {
 fn encode_agg_op(op: AggOp) -> SExp {
     match op {
         AggOp::Count => atom("count"),
+        AggOp::CountIf => atom("count-if"),
         AggOp::CountDistinct => atom("count-distinct"),
         AggOp::Sum => atom("sum"),
         AggOp::Mean => atom("mean"),
@@ -1779,6 +2511,7 @@ fn decode_agg_op(s: &SExp) -> Result<AggOp, WireError> {
     match s {
         SExp::Atom(a) => match a.as_str() {
             "count" => Ok(AggOp::Count),
+            "count-if" => Ok(AggOp::CountIf),
             "count-distinct" => Ok(AggOp::CountDistinct),
             "sum" => Ok(AggOp::Sum),
             "mean" => Ok(AggOp::Mean),
@@ -1944,7 +2677,8 @@ enum EncodeIrBuild<'a> {
     SourceDB(&'a Ident, &'a TableTy),
     PlanJoin(JoinKind, &'a JoinOn, &'a Option<(String, String)>),
     PlanUnion,
-    PlanPseudonymize(&'a Ident),
+    PlanShuffle,
+    PlanPseudonymize(&'a Ident, &'a Option<String>, &'a [Ident]),
     PlanUnary(&'a Plan),
 }
 
@@ -2131,8 +2865,21 @@ fn encode_expr(expr: &Expr) -> SExp {
                     tasks.push(EncodeIrTask::Plan(right));
                     tasks.push(EncodeIrTask::Plan(left));
                 }
-                Plan::Pseudonymize { input, col, secret } => {
-                    tasks.push(EncodeIrTask::Finish(EncodeIrBuild::PlanPseudonymize(col)));
+                Plan::Shuffle { input, seed } => {
+                    tasks.push(EncodeIrTask::Finish(EncodeIrBuild::PlanShuffle));
+                    tasks.push(EncodeIrTask::Expr(seed));
+                    tasks.push(EncodeIrTask::Plan(input));
+                }
+                Plan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version,
+                    clears,
+                } => {
+                    tasks.push(EncodeIrTask::Finish(EncodeIrBuild::PlanPseudonymize(
+                        col, version, clears,
+                    )));
                     tasks.push(EncodeIrTask::Expr(secret));
                     tasks.push(EncodeIrTask::Plan(input));
                 }
@@ -2142,15 +2889,18 @@ fn encode_expr(expr: &Expr) -> SExp {
                 | Plan::Derive { input, .. }
                 | Plan::Filter { input, .. }
                 | Plan::Distinct { input, .. }
+                | Plan::DedupeBy { input, .. }
                 | Plan::Sort { input, .. }
                 | Plan::Limit { input, .. }
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
+                | Plan::SummaryPost { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
                 | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
                     tasks.push(EncodeIrTask::Finish(EncodeIrBuild::PlanUnary(plan)));
@@ -2353,16 +3103,33 @@ fn encode_expr(expr: &Expr) -> SExp {
                     };
                     vals.push(SExp::List(vec![atom("union"), l_s, r_s]));
                 }
-                EncodeIrBuild::PlanPseudonymize(col) => {
+                EncodeIrBuild::PlanShuffle => {
+                    let (Some(seed_s), Some(in_s)) = (vals.pop(), vals.pop()) else {
+                        unreachable!("stack balanced");
+                    };
+                    vals.push(SExp::List(vec![atom("shuffle"), in_s, seed_s]));
+                }
+                EncodeIrBuild::PlanPseudonymize(col, version, clears) => {
                     let (Some(sec_s), Some(in_s)) = (vals.pop(), vals.pop()) else {
                         unreachable!("stack balanced");
                     };
-                    vals.push(SExp::List(vec![
-                        atom("pseudonymize"),
-                        in_s,
-                        encode_ident(col),
-                        sec_s,
-                    ]));
+                    if version.is_none() && clears.len() == 1 && clears[0] == "pii" {
+                        vals.push(SExp::List(vec![
+                            atom("pseudonymize"),
+                            in_s,
+                            encode_ident(col),
+                            sec_s,
+                        ]));
+                    } else {
+                        vals.push(SExp::List(vec![
+                            atom("pseudonymize-v1"),
+                            in_s,
+                            encode_ident(col),
+                            sec_s,
+                            encode_opt(version, |v| SExp::Str(v.clone())),
+                            SExp::List(clears.iter().map(|t| encode_ident(t)).collect()),
+                        ]));
+                    }
                 }
                 EncodeIrBuild::PlanUnary(stage) => {
                     let Some(in_s) = vals.pop() else {
@@ -2414,6 +3181,23 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             in_sexp,
             SExp::List(cols.iter().map(|c| encode_ident(c)).collect()),
         ]),
+        Plan::DedupeBy {
+            keys,
+            order_by,
+            keep,
+            ..
+        } => SExp::List(vec![
+            atom("dedupe-by"),
+            in_sexp,
+            SExp::List(keys.iter().map(|c| encode_ident(c)).collect()),
+            SExp::List(
+                order_by
+                    .iter()
+                    .map(|(c, d)| SExp::List(vec![encode_ident(c), encode_sort_dir(*d)]))
+                    .collect(),
+            ),
+            encode_dedupe_keep(*keep),
+        ]),
         Plan::Sort { keys, .. } => SExp::List(vec![
             atom("sort"),
             in_sexp,
@@ -2436,6 +3220,23 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             in_sexp,
             SExp::List(aggs.iter().map(encode_agg_item).collect()),
             encode_opt(distinct_key, |dk| encode_ident(dk)),
+        ]),
+        Plan::SummaryPost { derives, drops, .. } => SExp::List(vec![
+            atom("summary-post"),
+            in_sexp,
+            SExp::List(
+                derives
+                    .iter()
+                    .map(|(n, re, ak)| {
+                        SExp::List(vec![
+                            encode_ident(n),
+                            encode_row_expr(re),
+                            encode_agg_kind(*ak),
+                        ])
+                    })
+                    .collect(),
+            ),
+            SExp::List(drops.iter().map(|d| encode_ident(d)).collect()),
         ]),
         Plan::SuppressSmallGroups {
             min_k,
@@ -2497,6 +3298,22 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             encode_ident(values_from),
             SExp::List(static_cols.iter().map(|c| encode_ident(c)).collect()),
             encode_literal(fill),
+        ]),
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => SExp::List(vec![
+            atom("pivot-longer"),
+            in_sexp,
+            SExp::List(cols.iter().map(|c| encode_ident(c)).collect()),
+            encode_ident(names_to),
+            encode_ident(values_to),
+            encode_scalar_ty(value_ty),
+            encode_tag_set(value_tags),
         ]),
         Plan::Crosstab {
             rows_col,
@@ -2592,7 +3409,12 @@ enum DecodeIrBuild<'a> {
         suffixes: &'a SExp,
     },
     PlanUnion,
-    PlanPseudonymize(Ident),
+    PlanShuffle,
+    PlanPseudonymize {
+        col: Ident,
+        version: Option<String>,
+        clears: Vec<Ident>,
+    },
     PlanUnary(&'a [SExp]),
 }
 
@@ -2602,7 +3424,7 @@ enum DecodeIrTask<'a> {
     CaseAfterScrut(&'a SExp),
     CaseArm(&'a SExp),
     AppAfterFn(&'a SExp),
-    PseudoAfterInput(&'a SExp, &'a SExp),
+    PseudoAfterInput(&'a SExp, &'a SExp, Option<(&'a SExp, &'a SExp)>),
     Finish(DecodeIrBuild<'a>),
 }
 
@@ -2833,12 +3655,21 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Plan(b));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
+                    [SExp::Atom(t), a, b] if t == "shuffle" => {
+                        tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanShuffle));
+                        tasks.push(DecodeIrTask::Expr(b));
+                        tasks.push(DecodeIrTask::Plan(a));
+                    }
                     [SExp::Atom(t), a, b, c] if t == "source-db" => {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::SourceDB(b, c)));
                         tasks.push(DecodeIrTask::Expr(a));
                     }
                     [SExp::Atom(t), a, b, c] if t == "pseudonymize" => {
-                        tasks.push(DecodeIrTask::PseudoAfterInput(b, c));
+                        tasks.push(DecodeIrTask::PseudoAfterInput(b, c, None));
+                        tasks.push(DecodeIrTask::Plan(a));
+                    }
+                    [SExp::Atom(t), a, b, c, ver, cls] if t == "pseudonymize-v1" => {
+                        tasks.push(DecodeIrTask::PseudoAfterInput(b, c, Some((ver, cls))));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
                     [SExp::Atom(t), a, b, c, d, e] if t == "join" => {
@@ -2869,14 +3700,16 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
-                    [SExp::Atom(t), a, _, _] if matches!(t.as_str(), "summarize" | "redact") => {
+                    [SExp::Atom(t), a, _, _]
+                        if matches!(t.as_str(), "summarize" | "summary-post" | "redact") =>
+                    {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
                     [SExp::Atom(t), a, _, _, _]
                         if matches!(
                             t.as_str(),
-                            "suppress-small-groups" | "suppress-small-cells"
+                            "dedupe-by" | "suppress-small-groups" | "suppress-small-cells"
                         ) =>
                     {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
@@ -2888,12 +3721,27 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
                     }
+                    [SExp::Atom(t), a, _, _, _, _, _] if t == "pivot-longer" => {
+                        tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
+                        tasks.push(DecodeIrTask::Plan(a));
+                    }
                     _ => return err("invalid Plan S-expression"),
                 }
             }
-            DecodeIrTask::PseudoAfterInput(col_s, sec_s) => {
+            DecodeIrTask::PseudoAfterInput(col_s, sec_s, extra_opt) => {
                 let col = decode_ident(col_s)?;
-                tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanPseudonymize(col)));
+                let (version, clears) = match extra_opt {
+                    None => (None, vec!["pii".to_string()]),
+                    Some((ver_s, cls_s)) => (
+                        decode_opt(ver_s, decode_str_only)?,
+                        map_decode(as_list(cls_s)?, decode_ident)?,
+                    ),
+                };
+                tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanPseudonymize {
+                    col,
+                    version,
+                    clears,
+                }));
                 tasks.push(DecodeIrTask::Expr(sec_s));
             }
             DecodeIrTask::Finish(build) => match build {
@@ -3105,7 +3953,20 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         right: Box::new(right.into_plan()),
                     }));
                 }
-                DecodeIrBuild::PlanPseudonymize(col) => {
+                DecodeIrBuild::PlanShuffle => {
+                    let (Some(seed), Some(input)) = (vals.pop(), vals.pop()) else {
+                        unreachable!("stack balanced");
+                    };
+                    vals.push(DecodedIr::Plan(Plan::Shuffle {
+                        input: Box::new(input.into_plan()),
+                        seed: Box::new(seed.into_expr()),
+                    }));
+                }
+                DecodeIrBuild::PlanPseudonymize {
+                    col,
+                    version,
+                    clears,
+                } => {
                     let (Some(secret), Some(input)) = (vals.pop(), vals.pop()) else {
                         unreachable!("stack balanced");
                     };
@@ -3113,6 +3974,8 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         input: Box::new(input.into_plan()),
                         col,
                         secret: Box::new(secret.into_expr()),
+                        version,
+                        clears,
                     }));
                 }
                 DecodeIrBuild::PlanUnary(xs) => {
@@ -3194,6 +4057,16 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
                 aggs: map_decode(as_list(b)?, decode_agg_item)?,
                 distinct_key: decode_opt(c, decode_ident)?,
             }),
+            "summary-post" => Ok(Plan::SummaryPost {
+                input: Box::new(input),
+                derives: map_decode(as_list(b)?, |item| {
+                    let [n, re, ak] = as_list(item)? else {
+                        return err("expected summary-post derive item");
+                    };
+                    Ok((decode_ident(n)?, decode_row_expr(re)?, decode_agg_kind(ak)?))
+                })?,
+                drops: map_decode(as_list(c)?, decode_ident)?,
+            }),
             "redact" => Ok(Plan::Redact {
                 input: Box::new(input),
                 col: decode_ident(b)?,
@@ -3201,6 +4074,17 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
             }),
             _ => err("invalid Plan S-expression"),
         },
+        [SExp::Atom(t), _, ks, obs, keep] if t == "dedupe-by" => Ok(Plan::DedupeBy {
+            input: Box::new(input),
+            keys: map_decode(as_list(ks)?, decode_ident)?,
+            order_by: map_decode(as_list(obs)?, |pair| {
+                let [c, d] = as_list(pair)? else {
+                    return err("expected dedupe order-by key");
+                };
+                Ok((decode_ident(c)?, decode_sort_dir(d)?))
+            })?,
+            keep: decode_dedupe_keep(keep)?,
+        }),
         [SExp::Atom(t), _, k, db, m] if t == "suppress-small-groups" => {
             Ok(Plan::SuppressSmallGroups {
                 input: Box::new(input),
@@ -3246,6 +4130,14 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
             }),
             _ => err("invalid Plan S-expression"),
         },
+        [SExp::Atom(t), _, cs, nt, vt, vty, vts] if t == "pivot-longer" => Ok(Plan::PivotLonger {
+            input: Box::new(input),
+            cols: map_decode(as_list(cs)?, decode_ident)?,
+            names_to: decode_ident(nt)?,
+            values_to: decode_ident(vt)?,
+            value_ty: decode_scalar_ty(vty)?,
+            value_tags: decode_tag_set(vts)?,
+        }),
         _ => err("invalid Plan S-expression"),
     }
 }
@@ -3254,76 +4146,179 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
 // Policy, Top-Level Declarations, Metadata Validation & `Program` Wire Codec
 // ---------------------------------------------------------------------------
 
+fn encode_tag_rule_pairs(rules: &[(String, TagSet)]) -> SExp {
+    SExp::List(
+        rules
+            .iter()
+            .map(|(k, ts)| SExp::List(vec![SExp::Str(k.clone()), encode_tag_set(ts)]))
+            .collect(),
+    )
+}
+
+fn decode_tag_rule_pairs(sexp: &SExp, label: &str) -> Result<Vec<(String, TagSet)>, WireError> {
+    map_decode(as_list(sexp)?, |rule| {
+        let [k, ts] = as_list(rule)? else {
+            return err(format!("invalid {label} rule"));
+        };
+        Ok((decode_str_only(k)?, decode_tag_set(ts)?))
+    })
+}
+
+fn encode_write_rules(rules: &[PolicyWriteRule]) -> SExp {
+    SExp::List(
+        rules
+            .iter()
+            .map(|w| {
+                SExp::List(vec![
+                    encode_ident(&w.db),
+                    encode_ident(&w.table),
+                    encode_tag_set(&w.tags),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn decode_write_rules(sexp: &SExp) -> Result<Vec<PolicyWriteRule>, WireError> {
+    map_decode(as_list(sexp)?, |rule| {
+        let [db, tbl, ts] = as_list(rule)? else {
+            return err("invalid allow-write rule");
+        };
+        Ok(PolicyWriteRule {
+            db: decode_ident(db)?,
+            table: decode_ident(tbl)?,
+            tags: decode_tag_set(ts)?,
+        })
+    })
+}
+
 fn encode_policy(p: &Policy) -> SExp {
-    SExp::List(vec![
-        atom("policy"),
-        encode_big_nat(&p.min_group_size),
-        encode_bool(p.forbid_manual_declassify),
-        encode_bool(p.forbid_repl_sensitive),
-        encode_tag_set(&p.allow_console),
-        SExp::List(
-            p.allow_export
-                .iter()
-                .map(|(r, ts)| SExp::List(vec![SExp::Str(r.clone()), encode_tag_set(ts)]))
-                .collect(),
-        ),
-        SExp::List(
-            p.allow_https
-                .iter()
-                .map(|(h, ts)| SExp::List(vec![SExp::Str(h.clone()), encode_tag_set(ts)]))
-                .collect(),
-        ),
-        SExp::List(
-            p.allow_write
-                .iter()
-                .map(|w| {
-                    SExp::List(vec![
-                        encode_ident(&w.db),
-                        encode_ident(&w.table),
-                        encode_tag_set(&w.tags),
-                    ])
-                })
-                .collect(),
-        ),
-    ])
+    let base = encode_base_policy(p);
+    if p.allow_s3_list.is_empty() && p.allow_s3_read.is_empty() {
+        base
+    } else {
+        SExp::List(vec![
+            atom("policy-s3"),
+            base,
+            encode_tag_rule_pairs(&p.allow_s3_list),
+            encode_tag_rule_pairs(&p.allow_s3_read),
+        ])
+    }
+}
+
+fn encode_base_policy(p: &Policy) -> SExp {
+    if p.is_legacy_compatible() {
+        SExp::List(vec![
+            atom("policy"),
+            encode_big_nat(&p.min_group_size),
+            encode_bool(p.forbid_manual_declassify),
+            encode_bool(p.forbid_repl_sensitive),
+            encode_tag_set(&p.allow_console),
+            encode_tag_rule_pairs(&p.allow_export),
+            encode_tag_rule_pairs(&p.allow_https),
+            encode_write_rules(&p.allow_write),
+        ])
+    } else {
+        SExp::List(vec![
+            atom("policy-v1"),
+            encode_big_nat(&p.min_group_size),
+            encode_bool(p.forbid_manual_declassify),
+            encode_bool(p.forbid_repl_sensitive),
+            encode_bool(p.forbid_local_http),
+            encode_bool(p.forbid_local_socket),
+            encode_bool(p.forbid_raw_sql),
+            encode_bool(p.forbid_https),
+            encode_bool(p.forbid_write_files),
+            encode_bool(p.forbid_secret),
+            encode_bool(p.require_attestation),
+            SExp::List(p.trusted_pubkeys.iter().cloned().map(SExp::Str).collect()),
+            encode_tag_set(&p.allow_console),
+            encode_tag_rule_pairs(&p.allow_export),
+            encode_tag_rule_pairs(&p.allow_https),
+            encode_tag_rule_pairs(&p.allow_local_http),
+            encode_tag_rule_pairs(&p.allow_local_socket),
+            encode_write_rules(&p.allow_write),
+        ])
+    }
 }
 
 fn decode_policy(s: &SExp) -> Result<Policy, WireError> {
-    let [SExp::Atom(t), mg, fmd, frs, ac, ae, ah, aw] = as_list(s)? else {
-        return err("expected (policy ...)");
-    };
-    if t != "policy" {
-        return err("expected (policy ...)");
+    if let [SExp::Atom(t), base, list, read] = as_list(s)?
+        && t == "policy-s3"
+    {
+        let mut policy = decode_base_policy(base)?;
+        policy.allow_s3_list = decode_tag_rule_pairs(list, "allow-s3-list")?;
+        policy.allow_s3_read = decode_tag_rule_pairs(read, "allow-s3-read")?;
+        return Ok(policy);
     }
-    Ok(Policy {
-        min_group_size: decode_big_nat(mg)?,
-        forbid_manual_declassify: decode_bool(fmd)?,
-        forbid_repl_sensitive: decode_bool(frs)?,
-        allow_console: decode_tag_set(ac)?,
-        allow_export: map_decode(as_list(ae)?, |rule| {
-            let [r, ts] = as_list(rule)? else {
-                return err("invalid allow-export rule");
-            };
-            Ok((decode_str_only(r)?, decode_tag_set(ts)?))
-        })?,
-        allow_https: map_decode(as_list(ah)?, |rule| {
-            let [h, ts] = as_list(rule)? else {
-                return err("invalid allow-https rule");
-            };
-            Ok((decode_str_only(h)?, decode_tag_set(ts)?))
-        })?,
-        allow_write: map_decode(as_list(aw)?, |rule| {
-            let [db, tbl, ts] = as_list(rule)? else {
-                return err("invalid allow-write rule");
-            };
-            Ok(PolicyWriteRule {
-                db: decode_ident(db)?,
-                table: decode_ident(tbl)?,
-                tags: decode_tag_set(ts)?,
-            })
-        })?,
-        ..Policy::default()
-    })
+    decode_base_policy(s)
+}
+
+fn decode_base_policy(s: &SExp) -> Result<Policy, WireError> {
+    match as_list(s)? {
+        [SExp::Atom(t), mg, fmd, frs, ac, ae, ah, aw] if t == "policy" => Ok(Policy {
+            min_group_size: decode_big_nat(mg)?,
+            forbid_manual_declassify: decode_bool(fmd)?,
+            forbid_repl_sensitive: decode_bool(frs)?,
+            forbid_local_http: false,
+            forbid_local_socket: false,
+            forbid_raw_sql: false,
+            forbid_https: false,
+            forbid_write_files: false,
+            forbid_secret: false,
+            require_attestation: false,
+            trusted_pubkeys: Vec::new(),
+            allow_console: decode_tag_set(ac)?,
+            allow_export: decode_tag_rule_pairs(ae, "allow-export")?,
+            allow_https: decode_tag_rule_pairs(ah, "allow-https")?,
+            allow_local_http: Vec::new(),
+            allow_local_socket: Vec::new(),
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
+            allow_write: decode_write_rules(aw)?,
+        }),
+        [
+            SExp::Atom(t),
+            mg,
+            fmd,
+            frs,
+            flh,
+            fls,
+            frq,
+            fht,
+            fwf,
+            fsc,
+            rat,
+            tp,
+            ac,
+            ae,
+            ah,
+            alh,
+            als,
+            aw,
+        ] if t == "policy-v1" => Ok(Policy {
+            min_group_size: decode_big_nat(mg)?,
+            forbid_manual_declassify: decode_bool(fmd)?,
+            forbid_repl_sensitive: decode_bool(frs)?,
+            forbid_local_http: decode_bool(flh)?,
+            forbid_local_socket: decode_bool(fls)?,
+            forbid_raw_sql: decode_bool(frq)?,
+            forbid_https: decode_bool(fht)?,
+            forbid_write_files: decode_bool(fwf)?,
+            forbid_secret: decode_bool(fsc)?,
+            require_attestation: decode_bool(rat)?,
+            trusted_pubkeys: map_decode(as_list(tp)?, decode_str_only)?,
+            allow_console: decode_tag_set(ac)?,
+            allow_export: decode_tag_rule_pairs(ae, "allow-export")?,
+            allow_https: decode_tag_rule_pairs(ah, "allow-https")?,
+            allow_local_http: decode_tag_rule_pairs(alh, "allow-local-http")?,
+            allow_local_socket: decode_tag_rule_pairs(als, "allow-local-socket")?,
+            allow_s3_list: Vec::new(),
+            allow_s3_read: Vec::new(),
+            allow_write: decode_write_rules(aw)?,
+        }),
+        _ => err("expected (policy ...)"),
+    }
 }
 
 fn encode_data_decl(d: &DataDecl) -> SExp {
@@ -3606,8 +4601,8 @@ fn print_program_inner(prog: &Program) -> String {
     out
 }
 
-/// Parse a canonical `(dana-core 0.1 ...)` wire document into a `Program`.
-/// Enforces version 0.1, strict escaping, metadata shape, and exact byte-for-byte
+/// Parse a canonical `(dana-core 1.0 ...)` or `(dana-core 0.1 ...)` wire document into a `Program`.
+/// Enforces supported version (0.1 or 1.0), strict escaping, metadata shape, and exact byte-for-byte
 /// canonicality (`print_program(&prog) == wire`).
 pub fn parse_program(wire: &str) -> Result<Program, WireError> {
     with_large_stack(|| parse_program_inner(wire))
@@ -3616,7 +4611,7 @@ pub fn parse_program(wire: &str) -> Result<Program, WireError> {
 fn parse_program_inner(wire: &str) -> Result<Program, WireError> {
     let sexp = parse_canonical_sexp(wire)?;
     let xs =
-        as_list(&sexp).map_err(|_| WireError::new("expected top-level (dana-core 0.1 ...)"))?;
+        as_list(&sexp).map_err(|_| WireError::new("expected top-level (dana-core 1.0 ...)"))?;
     match xs {
         [
             SExp::Atom(head),
@@ -3630,25 +4625,30 @@ fn parse_program_inner(wire: &str) -> Result<Program, WireError> {
             entry_sexp,
             meta_sexp,
         ] if head == "dana-core" => {
-            if ver != "0.1" {
-                return err(format!(
-                    "unsupported dana-core wire version '{ver}' (expected 0.1)"
-                ));
-            }
+            let parsed_ver = match ver.as_str() {
+                "0.1" => CoreVersion::V0_1,
+                "1.0" => CoreVersion::V1_0,
+                _ => {
+                    return err(format!(
+                        "unsupported dana-core wire version '{ver}' (expected 0.1 or 1.0)"
+                    ));
+                }
+            };
+            let mal = || format!("malformed (dana-core {ver} ...) payload structure");
             let Some((SExp::Atom(th), tag_items)) = tag_list.split_first() else {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             };
             let Some((SExp::Atom(dh), data_items)) = data_list.split_first() else {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             };
             let Some((SExp::Atom(sh), schema_items)) = schema_list.split_first() else {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             };
             let Some((SExp::Atom(ch), const_items)) = const_list.split_first() else {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             };
             let Some((SExp::Atom(fh), fun_items)) = fun_list.split_first() else {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             };
             if th != "custom-tags"
                 || dh != "datas"
@@ -3656,10 +4656,10 @@ fn parse_program_inner(wire: &str) -> Result<Program, WireError> {
                 || ch != "consts"
                 || fh != "funs"
             {
-                return err("malformed (dana-core 0.1 ...) payload structure");
+                return err(mal());
             }
             let prog = Program {
-                version: CoreVersion { major: 0, minor: 1 },
+                version: parsed_ver,
                 tags: map_decode(tag_items, decode_ident)?,
                 policy: decode_opt(pol_sexp, decode_policy)?,
                 datas: map_decode(data_items, decode_data_decl)?,
@@ -3675,15 +4675,15 @@ fn parse_program_inner(wire: &str) -> Result<Program, WireError> {
             Ok(prog)
         }
         [SExp::Atom(head), SExp::Atom(ver), ..] if head == "dana-core" => {
-            if ver != "0.1" {
+            if ver != "0.1" && ver != "1.0" {
                 err(format!(
-                    "unsupported dana-core wire version '{ver}' (expected 0.1)"
+                    "unsupported dana-core wire version '{ver}' (expected 0.1 or 1.0)"
                 ))
             } else {
-                err("malformed (dana-core 0.1 ...) payload structure")
+                err(format!("malformed (dana-core {ver} ...) payload structure"))
             }
         }
-        _ => err("expected top-level (dana-core 0.1 ...)"),
+        _ => err("expected top-level (dana-core 1.0 ...)"),
     }
 }
 

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use crate::base::SourceMap;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
@@ -27,7 +28,8 @@ use crate::syntax::{
     parse_module,
 };
 use crate::vm::VmTable;
-use crate::vm::key::eq_col_cells;
+use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData};
+use crate::vm::key::{cmp_col_cells, eq_col_cells};
 
 type RowPos = (usize, usize);
 
@@ -91,6 +93,7 @@ pub struct DatasetDiffReport {
     pub schema_changes: Vec<SchemaChange>,
     pub key_diff: Option<KeyRowDiff>,
     pub drift: Vec<ColumnDrift>,
+    pub drift_sampled: bool,
     pub privacy_regressions: Vec<String>,
 }
 
@@ -259,21 +262,20 @@ pub(crate) fn cmd_diff(args: &[String]) -> i32 {
             return 1;
         }
         let opts = InstantLoadOpts::default();
-        let left = match load_instant_source(&positionals[0], &cwd, &opts) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("dana diff: left source: {e}");
-                return 1;
-            }
-        };
-        let right = match load_instant_source(&positionals[1], &cwd, &opts) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("dana diff: right source: {e}");
-                return 1;
-            }
-        };
-        let report = match diff_datasets(&left, &right, key_col.as_deref(), &allowed_show) {
+        let report = match stream_diff(
+            &positionals[0],
+            &positionals[1],
+            &cwd,
+            key_col.as_deref(),
+            &allowed_show,
+        )
+        .unwrap_or_else(|| {
+            let left = load_instant_source(&positionals[0], &cwd, &opts)
+                .map_err(|e| format!("left source: {e}"))?;
+            let right = load_instant_source(&positionals[1], &cwd, &opts)
+                .map_err(|e| format!("right source: {e}"))?;
+            diff_datasets(&left, &right, key_col.as_deref(), &allowed_show)
+        }) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("dana diff: {e}");
@@ -433,6 +435,7 @@ pub fn diff_datasets(
         schema_changes,
         key_diff,
         drift,
+        drift_sampled: false,
         privacy_regressions,
     })
 }
@@ -602,16 +605,16 @@ pub fn two_sample_ks(left: &[f64], right: &[f64]) -> f64 {
     let mut j = 0usize;
     let mut max_d = 0.0_f64;
     while i < a.len() && j < b.len() {
-        if a[i] <= b[j] {
-            let v = a[i];
-            while i < a.len() && a[i] == v {
-                i += 1;
-            }
+        let v = if a[i].total_cmp(&b[j]).is_gt() {
+            b[j]
         } else {
-            let v = b[j];
-            while j < b.len() && b[j] == v {
-                j += 1;
-            }
+            a[i]
+        };
+        while i < a.len() && (a[i] == v || a[i].total_cmp(&v).is_eq()) {
+            i += 1;
+        }
+        while j < b.len() && (b[j] == v || b[j].total_cmp(&v).is_eq()) {
+            j += 1;
         }
         let d = ((i as f64) / n1 - (j as f64) / n2).abs();
         if d > max_d {
@@ -864,6 +867,7 @@ fn collect_ast_privacy(module: &Module, out: &mut ScriptPrivacySummary) {
                                 | "Console"
                                 | "HttpsAllow"
                                 | "LocalHttpAllow"
+                                | "S3Allow"
                                 | "LocalSocketAllow"
                         )
                     {
@@ -999,7 +1003,11 @@ pub fn render_dataset_diff(report: &DatasetDiffReport, fmt: DiffFormat) -> Strin
                 }
             }
             if !report.drift.is_empty() {
-                out.push_str("Statistical drift:\n");
+                out.push_str(if report.drift_sampled {
+                    "Statistical drift (sampled distributions):\n"
+                } else {
+                    "Statistical drift:\n"
+                });
                 for d in &report.drift {
                     let _ = writeln!(
                         out,
@@ -1043,6 +1051,9 @@ pub fn render_dataset_diff(report: &DatasetDiffReport, fmt: DiffFormat) -> Strin
                 );
             }
             if !report.drift.is_empty() {
+                if report.drift_sampled {
+                    out.push_str("\nDistribution metrics are sampled.\n");
+                }
                 out.push_str("\n| Column | KS | PSI | Mean (L → R) | Histogram |\n| --- | ---: | ---: | ---: | --- |\n");
                 for d in &report.drift {
                     let _ = writeln!(
@@ -1074,7 +1085,7 @@ pub fn render_dataset_diff(report: &DatasetDiffReport, fmt: DiffFormat) -> Strin
             )
         }
         DiffFormat::Json => {
-            let obj = JsonValue::Object(vec![
+            let mut fields = vec![
                 (
                     "left".to_string(),
                     JsonValue::Str(report.left_label.clone()),
@@ -1148,7 +1159,11 @@ pub fn render_dataset_diff(report: &DatasetDiffReport, fmt: DiffFormat) -> Strin
                             .collect(),
                     ),
                 ),
-            ]);
+            ];
+            if report.drift_sampled {
+                fields.push(("drift_sampled".to_string(), JsonValue::Bool(true)));
+            }
+            let obj = JsonValue::Object(fields);
             format!("{}\n", to_json_compact(&obj))
         }
     }
@@ -1242,4 +1257,434 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+struct DriftSample {
+    observations: Vec<f64>,
+    count: usize,
+    sum: f64,
+    stride: usize,
+    stratum: usize,
+    next: usize,
+    rng: crate::formats::fake::DeterministicRng,
+}
+
+impl DriftSample {
+    fn new(rows: usize) -> Self {
+        let stride = rows.div_ceil(4096).max(1);
+        let mut rng = crate::formats::fake::DeterministicRng::seed_from_u64(17329);
+        let next = rng.next_u64() as usize % stride;
+        Self {
+            observations: Vec::new(),
+            count: 0,
+            sum: 0.0,
+            stride,
+            stratum: 0,
+            next,
+            rng,
+        }
+    }
+
+    fn update(&mut self, values: Vec<f64>) {
+        let end = self.count + values.len();
+        while self.next < end {
+            self.observations.push(values[self.next - self.count]);
+            self.stratum += self.stride;
+            self.next = self.stratum + self.rng.next_u64() as usize % self.stride;
+        }
+        self.count = end;
+        self.sum += values.into_iter().sum::<f64>();
+    }
+}
+
+struct DiffRows {
+    receiver: Receiver<Batch>,
+    batch: Option<Batch>,
+    row: usize,
+    key: usize,
+    repeats: usize,
+    unordered: bool,
+}
+
+impl DiffRows {
+    fn new(receiver: Receiver<Batch>, key: usize) -> Self {
+        let batch = receiver.recv().ok();
+        Self {
+            receiver,
+            batch,
+            row: 0,
+            key,
+            repeats: 0,
+            unordered: false,
+        }
+    }
+
+    fn advance(&mut self) {
+        let Some(batch) = self.batch.as_ref() else {
+            return;
+        };
+        let key = &batch.cols[self.key];
+        let next = self.row + 1;
+        let order = if next < batch.len {
+            let order = cmp_col_cells(key, self.row, key, next);
+            self.row = next;
+            order
+        } else {
+            let batch = self.receiver.recv().ok();
+            let order = batch.as_ref().map_or(Ordering::Less, |b| {
+                cmp_col_cells(key, self.row, &b.cols[self.key], 0)
+            });
+            self.batch = batch;
+            self.row = 0;
+            order
+        };
+        self.repeats += usize::from(order == Ordering::Equal);
+        self.unordered |= order == Ordering::Greater;
+    }
+}
+
+fn diff_column_equal(a: &Column, ar: usize, b: &Column, br: usize) -> bool {
+    if a.validity.is_none() && b.validity.is_none() {
+        match (&a.data, &b.data) {
+            (ColumnData::Int(xs), ColumnData::Decimal(ys)) => {
+                return i128::from(xs[ar]) * DEC_SCALE == ys[br];
+            }
+            (ColumnData::Decimal(xs), ColumnData::Int(ys)) => {
+                return xs[ar] == i128::from(ys[br]) * DEC_SCALE;
+            }
+            _ => {}
+        }
+    }
+    eq_col_cells(a, ar, b, br)
+        || format_public_cell(&a.get_val(ar)) == format_public_cell(&b.get_val(br))
+}
+
+fn merge_diff(
+    left: &mut DiffRows,
+    right: &mut DiffRows,
+    cols: &[(String, usize, usize, TagSet)],
+    key_tags: &TagSet,
+    key_name: &str,
+) -> Result<Option<KeyRowDiff>, String> {
+    let display_key = |key: &Column, row| {
+        if key_tags.is_empty() {
+            format_public_cell(&key.get_val(row))
+        } else {
+            redact_tags(key_tags)
+        }
+    };
+    let mut changed = Vec::new();
+    let mut added = Vec::new();
+    let mut inserted = 0;
+    let mut deleted = 0;
+    let mut updated = 0;
+    loop {
+        let (lb, rb) = match (&left.batch, &right.batch) {
+            (None, None) => break,
+            (lb, rb) => (lb.as_ref(), rb.as_ref()),
+        };
+        let order = match (lb, rb) {
+            (Some(l), Some(r)) => {
+                cmp_col_cells(&l.cols[left.key], left.row, &r.cols[right.key], right.row)
+            }
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        match order {
+            Ordering::Less => {
+                deleted += 1;
+                if let Some(l) = lb
+                    && changed.len() < SAMPLE_LIMIT
+                {
+                    changed.push(format!(
+                        "- key={}",
+                        display_key(&l.cols[left.key], left.row)
+                    ));
+                }
+                left.advance();
+            }
+            Ordering::Greater => {
+                inserted += 1;
+                if let Some(r) = rb
+                    && added.len() < SAMPLE_LIMIT
+                {
+                    added.push(format!(
+                        "+ key={}",
+                        display_key(&r.cols[right.key], right.row)
+                    ));
+                }
+                right.advance();
+            }
+            Ordering::Equal => {
+                if let (Some(l), Some(r)) = (lb, rb) {
+                    let mut details = Vec::new();
+                    let mut has_change = false;
+                    for (name, li, ri, hidden) in cols {
+                        let (lc, rc) = (&l.cols[*li], &r.cols[*ri]);
+                        if !diff_column_equal(lc, left.row, rc, right.row) {
+                            has_change = true;
+                            if changed.len() < SAMPLE_LIMIT {
+                                let (lv, rv) = if hidden.is_empty() {
+                                    (
+                                        format_public_cell(&lc.get_val(left.row)),
+                                        format_public_cell(&rc.get_val(right.row)),
+                                    )
+                                } else {
+                                    let marker = redact_tags(hidden);
+                                    (marker.clone(), marker)
+                                };
+                                details.push(format!("{name}: {lv} -> {rv}"));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if has_change {
+                        updated += 1;
+                        if changed.len() < SAMPLE_LIMIT {
+                            changed.push(format!(
+                                "~ key={}: {}",
+                                display_key(&l.cols[left.key], left.row),
+                                details.join(", ")
+                            ));
+                        }
+                    }
+                }
+                left.advance();
+                right.advance();
+            }
+        }
+        if left.unordered || right.unordered {
+            return Ok(None);
+        }
+    }
+    let repeats: Vec<_> = [("left", left.repeats), ("right", right.repeats)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(side, n)| format!("{n} row(s) repeat an earlier key in the {side} source"))
+        .collect();
+    if !repeats.is_empty() {
+        return Err(format!(
+            "key column \x60{key_name}\x60 is not unique: {}",
+            repeats.join(", ")
+        ));
+    }
+    Ok(Some(KeyRowDiff {
+        inserted,
+        deleted,
+        updated,
+        sample_changes: changed
+            .into_iter()
+            .chain(added)
+            .take(SAMPLE_LIMIT)
+            .collect(),
+    }))
+}
+
+struct DiffSide<'a> {
+    source: &'a LoadedSource,
+    rows: usize,
+    numeric: &'a [String],
+    key: Option<&'a str>,
+    sort: bool,
+}
+
+impl DiffSide<'_> {
+    fn produce(self, sender: SyncSender<Batch>) -> Result<Vec<DriftSample>, String> {
+        use crate::core::syntax::SortDir;
+        use crate::vm::ops::{OpExecConfig, VmMode};
+        use crate::vm::spill::ExternalSorter;
+
+        let mut sketches = self
+            .numeric
+            .iter()
+            .map(|_| DriftSample::new(self.rows))
+            .collect::<Vec<_>>();
+        let mut sorter = self.key.filter(|_| self.sort).map(|key| {
+            let cfg = OpExecConfig {
+                batch_size: BATCH_SIZE,
+                parallel_threshold_rows: usize::MAX,
+                max_threads: Some(1),
+                mode: VmMode::ExecSurface,
+                pseudonymize_mode: Default::default(),
+            };
+            ExternalSorter::new(
+                self.source.table.cols.clone(),
+                &[(key.to_string(), SortDir::Asc)],
+                None,
+                cfg,
+                2 * 1024 * 1024,
+            )
+        });
+        let send = |batch: Batch| {
+            sender
+                .send(batch)
+                .map_err(|_| std::io::Error::other("diff reader closed"))
+        };
+        let mut rows = 0;
+        crate::formats::glob::visit_inferred_csv(self.source, Some(3), |table| {
+            rows += table.total_rows();
+            for (name, stats) in self.numeric.iter().zip(&mut sketches) {
+                stats.update(extract_numeric_col_vm(&table, name)?);
+            }
+            if let Some(sorter) = &mut sorter {
+                sorter.push(table.batches).map_err(|e| e.to_string())?;
+            } else if self.key.is_some() {
+                table
+                    .batches
+                    .into_iter()
+                    .filter(|batch| !batch.is_empty())
+                    .try_for_each(&send)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })?;
+        if rows != self.rows {
+            return Err("CSV row count changed during diff".to_string());
+        }
+        if let Some(sorter) = sorter {
+            sorter.finish_into(send).map_err(|e| e.to_string())?;
+        }
+        Ok(sketches)
+    }
+}
+
+fn stream_diff(
+    left: &str,
+    right: &str,
+    base: &Path,
+    key: Option<&str>,
+    allowed: &TagSet,
+) -> Option<Result<DatasetDiffReport, String>> {
+    use crate::formats::glob::{instant_csv_file, large_csv_source, load_csv_preview};
+    let opts = InstantLoadOpts::default();
+    instant_csv_file(left, base, &opts)?;
+    instant_csv_file(right, base, &opts)?;
+    if !large_csv_source(left, base) && !large_csv_source(right, base) {
+        return None;
+    }
+    let (l, lrows) = match load_csv_preview(left, base, &opts, 0)? {
+        Ok(source) => source,
+        Err(e) => return Some(Err(e)),
+    };
+    let (r, rrows) = match load_csv_preview(right, base, &opts, 0)? {
+        Ok(source) => source,
+        Err(e) => return Some(Err(e)),
+    };
+    let keys = key.and_then(|k| Some((k, l.table.find_col_idx(k)?, r.table.find_col_idx(k)?)));
+    if let Some((_, li, ri)) = keys
+        && (l.table.cols[li].ty != r.table.cols[ri].ty || l.table.cols[li].ty.is_option())
+    {
+        return None;
+    }
+    Some((|| {
+        let mut report = diff_datasets(&l, &r, None, allowed)?;
+        report.left_rows = lrows;
+        report.right_rows = rrows;
+        report.drift_sampled = true;
+        let common: Vec<_> = l
+            .table
+            .cols
+            .iter()
+            .enumerate()
+            .filter_map(|(li, c)| {
+                let ri = r.table.find_col_idx(&c.name)?;
+                let hidden = c.tags.union(&r.table.cols[ri].tags).diff(allowed);
+                Some((c.name.clone(), li, ri, hidden))
+            })
+            .collect();
+        let numeric = |ty: &ScalarTy| {
+            matches!(
+                base_of_scalar(ty),
+                ScalarTy::Int | ScalarTy::Decimal | ScalarTy::Float | ScalarTy::Duration
+            )
+        };
+        let names: Vec<_> = common
+            .iter()
+            .filter(|(_, li, ri, hidden)| {
+                hidden.is_empty()
+                    && numeric(&l.table.cols[*li].ty)
+                    && numeric(&r.table.cols[*ri].ty)
+            })
+            .map(|(name, _, _, _)| name.clone())
+            .collect();
+        let compared: Vec<_> = common
+            .into_iter()
+            .filter(|(_, li, _, _)| keys.is_none_or(|(_, k, _)| *li != k))
+            .collect();
+        for sort in [false, true] {
+            let (lr, rr, key_diff) = std::thread::scope(|scope| {
+                let (ltx, lrx) = sync_channel(4);
+                let (rtx, rrx) = sync_channel(4);
+                let lside = DiffSide {
+                    source: &l,
+                    rows: lrows,
+                    numeric: &names,
+                    key: keys.map(|(k, _, _)| k),
+                    sort,
+                };
+                let rside = DiffSide {
+                    source: &r,
+                    rows: rrows,
+                    numeric: &names,
+                    key: keys.map(|(k, _, _)| k),
+                    sort,
+                };
+                let lh = scope.spawn(move || lside.produce(ltx));
+                let rh = scope.spawn(move || rside.produce(rtx));
+                let diff = if let Some((k, li, ri)) = keys {
+                    let tags = l.table.cols[li]
+                        .tags
+                        .union(&r.table.cols[ri].tags)
+                        .diff(allowed);
+                    merge_diff(
+                        &mut DiffRows::new(lrx, li),
+                        &mut DiffRows::new(rrx, ri),
+                        &compared,
+                        &tags,
+                        k,
+                    )
+                } else {
+                    Ok(None)
+                };
+                let joined = |result: std::thread::Result<Result<Vec<DriftSample>, String>>| {
+                    result
+                        .map_err(|_| "CSV diff worker panicked".to_string())
+                        .and_then(|value| value)
+                };
+                (joined(lh.join()), joined(rh.join()), diff)
+            });
+            report.key_diff = key_diff?;
+            if keys.is_some() && report.key_diff.is_none() && !sort {
+                continue;
+            }
+            if keys.is_some() && report.key_diff.is_none() {
+                return Err("could not order CSV diff keys".to_string());
+            }
+            for ((name, a), b) in names.into_iter().zip(lr?).zip(rr?) {
+                if a.observations.len() < 2 || b.observations.len() < 2 {
+                    continue;
+                }
+                let xs = &a.observations;
+                let ys = &b.observations;
+                let min = xs.iter().chain(ys).copied().fold(f64::INFINITY, f64::min);
+                let max = xs
+                    .iter()
+                    .chain(ys)
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                report.drift.push(ColumnDrift {
+                    column: name,
+                    ks_stat: two_sample_ks(xs, ys),
+                    psi: compute_psi(xs, ys, 10),
+                    left_mean: a.sum / a.count as f64,
+                    right_mean: b.sum / b.count as f64,
+                    left_hist: unicode_hist(xs, min, max),
+                    right_hist: unicode_hist(ys, min, max),
+                });
+            }
+            return Ok(report);
+        }
+        Err("could not scan CSV sources".to_string())
+    })())
 }

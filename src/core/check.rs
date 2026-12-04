@@ -9,9 +9,11 @@ use std::sync::Arc;
 use crate::core::bigint::BigInt;
 use crate::core::stack::with_large_stack;
 use crate::core::syntax::{
-    AggItem, AggKind, BUILT_IN_TAGS, CaseArm, ColSpec, ConstDecl, DeriveItem, Expr, FunDecl,
-    HostOp, Ident, JoinKind, JoinOn, LTy, Literal, LocalHttpTarget, LocalSocketTarget, Plan,
-    Policy, PrimOp, Program, RowExpr, RowLit, ScalarTy, TableTy, TagSet, Ty, WindowFn, WindowItem,
+    AggItem, AggKind, AggOp, BUILT_IN_TAGS, CaseArm, ColSpec, ConstDecl, DeriveItem, Expr,
+    ExtHostOp, ExtPrimOp, FunDecl, HostOp, Ident, JoinKind, JoinOn, LTy, Literal, LocalHttpTarget,
+    LocalSocketTarget, Plan, Policy, PrimOp, Program, RowExpr, RowLit, ScalarTy, TableTy, TagSet,
+    Ty, WindowFn, WindowItem, WritePrivateTarget, cell_kept_tags, has_cap_or_fn_ty,
+    strip_tags_from_ty, suppress_small_cells_cols,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +122,16 @@ pub fn valid_scalar_ty(prog: &Program, ty: &ScalarTy) -> bool {
 }
 
 #[must_use]
+pub fn valid_bucketed_ty(ty: &ScalarTy) -> bool {
+    matches!(ty, ScalarTy::Text | ScalarTy::Float)
+        || matches!(ty, ScalarTy::Option(inner) if matches!(inner.as_ref(), ScalarTy::Float))
+}
+
+#[must_use]
 pub fn valid_col_spec(prog: &Program, c: &ColSpec) -> bool {
     valid_scalar_ty(prog, &c.ty)
         && valid_tag_set(prog, &c.tags)
-        && (!c.bucketed || c.ty == ScalarTy::Text)
+        && (!c.bucketed || valid_bucketed_ty(&c.ty))
 }
 
 #[must_use]
@@ -225,6 +233,11 @@ pub fn valid_ty(prog: &Program, ty: &Ty) -> bool {
                     return false;
                 }
             }
+            Ty::S3Allow { target, allows } => {
+                if !valid_tag_set(prog, allows) || crate::net::s3::Scope::parse(target).is_err() {
+                    return false;
+                }
+            }
             Ty::WriteTable {
                 dest_cols,
                 dest_row_tags,
@@ -311,6 +324,7 @@ pub fn is_equatable_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::FakeSecret
@@ -365,6 +379,25 @@ pub fn ensure_option_scalar(s: &ScalarTy) -> ScalarTy {
         ScalarTy::Option(inner) => ScalarTy::Option(inner.clone()),
         other => ScalarTy::Option(Box::new(other.clone())),
     }
+}
+
+#[must_use]
+pub fn can_coerce_scalar_ty(src: &ScalarTy, dst: &ScalarTy) -> bool {
+    if src == dst {
+        return true;
+    }
+    match (src, dst) {
+        (ScalarTy::Option(s_in), ScalarTy::Option(d_in)) => can_coerce_scalar_ty(s_in, d_in),
+        (_, ScalarTy::Option(d_in)) => can_coerce_scalar_ty(src, d_in),
+        (ScalarTy::Int, ScalarTy::Decimal | ScalarTy::Float)
+        | (ScalarTy::Decimal, ScalarTy::Float) => true,
+        _ => false,
+    }
+}
+
+#[must_use]
+pub const fn is_numeric_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int | Ty::Decimal | Ty::Float)
 }
 
 // ---------------------------------------------------------------------------
@@ -614,15 +647,18 @@ fn run_no_free_jumps(mut stack: Vec<JumpWork<'_>>) -> bool {
                 | Plan::Derive { input, .. }
                 | Plan::Filter { input, .. }
                 | Plan::Distinct { input, .. }
+                | Plan::DedupeBy { input, .. }
                 | Plan::Sort { input, .. }
                 | Plan::Limit { input, .. }
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
+                | Plan::SummaryPost { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
                 | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
                     stack.push(JumpWork::Plan(input));
@@ -631,8 +667,13 @@ fn run_no_free_jumps(mut stack: Vec<JumpWork<'_>>) -> bool {
                     stack.push(JumpWork::Plan(right));
                     stack.push(JumpWork::Plan(left));
                 }
-                Plan::Pseudonymize { input, secret, .. } => {
-                    stack.push(JumpWork::Expr(Vec::new(), secret));
+                Plan::Shuffle { input, seed: expr }
+                | Plan::Pseudonymize {
+                    input,
+                    secret: expr,
+                    ..
+                } => {
+                    stack.push(JumpWork::Expr(Vec::new(), expr));
                     stack.push(JumpWork::Plan(input));
                 }
             },
@@ -848,7 +889,9 @@ pub fn check_prim_op(
             if a1.ty == a2.ty && is_equatable_ty(&a1.ty) {
                 Ok(LTy::new(
                     Ty::Bool,
-                    a1.effective_tags().union(&a2.effective_tags()).union(pc),
+                    prog.lty_full_tags(a1)
+                        .union(&prog.lty_full_tags(a2))
+                        .union(pc),
                 ))
             } else {
                 err("eq/ne requires matching equatable types")
@@ -858,7 +901,9 @@ pub fn check_prim_op(
             if a1.ty == a2.ty && is_ordered_scalar_ty(&a1.ty) {
                 Ok(LTy::new(
                     Ty::Bool,
-                    a1.effective_tags().union(&a2.effective_tags()).union(pc),
+                    prog.lty_full_tags(a1)
+                        .union(&prog.lty_full_tags(a2))
+                        .union(pc),
                 ))
             } else {
                 err("comparison requires matching ordered scalar types")
@@ -987,7 +1032,10 @@ pub fn check_prim_op(
             if valid_lty(prog, elem_lty) && elems.iter().all(|a| lty_subtype(a, elem_lty)) {
                 Ok(LTy::new(Ty::List(Box::new(elem_lty.clone())), pc.clone()))
             } else {
-                err("listLit element type/tag mismatch")
+                err(format!(
+                    "listLit element type/tag mismatch (valid={}, elem={elem_lty:?}, elems={elems:?})",
+                    valid_lty(prog, elem_lty)
+                ))
             }
         }
         (
@@ -1084,7 +1132,7 @@ pub fn check_prim_op(
         ) => {
             if *q_ty == k_lty.ty && is_equatable_ty(q_ty) && !v_lty.ty.is_option() {
                 let res_tags = map_ts
-                    .union(&k_lty.effective_tags())
+                    .union(&prog.lty_full_tags(k_lty))
                     .union(&v_lty.tags)
                     .union(q_ts)
                     .union(pc);
@@ -1146,7 +1194,7 @@ pub fn check_prim_op(
                 },
             ],
         ) => Ok(LTy::new(
-            Ty::Profile(tt.total_tags().union(t_ts).union(pc)),
+            Ty::Profile(tt.full_tags(&prog.datas).union(t_ts).union(pc)),
             pc.clone(),
         )),
         (
@@ -1165,8 +1213,8 @@ pub fn check_prim_op(
                     let s_tags = tt
                         .row_tags
                         .union(t_ts)
-                        .union(&cx.tags)
-                        .union(&cy.tags)
+                        .union(&prog.col_full_tags(cx))
+                        .union(&prog.col_full_tags(cy))
                         .union(pc);
                     Ok(LTy::new(Ty::Option(Box::new(Ty::Float)), s_tags))
                 } else {
@@ -1191,8 +1239,8 @@ pub fn check_prim_op(
                     let s_tags = tt
                         .row_tags
                         .union(t_ts)
-                        .union(&cx.tags)
-                        .union(&cy.tags)
+                        .union(&prog.col_full_tags(cx))
+                        .union(&prog.col_full_tags(cy))
                         .union(pc);
                     Ok(LTy::new(Ty::LinearModel, s_tags))
                 } else {
@@ -1217,8 +1265,8 @@ pub fn check_prim_op(
                     let s_tags = tt
                         .row_tags
                         .union(t_ts)
-                        .union(&cx.tags)
-                        .union(&cy.tags)
+                        .union(&prog.col_full_tags(cx))
+                        .union(&prog.col_full_tags(cy))
                         .union(pc);
                     Ok(LTy::new(Ty::StatTest, s_tags))
                 } else {
@@ -1237,9 +1285,9 @@ pub fn check_prim_op(
             ],
         ) => {
             if !cols.is_empty() && cols.iter().all(|cn| tt.find_col(cn).is_some()) {
-                let col_tags = TagSet::union_list(
+                let col_tags = TagSet::union_owned(
                     cols.iter()
-                        .filter_map(|cn| tt.find_col(cn).map(|c| &c.tags)),
+                        .filter_map(|cn| tt.find_col(cn).map(|c| prog.col_full_tags(c))),
                 );
                 let c_tags = tt
                     .row_tags
@@ -1308,13 +1356,1616 @@ pub fn check_prim_op(
         ) => Ok(LTy::new(
             Ty::Report(
                 r_ts.union(ro_ts)
-                    .union(&tt.total_tags())
+                    .union(&tt.full_tags(&prog.datas))
                     .union(to_ts)
                     .union(pc),
             ),
             pc.clone(),
         )),
+        (PrimOp::UpcastLTy(target), [a]) => {
+            if !has_cap_or_fn_ty(&a.ty)
+                && valid_lty(prog, target)
+                && crate::core::syntax::ty_tag_subtype(&a.ty, &target.ty)
+                && a.tags.union(pc).is_subset(&target.tags)
+            {
+                Ok(target.add_tags(pc))
+            } else {
+                err("upcastLTy type or tag widening invalid")
+            }
+        }
+        (
+            PrimOp::AssertCond(_),
+            [
+                LTy {
+                    ty: Ty::Bool,
+                    tags: b_ts,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Unit, b_ts.union(pc))),
+        (
+            PrimOp::PromiseUnique(cols),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            if !cols.is_empty()
+                && distinct_idents(cols)
+                && cols.iter().all(|cn| {
+                    tt.find_col(cn)
+                        .is_some_and(|c| is_equatable_ty(&c.ty.to_ty()))
+                })
+            {
+                Ok(LTy::new(Ty::Unit, t_ts.union(pc)))
+            } else {
+                err("promiseUnique requires non-empty distinct equatable columns")
+            }
+        }
+        (
+            PrimOp::ListNth,
+            [
+                LTy {
+                    ty: Ty::List(elem_lty),
+                    tags: l_ts,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: i_ts,
+                },
+            ],
+        ) => Ok(elem_lty.add_tags(&l_ts.union(i_ts).union(pc))),
+        (PrimOp::Ext(ext_op), _) => check_ext_prim_op(prog, pc, ext_op, args),
         _ => err("ill-typed primitive operation"),
+    }
+}
+
+fn parse_chart_ex_opt_tags(
+    has_title: bool,
+    has_trend: bool,
+    has_bins: bool,
+    rest: &[LTy],
+) -> Option<TagSet> {
+    match (has_title, has_trend, has_bins, rest) {
+        (
+            true,
+            true,
+            true,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Some(t1.union(t2).union(t3)),
+        (
+            true,
+            true,
+            false,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: t2,
+                },
+            ],
+        ) => Some(t1.union(t2)),
+        (
+            true,
+            false,
+            true,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Some(t1.union(t3)),
+        (
+            true,
+            false,
+            false,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Some(t1.clone()),
+        (
+            false,
+            true,
+            true,
+            [
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Some(t2.union(t3)),
+        (
+            false,
+            true,
+            false,
+            [
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: t2,
+                },
+            ],
+        ) => Some(t2.clone()),
+        (
+            false,
+            false,
+            true,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Some(t3.clone()),
+        (false, false, false, []) => Some(TagSet::empty()),
+        _ => None,
+    }
+}
+
+fn check_table_build_args(
+    prog: &Program,
+    cols: &[ColSpec],
+    row_tags: &TagSet,
+    args: &[LTy],
+) -> bool {
+    if cols.is_empty() {
+        return args.is_empty();
+    }
+    if !args.len().is_multiple_of(cols.len()) {
+        return false;
+    }
+    args.chunks_exact(cols.len()).all(|row| {
+        cols.iter().zip(row).all(|(c, a)| {
+            a.ty == c.ty.to_ty() && prog.lty_full_tags(a).is_subset(&c.tags.union(row_tags))
+        })
+    })
+}
+
+fn valid_report_kpi_elem(el: &LTy) -> bool {
+    match &el.ty {
+        Ty::Tuple(elems) => {
+            (elems.len() == 2 || elems.len() == 3) && elems.iter().all(|e| !has_cap_or_fn_ty(&e.ty))
+        }
+        _ => false,
+    }
+}
+
+fn check_ext_prim_op_arith_and_text(
+    prog: &Program,
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    match (op, args) {
+        (
+            ExtPrimOp::AddFloat | ExtPrimOp::SubFloat | ExtPrimOp::MulFloat | ExtPrimOp::DivFloat,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Float,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::NegFloat | ExtPrimOp::AbsFloat,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(pc))),
+        (
+            ExtPrimOp::AbsDecimal,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Decimal, t1.union(pc))),
+        (
+            ExtPrimOp::AbsInt,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(pc))),
+        (
+            ExtPrimOp::RoundFloat | ExtPrimOp::RoundFloatEven,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::RoundDecimal | ExtPrimOp::RoundDecimalEven,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Decimal, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::CeilFloat | ExtPrimOp::FloorFloat | ExtPrimOp::TruncFloat,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(pc))),
+        (
+            ExtPrimOp::CeilDecimal | ExtPrimOp::FloorDecimal | ExtPrimOp::TruncDecimal,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(pc))),
+        (
+            ExtPrimOp::IntToFloat,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t1,
+                },
+            ],
+        )
+        | (
+            ExtPrimOp::DecToFloat,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(pc))),
+        (
+            ExtPrimOp::ClampInt,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(t2).union(t3).union(pc))),
+        (
+            ExtPrimOp::ClampFloat,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Float,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Float,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(t3).union(pc))),
+        (
+            ExtPrimOp::ClampDecimal,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Decimal, t1.union(t2).union(t3).union(pc))),
+        (
+            ExtPrimOp::RoundToFloat | ExtPrimOp::RoundToFloatEven,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Float,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::OptSubInt,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Option(inner),
+                    tags: t2,
+                },
+            ],
+        ) if matches!(inner.as_ref(), Ty::Int) => Ok(LTy::new(
+            Ty::Option(Box::new(Ty::Int)),
+            t1.union(t2).union(pc),
+        )),
+        (
+            ExtPrimOp::OptSubDec,
+            [
+                LTy {
+                    ty: Ty::Decimal,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Option(inner),
+                    tags: t2,
+                },
+            ],
+        ) if matches!(inner.as_ref(), Ty::Decimal) => Ok(LTy::new(
+            Ty::Option(Box::new(Ty::Decimal)),
+            t1.union(t2).union(pc),
+        )),
+        (
+            ExtPrimOp::OptSubFloat,
+            [
+                LTy {
+                    ty: Ty::Float,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Option(inner),
+                    tags: t2,
+                },
+            ],
+        ) if matches!(inner.as_ref(), Ty::Float) => Ok(LTy::new(
+            Ty::Option(Box::new(Ty::Float)),
+            t1.union(t2).union(pc),
+        )),
+        (ExtPrimOp::ValToText, [a]) => {
+            let is_secret = matches!(a.ty, Ty::Secret(_));
+            if is_secret || !has_cap_or_fn_ty(&a.ty) {
+                let base = prog.lty_full_tags(a);
+                let extra = if is_secret {
+                    base.union(&TagSet::singleton("secret".to_string()))
+                } else {
+                    base
+                };
+                Ok(LTy::new(Ty::Text, extra.union(pc)))
+            } else {
+                err("valToText cannot inspect capability or closure")
+            }
+        }
+        (
+            ExtPrimOp::LowerText | ExtPrimOp::UpperText,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Text, t1.union(pc))),
+        (
+            ExtPrimOp::TextLen,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(pc))),
+        (
+            ExtPrimOp::SliceText,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Text, t1.union(t2).union(t3).union(pc))),
+        (
+            ExtPrimOp::StartsWithText | ExtPrimOp::EndsWithText | ExtPrimOp::RegexMatch,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Bool, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::RegexExtract,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Option(Box::new(Ty::Text)),
+            t1.union(t2).union(t3).union(pc),
+        )),
+        (
+            ExtPrimOp::RegexReplace,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t3,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Text, t1.union(t2).union(t3).union(pc))),
+        (
+            ExtPrimOp::JsonGet,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Option(Box::new(Ty::Text)),
+            t1.union(t2).union(pc),
+        )),
+        (
+            ExtPrimOp::TryParseDate,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Option(Box::new(Ty::Date)), t1.union(pc))),
+        (
+            ExtPrimOp::TryParseInt,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Option(Box::new(Ty::Int)), t1.union(pc))),
+        (
+            ExtPrimOp::TryParseDecimal,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Option(Box::new(Ty::Decimal)), t1.union(pc))),
+        (
+            ExtPrimOp::TryParseFloat,
+            [
+                LTy {
+                    ty: Ty::Text,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Option(Box::new(Ty::Float)), t1.union(pc))),
+        _ => err("ill-typed ExtPrimOp"),
+    }
+}
+
+fn check_ext_prim_op_time_and_coll(
+    prog: &Program,
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    match (op, args) {
+        (
+            ExtPrimOp::DateTruncUnit(_),
+            [
+                LTy {
+                    ty: Ty::Date,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Date, t1.union(pc))),
+        (
+            ExtPrimOp::DateTruncUnit(_),
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Timestamp, t1.union(pc))),
+        (
+            ExtPrimOp::DateTruncDuration,
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Duration,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Timestamp, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::MonthsBetween | ExtPrimOp::DaysBetween,
+            [
+                LTy {
+                    ty: Ty::Date,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Date,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::InTz,
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Text, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::DateInTz,
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Date, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::AddDays,
+            [
+                LTy {
+                    ty: Ty::Date,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Date, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::DateYear,
+            [
+                LTy {
+                    ty: Ty::Date,
+                    tags: t1,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, t1.union(pc))),
+        (
+            ExtPrimOp::AtMidnightInTz,
+            [
+                LTy {
+                    ty: Ty::Date,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Timestamp, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::MakeDuration,
+            [
+                LTy {
+                    ty: Ty::Int,
+                    tags: t1,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: t2,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Duration, t1.union(t2).union(pc))),
+        (
+            ExtPrimOp::InList,
+            [
+                a,
+                list_lty @ LTy {
+                    ty: Ty::List(el), ..
+                },
+            ],
+        ) => {
+            let ty_ok = match &a.ty {
+                Ty::Option(inner) => inner.as_ref() == &el.ty,
+                _ => a.ty == el.ty,
+            };
+            if ty_ok && is_equatable_ty(&a.ty) {
+                Ok(LTy::new(
+                    Ty::Bool,
+                    prog.lty_full_tags(a)
+                        .union(&prog.lty_full_tags(list_lty))
+                        .union(pc),
+                ))
+            } else {
+                err("inList element type mismatch")
+            }
+        }
+        (ExtPrimOp::IsVariant(_), [a]) => {
+            if is_equatable_ty(&a.ty) {
+                Ok(LTy::new(Ty::Bool, a.tags.union(pc)))
+            } else {
+                err("isVariant operand must be first-order data value")
+            }
+        }
+        (
+            ExtPrimOp::ListFirst,
+            [
+                LTy {
+                    ty: Ty::List(el),
+                    tags: l_ts,
+                },
+            ],
+        ) => {
+            if !el.ty.is_option() {
+                Ok(LTy::new(
+                    Ty::Option(Box::new(el.ty.clone())),
+                    el.tags.union(l_ts).union(pc),
+                ))
+            } else {
+                err("listFirst on nested Option not permitted")
+            }
+        }
+        (
+            ExtPrimOp::ListFirstBang,
+            [
+                LTy {
+                    ty: Ty::List(el),
+                    tags: l_ts,
+                },
+            ],
+        ) => Ok(el.add_tags(&l_ts.union(pc))),
+        (
+            ExtPrimOp::TableEmpty,
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Bool, tt.row_tags.union(t_ts).union(pc))),
+        (
+            ExtPrimOp::TableFirstBang(row_type),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            let Some(d_decl) = prog.find_data(row_type) else {
+                return err(format!("unknown table row type '{row_type}'"));
+            };
+            let [c_decl] = d_decl.ctors.as_slice() else {
+                return err("tableFirstBang rowType must have single constructor");
+            };
+            if c_decl.name == "__TableRow"
+                && c_decl.fields.len() == tt.cols.len()
+                && c_decl
+                    .fields
+                    .iter()
+                    .zip(&tt.cols)
+                    .all(|(f, c)| f.ty == c.ty.to_ty() && c.tags.is_subset(&f.tags))
+            {
+                Ok(LTy::new(
+                    Ty::Data(row_type.clone()),
+                    tt.row_tags.union(&tt.order_tags).union(t_ts).union(pc),
+                ))
+            } else {
+                err("tableFirstBang rowType schema mismatch")
+            }
+        }
+        (
+            ExtPrimOp::TableRowsToList(row_type),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            let Some(d_decl) = prog.find_data(row_type) else {
+                return err(format!("unknown table row type '{row_type}'"));
+            };
+            let [c_decl] = d_decl.ctors.as_slice() else {
+                return err("tableRowsToList rowType must have single constructor");
+            };
+            if c_decl.name == "__TableRow"
+                && c_decl.fields.len() == tt.cols.len()
+                && c_decl
+                    .fields
+                    .iter()
+                    .zip(&tt.cols)
+                    .all(|(f, c)| f.ty == c.ty.to_ty() && c.tags.is_subset(&f.tags))
+            {
+                let r_ts = tt.row_tags.union(&tt.order_tags).union(t_ts).union(pc);
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::new(Ty::Data(row_type.clone()), r_ts.clone()))),
+                    r_ts,
+                ))
+            } else {
+                err("tableRowsToList rowType schema mismatch")
+            }
+        }
+        _ => err("ill-typed ExtPrimOp"),
+    }
+}
+
+fn check_ext_prim_op_stats_and_misc(
+    prog: &Program,
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    match (op, args) {
+        (
+            ExtPrimOp::TableColSum(col),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            let Some(c) = tt.find_col(col) else {
+                return err(format!("unknown column '{col}' in tableColSum"));
+            };
+            match numeric_core_of_scalar(&c.ty) {
+                Some(n_ty) => Ok(LTy::new(
+                    n_ty.to_ty(),
+                    tt.row_tags
+                        .union(&prog.col_full_tags(c))
+                        .union(t_ts)
+                        .union(pc),
+                )),
+                None => err("tableColSum requires numeric column"),
+            }
+        }
+        (
+            ExtPrimOp::TableColMean(col),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            let Some(c) = tt.find_col(col) else {
+                return err(format!("unknown column '{col}' in tableColMean"));
+            };
+            let tags = tt
+                .row_tags
+                .union(&prog.col_full_tags(c))
+                .union(t_ts)
+                .union(pc);
+            match numeric_core_of_scalar(&c.ty) {
+                Some(ScalarTy::Decimal) => Ok(LTy::new(Ty::Option(Box::new(Ty::Decimal)), tags)),
+                Some(_) => Ok(LTy::new(Ty::Option(Box::new(Ty::Float)), tags)),
+                None => err("tableColMean requires numeric column"),
+            }
+        }
+        (
+            ExtPrimOp::TableColStddev(col),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            let Some(c) = tt.find_col(col) else {
+                return err(format!("unknown column '{col}' in tableColStddev"));
+            };
+            if numeric_core_of_scalar(&c.ty).is_some() {
+                Ok(LTy::new(
+                    Ty::Option(Box::new(Ty::Float)),
+                    tt.row_tags
+                        .union(&prog.col_full_tags(c))
+                        .union(t_ts)
+                        .union(pc),
+                ))
+            } else {
+                err("tableColStddev requires numeric column")
+            }
+        }
+        (ExtPrimOp::TableBuildDynamic(schema), _) => {
+            if valid_table_ty(prog, schema)
+                && !schema.summarized
+                && schema.grouped_by.is_none()
+                && schema.distinct_by.is_none()
+                && schema
+                    .cols
+                    .iter()
+                    .all(|c| !c.bucketed && c.agg_kind == AggKind::Raw)
+                && check_table_build_args(prog, &schema.cols, &schema.row_tags, args)
+            {
+                let out_tt = TableTy {
+                    row_tags: schema.row_tags.union(pc),
+                    order_tags: schema.order_tags.union(pc),
+                    ..schema.clone()
+                };
+                Ok(LTy::new(Ty::Table(out_tt), pc.clone()))
+            } else {
+                err("invalid schema or cells in tableBuildDynamic")
+            }
+        }
+        (
+            ExtPrimOp::TableCoerce(target),
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            if valid_table_ty(prog, target)
+                && target.cols.iter().all(|dc| {
+                    tt.find_col(&dc.name).is_some_and(|sc| {
+                        can_coerce_scalar_ty(&sc.ty, &dc.ty) && sc.tags.is_subset(&dc.tags)
+                    })
+                })
+                && tt.row_tags.is_subset(&target.row_tags)
+                && tt.order_tags.is_subset(&target.order_tags)
+                && !target.summarized
+                && target.grouped_by.is_none()
+                && target.distinct_by.is_none()
+                && target
+                    .cols
+                    .iter()
+                    .all(|c| !c.bucketed && c.agg_kind == AggKind::Raw)
+            {
+                Ok(LTy::new(Ty::Table(target.clone()), t_ts.union(pc)))
+            } else {
+                err("invalid tableCoerce target schema")
+            }
+        }
+        (
+            ExtPrimOp::RecordField { field_idx, .. },
+            [
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: ts,
+                },
+            ],
+        ) => {
+            if *field_idx < crate::core::bigint::BigInt::from(3u64) {
+                Ok(LTy::new(Ty::Float, ts.union(pc)))
+            } else {
+                err("LinearModel field index out of bounds")
+            }
+        }
+        (
+            ExtPrimOp::RecordField { field_idx, .. },
+            [
+                LTy {
+                    ty: Ty::StatTest,
+                    tags: ts,
+                },
+            ],
+        ) => {
+            if *field_idx < crate::core::bigint::BigInt::from(2u64) {
+                Ok(LTy::new(Ty::Float, ts.union(pc)))
+            } else {
+                err("StatTest field index out of bounds")
+            }
+        }
+        (
+            ExtPrimOp::RecordField {
+                type_name,
+                field_idx,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: ts,
+                },
+            ],
+        ) => {
+            if type_name != d_name {
+                return err("recordField typeName mismatch");
+            }
+            let Some(d_decl) = prog.find_data(d_name) else {
+                return err(format!("unknown data type '{d_name}' in recordField"));
+            };
+            let [c_decl] = d_decl.ctors.as_slice() else {
+                return err("recordField requires single-constructor Data type");
+            };
+            let Some(idx_u) = field_idx.to_u64() else {
+                return err("recordField index out of bounds");
+            };
+            match usize::try_from(idx_u)
+                .ok()
+                .and_then(|idx| c_decl.fields.get(idx))
+            {
+                Some(f_lty) => Ok(f_lty.add_tags(&ts.union(pc))),
+                None => err("recordField index out of bounds"),
+            }
+        }
+        (
+            ExtPrimOp::StatsWelchTTest(col),
+            [
+                LTy {
+                    ty: Ty::Table(tt_a),
+                    tags: ts_a,
+                },
+                LTy {
+                    ty: Ty::Table(tt_b),
+                    tags: ts_b,
+                },
+            ],
+        ) => match (tt_a.find_col(col), tt_b.find_col(col)) {
+            (Some(ca), Some(cb)) => {
+                if numeric_core_of_scalar(&ca.ty).is_some()
+                    && numeric_core_of_scalar(&cb.ty).is_some()
+                {
+                    let s_tags = tt_a
+                        .row_tags
+                        .union(&prog.col_full_tags(ca))
+                        .union(ts_a)
+                        .union(&tt_b.row_tags)
+                        .union(&prog.col_full_tags(cb))
+                        .union(ts_b)
+                        .union(pc);
+                    Ok(LTy::new(Ty::StatTest, s_tags))
+                } else {
+                    err("statsWelchTTest requires numeric column")
+                }
+            }
+            _ => err("statsWelchTTest missing column"),
+        },
+        (
+            ExtPrimOp::StatsCorrSpearman { col_x, col_y },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => match (tt.find_col(col_x), tt.find_col(col_y)) {
+            (Some(cx), Some(cy)) => {
+                if numeric_core_of_scalar(&cx.ty).is_some()
+                    && numeric_core_of_scalar(&cy.ty).is_some()
+                {
+                    let s_tags = tt
+                        .row_tags
+                        .union(t_ts)
+                        .union(&prog.col_full_tags(cx))
+                        .union(&prog.col_full_tags(cy))
+                        .union(pc);
+                    Ok(LTy::new(Ty::Float, s_tags))
+                } else {
+                    err("statsCorrSpearman requires numeric columns")
+                }
+            }
+            _ => err("statsCorrSpearman missing column"),
+        },
+        (
+            ExtPrimOp::LinearModelPredict,
+            [
+                LTy {
+                    ty: Ty::LinearModel,
+                    tags: m_ts,
+                },
+                LTy {
+                    ty: x_ty,
+                    tags: x_ts,
+                },
+            ],
+        ) => {
+            if is_numeric_ty(x_ty) {
+                Ok(LTy::new(Ty::Float, m_ts.union(x_ts).union(pc)))
+            } else {
+                err("linearModelPredict requires numeric x")
+            }
+        }
+        (
+            ExtPrimOp::StatsChiSquareIndependence { col_x, col_y },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => match (tt.find_col(col_x), tt.find_col(col_y)) {
+            (Some(cx), Some(cy)) => {
+                if is_equatable_ty(&cx.ty.to_ty()) && is_equatable_ty(&cy.ty.to_ty()) {
+                    let s_tags = tt
+                        .row_tags
+                        .union(t_ts)
+                        .union(&prog.col_full_tags(cx))
+                        .union(&prog.col_full_tags(cy))
+                        .union(pc);
+                    Ok(LTy::new(Ty::StatTest, s_tags))
+                } else {
+                    err("statsChiSquareIndependence requires equatable columns")
+                }
+            }
+            _ => err("statsChiSquareIndependence missing column"),
+        },
+        (
+            ExtPrimOp::StatsChiSquareGof { observed, expected },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => match (tt.find_col(observed), tt.find_col(expected)) {
+            (Some(co), Some(ce)) => {
+                if numeric_core_of_scalar(&co.ty).is_some()
+                    && numeric_core_of_scalar(&ce.ty).is_some()
+                {
+                    let s_tags = tt
+                        .row_tags
+                        .union(t_ts)
+                        .union(&prog.col_full_tags(co))
+                        .union(&prog.col_full_tags(ce))
+                        .union(pc);
+                    Ok(LTy::new(Ty::StatTest, s_tags))
+                } else {
+                    err("statsChiSquareGof requires numeric columns")
+                }
+            }
+            _ => err("statsChiSquareGof missing column"),
+        },
+        (
+            ExtPrimOp::StatsOutliers {
+                col,
+                flag_col,
+                flag_tags,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+                LTy {
+                    ty: th_ty,
+                    tags: th_ts,
+                },
+            ],
+        ) => {
+            let Some(c) = tt.find_col(col) else {
+                return err(format!("missing column '{col}' in statsOutliers"));
+            };
+            if numeric_core_of_scalar(&c.ty).is_some()
+                && is_numeric_ty(th_ty)
+                && valid_tag_set(prog, flag_tags)
+                && tt.find_col(flag_col).is_none()
+            {
+                let eff_tags = prog
+                    .col_full_tags(c)
+                    .union(&flag_tags.union(th_ts))
+                    .union(&tt.row_tags);
+                let mut out_cols: Vec<ColSpec> = tt
+                    .cols
+                    .iter()
+                    .map(|col| ColSpec {
+                        agg_kind: AggKind::Raw,
+                        ..col.clone()
+                    })
+                    .collect();
+                out_cols.push(ColSpec {
+                    name: flag_col.clone(),
+                    ty: ScalarTy::Bool,
+                    tags: eff_tags,
+                    bucketed: false,
+                    agg_kind: AggKind::Raw,
+                });
+                Ok(LTy::new(
+                    Ty::Table(TableTy {
+                        cols: out_cols,
+                        row_tags: tt.row_tags.clone(),
+                        order_tags: tt.order_tags.clone(),
+                        grouped_by: None,
+                        summarized: false,
+                        distinct_by: None,
+                    }),
+                    t_ts.union(pc),
+                ))
+            } else {
+                err("invalid statsOutliers column, threshold, or flag column")
+            }
+        }
+        (
+            ExtPrimOp::TableProfileEx { row_tags, col_tags },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+            ],
+        ) => {
+            if valid_tag_set(prog, row_tags)
+                && col_tags.iter().all(|(_, ts)| valid_tag_set(prog, ts))
+            {
+                let extra_col_tags = TagSet::union_list(col_tags.iter().map(|(_, ts)| ts));
+                let all_ex = tt
+                    .full_tags(&prog.datas)
+                    .union(t_ts)
+                    .union(row_tags)
+                    .union(&extra_col_tags);
+                Ok(LTy::new(Ty::Profile(all_ex.union(pc)), pc.clone()))
+            } else {
+                err("invalid tags in tableProfileEx")
+            }
+        }
+        (
+            ExtPrimOp::ChartMakeEx {
+                x_col,
+                y_col,
+                color_col,
+                value_col,
+                has_title_expr,
+                has_trendline_expr,
+                has_bins_expr,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+                rest @ ..,
+            ],
+        ) => {
+            let req_cols: Vec<&Ident> = [x_col, y_col, color_col, value_col]
+                .into_iter()
+                .filter_map(|o| o.as_ref())
+                .collect();
+            if req_cols.iter().all(|cn| tt.find_col(cn).is_some()) {
+                match parse_chart_ex_opt_tags(
+                    *has_title_expr,
+                    *has_trendline_expr,
+                    *has_bins_expr,
+                    rest,
+                ) {
+                    Some(opt_tags) => {
+                        let col_tags = TagSet::union_owned(
+                            req_cols
+                                .iter()
+                                .filter_map(|cn| tt.find_col(cn).map(|c| prog.col_full_tags(c))),
+                        );
+                        let c_tags = tt
+                            .row_tags
+                            .union(&tt.order_tags)
+                            .union(t_ts)
+                            .union(&col_tags)
+                            .union(&opt_tags)
+                            .union(pc);
+                        Ok(LTy::new(Ty::Chart(c_tags), pc.clone()))
+                    }
+                    None => err("chartMakeEx argument mismatch"),
+                }
+            } else {
+                err("chartMakeEx missing column")
+            }
+        }
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::Table(tt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::Table(tt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => {
+            if tt1.cols.len() == tt2.cols.len()
+                && tt1
+                    .cols
+                    .iter()
+                    .zip(&tt2.cols)
+                    .all(|(c1, c2)| c1.name == c2.name && c1.ty == c2.ty)
+            {
+                let eq_tags = tt1
+                    .full_tags(&prog.datas)
+                    .union(&tt2.full_tags(&prog.datas))
+                    .union(t_ts1)
+                    .union(t_ts2)
+                    .union(pc);
+                Ok(LTy::new(Ty::Bool, eq_tags))
+            } else {
+                err("tableEq schema mismatch")
+            }
+        }
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::DynamicTable(dt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::Table(tt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            dt1.union(&tt2.full_tags(&prog.datas))
+                .union(t_ts1)
+                .union(t_ts2)
+                .union(pc),
+        )),
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::Table(tt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::DynamicTable(dt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            tt1.full_tags(&prog.datas)
+                .union(dt2)
+                .union(t_ts1)
+                .union(t_ts2)
+                .union(pc),
+        )),
+        (
+            ExtPrimOp::TableEq,
+            [
+                LTy {
+                    ty: Ty::DynamicTable(dt1),
+                    tags: t_ts1,
+                },
+                LTy {
+                    ty: Ty::DynamicTable(dt2),
+                    tags: t_ts2,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Bool,
+            dt1.union(dt2).union(t_ts1).union(t_ts2).union(pc),
+        )),
+        (
+            ExtPrimOp::FormatCsv,
+            [
+                LTy {
+                    ty: Ty::Table(tt),
+                    tags: t_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: s_ts,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Text,
+            tt.full_tags(&prog.datas).union(t_ts).union(s_ts).union(pc),
+        )),
+        (ExtPrimOp::JsonEncode(_), [a]) => {
+            if !has_cap_or_fn_ty(&a.ty) {
+                Ok(LTy::new(Ty::Text, prog.lty_full_tags(a).union(pc)))
+            } else {
+                err("jsonEncode cannot serialize capability or closure")
+            }
+        }
+        (
+            ExtPrimOp::ListJoin,
+            [
+                LTy {
+                    ty: Ty::List(el),
+                    tags: l_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: s_ts,
+                },
+            ],
+        ) if el.ty == Ty::Text => Ok(LTy::new(
+            Ty::Text,
+            el.tags.union(l_ts).union(s_ts).union(pc),
+        )),
+        (
+            ExtPrimOp::PromiseAll,
+            [
+                LTy {
+                    ty: Ty::Table(_),
+                    tags: t_ts,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Bool, t_ts.union(pc))),
+        (
+            ExtPrimOp::ReportAddHeading(_)
+            | ExtPrimOp::ReportAddMarkdown
+            | ExtPrimOp::ReportAddCallout(_),
+            [
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: s_ts,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Report(r_ts.union(ro_ts).union(s_ts).union(pc)),
+            pc.clone(),
+        )),
+        (
+            ExtPrimOp::ReportAddProfile,
+            [
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::Profile(p_ts),
+                    tags: po_ts,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::Report(r_ts.union(ro_ts).union(p_ts).union(po_ts).union(pc)),
+            pc.clone(),
+        )),
+        (
+            ExtPrimOp::ReportAddKpiRow,
+            [
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::List(el),
+                    tags: lo_ts,
+                },
+            ],
+        ) => {
+            if valid_report_kpi_elem(el) {
+                Ok(LTy::new(
+                    Ty::Report(
+                        r_ts.union(ro_ts)
+                            .union(&prog.lty_full_tags(el))
+                            .union(lo_ts)
+                            .union(pc),
+                    ),
+                    pc.clone(),
+                ))
+            } else {
+                err("reportAddKpiRow requires List((Text, Text[, Text]))")
+            }
+        }
+        (
+            ExtPrimOp::ReportAddTabs,
+            [
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::List(el),
+                    tags: lo_ts,
+                },
+            ],
+        ) => match &el.ty {
+            Ty::Tuple(elems)
+                if elems.len() == 2
+                    && elems[0].ty == Ty::Text
+                    && matches!(elems[1].ty, Ty::Report(_)) =>
+            {
+                Ok(LTy::new(
+                    Ty::Report(
+                        r_ts.union(ro_ts)
+                            .union(&prog.lty_full_tags(el))
+                            .union(lo_ts)
+                            .union(pc),
+                    ),
+                    pc.clone(),
+                ))
+            }
+            _ => err("reportAddTabs requires List((Text, Report))"),
+        },
+        _ => err("ill-typed ExtPrimOp"),
+    }
+}
+
+fn check_ext_prim_op(
+    prog: &Program,
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    match op {
+        ExtPrimOp::AddFloat
+        | ExtPrimOp::SubFloat
+        | ExtPrimOp::MulFloat
+        | ExtPrimOp::DivFloat
+        | ExtPrimOp::NegFloat
+        | ExtPrimOp::AbsFloat
+        | ExtPrimOp::AbsDecimal
+        | ExtPrimOp::AbsInt
+        | ExtPrimOp::RoundFloat
+        | ExtPrimOp::RoundFloatEven
+        | ExtPrimOp::RoundDecimal
+        | ExtPrimOp::RoundDecimalEven
+        | ExtPrimOp::CeilFloat
+        | ExtPrimOp::FloorFloat
+        | ExtPrimOp::TruncFloat
+        | ExtPrimOp::CeilDecimal
+        | ExtPrimOp::FloorDecimal
+        | ExtPrimOp::TruncDecimal
+        | ExtPrimOp::IntToFloat
+        | ExtPrimOp::DecToFloat
+        | ExtPrimOp::ClampInt
+        | ExtPrimOp::ClampFloat
+        | ExtPrimOp::ClampDecimal
+        | ExtPrimOp::RoundToFloat
+        | ExtPrimOp::RoundToFloatEven
+        | ExtPrimOp::OptSubInt
+        | ExtPrimOp::OptSubDec
+        | ExtPrimOp::OptSubFloat
+        | ExtPrimOp::ValToText
+        | ExtPrimOp::LowerText
+        | ExtPrimOp::UpperText
+        | ExtPrimOp::TextLen
+        | ExtPrimOp::SliceText
+        | ExtPrimOp::StartsWithText
+        | ExtPrimOp::EndsWithText
+        | ExtPrimOp::RegexMatch
+        | ExtPrimOp::RegexExtract
+        | ExtPrimOp::RegexReplace
+        | ExtPrimOp::JsonGet
+        | ExtPrimOp::TryParseDate
+        | ExtPrimOp::TryParseInt
+        | ExtPrimOp::TryParseDecimal
+        | ExtPrimOp::TryParseFloat => check_ext_prim_op_arith_and_text(prog, pc, op, args),
+        ExtPrimOp::DateTruncUnit(_)
+        | ExtPrimOp::DateTruncDuration
+        | ExtPrimOp::MonthsBetween
+        | ExtPrimOp::InTz
+        | ExtPrimOp::DateInTz
+        | ExtPrimOp::AddDays
+        | ExtPrimOp::DaysBetween
+        | ExtPrimOp::DateYear
+        | ExtPrimOp::AtMidnightInTz
+        | ExtPrimOp::MakeDuration
+        | ExtPrimOp::InList
+        | ExtPrimOp::IsVariant(_)
+        | ExtPrimOp::ListFirst
+        | ExtPrimOp::ListFirstBang
+        | ExtPrimOp::TableEmpty
+        | ExtPrimOp::TableFirstBang(_)
+        | ExtPrimOp::TableRowsToList(_) => check_ext_prim_op_time_and_coll(prog, pc, op, args),
+        ExtPrimOp::TableColSum(_)
+        | ExtPrimOp::TableColMean(_)
+        | ExtPrimOp::TableColStddev(_)
+        | ExtPrimOp::TableBuildDynamic(_)
+        | ExtPrimOp::TableCoerce(_)
+        | ExtPrimOp::RecordField { .. }
+        | ExtPrimOp::StatsWelchTTest(_)
+        | ExtPrimOp::StatsCorrSpearman { .. }
+        | ExtPrimOp::LinearModelPredict
+        | ExtPrimOp::StatsChiSquareIndependence { .. }
+        | ExtPrimOp::StatsChiSquareGof { .. }
+        | ExtPrimOp::StatsOutliers { .. }
+        | ExtPrimOp::TableProfileEx { .. }
+        | ExtPrimOp::ChartMakeEx { .. }
+        | ExtPrimOp::TableEq
+        | ExtPrimOp::FormatCsv
+        | ExtPrimOp::JsonEncode(_)
+        | ExtPrimOp::ListJoin
+        | ExtPrimOp::PromiseAll
+        | ExtPrimOp::ReportAddHeading(_)
+        | ExtPrimOp::ReportAddMarkdown
+        | ExtPrimOp::ReportAddKpiRow
+        | ExtPrimOp::ReportAddCallout(_)
+        | ExtPrimOp::ReportAddProfile
+        | ExtPrimOp::ReportAddTabs => check_ext_prim_op_stats_and_misc(prog, pc, op, args),
     }
 }
 
@@ -1340,7 +2991,7 @@ enum RowCheckTask<'a> {
     FinishCallPure(&'a Ident, usize),
 }
 
-fn check_row_expr_arc(
+pub(crate) fn check_row_expr_arc(
     prog: &Program,
     env: &ArcTyEnv,
     cols: &[ColSpec],
@@ -1372,7 +3023,7 @@ fn check_row_expr_arc(
                     Some(lty) => match lty.ty.to_scalar_ty() {
                         Some(s_ty) => {
                             if valid_scalar_ty(prog, &s_ty) {
-                                vals.push((s_ty, lty.effective_tags()));
+                                vals.push((s_ty, prog.lty_full_tags(lty)));
                             } else {
                                 return err(format!(
                                     "outer variable '{name}' in RowExpr has invalid scalar type"
@@ -1391,7 +3042,7 @@ fn check_row_expr_arc(
                     Some(c_decl) => match c_decl.lty.ty.to_scalar_ty() {
                         Some(s_ty) => {
                             if valid_scalar_ty(prog, &s_ty) {
-                                vals.push((s_ty, c_decl.lty.effective_tags()));
+                                vals.push((s_ty, prog.lty_full_tags(&c_decl.lty)));
                             } else {
                                 return err(format!("constant '{name}' has invalid scalar type"));
                             }
@@ -1441,7 +3092,7 @@ fn check_row_expr_arc(
                 match res_lty.ty.to_scalar_ty() {
                     Some(s_ty) => {
                         if valid_scalar_ty(prog, &s_ty) {
-                            vals.push((s_ty, res_lty.effective_tags()));
+                            vals.push((s_ty, prog.lty_full_tags(&res_lty)));
                         } else {
                             return err(
                                 "PrimOp in RowExpr produced nested Option or invalid scalar type",
@@ -1509,7 +3160,7 @@ fn check_row_expr_arc(
                                         TagSet::union_list(arg_pairs.iter().map(|(_, ts)| ts));
                                     vals.push((
                                         ret_sty,
-                                        f_decl.ret.effective_tags().union(&arg_union),
+                                        prog.lty_full_tags(&f_decl.ret).union(&arg_union),
                                     ));
                                 } else {
                                     return err(format!(
@@ -1670,7 +3321,43 @@ fn policy_allows_write(p: &Policy, db: &str, tbl: &str, allows: &TagSet) -> bool
             .any(|r| r.db == db && r.table == tbl && allows.is_subset(&r.tags))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum S3Operation {
+    List,
+    ReadParquet,
+}
+
+pub(crate) fn s3_policy_allows(
+    policy: Option<&Policy>,
+    target: &str,
+    allows: &TagSet,
+    op: S3Operation,
+) -> bool {
+    policy.is_some_and(|p| {
+        let rules = match op {
+            S3Operation::List => &p.allow_s3_list,
+            S3Operation::ReadParquet => &p.allow_s3_read,
+        };
+        s3_rules_allow(rules, target, allows)
+    })
+}
+
+fn s3_rules_allow(rules: &[(String, TagSet)], target: &str, allows: &TagSet) -> bool {
+    rules
+        .iter()
+        .any(|(root, tags)| target.starts_with(root) && allows.is_subset(tags))
+}
+
 pub fn check_cap_against_policy(pol: Option<&Policy>, ty: &Ty) -> Result<(), CheckError> {
+    if let Ty::S3Allow { target, allows } = ty {
+        if pol.is_some_and(|p| {
+            s3_rules_allow(&p.allow_s3_list, target, allows)
+                || s3_rules_allow(&p.allow_s3_read, target, allows)
+        }) {
+            return Ok(());
+        }
+        return err("S3Allow capability exceeds dana.policy");
+    }
     let Some(p) = pol else {
         return Ok(());
     };
@@ -1759,25 +3446,54 @@ pub fn check_cap_against_policy(pol: Option<&Policy>, ty: &Ty) -> Result<(), Che
     }
 }
 
-fn check_write_table_cols(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostCheckMode {
+    Enforce,
+    LoweringShape,
+}
+
+fn check_cap_against_policy_in_mode(
+    mode: HostCheckMode,
+    policy: Option<&Policy>,
+    cap_ty: &Ty,
+) -> Result<(), CheckError> {
+    if mode == HostCheckMode::LoweringShape {
+        Ok(())
+    } else {
+        check_cap_against_policy(policy, cap_ty)
+    }
+}
+
+const fn check_in_spec_in_mode(mode: HostCheckMode, in_spec: bool) -> bool {
+    in_spec || matches!(mode, HostCheckMode::LoweringShape)
+}
+
+fn tags_allowed_in_mode(mode: HostCheckMode, tags: &TagSet, allows: &TagSet) -> bool {
+    mode == HostCheckMode::LoweringShape || tags.is_subset(allows)
+}
+
+fn check_write_table_cols_in_mode(
+    mode: HostCheckMode,
     src_cols: &[ColSpec],
     dest_cols: &[ColSpec],
     eff_row_tags: &TagSet,
     dest_row_tags: &TagSet,
 ) -> bool {
-    if !dest_cols
-        .iter()
-        .all(|dc| eff_row_tags.is_subset(&dest_row_tags.union(&dc.tags)))
+    if mode == HostCheckMode::Enforce
+        && !dest_cols
+            .iter()
+            .all(|dc| eff_row_tags.is_subset(&dest_row_tags.union(&dc.tags)))
     {
         return false;
     }
     if src_cols.len() != dest_cols.len() {
         return false;
     }
-    src_cols
-        .iter()
-        .zip(dest_cols)
-        .all(|(sc, dc)| sc.name == dc.name && sc.ty == dc.ty && sc.tags.is_subset(&dc.tags))
+    src_cols.iter().zip(dest_cols).all(|(sc, dc)| {
+        sc.name == dc.name
+            && sc.ty == dc.ty
+            && (mode == HostCheckMode::LoweringShape || sc.tags.is_subset(&dc.tags))
+    })
 }
 
 pub fn check_host_op(
@@ -1786,6 +3502,27 @@ pub fn check_host_op(
     in_spec: bool,
     op: &HostOp,
     args: &[LTy],
+) -> Result<LTy, CheckError> {
+    check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::Enforce)
+}
+
+pub(crate) fn infer_host_op_lty_for_lowering(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &HostOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::LoweringShape)
+}
+
+fn check_host_op_with_mode(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &HostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
 ) -> Result<LTy, CheckError> {
     match (op, args) {
         (
@@ -1822,9 +3559,13 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
             let eff = pc.union(cap_ts).union(m_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 flow_err("Console sink unauthorized for value or pc sensitivity tags")
@@ -1843,9 +3584,16 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Console(allows.clone()))?;
-            let eff = pc.union(cap_ts).union(t_ts).union(&tt.total_tags());
-            if eff.is_subset(allows) {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
+            let eff = pc
+                .union(cap_ts)
+                .union(t_ts)
+                .union(&tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(Ty::Unit, pc.clone()))
             } else {
                 table_sink_err(
@@ -1912,21 +3660,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(c_ts);
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(c_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 flow_err(format!(
@@ -1951,21 +3701,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc.union(cap_ts).union(p_ts).union(r_ts).union(ro_ts);
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 flow_err(format!(
@@ -1993,13 +3745,14 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), cap_ty)?;
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
             let eff_row = pc
                 .union(cap_ts)
                 .union(src_ts)
                 .union(&src_tt.row_tags.union(&src_tt.order_tags));
-            let eff_all = eff_row.union(&src_tt.all_col_tags());
-            if !eff_all.is_subset(allows) {
+            let col_full = TagSet::union_owned(src_tt.cols.iter().map(|c| prog.col_full_tags(c)));
+            let eff_all = eff_row.union(&col_full);
+            if !tags_allowed_in_mode(mode, &eff_all, allows) {
                 table_sink_err(
                     &src_tt.all_col_tags(),
                     allows,
@@ -2007,7 +3760,13 @@ pub fn check_host_op(
                         "WriteTable({db}.{tbl}) allows set does not cover source sensitivity tags"
                     ),
                 )
-            } else if !check_write_table_cols(&src_tt.cols, dest_cols, &eff_row, dest_row_tags) {
+            } else if !check_write_table_cols_in_mode(
+                mode,
+                &src_tt.cols,
+                dest_cols,
+                &eff_row,
+                dest_row_tags,
+            ) {
                 err(format!(
                     "WriteTable({db}.{tbl}) column-by-column schema or tag mismatch"
                 ))
@@ -2035,24 +3794,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(prog.policy.as_ref(), &Ty::Declassify(allows.clone()))?;
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Declassify(allows.clone()),
+            )?;
             if !valid_tag_set(prog, clear_tags) {
                 err("invalid tag in declassifyApprove")
-            } else if !clear_tags.is_subset(allows) {
+            } else if !tags_allowed_in_mode(mode, clear_tags, allows) {
                 err("declassifyApprove clearTags exceeds Declassify capability allows")
-            } else if !reason_ts.is_empty() {
+            } else if mode == HostCheckMode::Enforce && !reason_ts.is_empty() {
                 err("declassifyApprove audit reason must be public")
+            } else if has_cap_or_fn_ty(&val_lty.ty) {
+                err("declassifyApprove cannot operate on closures or capabilities")
             } else {
                 let base_tags = val_lty.tags.union(cap_ts).union(pc);
-                match val_lty.ty {
-                    Ty::Table(_) => {
-                        err("declassifyApprove operates on scalar/composite values, not raw Tables")
-                    }
-                    _ => Ok(LTy::new(
-                        val_lty.ty.clone(),
-                        base_tags.diff(clear_tags).union(pc),
-                    )),
-                }
+                let out_ty = strip_tags_from_ty(clear_tags, &val_lty.ty);
+                Ok(LTy::new(out_ty, base_tags.diff(clear_tags).union(pc)))
             }
         }
         (
@@ -2071,7 +3829,10 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            if req_db == cap_db && valid_table_ty(prog, out_schema) && sql_ts.is_empty() {
+            if req_db == cap_db
+                && valid_table_ty(prog, out_schema)
+                && (mode == HostCheckMode::LoweringShape || sql_ts.is_empty())
+            {
                 let ctx_ts = cap_ts.union(pc);
                 let out_tt = TableTy {
                     row_tags: out_schema.row_tags.union(&ctx_ts),
@@ -2102,7 +3863,8 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::HttpsAllow {
                     host: host.clone(),
@@ -2110,7 +3872,7 @@ pub fn check_host_op(
                 },
             )?;
             let eff = pc.union(cap_ts).union(url_ts);
-            if eff.is_subset(allows) {
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Text),
@@ -2125,7 +3887,7 @@ pub fn check_host_op(
             }
         }
         (
-            HostOp::ReadParquet(out_schema),
+            HostOp::ReadParquet(out_schema) | HostOp::ReadArrow(out_schema),
             [
                 LTy {
                     ty: Ty::ReadFiles,
@@ -2152,11 +3914,15 @@ pub fn check_host_op(
                     ctx_ts,
                 ))
             } else {
-                err("invalid schema in readParquet")
+                err(if matches!(op, HostOp::ReadArrow(_)) {
+                    "invalid schema in readArrow"
+                } else {
+                    "invalid schema in readParquet"
+                })
             }
         }
         (
-            HostOp::WriteParquet | HostOp::WriteXlsx,
+            HostOp::WriteParquet | HostOp::WriteArrow | HostOp::WriteXlsx,
             [
                 LTy {
                     ty: Ty::WriteFiles { root, allows },
@@ -2172,25 +3938,23 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            check_cap_against_policy(
+            check_cap_against_policy_in_mode(
+                mode,
                 prog.policy.as_ref(),
                 &Ty::WriteFiles {
                     root: root.clone(),
                     allows: allows.clone(),
                 },
             )?;
-            let eff = pc
-                .union(cap_ts)
-                .union(p_ts)
-                .union(src_ts)
-                .union(&src_tt.total_tags());
-            if eff.is_subset(allows) {
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
                 Ok(LTy::new(
                     Ty::Result {
                         ok_ty: Box::new(Ty::Unit),
                         err_ty: Box::new(Ty::Text),
                     },
-                    eff,
+                    ctx_ts,
                 ))
             } else {
                 table_sink_err(
@@ -2201,14 +3965,14 @@ pub fn check_host_op(
             }
         }
         (HostOp::FakeConsole(allows), []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(Ty::Console(allows.clone()), pc.clone()))
             } else {
                 err("fakeConsole is only permitted in spec functions (test/example/promise)")
             }
         }
         (HostOp::FakeFiles(allows), []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::WriteFiles {
                         root: "mem://".to_string(),
@@ -2221,14 +3985,14 @@ pub fn check_host_op(
             }
         }
         (HostOp::FakeDB(db), []) => {
-            if in_spec {
+            if check_in_spec_in_mode(mode, in_spec) {
                 Ok(LTy::new(Ty::ReadDB(db.clone()), pc.clone()))
             } else {
                 err("fakeDB is only permitted in spec functions")
             }
         }
         (HostOp::FakeHttps { host, allows }, []) => {
-            if in_spec && valid_tag_set(prog, allows) {
+            if check_in_spec_in_mode(mode, in_spec) && valid_tag_set(prog, allows) {
                 Ok(LTy::new(
                     Ty::HttpsAllow {
                         host: host.clone(),
@@ -2249,7 +4013,9 @@ pub fn check_host_op(
                 },
             ],
         ) => {
-            if in_spec && val_ts.is_empty() {
+            if check_in_spec_in_mode(mode, in_spec)
+                && (mode == HostCheckMode::LoweringShape || val_ts.is_empty())
+            {
                 Ok(LTy::new(
                     Ty::Secret(name.clone()),
                     pc.union(&TagSet::singleton("secret")),
@@ -2258,7 +4024,1834 @@ pub fn check_host_op(
                 err("fakeSecret is only permitted in spec functions with public fixture text")
             }
         }
+        (HostOp::Ext(ext_op), _) => {
+            check_ext_host_op_with_mode(prog, pc, in_spec, ext_op, args, mode)
+        }
         _ => err("ill-typed HostOp"),
+    }
+}
+
+fn check_ext_host_op_write_private(
+    prog: &Program,
+    pc: &TagSet,
+    tg: WritePrivateTarget,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    let ok_unit_res = |eff| {
+        Ok(LTy::new(
+            Ty::Result {
+                ok_ty: Box::new(Ty::Unit),
+                err_ty: Box::new(Ty::Text),
+            },
+            eff,
+        ))
+    };
+    match (tg, args) {
+        (
+            WritePrivateTarget::WriteFile,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: c_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(c_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for sensitivity tags"
+                ))
+            }
+        }
+        (
+            WritePrivateTarget::WriteReportHtml,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+                ))
+            }
+        }
+        (
+            format @ (WritePrivateTarget::WriteParquet | WritePrivateTarget::WriteArrow),
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!(
+                        "WriteFiles(\"{root}\") unauthorized for {} table tags",
+                        if format == WritePrivateTarget::WriteArrow {
+                            "Arrow"
+                        } else {
+                            "Parquet"
+                        }
+                    ),
+                )
+            }
+        }
+        (
+            WritePrivateTarget::WriteXlsx,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+                priv_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            if has_cap_or_fn_ty(&priv_lty.ty) {
+                return err("write option/private flag cannot be a capability or function");
+            }
+            let ctx_ts = pc
+                .union(cap_ts)
+                .union(p_ts)
+                .union(&prog.lty_full_tags(priv_lty));
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for XLSX table tags"),
+                )
+            }
+        }
+        (
+            WritePrivateTarget::WriteXlsx,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Tuple(sheets),
+                    tags: src_ts,
+                },
+                priv_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let tup_ty = Ty::Tuple(sheets.clone());
+            if has_cap_or_fn_ty(&tup_ty) || has_cap_or_fn_ty(&priv_lty.ty) {
+                return err("write sheets/private flag cannot contain a capability or function");
+            }
+            let sheets_lty = LTy::public(tup_ty);
+            let ctx_ts = pc
+                .union(cap_ts)
+                .union(p_ts)
+                .union(&prog.lty_full_tags(priv_lty));
+            let eff = ctx_ts.union(src_ts).union(&prog.lty_full_tags(&sheets_lty));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for XLSX sheets tags"
+                ))
+            }
+        }
+        _ => err("ill-typed ExtHostOp"),
+    }
+}
+
+fn check_ext_host_op_fake_io_and_net(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &ExtHostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    let spec_ok = check_in_spec_in_mode(mode, in_spec);
+    match (op, args) {
+        (
+            ExtHostOp::FakeArgsOf,
+            [
+                LTy {
+                    ty: Ty::List(el),
+                    tags: l_ts,
+                },
+            ],
+        ) if el.ty == Ty::Text => {
+            if spec_ok {
+                Ok(LTy::new(Ty::Args, el.tags.union(l_ts).union(pc)))
+            } else {
+                err("fakeArgsOf is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::ArgsFirst,
+            [
+                LTy {
+                    ty: Ty::Args,
+                    tags: cap_ts,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Option(Box::new(Ty::Text)), cap_ts.union(pc))),
+        (
+            ExtHostOp::FakeFilesInMemory,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags: m_ts,
+                },
+            ],
+        ) if key.ty == Ty::Text && (val.ty == Ty::Text || val.ty == Ty::Bytes) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::ReadFiles,
+                    m_ts.union(&key.tags).union(&val.tags).union(pc),
+                ))
+            } else {
+                err("fakeFilesInMemory requires Map(Text, Text|Bytes) in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeFilesInMemory,
+            [
+                LTy {
+                    ty: Ty::Unit,
+                    tags: m_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(Ty::ReadFiles, m_ts.union(pc)))
+            } else {
+                err("fakeFilesInMemory is only permitted in spec functions")
+            }
+        }
+        (ExtHostOp::FakeWriteFiles { root, allows }, []) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::WriteFiles {
+                        root: root.clone(),
+                        allows: allows.clone(),
+                    },
+                    pc.clone(),
+                ))
+            } else {
+                err("fakeWriteFiles is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeFilesMakeWriter { root, allows },
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::WriteFiles {
+                        root: root.clone(),
+                        allows: allows.clone(),
+                    },
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeFilesMakeWriter is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeWriteFilesMap,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { .. },
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::Map {
+                        key: Box::new(LTy::public(Ty::Text)),
+                        val: Box::new(LTy::public(Ty::Text)),
+                    },
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeWriteFilesMap is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeWriteFilesPaths,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { .. },
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::public(Ty::Text))),
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeWriteFilesPaths is only permitted in spec functions")
+            }
+        }
+        (ExtHostOp::FakeDbInMemory { db, table_names }, tbl_args) => {
+            if spec_ok
+                && tbl_args.len() == table_names.len()
+                && tbl_args.iter().all(|a| matches!(a.ty, Ty::Table(_)))
+            {
+                let arg_tags = TagSet::union_list(tbl_args.iter().map(|a| &a.tags));
+                Ok(LTy::new(Ty::ReadDB(db.clone()), arg_tags.union(pc)))
+            } else {
+                err("fakeDbInMemory requires Table arguments in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeWriteTable {
+                db,
+                table,
+                dest_cols,
+                dest_row_tags,
+                allows,
+            },
+            tbl_args,
+        ) => {
+            if spec_ok
+                && valid_tag_set(prog, allows)
+                && valid_tag_set(prog, dest_row_tags)
+                && distinct_idents(&dest_cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                && dest_cols.iter().all(|c| valid_col_spec(prog, c))
+                && tbl_args.iter().all(|a| matches!(a.ty, Ty::Table(_)))
+            {
+                let arg_tags = TagSet::union_list(tbl_args.iter().map(|a| &a.tags));
+                Ok(LTy::new(
+                    Ty::WriteTable {
+                        db: db.clone(),
+                        table_name: table.clone(),
+                        dest_cols: dest_cols.clone(),
+                        dest_row_tags: dest_row_tags.clone(),
+                        allows: allows.clone(),
+                    },
+                    arg_tags.union(pc),
+                ))
+            } else {
+                err("fakeWriteTable invalid schema or non-spec context")
+            }
+        }
+        (
+            ExtHostOp::FakeWriteTableUpsertCount | ExtHostOp::FakeWriteTableRowCount,
+            [
+                LTy {
+                    ty: Ty::WriteTable { .. },
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(Ty::Int, cap_ts.union(pc)))
+            } else {
+                err("fakeWriteTable inspection is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeConsoleLines | ExtHostOp::FakeConsoleErrors,
+            [
+                LTy {
+                    ty: Ty::Console(_),
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::public(Ty::Text))),
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeConsole inspection is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::FakeConsoleTables,
+            [
+                LTy {
+                    ty: Ty::Console(_),
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::public(Ty::DynamicTable(TagSet::empty())))),
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeConsoleTables is only permitted in spec functions")
+            }
+        }
+        (ExtHostOp::FakeHttps { host, allows }, []) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::HttpsAllow {
+                        host: host.clone(),
+                        allows: allows.clone(),
+                    },
+                    pc.clone(),
+                ))
+            } else {
+                err("fakeHttps invalid or outside spec function")
+            }
+        }
+        (ExtHostOp::FakeHttps { host, allows }, [resp_lty]) => {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+                Ok(LTy::new(
+                    Ty::HttpsAllow {
+                        host: host.clone(),
+                        allows: allows.clone(),
+                    },
+                    prog.lty_full_tags(resp_lty).union(pc),
+                ))
+            } else {
+                err("fakeHttps invalid or outside spec function")
+            }
+        }
+        (
+            ExtHostOp::FakeHttpsRequests | ExtHostOp::FakeHttpsBodies,
+            [
+                LTy {
+                    ty: Ty::HttpsAllow { .. },
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::public(Ty::Text))),
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fakeHttps inspection only permitted in spec functions")
+            }
+        }
+        (ExtHostOp::FakeLocalHttp { target, allows }, []) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::LocalHttpAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    pc.clone(),
+                ))
+            } else {
+                err("fakeLocalHttp invalid or outside spec function")
+            }
+        }
+        (ExtHostOp::FakeLocalHttp { target, allows }, [resp_lty]) => {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+                Ok(LTy::new(
+                    Ty::LocalHttpAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    prog.lty_full_tags(resp_lty).union(pc),
+                ))
+            } else {
+                err("fakeLocalHttp invalid or outside spec function")
+            }
+        }
+        (ExtHostOp::FakeLocalSocket { target, allows }, []) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::LocalSocketAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    pc.clone(),
+                ))
+            } else {
+                err("fakeLocalSocket invalid or outside spec function")
+            }
+        }
+        (ExtHostOp::FakeLocalSocket { target, allows }, [resp_lty]) => {
+            if spec_ok && valid_tag_set(prog, allows) && !has_cap_or_fn_ty(&resp_lty.ty) {
+                Ok(LTy::new(
+                    Ty::LocalSocketAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    prog.lty_full_tags(resp_lty).union(pc),
+                ))
+            } else {
+                err("fakeLocalSocket invalid or outside spec function")
+            }
+        }
+        (
+            ExtHostOp::FakeLocalHttpRequests | ExtHostOp::FakeLocalHttpBodies,
+            [
+                LTy {
+                    ty: Ty::LocalHttpAllow { .. },
+                    tags: cap_ts,
+                },
+            ],
+        )
+        | (
+            ExtHostOp::FakeLocalSocketRequests | ExtHostOp::FakeLocalSocketBodies,
+            [
+                LTy {
+                    ty: Ty::LocalSocketAllow { .. },
+                    tags: cap_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::List(Box::new(LTy::public(Ty::Text))),
+                    cap_ts.union(pc),
+                ))
+            } else {
+                err("fake local net inspection only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::RebindFakeSecret(name),
+            [
+                LTy {
+                    ty: Ty::Secret(_),
+                    tags: s_ts,
+                },
+            ],
+        ) => {
+            if spec_ok {
+                Ok(LTy::new(
+                    Ty::Secret(name.clone()),
+                    s_ts.union(&TagSet::singleton("secret")).union(pc),
+                ))
+            } else {
+                err("rebindFakeSecret is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::RebindFakeHttps { host, allows },
+            [
+                LTy {
+                    ty: Ty::HttpsAllow { .. },
+                    tags: h_ts,
+                },
+            ],
+        ) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::HttpsAllow {
+                        host: host.clone(),
+                        allows: allows.clone(),
+                    },
+                    h_ts.union(pc),
+                ))
+            } else {
+                err("rebindFakeHttps is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::RebindFakeLocalHttp { target, allows },
+            [
+                LTy {
+                    ty: Ty::LocalHttpAllow { .. },
+                    tags: h_ts,
+                },
+            ],
+        ) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::LocalHttpAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    h_ts.union(pc),
+                ))
+            } else {
+                err("rebindFakeLocalHttp is only permitted in spec functions")
+            }
+        }
+        (
+            ExtHostOp::RebindFakeLocalSocket { target, allows },
+            [
+                LTy {
+                    ty: Ty::LocalSocketAllow { .. },
+                    tags: h_ts,
+                },
+            ],
+        ) => {
+            if spec_ok && valid_tag_set(prog, allows) {
+                Ok(LTy::new(
+                    Ty::LocalSocketAllow {
+                        target: target.clone(),
+                        allows: allows.clone(),
+                    },
+                    h_ts.union(pc),
+                ))
+            } else {
+                err("rebindFakeLocalSocket is only permitted in spec functions")
+            }
+        }
+        _ => err("ill-typed ExtHostOp"),
+    }
+}
+
+fn check_ext_host_op_files_db_and_net(
+    prog: &Program,
+    pc: &TagSet,
+    op: &ExtHostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    let ok_unit_res = |eff| {
+        Ok(LTy::new(
+            Ty::Result {
+                ok_ty: Box::new(Ty::Unit),
+                err_ty: Box::new(Ty::Text),
+            },
+            eff,
+        ))
+    };
+    let ok_json_res = |eff| {
+        Ok(LTy::new(
+            Ty::Result {
+                ok_ty: Box::new(Ty::Data("__JsonResponse".to_string())),
+                err_ty: Box::new(Ty::Text),
+            },
+            eff,
+        ))
+    };
+    match (op, args) {
+        (
+            ExtHostOp::ConsolePrintDynamicTable,
+            [
+                LTy {
+                    ty: Ty::Console(allows),
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::DynamicTable(dt_ts),
+                    tags: val_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
+            let eff = pc.union(cap_ts).union(dt_ts).union(val_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                Ok(LTy::new(Ty::Unit, pc.clone()))
+            } else {
+                flow_err("Console.printTable unauthorized for DynamicTable sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::ConsolePrintChart,
+            [
+                LTy {
+                    ty: Ty::Console(allows),
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Chart(c_ts),
+                    tags: val_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
+            let eff = pc.union(cap_ts).union(c_ts).union(val_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                Ok(LTy::new(Ty::Unit, pc.clone()))
+            } else {
+                flow_err("Console.printChart unauthorized for Chart sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::ConsolePrintProfile,
+            [
+                LTy {
+                    ty: Ty::Console(allows),
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Profile(p_ts),
+                    tags: val_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::Console(allows.clone()),
+            )?;
+            let eff = pc.union(cap_ts).union(p_ts).union(val_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                Ok(LTy::new(Ty::Unit, pc.clone()))
+            } else {
+                flow_err("Console.printProfile unauthorized for Profile sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::ReadJsonl(schema_name)
+            | ExtHostOp::ReadCsvEx {
+                schema: schema_name,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path_ts,
+                },
+            ],
+        ) => {
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!(
+                    "unknown schema '{schema_name}' in readJsonl/readCsvEx"
+                ));
+            };
+            let ctx_ts = pc.union(cap_ts).union(path_ts);
+            let good_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            let base_bad = quarantine_bad_row_table_ty(&s_decl.schema);
+            let bad_tt = TableTy {
+                row_tags: base_bad.row_tags.union(&ctx_ts),
+                order_tags: base_bad.order_tags.union(&ctx_ts),
+                ..base_bad
+            };
+            let tup = Ty::Tuple(vec![
+                LTy::public(Ty::Table(good_tt)),
+                LTy::public(Ty::Table(bad_tt)),
+            ]);
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(tup),
+                    err_ty: Box::new(Ty::Text),
+                },
+                ctx_ts,
+            ))
+        }
+        (
+            ExtHostOp::OpenSqlite,
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path_ts,
+                },
+            ],
+        ) => Ok(LTy::new(
+            Ty::ReadDB("SqliteFile".to_string()),
+            cap_ts.union(path_ts).union(pc),
+        )),
+        (
+            ExtHostOp::ReadParquetVerified(schema_name),
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path_ts,
+                },
+            ],
+        ) => {
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!(
+                    "unknown schema '{schema_name}' in readParquetVerified"
+                ));
+            };
+            let ctx_ts = pc.union(cap_ts).union(path_ts);
+            let out_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(Ty::Table(out_tt)),
+                    err_ty: Box::new(Ty::Text),
+                },
+                ctx_ts,
+            ))
+        }
+        (
+            ExtHostOp::ReadXlsx {
+                schema: schema_name,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path_ts,
+                },
+            ],
+        ) => {
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!("unknown schema '{schema_name}' in readXlsx"));
+            };
+            let ctx_ts = pc.union(cap_ts).union(path_ts);
+            let good_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            let base_bad = quarantine_bad_row_table_ty(&s_decl.schema);
+            let bad_tt = TableTy {
+                row_tags: base_bad.row_tags.union(&ctx_ts),
+                order_tags: base_bad.order_tags.union(&ctx_ts),
+                ..base_bad
+            };
+            let tup = Ty::Tuple(vec![
+                LTy::public(Ty::Table(good_tt)),
+                LTy::public(Ty::Table(bad_tt)),
+            ]);
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(tup),
+                    err_ty: Box::new(Ty::Text),
+                },
+                ctx_ts,
+            ))
+        }
+        (
+            ExtHostOp::ReadXlsx {
+                schema: schema_name,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::ReadFiles,
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: s_ts,
+                },
+            ],
+        ) => {
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!("unknown schema '{schema_name}' in readXlsx"));
+            };
+            let ctx_ts = pc.union(cap_ts).union(path_ts).union(s_ts);
+            let good_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            let base_bad = quarantine_bad_row_table_ty(&s_decl.schema);
+            let bad_tt = TableTy {
+                row_tags: base_bad.row_tags.union(&ctx_ts),
+                order_tags: base_bad.order_tags.union(&ctx_ts),
+                ..base_bad
+            };
+            let tup = Ty::Tuple(vec![
+                LTy::public(Ty::Table(good_tt)),
+                LTy::public(Ty::Table(bad_tt)),
+            ]);
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(tup),
+                    err_ty: Box::new(Ty::Text),
+                },
+                ctx_ts,
+            ))
+        }
+        (
+            ExtHostOp::WriteCsv,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for CSV table tags"),
+                )
+            }
+        }
+        (
+            ExtHostOp::WriteCsv,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: san_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts).union(san_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for CSV table tags"),
+                )
+            }
+        }
+        (
+            ExtHostOp::WriteJsonl,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for JSONL table tags"),
+                )
+            }
+        }
+        (
+            ExtHostOp::WriteJsonl,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(src_ts).union(&src_tt.full_tags(&prog.datas));
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!("WriteFiles(\"{root}\") unauthorized for JSONL table tags"),
+                )
+            }
+        }
+        (
+            ExtHostOp::WriteReportMarkdown,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::WriteReportMarkdown,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Report(r_ts),
+                    tags: ro_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(r_ts).union(ro_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for Report sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::WriteChartSvg,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Chart(c_ts),
+                    tags: co_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts);
+            let eff = ctx_ts.union(c_ts).union(co_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::WriteChartSvg,
+            [
+                LTy {
+                    ty: Ty::WriteFiles { root, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: p_ts,
+                },
+                LTy {
+                    ty: Ty::Chart(c_ts),
+                    tags: co_ts,
+                },
+                LTy {
+                    ty: Ty::Bool,
+                    tags: priv_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::WriteFiles {
+                    root: root.clone(),
+                    allows: allows.clone(),
+                },
+            )?;
+            let ctx_ts = pc.union(cap_ts).union(p_ts).union(priv_ts);
+            let eff = ctx_ts.union(c_ts).union(co_ts);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_unit_res(ctx_ts)
+            } else {
+                flow_err(format!(
+                    "WriteFiles(\"{root}\") unauthorized for Chart sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::WriteTableUpsert { key_col, allows },
+            [
+                LTy {
+                    ty:
+                        cap_ty @ Ty::WriteTable {
+                            db,
+                            table_name: tbl,
+                            allows: cap_allows,
+                            ..
+                        },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Table(src_tt),
+                    tags: src_ts,
+                },
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if prog.find_data("__UpsertStats").is_none() {
+                return err("missing __UpsertStats data declaration");
+            }
+            if src_tt.find_col(key_col).is_none() {
+                return err(format!("unknown upsert key column '{key_col}'"));
+            }
+            let ctx_ts = pc.union(cap_ts).union(src_ts);
+            let eff_row = ctx_ts.union(&src_tt.row_tags.union(&src_tt.order_tags));
+            let col_full = TagSet::union_owned(src_tt.cols.iter().map(|c| prog.col_full_tags(c)));
+            let eff_all = eff_row.union(&col_full);
+            if tags_allowed_in_mode(mode, &eff_all, allows)
+                && tags_allowed_in_mode(mode, &eff_all, cap_allows)
+            {
+                Ok(LTy::new(
+                    Ty::Result {
+                        ok_ty: Box::new(Ty::Data("__UpsertStats".to_string())),
+                        err_ty: Box::new(Ty::Text),
+                    },
+                    ctx_ts,
+                ))
+            } else {
+                table_sink_err(
+                    &src_tt.all_col_tags(),
+                    allows,
+                    format!(
+                        "WriteTable.upsert({db}.{tbl}) unauthorized for source sensitivity tags"
+                    ),
+                )
+            }
+        }
+        (
+            ExtHostOp::RawSqlQuery {
+                db: req_db,
+                out_schema,
+                ..
+            },
+            [
+                LTy {
+                    ty: Ty::RawReadDB(cap_db),
+                    tags: cap_ts,
+                },
+                params_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(
+                mode,
+                prog.policy.as_ref(),
+                &Ty::RawReadDB(cap_db.clone()),
+            )?;
+            if req_db != cap_db
+                || !valid_table_ty(prog, out_schema)
+                || has_cap_or_fn_ty(&params_lty.ty)
+            {
+                return err("rawSqlQuery DB mismatch, invalid schema, or invalid parameter type");
+            }
+            let ctx_ts = cap_ts.union(&prog.lty_full_tags(params_lty)).union(pc);
+            let out_tt = TableTy {
+                row_tags: out_schema.row_tags.union(&ctx_ts),
+                order_tags: out_schema.order_tags.union(&ctx_ts),
+                ..out_schema.clone()
+            };
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(Ty::Table(out_tt)),
+                    err_ty: Box::new(Ty::Text),
+                },
+                ctx_ts,
+            ))
+        }
+        (
+            ExtHostOp::HttpsGetJsonEx,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::HttpsAllow { host, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in httpsGetJsonEx");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err(format!(
+                    "HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::HttpsPostJson | ExtHostOp::HttpsPutJson,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::HttpsAllow { host, allows },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: body_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in httpsPostJson/PutJson");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc
+                .union(cap_ts)
+                .union(url_ts)
+                .union(body_ts)
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err(format!(
+                    "HttpsAllow(\"{host}\") unauthorized for request sensitivity tags"
+                ))
+            }
+        }
+        (
+            ExtHostOp::LocalHttpGetJson | ExtHostOp::LocalHttpDeleteJson,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::LocalHttpAllow { allows, .. },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in localHttp");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err("LocalHttpAllow unauthorized for request sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::LocalHttpPostJson | ExtHostOp::LocalHttpPutJson,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::LocalHttpAllow { allows, .. },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: body_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in localHttp");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc
+                .union(cap_ts)
+                .union(url_ts)
+                .union(body_ts)
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err("LocalHttpAllow unauthorized for request sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::LocalSocketGetJson | ExtHostOp::LocalSocketDeleteJson,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::LocalSocketAllow { allows, .. },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in localSocket");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc.union(cap_ts).union(url_ts).union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err("LocalSocketAllow unauthorized for request sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::LocalSocketPostJson | ExtHostOp::LocalSocketPutJson,
+            [
+                LTy {
+                    ty: cap_ty @ Ty::LocalSocketAllow { allows, .. },
+                    tags: cap_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: url_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: body_ts,
+                },
+                hdr_lty,
+            ],
+        ) => {
+            check_cap_against_policy_in_mode(mode, prog.policy.as_ref(), cap_ty)?;
+            if has_cap_or_fn_ty(&hdr_lty.ty) || prog.find_data("__JsonResponse").is_none() {
+                return err("invalid headers or missing __JsonResponse in localSocket");
+            }
+            let non_secret_hdr = prog
+                .lty_full_tags(hdr_lty)
+                .diff(&TagSet::singleton("secret".to_string()));
+            let eff = pc
+                .union(cap_ts)
+                .union(url_ts)
+                .union(body_ts)
+                .union(&non_secret_hdr);
+            if tags_allowed_in_mode(mode, &eff, allows) {
+                ok_json_res(eff)
+            } else {
+                flow_err("LocalSocketAllow unauthorized for request sensitivity tags")
+            }
+        }
+        (
+            ExtHostOp::JsonParseTable(schema_name),
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: r_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: f_ts,
+                },
+                fields_lty,
+            ],
+        ) if d_name == "__JsonResponse" => {
+            if has_cap_or_fn_ty(&fields_lty.ty) {
+                return err("jsonParseTable fields cannot be capability or function");
+            }
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!("unknown schema '{schema_name}' in jsonParseTable"));
+            };
+            let ctx_ts = pc
+                .union(r_ts)
+                .union(f_ts)
+                .union(&prog.lty_full_tags(fields_lty));
+            let good_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            let base_bad = quarantine_bad_row_table_ty(&s_decl.schema);
+            let bad_tt = TableTy {
+                row_tags: base_bad.row_tags.union(&ctx_ts),
+                order_tags: base_bad.order_tags.union(&ctx_ts),
+                ..base_bad
+            };
+            let tup = Ty::Tuple(vec![
+                LTy::public(Ty::Table(good_tt)),
+                LTy::public(Ty::Table(bad_tt)),
+            ]);
+            Ok(LTy::new(tup, ctx_ts))
+        }
+        (
+            ExtHostOp::JsonParseTable(schema_name),
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: r_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: f_ts,
+                },
+            ],
+        ) if d_name == "__JsonResponse" => {
+            let Some(s_decl) = prog.find_schema(schema_name) else {
+                return err(format!("unknown schema '{schema_name}' in jsonParseTable"));
+            };
+            let ctx_ts = pc.union(r_ts).union(f_ts);
+            let good_tt = TableTy {
+                row_tags: s_decl.schema.row_tags.union(&ctx_ts),
+                order_tags: s_decl.schema.order_tags.union(&ctx_ts),
+                ..s_decl.schema.clone()
+            };
+            let base_bad = quarantine_bad_row_table_ty(&s_decl.schema);
+            let bad_tt = TableTy {
+                row_tags: base_bad.row_tags.union(&ctx_ts),
+                order_tags: base_bad.order_tags.union(&ctx_ts),
+                ..base_bad
+            };
+            let tup = Ty::Tuple(vec![
+                LTy::public(Ty::Table(good_tt)),
+                LTy::public(Ty::Table(bad_tt)),
+            ]);
+            Ok(LTy::new(tup, ctx_ts))
+        }
+        (
+            ExtHostOp::JsonHas | ExtHostOp::JsonBoolAt,
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: r_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: f_ts,
+                },
+            ],
+        ) if d_name == "__JsonResponse" => Ok(LTy::new(Ty::Bool, r_ts.union(f_ts).union(pc))),
+        (
+            ExtHostOp::JsonTextAt,
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: r_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: f_ts,
+                },
+            ],
+        ) if d_name == "__JsonResponse" => Ok(LTy::new(Ty::Text, r_ts.union(f_ts).union(pc))),
+        (
+            ExtHostOp::JsonIntAt,
+            [
+                LTy {
+                    ty: Ty::Data(d_name),
+                    tags: r_ts,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: f_ts,
+                },
+            ],
+        ) if d_name == "__JsonResponse" => Ok(LTy::new(Ty::Int, r_ts.union(f_ts).union(pc))),
+        _ => err("ill-typed ExtHostOp"),
+    }
+}
+
+fn check_s3_op(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &ExtHostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    match (op, args) {
+        (ExtHostOp::FakeS3 { target, allows }, [objects])
+            if check_in_spec_in_mode(mode, in_spec)
+                && crate::net::s3::Scope::parse(target).is_ok()
+                && valid_tag_set(prog, allows)
+                && (objects.ty == Ty::Unit
+                    || matches!(&objects.ty,
+                    Ty::Map { key, val } if key.ty == Ty::Text && val.ty == Ty::Text)) =>
+        {
+            Ok(LTy::new(
+                Ty::S3Allow {
+                    target: target.clone(),
+                    allows: allows.clone(),
+                },
+                prog.lty_full_tags(objects).union(pc),
+            ))
+        }
+        (
+            ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_),
+            [
+                LTy {
+                    ty: Ty::S3Allow { target, allows },
+                    tags: cap,
+                },
+                LTy {
+                    ty: Ty::Text,
+                    tags: path,
+                },
+            ],
+        ) => {
+            let operation = if matches!(op, ExtHostOp::S3List) {
+                S3Operation::List
+            } else {
+                S3Operation::ReadParquet
+            };
+            if mode == HostCheckMode::Enforce
+                && !in_spec
+                && !s3_policy_allows(prog.policy.as_ref(), target, allows, operation)
+            {
+                return err("S3 operation exceeds dana.policy");
+            }
+            let effect = pc.union(cap).union(path);
+            if !effect.is_subset(allows) {
+                return flow_err("S3Allow unauthorized for request sensitivity tags");
+            }
+            let ok_ty = match op {
+                ExtHostOp::S3List => Ty::List(Box::new(LTy::public(Ty::Text))),
+                ExtHostOp::S3ReadParquet(table) if valid_table_ty(prog, table) => {
+                    Ty::Table(TableTy {
+                        row_tags: table.row_tags.union(&effect),
+                        order_tags: table.order_tags.union(&effect),
+                        ..table.clone()
+                    })
+                }
+                _ => return err("invalid schema in S3 read_parquet"),
+            };
+            Ok(LTy::new(
+                Ty::Result {
+                    ok_ty: Box::new(ok_ty),
+                    err_ty: Box::new(Ty::Text),
+                },
+                effect,
+            ))
+        }
+        _ => err("ill-typed S3 operation or S3.fake outside spec"),
+    }
+}
+
+fn check_ext_host_op_with_mode(
+    prog: &Program,
+    pc: &TagSet,
+    in_spec: bool,
+    op: &ExtHostOp,
+    args: &[LTy],
+    mode: HostCheckMode,
+) -> Result<LTy, CheckError> {
+    match op {
+        ExtHostOp::FakeS3 { .. } | ExtHostOp::S3List | ExtHostOp::S3ReadParquet(_) => {
+            check_s3_op(prog, pc, in_spec, op, args, mode)
+        }
+        ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args, mode),
+        ExtHostOp::FakeArgsOf
+        | ExtHostOp::ArgsFirst
+        | ExtHostOp::FakeFilesInMemory
+        | ExtHostOp::FakeWriteFiles { .. }
+        | ExtHostOp::FakeFilesMakeWriter { .. }
+        | ExtHostOp::FakeWriteFilesMap
+        | ExtHostOp::FakeWriteFilesPaths
+        | ExtHostOp::FakeDbInMemory { .. }
+        | ExtHostOp::FakeWriteTable { .. }
+        | ExtHostOp::FakeWriteTableUpsertCount
+        | ExtHostOp::FakeWriteTableRowCount
+        | ExtHostOp::FakeConsoleLines
+        | ExtHostOp::FakeConsoleErrors
+        | ExtHostOp::FakeConsoleTables
+        | ExtHostOp::FakeHttps { .. }
+        | ExtHostOp::FakeHttpsRequests
+        | ExtHostOp::FakeHttpsBodies
+        | ExtHostOp::FakeLocalHttp { .. }
+        | ExtHostOp::FakeLocalSocket { .. }
+        | ExtHostOp::FakeLocalHttpRequests
+        | ExtHostOp::FakeLocalHttpBodies
+        | ExtHostOp::FakeLocalSocketRequests
+        | ExtHostOp::FakeLocalSocketBodies
+        | ExtHostOp::RebindFakeSecret(_)
+        | ExtHostOp::RebindFakeHttps { .. }
+        | ExtHostOp::RebindFakeLocalHttp { .. }
+        | ExtHostOp::RebindFakeLocalSocket { .. } => {
+            check_ext_host_op_fake_io_and_net(prog, pc, in_spec, op, args, mode)
+        }
+        ExtHostOp::ConsolePrintDynamicTable
+        | ExtHostOp::ConsolePrintChart
+        | ExtHostOp::ConsolePrintProfile
+        | ExtHostOp::ReadJsonl(_)
+        | ExtHostOp::OpenSqlite
+        | ExtHostOp::ReadCsvEx { .. }
+        | ExtHostOp::ReadParquetVerified(_)
+        | ExtHostOp::ReadXlsx { .. }
+        | ExtHostOp::WriteCsv
+        | ExtHostOp::WriteJsonl
+        | ExtHostOp::WriteReportMarkdown
+        | ExtHostOp::WriteChartSvg
+        | ExtHostOp::WriteTableUpsert { .. }
+        | ExtHostOp::RawSqlQuery { .. }
+        | ExtHostOp::HttpsGetJsonEx
+        | ExtHostOp::HttpsPostJson
+        | ExtHostOp::HttpsPutJson
+        | ExtHostOp::LocalHttpGetJson
+        | ExtHostOp::LocalHttpPostJson
+        | ExtHostOp::LocalHttpPutJson
+        | ExtHostOp::LocalHttpDeleteJson
+        | ExtHostOp::LocalSocketGetJson
+        | ExtHostOp::LocalSocketPostJson
+        | ExtHostOp::LocalSocketPutJson
+        | ExtHostOp::LocalSocketDeleteJson
+        | ExtHostOp::JsonParseTable(_)
+        | ExtHostOp::JsonHas
+        | ExtHostOp::JsonBoolAt
+        | ExtHostOp::JsonTextAt
+        | ExtHostOp::JsonIntAt => check_ext_host_op_files_db_and_net(prog, pc, op, args, mode),
     }
 }
 
@@ -2452,20 +6045,34 @@ fn check_agg_item_arc(
     };
     let base_ctx = in_tt.row_tags.union(&ord_tags);
     match (&item.op, &item.arg) {
-        (crate::core::syntax::AggOp::Count, None) => Ok(ColSpec {
+        (AggOp::Count, None) => Ok(ColSpec {
             name: item.name.clone(),
             ty: ScalarTy::Int,
             tags: base_ctx,
             bucketed: false,
             agg_kind: kind,
         }),
-        (crate::core::syntax::AggOp::CountDistinct, Some(re)) => {
+        (AggOp::CountIf, Some(re)) => {
+            let (s_ty, r_tags) = check_row_expr_arc(prog, env, &in_tt.cols, re)?;
+            if s_ty == ScalarTy::Bool {
+                Ok(ColSpec {
+                    name: item.name.clone(),
+                    ty: ScalarTy::Int,
+                    tags: r_tags.union(&base_ctx),
+                    bucketed: false,
+                    agg_kind: kind,
+                })
+            } else {
+                err("countIf requires Bool predicate argument")
+            }
+        }
+        (AggOp::CountDistinct, Some(re)) => {
             let (s_ty, r_tags) = check_row_expr_arc(prog, env, &in_tt.cols, re)?;
             if is_equatable_ty(&s_ty.to_ty()) {
                 Ok(ColSpec {
                     name: item.name.clone(),
                     ty: ScalarTy::Int,
-                    tags: r_tags.union(&base_ctx),
+                    tags: r_tags.union(&s_ty.full_tags(&prog.datas)).union(&base_ctx),
                     bucketed: false,
                     agg_kind: kind,
                 })
@@ -2569,6 +6176,51 @@ fn check_agg_item_arc(
     }
 }
 
+fn is_const_core_row_expr(re: &RowExpr) -> bool {
+    match re {
+        RowExpr::Lit(_) | RowExpr::ConstRef(_) => true,
+        RowExpr::Prim {
+            op: PrimOp::SomeVal(_),
+            args,
+        } => args.len() == 1 && is_const_core_row_expr(&args[0]),
+        _ => false,
+    }
+}
+
+fn is_core_row_expr_coarsened(re: &RowExpr) -> bool {
+    match re {
+        RowExpr::Prim { op, args } => match op {
+            PrimOp::Ext(ext) => match ext.as_ref() {
+                ExtPrimOp::RoundToFloat | ExtPrimOp::RoundToFloatEven => true,
+                ExtPrimOp::ClampInt | ExtPrimOp::ClampFloat | ExtPrimOp::ClampDecimal => {
+                    args.first().is_some_and(is_core_row_expr_coarsened)
+                }
+                _ => false,
+            },
+            PrimOp::SomeVal(_) => args.first().is_some_and(is_core_row_expr_coarsened),
+            _ => false,
+        },
+        RowExpr::Coalesce {
+            opt_expr,
+            default_expr,
+        } => {
+            is_core_row_expr_coarsened(opt_expr)
+                && (is_core_row_expr_coarsened(default_expr)
+                    || is_const_core_row_expr(default_expr))
+        }
+        RowExpr::IfE {
+            then_br, else_br, ..
+        } => {
+            let tc = is_core_row_expr_coarsened(then_br);
+            let ec = is_core_row_expr_coarsened(else_br);
+            (tc && ec)
+                || (tc && is_const_core_row_expr(else_br))
+                || (ec && is_const_core_row_expr(then_br))
+        }
+        _ => false,
+    }
+}
+
 pub fn apply_derive_item(
     prog: &Program,
     env: &[(Ident, LTy)],
@@ -2588,11 +6240,12 @@ pub(crate) fn apply_derive_item_arc(
     match item {
         DeriveItem::ColExpr { name, expr } => {
             let (s_ty, r_tags) = check_row_expr_arc(prog, env, cols, expr)?;
+            let is_bucketed = is_core_row_expr_coarsened(expr) && valid_bucketed_ty(&s_ty);
             let new_col = ColSpec {
                 name: name.clone(),
                 ty: s_ty,
                 tags: r_tags,
-                bucketed: false,
+                bucketed: is_bucketed,
                 agg_kind: AggKind::Raw,
             };
             if cols.iter().any(|c| c.name == *name) {
@@ -2694,6 +6347,86 @@ pub(crate) fn apply_derive_item_arc(
             None => err(format!("unknown source column '{source}' in coarsen")),
         },
     }
+}
+
+pub(crate) fn row_expr_col_refs(re: &RowExpr) -> Vec<Ident> {
+    let mut out = Vec::new();
+    let mut stack = vec![re];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            RowExpr::Col(name) => out.push(name.clone()),
+            RowExpr::Prim { args, .. } | RowExpr::CallPure { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            RowExpr::IfE {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(cond);
+                stack.push(then_br);
+                stack.push(else_br);
+            }
+            RowExpr::Coalesce {
+                opt_expr,
+                default_expr,
+            } => {
+                stack.push(opt_expr);
+                stack.push(default_expr);
+            }
+            RowExpr::Lit(_) | RowExpr::OuterVar(_) | RowExpr::ConstRef(_) => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_summary_derives_arc(
+    prog: &Program,
+    env: &ArcTyEnv,
+    init_cols: &[ColSpec],
+    derives: &[(Ident, RowExpr, AggKind)],
+) -> Result<Vec<ColSpec>, CheckError> {
+    let mut cols = init_cols.to_vec();
+    for (name, re, kind) in derives {
+        if *kind == AggKind::GroupKey
+            || cols
+                .iter()
+                .any(|c| c.name == *name && c.agg_kind == AggKind::GroupKey)
+        {
+            return err(format!(
+                "summaryPost cannot manufacture or overwrite groupKey column '{name}'"
+            ));
+        }
+        let (s_ty, r_tags) = check_row_expr_arc(prog, env, &cols, re)?;
+        if *kind == AggKind::Blending {
+            let ok = row_expr_col_refs(re).iter().all(|u| {
+                cols.iter().find(|c| c.name == *u).is_some_and(|uc| {
+                    uc.agg_kind == AggKind::Blending
+                        || (uc.agg_kind == AggKind::GroupKey && uc.bucketed)
+                })
+            });
+            if !ok {
+                return err(format!(
+                    "summaryPost blending column '{name}' cannot depend on non-blending inputs"
+                ));
+            }
+        }
+        let new_col = ColSpec {
+            name: name.clone(),
+            ty: s_ty,
+            tags: r_tags,
+            bucketed: false,
+            agg_kind: *kind,
+        };
+        if let Some(slot) = cols.iter_mut().find(|c| c.name == *name) {
+            *slot = new_col;
+        } else {
+            cols.push(new_col);
+        }
+    }
+    Ok(cols)
 }
 
 pub fn apply_window_item(
@@ -2808,6 +6541,44 @@ fn apply_window_items(
         cols = apply_window_item(&cols, order_tags, item)?;
     }
     Ok(cols)
+}
+
+fn fill_gaps_core_out_cols(
+    tt: &TableTy,
+    t_col: &ColSpec,
+    col: &str,
+    over: &[Ident],
+    fill: &[(Ident, Literal)],
+) -> (Vec<ColSpec>, TagSet) {
+    let over_tags = TagSet::union_list(over.iter().filter_map(|k| tt.find_col(k).map(|c| &c.tags)));
+    let new_row_tags = tt.row_tags.union(&t_col.tags).union(&over_tags);
+    let out_cols = tt
+        .cols
+        .iter()
+        .map(|c| {
+            if c.name == col || over.contains(&c.name) {
+                ColSpec {
+                    agg_kind: AggKind::Raw,
+                    bucketed: false,
+                    ..c.clone()
+                }
+            } else {
+                let is_filled = fill.iter().any(|(fn_, _)| *fn_ == c.name);
+                ColSpec {
+                    ty: if is_filled {
+                        c.ty.clone()
+                    } else {
+                        ensure_option_scalar(&c.ty)
+                    },
+                    tags: c.tags.union(&new_row_tags).union(&tt.order_tags),
+                    agg_kind: AggKind::Raw,
+                    bucketed: false,
+                    ..c.clone()
+                }
+            }
+        })
+        .collect();
+    (out_cols, new_row_tags)
 }
 
 fn check_agg_item_list_arc(
@@ -2982,7 +6753,7 @@ pub(crate) fn infer_jump_pc_arc(
                     then_br,
                     else_br,
                 } => {
-                    let cond_guess = expr_quick_tags_arc(prog, &env, cond);
+                    let cond_guess = expr_quick_outer_tags_arc(prog, &env, cond);
                     let br_pc = cur_pc.union(&cond_guess);
                     tasks.push(JumpPcTask::Eval {
                         target,
@@ -2998,7 +6769,7 @@ pub(crate) fn infer_jump_pc_arc(
                     });
                 }
                 Expr::CaseE { scrut, arms } => {
-                    let scrut_guess = expr_quick_tags_arc(prog, &env, scrut);
+                    let scrut_guess = expr_quick_outer_tags_arc(prog, &env, scrut);
                     let arm_pc = cur_pc.union(&scrut_guess);
                     for a in arms.iter().rev() {
                         tasks.push(JumpPcTask::Eval {
@@ -3072,8 +6843,108 @@ pub(crate) fn infer_jump_pc_arc(
     acc_stack.pop().unwrap_or_default()
 }
 
-fn expr_quick_tags_arc(prog: &Program, env: &ArcTyEnv, expr: &Expr) -> TagSet {
-    expr_quick_tags_worklist(prog, vec![(env.clone(), expr)])
+fn expr_quick_outer_tags_arc(prog: &Program, env: &ArcTyEnv, expr: &Expr) -> TagSet {
+    expr_quick_outer_tags_worklist(prog, vec![(env.clone(), expr)])
+}
+
+fn expr_quick_outer_tags_worklist(prog: &Program, mut stack: Vec<(ArcTyEnv, &Expr)>) -> TagSet {
+    let mut acc = TagSet::empty();
+    while let Some((env, expr)) = stack.pop() {
+        match expr {
+            Expr::Lit(_)
+            | Expr::TableLit { .. }
+            | Expr::Lam { .. }
+            | Expr::Tuple(_)
+            | Expr::Rel(_)
+            | Expr::Stop { .. }
+            | Expr::Fail(_) => {}
+            Expr::Var(x) => {
+                if let Some(lty) = env.lookup(x) {
+                    acc = acc.union(&lty.tags);
+                }
+            }
+            Expr::ConstRef(c) => {
+                if let Some(d) = prog.find_const(c) {
+                    acc = acc.union(&d.lty.tags);
+                }
+            }
+            Expr::LetE {
+                name,
+                lty,
+                bound,
+                body,
+            } => {
+                let body_env = ArcTyEnv::cons(name.clone(), lty.clone(), env.clone());
+                stack.push((body_env, body));
+                stack.push((env, bound));
+            }
+            Expr::IfE {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push((env.clone(), else_br));
+                stack.push((env.clone(), then_br));
+                stack.push((env, cond));
+            }
+            Expr::CaseE { scrut, .. } => {
+                stack.push((env, scrut));
+            }
+            Expr::App { fn_expr, args } => {
+                if let Expr::Var(fv) = fn_expr.as_ref()
+                    && let Some(LTy {
+                        ty: Ty::Fn { ret, .. },
+                        ..
+                    }) = env.lookup(fv)
+                {
+                    acc = acc.union(&ret.tags);
+                }
+                for a in args {
+                    stack.push((env.clone(), a));
+                }
+                stack.push((env, fn_expr));
+            }
+            Expr::Call { fn_name, args } => {
+                if let Some(d) = prog.find_fun(fn_name) {
+                    acc = acc.union(&d.ret.tags);
+                }
+                for a in args {
+                    stack.push((env.clone(), a));
+                }
+            }
+            Expr::Join { rhs, body, .. } => {
+                stack.push((env.clone(), body));
+                stack.push((env, rhs));
+            }
+            Expr::Jump { args, .. } | Expr::Ctor { args, .. } | Expr::Host { args, .. } => {
+                for a in args {
+                    stack.push((env.clone(), a));
+                }
+            }
+            Expr::Proj { tup, .. } => {
+                stack.push((env, tup));
+            }
+            Expr::Prim { op, args } => {
+                if matches!(
+                    op,
+                    PrimOp::SomeVal(_)
+                        | PrimOp::OkVal(_)
+                        | PrimOp::ErrVal(_)
+                        | PrimOp::ListLit(_)
+                        | PrimOp::MapLit { .. }
+                        | PrimOp::TableConcat(_)
+                        | PrimOp::UpcastLTy(_)
+                ) {
+                    for a in args {
+                        stack.push((env.clone(), a));
+                    }
+                } else {
+                    acc = acc.union(&expr_quick_tags_list_arc(prog, &env, args));
+                }
+            }
+        }
+    }
+    acc
 }
 
 fn expr_quick_tags_list_arc(prog: &Program, env: &ArcTyEnv, exprs: &[Expr]) -> TagSet {
@@ -3093,12 +6964,12 @@ fn expr_quick_tags_worklist(prog: &Program, mut stack: Vec<(ArcTyEnv, &Expr)>) -
             | Expr::Fail(_) => {}
             Expr::Var(x) => {
                 if let Some(lty) = env.lookup(x) {
-                    acc = acc.union(&lty.effective_tags());
+                    acc = acc.union(&prog.lty_full_tags(lty));
                 }
             }
             Expr::ConstRef(c) => {
                 if let Some(d) = prog.find_const(c) {
-                    acc = acc.union(&d.lty.effective_tags());
+                    acc = acc.union(&prog.lty_full_tags(&d.lty));
                 }
             }
             Expr::LetE {
@@ -3131,7 +7002,7 @@ fn expr_quick_tags_worklist(prog: &Program, mut stack: Vec<(ArcTyEnv, &Expr)>) -
             }
             Expr::Call { fn_name, args } => {
                 if let Some(d) = prog.find_fun(fn_name) {
-                    acc = acc.union(&d.ret.effective_tags());
+                    acc = acc.union(&prog.lty_full_tags(&d.ret));
                 }
                 for a in args {
                     stack.push((env.clone(), a));
@@ -3198,6 +7069,7 @@ enum InferBuild<'a> {
         cur_pc: TagSet,
     },
     PlanUnion(TagSet),
+    PlanShuffle(TagSet),
     PlanUnary(&'a Plan, ArcTyEnv, TagSet),
 }
 
@@ -3272,7 +7144,7 @@ fn infer_branch_lty_arc(
                     then_br,
                     else_br,
                 } => {
-                    let br_pc = cur_pc.union(&expr_quick_tags_arc(prog, &env, cond));
+                    let br_pc = cur_pc.union(&expr_quick_outer_tags_arc(prog, &env, cond));
                     tasks.push(InferTask::Finish(InferBuild::If(br_pc.clone())));
                     tasks.push(InferTask::Expr {
                         env: env.clone(),
@@ -3290,7 +7162,7 @@ fn infer_branch_lty_arc(
                     });
                 }
                 Expr::CaseE { scrut, arms } => {
-                    let arm_pc = cur_pc.union(&expr_quick_tags_arc(prog, &env, scrut));
+                    let arm_pc = cur_pc.union(&expr_quick_outer_tags_arc(prog, &env, scrut));
                     tasks.push(InferTask::Finish(InferBuild::CaseArms(
                         arms.len(),
                         arm_pc.clone(),
@@ -3531,21 +7403,40 @@ fn infer_branch_lty_arc(
                         plan: left,
                     });
                 }
+                Plan::Shuffle { input, seed } => {
+                    tasks.push(InferTask::Finish(InferBuild::PlanShuffle(cur_pc.clone())));
+                    tasks.push(InferTask::Expr {
+                        env: env.clone(),
+                        jenv: ArcJoinEnv::empty(),
+                        cur_pc: cur_pc.clone(),
+                        skip_labels: Arc::clone(&skip_labels),
+                        expr: seed,
+                    });
+                    tasks.push(InferTask::Plan {
+                        env,
+                        cur_pc,
+                        skip_labels,
+                        plan: input,
+                    });
+                }
                 Plan::Select { input, .. }
                 | Plan::Drop { input, .. }
                 | Plan::Rename { input, .. }
                 | Plan::Derive { input, .. }
                 | Plan::Filter { input, .. }
                 | Plan::Distinct { input, .. }
+                | Plan::DedupeBy { input, .. }
                 | Plan::Sort { input, .. }
                 | Plan::Limit { input, .. }
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
+                | Plan::SummaryPost { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
                 | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. }
                 | Plan::Pseudonymize { input, .. } => {
@@ -3695,9 +7586,10 @@ fn infer_branch_lty_arc(
                         let key_pairs = resolve_join_pairs(&l_tt, &r_tt, on).ok()?;
                         let joined_cols =
                             build_joined_cols(kind, &l_tt.cols, &r_tt.cols, on, suffixes).ok()?;
-                        let on_tags = TagSet::union_owned(
-                            key_pairs.iter().map(|(lc, rc)| lc.tags.union(&rc.tags)),
-                        );
+                        let on_tags =
+                            TagSet::union_owned(key_pairs.iter().map(|(lc, rc)| {
+                                prog.col_full_tags(lc).union(&prog.col_full_tags(rc))
+                            }));
                         let new_order_tags = match kind {
                             JoinKind::Semi | JoinKind::Anti => l_tt.order_tags,
                             _ => l_tt.order_tags.union(&r_tt.order_tags),
@@ -3727,6 +7619,32 @@ fn infer_branch_lty_arc(
                                 cols: out_cols,
                                 row_tags: l_tt.row_tags.union(&r_tt.row_tags),
                                 order_tags: l_tt.order_tags.union(&r_tt.order_tags),
+                                ..TableTy::default()
+                            })
+                            .to_lty(&cur_pc),
+                        )
+                    })();
+                    vals.push(res);
+                }
+                InferBuild::PlanShuffle(cur_pc) => {
+                    let (Some(seed_opt), Some(in_opt)) = (vals.pop(), vals.pop()) else {
+                        unreachable!("stack balanced");
+                    };
+                    let res = (|| {
+                        let tt = in_opt?.ty.into_table()?;
+                        let seed_lty = seed_opt?;
+                        Some(
+                            PlanTy::Table(TableTy {
+                                cols: tt
+                                    .cols
+                                    .into_iter()
+                                    .map(|c| ColSpec {
+                                        agg_kind: AggKind::Raw,
+                                        ..c
+                                    })
+                                    .collect(),
+                                row_tags: tt.row_tags,
+                                order_tags: seed_lty.tags.union(&cur_pc),
                                 ..TableTy::default()
                             })
                             .to_lty(&cur_pc),
@@ -3870,10 +7788,10 @@ fn infer_quick_plan_unary_step(
             } else {
                 cols.clone()
             };
-            let key_tags = TagSet::union_list(
+            let key_tags = TagSet::union_owned(
                 key_names
                     .iter()
-                    .filter_map(|k| tt.find_col(k).map(|c| &c.tags)),
+                    .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
             );
             let ord_dep = if key_names.len() == tt.cols.len() {
                 TagSet::empty()
@@ -3897,10 +7815,41 @@ fn infer_quick_plan_unary_step(
                 .to_lty(cur_pc),
             )
         }
-        Plan::Sort { keys, .. } => {
-            let sort_key_tags = TagSet::union_list(
+        Plan::DedupeBy { keys, order_by, .. } => {
+            let key_tags = TagSet::union_owned(
                 keys.iter()
-                    .filter_map(|(k, _)| tt.find_col(k).map(|c| &c.tags)),
+                    .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+            );
+            let ord_tags = TagSet::union_owned(
+                order_by
+                    .iter()
+                    .filter_map(|(k, _)| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+            );
+            Some(
+                PlanTy::Table(TableTy {
+                    cols: tt
+                        .cols
+                        .into_iter()
+                        .map(|c| ColSpec {
+                            agg_kind: AggKind::Raw,
+                            ..c
+                        })
+                        .collect(),
+                    row_tags: tt
+                        .row_tags
+                        .union(&key_tags)
+                        .union(&ord_tags)
+                        .union(&tt.order_tags),
+                    order_tags: tt.order_tags,
+                    ..TableTy::default()
+                })
+                .to_lty(cur_pc),
+            )
+        }
+        Plan::Sort { keys, .. } => {
+            let sort_key_tags = TagSet::union_owned(
+                keys.iter()
+                    .filter_map(|(k, _)| tt.find_col(k).map(|c| prog.col_full_tags(c))),
             );
             Some(
                 PlanTy::Table(TableTy {
@@ -3939,8 +7888,10 @@ fn infer_quick_plan_unary_step(
             )
         }
         Plan::GroupBy { keys, .. } => {
-            let key_tags =
-                TagSet::union_list(keys.iter().filter_map(|k| tt.find_col(k).map(|c| &c.tags)));
+            let key_tags = TagSet::union_owned(
+                keys.iter()
+                    .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+            );
             let out_cols = tt
                 .cols
                 .into_iter()
@@ -3971,7 +7922,7 @@ fn infer_quick_plan_unary_step(
             let group_keys = tt.grouped_by.clone().unwrap_or_default();
             let dk_tags = distinct_key
                 .as_deref()
-                .and_then(|dk| tt.find_col(dk).map(|c| c.tags.clone()))
+                .and_then(|dk| tt.find_col(dk).map(|c| prog.col_full_tags(c)))
                 .unwrap_or_default();
             let key_cols: Vec<ColSpec> = tt
                 .cols
@@ -3997,12 +7948,42 @@ fn infer_quick_plan_unary_step(
                 .to_lty(cur_pc),
             )
         }
+        Plan::SummaryPost { derives, drops, .. } => {
+            let mut cols = tt.cols;
+            for (n, re, kind) in derives {
+                let (s_ty, r_tags) = check_row_expr_arc(prog, env, &cols, re)
+                    .unwrap_or((ScalarTy::Unit, TagSet::empty()));
+                let nc = ColSpec {
+                    name: n.clone(),
+                    ty: s_ty,
+                    tags: r_tags,
+                    bucketed: false,
+                    agg_kind: *kind,
+                };
+                if let Some(slot) = cols.iter_mut().find(|c| c.name == *n) {
+                    *slot = nc;
+                } else {
+                    cols.push(nc);
+                }
+            }
+            let out_cols = cols
+                .into_iter()
+                .filter(|c| !drops.contains(&c.name))
+                .collect();
+            Some(
+                PlanTy::Table(TableTy {
+                    cols: out_cols,
+                    ..tt
+                })
+                .to_lty(cur_pc),
+            )
+        }
         Plan::SuppressSmallGroups { .. } => {
-            let raw_key_tags = TagSet::union_list(
+            let raw_key_tags = TagSet::union_owned(
                 tt.cols
                     .iter()
                     .filter(|c| c.agg_kind == AggKind::GroupKey && !c.bucketed)
-                    .map(|c| &c.tags),
+                    .map(|c| prog.col_full_tags(c)),
             );
             let out_cols = tt
                 .cols
@@ -4052,7 +8033,8 @@ fn infer_quick_plan_unary_step(
                     ..c
                 })
                 .collect();
-            let out_cols = apply_window_items(&tt.order_tags, raw_cols, items).ok()?;
+            let out_cols =
+                apply_window_items(&tt.row_tags.union(&tt.order_tags), raw_cols, items).ok()?;
             Some(
                 PlanTy::Table(TableTy {
                     cols: out_cols,
@@ -4063,31 +8045,11 @@ fn infer_quick_plan_unary_step(
                 .to_lty(cur_pc),
             )
         }
-        Plan::FillGaps { col, over, .. } => {
+        Plan::FillGaps {
+            col, over, fill, ..
+        } => {
             let t_col = tt.find_col(col)?;
-            let over_tags =
-                TagSet::union_list(over.iter().filter_map(|k| tt.find_col(k).map(|c| &c.tags)));
-            let new_row_tags = tt.row_tags.union(&t_col.tags).union(&over_tags);
-            let out_cols = tt
-                .cols
-                .iter()
-                .map(|c| {
-                    if c.name == *col || over.contains(&c.name) {
-                        ColSpec {
-                            agg_kind: AggKind::Raw,
-                            bucketed: false,
-                            ..c.clone()
-                        }
-                    } else {
-                        ColSpec {
-                            tags: c.tags.union(&new_row_tags).union(&tt.order_tags),
-                            agg_kind: AggKind::Raw,
-                            bucketed: false,
-                            ..c.clone()
-                        }
-                    }
-                })
-                .collect();
+            let (out_cols, new_row_tags) = fill_gaps_core_out_cols(&tt, t_col, col, over, fill);
             Some(
                 PlanTy::Table(TableTy {
                     cols: out_cols,
@@ -4189,7 +8151,49 @@ fn infer_quick_plan_unary_step(
                 .to_lty(cur_pc),
             )
         }
-        Plan::Pseudonymize { col, .. } => {
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => {
+            let mut out_cols: Vec<ColSpec> = tt
+                .cols
+                .into_iter()
+                .filter(|c| !cols.contains(&c.name))
+                .map(|c| ColSpec {
+                    agg_kind: AggKind::Raw,
+                    ..c
+                })
+                .collect();
+            out_cols.push(ColSpec {
+                name: names_to.clone(),
+                ty: ScalarTy::Text,
+                tags: TagSet::empty(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            out_cols.push(ColSpec {
+                name: values_to.clone(),
+                ty: value_ty.clone(),
+                tags: value_tags.clone(),
+                bucketed: false,
+                agg_kind: AggKind::Raw,
+            });
+            Some(
+                PlanTy::Table(TableTy {
+                    cols: out_cols,
+                    row_tags: tt.row_tags,
+                    order_tags: tt.order_tags,
+                    ..TableTy::default()
+                })
+                .to_lty(cur_pc),
+            )
+        }
+        Plan::Pseudonymize { col, clears, .. } => {
+            let clear_set = TagSet::of_list(clears.clone());
             let out_cols = tt
                 .cols
                 .into_iter()
@@ -4197,7 +8201,7 @@ fn infer_quick_plan_unary_step(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: c.tags.remove("pii").union(cur_pc),
+                            tags: c.tags.diff(&clear_set).union(cur_pc),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c
@@ -4399,8 +8403,12 @@ enum CheckTask<'a> {
         suffixes: &'a Option<(String, String)>,
     },
     FinishPlanUnion,
+    FinishPlanShuffle {
+        pc: TagSet,
+    },
     FinishPlanPseudo {
         col: &'a Ident,
+        clears: &'a [Ident],
         pc: TagSet,
     },
     FinishPlanUnary {
@@ -4414,7 +8422,6 @@ fn check_ir_iter(
     prog: &Program,
     in_spec: bool,
     init: CheckTask<'_>,
-    surface_ctor_labels: bool,
 ) -> Result<CheckedIr, CheckError> {
     let mut tasks = vec![init];
     let mut vals: Vec<CheckedIr> = Vec::new();
@@ -4908,9 +8915,32 @@ fn check_ir_iter(
                         verified_nfj,
                     });
                 }
-                Plan::Pseudonymize { input, col, secret } => {
+                Plan::Shuffle { input, seed } => {
+                    tasks.push(CheckTask::FinishPlanShuffle { pc: pc.clone() });
+                    tasks.push(CheckTask::Expr {
+                        env: env.clone(),
+                        jenv: ArcJoinEnv::empty(),
+                        pc: pc.clone(),
+                        expr: seed,
+                        verified_nfj,
+                    });
+                    tasks.push(CheckTask::Plan {
+                        env,
+                        pc,
+                        plan: input,
+                        verified_nfj,
+                    });
+                }
+                Plan::Pseudonymize {
+                    input,
+                    col,
+                    secret,
+                    version: _,
+                    clears,
+                } => {
                     tasks.push(CheckTask::FinishPlanPseudo {
                         col,
+                        clears,
                         pc: pc.clone(),
                     });
                     tasks.push(CheckTask::Expr {
@@ -4933,15 +8963,18 @@ fn check_ir_iter(
                 | Plan::Derive { input, .. }
                 | Plan::Filter { input, .. }
                 | Plan::Distinct { input, .. }
+                | Plan::DedupeBy { input, .. }
                 | Plan::Sort { input, .. }
                 | Plan::Limit { input, .. }
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
+                | Plan::SummaryPost { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
                 | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
                     tasks.push(CheckTask::FinishPlanUnary {
@@ -5040,7 +9073,7 @@ fn check_ir_iter(
                 let Some(scrut_lty) = vals.pop().map(CheckedIr::into_lty) else {
                     unreachable!("stack balanced");
                 };
-                let scrut_tags = scrut_lty.effective_tags();
+                let scrut_tags = scrut_lty.tags.clone();
                 let arm_pc = pc.union(&scrut_tags);
                 let specs = Arc::new(expected_case_specs(prog, &scrut_lty.ty, &scrut_tags)?);
                 let arm_ctors: Vec<Ident> = arms.iter().map(|a| a.ctor.clone()).collect();
@@ -5349,15 +9382,12 @@ fn check_ir_iter(
                 {
                     return err(format!("constructor '{ctor_name}' field type mismatch"));
                 }
-                let extra_arg_tags =
-                    TagSet::union_owned(arg_ltys.iter().zip(&c_decl.fields).map(|(arg, field)| {
-                        let tags = arg.effective_tags();
-                        if surface_ctor_labels {
-                            tags.diff(&field.effective_tags())
-                        } else {
-                            tags
-                        }
-                    }));
+                let extra_arg_tags = TagSet::union_owned(
+                    arg_ltys
+                        .iter()
+                        .zip(&c_decl.fields)
+                        .map(|(a, f)| a.tags.diff(&f.tags)),
+                );
                 vals.push(CheckedIr::LTy(LTy::new(
                     Ty::Data(type_name.clone()),
                     extra_arg_tags.union(&pc),
@@ -5401,7 +9431,7 @@ fn check_ir_iter(
                 let Some(m_lty) = vals.pop().map(CheckedIr::into_lty) else {
                     unreachable!("stack balanced");
                 };
-                if m_lty.ty == Ty::Text && m_lty.tags.is_subset(&pc) {
+                if m_lty.ty == Ty::Text && prog.lty_full_tags(&m_lty).is_subset(&pc) {
                     vals.push(CheckedIr::LTy(LTy::new(Ty::Unit, pc)));
                 } else {
                     return err("Fail message must be Text with tags bounded by pc");
@@ -5459,9 +9489,10 @@ fn check_ir_iter(
                 match (l_plan, r_plan) {
                     (PlanTy::Table(l_tt), PlanTy::Table(r_tt)) => {
                         let key_pairs = resolve_join_pairs(&l_tt, &r_tt, on)?;
-                        let on_tags = TagSet::union_owned(
-                            key_pairs.iter().map(|(lc, rc)| lc.tags.union(&rc.tags)),
-                        );
+                        let on_tags =
+                            TagSet::union_owned(key_pairs.iter().map(|(lc, rc)| {
+                                prog.col_full_tags(lc).union(&prog.col_full_tags(rc))
+                            }));
                         let joined_cols =
                             build_joined_cols(kind, &l_tt.cols, &r_tt.cols, on, suffixes)?;
                         let new_row_tags = l_tt.row_tags.union(&r_tt.row_tags).union(&on_tags);
@@ -5507,15 +9538,49 @@ fn check_ir_iter(
                     _ => return err("Union inputs must be statically typed Tables"),
                 }
             }
-            CheckTask::FinishPlanPseudo { col, pc } => {
+            CheckTask::FinishPlanShuffle { pc } => {
+                let (Some(seed_lty), Some(in_plan)) = (
+                    vals.pop().map(CheckedIr::into_lty),
+                    vals.pop().map(CheckedIr::into_plan_ty),
+                ) else {
+                    unreachable!("stack balanced");
+                };
+                match (in_plan, seed_lty.ty) {
+                    (PlanTy::Table(tt), Ty::Int) => {
+                        let out_cols = tt
+                            .cols
+                            .into_iter()
+                            .map(|c| ColSpec {
+                                agg_kind: AggKind::Raw,
+                                ..c
+                            })
+                            .collect();
+                        vals.push(CheckedIr::PlanTy(PlanTy::Table(TableTy {
+                            cols: out_cols,
+                            row_tags: tt.row_tags,
+                            order_tags: seed_lty.tags.union(&pc),
+                            grouped_by: None,
+                            summarized: false,
+                            distinct_by: None,
+                        })));
+                    }
+                    (PlanTy::Dynamic(_), _) => return err("cannot Shuffle on DynamicTable"),
+                    _ => return err("Shuffle seed must have type Int"),
+                }
+            }
+            CheckTask::FinishPlanPseudo { col, clears, pc } => {
                 let (Some(sec_lty), Some(in_plan)) = (
                     vals.pop().map(CheckedIr::into_lty),
                     vals.pop().map(CheckedIr::into_plan_ty),
                 ) else {
                     unreachable!("stack balanced");
                 };
+                let clear_set = TagSet::of_list(clears.to_vec());
                 match (in_plan, sec_lty.ty) {
                     (PlanTy::Table(tt), Ty::Secret(_)) => {
+                        if clears.is_empty() || !valid_tag_set(prog, &clear_set) {
+                            return err("Pseudonymize clears list must be non-empty and valid");
+                        }
                         let Some(target_col) = tt.find_col(col) else {
                             return err(format!("unknown column '{col}' in Pseudonymize"));
                         };
@@ -5524,7 +9589,8 @@ fn check_ir_iter(
                                 .tags
                                 .is_subset(&TagSet::singleton("secret").union(&pc))
                         {
-                            let cleared_tags = target_col.tags.remove("pii").union(&pc);
+                            let cleared_tags =
+                                prog.col_full_tags(target_col).diff(&clear_set).union(&pc);
                             let out_cols = tt
                                 .cols
                                 .into_iter()
@@ -5601,7 +9667,6 @@ pub fn check_expr(
             expr,
             verified_nfj: false,
         },
-        false,
     )
     .map(CheckedIr::into_lty)
 }
@@ -5614,18 +9679,6 @@ pub(crate) fn check_expr_arc(
     expr: &Expr,
     verified_nfj: bool,
 ) -> Result<LTy, CheckError> {
-    check_expr_arc_with_ctor_labels(prog, env, pc, in_spec, expr, verified_nfj, false)
-}
-
-fn check_expr_arc_with_ctor_labels(
-    prog: &Program,
-    env: &ArcTyEnv,
-    pc: &TagSet,
-    in_spec: bool,
-    expr: &Expr,
-    verified_nfj: bool,
-    surface_ctor_labels: bool,
-) -> Result<LTy, CheckError> {
     check_ir_iter(
         prog,
         in_spec,
@@ -5636,7 +9689,6 @@ fn check_expr_arc_with_ctor_labels(
             expr,
             verified_nfj,
         },
-        surface_ctor_labels,
     )
     .map(CheckedIr::into_lty)
 }
@@ -5669,7 +9721,6 @@ pub(crate) fn check_plan_arc(
             plan,
             verified_nfj,
         },
-        false,
     )
     .map(CheckedIr::into_plan_ty)
 }
@@ -5847,10 +9898,10 @@ fn check_plan_unary_step(
                 if !keys_ok {
                     return err("Distinct references missing or non-equatable columns");
                 }
-                let key_tags = TagSet::union_list(
+                let key_tags = TagSet::union_owned(
                     key_names
                         .iter()
-                        .filter_map(|k| tt.find_col(k).map(|c| &c.tags)),
+                        .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
                 );
                 let ord_dep = if key_names.len() == tt.cols.len() {
                     TagSet::empty()
@@ -5875,6 +9926,57 @@ fn check_plan_unary_step(
             }
             PlanTy::Dynamic(_) => err("cannot Distinct on DynamicTable"),
         },
+        Plan::DedupeBy { keys, order_by, .. } => match in_plan {
+            PlanTy::Table(tt) => {
+                let ord_names: Vec<Ident> = order_by.iter().map(|(k, _)| k.clone()).collect();
+                if keys.is_empty() || !distinct_idents(keys) || !distinct_idents(&ord_names) {
+                    return err(
+                        "DedupeBy requires non-empty distinct keys and distinct order_by columns",
+                    );
+                }
+                if !keys.iter().all(|k| {
+                    tt.find_col(k)
+                        .is_some_and(|c| is_equatable_ty(&c.ty.to_ty()))
+                }) {
+                    return err("DedupeBy keys must exist and be equatable");
+                }
+                if !ord_names.iter().all(|k| {
+                    tt.find_col(k)
+                        .is_some_and(|c| is_ordered_scalar_ty(&base_of_scalar(&c.ty).to_ty()))
+                }) {
+                    return err("DedupeBy order_by columns must exist and be ordered");
+                }
+                let key_tags = TagSet::union_owned(
+                    keys.iter()
+                        .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+                );
+                let ord_tags = TagSet::union_owned(
+                    ord_names
+                        .iter()
+                        .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+                );
+                Ok(PlanTy::Table(TableTy {
+                    cols: tt
+                        .cols
+                        .into_iter()
+                        .map(|c| ColSpec {
+                            agg_kind: AggKind::Raw,
+                            ..c
+                        })
+                        .collect(),
+                    row_tags: tt
+                        .row_tags
+                        .union(&key_tags)
+                        .union(&ord_tags)
+                        .union(&tt.order_tags),
+                    order_tags: tt.order_tags,
+                    grouped_by: None,
+                    summarized: false,
+                    distinct_by: None,
+                }))
+            }
+            PlanTy::Dynamic(_) => err("cannot DedupeBy on DynamicTable"),
+        },
         Plan::Sort { keys, .. } => match in_plan {
             PlanTy::Table(tt) => {
                 let key_names: Vec<Ident> = keys.iter().map(|(k, _)| k.clone()).collect();
@@ -5887,10 +9989,10 @@ fn check_plan_unary_step(
                 if !keys_ok {
                     return err("Sort requires non-empty distinct ordered columns");
                 }
-                let sort_key_tags = TagSet::union_list(
+                let sort_key_tags = TagSet::union_owned(
                     key_names
                         .iter()
-                        .filter_map(|k| tt.find_col(k).map(|c| &c.tags)),
+                        .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
                 );
                 Ok(PlanTy::Table(TableTy {
                     cols: tt
@@ -5945,8 +10047,10 @@ fn check_plan_unary_step(
                         "GroupBy references duplicate, missing, or non-equatable key columns",
                     );
                 }
-                let key_tags =
-                    TagSet::union_list(keys.iter().filter_map(|k| tt.find_col(k).map(|c| &c.tags)));
+                let key_tags = TagSet::union_owned(
+                    keys.iter()
+                        .filter_map(|k| tt.find_col(k).map(|c| prog.col_full_tags(c))),
+                );
                 let out_cols = tt
                     .cols
                     .into_iter()
@@ -5983,7 +10087,7 @@ fn check_plan_unary_step(
                     Some(dk) => match tt.find_col(dk) {
                         Some(c) => {
                             if is_equatable_ty(&c.ty.to_ty()) {
-                                c.tags.clone()
+                                prog.col_full_tags(c)
                             } else {
                                 return err(format!("distinctKey '{dk}' must be equatable"));
                             }
@@ -6018,6 +10122,41 @@ fn check_plan_unary_step(
             }
             PlanTy::Dynamic(_) => err("cannot Summarize on DynamicTable"),
         },
+        Plan::SummaryPost { derives, drops, .. } => match in_plan {
+            PlanTy::Table(tt) => {
+                if !tt.summarized {
+                    return err("summaryPost requires immediately summarized input table");
+                }
+                let out_cols0 = apply_summary_derives_arc(prog, env, &tt.cols, derives)?;
+                let gks = tt.grouped_by.as_deref().unwrap_or(&[]);
+                if !distinct_idents(drops)
+                    || !drops
+                        .iter()
+                        .all(|d| !gks.contains(d) && out_cols0.iter().any(|c| c.name == *d))
+                {
+                    return err(
+                        "summaryPost drops must be distinct existing non-group-key columns",
+                    );
+                }
+                let out_cols: Vec<ColSpec> = out_cols0
+                    .into_iter()
+                    .filter(|c| !drops.contains(&c.name))
+                    .collect();
+                let out_names: Vec<Ident> = out_cols.iter().map(|c| c.name.clone()).collect();
+                if out_cols.is_empty() || !distinct_idents(&out_names) {
+                    return err("summaryPost output columns must be non-empty and distinct");
+                }
+                Ok(PlanTy::Table(TableTy {
+                    cols: out_cols,
+                    row_tags: tt.row_tags,
+                    order_tags: tt.order_tags,
+                    grouped_by: tt.grouped_by,
+                    summarized: true,
+                    distinct_by: tt.distinct_by,
+                }))
+            }
+            PlanTy::Dynamic(_) => err("cannot summaryPost on DynamicTable"),
+        },
         Plan::SuppressSmallGroups {
             min_k,
             distinct_by,
@@ -6041,11 +10180,11 @@ fn check_plan_unary_step(
                         "SuppressSmallGroups distinct_by must match Summarize distinct_key",
                     );
                 }
-                let raw_key_tags = TagSet::union_list(
+                let raw_key_tags = TagSet::union_owned(
                     tt.cols
                         .iter()
                         .filter(|c| c.agg_kind == AggKind::GroupKey && !c.bucketed)
-                        .map(|c| &c.tags),
+                        .map(|c| prog.col_full_tags(c)),
                 );
                 let new_row_tags = raw_key_tags.union(pc);
                 let out_cols = tt
@@ -6152,43 +10291,18 @@ fn check_plan_unary_step(
                         "SuppressSmallCells cannot run while row-level [pii] or [secret] tags remain",
                     );
                 }
-                if tt
-                    .cols
-                    .iter()
-                    .any(|c| c.tags.contains("pii") || c.tags.contains("secret"))
-                {
+                if tt.cols.iter().any(|c| {
+                    let full = prog.col_full_tags(c);
+                    full.contains("pii") || full.contains("secret")
+                }) {
                     return err(
                         "SuppressSmallCells cannot run while any column still carries [pii] or [secret]",
                     );
                 }
-                let filter_kept = |tags: &TagSet| {
-                    TagSet::of_list(
-                        tags.elems()
-                            .iter()
-                            .filter(|t| t.as_str() == "pii" || t.as_str() == "secret")
-                            .cloned()
-                            .collect(),
-                    )
-                };
-                let out_cols = tt
-                    .cols
-                    .into_iter()
-                    .map(|c| {
-                        let clear = by_cols.contains(&c.name) || c.bucketed;
-                        ColSpec {
-                            tags: if clear {
-                                filter_kept(&c.tags).union(pc)
-                            } else {
-                                c.tags.clone()
-                            },
-                            agg_kind: AggKind::Raw,
-                            ..c
-                        }
-                    })
-                    .collect();
+                let out_cols = suppress_small_cells_cols(pc, by_cols, &tt.cols);
                 Ok(PlanTy::Table(TableTy {
                     cols: out_cols,
-                    row_tags: filter_kept(&tt.row_tags).union(pc),
+                    row_tags: cell_kept_tags(&tt.row_tags).union(pc),
                     order_tags: tt.order_tags,
                     grouped_by: None,
                     summarized: false,
@@ -6210,7 +10324,8 @@ fn check_plan_unary_step(
                         ..c
                     })
                     .collect();
-                let out_cols = apply_window_items(&tt.order_tags, raw_cols, items)?;
+                let out_cols =
+                    apply_window_items(&tt.row_tags.union(&tt.order_tags), raw_cols, items)?;
                 let names: Vec<Ident> = out_cols.iter().map(|c| c.name.clone()).collect();
                 if distinct_idents(&names) {
                     Ok(PlanTy::Table(TableTy {
@@ -6255,38 +10370,19 @@ fn check_plan_unary_step(
                     .iter()
                     .filter(|c| c.name != *col && !over.contains(&c.name))
                     .all(|c| match fill.iter().find(|(fn_, _)| *fn_ == c.name) {
-                        Some((_, lit)) => check_literal(prog, &TagSet::empty(), lit)
-                            .is_ok_and(|lty| lty.ty == c.ty.to_ty()),
-                        None => c.ty == ensure_option_scalar(&c.ty),
+                        Some((_, lit)) => {
+                            check_literal(prog, &TagSet::empty(), lit).is_ok_and(|lty| {
+                                lty.ty == c.ty.to_ty() || lty.ty == base_of_scalar(&c.ty).to_ty()
+                            })
+                        }
+                        None => true,
                     });
                 if !fill_ok {
                     return err(
                         "FillGaps requires type-matching fill literals for non-nullable non-key columns",
                     );
                 }
-                let over_tags =
-                    TagSet::union_list(over.iter().filter_map(|k| tt.find_col(k).map(|c| &c.tags)));
-                let new_row_tags = tt.row_tags.union(&t_col.tags).union(&over_tags);
-                let out_cols = tt
-                    .cols
-                    .iter()
-                    .map(|c| {
-                        if c.name == *col || over.contains(&c.name) {
-                            ColSpec {
-                                agg_kind: AggKind::Raw,
-                                bucketed: false,
-                                ..c.clone()
-                            }
-                        } else {
-                            ColSpec {
-                                tags: c.tags.union(&new_row_tags).union(&tt.order_tags),
-                                agg_kind: AggKind::Raw,
-                                bucketed: false,
-                                ..c.clone()
-                            }
-                        }
-                    })
-                    .collect();
+                let (out_cols, new_row_tags) = fill_gaps_core_out_cols(&tt, t_col, col, over, fill);
                 Ok(PlanTy::Table(TableTy {
                     cols: out_cols,
                     row_tags: new_row_tags,
@@ -6365,6 +10461,74 @@ fn check_plan_unary_step(
                 }
             }
             PlanTy::Dynamic(_) => err("cannot PivotWider on DynamicTable"),
+        },
+        Plan::PivotLonger {
+            cols,
+            names_to,
+            values_to,
+            value_ty,
+            value_tags,
+            ..
+        } => match in_plan {
+            PlanTy::Table(tt) => {
+                if cols.is_empty()
+                    || !distinct_idents(cols)
+                    || names_to.is_empty()
+                    || values_to.is_empty()
+                    || names_to == values_to
+                {
+                    return err(
+                        "PivotLonger requires non-empty distinct cols and distinct non-empty namesTo/valuesTo",
+                    );
+                }
+                if !valid_scalar_ty(prog, value_ty) || !valid_tag_set(prog, value_tags) {
+                    return err("PivotLonger invalid value type or tags");
+                }
+                if !cols.iter().all(|cn| {
+                    tt.find_col(cn).is_some_and(|c| {
+                        can_coerce_scalar_ty(&c.ty, value_ty) && c.tags.is_subset(value_tags)
+                    })
+                }) {
+                    return err("PivotLonger columns missing, non-coercible, or exceed valueTags");
+                }
+                let mut out_cols: Vec<ColSpec> = tt
+                    .cols
+                    .into_iter()
+                    .filter(|c| !cols.contains(&c.name))
+                    .map(|c| ColSpec {
+                        agg_kind: AggKind::Raw,
+                        ..c
+                    })
+                    .collect();
+                out_cols.push(ColSpec {
+                    name: names_to.clone(),
+                    ty: ScalarTy::Text,
+                    tags: TagSet::empty(),
+                    bucketed: false,
+                    agg_kind: AggKind::Raw,
+                });
+                out_cols.push(ColSpec {
+                    name: values_to.clone(),
+                    ty: value_ty.clone(),
+                    tags: value_tags.clone(),
+                    bucketed: false,
+                    agg_kind: AggKind::Raw,
+                });
+                let names: Vec<Ident> = out_cols.iter().map(|c| c.name.clone()).collect();
+                if distinct_idents(&names) {
+                    Ok(PlanTy::Table(TableTy {
+                        cols: out_cols,
+                        row_tags: tt.row_tags,
+                        order_tags: tt.order_tags,
+                        grouped_by: None,
+                        summarized: false,
+                        distinct_by: None,
+                    }))
+                } else {
+                    err("PivotLonger output names collide with retained ID columns")
+                }
+            }
+            PlanTy::Dynamic(_) => err("cannot PivotLonger on DynamicTable"),
         },
         Plan::Crosstab {
             rows_col,
@@ -6454,6 +10618,9 @@ fn check_data_decls(prog: &Program) -> Result<(), CheckError> {
     let names: Vec<Ident> = prog.datas.iter().map(|d| d.name.clone()).collect();
     if !distinct_idents(&names) {
         return err("duplicate data type names");
+    }
+    if !prog.is_data_tag_closed() {
+        return err("data type recursive tag closure violated");
     }
     let ok = prog.datas.iter().all(|d| {
         let ctor_names: Vec<Ident> = d.ctors.iter().map(|c| c.name.clone()).collect();
@@ -6584,17 +10751,24 @@ fn run_is_pure(mut stack: Vec<PureWork<'_>>) -> bool {
                 | Plan::Derive { input, .. }
                 | Plan::Filter { input, .. }
                 | Plan::Distinct { input, .. }
+                | Plan::DedupeBy { input, .. }
                 | Plan::Sort { input, .. }
                 | Plan::Limit { input, .. }
                 | Plan::GroupBy { input, .. }
                 | Plan::Summarize { input, .. }
+                | Plan::SummaryPost { input, .. }
                 | Plan::SuppressSmallGroups { input, .. }
                 | Plan::SuppressSmallCells { input, .. }
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => stack.push(PureWork::Plan(input)),
+                Plan::Shuffle { input, seed } => {
+                    stack.push(PureWork::Expr(seed));
+                    stack.push(PureWork::Plan(input));
+                }
                 Plan::Join { left, right, .. } | Plan::Union { left, right } => {
                     stack.push(PureWork::Plan(right));
                     stack.push(PureWork::Plan(left));
@@ -6629,17 +10803,14 @@ pub fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::Declassify(_)
     )
 }
 
-fn check_fun_decl(
-    prog: &Program,
-    f: &FunDecl,
-    surface_ctor_labels: bool,
-) -> Result<(), CheckError> {
+fn check_fun_decl(prog: &Program, f: &FunDecl) -> Result<(), CheckError> {
     let p_names: Vec<Ident> = f.params.iter().map(|(n, _)| n.clone()).collect();
     if !distinct_idents(&p_names) {
         return err(format!(
@@ -6681,19 +10852,14 @@ fn check_fun_decl(
     }
     let body_env: TyEnv = f.params.iter().rev().cloned().collect();
     let arc_env = ArcTyEnv::from_slice(&body_env);
-    let body_lty = check_expr_arc_with_ctor_labels(
-        prog,
-        &arc_env,
-        &f.pc,
-        f.kind.is_spec(),
-        &f.body,
-        true,
-        surface_ctor_labels,
-    )?;
+    let body_lty = check_expr_arc(prog, &arc_env, &f.pc, f.kind.is_spec(), &f.body, true)?;
     if lty_subtype(&body_lty, &f.ret) {
         Ok(())
     } else {
-        err(format!("function '{}' body return LTy mismatch", f.name))
+        err(format!(
+            "function '{}' body return LTy mismatch (body={body_lty:?}, expected={:?})",
+            f.name, f.ret
+        ))
     }
 }
 
@@ -6711,6 +10877,12 @@ fn check_policy_wf(prog: &Program) -> Result<(), CheckError> {
         && p.allow_local_socket
             .iter()
             .all(|(_, ts)| valid_tag_set(prog, ts))
+        && p.allow_s3_list
+            .iter()
+            .chain(&p.allow_s3_read)
+            .all(|(target, ts)| {
+                crate::net::s3::Scope::parse(target).is_ok() && valid_tag_set(prog, ts)
+            })
         && p.allow_write.iter().all(|r| valid_tag_set(prog, &r.tags))
     {
         Ok(())
@@ -6722,17 +10894,13 @@ fn check_policy_wf(prog: &Program) -> Result<(), CheckError> {
 /// Complete decidable static checker for Dana Core IR v0.1 programs.
 /// Note: `prog.metadata` is intentionally never inspected.
 pub fn check_program(prog: &Program) -> Result<(), CheckError> {
-    with_large_stack(|| check_program_inner(prog, false))
+    with_large_stack(|| check_program_inner(prog))
 }
 
-/// Diagnose a known surface/Core constructor label discrepancy. A success here
-/// is not Core verification and must never be used to issue a certificate.
-pub(crate) fn check_surface_ctor_labels(prog: &Program) -> Result<(), CheckError> {
-    with_large_stack(|| check_program_inner(prog, true))
-}
-
-fn check_program_inner(prog: &Program, surface_ctor_labels: bool) -> Result<(), CheckError> {
-    if prog.version.major != 0 || prog.version.minor != 1 {
+fn check_program_inner(prog: &Program) -> Result<(), CheckError> {
+    if !((prog.version.major == 1 && prog.version.minor == 0)
+        || (prog.version.major == 0 && prog.version.minor == 1))
+    {
         return err(format!(
             "unsupported Dana Core version {}.{}",
             prog.version.major, prog.version.minor
@@ -6755,7 +10923,7 @@ fn check_program_inner(prog: &Program, surface_ctor_labels: bool) -> Result<(), 
         return err("duplicate function names");
     }
     for f in &prog.funs {
-        check_fun_decl(prog, f, surface_ctor_labels).map_err(|e| CheckError {
+        check_fun_decl(prog, f).map_err(|e| CheckError {
             function: Some(f.name.clone()),
             ..e
         })?;

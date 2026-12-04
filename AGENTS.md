@@ -22,9 +22,11 @@ Pilots (**v0.5, pre-1.0**), real-world dogfood hardening (**v0.6**), capability-
 HTTP/UDS networking (**v0.7**), and Wave 0 + Step 1 security/privacy/soundness/supply-chain hardening through **v0.7.3** —
 are complete (`coerce_expr` structural type + recursive container tag soundness, `order_tags` propagation, `RawReadDB` `allows:` `schema.lock` verification, `files.open_sqlite` workspace confinement, pinned Ed25519 attestation, vendored static SQLite 3.54.1 amalgamation in `third_party/sqlite/`, Wave 3 dead-prototype cleanup, LSP/lineage/twin/MCP/kernel hardening, and honest DuckDB/Polars/Pandas/stdlib W1–W5 benchmarks). Wave 4 (Five-Minute Depth) closed the first-use defects filed as issues #2–#12 and
 #14–#18: instant mode (`dana q`, `peek`, `diff`, `trace`, `twin` and the MCP `query_dana` tool)
-loads through the columnar readers, and `dana check` reports whether a program is inside the
-Lean-verified Core IR v0.1 subset. That subset is narrow today: all 13 verified examples compile
-as `surface-checked`, each naming the first construct that puts it outside.
+loads through the columnar readers. Step 2 (**Core IR v1.0** total lowering, pre-1.0) unified
+the `Case`/`try` rule in Lean 4 and Rust (`formal/DanaCore/` + `src/runtime/lower_core.rs`),
+made `core::check_program` mandatory in `lower_program`, verified **13 / 13** examples and **6 / 6**
+benchmarks as `core-v1.0-lean-verified` (and `ok` under `danacore check`), and added the 2,100+
+case surface differential suite (`tests/differential_surface_e2e.rs` in `make test-diff`).
 **`v1.0` GA is intentionally held** for sustained production soak and final
 hardening sign-off. Run `make check-all` (or `make check-v07`) after
 changes to `grammar/`, `examples/`, `formal/`, `src/`, or `docs/reference/README.md`. The verified corpus contains 13 example scripts: 11 top-level

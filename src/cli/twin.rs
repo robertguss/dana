@@ -285,23 +285,22 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
         }
     }
 
-    let sources = match load_twin_sources(db_uri.as_deref(), &from_specs, &cwd) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("dana twin: {e}");
-            return 1;
-        }
+    let extract_opts = TwinExtractOpts {
+        min_group_size,
+        epsilon,
+        explicit_fks: fks,
     };
-
-    let profile = match extract_multi_table_profile(
-        &sources,
-        &TwinExtractOpts {
-            min_group_size,
-            epsilon,
-            explicit_fks: fks,
-        },
-    ) {
-        Ok(p) => p,
+    let streamed = match (db_uri.as_deref(), from_specs.as_slice()) {
+        (None, [source]) => {
+            crate::formats::twin::extract_streamed_csv_twin(source, &cwd, &extract_opts, seed)
+        }
+        _ => None,
+    };
+    let profile = match streamed.unwrap_or_else(|| {
+        let sources = load_twin_sources(db_uri.as_deref(), &from_specs, &cwd)?;
+        extract_multi_table_profile(&sources, &extract_opts)
+    }) {
+        Ok(profile) => profile,
         Err(e) => {
             eprintln!("dana twin: {e}");
             return 1;

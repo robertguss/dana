@@ -24,7 +24,7 @@ pub mod twin;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Cursor, IsTerminal};
+use std::io::{self, BufWriter, Cursor, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::attest::{
@@ -75,12 +75,12 @@ USAGE:
 COMMANDS:
   check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
       Parse, type-check, privacy-check, and verify Dana source file(s) (with offline schema.lock).
-  run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest] [--attest-key FILE] [--ephemeral-dev-key] [--emit-core] [--json] <FILE> [-- ARGS...]
+  run [--threads N] [--memory-limit SIZE] [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest] [--attest-key FILE] [--ephemeral-dev-key] [--emit-core] [--json] <FILE> [-- ARGS...]
       Compile and execute a Dana program's `main` function (vectorized columnar VM + SQL pushdown
       by default; pass `--oracle` for the reference row-by-row engine or `--json` for structured
       JSON output). `Secret(\"name\")` resolves from uppercase environment variable `NAME` (e.g.
       `FERPA_SALT=...` for `Secret(\"ferpa_salt\")`).
-  dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+  dry-run [--threads N] [--memory-limit SIZE] [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
       Execute strictly read-only, printing redacted WriteTable diffs and suppressing disk/DB/network writes.
   kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
       Start a reactive, privacy-redacted loopback HTTP/JSON kernel for notebooks and tooling.
@@ -94,7 +94,7 @@ COMMANDS:
       Start a safe read-only, privacy-redacted interactive REPL (or run a one-liner via `--eval`).
   peek <SOURCE> [--policy FILE] [--show-sensitive TAGS] [--sheet NAME] [--hive|--no-hive] [--union-by-name] [--eject-out FILE.dana]
       Launch the zero-boilerplate interactive TUI data explorer with auto-PII masking and `e` Eject Button.
-  q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]
+  q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] [\"<pipeline>\"]
       Run a privacy-checked Dana pipeline directly over files, globs, stdin (`-`), SQLite (`file.db::table`), or Postgres.
   diff [--key .col] [--format terminal|markdown|html|json] [--policy FILE] [--show-sensitive TAGS] [--fail-on-regression] <LEFT> <RIGHT>
       Compare datasets (schema, key rows, KS/PSI statistical drift, privacy regressions) or git revisions (`--git REV1 REV2 -- script.dana`).
@@ -827,6 +827,23 @@ fn parse_positive_usize_flag(cmd_name: &str, flag: &str, raw: &str) -> Result<us
     Ok(parsed)
 }
 
+pub(crate) fn parse_memory_limit(raw: &str) -> Result<usize, String> {
+    let end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let scale = match raw[end..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        _ => return Err("expected a positive size in bytes, KiB, MiB, or GiB".to_string()),
+    };
+    raw[..end]
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "expected a positive size in bytes, KiB, MiB, or GiB".to_string())
+}
+
 fn cmd_test(args: &[String]) -> i32 {
     let mut use_oracle = false;
     let mut oracle_steps: Option<usize> = None;
@@ -1124,10 +1141,33 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let mut script_path: Option<PathBuf> = None;
     let mut prog_args = Vec::new();
     let mut i = 0;
+    let mut max_threads = None;
+    let mut memory_limit = None;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = arg.strip_prefix("--oracle-steps=") {
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        if matches!(flag, "--threads" | "--memory-limit") {
+            let raw = if let Some((_, value)) = arg.split_once('=') {
+                Some(value)
+            } else {
+                i += 1;
+                args.get(i).map(String::as_str)
+            };
+            let result = match (flag, raw) {
+                ("--threads", Some(raw)) => {
+                    parse_positive_usize_flag(cmd_name, flag, raw).map(|n| max_threads = Some(n))
+                }
+                ("--memory-limit", Some(raw)) => {
+                    parse_memory_limit(raw).map(|n| memory_limit = Some(n))
+                }
+                _ => Err("missing flag value".to_string()),
+            };
+            if let Err(e) = result {
+                eprintln!("{cmd_name}: {flag}: {e}");
+                return 2;
+            }
+        } else if let Some(val) = arg.strip_prefix("--oracle-steps=") {
             if oracle_steps.is_some() {
                 eprintln!("{cmd_name}: duplicate `--oracle-steps` flag");
                 return 2;
@@ -1360,11 +1400,11 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 "--help" | "-h" if script_path.is_none() => {
                     if dry_run {
                         println!(
-                            "usage: dana dry-run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana dry-run [--threads N] [--memory-limit SIZE] [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]"
                         );
                     } else {
                         println!(
-                            "usage: dana run [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest (--attest-key FILE | --ephemeral-dev-key)] [--emit-core] [--json] <FILE> [-- ARGS...]"
+                            "usage: dana run [--threads N] [--memory-limit SIZE] [--oracle] [--oracle-steps N] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--secret-file Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest (--attest-key FILE | --ephemeral-dev-key)] [--emit-core] [--json] <FILE> [-- ARGS...]"
                         );
                     }
                     return 0;
@@ -1450,7 +1490,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
             }
             None => {
                 eprintln!(
-                    "dana run --emit-core: program uses Phase 2/3 runtime extensions outside Core IR v0.1"
+                    "dana run --emit-core: internal error — Core IR v1.0 program was not materialized"
                 );
                 return 1;
             }
@@ -1494,6 +1534,7 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         args: prog_args,
+        memory_limit,
         allow_export,
         work_dir: None,
         live_io: true,
@@ -1523,7 +1564,10 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
     let res = if use_oracle {
         run_exec_program(&lowered.exec, &cfg)
     } else {
-        let vm_cfg = VmConfig::default();
+        let vm_cfg = VmConfig {
+            max_threads,
+            ..VmConfig::default()
+        };
         run_exec_program_vm(&lowered.exec, &cfg, &vm_cfg)
     };
     if let (Some(sink), Some(keypair), RunResult::Ok { exit_code: 0, .. }) =
@@ -1570,8 +1614,16 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     provenance_complete: Some(entry.is_private && !collected.has_untracked_inputs),
                     created_at_unix: unix_timestamp_now(),
                 };
+                let target = entry.staged.target.clone();
+                let mut magic = [0; 6];
+                let is_arrow = File::open(entry.staged.path())
+                    .and_then(|mut file| file.read_exact(&mut magic))
+                    .is_ok()
+                    && &magic == b"ARROW1";
                 match prepare_attestation(entry.staged, payload, keypair, entry.is_private) {
-                    Ok(attestation) => prepared.push(attestation),
+                    Ok(attestation) => {
+                        prepared.push((entry.is_private, is_arrow, target, attestation))
+                    }
                     Err(err) => {
                         eprintln!(
                             "{cmd_name} --attest: failed to attest `{}`: {err}",
@@ -1581,10 +1633,19 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                     }
                 }
             }
-            for attestation in prepared {
-                if let Err(err) = attestation.publish() {
-                    eprintln!("{cmd_name} --attest: failed to publish: {err}");
-                    return 1;
+            for (is_private, is_arrow, target, attestation) in prepared {
+                match attestation.publish().and_then(|receipt| {
+                    if is_arrow {
+                        crate::runtime::exec::write_arrow_signature(&target, &receipt, is_private)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        eprintln!("{cmd_name} --attest: failed to publish: {err}");
+                        return 1;
+                    }
                 }
             }
         }

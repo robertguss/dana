@@ -26,6 +26,8 @@ use crate::vm::ops::VmTable;
 
 #[derive(Clone, Debug, Default)]
 pub struct InstantLoadOpts {
+    pub max_threads: Option<usize>,
+    pub memory_limit: Option<usize>,
     pub format: Option<InferFormat>,
     pub sheet: Option<String>,
     pub hive_partitioning: Option<bool>,
@@ -393,6 +395,25 @@ enum FileKind {
     Parquet,
     Xlsx,
     Jsonl,
+}
+
+pub(crate) fn instant_csv_file(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+) -> Option<(PathBuf, u8)> {
+    if spec == "-"
+        || split_db_table_spec(spec).is_some()
+        || has_glob_meta(spec)
+        || opts.hive_partitioning == Some(true)
+    {
+        return None;
+    }
+    let path = resolve_path(spec, base_dir);
+    match file_kind(&path, opts.format) {
+        FileKind::Delimited(delimiter) => Some((path, delimiter)),
+        FileKind::Parquet | FileKind::Xlsx | FileKind::Jsonl => None,
+    }
 }
 
 fn file_kind(path: &Path, format: Option<InferFormat>) -> FileKind {
@@ -849,4 +870,169 @@ pub fn table_sensitivity_summary(cols: &[ColSpec]) -> Vec<String> {
         }
     }
     tags.into_keys().collect()
+}
+
+pub(crate) fn load_csv_preview(
+    spec: &str,
+    base_dir: &Path,
+    opts: &InstantLoadOpts,
+    preview_rows: usize,
+) -> Option<Result<(LoadedSource, usize), String>> {
+    use crate::formats::csv::{CsvScanOptions, scan_csv_chunks};
+    use crate::formats::infer::{INSTANT_SAMPLE_ROWS, TAG_SCAN_VALUES, infer_csv_sample};
+    use crate::vm::morsel::MorselPool;
+
+    let (path, delimiter) = instant_csv_file(spec, base_dir, opts)?;
+    let schema_name = default_schema_name_from_path(&path);
+    let open = || open_auto_decoded_file(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut inferred = infer_csv_sample(
+        open().ok()?,
+        &schema_name,
+        delimiter,
+        INSTANT_SAMPLE_ROWS,
+        TAG_SCAN_VALUES,
+    )
+    .ok()??;
+    let pool = match MorselPool::new(opts.max_threads) {
+        Ok(pool) => pool,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    for _ in 0..2 {
+        let schema = inferred.to_tagged_table_ty();
+        let projection: Vec<_> = if preview_rows == 0 {
+            Vec::new()
+        } else {
+            schema.cols.iter().map(|col| col.name.clone()).collect()
+        };
+        let types: Vec<_> = inferred.cols.iter().map(|c| (c.ty, c.nullable)).collect();
+        let mut new_types = types.clone();
+        let mut count = 0;
+        let mut remaining = preview_rows;
+        let mut batches = Vec::new();
+        let reader = open().ok()?;
+        let result = scan_csv_chunks(
+            reader,
+            &schema,
+            &projection,
+            CsvScanOptions {
+                delimiter,
+                batch_size: BATCH_SIZE,
+                read: Default::default(),
+                collect_bad: false,
+            },
+            &pool,
+            Some(types.clone()),
+            move |table, _, changed| (table, changed),
+            |(table, changed)| {
+                if let Some(changed) = changed {
+                    for ((ty, nullable), (worker_ty, worker_nullable)) in
+                        new_types.iter_mut().zip(changed)
+                    {
+                        *ty = ty.join(worker_ty);
+                        *nullable |= worker_nullable;
+                    }
+                }
+                count += table.total_rows();
+                if remaining > 0 {
+                    let preview = table.slice_first(remaining);
+                    remaining -= preview.total_rows();
+                    batches.extend(preview.batches);
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            return Some(Err(e));
+        }
+        if types == new_types {
+            let table = Arc::new(VmTable {
+                cols: schema.cols,
+                batches,
+            });
+            return Some(Ok((
+                LoadedSource {
+                    spec: spec.to_string(),
+                    kind: SourceKind::SingleFile(path),
+                    schema_name,
+                    inferred,
+                    table,
+                },
+                count,
+            )));
+        }
+        for (col, (ty, nullable)) in inferred.cols.iter_mut().zip(new_types) {
+            col.ty = ty;
+            col.nullable = nullable;
+        }
+    }
+    None
+}
+
+pub(crate) fn large_csv_source(spec: &str, base_dir: &Path) -> bool {
+    instant_csv_file(spec, base_dir, &InstantLoadOpts::default())
+        .and_then(|(path, _)| fs::metadata(path).ok())
+        .is_some_and(|meta| meta.is_file() && meta.len() >= 32 * 1024 * 1024)
+}
+
+pub(crate) fn visit_inferred_csv(
+    source: &LoadedSource,
+    threads: Option<usize>,
+    visit: impl FnMut(VmTable) -> Result<(), String>,
+) -> Result<(), String> {
+    let projection = source
+        .table
+        .cols
+        .iter()
+        .map(|col| col.name.clone())
+        .collect::<Vec<_>>();
+    visit_projected_csv(source, &projection, threads, visit)
+}
+
+pub(crate) fn visit_projected_csv(
+    source: &LoadedSource,
+    projection: &[String],
+    threads: Option<usize>,
+    mut visit: impl FnMut(VmTable) -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::formats::csv::{CsvScanOptions, scan_csv_chunks};
+    use crate::vm::morsel::MorselPool;
+
+    let SourceKind::SingleFile(path) = &source.kind else {
+        return Err("expected a CSV file".to_string());
+    };
+    let FileKind::Delimited(delimiter) = file_kind(path, None) else {
+        return Err("expected a CSV file".to_string());
+    };
+    let schema = source.inferred.to_tagged_table_ty();
+    let types = source
+        .inferred
+        .cols
+        .iter()
+        .map(|c| (c.ty, c.nullable))
+        .collect::<Vec<_>>();
+    let pool = MorselPool::new(threads).map_err(|e| e.to_string())?;
+    let reader = open_auto_decoded_file(path).map_err(|e| e.to_string())?;
+    scan_csv_chunks(
+        reader,
+        &schema,
+        projection,
+        CsvScanOptions {
+            delimiter,
+            batch_size: BATCH_SIZE,
+            read: Default::default(),
+            collect_bad: false,
+        },
+        &pool,
+        Some(types.clone()),
+        |table, _, inferred| (table, inferred),
+        |(table, inferred)| {
+            if inferred.as_ref() != Some(&types) {
+                return Err(format!(
+                    "{} changed while it was being read",
+                    path.display()
+                ));
+            }
+            visit(table)
+        },
+    )
 }

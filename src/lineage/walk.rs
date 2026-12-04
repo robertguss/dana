@@ -1116,7 +1116,7 @@ impl Walk<'_, '_, '_> {
             | ExecHostOp::FakeFilesMakeWriter { root, .. } => {
                 return Value::Cap(Cap::WriteFiles(root.clone()));
             }
-            ExecHostOp::FakeWriteTable { db, table } => {
+            ExecHostOp::FakeWriteTable { db, table, .. } => {
                 return Value::Cap(Cap::WriteDb(db.clone(), table.clone()));
             }
             ExecHostOp::FakeDbInMemory { db, .. } | ExecHostOp::Core(HostOp::FakeDB(db)) => {
@@ -1143,7 +1143,9 @@ impl Walk<'_, '_, '_> {
                 sheet = Some(name.as_deref().unwrap_or("(first)"));
                 Some(schema)
             }
-            ExecHostOp::ReadParquetVerified(schema) => Some(schema),
+            ExecHostOp::ReadParquetVerified(schema)
+            | ExecHostOp::ReadArrow { schema, .. }
+            | ExecHostOp::S3ReadParquet { schema, .. } => Some(schema),
             _ => None,
         };
         if let Some(schema) = schema {
@@ -1151,10 +1153,14 @@ impl Walk<'_, '_, '_> {
                 self.mark_incomplete("could not resolve checked file input schema");
                 return Value::Unknown;
             };
-            let ds = self.file_dataset(path, sheet, site);
+            let ds = if matches!(op, ExecHostOp::S3ReadParquet { .. }) {
+                self.unknown_dataset("s3", site)
+            } else {
+                self.file_dataset(path, sheet, site)
+            };
             return self.read_file_table(&ds, &schema.decl.schema, quarantine, path_flow);
         }
-        if let ExecHostOp::Core(HostOp::ReadParquet(tt)) = op {
+        if let ExecHostOp::Core(HostOp::ReadParquet(tt) | HostOp::ReadArrow(tt)) = op {
             let ds = self.file_dataset(path, None, site);
             return self.read_file_table(&ds, tt, false, path_flow);
         }
@@ -1187,6 +1193,7 @@ impl Walk<'_, '_, '_> {
             | ExecHostOp::WriteChartSvg
             | ExecHostOp::Core(
                 HostOp::WriteParquet
+                | HostOp::WriteArrow
                 | HostOp::WriteXlsx
                 | HostOp::WriteFile
                 | HostOp::WriteReportHtml,

@@ -404,6 +404,37 @@ pub fn cmp_col_cells(col_a: &Column, row_a: usize, col_b: &Column, row_b: usize)
     }
 }
 
+pub(crate) type RowCoord = (u32, u16);
+
+pub(crate) fn row_coords(
+    batches: &[crate::vm::batch::Batch],
+) -> impl Iterator<Item = RowCoord> + '_ {
+    batches.iter().enumerate().flat_map(|(bi, batch)| {
+        let selection = batch.selection.as_deref();
+        (0..batch.active_len()).map(move |i| (bi as u32, selection.map_or(i as u16, |sel| sel[i])))
+    })
+}
+
+pub(crate) fn compare_rows(
+    batches: &[crate::vm::batch::Batch],
+    keys: &[(usize, crate::core::syntax::SortDir)],
+    (ba, ra): RowCoord,
+    (bb, rb): RowCoord,
+) -> Ordering {
+    let a = &batches[ba as usize].cols;
+    let b = &batches[bb as usize].cols;
+    for &(i, dir) in keys {
+        let ord = cmp_col_cells(&a[i], usize::from(ra), &b[i], usize::from(rb));
+        if ord != Ordering::Equal {
+            return match dir {
+                crate::core::syntax::SortDir::Asc => ord,
+                crate::core::syntax::SortDir::Desc => ord.reverse(),
+            };
+        }
+    }
+    Ordering::Equal
+}
+
 /// Wrapper around `Vec<Val>` implementing `PartialEq`, `Eq`, and `Hash` using
 /// canonical [`val_eq`] and [`hash_val`].
 #[derive(Clone, Debug)]

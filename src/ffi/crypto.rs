@@ -288,3 +288,87 @@ pub fn ed25519_verify(
     };
     Ok(rc == 1)
 }
+
+#[repr(C)]
+struct EvpCipherCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct EvpCipher {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn EVP_CIPHER_CTX_new() -> *mut EvpCipherCtx;
+    fn EVP_CIPHER_CTX_free(ctx: *mut EvpCipherCtx);
+    fn EVP_aes_256_ctr() -> *const EvpCipher;
+    fn EVP_EncryptInit_ex(
+        ctx: *mut EvpCipherCtx,
+        cipher: *const EvpCipher,
+        engine: *mut c_void,
+        key: *const u8,
+        iv: *const u8,
+    ) -> c_int;
+    fn EVP_EncryptUpdate(
+        ctx: *mut EvpCipherCtx,
+        out: *mut u8,
+        out_len: *mut c_int,
+        input: *const u8,
+        len: c_int,
+    ) -> c_int;
+    fn OPENSSL_cleanse(ptr: *mut c_void, len: usize);
+}
+
+struct CipherContext(*mut EvpCipherCtx);
+
+impl Drop for CipherContext {
+    #[expect(
+        clippy::undocumented_unsafe_blocks,
+        reason = "unique OpenSSL context from EVP_CIPHER_CTX_new"
+    )]
+    fn drop(&mut self) {
+        unsafe { EVP_CIPHER_CTX_free(self.0) };
+    }
+}
+
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "checked EVP lengths and fixed AES-256 key and IV widths"
+)]
+pub(crate) fn aes_256_ctr(key: &[u8; 32], iv: &[u8; 16], data: &mut [u8]) -> std::io::Result<()> {
+    let failure = || std::io::Error::other("OpenSSL AES-256-CTR failed");
+    let ctx = CipherContext(unsafe { EVP_CIPHER_CTX_new() });
+    if ctx.0.is_null()
+        || unsafe {
+            EVP_EncryptInit_ex(
+                ctx.0,
+                EVP_aes_256_ctr(),
+                ptr::null_mut(),
+                key.as_ptr(),
+                iv.as_ptr(),
+            )
+        } != 1
+    {
+        return Err(failure());
+    }
+    for chunk in data.chunks_mut(1 << 20) {
+        let len = chunk.len() as c_int;
+        let mut written = 0;
+        let bytes = chunk.as_mut_ptr();
+        if unsafe { EVP_EncryptUpdate(ctx.0, bytes, &mut written, bytes, len) } != 1
+            || written != len
+        {
+            return Err(failure());
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "OpenSSL cleanses the writable byte slice for its exact length"
+)]
+pub(crate) fn cleanse(bytes: &mut [u8]) {
+    unsafe { OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) };
+}

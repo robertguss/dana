@@ -8,9 +8,12 @@
 //! `coalesce`, and short-circuit `and`/`or` branches.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::core::bigint::BigInt;
-use crate::core::syntax::{BugKind, ColSpec, Expr, Float64, Ident, PrimOp, Program, RowExpr};
+use crate::core::syntax::{
+    BugKind, ColSpec, Expr, Float64, Ident, Literal, PrimOp, Program, RowExpr,
+};
 use crate::formats::json::encode_dana_val_to_json;
 use crate::formats::time::{
     DecimalIntKind, add_days_checked, date_trunc_date, date_trunc_timestamp_duration,
@@ -28,7 +31,7 @@ use crate::runtime::exec::{
     try_parse_int_text,
 };
 use crate::runtime::ir::{ExecExpr, ExecPrimOp, ExecProgram, ExecRowExpr};
-use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{Batch, Column, ColumnData, NullBitmap, SharedSlice};
 use crate::vm::decimal::{
     dec_add, dec_bool_to_dec, dec_div_euclid, dec_int_to_dec, dec_mul_euclid, dec_neg, dec_sub,
 };
@@ -73,6 +76,12 @@ pub struct RowProgram {
 
 #[derive(Clone, Debug)]
 pub enum RowInstr {
+    Regex {
+        dst: usize,
+        op: RegexOp,
+        regex: Result<Arc<crate::formats::regex::Regex>, String>,
+        text: usize,
+    },
     LoadLit {
         dst: usize,
         val: Val,
@@ -126,30 +135,67 @@ pub enum RowInstr {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum RegexOp {
+    Match,
+    Extract(usize),
+    Replace(usize),
+}
+
+fn compile_regex(
+    op: &ExecPrimOp,
+    literal: Option<&Literal>,
+) -> Option<Result<Arc<crate::formats::regex::Regex>, String>> {
+    if !matches!(
+        op,
+        ExecPrimOp::RegexMatch | ExecPrimOp::RegexExtract | ExecPrimOp::RegexReplace
+    ) {
+        return None;
+    }
+    let Literal::Text(pattern) = literal? else {
+        return None;
+    };
+    Some(
+        crate::formats::regex::Regex::compile(pattern)
+            .map(Arc::new)
+            .map_err(|err| format!("invalid regex `{pattern}`: {err}")),
+    )
+}
+
+fn regex_op(op: &ExecPrimOp, extra: Option<usize>) -> Option<RegexOp> {
+    match op {
+        ExecPrimOp::RegexMatch => Some(RegexOp::Match),
+        ExecPrimOp::RegexExtract => extra.map(RegexOp::Extract),
+        ExecPrimOp::RegexReplace => extra.map(RegexOp::Replace),
+        _ => None,
+    }
+}
+
 /// Register payload during batch execution.
 #[derive(Clone, Debug)]
 pub enum RegVal {
     Broadcast(Val),
-    Bool(Vec<u8>),
-    Int(Vec<i64>),
-    Decimal(Vec<i128>),
-    Float(Vec<u64>),
-    Date(Vec<i64>),
-    Timestamp(Vec<i64>),
-    Duration(Vec<i64>),
+    Unit(usize),
+    Bool(SharedSlice<u8>),
+    Int(SharedSlice<i64>),
+    Decimal(SharedSlice<i128>),
+    Float(SharedSlice<u64>),
+    Date(SharedSlice<i64>),
+    Timestamp(SharedSlice<i64>),
+    Duration(SharedSlice<i64>),
     Text {
-        offsets: Vec<usize>,
-        data: Vec<u8>,
+        offsets: SharedSlice<usize>,
+        data: SharedSlice<u8>,
     },
     Bytes {
-        offsets: Vec<usize>,
-        data: Vec<u8>,
+        offsets: SharedSlice<usize>,
+        data: SharedSlice<u8>,
     },
     Nullable {
-        data: Box<ColumnData>,
+        data: ColumnData,
         validity: NullBitmap,
     },
-    Generic(Vec<Val>),
+    Generic(SharedSlice<Val>),
 }
 
 impl RegVal {
@@ -157,12 +203,16 @@ impl RegVal {
     pub fn from_column(col: &Column) -> Self {
         if let Some(bm) = &col.validity {
             return Self::Nullable {
-                data: Box::new(col.data.clone()),
+                data: col.data.clone(),
                 validity: bm.clone(),
             };
         }
-        match &col.data {
-            ColumnData::Unit(n) => Self::Generic(vec![Val::Unit; *n]),
+        Self::from_data(&col.data)
+    }
+
+    fn from_data(data: &ColumnData) -> Self {
+        match data {
+            ColumnData::Unit(n) => Self::Unit(*n),
             ColumnData::Bool(v) => Self::Bool(v.clone()),
             ColumnData::Int(v) => Self::Int(v.clone()),
             ColumnData::Decimal(v) => Self::Decimal(v.clone()),
@@ -186,6 +236,7 @@ impl RegVal {
     pub fn get_val(&self, lane: usize) -> Val {
         match self {
             Self::Broadcast(v) => v.clone(),
+            Self::Unit(_) => Val::Unit,
             Self::Bool(v) => Val::Bool(v.get(lane).copied().unwrap_or(0) != 0),
             Self::Int(v) => Val::Int(BigInt::from(v.get(lane).copied().unwrap_or(0))),
             Self::Decimal(v) => Val::Decimal(BigInt::from(v.get(lane).copied().unwrap_or(0))),
@@ -225,6 +276,11 @@ impl RegVal {
     #[must_use]
     pub fn into_column(self, spec: ColSpec, batch_len: usize) -> Column {
         match self {
+            Self::Unit(len) if len == batch_len => Column {
+                spec,
+                data: ColumnData::Unit(len),
+                validity: None,
+            },
             Self::Bool(v) if v.len() == batch_len => Column {
                 spec,
                 data: ColumnData::Bool(v),
@@ -272,7 +328,7 @@ impl RegVal {
             },
             Self::Nullable { data, validity } if data.len() == batch_len => Column {
                 spec,
-                data: *data,
+                data,
                 validity: Some(validity),
             },
             Self::Broadcast(v) => Column::from_vals(spec, &vec![v; batch_len]),
@@ -696,6 +752,28 @@ fn compile_exec_re(
             dst
         }
         ExecRowExpr::Prim { op, args } => {
+            let literal = match args.get(1) {
+                Some(ExecRowExpr::Lit(lit)) => Some(lit),
+                _ => None,
+            };
+            if let Some(regex) = compile_regex(op, literal)
+                && let Some(text) = args.first()
+            {
+                let text = compile_exec_re(text, prog, comp, inlining);
+                let extra = args
+                    .get(2)
+                    .map(|arg| compile_exec_re(arg, prog, comp, inlining));
+                if let Some(op) = regex_op(op, extra) {
+                    let dst = comp.alloc();
+                    comp.instrs.push(RowInstr::Regex {
+                        dst,
+                        op,
+                        regex,
+                        text,
+                    });
+                    return dst;
+                }
+            }
             if matches!(op, ExecPrimOp::Core(PrimOp::AndBool)) && args.len() == 2 {
                 let lhs_reg = compile_exec_re(&args[0], prog, comp, inlining);
                 let mut rhs_comp = Compiler::new(comp.next_reg);
@@ -896,6 +974,30 @@ fn compile_inlined_exec_expr(
             Some(dst)
         }
         ExecExpr::Prim { op, args } => {
+            let literal = match args.get(1) {
+                Some(ExecExpr::Lit(lit)) => Some(lit),
+                _ => None,
+            };
+            if let Some(regex) = compile_regex(op, literal)
+                && let Some(text) = args.first()
+            {
+                let text = compile_inlined_exec_expr(text, prog, vars, comp, inlining)?;
+                let extra = if let Some(arg) = args.get(2) {
+                    Some(compile_inlined_exec_expr(arg, prog, vars, comp, inlining)?)
+                } else {
+                    None
+                };
+                if let Some(op) = regex_op(op, extra) {
+                    let dst = comp.alloc();
+                    comp.instrs.push(RowInstr::Regex {
+                        dst,
+                        op,
+                        regex,
+                        text,
+                    });
+                    return Some(dst);
+                }
+            }
             let mut arg_regs = Vec::with_capacity(args.len());
             for a in args {
                 arg_regs.push(compile_inlined_exec_expr(a, prog, vars, comp, inlining)?);
@@ -962,7 +1064,7 @@ pub fn eval_row_program(
 ) -> Result<RegVal, RowEvalErr> {
     let active = batch.active_indices();
     if active.is_empty() {
-        return Ok(RegVal::Generic(vec![Val::Unit; batch.len]));
+        return Ok(RegVal::Generic(vec![Val::Unit; batch.len].into()));
     }
     let mut regs = vec![RegVal::Broadcast(Val::Unit); rp.num_regs];
     exec_row_instrs(&rp.instrs, batch, &active, &mut regs, host)?;
@@ -1003,6 +1105,17 @@ fn exec_row_instrs(
     let batch_len = batch.len;
     for instr in instrs {
         match instr {
+            RowInstr::Regex {
+                dst,
+                op,
+                regex,
+                text,
+            } => {
+                let regex = regex
+                    .as_ref()
+                    .map_err(|err| RowEvalErr::Failed(err.clone()))?;
+                regs[*dst] = eval_compiled_regex(regex, op, &regs[*text], regs, batch_len, active)?;
+            }
             RowInstr::LoadLit { dst, val } => {
                 regs[*dst] = RegVal::Broadcast(val.clone());
             }
@@ -1049,7 +1162,6 @@ fn exec_row_instrs(
                     None
                 };
 
-                // Preserve exact earliest-lane trap order across the two branches!
                 let else_lanes_eff: Vec<u16> = match &then_res {
                     Some(Err(RowEvalErr::Stopped { lane: t_lane, .. })) => false_lanes
                         .iter()
@@ -1126,7 +1238,7 @@ fn exec_row_instrs(
                     let rhs_val = exec_sub_program(rhs_prog, batch, &true_lanes, regs, host)?;
                     fill_bool_lanes(&rhs_val, &true_lanes, &mut out)?;
                 }
-                regs[*dst] = RegVal::Bool(out);
+                regs[*dst] = RegVal::Bool(out.into());
             }
             RowInstr::ShortOr {
                 dst,
@@ -1144,7 +1256,7 @@ fn exec_row_instrs(
                     let rhs_val = exec_sub_program(rhs_prog, batch, &false_lanes, regs, host)?;
                     fill_bool_lanes(&rhs_val, &false_lanes, &mut out)?;
                 }
-                regs[*dst] = RegVal::Bool(out);
+                regs[*dst] = RegVal::Bool(out.into());
             }
             RowInstr::CallPureFallback { dst, fn_name, args } => {
                 let mut out = vec![Val::Unit; batch_len];
@@ -1162,11 +1274,91 @@ fn exec_row_instrs(
                         Err(RowEvalErr::Failed(m)) => return Err(RowEvalErr::Failed(m)),
                     }
                 }
-                regs[*dst] = RegVal::Generic(out);
+                regs[*dst] = RegVal::Generic(out.into());
             }
         }
     }
     Ok(())
+}
+
+fn reg_text(reg: &RegVal, lane: usize) -> Option<&str> {
+    match reg {
+        RegVal::Broadcast(Val::Text(text)) => Some(text),
+        RegVal::Generic(values) => match values.get(lane)? {
+            Val::Text(text) => Some(text),
+            _ => None,
+        },
+        RegVal::Text { offsets, data } => {
+            std::str::from_utf8(data.get(*offsets.get(lane)?..*offsets.get(lane + 1)?)?).ok()
+        }
+        _ => None,
+    }
+}
+
+fn reg_bytes(reg: &RegVal, lane: usize) -> Option<&[u8]> {
+    match reg {
+        RegVal::Broadcast(Val::Bytes(bytes)) => Some(bytes),
+        RegVal::Generic(values) => match values.get(lane)? {
+            Val::Bytes(bytes) => Some(bytes),
+            _ => None,
+        },
+        RegVal::Bytes { offsets, data } => data.get(*offsets.get(lane)?..*offsets.get(lane + 1)?),
+        _ => None,
+    }
+}
+
+fn eval_compiled_regex(
+    regex: &crate::formats::regex::Regex,
+    op: &RegexOp,
+    text: &RegVal,
+    regs: &[RegVal],
+    len: usize,
+    active: &[u16],
+) -> Result<RegVal, RowEvalErr> {
+    let missing_text = || {
+        RowEvalErr::Failed(
+            match op {
+                RegexOp::Match => "RegexMatch requires (Text, Text)",
+                RegexOp::Extract(_) => "RegexExtract requires (Text, Text, Int)",
+                RegexOp::Replace(_) => "RegexReplace requires (Text, Text, Text)",
+            }
+            .to_string(),
+        )
+    };
+    if matches!(op, RegexOp::Match) {
+        let mut matched = vec![0; len];
+        for &lane in active {
+            let lane = usize::from(lane);
+            matched[lane] =
+                u8::from(regex.is_match(reg_text(text, lane).ok_or_else(missing_text)?));
+        }
+        return Ok(RegVal::Bool(matched.into()));
+    }
+    let mut values = vec![Val::Unit; len];
+    for &lane in active {
+        let lane = usize::from(lane);
+        let text = reg_text(text, lane).ok_or_else(missing_text)?;
+        values[lane] = match *op {
+            RegexOp::Match => Val::Bool(regex.is_match(text)),
+            RegexOp::Extract(group) => {
+                let Val::Int(group) = &regs[group].get_val(lane) else {
+                    return Err(missing_text());
+                };
+                let group = group
+                    .to_i64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                regex
+                    .extract_group(text, group)
+                    .map_or(Val::OptNone, |text| Val::OptSome(Box::new(Val::Text(text))))
+            }
+            RegexOp::Replace(replacement) => {
+                let replacement = reg_text(&regs[replacement], lane).ok_or_else(missing_text)?;
+                Val::Text(regex.replace_all(text, replacement))
+            }
+        };
+    }
+    Ok(RegVal::Generic(values.into()))
 }
 
 fn split_bool_lanes(
@@ -1254,26 +1446,7 @@ fn split_option_lanes(
                     none_lanes.push(l);
                 }
             }
-            let unwrapped = match data.as_ref() {
-                ColumnData::Bool(v) => RegVal::Bool(v.clone()),
-                ColumnData::Int(v) => RegVal::Int(v.clone()),
-                ColumnData::Decimal(v) => RegVal::Decimal(v.clone()),
-                ColumnData::Float(v) => RegVal::Float(v.clone()),
-                ColumnData::Date(v) => RegVal::Date(v.clone()),
-                ColumnData::Timestamp(v) => RegVal::Timestamp(v.clone()),
-                ColumnData::Duration(v) => RegVal::Duration(v.clone()),
-                ColumnData::Text { offsets, data } => RegVal::Text {
-                    offsets: offsets.clone(),
-                    data: data.clone(),
-                },
-                ColumnData::Bytes { offsets, data } => RegVal::Bytes {
-                    offsets: offsets.clone(),
-                    data: data.clone(),
-                },
-                ColumnData::Unit(n) => RegVal::Generic(vec![Val::Unit; *n]),
-                ColumnData::Generic(v) => RegVal::Generic(v.clone()),
-            };
-            Ok(unwrapped)
+            Ok(RegVal::from_data(data))
         }
         RegVal::Broadcast(Val::OptNone) => {
             none_lanes.extend_from_slice(active);
@@ -1296,7 +1469,7 @@ fn split_option_lanes(
                     _ => return Err(RowEvalErr::Failed("coalesce on non-Option".to_string())),
                 }
             }
-            Ok(RegVal::Generic(out))
+            Ok(RegVal::Generic(out.into()))
         }
         _ => Err(RowEvalErr::Failed("coalesce on non-Option".to_string())),
     }
@@ -1309,203 +1482,119 @@ fn merge_branch_regs(
     lanes_b: &[u16],
     reg_b: &RegVal,
 ) -> RegVal {
-    // Fast typed merges for common numeric/bool outputs (zero Val boxing!).
-    match (reg_a, reg_b) {
-        (RegVal::Int(a), RegVal::Int(b)) => {
-            let mut out = vec![0i64; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Int(out);
+    fn merge_lanes<T: Default + Copy>(
+        len: usize,
+        lanes_a: &[u16],
+        a: impl Fn(usize) -> T,
+        lanes_b: &[u16],
+        b: impl Fn(usize) -> T,
+    ) -> SharedSlice<T> {
+        let mut out = vec![T::default(); len];
+        for &r in lanes_a {
+            let r = usize::from(r);
+            out[r] = a(r);
         }
-        (RegVal::Int(a), RegVal::Broadcast(Val::Int(bv))) if bv.to_i64().is_some() => {
-            let b_i = bv.to_i64().unwrap_or(0);
-            let mut out = vec![0i64; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_i;
-            }
-            return RegVal::Int(out);
+        for &r in lanes_b {
+            let r = usize::from(r);
+            out[r] = b(r);
         }
-        (RegVal::Broadcast(Val::Int(av)), RegVal::Int(b)) if av.to_i64().is_some() => {
-            let a_i = av.to_i64().unwrap_or(0);
-            let mut out = vec![0i64; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_i;
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Int(out);
-        }
-        (RegVal::Broadcast(Val::Int(av)), RegVal::Broadcast(Val::Int(bv)))
-            if av.to_i64().is_some() && bv.to_i64().is_some() =>
-        {
-            let a_i = av.to_i64().unwrap_or(0);
-            let b_i = bv.to_i64().unwrap_or(0);
-            let mut out = vec![0i64; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_i;
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_i;
-            }
-            return RegVal::Int(out);
-        }
-        (RegVal::Decimal(a), RegVal::Decimal(b)) => {
-            let mut out = vec![0i128; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Decimal(out);
-        }
-        (RegVal::Decimal(a), RegVal::Broadcast(Val::Decimal(bv))) if bv.to_i128().is_some() => {
-            let b_d = bv.to_i128().unwrap_or(0);
-            let mut out = vec![0i128; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_d;
-            }
-            return RegVal::Decimal(out);
-        }
-        (RegVal::Broadcast(Val::Decimal(av)), RegVal::Decimal(b)) if av.to_i128().is_some() => {
-            let a_d = av.to_i128().unwrap_or(0);
-            let mut out = vec![0i128; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_d;
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Decimal(out);
-        }
-        (RegVal::Broadcast(Val::Decimal(av)), RegVal::Broadcast(Val::Decimal(bv)))
-            if av.to_i128().is_some() && bv.to_i128().is_some() =>
-        {
-            let a_d = av.to_i128().unwrap_or(0);
-            let b_d = bv.to_i128().unwrap_or(0);
-            let mut out = vec![0i128; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_d;
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_d;
-            }
-            return RegVal::Decimal(out);
-        }
-        (RegVal::Float(a), RegVal::Float(b)) => {
-            let mut out = vec![0u64; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Float(out);
-        }
-        (RegVal::Float(a), RegVal::Broadcast(Val::Float(bf))) => {
-            let mut out = vec![0u64; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = bf.bits;
-            }
-            return RegVal::Float(out);
-        }
-        (RegVal::Broadcast(Val::Float(af)), RegVal::Float(b)) => {
-            let mut out = vec![0u64; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = af.bits;
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Float(out);
-        }
-        (RegVal::Broadcast(Val::Float(af)), RegVal::Broadcast(Val::Float(bf))) => {
-            let mut out = vec![0u64; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = af.bits;
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = bf.bits;
-            }
-            return RegVal::Float(out);
-        }
-        (RegVal::Bool(a), RegVal::Bool(b)) => {
-            let mut out = vec![0u8; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Bool(out);
-        }
-        (RegVal::Bool(a), RegVal::Broadcast(Val::Bool(bb))) => {
-            let b_u = u8::from(*bb);
-            let mut out = vec![0u8; batch_len];
-            for &l in lanes_a {
-                let i = usize::from(l);
-                out[i] = a[i];
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_u;
-            }
-            return RegVal::Bool(out);
-        }
-        (RegVal::Broadcast(Val::Bool(ab)), RegVal::Bool(b)) => {
-            let a_u = u8::from(*ab);
-            let mut out = vec![0u8; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_u;
-            }
-            for &l in lanes_b {
-                let i = usize::from(l);
-                out[i] = b[i];
-            }
-            return RegVal::Bool(out);
-        }
-        (RegVal::Broadcast(Val::Bool(ab)), RegVal::Broadcast(Val::Bool(bb))) => {
-            let a_u = u8::from(*ab);
-            let b_u = u8::from(*bb);
-            let mut out = vec![0u8; batch_len];
-            for &l in lanes_a {
-                out[usize::from(l)] = a_u;
-            }
-            for &l in lanes_b {
-                out[usize::from(l)] = b_u;
-            }
-            return RegVal::Bool(out);
-        }
-        _ => {}
+        out.into()
     }
-
+    macro_rules! merge_numeric {
+        ($variant:ident, $bits:expr) => {
+            match (reg_a, reg_b) {
+                (RegVal::$variant(a), RegVal::$variant(b)) => {
+                    return RegVal::$variant(merge_lanes(
+                        batch_len,
+                        lanes_a,
+                        |r| a[r],
+                        lanes_b,
+                        |r| b[r],
+                    ))
+                }
+                (RegVal::$variant(a), RegVal::Broadcast(Val::$variant(b))) => {
+                    if let Some(b) = ($bits)(b) {
+                        return RegVal::$variant(merge_lanes(
+                            batch_len,
+                            lanes_a,
+                            |r| a[r],
+                            lanes_b,
+                            |_| b,
+                        ));
+                    }
+                }
+                (RegVal::Broadcast(Val::$variant(a)), RegVal::$variant(b)) => {
+                    if let Some(a) = ($bits)(a) {
+                        return RegVal::$variant(merge_lanes(
+                            batch_len,
+                            lanes_a,
+                            |_| a,
+                            lanes_b,
+                            |r| b[r],
+                        ));
+                    }
+                }
+                (RegVal::Broadcast(Val::$variant(a)), RegVal::Broadcast(Val::$variant(b))) => {
+                    if let (Some(a), Some(b)) = (($bits)(a), ($bits)(b)) {
+                        return RegVal::$variant(merge_lanes(
+                            batch_len,
+                            lanes_a,
+                            |_| a,
+                            lanes_b,
+                            |_| b,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        };
+    }
+    merge_numeric!(Int, BigInt::to_i64);
+    merge_numeric!(Date, BigInt::to_i64);
+    merge_numeric!(Timestamp, BigInt::to_i64);
+    merge_numeric!(Duration, BigInt::to_i64);
+    merge_numeric!(Decimal, BigInt::to_i128);
+    merge_numeric!(Float, |f: &Float64| Some(f.bits));
+    merge_numeric!(Bool, |b: &bool| Some(u8::from(*b)));
+    if matches!(reg_a, RegVal::Unit(_) | RegVal::Broadcast(Val::Unit))
+        && matches!(reg_b, RegVal::Unit(_) | RegVal::Broadcast(Val::Unit))
+    {
+        return RegVal::Unit(batch_len);
+    }
+    let text = |r: &RegVal| matches!(r, RegVal::Text { .. } | RegVal::Broadcast(Val::Text(_)));
+    let bytes = |r: &RegVal| matches!(r, RegVal::Bytes { .. } | RegVal::Broadcast(Val::Bytes(_)));
+    let text_pair = text(reg_a) && text(reg_b);
+    if text_pair || (bytes(reg_a) && bytes(reg_b)) {
+        let mut lanes = vec![None; batch_len];
+        for (rows, reg) in [(lanes_a, reg_a), (lanes_b, reg_b)] {
+            for &row in rows {
+                let lane = usize::from(row);
+                lanes[lane] = if text_pair {
+                    reg_text(reg, lane).map(str::as_bytes)
+                } else {
+                    reg_bytes(reg, lane)
+                };
+            }
+        }
+        let mut offsets = Vec::with_capacity(batch_len + 1);
+        let mut data = Vec::new();
+        offsets.push(0);
+        for lane in lanes {
+            data.extend_from_slice(lane.unwrap_or_default());
+            offsets.push(data.len());
+        }
+        return if text_pair {
+            RegVal::Text {
+                offsets: offsets.into(),
+                data: data.into(),
+            }
+        } else {
+            RegVal::Bytes {
+                offsets: offsets.into(),
+                data: data.into(),
+            }
+        };
+    }
     let mut out = vec![Val::Unit; batch_len];
     for &l in lanes_a {
         let i = usize::from(l);
@@ -1515,12 +1604,50 @@ fn merge_branch_regs(
         let i = usize::from(l);
         out[i] = reg_b.get_val(i);
     }
-    RegVal::Generic(out)
+    RegVal::Generic(out.into())
 }
 
 // ===========================================================================
 // Tight Vectorized Primitive Kernels (Zero-Boxing Fast Paths + Exact Fallback)
 // ===========================================================================
+
+#[derive(Clone, Copy)]
+enum I64Lanes<'a> {
+    Column(&'a [i64]),
+    Literal(i64),
+}
+
+impl I64Lanes<'_> {
+    fn at(self, row: usize) -> i64 {
+        match self {
+            Self::Column(values) => values[row],
+            Self::Literal(v) => v,
+        }
+    }
+}
+
+macro_rules! i64_lanes {
+    ($reg:expr, $variant:ident) => {
+        match $reg {
+            RegVal::$variant(values) => Some(I64Lanes::Column(values)),
+            RegVal::Broadcast(Val::$variant(value)) => value.to_i64().map(I64Lanes::Literal),
+            _ => None,
+        }
+    };
+}
+
+fn temporal_lanes(
+    len: usize,
+    active: &[u16],
+    mut eval: impl FnMut(usize) -> Result<i64, RowEvalErr>,
+) -> Result<SharedSlice<i64>, RowEvalErr> {
+    let mut out = vec![0; len];
+    for &lane in active {
+        let lane = usize::from(lane);
+        out[lane] = eval(lane)?;
+    }
+    Ok(out.into())
+}
 
 fn eval_vec_prim(
     op: &ExecPrimOp,
@@ -1529,7 +1656,6 @@ fn eval_vec_prim(
     batch_len: usize,
     active: &[u16],
 ) -> Result<RegVal, RowEvalErr> {
-    // Constant folding when all inputs are Broadcast!
     if args
         .iter()
         .all(|&r| matches!(regs[r], RegVal::Broadcast(_)))
@@ -1541,7 +1667,6 @@ fn eval_vec_prim(
     }
 
     match (op, args) {
-        // ---- Checked Int64 Arithmetic ----
         (ExecPrimOp::Core(PrimOp::AddInt), &[ra, rb]) => {
             if let Some(res) =
                 try_bin_i64(&regs[ra], &regs[rb], batch_len, active, |a, b, lane| {
@@ -1554,7 +1679,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Int(res));
+                return Ok(RegVal::Int(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::SubInt), &[ra, rb]) => {
@@ -1569,7 +1694,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Int(res));
+                return Ok(RegVal::Int(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::MulInt), &[ra, rb]) => {
@@ -1584,7 +1709,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Int(res));
+                return Ok(RegVal::Int(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::DivInt), &[ra, rb]) => {
@@ -1608,7 +1733,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Int(res));
+                return Ok(RegVal::Int(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::ModInt), &[ra, rb]) => {
@@ -1635,7 +1760,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Int(res));
+                return Ok(RegVal::Int(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::NegInt), &[ra]) => {
@@ -1651,7 +1776,7 @@ fn eval_vec_prim(
                         },
                     })?;
                 }
-                return Ok(RegVal::Int(out));
+                return Ok(RegVal::Int(out.into()));
             }
         }
         (ExecPrimOp::AbsInt, &[ra]) => {
@@ -1667,11 +1792,10 @@ fn eval_vec_prim(
                         },
                     })?;
                 }
-                return Ok(RegVal::Int(out));
+                return Ok(RegVal::Int(out.into()));
             }
         }
 
-        // ---- Checked Fixed-Point Decimal (10^18, 128-bit zero-alloc) ----
         (ExecPrimOp::Core(PrimOp::AddDec), &[ra, rb]) => {
             if let Some(res) =
                 try_bin_i128(&regs[ra], &regs[rb], batch_len, active, |a, b, lane| {
@@ -1684,7 +1808,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Decimal(res));
+                return Ok(RegVal::Decimal(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::SubDec), &[ra, rb]) => {
@@ -1699,7 +1823,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Decimal(res));
+                return Ok(RegVal::Decimal(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::MulDec), &[ra, rb]) => {
@@ -1714,7 +1838,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Decimal(res));
+                return Ok(RegVal::Decimal(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::DivDec), &[ra, rb]) => {
@@ -1733,7 +1857,7 @@ fn eval_vec_prim(
                     })
                 })?
             {
-                return Ok(RegVal::Decimal(res));
+                return Ok(RegVal::Decimal(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::NegDec), &[ra]) => {
@@ -1749,7 +1873,7 @@ fn eval_vec_prim(
                         },
                     })?;
                 }
-                return Ok(RegVal::Decimal(out));
+                return Ok(RegVal::Decimal(out.into()));
             }
         }
         (ExecPrimOp::AbsDecimal, &[ra]) => {
@@ -1759,7 +1883,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = vs[i].abs();
                 }
-                return Ok(RegVal::Decimal(out));
+                return Ok(RegVal::Decimal(out.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::IntToDec), &[ra]) => {
@@ -1775,7 +1899,7 @@ fn eval_vec_prim(
                         },
                     })?;
                 }
-                return Ok(RegVal::Decimal(out));
+                return Ok(RegVal::Decimal(out.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::BoolToDec), &[ra]) => {
@@ -1785,30 +1909,29 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = dec_bool_to_dec(vs[i] != 0);
                 }
-                return Ok(RegVal::Decimal(out));
+                return Ok(RegVal::Decimal(out.into()));
             }
         }
 
-        // ---- Float64 Vector Arithmetic ----
         (ExecPrimOp::AddFloat, &[ra, rb]) => {
             if let Some(res) = try_bin_f64(&regs[ra], &regs[rb], batch_len, active, |a, b, _| {
                 Ok(Float64::from_f64(a + b).bits)
             })? {
-                return Ok(RegVal::Float(res));
+                return Ok(RegVal::Float(res.into()));
             }
         }
         (ExecPrimOp::SubFloat, &[ra, rb]) => {
             if let Some(res) = try_bin_f64(&regs[ra], &regs[rb], batch_len, active, |a, b, _| {
                 Ok(Float64::from_f64(a - b).bits)
             })? {
-                return Ok(RegVal::Float(res));
+                return Ok(RegVal::Float(res.into()));
             }
         }
         (ExecPrimOp::MulFloat, &[ra, rb]) => {
             if let Some(res) = try_bin_f64(&regs[ra], &regs[rb], batch_len, active, |a, b, _| {
                 Ok(Float64::from_f64(a * b).bits)
             })? {
-                return Ok(RegVal::Float(res));
+                return Ok(RegVal::Float(res.into()));
             }
         }
         (ExecPrimOp::DivFloat, &[ra, rb]) => {
@@ -1826,7 +1949,7 @@ fn eval_vec_prim(
                     Ok(Float64::from_f64(a / b).bits)
                 })?
             {
-                return Ok(RegVal::Float(res));
+                return Ok(RegVal::Float(res.into()));
             }
         }
         (ExecPrimOp::NegFloat, &[ra]) => {
@@ -1836,7 +1959,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = Float64::from_f64(-f64::from_bits(vs[i])).bits;
                 }
-                return Ok(RegVal::Float(out));
+                return Ok(RegVal::Float(out.into()));
             }
         }
         (ExecPrimOp::AbsFloat, &[ra]) => {
@@ -1846,7 +1969,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = Float64::from_f64(f64::from_bits(vs[i]).abs()).bits;
                 }
-                return Ok(RegVal::Float(out));
+                return Ok(RegVal::Float(out.into()));
             }
         }
         (ExecPrimOp::IntToFloat, &[ra]) => {
@@ -1856,7 +1979,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = Float64::from_f64(vs[i] as f64).bits;
                 }
-                return Ok(RegVal::Float(out));
+                return Ok(RegVal::Float(out.into()));
             }
         }
         (
@@ -1876,7 +1999,7 @@ fn eval_vec_prim(
                         .map_err(|bug| RowEvalErr::Stopped { lane: i, bug })?;
                     out[i] = n.to_i64().unwrap_or(0);
                 }
-                return Ok(RegVal::Int(out));
+                return Ok(RegVal::Int(out.into()));
             }
         }
         (
@@ -1897,11 +2020,10 @@ fn eval_vec_prim(
                         .map_err(|bug| RowEvalErr::Stopped { lane: i, bug })?;
                     out[i] = n.to_i64().unwrap_or(0);
                 }
-                return Ok(RegVal::Int(out));
+                return Ok(RegVal::Int(out.into()));
             }
         }
 
-        // ---- Boolean Logic ----
         (ExecPrimOp::Core(PrimOp::NotBool), &[ra]) => {
             if let RegVal::Bool(vs) = &regs[ra] {
                 let mut out = vec![0u8; batch_len];
@@ -1909,21 +2031,20 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = u8::from(vs[i] == 0);
                 }
-                return Ok(RegVal::Bool(out));
+                return Ok(RegVal::Bool(out.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::AndBool), &[ra, rb]) => {
             if let Some(res) = try_bin_bool(&regs[ra], &regs[rb], batch_len, active, |a, b| a & b) {
-                return Ok(RegVal::Bool(res));
+                return Ok(RegVal::Bool(res.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::OrBool), &[ra, rb]) => {
             if let Some(res) = try_bin_bool(&regs[ra], &regs[rb], batch_len, active, |a, b| a | b) {
-                return Ok(RegVal::Bool(res));
+                return Ok(RegVal::Bool(res.into()));
             }
         }
 
-        // ---- Typed Vector Comparisons (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) ----
         (
             ExecPrimOp::Core(
                 cop @ (PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge),
@@ -1931,11 +2052,10 @@ fn eval_vec_prim(
             &[ra, rb],
         ) => {
             if let Some(res) = try_cmp_vec(cop, &regs[ra], &regs[rb], batch_len, active) {
-                return Ok(RegVal::Bool(res));
+                return Ok(RegVal::Bool(res.into()));
             }
         }
 
-        // ---- Option Helpers ----
         (ExecPrimOp::Core(PrimOp::IsSome), &[ra]) => {
             if let RegVal::Nullable { validity, .. } = &regs[ra] {
                 let mut out = vec![0u8; batch_len];
@@ -1943,7 +2063,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = u8::from(validity.is_valid(i));
                 }
-                return Ok(RegVal::Bool(out));
+                return Ok(RegVal::Bool(out.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::IsNone), &[ra]) => {
@@ -1953,7 +2073,7 @@ fn eval_vec_prim(
                     let i = usize::from(l);
                     out[i] = u8::from(!validity.is_valid(i));
                 }
-                return Ok(RegVal::Bool(out));
+                return Ok(RegVal::Bool(out.into()));
             }
         }
         (ExecPrimOp::Core(PrimOp::UnwrapBang), &[ra]) => {
@@ -1972,9 +2092,132 @@ fn eval_vec_prim(
                 }
                 return Ok(RegVal::from_column(&Column {
                     spec: ColSpec::default(),
-                    data: data.as_ref().clone(),
+                    data: data.clone(),
                     validity: None,
                 }));
+            }
+        }
+        (ExecPrimOp::Core(PrimOp::UnwrapOr), &[ra, rb]) => {
+            if let RegVal::Nullable { data, validity } = &regs[ra] {
+                let (some, none): (Vec<_>, Vec<_>) = active
+                    .iter()
+                    .copied()
+                    .partition(|&lane| validity.is_valid(usize::from(lane)));
+                let values = RegVal::from_data(data);
+                return Ok(merge_branch_regs(
+                    batch_len, &some, &values, &none, &regs[rb],
+                ));
+            }
+        }
+        (ExecPrimOp::DateTruncUnit(unit), &[ra]) => {
+            type Truncate = fn(i64, &str) -> Result<i64, crate::formats::time::ParseFormatError>;
+            type Wrap = fn(SharedSlice<i64>) -> RegVal;
+            let (values, truncate, wrap): (&[i64], Truncate, Wrap) = match &regs[ra] {
+                RegVal::Date(values) => (values, date_trunc_date, RegVal::Date),
+                RegVal::Timestamp(values) => (values, date_trunc_timestamp_unit, RegVal::Timestamp),
+                _ => return eval_prim_lanes(op, args, regs, batch_len, active),
+            };
+            let mut out = vec![0; batch_len];
+            for &lane in active {
+                let lane = usize::from(lane);
+                out[lane] =
+                    truncate(values[lane], unit).map_err(|e| RowEvalErr::Failed(e.message))?;
+            }
+            return Ok(wrap(out.into()));
+        }
+        (ExecPrimOp::DateTruncDuration, &[ra, rb]) => {
+            if let (Some(ts), Some(duration)) = (
+                i64_lanes!(&regs[ra], Timestamp),
+                i64_lanes!(&regs[rb], Duration),
+            ) {
+                let out = temporal_lanes(batch_len, active, |lane| {
+                    date_trunc_timestamp_duration(ts.at(lane), duration.at(lane))
+                        .map_err(|err| RowEvalErr::Failed(err.message))
+                })?;
+                return Ok(RegVal::Timestamp(out));
+            }
+        }
+        (ExecPrimOp::AddDays, &[ra, rb]) => {
+            if let (Some(date), Some(delta)) =
+                (i64_lanes!(&regs[ra], Date), i64_lanes!(&regs[rb], Int))
+            {
+                let out = temporal_lanes(batch_len, active, |lane| {
+                    add_days_checked(date.at(lane), delta.at(lane)).map_err(|err| {
+                        RowEvalErr::Stopped {
+                            lane,
+                            bug: Bug {
+                                kind: BugKind::IntOverflow,
+                                message: err.message,
+                            },
+                        }
+                    })
+                })?;
+                return Ok(RegVal::Date(out));
+            }
+        }
+        (ExecPrimOp::DaysBetween | ExecPrimOp::MonthsBetween, &[ra, rb]) => {
+            if let (Some(left), Some(right)) =
+                (i64_lanes!(&regs[ra], Date), i64_lanes!(&regs[rb], Date))
+            {
+                let out = temporal_lanes(batch_len, active, |lane| {
+                    let (a, b) = (left.at(lane), right.at(lane));
+                    if matches!(op, ExecPrimOp::MonthsBetween) {
+                        Ok(months_between_days(a, b))
+                    } else {
+                        days_between_days(a, b).map_err(|err| RowEvalErr::Stopped {
+                            lane,
+                            bug: Bug {
+                                kind: BugKind::IntOverflow,
+                                message: err.message,
+                            },
+                        })
+                    }
+                })?;
+                return Ok(RegVal::Int(out));
+            }
+        }
+        (ExecPrimOp::DateInTz, &[ra, rb]) => {
+            if let Some(ts) = i64_lanes!(&regs[ra], Timestamp) {
+                let out = temporal_lanes(batch_len, active, |lane| {
+                    let zone = reg_text(&regs[rb], lane).ok_or_else(|| {
+                        RowEvalErr::Failed("DateInTz requires (Timestamp, Text)".to_string())
+                    })?;
+                    local_date_in_tz(ts.at(lane), zone).map_err(|err| RowEvalErr::Stopped {
+                        lane,
+                        bug: Bug {
+                            kind: BugKind::OutsideBoundary,
+                            message: err.message,
+                        },
+                    })
+                })?;
+                return Ok(RegVal::Date(out));
+            }
+        }
+        (ExecPrimOp::AtMidnightInTz, &[ra, rb]) => {
+            if let Some(date) = i64_lanes!(&regs[ra], Date) {
+                let out = temporal_lanes(batch_len, active, |lane| {
+                    let zone = reg_text(&regs[rb], lane).ok_or_else(|| {
+                        RowEvalErr::Failed("AtMidnightInTz requires (Date, Text)".to_string())
+                    })?;
+                    midnight_in_tz(date.at(lane), zone).map_err(|err| RowEvalErr::Stopped {
+                        lane,
+                        bug: Bug {
+                            kind: BugKind::OutsideBoundary,
+                            message: err.message,
+                        },
+                    })
+                })?;
+                return Ok(RegVal::Timestamp(out));
+            }
+        }
+        (ExecPrimOp::DateYear, &[ra]) => {
+            if let RegVal::Date(values) = &regs[ra] {
+                let mut out = vec![0; batch_len];
+                for &lane in active {
+                    let lane = usize::from(lane);
+                    out[lane] = date_year(values[lane]);
+                }
+                return Ok(RegVal::Int(out.into()));
             }
         }
         (ExecPrimOp::LowerText, &[ra]) => {
@@ -1995,8 +2238,8 @@ fn eval_vec_prim(
                     out_offsets.push(out_data.len());
                 }
                 return Ok(RegVal::Text {
-                    offsets: out_offsets,
-                    data: out_data,
+                    offsets: out_offsets.into(),
+                    data: out_data.into(),
                 });
             }
         }
@@ -2018,8 +2261,8 @@ fn eval_vec_prim(
                     out_offsets.push(out_data.len());
                 }
                 return Ok(RegVal::Text {
-                    offsets: out_offsets,
-                    data: out_data,
+                    offsets: out_offsets.into(),
+                    data: out_data.into(),
                 });
             }
         }
@@ -2037,7 +2280,7 @@ fn eval_vec_prim(
                         out[i] = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
                     }
                 }
-                return Ok(RegVal::Int(out));
+                return Ok(RegVal::Int(out.into()));
             }
         }
         (op_sw @ (ExecPrimOp::StartsWithText | ExecPrimOp::EndsWithText), &[ra, rb]) => {
@@ -2056,7 +2299,7 @@ fn eval_vec_prim(
                         };
                         out[i] = u8::from(m);
                     }
-                    return Ok(RegVal::Bool(out));
+                    return Ok(RegVal::Bool(out.into()));
                 }
                 (
                     RegVal::Text {
@@ -2080,7 +2323,7 @@ fn eval_vec_prim(
                         };
                         out[i] = u8::from(m);
                     }
-                    return Ok(RegVal::Bool(out));
+                    return Ok(RegVal::Bool(out.into()));
                 }
                 _ => {}
             }
@@ -2104,7 +2347,7 @@ fn eval_vec_prim(
                             },
                         });
                     }
-                    return Ok(RegVal::Int(vec![0i64; batch_len]));
+                    return Ok(RegVal::Int(vec![0i64; batch_len].into()));
                 }
                 if let (Some(lo), Some(hi)) = (lo_b.to_i64(), hi_b.to_i64()) {
                     let mut out = vec![0i64; batch_len];
@@ -2112,7 +2355,7 @@ fn eval_vec_prim(
                         let i = usize::from(l);
                         out[i] = xs[i].clamp(lo, hi);
                     }
-                    return Ok(RegVal::Int(out));
+                    return Ok(RegVal::Int(out.into()));
                 }
             }
         }
@@ -2130,7 +2373,7 @@ fn eval_vec_prim(
                         .map_err(|bug| RowEvalErr::Stopped { lane: i, bug })?;
                     out[i] = res.bits;
                 }
-                return Ok(RegVal::Float(out));
+                return Ok(RegVal::Float(out.into()));
             }
         }
         (ExecPrimOp::ClampDecimal, &[ra, rb, rc]) => {
@@ -2154,7 +2397,7 @@ fn eval_vec_prim(
                             },
                         });
                     }
-                    return Ok(RegVal::Decimal(vec![0i128; batch_len]));
+                    return Ok(RegVal::Decimal(vec![0i128; batch_len].into()));
                 }
                 if let (Some(lo), Some(hi)) = (lo_b.to_i128(), hi_b.to_i128()) {
                     let mut out = vec![0i128; batch_len];
@@ -2162,7 +2405,7 @@ fn eval_vec_prim(
                         let i = usize::from(l);
                         out[i] = xs[i].clamp(lo, hi);
                     }
-                    return Ok(RegVal::Decimal(out));
+                    return Ok(RegVal::Decimal(out.into()));
                 }
             }
         }
@@ -2183,23 +2426,32 @@ fn eval_vec_prim(
                     .map_err(|bug| RowEvalErr::Stopped { lane: i, bug })?;
                     out[i] = res.bits;
                 }
-                return Ok(RegVal::Float(out));
+                return Ok(RegVal::Float(out.into()));
             }
         }
         (ExecPrimOp::InList, &[ra, rb]) => {
             if let RegVal::Broadcast(Val::List(elems)) = &regs[rb] {
                 if elems.is_empty() {
-                    return Ok(RegVal::Bool(vec![0u8; batch_len]));
+                    return Ok(RegVal::Bool(vec![0u8; batch_len].into()));
                 }
                 if let Some(res) = try_in_list_vec(&regs[ra], elems, batch_len, active) {
-                    return Ok(RegVal::Bool(res));
+                    return Ok(RegVal::Bool(res.into()));
                 }
             }
         }
         _ => {}
     }
 
-    // General exact per-lane fallback for Text, Date, Bytes, Generic, ADTs, Option(Option(T)), etc.
+    eval_prim_lanes(op, args, regs, batch_len, active)
+}
+
+fn eval_prim_lanes(
+    op: &ExecPrimOp,
+    args: &[usize],
+    regs: &[RegVal],
+    batch_len: usize,
+    active: &[u16],
+) -> Result<RegVal, RowEvalErr> {
     let mut out = vec![Val::Unit; batch_len];
     let mut vals = Vec::with_capacity(args.len());
     for &l_u16 in active {
@@ -2210,7 +2462,7 @@ fn eval_vec_prim(
         }
         out[lane] = eval_scalar_exec_prim(op, &vals, lane)?;
     }
-    Ok(RegVal::Generic(out))
+    Ok(RegVal::Generic(out.into()))
 }
 
 fn try_in_list_vec(
@@ -2285,7 +2537,7 @@ fn try_in_list_vec(
             }
             Some(out)
         }
-        RegVal::Nullable { data, validity } => match data.as_ref() {
+        RegVal::Nullable { data, validity } => match data {
             ColumnData::Int(xs) => {
                 let targets: Option<Vec<i64>> = elems
                     .iter()
@@ -2511,6 +2763,53 @@ fn cmp_ord_matches(op: &PrimOp, ord: std::cmp::Ordering) -> bool {
     }
 }
 
+fn try_cmp_nullable(
+    op: &PrimOp,
+    a: &RegVal,
+    b: &RegVal,
+    len: usize,
+    active: &[u16],
+) -> Option<Vec<u8>> {
+    fn parts(reg: &RegVal) -> Option<(Option<RegVal>, Option<&NullBitmap>)> {
+        match reg {
+            RegVal::Nullable { data, validity } => {
+                Some((Some(RegVal::from_data(data)), Some(validity)))
+            }
+            RegVal::Broadcast(Val::OptSome(v)) => {
+                Some((Some(RegVal::Broadcast(v.as_ref().clone())), None))
+            }
+            RegVal::Broadcast(Val::OptNone) => Some((None, None)),
+            _ => None,
+        }
+    }
+    let (a, av) = parts(a)?;
+    let (b, bv) = parts(b)?;
+    let present = |lane: usize| {
+        (
+            a.is_some() && av.is_none_or(|v| v.is_valid(lane)),
+            b.is_some() && bv.is_none_or(|v| v.is_valid(lane)),
+        )
+    };
+    let both: Vec<_> = active
+        .iter()
+        .copied()
+        .filter(|&lane| present(usize::from(lane)) == (true, true))
+        .collect();
+    let mut out = if both.is_empty() {
+        vec![0; len]
+    } else {
+        try_cmp_vec(op, a.as_ref()?, b.as_ref()?, len, &both)?
+    };
+    for &lane in active {
+        let lane = usize::from(lane);
+        let (av, bv) = present(lane);
+        if !(av && bv) {
+            out[lane] = u8::from(cmp_ord_matches(op, av.cmp(&bv)));
+        }
+    }
+    Some(out)
+}
+
 fn try_cmp_vec(
     op: &PrimOp,
     ra: &RegVal,
@@ -2518,7 +2817,29 @@ fn try_cmp_vec(
     batch_len: usize,
     active: &[u16],
 ) -> Option<Vec<u8>> {
+    if let Some(out) = try_cmp_nullable(op, ra, rb, batch_len, active) {
+        return Some(out);
+    }
     let mut out = vec![0u8; batch_len];
+    let text = |r: &RegVal| matches!(r, RegVal::Text { .. } | RegVal::Broadcast(Val::Text(_)));
+    let bytes = |r: &RegVal| matches!(r, RegVal::Bytes { .. } | RegVal::Broadcast(Val::Bytes(_)));
+    if text(ra) && text(rb) {
+        for &lane in active {
+            let i = usize::from(lane);
+            out[i] = u8::from(cmp_ord_matches(op, reg_text(ra, i)?.cmp(reg_text(rb, i)?)));
+        }
+        return Some(out);
+    }
+    if bytes(ra) && bytes(rb) {
+        for &lane in active {
+            let i = usize::from(lane);
+            out[i] = u8::from(cmp_ord_matches(
+                op,
+                reg_bytes(ra, i)?.cmp(reg_bytes(rb, i)?),
+            ));
+        }
+        return Some(out);
+    }
     match (ra, rb) {
         (RegVal::Int(a), RegVal::Int(b))
         | (RegVal::Date(a), RegVal::Date(b))
@@ -2603,35 +2924,11 @@ fn try_cmp_vec(
             Some(out)
         }
         (
-            RegVal::Text {
-                offsets: oa,
-                data: da,
-            },
-            RegVal::Broadcast(Val::Text(bs)),
+            RegVal::Unit(_) | RegVal::Broadcast(Val::Unit),
+            RegVal::Unit(_) | RegVal::Broadcast(Val::Unit),
         ) => {
-            let b_bytes = bs.as_bytes();
-            for &l in active {
-                let i = usize::from(l);
-                let a_bytes = &da[oa[i]..oa[i + 1]];
-                out[i] = u8::from(cmp_ord_matches(op, a_bytes.cmp(b_bytes)));
-            }
-            Some(out)
-        }
-        (
-            RegVal::Text {
-                offsets: oa,
-                data: da,
-            },
-            RegVal::Text {
-                offsets: ob,
-                data: db,
-            },
-        ) => {
-            for &l in active {
-                let i = usize::from(l);
-                let a_bytes = &da[oa[i]..oa[i + 1]];
-                let b_bytes = &db[ob[i]..ob[i + 1]];
-                out[i] = u8::from(cmp_ord_matches(op, a_bytes.cmp(b_bytes)));
+            for &lane in active {
+                out[usize::from(lane)] = u8::from(cmp_ord_matches(op, std::cmp::Ordering::Equal));
             }
             Some(out)
         }
@@ -2647,6 +2944,13 @@ fn try_cmp_vec(
             for &l in active {
                 let i = usize::from(l);
                 out[i] = u8::from(cmp_ord_matches(op, a[i].cmp(&b)));
+            }
+            Some(out)
+        }
+        (RegVal::Broadcast(Val::Bool(a)), RegVal::Bool(b)) => {
+            for &lane in active {
+                let i = usize::from(lane);
+                out[i] = u8::from(cmp_ord_matches(op, u8::from(*a).cmp(&b[i])));
             }
             Some(out)
         }

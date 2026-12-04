@@ -1,0 +1,17 @@
+module S3Grammar
+
+schema Projected
+  id: Int
+end
+
+fn main(s3: S3Allow("reports/team/", allows: [pii]), console: Console) : Int
+  rows = try s3.read_parquet("s3://reports/team/object.parquet", as: Projected)
+  console.print("rows=#{rows.count()}")
+  0
+end
+
+test "S3 fixture syntax"
+  s3 = S3.fake("reports/team/", objects: {"object.parquet": "00"})
+  keys = try s3.list()
+  assert keys.size == 1
+end

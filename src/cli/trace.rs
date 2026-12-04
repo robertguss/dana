@@ -142,21 +142,25 @@ pub(crate) fn cmd_trace(args: &[String]) -> i32 {
         } else {
             pipeline_or_file.clone()
         };
-        let loaded = match load_instant_source(&source_spec, &cwd, &InstantLoadOpts::default()) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("dana trace: {e}");
-                return 1;
-            }
-        };
-        match trace_pipeline_with_cache(
-            &loaded,
+        let report = crate::vm::trace::trace_csv_counts(
+            &source_spec,
             &pipe_text,
             &cwd,
             policy.as_ref(),
-            &mut cache,
             &opts,
-        ) {
+        )
+        .unwrap_or_else(|| {
+            let loaded = load_instant_source(&source_spec, &cwd, &InstantLoadOpts::default())?;
+            trace_pipeline_with_cache(
+                &loaded,
+                &pipe_text,
+                &cwd,
+                policy.as_ref(),
+                &mut cache,
+                &opts,
+            )
+        });
+        match report {
             Ok(rep) => {
                 if json_out {
                     print!("{}", render_trace_json(&rep));

@@ -51,7 +51,7 @@ Key design rules:
   may precede it).
 - **Explicit capabilities, zero ambient authority.** `main` receives every I/O capability as a
   typed parameter (`Args`, `ReadFiles`, `WriteFiles(...)`, `ReadDB(...)`, `WriteTable(...)`,
-  `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `Console`,
+  `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `S3Allow(...)`, `Console`,
   `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
 - **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
@@ -699,6 +699,7 @@ explicit tag allowlists:
 | `HttpsAllow("host", allows: [...])` | Exact-host HTTPS JSON client (no redirects to other hosts; sensitive egress requires `--allow-export=...`) |
 | `LocalHttpAllow("host:port" \| Name, allows: [...])` | Capability-gated plaintext HTTP/1.1 client strictly confined to loopback hosts (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`) or CLI/env-bound service names (`--local-http Name=URL\|ready:FILE` / `DANA_LOCAL_HTTP_<NAME>`) |
 | `LocalSocketAllow("/path.sock" \| Name, allows: [...])` | Capability-gated HTTP/1.1 client over a non-symlinked Unix domain socket (`"/path.sock"` or `--local-socket Name=PATH` / `DANA_LOCAL_SOCKET_<NAME>`) |
+| `S3Allow("bucket/prefix/", allows: [...])` | Read-only S3 capability scoped to a bucket and key prefix |
 | `Secret("env_name")` | Key material from uppercase env var `ENV_NAME` or `--secret-file env_name=PATH` (e.g. `FERPA_SALT=...` for `Secret("ferpa_salt")`); allowed in `pseudonymize`, `HttpsAllow`, `LocalHttpAllow`, and `LocalSocketAllow` `headers:` |
 | `Declassify(allows: [...])` | Explicit manual declassification capability; `dec.approve(value, reason: "...")` clears permitted tags and emits an audited `[AUDIT:declassify ...]` stderr entry |
 
@@ -730,6 +731,7 @@ allow local_http   "127.0.0.1:8091"    tags []
 allow local_http   FeedApi             tags []
 allow local_socket "/run/mo.sock"      tags []
 allow local_socket MoAdmin             tags []
+allow s3           "reports/team/"     ops [list, read_parquet] tags []
 allow write        Seminary.students   tags [pii, ferpa]
 ```
 
@@ -739,7 +741,7 @@ allow write        Seminary.students   tags [pii, ferpa]
 A sink capability's `allows:` tags must be a subset of a matching `allow` rule for the same
 prefix/host/database table. `allows: []` is a subset of every tag rule, but it does **not** bypass
 prefix/host/table matching; when a policy section is empty, public-only `allows: []` capabilities
-remain permitted by default.
+remain permitted by default. `S3Allow` always requires a matching `allow s3` rule for the operation being used.
 
 ### 7.4 Safe-by-Default Runtime Redaction
 
@@ -747,7 +749,7 @@ remain permitted by default.
   public while tagging `raw_value: Text` and `raw_line: Text` with the schema's tags.
 - Runtime errors, `dana dry-run` diffs, `table.profile()`, and `dana repl` automatically render
   unauthorized sensitive values as `[REDACTED:<sorted,tags>]`.
-- Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, or `LocalSocketAllow`
+- Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, `LocalSocketAllow`, or `S3Allow`
   requires **both** compile-time `allows: [...]` (permitted by `dana.policy`) **and** runtime
   `--allow-export=tag1,tag2`.
 
@@ -1147,6 +1149,31 @@ test "LocalHttp.fake and LocalSocket.fake run offline cleanly"
 end
 ```
 
+### 8.5 Amazon S3
+
+`S3Allow("bucket/prefix/", allows: [...])` requires a lower-case DNS bucket name and a
+slash-terminated prefix. `s3.list()` returns a `Result(List(Text), Text)` containing object URIs.
+An optional path narrows the listing. `s3.read_parquet("file.parquet", as: Schema)` returns
+`Result(Table(Schema), Text)`. Both calls accept relative keys or full `s3://bucket/key` URIs
+within the capability prefix. The schema selects the columns to fetch. Dana requests the
+object length and ETag, then reads the trailer, footer and selected column chunks using
+conditional HTTP ranges.
+
+Use `allow s3 "bucket/prefix/" tags [...]` in `dana.policy` to allow both operations, or put
+`ops [list]` or `ops [read_parquet]` before `tags` to allow just one. A policy rule may cover a
+parent prefix. The request key and control-flow tags must fit the capability's `allows:`
+tags. Sensitive requests also require runtime `--allow-export` authorization.
+
+Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` for temporary
+credentials. Dana uses `AWS_REGION` or `AWS_DEFAULT_REGION` and defaults to `us-east-1`.
+`DANA_S3_ENDPOINT` overrides the regional AWS origin. Set `DANA_S3_ADDRESSING=path` for
+path-style endpoints. Virtual-hosted addressing is the default. HTTPS verifies the
+certificate and hostname. Plain HTTP requires a loopback endpoint.
+
+`dana dry-run` suppresses live S3 requests. Specs can use
+`S3.fake("bucket/prefix/", objects: {"file.parquet": "...hex bytes..."})` to exercise the same
+list and projected Parquet calls offline. `objects:` and `allows:` are optional.
+
 ---
 
 ## 9. Statistics, Charts & Reports
@@ -1397,28 +1424,22 @@ telemetry was withheld or that a source such as a database wasn't fingerprinted.
 workspace, never from the artifact's directory. `files.read_csv` and `files.read_parquet` with
 `require_verified: true` require a trusted key in the program's policy.
 
-**Verification tier:** every program that checks is in one of two tiers.
-`core-v0.1-lean-verified` means the whole program converts to Core IR v0.1 and passes the Core
-verifier, the subset covered by the Lean proofs. `surface-checked` means the surface checker
-accepted the program and the Core verifier did not verify it, for one of two reasons: a
-construct is outside Core IR v0.1, or the program branches with `try` or `case` on a value
-that carries tagged columns, such as `try files.read_csv(path, as: S)` where `S` has a `[pii]`
-column. Core IR v0.1 treats the code after that branch as tagged; the surface checker keeps
-the tags on the columns.
+**Verification tier:** every valid Dana program compiles totally to **Core IR v1.0** and is
+verified unconditionally by `core::check_program` (`core-v1.0-lean-verified`), matching the Lean 4
+formal core (`formal/DanaCore/`) across all expressions, relational verbs, privacy rules, loops,
+pattern matches, and extensions—including all 13 verified corpus examples and 6 benchmark programs.
+An internal lowering/checker mismatch fails compilation loudly with `E0301` (`CoreVerifyError`).
 
-- `dana check` prints one line per checked file on stdout. A `surface-checked` line gives the
-  reason:
+- `dana check` prints one line per checked file on stdout:
 
   ```text
-  clean.dana: core-v0.1-lean-verified
-  report.dana: surface-checked (outside Core IR v0.1: a `for` loop)
-  orders.dana: surface-checked (outside Core IR v0.1: a `try` or `case` branch in function `main` on a value that carries tagged columns; Core IR v0.1 taints the code after that branch)
+  clean.dana: core-v1.0-lean-verified
   ```
 
-- `dana check --json` prints one array: the diagnostics, then one record per checked file with
-  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier` and
-  `outside_core_reason` (`null` for a verified program). The array is not empty on a clean
-  check; the exit code says whether the check passed.
+- `dana check --json` prints one array: diagnostics followed by one record per checked file with
+  `code` (`"tier"`), `severity` (`"info"`), `message`, `file`, `formal_tier`
+  (`"core-v1.0-lean-verified"`), and `outside_core_reason` (`null`). The array is not empty on a
+  clean check; the exit code says whether the check passed.
 - `dana explain` starts with a `verification tier: ...` line.
 - `dana run --json` and `dana dry-run --json` add `formal_tier` to the result of a program that
   compiled.
@@ -1427,7 +1448,7 @@ the tags on the columns.
 the table as `rows`, and runs the pipeline on it.
 
 ```sh
-dana q [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
+dana q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]
 dana q orders.csv
 dana q orders.csv "|> where(.amount > 100) |> count()"
 dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers, on: .customer_id) |> limit(3)"

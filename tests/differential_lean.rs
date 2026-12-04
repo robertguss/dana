@@ -2520,6 +2520,8 @@ fn build_curated_corpus() -> Vec<CorpusCase> {
                                 input: Box::new(Plan::SourceExpr(Box::new(uni_tbl))),
                                 col: "email".into(),
                                 secret: Box::new(Expr::Var("salt".into())),
+                                version: None,
+                                clears: vec!["pii".into()],
                             }),
                             cols: vec!["dept".into(), "email".into()],
                         }),
@@ -4561,6 +4563,8 @@ fn gen_fuzz_program(rng: &mut SplitMix64, idx: usize) -> (Program, Option<usize>
                             input: Box::new(Plan::SourceExpr(Box::new(t))),
                             col: "email".into(),
                             secret: Box::new(Expr::Var("sec".into())),
+                            version: None,
+                            clears: vec!["pii".into()],
                         }
                     };
                     let prog = Program {
@@ -5524,6 +5528,1010 @@ end
         "pr22_pc_tag_preserved_cells_rejected",
         &print_program(&pc_cells_prog),
         None,
+        None,
+    );
+    Ok(())
+}
+
+#[test]
+fn test_core_v10_lean_differential_parity() -> Result<(), String> {
+    use dana::core::syntax::{
+        ChartKind, CoreVersion, DedupeKeep, ExtHostOp, ExtPrimOp, LocalHttpTarget,
+        LocalSocketTarget, Policy, WritePrivateTarget,
+    };
+
+    // 1. Policy v1 + Core 1.0 header + pinned/named LocalHttp/LocalSocket params.
+    let v10_policy_prog = Program {
+        version: CoreVersion::V1_0,
+        tags: vec!["internal".into()],
+        policy: Some(Policy {
+            min_group_size: BigInt::from(5u64),
+            forbid_raw_sql: true,
+            require_attestation: true,
+            trusted_pubkeys: vec!["ed25519:testkey".into()],
+            allow_local_http: vec![("127.0.0.1:8080".into(), ts(&["internal"]))],
+            allow_local_socket: vec![("api_sock".into(), ts(&["internal"]))],
+            ..Policy::default()
+        }),
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                (
+                    "lh".into(),
+                    LTy::public(Ty::LocalHttpAllow {
+                        target: LocalHttpTarget::Pinned("127.0.0.1:8080".into()),
+                        allows: ts(&["internal"]),
+                    }),
+                ),
+                (
+                    "ls".into(),
+                    LTy::public(Ty::LocalSocketAllow {
+                        target: LocalSocketTarget::Named("api_sock".into()),
+                        allows: ts(&["internal"]),
+                    }),
+                ),
+                ("c".into(), LTy::public(Ty::Console(TagSet::empty()))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::Host {
+                op: HostOp::ConsolePrint,
+                args: vec![
+                    Expr::Var("c".into()),
+                    Expr::Lit(Literal::Text("v10-ok".into())),
+                ],
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    check_program(&v10_policy_prog).map_err(|e| format!("v10_policy check: {e}"))?;
+    assert_diff_program(
+        "v10_policy_v1_and_local_targets",
+        &print_program(&v10_policy_prog),
+        Some(50_000),
+        Some("internal"),
+    );
+
+    // 2. Pseudonymize v1 with explicit version + custom clears list.
+    let pseudo_src = Expr::TableLit {
+        schema: TableTy {
+            cols: vec![
+                col("id", ScalarTy::Int, TagSet::empty()),
+                col("email", ScalarTy::Text, ts(&["pii", "ferpa"])),
+            ],
+            ..TableTy::default()
+        },
+        rows: vec![RowLit {
+            cells: vec![Literal::int(1), Literal::Text("a@b.edu".into())],
+        }],
+    };
+    let pseudo_v1_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                (
+                    "sec".into(),
+                    LTy::new(Ty::Secret("k1".into()), ts(&["secret"])),
+                ),
+                ("c".into(), LTy::public(Ty::Console(ts(&["ferpa"])))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: print_table(Plan::Pseudonymize {
+                input: Box::new(Plan::SourceExpr(Box::new(pseudo_src.clone()))),
+                col: "email".into(),
+                secret: Box::new(Expr::Var("sec".into())),
+                version: Some("v2".into()),
+                clears: vec!["pii".into()],
+            }),
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_pseudonymize_v1_allowed",
+        &print_program(&pseudo_v1_prog),
+        Some(50_000),
+        Some("ferpa"),
+    );
+    let mut pseudo_v1_missing_ferpa = pseudo_v1_prog.clone();
+    pseudo_v1_missing_ferpa.funs[0].params[1].1 = LTy::public(Ty::Console(TagSet::empty()));
+    assert!(check_program(&pseudo_v1_missing_ferpa).is_err());
+    assert_diff_program(
+        "v10_pseudonymize_v1_clears_only_pii_reject",
+        &print_program(&pseudo_v1_missing_ferpa),
+        None,
+        None,
+    );
+
+    // 3. DeclassifyApprove recursively strips nested containers + rejects Cap/Fn types.
+    let ferpa_tt = TableTy {
+        cols: vec![col("stu", ScalarTy::Text, ts(&["ferpa"]))],
+        ..TableTy::default()
+    };
+    let declass_nested_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                ("d".into(), LTy::public(Ty::Declassify(ts(&["ferpa"])))),
+                ("c".into(), LTy::public(Ty::Console(TagSet::empty()))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "tup".into(),
+                lty: LTy::public(Ty::Tuple(vec![
+                    LTy::public(Ty::Table(ferpa_tt.clone())),
+                    LTy::public(Ty::Option(Box::new(Ty::Table(ferpa_tt.clone())))),
+                ])),
+                bound: Box::new(Expr::Host {
+                    op: HostOp::DeclassifyApprove(ts(&["ferpa"])),
+                    args: vec![
+                        Expr::Var("d".into()),
+                        Expr::Tuple(vec![
+                            Expr::Lit(Literal::Unit), // replaced below
+                        ]),
+                        Expr::Lit(Literal::Text("approved aggregate".into())),
+                    ],
+                }),
+                body: Box::new(Expr::Lit(Literal::Unit)),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    let mut declass_nested_prog = declass_nested_prog;
+    let tbl_expr = Expr::TableLit {
+        schema: ferpa_tt.clone(),
+        rows: vec![RowLit {
+            cells: vec![Literal::Text("Ada".into())],
+        }],
+    };
+    let clean_tbl_ty = TableTy {
+        cols: vec![col("stu", ScalarTy::Text, TagSet::empty())],
+        ..TableTy::default()
+    };
+    declass_nested_prog.funs[0].body = Expr::LetE {
+        name: "tup".into(),
+        lty: LTy::public(Ty::Tuple(vec![
+            LTy::public(Ty::Table(clean_tbl_ty.clone())),
+            LTy::public(Ty::Option(Box::new(Ty::Table(clean_tbl_ty)))),
+        ])),
+        bound: Box::new(Expr::Host {
+            op: HostOp::DeclassifyApprove(ts(&["ferpa"])),
+            args: vec![
+                Expr::Var("d".into()),
+                Expr::Tuple(vec![
+                    tbl_expr.clone(),
+                    Expr::Prim {
+                        op: PrimOp::SomeVal(Ty::Table(ferpa_tt.clone())),
+                        args: vec![tbl_expr.clone()],
+                    },
+                ]),
+                Expr::Lit(Literal::Text("approved nested".into())),
+            ],
+        }),
+        body: Box::new(Expr::Host {
+            op: HostOp::ConsolePrintTable,
+            args: vec![
+                Expr::Var("c".into()),
+                Expr::Proj {
+                    tup: Box::new(Expr::Var("tup".into())),
+                    idx: BigInt::ZERO,
+                },
+            ],
+        }),
+    };
+    assert_diff_program(
+        "v10_declassify_nested_containers",
+        &print_program(&declass_nested_prog),
+        Some(50_000),
+        None,
+    );
+
+    let declass_fn_reject = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("d".into(), LTy::public(Ty::Declassify(ts(&["ferpa"]))))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "f".into(),
+                lty: LTy::public(Ty::Fn {
+                    params: vec![LTy::public(Ty::Int)],
+                    pc: TagSet::empty(),
+                    ret: Box::new(LTy::public(Ty::Int)),
+                }),
+                bound: Box::new(Expr::Host {
+                    op: HostOp::DeclassifyApprove(ts(&["ferpa"])),
+                    args: vec![
+                        Expr::Var("d".into()),
+                        Expr::Lam {
+                            params: vec![("x".into(), LTy::public(Ty::Int))],
+                            pc: TagSet::empty(),
+                            ret: LTy::public(Ty::Int),
+                            body: std::sync::Arc::new(Expr::Var("x".into())),
+                        },
+                        Expr::Lit(Literal::Text("bad fn".into())),
+                    ],
+                }),
+                body: Box::new(Expr::Lit(Literal::Unit)),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert!(check_program(&declass_fn_reject).is_err());
+    assert_diff_program(
+        "v10_declassify_reject_fn",
+        &print_program(&declass_fn_reject),
+        None,
+        None,
+    );
+
+    // 4. UpcastLTy widening public column tags to `[ferpa]` on one branch + ListNth OK & OOB.
+    let pub_tt = TableTy {
+        cols: vec![col("v", ScalarTy::Int, TagSet::empty())],
+        ..TableTy::default()
+    };
+    let ferpa_int_tt = TableTy {
+        cols: vec![col("v", ScalarTy::Int, ts(&["ferpa"]))],
+        ..TableTy::default()
+    };
+    let upcast_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("c".into(), LTy::public(Ty::Console(TagSet::empty())))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "t".into(),
+                lty: LTy::public(Ty::Table(ferpa_int_tt.clone())),
+                bound: Box::new(Expr::IfE {
+                    cond: Box::new(Expr::Lit(Literal::Bool(true))),
+                    then_br: Box::new(Expr::Prim {
+                        op: PrimOp::UpcastLTy(LTy::public(Ty::Table(ferpa_int_tt.clone()))),
+                        args: vec![Expr::TableLit {
+                            schema: pub_tt,
+                            rows: vec![RowLit {
+                                cells: vec![Literal::int(10)],
+                            }],
+                        }],
+                    }),
+                    else_br: Box::new(Expr::TableLit {
+                        schema: ferpa_int_tt,
+                        rows: vec![RowLit {
+                            cells: vec![Literal::int(20)],
+                        }],
+                    }),
+                }),
+                body: Box::new(Expr::Host {
+                    op: HostOp::ConsolePrint,
+                    args: vec![
+                        Expr::Var("c".into()),
+                        Expr::Prim {
+                            op: PrimOp::IntToText,
+                            args: vec![Expr::Prim {
+                                op: PrimOp::ListNth,
+                                args: vec![
+                                    Expr::Prim {
+                                        op: PrimOp::ListLit(LTy::public(Ty::Int)),
+                                        args: vec![
+                                            Expr::Lit(Literal::int(10)),
+                                            Expr::Lit(Literal::int(42)),
+                                        ],
+                                    },
+                                    Expr::Lit(Literal::int(1)),
+                                ],
+                            }],
+                        },
+                    ],
+                }),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_upcast_lty_and_list_nth_ok",
+        &print_program(&upcast_prog),
+        Some(50_000),
+        None,
+    );
+
+    let mut list_oob_prog = upcast_prog.clone();
+    list_oob_prog.funs[0].body = Expr::Host {
+        op: HostOp::ConsolePrint,
+        args: vec![
+            Expr::Var("c".into()),
+            Expr::Prim {
+                op: PrimOp::IntToText,
+                args: vec![Expr::Prim {
+                    op: PrimOp::ListNth,
+                    args: vec![
+                        Expr::Prim {
+                            op: PrimOp::ListLit(LTy::public(Ty::Int)),
+                            args: vec![Expr::Lit(Literal::int(7))],
+                        },
+                        Expr::Lit(Literal::int(-1)),
+                    ],
+                }],
+            },
+        ],
+    };
+    assert_diff_program(
+        "v10_list_nth_negative_bounds_out_of_range",
+        &print_program(&list_oob_prog),
+        Some(50_000),
+        None,
+    );
+
+    // 5. CountIf + SummaryPost + SuppressSmallGroups + DedupeBy + Shuffle + PivotLonger.
+    let pipe_src = Expr::TableLit {
+        schema: TableTy {
+            cols: vec![
+                col("age", ScalarTy::Int, ts(&["ferpa"])),
+                col("v", ScalarTy::Int, TagSet::empty()),
+            ],
+            ..TableTy::default()
+        },
+        rows: vec![
+            RowLit {
+                cells: vec![Literal::int(22), Literal::int(5)],
+            },
+            RowLit {
+                cells: vec![Literal::int(25), Literal::int(15)],
+            },
+            RowLit {
+                cells: vec![Literal::int(30), Literal::int(25)],
+            },
+            RowLit {
+                cells: vec![Literal::int(35), Literal::int(35)],
+            },
+            RowLit {
+                cells: vec![Literal::int(40), Literal::int(45)],
+            },
+            RowLit {
+                cells: vec![Literal::int(12), Literal::int(3)],
+            },
+            RowLit {
+                cells: vec![Literal::int(15), Literal::int(4)],
+            },
+        ],
+    };
+    let pipe_plan = Plan::Sort {
+        input: Box::new(Plan::SuppressSmallGroups {
+            input: Box::new(Plan::SummaryPost {
+                input: Box::new(Plan::Summarize {
+                    input: Box::new(Plan::GroupBy {
+                        input: Box::new(Plan::Drop {
+                            input: Box::new(Plan::Derive {
+                                input: Box::new(Plan::SourceExpr(Box::new(pipe_src))),
+                                items: vec![DeriveItem::BucketCol {
+                                    name: "age_band".into(),
+                                    source: "age".into(),
+                                    cuts: vec![Literal::int(20)],
+                                    labels: vec!["under20".into(), "20+".into()],
+                                }],
+                            }),
+                            cols: vec!["age".into()],
+                        }),
+                        keys: vec!["age_band".into()],
+                    }),
+                    aggs: vec![
+                        AggItem {
+                            name: "n_pos".into(),
+                            op: AggOp::CountIf,
+                            arg: Some(RowExpr::Prim {
+                                op: PrimOp::Gt,
+                                args: vec![
+                                    RowExpr::Col("v".into()),
+                                    RowExpr::Lit(Literal::int(10)),
+                                ],
+                            }),
+                        },
+                        AggItem {
+                            name: "tot".into(),
+                            op: AggOp::Sum,
+                            arg: Some(RowExpr::Col("v".into())),
+                        },
+                    ],
+                    distinct_key: None,
+                }),
+                derives: vec![(
+                    "doubled".into(),
+                    RowExpr::Prim {
+                        op: PrimOp::AddInt,
+                        args: vec![RowExpr::Col("tot".into()), RowExpr::Col("tot".into())],
+                    },
+                    AggKind::Blending,
+                )],
+                drops: vec!["tot".into()],
+            }),
+            min_k: BigInt::from(5u64),
+            distinct_by: None,
+            mode: SuppressMode::Drop,
+        }),
+        keys: vec![("age_band".into(), SortDir::Asc)],
+    };
+    let pipe_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("c".into(), LTy::public(Ty::Console(TagSet::empty())))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: print_table(pipe_plan),
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_count_if_summary_post_suppress",
+        &print_program(&pipe_prog),
+        Some(50_000),
+        None,
+    );
+    let rep_pipe = run_program(50_000, &pipe_prog, World::default())
+        .map_err(|e| format!("pipe oracle: {e:?}"))?;
+    let expected_pipe = print_report(&rep_pipe);
+    for cfg in [
+        VmConfig::sequential_unoptimized(),
+        VmConfig::sequential_optimized(),
+        VmConfig::parallel_optimized(2, 2),
+    ] {
+        let vm_rep = run_core_program_vm(50_000, &pipe_prog, World::default(), &cfg)
+            .map_err(|e| format!("pipe vm: {e:?}"))?;
+        assert_eq!(print_report(&vm_rep), expected_pipe);
+    }
+
+    let reshape_src = Expr::TableLit {
+        schema: TableTy {
+            cols: vec![
+                col("id", ScalarTy::Int, TagSet::empty()),
+                col("q1", ScalarTy::Int, TagSet::empty()),
+                col("q2", ScalarTy::Decimal, TagSet::empty()),
+            ],
+            ..TableTy::default()
+        },
+        rows: vec![
+            RowLit {
+                cells: vec![
+                    Literal::int(1),
+                    Literal::int(10),
+                    Literal::Decimal(BigInt::from(2_500_000_000_000_000_000i128)),
+                ],
+            },
+            RowLit {
+                cells: vec![
+                    Literal::int(1),
+                    Literal::int(30),
+                    Literal::Decimal(BigInt::from(4_500_000_000_000_000_000i128)),
+                ],
+            },
+            RowLit {
+                cells: vec![
+                    Literal::int(2),
+                    Literal::int(50),
+                    Literal::Decimal(BigInt::from(6_500_000_000_000_000_000i128)),
+                ],
+            },
+        ],
+    };
+    let reshape_plan = Plan::Shuffle {
+        input: Box::new(Plan::PivotLonger {
+            input: Box::new(Plan::DedupeBy {
+                input: Box::new(Plan::SourceExpr(Box::new(reshape_src))),
+                keys: vec!["id".into()],
+                order_by: vec![("q1".into(), SortDir::Desc)],
+                keep: DedupeKeep::First,
+            }),
+            cols: vec!["q1".into(), "q2".into()],
+            names_to: "quarter".into(),
+            values_to: "val".into(),
+            value_ty: ScalarTy::Float,
+            value_tags: TagSet::empty(),
+        }),
+        seed: Box::new(Expr::Lit(Literal::int(-42))),
+    };
+    let reshape_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("c".into(), LTy::public(Ty::Console(TagSet::empty())))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: print_table(reshape_plan),
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_dedupe_pivot_longer_shuffle",
+        &print_program(&reshape_prog),
+        Some(50_000),
+        None,
+    );
+    let rep_reshape = run_program(50_000, &reshape_prog, World::default())
+        .map_err(|e| format!("reshape oracle: {e:?}"))?;
+    let expected_reshape = print_report(&rep_reshape);
+    for cfg in [
+        VmConfig::sequential_unoptimized(),
+        VmConfig::sequential_optimized(),
+        VmConfig::parallel_optimized(2, 2),
+    ] {
+        let vm_rep = run_core_program_vm(50_000, &reshape_prog, World::default(), &cfg)
+            .map_err(|e| format!("reshape vm: {e:?}"))?;
+        assert_eq!(print_report(&vm_rep), expected_reshape);
+    }
+
+    // 6. Data-column tag closure check (`DataDecl` payload `[ferpa]` flows through `col_full_tags`
+    //    even when `ColSpec.tags` is empty, rejecting `ConsolePrintTable` on public `Console([])`).
+    let wrap_tt = TableTy {
+        cols: vec![col("w", ScalarTy::Data("Wrap".into()), TagSet::empty())],
+        ..TableTy::default()
+    };
+    let bad_data_col_prog = Program {
+        version: CoreVersion::V1_0,
+        datas: vec![DataDecl {
+            name: "Wrap".into(),
+            ctors: vec![CtorDecl {
+                name: "MkWrap".into(),
+                fields: vec![LTy::new(Ty::Int, ts(&["ferpa"]))],
+            }],
+        }],
+        schemas: vec![SchemaDecl {
+            name: "S".into(),
+            schema: wrap_tt.clone(),
+        }],
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![("c".into(), LTy::public(Ty::Console(TagSet::empty())))],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::Host {
+                op: HostOp::ConsolePrintTable,
+                args: vec![
+                    Expr::Var("c".into()),
+                    Expr::TableLit {
+                        schema: wrap_tt,
+                        rows: vec![],
+                    },
+                ],
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert!(check_program(&bad_data_col_prog).is_err());
+    assert_diff_program(
+        "v10_data_tag_closure_reject",
+        &print_program(&bad_data_col_prog),
+        None,
+        None,
+    );
+
+    // 7. ExtPrimOp + ExtHostOp differential parity.
+    let ext_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                (
+                    "w".into(),
+                    LTy::public(Ty::WriteFiles {
+                        root: "out".into(),
+                        allows: TagSet::empty(),
+                    }),
+                ),
+                ("a".into(), LTy::public(Ty::Args)),
+                ("c".into(), LTy::public(Ty::Console(TagSet::empty()))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "_r".into(),
+                lty: LTy::public(Ty::Result {
+                    ok_ty: Box::new(Ty::Unit),
+                    err_ty: Box::new(Ty::Text),
+                }),
+                bound: Box::new(Expr::Host {
+                    op: HostOp::Ext(Box::new(ExtHostOp::WritePrivate(
+                        WritePrivateTarget::WriteFile,
+                    ))),
+                    args: vec![
+                        Expr::Var("w".into()),
+                        Expr::Lit(Literal::Text("sum.txt".into())),
+                        Expr::Prim {
+                            op: PrimOp::Ext(Box::new(ExtPrimOp::ValToText)),
+                            args: vec![Expr::Prim {
+                                op: PrimOp::Ext(Box::new(ExtPrimOp::RoundDecimalEven)),
+                                args: vec![
+                                    Expr::Lit(Literal::Decimal(BigInt::from(
+                                        2_500_000_000_000_000_000i128,
+                                    ))),
+                                    Expr::Lit(Literal::int(0)),
+                                ],
+                            }],
+                        },
+                        Expr::Lit(Literal::Bool(true)),
+                    ],
+                }),
+                body: Box::new(Expr::LetE {
+                    name: "_ch".into(),
+                    lty: LTy::public(Ty::Unit),
+                    bound: Box::new(Expr::Host {
+                        op: HostOp::Ext(Box::new(ExtHostOp::ConsolePrintChart)),
+                        args: vec![
+                            Expr::Var("c".into()),
+                            Expr::Prim {
+                                op: PrimOp::Ext(Box::new(ExtPrimOp::ChartMakeEx {
+                                    kind: ChartKind::Histogram,
+                                    x_col: Some("v".into()),
+                                    y_col: None,
+                                    color_col: None,
+                                    value_col: None,
+                                    has_title_expr: true,
+                                    has_trendline_expr: false,
+                                    has_bins_expr: true,
+                                })),
+                                args: vec![
+                                    Expr::TableLit {
+                                        schema: TableTy {
+                                            cols: vec![col("v", ScalarTy::Int, TagSet::empty())],
+                                            ..TableTy::default()
+                                        },
+                                        rows: vec![RowLit {
+                                            cells: vec![Literal::int(10)],
+                                        }],
+                                    },
+                                    Expr::Lit(Literal::Text("Dist".into())),
+                                    Expr::Lit(Literal::int(5)),
+                                ],
+                            },
+                        ],
+                    }),
+                    body: Box::new(Expr::Host {
+                        op: HostOp::ConsolePrint,
+                        args: vec![
+                            Expr::Var("c".into()),
+                            Expr::Prim {
+                                op: PrimOp::Ext(Box::new(ExtPrimOp::ValToText)),
+                                args: vec![Expr::Prim {
+                                    op: PrimOp::Ext(Box::new(ExtPrimOp::MonthsBetween)),
+                                    args: vec![
+                                        Expr::Prim {
+                                            op: PrimOp::UnwrapBang,
+                                            args: vec![Expr::Prim {
+                                                op: PrimOp::Ext(Box::new(ExtPrimOp::TryParseDate)),
+                                                args: vec![Expr::Lit(Literal::Text(
+                                                    "2024-01-15".into(),
+                                                ))],
+                                            }],
+                                        },
+                                        Expr::Prim {
+                                            op: PrimOp::UnwrapBang,
+                                            args: vec![Expr::Prim {
+                                                op: PrimOp::Ext(Box::new(ExtPrimOp::TryParseDate)),
+                                                args: vec![Expr::Lit(Literal::Text(
+                                                    "2025-04-01".into(),
+                                                ))],
+                                            }],
+                                        },
+                                    ],
+                                }],
+                            },
+                        ],
+                    }),
+                }),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_ext_prim_and_ext_host",
+        &print_program(&ext_prog),
+        Some(50_000),
+        None,
+    );
+
+    let coerce_dst = TableTy {
+        cols: vec![col("v", ScalarTy::Float, TagSet::empty())],
+        ..TableTy::default()
+    };
+    let ext2_prog = Program {
+        version: CoreVersion::V1_0,
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                ("rf".into(), LTy::public(Ty::ReadFiles)),
+                ("a".into(), LTy::public(Ty::Args)),
+                (
+                    "w".into(),
+                    LTy::public(Ty::WriteFiles {
+                        root: "out".into(),
+                        allows: TagSet::empty(),
+                    }),
+                ),
+                ("c".into(), LTy::public(Ty::Console(TagSet::empty()))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "_arg0".into(),
+                lty: LTy::public(Ty::Option(Box::new(Ty::Text))),
+                bound: Box::new(Expr::Host {
+                    op: HostOp::Ext(Box::new(ExtHostOp::ArgsFirst)),
+                    args: vec![Expr::Var("a".into())],
+                }),
+                body: Box::new(Expr::LetE {
+                    name: "_db".into(),
+                    lty: LTy::public(Ty::ReadDB("SqliteFile".into())),
+                    bound: Box::new(Expr::Host {
+                        op: HostOp::Ext(Box::new(ExtHostOp::OpenSqlite)),
+                        args: vec![
+                            Expr::Var("rf".into()),
+                            Expr::Lit(Literal::Text("db.sqlite".into())),
+                        ],
+                    }),
+                    body: Box::new(Expr::LetE {
+                        name: "coerced".into(),
+                        lty: LTy::public(Ty::Table(coerce_dst.clone())),
+                        bound: Box::new(Expr::Prim {
+                            op: PrimOp::Ext(Box::new(ExtPrimOp::TableCoerce(coerce_dst))),
+                            args: vec![Expr::TableLit {
+                                schema: TableTy {
+                                    cols: vec![col("v", ScalarTy::Int, TagSet::empty())],
+                                    ..TableTy::default()
+                                },
+                                rows: vec![RowLit {
+                                    cells: vec![Literal::int(7)],
+                                }],
+                            }],
+                        }),
+                        body: Box::new(Expr::LetE {
+                            name: "prof".into(),
+                            lty: LTy::public(Ty::Profile(TagSet::empty())),
+                            bound: Box::new(Expr::Prim {
+                                op: PrimOp::Ext(Box::new(ExtPrimOp::TableProfileEx {
+                                    row_tags: TagSet::empty(),
+                                    col_tags: Vec::new(),
+                                })),
+                                args: vec![Expr::Var("coerced".into())],
+                            }),
+                            body: Box::new(Expr::LetE {
+                                name: "_pr".into(),
+                                lty: LTy::public(Ty::Unit),
+                                bound: Box::new(Expr::Host {
+                                    op: HostOp::Ext(Box::new(ExtHostOp::ConsolePrintProfile)),
+                                    args: vec![Expr::Var("c".into()), Expr::Var("prof".into())],
+                                }),
+                                body: Box::new(Expr::LetE {
+                                    name: "rep".into(),
+                                    lty: LTy::public(Ty::Report(TagSet::empty())),
+                                    bound: Box::new(Expr::Prim {
+                                        op: PrimOp::Ext(Box::new(ExtPrimOp::ReportAddKpiRow)),
+                                        args: vec![
+                                            Expr::Prim {
+                                                op: PrimOp::ReportNew,
+                                                args: vec![Expr::Lit(Literal::Text("R".into()))],
+                                            },
+                                            Expr::Prim {
+                                                op: PrimOp::ListLit(LTy::public(Ty::Tuple(vec![
+                                                    LTy::public(Ty::Text),
+                                                    LTy::public(Ty::Int),
+                                                ]))),
+                                                args: vec![Expr::Tuple(vec![
+                                                    Expr::Lit(Literal::Text("rows".into())),
+                                                    Expr::Prim {
+                                                        op: PrimOp::UnwrapBang,
+                                                        args: vec![Expr::Prim {
+                                                            op: PrimOp::Ext(Box::new(
+                                                                ExtPrimOp::TryParseInt,
+                                                            )),
+                                                            args: vec![Expr::Lit(Literal::Text(
+                                                                " 42 ".into(),
+                                                            ))],
+                                                        }],
+                                                    },
+                                                ])],
+                                            },
+                                        ],
+                                    }),
+                                    body: Box::new(Expr::LetE {
+                                        name: "rep2".into(),
+                                        lty: LTy::public(Ty::Report(TagSet::empty())),
+                                        bound: Box::new(Expr::Prim {
+                                            op: PrimOp::Ext(Box::new(ExtPrimOp::ReportAddTabs)),
+                                            args: vec![
+                                                Expr::Var("rep".into()),
+                                                Expr::Prim {
+                                                    op: PrimOp::ListLit(LTy::public(Ty::Tuple(
+                                                        vec![
+                                                            LTy::public(Ty::Text),
+                                                            LTy::public(Ty::Report(TagSet::empty())),
+                                                        ],
+                                                    ))),
+                                                    args: vec![Expr::Tuple(vec![
+                                                        Expr::Lit(Literal::Text("T1".into())),
+                                                        Expr::Prim {
+                                                            op: PrimOp::ReportNew,
+                                                            args: vec![Expr::Lit(Literal::Text(
+                                                                "Sub".into(),
+                                                            ))],
+                                                        },
+                                                    ])],
+                                                },
+                                            ],
+                                        }),
+                                        body: Box::new(Expr::LetE {
+                                            name: "_wr".into(),
+                                            lty: LTy::public(Ty::Result {
+                                                ok_ty: Box::new(Ty::Unit),
+                                                err_ty: Box::new(Ty::Text),
+                                            }),
+                                            bound: Box::new(Expr::Host {
+                                                op: HostOp::WriteReportHtml,
+                                                args: vec![
+                                                    Expr::Var("w".into()),
+                                                    Expr::Lit(Literal::Text("rep.html".into())),
+                                                    Expr::Var("rep2".into()),
+                                                ],
+                                            }),
+                                            body: Box::new(Expr::Host {
+                                                op: HostOp::ConsolePrint,
+                                                args: vec![
+                                                    Expr::Var("c".into()),
+                                                    Expr::Prim {
+                                                        op: PrimOp::Ext(Box::new(
+                                                            ExtPrimOp::ValToText,
+                                                        )),
+                                                        args: vec![Expr::Prim {
+                                                            op: PrimOp::Ext(Box::new(
+                                                                ExtPrimOp::RoundFloatEven,
+                                                            )),
+                                                            args: vec![
+                                                                Expr::Lit(Literal::Float(
+                                                                    dana::core::syntax::Float64::from_f64(2.5),
+                                                                )),
+                                                                Expr::Lit(Literal::int(0)),
+                                                            ],
+                                                        }],
+                                                    },
+                                                ],
+                                            }),
+                                        }),
+                                    }),
+                                }),
+                            }),
+                        }),
+                    }),
+                }),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_ext_coerce_profile_report_round",
+        &print_program(&ext2_prog),
+        Some(50_000),
+        None,
+    );
+
+    // 8. Core 1.0 CaseE on Result(Table([ferpa]), Text) + Ctor with [ferpa] field
+    //    keep outer/branch tags clean when inner payload is unused or declared in DataDecl.
+    let ferpa_tbl_only = TableTy {
+        cols: vec![col("stu", ScalarTy::Text, ts(&["ferpa"]))],
+        ..TableTy::default()
+    };
+    let ctor_case_prog = Program {
+        version: CoreVersion::V1_0,
+        datas: vec![DataDecl {
+            name: "Wrap".into(),
+            ctors: vec![CtorDecl {
+                name: "MkWrap".into(),
+                fields: vec![LTy::new(Ty::Int, ts(&["ferpa"]))],
+            }],
+        }],
+        funs: vec![FunDecl {
+            name: "main".into(),
+            kind: FunKind::Function,
+            is_pure: false,
+            params: vec![
+                ("c".into(), LTy::public(Ty::Console(TagSet::empty()))),
+                ("secret".into(), LTy::new(Ty::Int, ts(&["ferpa"]))),
+            ],
+            pc: TagSet::empty(),
+            ret: LTy::public(Ty::Unit),
+            body: Expr::LetE {
+                name: "w".into(),
+                lty: LTy::public(Ty::Data("Wrap".into())),
+                bound: Box::new(Expr::Ctor {
+                    type_name: "Wrap".into(),
+                    ctor_name: "MkWrap".into(),
+                    args: vec![Expr::Var("secret".into())],
+                }),
+                body: Box::new(Expr::LetE {
+                    name: "r".into(),
+                    lty: LTy::public(Ty::Result {
+                        ok_ty: Box::new(Ty::Table(ferpa_tbl_only.clone())),
+                        err_ty: Box::new(Ty::Text),
+                    }),
+                    bound: Box::new(Expr::Prim {
+                        op: PrimOp::OkVal(Ty::Text),
+                        args: vec![Expr::TableLit {
+                            schema: ferpa_tbl_only,
+                            rows: vec![RowLit {
+                                cells: vec![Literal::Text("Ada".into())],
+                            }],
+                        }],
+                    }),
+                    body: Box::new(Expr::LetE {
+                        name: "n".into(),
+                        lty: LTy::public(Ty::Int),
+                        bound: Box::new(Expr::CaseE {
+                            scrut: Box::new(Expr::Var("r".into())),
+                            arms: vec![
+                                CaseArm {
+                                    ctor: "Ok".into(),
+                                    binders: vec!["_t".into()],
+                                    body: Expr::Lit(Literal::int(1)),
+                                },
+                                CaseArm {
+                                    ctor: "Error".into(),
+                                    binders: vec!["_e".into()],
+                                    body: Expr::Lit(Literal::int(0)),
+                                },
+                            ],
+                        }),
+                        body: Box::new(Expr::Host {
+                            op: HostOp::ConsolePrint,
+                            args: vec![
+                                Expr::Var("c".into()),
+                                Expr::Prim {
+                                    op: PrimOp::IntToText,
+                                    args: vec![Expr::Var("n".into())],
+                                },
+                            ],
+                        }),
+                    }),
+                }),
+            },
+        }],
+        entry: Some("main".into()),
+        ..Program::default()
+    };
+    assert_diff_program(
+        "v10_ctor_and_case_outer_tags_clean",
+        &print_program(&ctor_case_prog),
+        Some(50_000),
         None,
     );
     Ok(())

@@ -2,7 +2,7 @@
   DanaCore/Eval.lean
   Fuel-indexed deterministic big-step operational semantics, strict total value
   ordering, capability/fake World state, automatic sensitive diagnostic redaction,
-  and canonical observable Report extraction for Dana Core IR v0.1.
+  and canonical observable Report extraction for Dana Core IR v1.0.
 -/
 import DanaCore.Syntax
 import DanaCore.Check
@@ -105,6 +105,9 @@ inductive Val where
   | capWriteTable (h : CapHandle) (db : Ident) (tableName : Ident)
   | capRawReadDB (db : Ident)
   | capHttpsAllow (h : CapHandle) (host : String) (allows : TagSet)
+  | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet)
+  | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet)
   | capSecret (h : CapHandle) (name : String)
   | capDeclassify (allows : TagSet)
   deriving Repr
@@ -153,7 +156,8 @@ theorem floatOrderKey_inj {f1 f2 : Float64} (h : floatOrderKey f1 = floatOrderKe
 /-- Deterministic IEEE-754 binary64 conversions via Lean core `Float`. -/
 def f64ToFloat (f : Float64) : Float := Float.ofBits f.bits
 
-def floatToF64 (x : Float) : Float64 := ⟨x.toBits⟩
+def floatToF64 (x : Float) : Float64 :=
+  if x.isNaN then Float64.canonicalNaN else ⟨x.toBits⟩
 
 def valToFloat : Val → Option Float
   | .float f => some (f64ToFloat f)
@@ -267,6 +271,52 @@ def valRowsEq (xs ys : List (List Val)) : Bool :=
   | r1 :: rs1, r2 :: rs2 => valListEq r1 r2 && valRowsEq rs1 rs2
   | _, _ => false
   termination_by structural xs
+end
+
+mutual
+def stripTagsFromVal (clear : TagSet) : Val → Val
+  | .optSome inner => .optSome (stripTagsFromVal clear inner)
+  | .resOk okV => .resOk (stripTagsFromVal clear okV)
+  | .resErr errV => .resErr (stripTagsFromVal clear errV)
+  | .tuple elems => .tuple (stripTagsFromValList clear elems)
+  | .list elems => .list (stripTagsFromValList clear elems)
+  | .map pairs => .map (stripTagsFromValPairs clear pairs)
+  | .table tv => .table { tv with cols := tv.cols.map (stripTagsFromColSpec clear) }
+  | v => v
+
+def stripTagsFromValList (clear : TagSet) : List Val → List Val
+  | [] => []
+  | v :: vs => stripTagsFromVal clear v :: stripTagsFromValList clear vs
+
+def stripTagsFromValPairs (clear : TagSet) : List (Val × Val) → List (Val × Val)
+  | [] => []
+  | (k, v) :: rest => (stripTagsFromVal clear k, stripTagsFromVal clear v) :: stripTagsFromValPairs clear rest
+end
+
+mutual
+def retagValToTy (targetTy : Ty) (v : Val) : Val :=
+  match targetTy, v with
+  | .option inner, .optSome iv => .optSome (retagValToTy inner iv)
+  | .result okTy _, .resOk okV => .resOk (retagValToTy okTy okV)
+  | .result _ errTy, .resErr errV => .resErr (retagValToTy errTy errV)
+  | .tuple tys, .tuple vs => .tuple (retagValToLTyList tys vs)
+  | .list (.mk elTy _), .list vs => .list (retagValToSameTyList elTy vs)
+  | .map (.mk kTy _) (.mk vTy _), .map pairs => .map (retagValToPairs kTy vTy pairs)
+  | .table tt, .table tv => .table { tv with cols := tt.cols }
+  | _, _ => v
+
+def retagValToSameTyList (elTy : Ty) : List Val → List Val
+  | [] => []
+  | v :: vs => retagValToTy elTy v :: retagValToSameTyList elTy vs
+
+def retagValToLTyList : List LTy → List Val → List Val
+  | _, [] => []
+  | [], vs => vs
+  | .mk t _ :: ts, v :: vs => retagValToTy t v :: retagValToLTyList ts vs
+
+def retagValToPairs (kTy vTy : Ty) : List (Val × Val) → List (Val × Val)
+  | [] => []
+  | (k, v) :: rest => (retagValToTy kTy k, retagValToTy vTy v) :: retagValToPairs kTy vTy rest
 end
 
 def cmpInt (a b : Int) : Ordering :=
@@ -795,6 +845,780 @@ def computeStatsLinReg (sortedPairs : List (List Val)) : Option (Float64 × Floa
           let r2 := if uSyy == 0.0 then 1.0 else (uSxy * uSxy) / (uSxx * uSyy)
           some (floatToF64 slope, floatToF64 intercept, floatToF64 r2)
 
+def sumSortedInts : List Val → PrimResult
+  | [] => .ok (.int 0)
+  | .int x :: xs =>
+    match sumSortedInts xs with
+    | .ok (.int rest) => checkedInt (x + rest)
+    | .ok _ => .wrong
+    | other => other
+  | _ => .wrong
+
+def sumSortedDecimals : List Val → PrimResult
+  | [] => .ok (.decimal 0)
+  | .decimal x :: xs =>
+    match sumSortedDecimals xs with
+    | .ok (.decimal rest) => checkedDecimal (x + rest)
+    | .ok _ => .wrong
+    | other => other
+  | _ => .wrong
+
+def sumSortedFloats (sorted : List Val) : Float64 :=
+  let total := sorted.foldl (fun acc v =>
+    match valToFloat v with
+    | some x => acc + x
+    | none => acc) 0.0
+  floatToF64 total
+
+def meanSortedFloats (sorted : List Val) : Float64 :=
+  let xs := sorted.filterMap valToFloat
+  if xs.isEmpty then Float64.zero
+  else floatToF64 (meanOfFloats xs)
+
+def medianSortedFloats (sorted : List Val) : Float64 :=
+  let xs := sorted.filterMap valToFloat
+  if xs.isEmpty then Float64.zero
+  else
+    let n := xs.length
+    let mid := n / 2
+    if n % 2 == 1 then
+      floatToF64 (xs[mid]?.getD 0.0)
+    else
+      let lo := xs[mid - 1]?.getD 0.0
+      let hi := xs[mid]?.getD 0.0
+      floatToF64 ((lo / 2.0) + (hi / 2.0))
+
+def varianceSortedFloats (sorted : List Val) : Float64 :=
+  let xs := sorted.filterMap valToFloat
+  if xs.isEmpty then Float64.zero
+  else
+    let n := Float.ofNat xs.length
+    let mean := meanOfFloats xs
+    let sumSq := xs.foldl (fun acc x => let d := x - mean; acc + d * d) 0.0
+    floatToF64 (sumSq / n)
+
+def stddevSortedFloats (sorted : List Val) : Float64 :=
+  let xs := sorted.filterMap valToFloat
+  if xs.isEmpty then Float64.zero
+  else if xs.any (fun x => x.isNaN || x.isInf) then
+    floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
+  else
+    let n := Float.ofNat xs.length
+    let mean := meanOfFloats xs
+    if mean.isNaN || mean.isInf then
+      floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
+    else
+      let scale := xs.foldl (fun acc x => let a := Float.abs (x - mean); if a > acc then a else acc) 0.0
+      if scale == 0.0 then Float64.zero
+      else if scale.isInf then
+        floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
+      else
+        let uSumSq := xs.foldl (fun acc x => let u := (x - mean) / scale; acc + u * u) 0.0
+        floatToF64 (scale * Float.sqrt (uSumSq / n))
+
+def percentileSortedFloats (p : Float64) (sorted : List Val) : Float64 :=
+  let xs := sorted.filterMap valToFloat
+  if xs.isEmpty then Float64.zero
+  else
+    let n := xs.length
+    let pVal := f64ToFloat p
+    if pVal ≤ 0.0 || n == 1 then
+      floatToF64 (xs[0]?.getD 0.0)
+    else if pVal ≥ 1.0 then
+      floatToF64 (xs[n - 1]?.getD 0.0)
+    else
+      let pos := pVal * Float.ofNat (n - 1)
+      let lo := min (pos.toUInt64.toNat) (n - 1)
+      let hi := min (lo + 1) (n - 1)
+      let frac := pos - Float.ofNat lo
+      let vlo := xs[lo]?.getD 0.0
+      let vhi := xs[hi]?.getD 0.0
+      if vlo == vhi then floatToF64 vlo
+      else floatToF64 ((1.0 - frac) * vlo + frac * vhi)
+
+def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResult :=
+  let nonNull : List Val := rawVals.filterMap (fun v =>
+    match v with
+    | .optNone => none
+    | .optSome inner => some inner
+    | other => some other)
+  let sorted := insertionSortBy valLt nonNull
+  match op with
+  | .count => checkedInt (Int.ofNat rawVals.length)
+  | .countIf =>
+    let cnt := (rawVals.filter (fun v => match v with | .bool true => true | _ => false)).length
+    checkedInt (Int.ofNat cnt)
+  | .countDistinct =>
+    let dedup := dedupAdjacentBy valEq sorted
+    checkedInt (Int.ofNat dedup.length)
+  | .sum =>
+    match outTy with
+    | .int => sumSortedInts sorted
+    | .decimal => sumSortedDecimals sorted
+    | .float => .ok (.float (sumSortedFloats sorted))
+    | _ => .wrong
+  | .mean =>
+    if sorted.isEmpty then .ok .optNone
+    else
+      match outTy with
+      | .option .decimal =>
+        match sumSortedDecimals sorted with
+        | .ok (.decimal total) =>
+          let avg := total / Int.ofNat sorted.length
+          if inDecimalRange avg then .ok (.optSome (.decimal avg))
+          else .stopped { kind := .decimalOverflow, message := "Decimal overflow in mean" }
+        | .ok _ => .wrong
+        | .stopped b => .stopped b
+        | .outOfFuel => .outOfFuel
+        | .wrong => .wrong
+      | .option .float => .ok (.optSome (.float (meanSortedFloats sorted)))
+      | _ => .wrong
+  | .median =>
+    if sorted.isEmpty then .ok .optNone
+    else
+      match outTy with
+      | .option .decimal =>
+        let mid := sorted.length / 2
+        if sorted.length % 2 == 1 then
+          match sorted[mid]? with
+          | some (.decimal d) => .ok (.optSome (.decimal d))
+          | _ => .wrong
+        else
+          match sorted[mid - 1]?, sorted[mid]? with
+          | some (.decimal lo), some (.decimal hi) =>
+            let avg := (lo + hi) / 2
+            if inDecimalRange avg then .ok (.optSome (.decimal avg))
+            else .stopped { kind := .decimalOverflow, message := "Decimal overflow in median" }
+          | _, _ => .wrong
+      | .option .float => .ok (.optSome (.float (medianSortedFloats sorted)))
+      | _ => .wrong
+  | .variance =>
+    if sorted.isEmpty then .ok .optNone
+    else .ok (.optSome (.float (varianceSortedFloats sorted)))
+  | .stddev =>
+    if sorted.isEmpty then .ok .optNone
+    else .ok (.optSome (.float (stddevSortedFloats sorted)))
+  | .percentile p =>
+    if sorted.isEmpty then .ok .optNone
+    else .ok (.optSome (.float (percentileSortedFloats p sorted)))
+  | .min =>
+    match sorted.head? with
+    | none => .ok .optNone
+    | some v => .ok (.optSome v)
+  | .max =>
+    match sorted.getLast? with
+    | none => .ok .optNone
+    | some v => .ok (.optSome v)
+  | .first =>
+    match nonNull.head? with
+    | none => .ok .optNone
+    | some v => .ok (.optSome v)
+  | .last =>
+    match nonNull.getLast? with
+    | none => .ok .optNone
+    | some v => .ok (.optSome v)
+
+def extractKeyVals (cols : List ColSpec) (keyNames : List Ident) (row : TableRow) :
+    Option (List Val) :=
+  let rec go : List Ident → Option (List Val)
+    | [] => some []
+    | k :: ks => do
+      let (idx, _) ← lookupColIdx? cols k
+      let cell ← row.cells[idx]?
+      let tl ← go ks
+      some (cell :: tl)
+  go keyNames
+
+def pow10Int : Nat → Int
+  | 0 => 1
+  | k + 1 => 10 * pow10Int k
+
+def pow10Float : Nat → Float
+  | 0 => 1.0
+  | k + 1 => 10.0 * pow10Float k
+
+def roundHalfEvenScalar (x : Float) : Float :=
+  let fl := x.floor
+  let frac := x - fl
+  if frac < 0.5 then fl
+  else if frac > 0.5 then fl + 1.0
+  else if fl / 2.0 == (fl / 2.0).floor then fl
+  else fl + 1.0
+
+def roundFloatVal (a : Float64) (places : Int) (even : Bool) : Float64 :=
+  let xf := f64ToFloat a
+  if !xf.isFinite || xf.abs ≥ 4503599627370496.0 then
+    floatToF64 xf
+  else
+    let pNat : Nat := if places ≤ 0 then 0 else min places.toNat 15
+    let factor := pow10Float pNat
+    let scaled := xf * factor
+    if !scaled.isFinite then floatToF64 xf
+    else
+      let rounded := if even then roundHalfEvenScalar scaled else scaled.round
+      let r := rounded / factor
+      floatToF64 (if r == 0.0 then 0.0 else r)
+
+def roundToFloatVal (x step : Float64) (even : Bool) : PrimResult :=
+  let xf := f64ToFloat x
+  let sf := f64ToFloat step
+  if !sf.isFinite || sf ≤ 0.0 then
+    .stopped { kind := .outsideBoundary, message := "DomainError: round_to step must be positive finite" }
+  else if !xf.isFinite then
+    .stopped { kind := .outsideBoundary, message := "DomainError: round_to input is non-finite" }
+  else
+    let ratio := xf / sf
+    let q := (if even then roundHalfEvenScalar ratio else ratio.round) * sf
+    if !q.isFinite then
+      .stopped { kind := .outsideBoundary, message := "DomainError: round_to overflowed f64" }
+    else
+      .ok (.float (floatToF64 (if q == 0.0 then 0.0 else q)))
+
+def floatToIntChecked (x : Float64) (kind : Nat) (opName : String) : PrimResult :=
+  let xf := f64ToFloat x
+  if !xf.isFinite then
+    .stopped { kind := .outsideBoundary, message := s!"DomainError: {opName} input is non-finite" }
+  else
+    let v :=
+      if kind == 0 then xf.ceil
+      else if kind == 1 then xf.floor
+      else if xf ≥ 0.0 then xf.floor else xf.ceil
+    if v < -9223372036854775808.0 || v ≥ 9223372036854775808.0 then
+      .stopped { kind := .intOverflow, message := s!"Int64 overflow in {opName}" }
+    else
+      checkedInt v.toInt64.toInt
+
+def roundDecimalVal (d places : Int) (even : Bool) : PrimResult :=
+  let p : Nat := if places ≤ 0 then 0 else min places.toNat 18
+  if p == 18 then checkedDecimal d
+  else
+    let factor := pow10Int (18 - p)
+    let half := factor / 2
+    let mag : Int := Int.ofNat d.natAbs
+    if even then
+      let q := Int.fdiv mag factor
+      let r := mag - q * factor
+      let roundUp :=
+        if r > half then true
+        else if r < half then false
+        else q % 2 != 0
+      let resMag := (if roundUp then q + 1 else q) * factor
+      checkedDecimal (if d < 0 then -resMag else resMag)
+    else
+      let resMag := (Int.fdiv (mag + half) factor) * factor
+      checkedDecimal (if d < 0 then -resMag else resMag)
+
+def decimalToIntChecked (d : Int) (kind : Nat) : PrimResult :=
+  let q := Int.fdiv d decScale
+  let r := d - q * decScale
+  let res :=
+    if kind == 1 then q
+    else if kind == 0 then (if r == 0 then q else q + 1)
+    else (if d < 0 && r != 0 then q + 1 else q)
+  checkedInt res
+
+def sliceText (s : String) (start len : Int) : String :=
+  if len ≤ 0 then ""
+  else
+    let startIdx : Nat := if start ≤ 0 then 0 else start.toNat
+    String.ofList ((s.toList.drop startIdx).take len.toNat)
+
+def parseAsciiNatDigits : List Char → Option Int
+  | [] => none
+  | cs =>
+    cs.foldlM (fun acc c =>
+      if '0' ≤ c && c ≤ '9' then some (acc * 10 + Int.ofNat (c.toNat - '0'.toNat))
+      else none) 0
+
+def isLeapYear (y : Int) : Bool :=
+  (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+
+def daysInMonth (y : Int) : Nat → Nat
+  | 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+  | 4 | 6 | 9 | 11 => 30
+  | 2 => if isLeapYear y then 29 else 28
+  | _ => 0
+
+def daysFromCivil (year : Int) (month day : Nat) : Int :=
+  let y := if month ≤ 2 then year - 1 else year
+  let era := Int.fdiv y 400
+  let yoe := y - era * 400
+  let m : Int := Int.ofNat month
+  let d : Int := Int.ofNat day
+  let doy := (153 * (m + (if m > 2 then -3 else 9)) + 2) / 5 + d - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+def civilFromDays (days : Int) : Int × Nat × Nat :=
+  let z := days + 719468
+  let era := Int.fdiv z 146097
+  let doe := z - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let year := if m ≤ 2 then y + 1 else y
+  (year, m.toNat, d.toNat)
+
+def tryParseDateText (s : String) : Val :=
+  let t := trimAsciiString s
+  let cs := t.toList
+  if cs.length != 10 || t.startsWith "0000-" then .optNone
+  else
+    match cs[4]?, cs[7]? with
+    | some '-', some '-' =>
+      match parseAsciiNatDigits (cs.take 4),
+            parseAsciiNatDigits ((cs.drop 5).take 2),
+            parseAsciiNatDigits (cs.drop 8) with
+      | some y, some mInt, some dInt =>
+        let m := mInt.toNat
+        let d := dInt.toNat
+        if 1 ≤ m && m ≤ 12 && 1 ≤ d && d ≤ daysInMonth y m then
+          .optSome (.date (daysFromCivil y m d))
+        else .optNone
+      | _, _, _ => .optNone
+    | _, _ => .optNone
+
+def tryParseIntText (s : String) : Val :=
+  let cs := (trimAsciiString s).toList
+  let parsed : Option Int :=
+    match cs with
+    | [] => none
+    | '+' :: rest => parseAsciiNatDigits rest
+    | '-' :: rest => (parseAsciiNatDigits rest).map (- ·)
+    | _ => parseAsciiNatDigits cs
+  match parsed with
+  | some n => if inInt64Range n then .optSome (.int n) else .optNone
+  | none => .optNone
+
+def tryParseDecimalText (s : String) : Val :=
+  let t := trimAsciiString s
+  let (neg, body) :=
+    if t.startsWith "-" then (true, String.ofList (t.toList.drop 1))
+    else if t.startsWith "+" then (false, String.ofList (t.toList.drop 1))
+    else (false, t)
+  match body.splitOn "." with
+  | [wholeStr] =>
+    match parseAsciiNatDigits wholeStr.toList with
+    | some w =>
+      let scaled := (if neg then -w else w) * decScale
+      if inDecimalRange scaled then .optSome (.decimal scaled) else .optNone
+    | none => .optNone
+  | [wholeStr, fracStr] =>
+    if fracStr.isEmpty || fracStr.length > 18 then .optNone
+    else
+      let wholeOpt := if wholeStr.isEmpty then some 0 else parseAsciiNatDigits wholeStr.toList
+      match wholeOpt, parseAsciiNatDigits fracStr.toList with
+      | some w, some f =>
+        let mag := w * decScale + f * pow10Int (18 - fracStr.length)
+        let scaled := if neg then -mag else mag
+        if inDecimalRange scaled then .optSome (.decimal scaled) else .optNone
+      | _, _ => .optNone
+  | _ => .optNone
+
+def dateTruncDays (days : Int) (unit : String) : Option Int :=
+  let (y, m, _) := civilFromDays days
+  match unit with
+  | "year" => some (daysFromCivil y 1 1)
+  | "quarter" => some (daysFromCivil y (((m - 1) / 3) * 3 + 1) 1)
+  | "month" => some (daysFromCivil y m 1)
+  | "week" => some (days - ((days + 3) - (Int.fdiv (days + 3) 7) * 7))
+  | "day" => some days
+  | _ => none
+
+def dateTruncTsUnit (micros : Int) (unit : String) : Option Int :=
+  let usDay : Int := 86400000000
+  let usHour : Int := 3600000000
+  let usMin : Int := 60000000
+  let usSec : Int := 1000000
+  match unit with
+  | "year" | "quarter" | "month" | "week" | "day" =>
+    (dateTruncDays (Int.fdiv micros usDay) unit).map (· * usDay)
+  | "hour" => some (Int.fdiv micros usHour * usHour)
+  | "minute" => some (Int.fdiv micros usMin * usMin)
+  | "second" => some (Int.fdiv micros usSec * usSec)
+  | _ => none
+
+def valVariantName : Val → String
+  | .optNone => "None"
+  | .optSome _ => "Some"
+  | .resOk _ => "Ok"
+  | .resErr _ => "Error"
+  | .ctor _ cn _ => cn
+  | _ => ""
+
+def evalInList (v : Val) (xs : List Val) : Bool :=
+  match v with
+  | .optNone => false
+  | .optSome inner => xs.any (valEq inner)
+  | other => xs.any (valEq other)
+
+def coerceCellToScalar (v : Val) (dst : ScalarTy) : Val :=
+  match v, dst with
+  | .optNone, .option _ => .optNone
+  | .optSome inner, .option t => .optSome (coerceCellToScalar inner t)
+  | other, .option t => .optSome (coerceCellToScalar other t)
+  | .int n, .decimal => .decimal (n * decScale)
+  | .int n, .float => .float (floatToF64 (Float.ofInt n))
+  | .decimal d, .float => .float (floatToF64 (Float.ofInt d / Float.ofInt decScale))
+  | other, _ => other
+
+def buildDynamicTableRows (ncols : Nat) (args : List Val) : Option (List TableRow) :=
+  if ncols == 0 then
+    if args.isEmpty then some [] else none
+  else
+    let rec go : Nat → List Val → Option (List TableRow)
+      | 0, _ => none
+      | _ + 1, [] => some []
+      | k + 1, xs =>
+        if xs.length < ncols then none
+        else do
+          let tl ← go k (xs.drop ncols)
+          some ({ cells := xs.take ncols, groupMeta := none } :: tl)
+    go (args.length + 1) args
+
+def coerceTableRows (srcCols : List ColSpec) (dstCols : List ColSpec) :
+    List TableRow → Option (List TableRow)
+  | [] => some []
+  | r :: rs => do
+    let cells ← dstCols.mapM (fun dc => do
+      let (si, _) ← lookupColIdx? srcCols dc.name
+      let cell ← r.cells[si]?
+      some (coerceCellToScalar cell dc.ty))
+    let tl ← coerceTableRows srcCols dstCols rs
+    some ({ cells := cells, groupMeta := none } :: tl)
+
+def joinTextVals (sep : String) : List Val → Option String
+  | [] => some ""
+  | [.text s] => some s
+  | .text s :: rest => (joinTextVals sep rest).map (fun tl => s ++ sep ++ tl)
+  | _ => none
+
+def evalReportKpiItems : List Val → Option (List String)
+  | [] => some []
+  | .tuple [k, v] :: rest =>
+    (evalReportKpiItems rest).map (fun tl => (renderPublicVal k ++ ": " ++ renderPublicVal v) :: tl)
+  | .tuple [k, v, d] :: rest =>
+    (evalReportKpiItems rest).map (fun tl =>
+      (renderPublicVal k ++ ": " ++ renderPublicVal v ++ " (" ++ renderPublicVal d ++ ")") :: tl)
+  | _ => none
+
+def evalReportTabsItems : List Val → Option ReportVal
+  | [] => some { title := "", summaries := [], charts := [], tables := [] }
+  | .tuple [.text lbl, .report sub] :: rest =>
+    (evalReportTabsItems rest).map (fun acc =>
+      { title := ""
+        summaries := [lbl] ++ sub.summaries ++ acc.summaries
+        charts := sub.charts ++ acc.charts
+        tables := sub.tables ++ acc.tables })
+  | _ => none
+
+def dedupPreserveIdents (xs : List Ident) : List Ident :=
+  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
+
+def parseChartExArgs (hasTitle hasTrend hasBins : Bool) (rest : List Val) : Option String :=
+  match hasTitle, hasTrend, hasBins, rest with
+  | true, true, true, [.text t, .linearModel _ _ _, .int _] => some t
+  | true, true, false, [.text t, .linearModel _ _ _] => some t
+  | true, false, true, [.text t, .int _] => some t
+  | true, false, false, [.text t] => some t
+  | false, true, true, [.linearModel _ _ _, .int _] => some ""
+  | false, true, false, [.linearModel _ _ _] => some ""
+  | false, false, true, [.int _] => some ""
+  | false, false, false, [] => some ""
+  | _, _, _, _ => none
+
+def hasDupKeyTuples (cols : List ColSpec) (keyNames : List Ident) :
+    List (List Val) → List TableRow → Option Bool
+  | _, [] => some false
+  | seen, r :: rs => do
+    let kv ← extractKeyVals cols keyNames r
+    if seen.any (valListEq kv) then some true
+    else hasDupKeyTuples cols keyNames (kv :: seen) rs
+
+def evalExtPrimOpArith1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .addFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a + f64ToFloat b)))
+  | .subFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a - f64ToFloat b)))
+  | .mulFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a * f64ToFloat b)))
+  | .divFloat, [.float a, .float b] =>
+    if f64ToFloat b == 0.0 then .stopped { kind := .divByZero, message := "Float division by zero" }
+    else .ok (.float (floatToF64 (f64ToFloat a / f64ToFloat b)))
+  | .negFloat, [.float a] => .ok (.float (floatToF64 (-f64ToFloat a)))
+  | .absFloat, [.float a] => .ok (.float (floatToF64 (f64ToFloat a).abs))
+  | .absDecimal, [.decimal d] => checkedDecimal (Int.ofNat d.natAbs)
+  | .absInt, [.int n] => checkedInt (Int.ofNat n.natAbs)
+  | .roundFloat, [.float a, .int p] => .ok (.float (roundFloatVal a p false))
+  | .roundFloatEven, [.float a, .int p] => .ok (.float (roundFloatVal a p true))
+  | .roundDecimal, [.decimal d, .int p] => roundDecimalVal d p false
+  | .roundDecimalEven, [.decimal d, .int p] => roundDecimalVal d p true
+  | .ceilFloat, [.float a] => floatToIntChecked a 0 "ceil"
+  | .floorFloat, [.float a] => floatToIntChecked a 1 "floor"
+  | _, _ => .wrong
+
+def evalExtPrimOpArith2 (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .truncFloat, [.float a] => floatToIntChecked a 2 "trunc"
+  | .ceilDecimal, [.decimal d] => decimalToIntChecked d 0
+  | .floorDecimal, [.decimal d] => decimalToIntChecked d 1
+  | .truncDecimal, [.decimal d] => decimalToIntChecked d 2
+  | .intToFloat, [.int n] => .ok (.float (floatToF64 (Float.ofInt n)))
+  | .decToFloat, [.decimal d] => .ok (.float (floatToF64 (Float.ofInt d / Float.ofInt decScale)))
+  | .clampInt, [.int x, .int lo, .int hi] =>
+    if lo > hi then .stopped { kind := .outsideBoundary, message := "DomainError: clamp bounds invalid" }
+    else .ok (.int (if x < lo then lo else if x > hi then hi else x))
+  | .clampFloat, [.float x, .float lo, .float hi] =>
+    let xf := f64ToFloat x
+    let lof := f64ToFloat lo
+    let hif := f64ToFloat hi
+    if !lof.isFinite || !hif.isFinite || lof > hif || !xf.isFinite then
+      .stopped { kind := .outsideBoundary, message := "DomainError: invalid float clamp inputs" }
+    else
+      .ok (.float (floatToF64 (if xf < lof then lof else if xf > hif then hif else xf)))
+  | .clampDecimal, [.decimal x, .decimal lo, .decimal hi] =>
+    if lo > hi then .stopped { kind := .outsideBoundary, message := "DomainError: clamp bounds invalid" }
+    else .ok (.decimal (if x < lo then lo else if x > hi then hi else x))
+  | .roundToFloat, [.float x, .float step] => roundToFloatVal x step false
+  | .roundToFloatEven, [.float x, .float step] => roundToFloatVal x step true
+  | .optSubInt, [.int _, .optNone] => .ok .optNone
+  | .optSubInt, [.int a, .optSome (.int b)] =>
+    match checkedInt (a - b) with
+    | .ok v => .ok (.optSome v)
+    | other => other
+  | .optSubDec, [.decimal _, .optNone] => .ok .optNone
+  | .optSubDec, [.decimal a, .optSome (.decimal b)] =>
+    match checkedDecimal (a - b) with
+    | .ok v => .ok (.optSome v)
+    | other => other
+  | .optSubFloat, [.float _, .optNone] => .ok .optNone
+  | .optSubFloat, [.float a, .optSome (.float b)] =>
+    .ok (.optSome (.float (floatToF64 (f64ToFloat a - f64ToFloat b))))
+  | _, _ => .wrong
+
+def evalExtPrimOpText1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .valToText, [v] => .ok (.text (renderPublicVal v))
+  | .lowerText, [.text s] => .ok (.text (String.ofList (s.toList.map Char.toLower)))
+  | .upperText, [.text s] => .ok (.text (String.ofList (s.toList.map Char.toUpper)))
+  | .textLen, [.text s] => checkedInt (Int.ofNat s.length)
+  | .sliceText, [.text s, .int st, .int ln] => .ok (.text (sliceText s st ln))
+  | .startsWithText, [.text s, .text p] => .ok (.bool (s.startsWith p))
+  | .endsWithText, [.text s, .text p] => .ok (.bool (s.endsWith p))
+  | .regexMatch, [.text _, .text _]
+  | .regexExtract, [.text _, .text _, .int _]
+  | .regexReplace, [.text _, .text _, .text _]
+  | .jsonGet, [.text _, .text _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: regex/json text parsing is outside the Lean Core oracle" }
+  | .tryParseDate, [.text s] => .ok (tryParseDateText s)
+  | .tryParseInt, [.text s] => .ok (tryParseIntText s)
+  | .tryParseDecimal, [.text s] => .ok (tryParseDecimalText s)
+  | .tryParseFloat, [.text _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: try_parse_float is outside the Lean Core oracle" }
+  | _, _ => .wrong
+
+def evalExtPrimOpTimeColl (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .dateTruncUnit unit, [.date d] =>
+    match dateTruncDays d unit with
+    | some r => .ok (.date r)
+    | none => .stopped { kind := .outsideBoundary, message := s!"unsupported date_trunc unit :{unit}" }
+  | .dateTruncUnit unit, [.timestamp ts] =>
+    match dateTruncTsUnit ts unit with
+    | some r => .ok (.timestamp r)
+    | none => .stopped { kind := .outsideBoundary, message := s!"unsupported date_trunc unit :{unit}" }
+  | .dateTruncDuration, [.timestamp ts, .duration dur] =>
+    if dur ≤ 0 then .stopped { kind := .outsideBoundary, message := "date_trunc duration step must be positive" }
+    else .ok (.timestamp ((Int.fdiv ts dur) * dur))
+  | .monthsBetween, [.date d1, .date d2] =>
+    let (y1, m1, _) := civilFromDays d1
+    let (y2, m2, _) := civilFromDays d2
+    checkedInt ((y2 - y1) * 12 + (Int.ofNat m2 - Int.ofNat m1))
+  | .inTz, [.timestamp _, .text _]
+  | .dateInTz, [.timestamp _, .text _]
+  | .atMidnightInTz, [.date _, .text _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: TZif timezone database lookup is outside the Lean Core oracle" }
+  | .addDays, [.date d, .int delta] =>
+    if inInt64Range (d + delta) then .ok (.date (d + delta))
+    else .stopped { kind := .intOverflow, message := "date arithmetic overflow" }
+  | .daysBetween, [.date d1, .date d2] => checkedInt (d2 - d1)
+  | .dateYear, [.date d] =>
+    let (y, _, _) := civilFromDays d
+    checkedInt y
+  | .makeDuration, [.int n, .int mult] =>
+    if inInt64Range (n * mult) then .ok (.duration (n * mult))
+    else .stopped { kind := .intOverflow, message := "duration arithmetic overflow" }
+  | .inList, [v, .list xs] => .ok (.bool (evalInList v xs))
+  | .isVariant ctorName, [v] => .ok (.bool (valVariantName v == ctorName))
+  | .listFirst, [.list xs] =>
+    match xs.head? with
+    | some v => .ok (.optSome v)
+    | none => .ok .optNone
+  | .listFirstBang, [.list xs] =>
+    match xs.head? with
+    | some v => .ok v
+    | none => .stopped { kind := .unwrapNone, message := "called .first! on an empty list" }
+  | .tableEmpty, [.table tv] => .ok (.bool tv.rows.isEmpty)
+  | .tableFirstBang rowType, [.table tv] =>
+    match tv.rows.head? with
+    | some r => .ok (.ctor rowType "__TableRow" r.cells)
+    | none => .stopped { kind := .unwrapNone, message := "called .first! on an empty table" }
+  | .tableRowsToList rowType, [.table tv] =>
+    .ok (.list (tv.rows.map (fun r => .ctor rowType "__TableRow" r.cells)))
+  | _, _ => .wrong
+
+def evalExtPrimOpStats (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .tableColSum col, [.table tv] =>
+    match projectColCells tv col with
+    | some (cSpec, vals) =>
+      match numericCoreOfScalar? cSpec.ty with
+      | some nTy => evalAggClean .sum nTy vals
+      | none => .wrong
+    | none => .wrong
+  | .tableColMean col, [.table tv] =>
+    match projectColCells tv col with
+    | some (cSpec, vals) =>
+      match numericCoreOfScalar? cSpec.ty with
+      | some .decimal => evalAggClean .mean (.option .decimal) vals
+      | some _ => evalAggClean .mean (.option .float) vals
+      | none => .wrong
+    | none => .wrong
+  | .tableColStddev col, [.table tv] =>
+    match projectColCells tv col with
+    | some (cSpec, vals) =>
+      match numericCoreOfScalar? cSpec.ty with
+      | some _ => evalAggClean .stddev (.option .float) vals
+      | none => .wrong
+    | none => .wrong
+  | .tableBuildDynamic schema, vs =>
+    match buildDynamicTableRows schema.cols.length vs with
+    | some rows => .ok (.table { cols := schema.cols, rows := rows })
+    | none => .wrong
+  | .tableCoerce target, [.table tv] =>
+    match coerceTableRows tv.cols target.cols tv.rows with
+    | some rows => .ok (.table { cols := target.cols, rows := rows })
+    | none => .wrong
+  | .recordField typeName _ idx, [v] =>
+    match v with
+    | .linearModel s i r2 =>
+      if idx == 0 then .ok (.float s)
+      else if idx == 1 then .ok (.float i)
+      else if idx == 2 then .ok (.float r2)
+      else .wrong
+    | .statTest st pv =>
+      if idx == 0 then .ok (.float st)
+      else if idx == 1 then .ok (.float pv)
+      else .wrong
+    | .ctor dName _ fields =>
+      if dName == typeName then
+        match fields[idx]? with
+        | some f => .ok f
+        | none => .wrong
+      else .wrong
+    | _ => .wrong
+  | .statsWelchTTest col, [.table ta, .table tb] =>
+    match lookupColIdx? ta.cols col, lookupColIdx? tb.cols col with
+    | some _, some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: statsWelchTTest is outside the Lean Core oracle" }
+    | _, _ => .wrong
+  | .statsCorrSpearman colX colY, [.table tv] =>
+    match lookupColIdx? tv.cols colX, lookupColIdx? tv.cols colY with
+    | some _, some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: statsCorrSpearman is outside the Lean Core oracle" }
+    | _, _ => .wrong
+  | .linearModelPredict, [.linearModel s i _, xv] =>
+    match valToFloat xv with
+    | some x => .ok (.float (floatToF64 (f64ToFloat s * x + f64ToFloat i)))
+    | none => .wrong
+  | .statsChiSquareIndependence colX colY, [.table tv]
+  | .statsChiSquareGof colX colY, [.table tv] =>
+    match lookupColIdx? tv.cols colX, lookupColIdx? tv.cols colY with
+    | some _, some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: chi-square test is outside the Lean Core oracle" }
+    | _, _ => .wrong
+  | .statsOutliers col _ _ _, [.table tv, th] =>
+    match lookupColIdx? tv.cols col, valToFloat th with
+    | some _, some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: statsOutliers is outside the Lean Core oracle" }
+    | _, _ => .wrong
+  | _, _ => .wrong
+
+def evalExtPrimOpReportMisc (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .tableProfileEx _ _, [.table tv] =>
+    match buildProfileCols tv 0 tv.cols with
+    | some summaries => .ok (.profile { cols := summaries })
+    | none => .wrong
+  | .chartMakeEx kind xCol yCol cCol vCol hasTitle hasTrend hasBins, .table tv :: rest =>
+    let colNames := dedupPreserveIdents ([xCol, yCol, cCol, vCol].filterMap id)
+    match parseChartExArgs hasTitle hasTrend hasBins rest, gatherChartSeries tv colNames with
+    | some title, some series =>
+      .ok (.chart { kind := kind, title := title, colNames := colNames, series := series })
+    | _, _ => .wrong
+  | .tableEq, [.table tv1, .table tv2] => .ok (.bool (valEq (.table tv1) (.table tv2)))
+  | .tableEq, [.dynTable _ _, .table _]
+  | .tableEq, [.table _, .dynTable _ _]
+  | .tableEq, [.dynTable _ _, .dynTable _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: DynamicTable equality is outside the Lean Core oracle" }
+  | .formatCsv, [.table _, .bool _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: formatCsv is outside the Lean Core oracle" }
+  | .jsonEncode _, [_] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: jsonEncode is outside the Lean Core oracle" }
+  | .listJoin, [.list xs, .text sep] =>
+    match joinTextVals sep xs with
+    | some s => .ok (.text s)
+    | none => .wrong
+  | .promiseAll, [.table _] => .ok (.bool true)
+  | .reportAddHeading _, [.report rv, .text s]
+  | .reportAddMarkdown, [.report rv, .text s]
+  | .reportAddCallout _, [.report rv, .text s] =>
+    .ok (.report { rv with summaries := rv.summaries ++ [s] })
+  | .reportAddProfile, [.report rv, .profile pv] =>
+    .ok (.report { rv with summaries := rv.summaries ++ [s!"profile({pv.cols.length})"] })
+  | .reportAddKpiRow, [.report rv, .list xs] =>
+    match evalReportKpiItems xs with
+    | some ks => .ok (.report { rv with summaries := rv.summaries ++ ks })
+    | none => .wrong
+  | .reportAddTabs, [.report rv, .list xs] =>
+    match evalReportTabsItems xs with
+    | some acc =>
+      .ok (.report {
+        title := rv.title
+        summaries := rv.summaries ++ acc.summaries
+        charts := rv.charts ++ acc.charts
+        tables := rv.tables ++ acc.tables })
+    | none => .wrong
+  | _, _ => .wrong
+
+def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op with
+  | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
+  | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
+    evalExtPrimOpArith1 op args
+  | .truncFloat | .ceilDecimal | .floorDecimal | .truncDecimal | .intToFloat | .decToFloat
+  | .clampInt | .clampFloat | .clampDecimal | .roundToFloat | .roundToFloatEven
+  | .optSubInt | .optSubDec | .optSubFloat =>
+    evalExtPrimOpArith2 op args
+  | .valToText | .lowerText | .upperText | .textLen | .sliceText | .startsWithText | .endsWithText
+  | .regexMatch | .regexExtract | .regexReplace | .jsonGet
+  | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
+    evalExtPrimOpText1 op args
+  | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
+  | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
+  | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty
+  | .tableFirstBang _ | .tableRowsToList _ =>
+    evalExtPrimOpTimeColl op args
+  | .tableColSum _ | .tableColMean _ | .tableColStddev _ | .tableBuildDynamic _ | .tableCoerce _
+  | .recordField _ _ _ | .statsWelchTTest _ | .statsCorrSpearman _ _ | .linearModelPredict
+  | .statsChiSquareIndependence _ _ | .statsChiSquareGof _ _ | .statsOutliers _ _ _ _ =>
+    evalExtPrimOpStats op args
+  | .tableProfileEx _ _ | .chartMakeEx _ _ _ _ _ _ _ _ | .tableEq | .formatCsv | .jsonEncode _
+  | .listJoin | .promiseAll | .reportAddHeading _ | .reportAddMarkdown | .reportAddKpiRow
+  | .reportAddCallout _ | .reportAddProfile | .reportAddTabs =>
+    evalExtPrimOpReportMisc op args
+
 def evalPrimOp (op : PrimOp) (args : List Val) : PrimResult :=
   match op, args with
   | .someVal _, [v] => .ok (.optSome v)
@@ -909,6 +1733,23 @@ def evalPrimOp (op : PrimOp) (args : List Val) : PrimResult :=
     let headers := tv.cols.map ColSpec.name
     let rawRows := tv.rows.map TableRow.cells
     .ok (.report { rv with tables := rv.tables ++ [(headers, rawRows)] })
+  | .upcastLTy target, [v] =>
+    .ok (retagValToTy target.ty v)
+  | .assertCond msg, [.bool b] =>
+    if b then .ok .unit else .stopped { kind := .promiseViolation, message := msg }
+  | .promiseUnique cols, [.table tv] =>
+    match hasDupKeyTuples tv.cols cols [] tv.rows with
+    | some true => .stopped { kind := .promiseViolation, message := "promise unique violated" }
+    | some false => .ok .unit
+    | none => .wrong
+  | .listNth, [.list xs, .int idx] =>
+    if idx < 0 then
+      .stopped { kind := .boundsOutOfRange, message := "list index out of bounds" }
+    else
+      match xs[idx.toNat]? with
+      | some v => .ok v
+      | none => .stopped { kind := .boundsOutOfRange, message := "list index out of bounds" }
+  | .ext extOp, _ => evalExtPrimOp extOp args
   | _, _ => .wrong
 
 /-! ## Pseudonymization & Host Capability Execution -/
@@ -954,6 +1795,295 @@ def renderReportHtml (rv : ReportVal) : String :=
   "<html><h1>" ++ rv.title ++ "</h1><p>" ++
     String.intercalate "</p><p>" rv.summaries ++
     s!"</p><!-- charts:{rv.charts.length} tables:{rv.tables.length} --></html>"
+
+def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : World) : Outcome :=
+  match tg, args with
+  | .writeFile, [.capWriteFiles h root allows, .text relPath, .text content, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        let fullPath := joinConfinedPath root relPath
+        match h with
+        | .real =>
+          .ok (.resOk .unit) { w with writtenFiles := w.writtenFiles ++ [(fullPath, content)] }
+        | .fake id =>
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, content)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeReportHtml, [.capWriteFiles h root allows, .text relPath, .report rv, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        let fullPath := joinConfinedPath root relPath
+        let html := renderReportHtml rv
+        match h with
+        | .real =>
+          .ok (.resOk .unit) { w with writtenFiles := w.writtenFiles ++ [(fullPath, html)] }
+        | .fake id =>
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, html)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeParquet, [.capWriteFiles h root allows, .text relPath, .table srcTV, .bool _]
+  | .writeXlsx, [.capWriteFiles h root allows, .text relPath, .table srcTV, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet/XLSX encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeXlsx, [.capWriteFiles h _ allows, .text relPath, .tuple _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet/XLSX encoder" } w
+  | _, _ => .wrong
+
+def evalExtHostOpFakeIO (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
+  match op, args with
+  | .fakeArgsOf, [.list _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeArgsOf is outside the Lean Core oracle" } w
+  | .argsFirst, [.capArgs] =>
+    match w.args.head? with
+    | some s => .ok (.optSome (.text s)) w
+    | none => .ok .optNone w
+  | .fakeFilesInMemory, [_] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeFilesInMemory is outside the Lean Core oracle" } w
+  | .fakeWriteFiles root allows, [] =>
+    let id := w.fakeFiles.length
+    .ok (.capWriteFiles (.fake id) root allows) { w with fakeFiles := w.fakeFiles ++ [{}] }
+  | .fakeFilesMakeWriter _ _, [.capReadFiles _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeFilesMakeWriter is outside the Lean Core oracle" } w
+  | .fakeWriteFilesMap, [.capWriteFiles _ _ _]
+  | .fakeWriteFilesPaths, [.capWriteFiles _ _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeWriteFiles inspection is outside the Lean Core oracle" } w
+  | .fakeDbInMemory _ _, _ =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeDbInMemory is outside the Lean Core oracle" } w
+  | .fakeWriteTable db tbl _ _ _, _ =>
+    .ok (.capWriteTable (.fake 0) db tbl) w
+  | .fakeWriteTableUpsertCount, [.capWriteTable _ _ _]
+  | .fakeWriteTableRowCount, [.capWriteTable _ _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeWriteTable inspection is outside the Lean Core oracle" } w
+  | .fakeConsoleLines, [.capConsole (.fake id) _] =>
+    let lines := (w.fakeConsoles[id]?.map FakeConsoleState.stdout).getD []
+    .ok (.list (lines.map Val.text)) w
+  | .fakeConsoleErrors, [.capConsole (.fake id) _] =>
+    let lines := (w.fakeConsoles[id]?.map FakeConsoleState.stderr).getD []
+    .ok (.list (lines.map Val.text)) w
+  | .fakeConsoleLines, [.capConsole .real _]
+  | .fakeConsoleErrors, [.capConsole .real _] =>
+    .ok (.list []) w
+  | .fakeConsoleTables, [.capConsole _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeConsoleTables is outside the Lean Core oracle" } w
+  | _, _ => .wrong
+
+def evalExtHostOpFakeNet (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
+  match op, args with
+  | .fakeHttps host allows, _ =>
+    let id := w.fakeHttps.length
+    .ok (.capHttpsAllow (.fake id) host allows) { w with fakeHttps := w.fakeHttps ++ [{ host := host }] }
+  | .fakeHttpsRequests, [.capHttpsAllow (.fake id) _ _] =>
+    let reqs := (w.fakeHttps[id]?.map FakeHttpsState.requests).getD []
+    .ok (.list (reqs.map Val.text)) w
+  | .fakeHttpsRequests, [.capHttpsAllow .real _ _] =>
+    .ok (.list []) w
+  | .fakeHttpsBodies, [.capHttpsAllow _ _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeHttpsBodies is outside the Lean Core oracle" } w
+  | .fakeLocalHttp target allows, _ =>
+    .ok (.capLocalHttpAllow (.fake 0) target allows) w
+  | .fakeLocalSocket target allows, _ =>
+    .ok (.capLocalSocketAllow (.fake 0) target allows) w
+  | .fakeLocalHttpRequests, [.capLocalHttpAllow _ _ _]
+  | .fakeLocalHttpBodies, [.capLocalHttpAllow _ _ _]
+  | .fakeLocalSocketRequests, [.capLocalSocketAllow _ _ _]
+  | .fakeLocalSocketBodies, [.capLocalSocketAllow _ _ _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: FakeLocalNet inspection is outside the Lean Core oracle" } w
+  | .rebindFakeSecret name, [.capSecret h _] =>
+    .ok (.capSecret h name) w
+  | .rebindFakeHttps host allows, [.capHttpsAllow h _ _] =>
+    .ok (.capHttpsAllow h host allows) w
+  | .rebindFakeLocalHttp tgt allows, [.capLocalHttpAllow h _ _] =>
+    .ok (.capLocalHttpAllow h tgt allows) w
+  | .rebindFakeLocalSocket tgt allows, [.capLocalSocketAllow h _ _] =>
+    .ok (.capLocalSocketAllow h tgt allows) w
+  | _, _ => .wrong
+
+def evalExtHostOpFilesDb (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
+  match op, args with
+  | .consolePrintDynamicTable, [.capConsole h allows, .dynTable hdrs rows] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      let line := s!"DynamicTable(cols={hdrs.length}, rows={rows.length})"
+      match h with
+      | .real => .ok .unit { w with stdout := w.stdout ++ [line] }
+      | .fake id =>
+        match w.fakeConsoles[id]? with
+        | some fc =>
+          let fc' := { fc with stdout := fc.stdout ++ [line] }
+          .ok .unit { w with fakeConsoles := w.fakeConsoles.set id fc' }
+        | none => .ok .unit w
+  | .consolePrintChart, [.capConsole h allows, .chart cv] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      let line := s!"Chart({reprStr cv.kind}, {cv.title})"
+      match h with
+      | .real => .ok .unit { w with stdout := w.stdout ++ [line] }
+      | .fake id =>
+        match w.fakeConsoles[id]? with
+        | some fc =>
+          let fc' := { fc with stdout := fc.stdout ++ [line] }
+          .ok .unit { w with fakeConsoles := w.fakeConsoles.set id fc' }
+        | none => .ok .unit w
+  | .consolePrintProfile, [.capConsole h allows, .profile pv] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      let line := s!"Profile(cols={pv.cols.length})"
+      match h with
+      | .real => .ok .unit { w with stdout := w.stdout ++ [line] }
+      | .fake id =>
+        match w.fakeConsoles[id]? with
+        | some fc =>
+          let fc' := { fc with stdout := fc.stdout ++ [line] }
+          .ok .unit { w with fakeConsoles := w.fakeConsoles.set id fc' }
+        | none => .ok .unit w
+  | .readJsonl schemaName, [.capReadFiles _, .text _]
+  | .readCsvEx schemaName _ _ _, [.capReadFiles _, .text _]
+  | .readParquetVerified schemaName, [.capReadFiles _, .text _] =>
+    match prog.findSchema? schemaName with
+    | none => .wrong
+    | some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: file format reader is outside the Lean Core oracle" } w
+  | .openSqlite, [.capReadFiles _, .text _] =>
+    .ok (.capReadDB .real "SqliteFile") w
+  | .readXlsx schemaName _, [.capReadFiles _, .text _]
+  | .readXlsx schemaName _, [.capReadFiles _, .text _, .text _] =>
+    match prog.findSchema? schemaName with
+    | none => .wrong
+    | some _ =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: XLSX reader is outside the Lean Core oracle" } w
+  | .writeCsv, [.capWriteFiles h _ allows, .text _, .table _]
+  | .writeCsv, [.capWriteFiles h _ allows, .text _, .table _, .bool _, .bool _]
+  | .writeJsonl, [.capWriteFiles h _ allows, .text _, .table _]
+  | .writeJsonl, [.capWriteFiles h _ allows, .text _, .table _, .bool _]
+  | .writeReportMarkdown, [.capWriteFiles h _ allows, .text _, .report _]
+  | .writeReportMarkdown, [.capWriteFiles h _ allows, .text _, .report _, .bool _]
+  | .writeChartSvg, [.capWriteFiles h _ allows, .text _, .chart _]
+  | .writeChartSvg, [.capWriteFiles h _ allows, .text _, .chart _, .bool _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: CSV/JSONL/Markdown/SVG serializer is outside the Lean Core oracle" } w
+  | .writeTableUpsert _ _, [.capWriteTable _ _ _, .table _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: table upsert is outside the Lean Core oracle" } w
+  | .rawSqlQuery _ _ _, [.capRawReadDB _, _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: parameterized SQL wire query is outside the Lean Core oracle" } w
+  | _, _ => .wrong
+
+def evalExtHostOpNetJson (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
+  match op, args with
+  | .httpsGetJsonEx, [.capHttpsAllow h _ allows, .text _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: HTTPS get_json is outside the Lean Core oracle" } w
+  | .httpsPostJson, [.capHttpsAllow h _ allows, .text _, .text _, _]
+  | .httpsPutJson, [.capHttpsAllow h _ allows, .text _, .text _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: HTTPS write is outside the Lean Core oracle" } w
+  | .localHttpGetJson, [.capLocalHttpAllow h _ allows, .text _, _]
+  | .localHttpDeleteJson, [.capLocalHttpAllow h _ allows, .text _, _]
+  | .localHttpPostJson, [.capLocalHttpAllow h _ allows, .text _, .text _, _]
+  | .localHttpPutJson, [.capLocalHttpAllow h _ allows, .text _, .text _, _]
+  | .localSocketGetJson, [.capLocalSocketAllow h _ allows, .text _, _]
+  | .localSocketDeleteJson, [.capLocalSocketAllow h _ allows, .text _, _]
+  | .localSocketPostJson, [.capLocalSocketAllow h _ allows, .text _, .text _, _]
+  | .localSocketPutJson, [.capLocalSocketAllow h _ allows, .text _, .text _, _] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: local HTTP/socket I/O is outside the Lean Core oracle" } w
+  | .jsonParseTable schemaName, [.ctor dName _ _, .text _, _]
+  | .jsonParseTable schemaName, [.ctor dName _ _, .text _] =>
+    if dName == "__JsonResponse" && (prog.findSchema? schemaName).isSome then
+      .stopped { kind := .outsideBoundary, message := "outside boundary: JsonResponse.parse_table is outside the Lean Core oracle" } w
+    else .wrong
+  | .jsonHas, [.ctor dName _ _, .text _]
+  | .jsonBoolAt, [.ctor dName _ _, .text _]
+  | .jsonTextAt, [.ctor dName _ _, .text _]
+  | .jsonIntAt, [.ctor dName _ _, .text _] =>
+    if dName == "__JsonResponse" then
+      .stopped { kind := .outsideBoundary, message := "outside boundary: JsonResponse accessor is outside the Lean Core oracle" } w
+    else .wrong
+  | _, _ => .wrong
+
+def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
+  match op with
+  | .fakeS3 _ _ | .s3List | .s3ReadParquet _ =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: S3 I/O is outside the Lean Core oracle" } w
+  | .writePrivate tg => evalExtHostOpWritePrivate tg args w
+  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
+  | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
+  | .fakeConsoleTables =>
+    evalExtHostOpFakeIO op args w
+  | .fakeHttps _ _ | .fakeHttpsRequests | .fakeHttpsBodies | .fakeLocalHttp _ _ | .fakeLocalSocket _ _
+  | .fakeLocalHttpRequests | .fakeLocalHttpBodies | .fakeLocalSocketRequests | .fakeLocalSocketBodies
+  | .rebindFakeSecret _ | .rebindFakeHttps _ _ | .rebindFakeLocalHttp _ _ | .rebindFakeLocalSocket _ _ =>
+    evalExtHostOpFakeNet op args w
+  | .consolePrintDynamicTable | .consolePrintChart | .consolePrintProfile | .readJsonl _ | .openSqlite
+  | .readCsvEx _ _ _ _ | .readParquetVerified _ | .readXlsx _ _ | .writeCsv | .writeJsonl
+  | .writeReportMarkdown | .writeChartSvg | .writeTableUpsert _ _ | .rawSqlQuery _ _ _ =>
+    evalExtHostOpFilesDb prog op args w
+  | .httpsGetJsonEx | .httpsPostJson | .httpsPutJson | .localHttpGetJson | .localHttpPostJson | .localHttpPutJson
+  | .localHttpDeleteJson | .localSocketGetJson | .localSocketPostJson | .localSocketPutJson
+  | .localSocketDeleteJson | .jsonParseTable _ | .jsonHas | .jsonBoolAt | .jsonTextAt | .jsonIntAt =>
+    evalExtHostOpNetJson prog op args w
 
 def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Outcome :=
   match op, args with
@@ -1064,8 +2194,8 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
         .ok (.resOk cntVal) w
     | .stopped bug => .stopped bug w
     | _ => .wrong
-  | .declassifyApprove _, [.capDeclassify _, v, .text _] =>
-    .ok v w
+  | .declassifyApprove clearTags, [.capDeclassify _, v, .text _] =>
+    .ok (stripTagsFromVal clearTags v) w
   -- Documented `outside` host boundary operations (`docs/design/core-ir.md` §1)
   | .rawSqlQuery _ _, [.capRawReadDB _, .text _] =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: live SQL wire query" } w
@@ -1091,6 +2221,12 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
       .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet decoder" } w
     | .fake _ =>
       .ok (.resErr (.text "in-memory Parquet fixture not found")) w
+  | .readArrow _, [.capReadFiles h, .text _] =>
+    match h with
+    | .real =>
+      .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC decoder" } w
+    | .fake _ =>
+      .ok (.resErr (.text "in-memory Arrow IPC fixture not found")) w
   | .writeParquet, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -1101,6 +2237,24 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
         match h with
         | .real =>
           .stopped { kind := .outsideBoundary, message := "outside boundary: binary Parquet encoder" } w
+        | .fake id =>
+          let fullPath := joinConfinedPath root relPath
+          let reprContent := renderTableText srcTV
+          match w.fakeFiles[id]? with
+          | some ff =>
+            let ff' := { files := ff.files ++ [(fullPath, reprContent)] }
+            .ok (.resOk .unit) { w with fakeFiles := w.fakeFiles.set id ff' }
+          | none => .ok (.resOk .unit) w
+  | .writeArrow, [.capWriteFiles h root allows, .text relPath, .table srcTV] =>
+    match checkRuntimeExportGate h allows w with
+    | some bug => .stopped bug w
+    | none =>
+      if !isSafeRelativePath relPath then
+        .ok (.resErr (.text s!"invalid relative export path '{relPath}'")) w
+      else
+        match h with
+        | .real =>
+          .stopped { kind := .outsideBoundary, message := "outside boundary: binary Arrow IPC encoder" } w
         | .fake id =>
           let fullPath := joinConfinedPath root relPath
           let reprContent := renderTableText srcTV
@@ -1143,6 +2297,7 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
   | .fakeSecret name, [.text secretVal] =>
     let id := w.fakeSecrets.length
     .ok (.capSecret (.fake id) name) { w with fakeSecrets := w.fakeSecrets ++ [secretVal] }
+  | .ext extOp, _ => evalExtHostOp prog extOp args w
   | _, _ => .wrong
 
 /-! ## Pure Relational Operators Evaluation Helpers -/
@@ -1174,187 +2329,6 @@ def evalBucketCell (v : Val) (cuts : List Val) (labels : List String) : Option V
       else pick restCuts restLbls
     | _, _ => none
   (pick cuts labels).map Val.text
-
-def sumSortedInts : List Val → PrimResult
-  | [] => .ok (.int 0)
-  | .int x :: xs =>
-    match sumSortedInts xs with
-    | .ok (.int rest) => checkedInt (x + rest)
-    | .ok _ => .wrong
-    | other => other
-  | _ => .wrong
-
-def sumSortedDecimals : List Val → PrimResult
-  | [] => .ok (.decimal 0)
-  | .decimal x :: xs =>
-    match sumSortedDecimals xs with
-    | .ok (.decimal rest) => checkedDecimal (x + rest)
-    | .ok _ => .wrong
-    | other => other
-  | _ => .wrong
-
-def sumSortedFloats (sorted : List Val) : Float64 :=
-  let total := sorted.foldl (fun acc v =>
-    match valToFloat v with
-    | some x => acc + x
-    | none => acc) 0.0
-  floatToF64 total
-
-def meanSortedFloats (sorted : List Val) : Float64 :=
-  let xs := sorted.filterMap valToFloat
-  if xs.isEmpty then Float64.zero
-  else floatToF64 (meanOfFloats xs)
-
-def medianSortedFloats (sorted : List Val) : Float64 :=
-  let xs := sorted.filterMap valToFloat
-  if xs.isEmpty then Float64.zero
-  else
-    let n := xs.length
-    let mid := n / 2
-    if n % 2 == 1 then
-      floatToF64 (xs[mid]?.getD 0.0)
-    else
-      let lo := xs[mid - 1]?.getD 0.0
-      let hi := xs[mid]?.getD 0.0
-      floatToF64 ((lo / 2.0) + (hi / 2.0))
-
-def varianceSortedFloats (sorted : List Val) : Float64 :=
-  let xs := sorted.filterMap valToFloat
-  if xs.isEmpty then Float64.zero
-  else
-    let n := Float.ofNat xs.length
-    let mean := meanOfFloats xs
-    let sumSq := xs.foldl (fun acc x => let d := x - mean; acc + d * d) 0.0
-    floatToF64 (sumSq / n)
-
-def stddevSortedFloats (sorted : List Val) : Float64 :=
-  let xs := sorted.filterMap valToFloat
-  if xs.isEmpty then Float64.zero
-  else if xs.any (fun x => x.isNaN || x.isInf) then
-    floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
-  else
-    let n := Float.ofNat xs.length
-    let mean := meanOfFloats xs
-    if mean.isNaN || mean.isInf then
-      floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
-    else
-      let scale := xs.foldl (fun acc x => let a := Float.abs (x - mean); if a > acc then a else acc) 0.0
-      if scale == 0.0 then Float64.zero
-      else if scale.isInf then
-        floatToF64 (Float.sqrt (f64ToFloat (varianceSortedFloats sorted)))
-      else
-        let uSumSq := xs.foldl (fun acc x => let u := (x - mean) / scale; acc + u * u) 0.0
-        floatToF64 (scale * Float.sqrt (uSumSq / n))
-
-def percentileSortedFloats (p : Float64) (sorted : List Val) : Float64 :=
-  let xs := sorted.filterMap valToFloat
-  if xs.isEmpty then Float64.zero
-  else
-    let n := xs.length
-    let pVal := f64ToFloat p
-    if pVal ≤ 0.0 || n == 1 then
-      floatToF64 (xs[0]?.getD 0.0)
-    else if pVal ≥ 1.0 then
-      floatToF64 (xs[n - 1]?.getD 0.0)
-    else
-      let pos := pVal * Float.ofNat (n - 1)
-      let lo := min (pos.toUInt64.toNat) (n - 1)
-      let hi := min (lo + 1) (n - 1)
-      let frac := pos - Float.ofNat lo
-      let vlo := xs[lo]?.getD 0.0
-      let vhi := xs[hi]?.getD 0.0
-      if vlo == vhi then floatToF64 vlo
-      else floatToF64 ((1.0 - frac) * vlo + frac * vhi)
-
-def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResult :=
-  let nonNull : List Val := rawVals.filterMap (fun v =>
-    match v with
-    | .optNone => none
-    | .optSome inner => some inner
-    | other => some other)
-  let sorted := insertionSortBy valLt nonNull
-  match op with
-  | .count => checkedInt (Int.ofNat rawVals.length)
-  | .countDistinct =>
-    let dedup := dedupAdjacentBy valEq sorted
-    checkedInt (Int.ofNat dedup.length)
-  | .sum =>
-    match outTy with
-    | .int => sumSortedInts sorted
-    | .decimal => sumSortedDecimals sorted
-    | .float => .ok (.float (sumSortedFloats sorted))
-    | _ => .wrong
-  | .mean =>
-    if sorted.isEmpty then .ok .optNone
-    else
-      match outTy with
-      | .option .decimal =>
-        match sumSortedDecimals sorted with
-        | .ok (.decimal total) =>
-          let avg := total / Int.ofNat sorted.length
-          if inDecimalRange avg then .ok (.optSome (.decimal avg))
-          else .stopped { kind := .decimalOverflow, message := "Decimal overflow in mean" }
-        | .ok _ => .wrong
-        | .stopped b => .stopped b
-        | .outOfFuel => .outOfFuel
-        | .wrong => .wrong
-      | .option .float => .ok (.optSome (.float (meanSortedFloats sorted)))
-      | _ => .wrong
-  | .median =>
-    if sorted.isEmpty then .ok .optNone
-    else
-      match outTy with
-      | .option .decimal =>
-        let mid := sorted.length / 2
-        if sorted.length % 2 == 1 then
-          match sorted[mid]? with
-          | some (.decimal d) => .ok (.optSome (.decimal d))
-          | _ => .wrong
-        else
-          match sorted[mid - 1]?, sorted[mid]? with
-          | some (.decimal lo), some (.decimal hi) =>
-            let avg := (lo + hi) / 2
-            if inDecimalRange avg then .ok (.optSome (.decimal avg))
-            else .stopped { kind := .decimalOverflow, message := "Decimal overflow in median" }
-          | _, _ => .wrong
-      | .option .float => .ok (.optSome (.float (medianSortedFloats sorted)))
-      | _ => .wrong
-  | .variance =>
-    if sorted.isEmpty then .ok .optNone
-    else .ok (.optSome (.float (varianceSortedFloats sorted)))
-  | .stddev =>
-    if sorted.isEmpty then .ok .optNone
-    else .ok (.optSome (.float (stddevSortedFloats sorted)))
-  | .percentile p =>
-    if sorted.isEmpty then .ok .optNone
-    else .ok (.optSome (.float (percentileSortedFloats p sorted)))
-  | .min =>
-    match sorted.head? with
-    | none => .ok .optNone
-    | some v => .ok (.optSome v)
-  | .max =>
-    match sorted.getLast? with
-    | none => .ok .optNone
-    | some v => .ok (.optSome v)
-  | .first =>
-    match nonNull.head? with
-    | none => .ok .optNone
-    | some v => .ok (.optSome v)
-  | .last =>
-    match nonNull.getLast? with
-    | none => .ok .optNone
-    | some v => .ok (.optSome v)
-
-def extractKeyVals (cols : List ColSpec) (keyNames : List Ident) (row : TableRow) :
-    Option (List Val) :=
-  let rec go : List Ident → Option (List Val)
-    | [] => some []
-    | k :: ks => do
-      let (idx, _) ← lookupColIdx? cols k
-      let cell ← row.cells[idx]?
-      let tl ← go ks
-      some (cell :: tl)
-  go keyNames
 
 def extractAllRowsKeyVals (cols : List ColSpec) (keyNames : List Ident) :
     List TableRow → Option (List (List Val))
@@ -1524,6 +2498,96 @@ def evalWindowItems : TableVal → List WindowItem → Option TableVal
     let nextTV ← evalWindowOnTable curTV it nextCols
     evalWindowItems nextTV rest
 
+def fillGapsTimeInt? : Val → Option Int
+  | .int n | .date n | .timestamp n => some n
+  | _ => none
+
+def fillGapsMakeTimeVal (tTy : ScalarTy) (n : Int) : Option Val :=
+  match tTy with
+  | .int => if inInt64Range n then some (.int n) else none
+  | .date => some (.date n)
+  | .timestamp => some (.timestamp n)
+  | _ => none
+
+def fillGapsRowCells (timeCol : Ident) (over : List Ident) (fill : List (Ident × Literal))
+    (overKey : List Val) (tVal : Val) (existing? : Option TableRow) :
+    List (ColSpec × Nat) → Option (List Val)
+  | [] => some []
+  | (c, ci) :: rest => do
+    let cell ←
+      if c.name == timeCol then some tVal
+      else
+        match (over.zip overKey).find? (fun p => p.1 == c.name) with
+        | some (_, kv) => some kv
+        | none =>
+          match fill.find? (fun (fn, _) => fn == c.name) with
+          | some (_, lit) =>
+            match existing? with
+            | some r => r.cells[ci]?
+            | none => some (coerceCellToScalar (evalLiteral lit) c.ty)
+          | none =>
+            match existing? with
+            | some r =>
+              let raw ← r.cells[ci]?
+              some (wrapIntoOptionVal c.ty raw)
+            | none => some .optNone
+    let tl ← fillGapsRowCells timeCol over fill overKey tVal existing? rest
+    some (cell :: tl)
+
+def fillGapsRange (cols : List ColSpec) (timeCol : Ident) (over : List Ident)
+    (fill : List (Ident × Literal)) (tCol : ColSpec) (tIdx : Nat)
+    (step maxT : Int) (overKey : List Val) (grows : List TableRow) :
+    Nat → Int → Except Bool (List TableRow × Nat)
+  | 0, _ => .error true
+  | rem + 1, cur =>
+    if cur > maxT then .ok ([], rem + 1)
+    else
+      match fillGapsMakeTimeVal tCol.ty cur with
+      | none => .ok ([], rem + 1)
+      | some tVal =>
+        let existing? := grows.find? (fun r =>
+          match r.cells[tIdx]? with
+          | some v => valEq v tVal
+          | none => false)
+        match fillGapsRowCells timeCol over fill overKey tVal existing? cols.zipIdx with
+        | none => .error false
+        | some cells =>
+          match fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows rem (cur + step) with
+          | .error isOOF => .error isOOF
+          | .ok (tl, rem') => .ok ({ cells := cells, groupMeta := none } :: tl, rem')
+
+def evalFillGapsPartitions (tv : TableVal) (col : Ident) (tCol : ColSpec) (tIdx : Nat)
+    (step : Int) (over : List Ident) (fill : List (Ident × Literal)) :
+    Nat → List (List Val) → Except Bool (List TableRow)
+  | _, [] => .ok []
+  | budget, overKey :: rest =>
+    let grows := tv.rows.filter (fun r =>
+      match extractKeyVals tv.cols over r with
+      | some kv => valListEq kv overKey
+      | none => false)
+    let ts := grows.filterMap (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)
+    match insertionSortBy (fun a b => decide (a < b)) ts with
+    | [] => evalFillGapsPartitions tv col tCol tIdx step over fill budget rest
+    | minT :: tl =>
+      let maxT := tl.getLastD minT
+      match fillGapsRange tv.cols col over fill tCol tIdx step maxT overKey grows budget minT with
+      | .error isOOF => .error isOOF
+      | .ok (partRows, rem') =>
+        match evalFillGapsPartitions tv col tCol tIdx step over fill rem' rest with
+        | .error isOOF => .error isOOF
+        | .ok restRows => .ok (partRows ++ restRows)
+
+def evalFillGapsRows (budget : Nat) (tv : TableVal) (col : Ident) (step : Int)
+    (over : List Ident) (fill : List (Ident × Literal)) : Except Bool (List TableRow) :=
+  match lookupColIdx? tv.cols col with
+  | none => .error false
+  | some (tIdx, tCol) =>
+    match extractAllRowsKeyVals tv.cols over tv.rows with
+    | none => .error false
+    | some rawOver =>
+      let uniqueOver := dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver)
+      evalFillGapsPartitions tv col tCol tIdx step over fill budget uniqueOver
+
 def dedupTableRows (cols : List ColSpec) (keyNames : List Ident)
     (seen : List (List Val)) : List TableRow → Option (List TableRow)
   | [] => some []
@@ -1596,7 +2660,7 @@ def mapPseudonymizeRows (keyMat : String) (cIdx : Nat) :
 
 def matchCaseVal (prog : Program) (scrutVal : Val) (scrutLTy : LTy) (armPc : TagSet) :
     Option (Ident × List (LTy × Val)) :=
-  let sTags := scrutLTy.effectiveTags.union armPc
+  let sTags := scrutLTy.tags.union armPc
   match scrutLTy.ty, scrutVal with
   | .bool, .bool true => some ("true", [])
   | .bool, .bool false => some ("false", [])
@@ -1929,6 +2993,141 @@ def evalRowExprList (fuel : Nat) (prog : Program) (env : Env) (cols : List ColSp
   termination_by fuel
 
 /- Deterministic fuel-indexed big-step evaluator for Dana Core IR v0.1 expressions. -/
+def dedupeOrderLt (cols : List ColSpec) (orderBy : List (Ident × SortDir)) (rNew rOld : TableRow) :
+    Option Ordering :=
+  match orderBy with
+  | [] => some .eq
+  | (k, dir) :: rest => do
+    let (idx, _) ← lookupColIdx? cols k
+    let vNew ← rNew.cells[idx]?
+    let vOld ← rOld.cells[idx]?
+    let ord := match dir with | .asc => valCmp vNew vOld | .desc => valCmp vOld vNew
+    match ord with
+    | .eq => dedupeOrderLt cols rest rNew rOld
+    | other => some other
+
+def dedupeWinnersInsert (cols : List ColSpec) (keyNames : List Ident)
+    (orderBy : List (Ident × SortDir)) (keep : DedupeKeep) (rNew : TableRow) (ri : Nat) :
+    List (List Val × Nat × TableRow) → Option (List (List Val × Nat × TableRow))
+  | [] => do
+    let kv ← extractKeyVals cols keyNames rNew
+    some [(kv, ri, rNew)]
+  | (wKv, wIdx, wRow) :: rest => do
+    let kv ← extractKeyVals cols keyNames rNew
+    if valListEq wKv kv then
+      let ord ← dedupeOrderLt cols orderBy rNew wRow
+      match keep, ord with
+      | .first, .lt => some ((wKv, ri, rNew) :: rest)
+      | .first, _ => some ((wKv, wIdx, wRow) :: rest)
+      | .last, .lt => some ((wKv, wIdx, wRow) :: rest)
+      | .last, _ => some ((wKv, ri, rNew) :: rest)
+    else do
+      let tl ← dedupeWinnersInsert cols keyNames orderBy keep rNew ri rest
+      some ((wKv, wIdx, wRow) :: tl)
+
+def dedupeWinnersFold (cols : List ColSpec) (keyNames : List Ident)
+    (orderBy : List (Ident × SortDir)) (keep : DedupeKeep)
+    (acc : List (List Val × Nat × TableRow)) : List (TableRow × Nat) → Option (List (List Val × Nat × TableRow))
+  | [] => some acc
+  | (r, ri) :: rest => do
+    let acc' ← dedupeWinnersInsert cols keyNames orderBy keep r ri acc
+    dedupeWinnersFold cols keyNames orderBy keep acc' rest
+
+def dedupeByTableRows (cols : List ColSpec) (keyNames : List Ident)
+    (orderBy : List (Ident × SortDir)) (keep : DedupeKeep) (rows : List TableRow) :
+    Option (List TableRow) := do
+  let winners ← dedupeWinnersFold cols keyNames orderBy keep [] rows.zipIdx
+  let sorted := insertionSortBy (fun a b => decide (a.2.1 < b.2.1)) winners
+  some (sorted.map (fun (_, _, r) => { r with groupMeta := none }))
+
+def seedFromInt (n : Int) : UInt64 :=
+  if n ≥ 0 then UInt64.ofNat (n.toNat % (2 ^ 64))
+  else 0 - UInt64.ofNat ((-n).toNat % (2 ^ 64))
+
+def splitmix64Next (s : UInt64) : UInt64 × UInt64 :=
+  let s1 := s + 0x9e3779b97f4a7c15
+  let z1 := (s1 ^^^ (s1 >>> 30)) * 0xbf58476d1ce4e5b9
+  let z2 := (z1 ^^^ (z1 >>> 27)) * 0x94d049bb133111eb
+  let z3 := z2 ^^^ (z2 >>> 31)
+  (z3, s1)
+
+def listSwap {α : Type} (i j : Nat) (xs : List α) : List α :=
+  if h : i < xs.length ∧ j < xs.length ∧ i ≠ j then
+    let vi := xs[i]
+    let vj := xs[j]
+    (xs.set i vj).set j vi
+  else xs
+
+def shuffleLoop (i : Nat) (st : UInt64) (rows : List TableRow) : List TableRow :=
+  match i with
+  | 0 => rows
+  | k + 1 =>
+    let (rnd, st') := splitmix64Next st
+    let j := rnd.toNat % (k + 2)
+    shuffleLoop k st' (listSwap (k + 1) j rows)
+
+def shuffleTableRows (seed : Int) (rows : List TableRow) : List TableRow :=
+  let cleanRows := rows.map (fun r => { r with groupMeta := none })
+  match cleanRows.length with
+  | 0 | 1 => cleanRows
+  | n + 2 => shuffleLoop (n + 1) (seedFromInt seed) cleanRows
+
+def applySummaryPostColRows (cols : List ColSpec) (name : Ident) (sTy : ScalarTy)
+    (rTags : TagSet) (kind : AggKind) (newVals : List Val) (rows : List TableRow) :
+    Option (List ColSpec × List TableRow) :=
+  if newVals.length != rows.length then none
+  else
+    let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }
+    match lookupColIdx? cols name with
+    | some (idx, _) =>
+      let cols' := cols.map (fun c => if c.name == name then newCol else c)
+      let rows' := (List.zip rows newVals).map (fun (r, v) => { r with cells := r.cells.set idx v })
+      some (cols', rows')
+    | none =>
+      let cols' := cols ++ [newCol]
+      let rows' := (List.zip rows newVals).map (fun (r, v) => { r with cells := r.cells ++ [v] })
+      some (cols', rows')
+
+def dropColsFromRow (cols : List ColSpec) (drops : List Ident) (r : TableRow) : TableRow :=
+  let keepCells := (List.zip cols r.cells).filterMap (fun (c, v) =>
+    if drops.contains c.name then none else some v)
+  { cells := keepCells, groupMeta := r.groupMeta }
+
+def evalSummaryPost (prog : Program) (env : TyEnv)
+    (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
+    (cols : List ColSpec) (rows : List TableRow)
+    (derives : List (Ident × RowExpr × AggKind)) (drops : List Ident) : Outcome :=
+  match derives with
+  | [] =>
+    let outRows := rows.map (dropColsFromRow cols drops)
+    .ok (.table { cols := cols.filter (fun c => !drops.contains c.name), rows := outRows }) {}
+  | (name, re, kind) :: rest =>
+    match checkRowExpr prog env cols re with
+    | .error _ => .wrong
+    | .ok (sTy, rTags) =>
+      match evalArgOnGroupRows evalRE cols re rows with
+      | .ok newVals =>
+        match applySummaryPostColRows cols name sTy rTags kind newVals rows with
+        | some (cols', rows') => evalSummaryPost prog env evalRE cols' rows' rest drops
+        | none => .wrong
+      | .stopped b => .stopped b {}
+      | .outOfFuel => .outOfFuel
+      | .wrong => .wrong
+
+def evalPivotLongerRow (idIdxs : List Nat) (meltPairs : List (Ident × Nat))
+    (valueTy : ScalarTy) (r : TableRow) : Option (List TableRow) := do
+  let idCells ← idIdxs.mapM (fun i => r.cells[i]?)
+  meltPairs.mapM (fun (cn, mi) => do
+    let v ← r.cells[mi]?
+    some { cells := idCells ++ [.text cn, coerceCellToScalar v valueTy], groupMeta := none })
+
+def evalPivotLongerRows (tv : TableVal) (cols : List Ident) (valueTy : ScalarTy) :
+    Option (List TableRow) := do
+  let idIdxs := (tv.cols.zipIdx.filter (fun (c, _) => !cols.contains c.name)).map Prod.snd
+  let meltPairs ← cols.mapM (fun cn => (lookupColIdx? tv.cols cn).map (fun (i, _) => (cn, i)))
+  let nested ← tv.rows.mapM (evalPivotLongerRow idIdxs meltPairs valueTy)
+  some nested.flatten
+
 def eval (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : World)
     (expr : Expr) : Outcome :=
   match fuel with
@@ -1964,7 +3163,7 @@ def eval (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : World)
       match checkExpr prog (envToTyEnv env) [] pc true scrut with
       | .error _ => .wrong
       | .ok scrutLTy =>
-        let armPc := pc.union scrutLTy.effectiveTags
+        let armPc := pc.union scrutLTy.tags
         match eval fuel' prog env pc world scrut with
         | .ok sVal w1 =>
           match matchCaseVal prog sVal scrutLTy armPc with
@@ -2075,7 +3274,7 @@ def eval (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : World)
         | .ok dLTy =>
           match eval fuel' prog env pc world dExpr with
           | .ok dVal w1 =>
-            let effTags := dLTy.effectiveTags.union pc
+            let effTags := (prog.ltyFullTags dLTy).union pc
             let msg := reprStr kind ++ ": " ++ formatDiagDetail effTags dVal
             .stopped { kind := kind, message := msg } w1
           | other => other
@@ -2236,6 +3435,15 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
         | none => .wrong
       | .ok _ _ => .wrong
       | other => other
+    | .dedupeBy input keys orderBy keep =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        let outCols := tv.cols.map (fun c => { c with aggKind := .raw })
+        match dedupeByTableRows tv.cols keys orderBy keep tv.rows with
+        | some outRows => .ok (.table { cols := outCols, rows := outRows }) w1
+        | none => .wrong
+      | .ok _ _ => .wrong
+      | other => other
     | .sort input keys =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
@@ -2339,6 +3547,34 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
                 aggs aggCols outTT.cols w1 sortedKeys
         | .ok _ _ => .wrong
         | other => other
+    | .summaryPost input derives drops =>
+      match checkPlan prog (envToTyEnv env) pc true (.summaryPost input derives drops) with
+      | .error _ => .wrong
+      | .ok (.dynamic _) => .wrong
+      | .ok (.table outTT) =>
+        match evalPlan fuel' prog env pc world input with
+        | .ok (.table tv) w1 =>
+          match evalSummaryPost prog (envToTyEnv env) (evalRowExpr fuel' prog env) tv.cols tv.rows derives drops with
+          | .ok (.table resTV) _ => .ok (.table { cols := outTT.cols, rows := resTV.rows }) w1
+          | .ok _ _ => .wrong
+          | .stopped b _ => .stopped b w1
+          | .outOfFuel => .outOfFuel
+          | .failed m _ => .failed m w1
+          | .jumped l vs _ => .jumped l vs w1
+          | .wrong => .wrong
+        | .ok _ _ => .wrong
+        | other => other
+    | .shuffle input seedExpr =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        match eval fuel' prog env pc w1 seedExpr with
+        | .ok (.int seedVal) w2 =>
+          let outCols := tv.cols.map (fun c => { c with aggKind := .raw })
+          .ok (.table { cols := outCols, rows := shuffleTableRows seedVal tv.rows }) w2
+        | .ok _ _ => .wrong
+        | other => other
+      | .ok _ _ => .wrong
+      | other => other
     | .suppressSmallGroups input minK distinctBy mode =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
@@ -2417,10 +3653,10 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
       | .ok (.table outTT) =>
         match evalPlan fuel' prog env pc world input with
         | .ok (.table tv) w1 =>
-          let sortSpec : List (Ident × SortDir) := (over ++ [col]).map (fun k => (k, .asc))
-          let sorted := insertionSortBy (rowLtByKeys tv.cols sortSpec)
-            (tv.rows.map (fun r => { r with groupMeta := none }))
-          .ok (.table { cols := outTT.cols, rows := sorted }) w1
+          match evalFillGapsRows ((fuel' + 1) * 1024) tv col stepMicros over fill with
+          | .ok outRows => .ok (.table { cols := outTT.cols, rows := outRows }) w1
+          | .error true => .outOfFuel
+          | .error false => .wrong
         | .ok _ _ => .wrong
         | other => other
     | .pivotWider input namesFrom valuesFrom staticCols fill =>
@@ -2457,6 +3693,18 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           | _, _ => .wrong
         | .ok _ _ => .wrong
         | other => other
+    | .pivotLonger input cols namesTo valuesTo valueTy valueTags =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        let idCols := (tv.cols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw })
+        let outCols := idCols ++ [
+          { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+          { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]
+        match evalPivotLongerRows tv cols valueTy with
+        | some outRows => .ok (.table { cols := outCols, rows := outRows }) w1
+        | none => .wrong
+      | .ok _ _ => .wrong
+      | other => other
     | .crosstab input rowsCol colsCol valuesCol fill =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
@@ -2496,7 +3744,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           .ok (.table { cols := outCols, rows := outRows }) w1
       | .ok _ _ => .wrong
       | other => other
-    | .pseudonymize input col secretExpr =>
+    | .pseudonymize input col secretExpr ver clears =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>
         match eval fuel' prog env pc w1 secretExpr with
@@ -2504,16 +3752,20 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           match lookupColIdx? tv.cols col with
           | none => .wrong
           | some (cIdx, _) =>
-            let keyMat : String :=
+            let baseKeyMat : String :=
               match h with
               | .real =>
                 match w2.realSecrets.find? (fun (n, _) => n == sName) with
                 | some (_, sv) => sv
                 | none => sName
               | .fake id => w2.fakeSecrets[id]?.getD sName
+            let keyMat := match ver with
+              | none => baseKeyMat
+              | some vStr => vStr ++ ":" ++ baseKeyMat
+            let clearSet := TagSet.ofList clears
             let outCols := tv.cols.map (fun c =>
               if c.name == col then
-                { c with ty := .text, tags := (c.tags.remove "pii").union pc, bucketed := false, aggKind := .raw }
+                { c with ty := .text, tags := ((prog.colFullTags c).diff clearSet).union pc, bucketed := false, aggKind := .raw }
               else { c with aggKind := .raw })
             match mapPseudonymizeRows keyMat cIdx tv.rows with
             | some outRows => .ok (.table { cols := outCols, rows := outRows }) w2
@@ -2524,6 +3776,48 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
       | other => other
   termination_by fuel
 end
+
+theorem listSwap_perm {α : Type} (i j : Nat) (xs : List α) :
+    List.Perm xs (listSwap i j xs) := by
+  classical
+  unfold listSwap
+  split
+  · rename_i h
+    rcases h with ⟨hi, hj, hne⟩
+    rw [List.perm_iff_count]
+    intro a
+    have hlt_j : j < (xs.set i xs[j]).length := by simpa using hj
+    rw [List.count_set hlt_j, List.count_set hi, List.getElem_set_ne hne hlt_j]
+    simp only [beq_iff_eq]
+    by_cases h1 : xs[j] = a <;> by_cases h2 : xs[i] = a
+    · have hc : 0 < xs.count a := List.count_pos_iff.mpr (h1 ▸ List.getElem_mem hj)
+      simp only [h1, h2, ↓reduceIte]
+      omega
+    · simp only [h1, h2, ↓reduceIte]
+      omega
+    · have hc : 0 < xs.count a := List.count_pos_iff.mpr (h2 ▸ List.getElem_mem hi)
+      simp only [h1, h2, ↓reduceIte]
+      omega
+    · simp only [h1, h2, ↓reduceIte]
+      omega
+  · exact .refl _
+
+theorem shuffleLoop_perm :
+    ∀ (i : Nat) (st : UInt64) (rows : List TableRow),
+      List.Perm rows (shuffleLoop i st rows)
+  | 0, _, _ => .refl _
+  | k + 1, st, rows => by
+    simp only [shuffleLoop]
+    exact (listSwap_perm _ _ _).trans (shuffleLoop_perm k _ _)
+
+theorem shuffleTableRows_perm (seed : Int) (rows : List TableRow) :
+    List.Perm (rows.map (fun r => { r with groupMeta := none })) (shuffleTableRows seed rows) := by
+  unfold shuffleTableRows
+  dsimp only
+  split
+  · exact .refl _
+  · exact .refl _
+  · exact shuffleLoop_perm _ (seedFromInt seed) _
 
 theorem suppressSmallCellsRows_subset {tv : TableVal} {byCols : List Ident} {minK : Nat}
     {distinctBy : Option Ident} {r : TableRow}
@@ -2547,6 +3841,9 @@ def buildEntryCapVal (prog : Program) (ty : Ty) : Option Val :=
   | .writeTable db tbl _ _ _ => some (.capWriteTable .real db tbl)
   | .rawReadDB db => some (.capRawReadDB db)
   | .httpsAllow host allows => some (.capHttpsAllow .real host allows)
+  | .localHttpAllow tgt allows => some (.capLocalHttpAllow .real tgt allows)
+  | .s3Allow tgt allows => some (.capS3Allow .real tgt allows)
+  | .localSocketAllow tgt allows => some (.capLocalSocketAllow .real tgt allows)
   | .secret name => some (.capSecret .real name)
   | .declassify allows => some (.capDeclassify allows)
   | _ =>
@@ -2564,7 +3861,10 @@ def entryCapRequiredExportTags (ty : Ty) : TagSet :=
   match ty with
   | .console allows
   | .writeFiles _ allows
-  | .httpsAllow _ allows => allows
+  | .httpsAllow _ allows
+  | .localHttpAllow _ allows
+  | .s3Allow _ allows => allows
+  | .localSocketAllow _ allows => allows
   | _ => TagSet.empty
 
 def checkEntryExportGate (params : List (Ident × LTy)) (w : World) : Option Bug :=

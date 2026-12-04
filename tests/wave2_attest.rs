@@ -37,7 +37,7 @@ fn sample_payload(path: &str) -> AttestationPayload {
         vendor_lock_sha256: None,
         schema_lock_sha256: None,
         policy_sha256: None,
-        formal_tier: "core-v0.1-lean-verified".to_string(),
+        formal_tier: "core-v1.0-lean-verified".to_string(),
         min_group_size: Some(5),
         suppressed_rows: 2,
         inputs: vec![("input.csv".to_string(), "deadbeef".to_string())],

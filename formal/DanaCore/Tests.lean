@@ -903,7 +903,7 @@ private def pseudonymizePlanProg : Program := {
     body :=
       let p : Plan :=
         .select
-          (.pseudonymize (.sourceDB (.var "db") "students" studentSchema) "email" (.var "salt"))
+          (.pseudonymize (.sourceDB (.var "db") "students" studentSchema) "email" (.var "salt") none ["pii"])
           ["program", "email"]
       .host .consolePrintTable [.var "console", .rel p]
   }]
@@ -1168,6 +1168,225 @@ private def pcPreservedSuppressCellsProg : Program := {
 
 #guard hasErrSubstr (checkProgram piiSuppressCellsProg) "[pii] or [secret]"
 #guard hasErrSubstr (checkProgram pcPreservedSuppressCellsProg) "Console.printTable unauthorized"
+
+/-! ## Scenario 18: Core IR v1.0 Features, Wire Round-Trips & Regression Guards -/
+
+private def v1RoundtripProg : Program := {
+  version := { major := 1, minor := 0 }
+  policy := some {
+    minGroupSize := 5
+    forbidLocalHttp := false
+    forbidLocalSocket := true
+    allowConsole := ferpa
+    allowLocalHttp := [("127.0.0.1:8080", pub)]
+  }
+  datas := [{
+    name := "SensBox"
+    ctors := [{ name := "SensBox", fields := [.mk .text pii] }]
+  }]
+  schemas := [{ name := "Students", schema := studentSchema }]
+  funs := [{
+    name := "main"
+    params := [
+      ("db", .mk (.readDB "registrar") pub),
+      ("api", .mk (.localHttpAllow (.pinned "127.0.0.1:8080") pub) pub),
+      ("dec", .mk (.declassify pii) pub),
+      ("salt", .mk (.secret "k") sec),
+      ("con", .mk (.console ferpa) pub)
+    ]
+    ret := .mk .unit pub
+    body :=
+      let tblRes : Expr := .prim (.okVal .text) [
+        .rel (.shuffle
+          (.dedupeBy
+            (.sourceDB (.var "db") "students" studentSchema)
+            ["program"]
+            [("id", .asc)]
+            .first)
+          (.lit (.int 42)))
+      ]
+      .caseE tblRes [
+        .mk "Ok" ["tbl"] (
+          let box : Expr := .ctor "SensBox" "SensBox" [.lit (.text "alice@u.edu")]
+          let cleared : Expr := .host (.declassifyApprove pii) [.var "dec", box, .lit (.text "audit")]
+          let up : Expr := .prim (.upcastLTy (.mk (.data "SensBox") ferpa)) [cleared]
+          let pPost : Plan :=
+            .suppressSmallGroups
+              (.summaryPost
+                (.summarize
+                  (.groupBy (.sourceDB (.var "db") "students" studentSchema) ["program"])
+                  [{ name := "n_hi", op := .countIf, arg := some (.prim .gt [.col "gpa", .lit (.decimal (3 * decScale))]) }]
+                  none)
+                [("double_hi", .prim .mulInt [.col "n_hi", .lit (.int 2)], .blending)]
+                [])
+              5 none .drop
+          let pPseudo : Plan :=
+            .pseudonymize (.sourceDB (.var "db") "students" studentSchema) "email" (.var "salt") (some "v1") ["pii"]
+          .letE "_up" (.mk (.data "SensBox") ferpa) up
+            (.letE "_u" (.mk .unit pub) (.host .consolePrintTable [.var "con", .rel pPost])
+              (.letE "_p" (.mk (.table {
+                  cols := [
+                    { name := "id", ty := .int, tags := pii },
+                    { name := "email", ty := .text, tags := pub },
+                    { name := "program", ty := .text, tags := pub },
+                    { name := "credits", ty := .int, tags := ferpa },
+                    { name := "gpa", ty := .decimal, tags := ferpa }
+                  ]
+                }) pub) (.rel pPseudo) (.lit .unit)))
+        ),
+        .mk "Error" ["msg"] (.host .consolePrint [.var "con", .var "msg"])
+      ]
+  }]
+  entry := some "main"
+}
+
+private def v01RoundtripProg : Program := {
+  v1RoundtripProg with
+  version := { major := 0, minor := 1 }
+  policy := none
+  funs := [{ name := "main", params := [], ret := .mk .unit pub, body := .lit .unit }]
+}
+
+#guard checkProgram v1RoundtripProg == .ok ()
+#guard parseProgram (printProgram v1RoundtripProg) == .ok v1RoundtripProg
+#guard parseProgram (printProgram v01RoundtripProg) == .ok v01RoundtripProg
+
+-- `caseE` on `Result(Table(studentSchema), Text)` must retain column `email [pii]` tags,
+-- so printing to `Console(allows: [])` is statically rejected!
+private def casePreservesColTagsProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("con", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let res : Expr := .prim (.okVal .text) [
+        .tableLit studentSchema [{ cells := [.int 1, .text "a@b.c", .text "CS", .int 3, .decimal (4 * decScale)] }]
+      ]
+      .caseE res [
+        .mk "Ok" ["t"] (.host .consolePrintTable [.var "con", .var "t"]),
+        .mk "Error" ["_e"] (.lit .unit)
+      ]
+  }]
+  entry := some "main"
+}
+
+#guard hasErrSubstr (checkProgram casePreservesColTagsProg) "Console.printTable unauthorized"
+
+-- `pivotLonger` melts labeled value columns while retaining tag union in `valueTags`
+private def pivotLongerSchema : TableTy := {
+  cols := [
+    { name := "id", ty := .int, tags := pub },
+    { name := "q1", ty := .int, tags := pub },
+    { name := "q2", ty := .int, tags := pii }
+  ]
+}
+
+private def pivotLongerProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("con", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit pivotLongerSchema [
+        { cells := [.int 1, .int 10, .int 20] }
+      ]
+      let p : Plan := .pivotLonger (.sourceExpr tbl) ["q1", "q2"] "quarter" "score" .int pii
+      .host .consolePrintTable [.var "con", .rel p]
+  }]
+  entry := some "main"
+}
+
+#guard hasErrSubstr (checkProgram pivotLongerProg) "Console.printTable unauthorized"
+
+private def pivotLongerPublicProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("con", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit {
+        cols := [
+          { name := "id", ty := .int, tags := pub },
+          { name := "q1", ty := .int, tags := pub },
+          { name := "q2", ty := .int, tags := pub }
+        ]
+      } [{ cells := [.int 1, .int 10, .int 20] }]
+      let p : Plan := .pivotLonger (.sourceExpr tbl) ["q1", "q2"] "quarter" "score" .int pub
+      .host .consolePrintTable [.var "con", .rel p]
+  }]
+  entry := some "main"
+}
+
+#guard checkProgram pivotLongerPublicProg == .ok ()
+#guard (match runProgram 64 pivotLongerPublicProg with
+  | .ok rep => rep.status == .ok && rep.stdout == ["id | quarter | score\n1 | q1 | 10\n1 | q2 | 20"]
+  | .error _ => false)
+
+-- `dedupeBy` + `summaryPost` runtime preservation of `groupMeta`
+private def summaryPostAndDedupeProg : Program := {
+  funs := [{
+    name := "main"
+    params := [("con", .mk (.console pub) pub)]
+    ret := .mk .unit pub
+    body :=
+      let tbl : Expr := .tableLit {
+        cols := [
+          { name := "id", ty := .int, tags := pub },
+          { name := "grp", ty := .text, tags := pub },
+          { name := "ok", ty := .bool, tags := pub }
+        ]
+      } [
+        { cells := [.int 2, .text "A", .bool false] },
+        { cells := [.int 1, .text "A", .bool true] },
+        { cells := [.int 3, .text "B", .bool true] }
+      ]
+      let deduped : Plan := .dedupeBy (.sourceExpr tbl) ["grp"] [("id", .asc)] .first
+      let summary : Plan :=
+        .suppressSmallGroups
+          (.summaryPost
+            (.summarize (.groupBy deduped ["grp"])
+              [{ name := "cnt", op := .countIf, arg := some (.col "ok") }]
+              none)
+            [("cnt2", .prim .mulInt [.col "cnt", .lit (.int 10)], .blending)]
+            [])
+          5 none .drop
+      .letE "_d" (.mk (.table {
+          cols := [
+            { name := "id", ty := .int, tags := pub },
+            { name := "grp", ty := .text, tags := pub },
+            { name := "ok", ty := .bool, tags := pub }
+          ]
+        }) pub) (.rel deduped)
+        (.letE "_s" (.mk (.table {
+            cols := [
+              { name := "grp", ty := .text, tags := pub },
+              { name := "cnt", ty := .int, tags := pub },
+              { name := "cnt2", ty := .int, tags := pub }
+            ]
+          }) pub) (.rel summary)
+          (.host .consolePrintTable [.var "con", .rel deduped]))
+  }]
+  entry := some "main"
+}
+
+#guard checkProgram summaryPostAndDedupeProg == .ok ()
+#guard (match runProgram 64 summaryPostAndDedupeProg with
+  | .ok rep => rep.status == .ok && rep.stdout == ["id | grp | ok\n1 | A | true\n3 | B | true"]
+  | .error _ => false)
+
+-- Policy v1 forbids LocalHttp when `forbidLocalHttp = true`
+private def forbidLocalHttpPolicyProg : Program := {
+  policy := some { forbidLocalHttp := true }
+  funs := [{
+    name := "main"
+    params := [("api", .mk (.localHttpAllow (.pinned "127.0.0.1:8080") pub) pub)]
+    ret := .mk .unit pub
+    body := .lit .unit
+  }]
+  entry := some "main"
+}
+
+#guard hasErrSubstr (checkProgram forbidLocalHttpPolicyProg) "exceeds dana.policy"
 
 /-! ## Axiom Footprint Audit (Theorem 1 & Theorem 2) -/
 

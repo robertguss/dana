@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::core::bigint::{BigInt, DEC_MAX, DEC_MIN};
@@ -24,13 +24,16 @@ use crate::formats::infer::{
     sanitize_col_name,
 };
 use crate::oracle::value::{TableRow, TableVal, Val, render_decimal, unwrap_numeric_float};
-use crate::vm::batch::{BATCH_SIZE, Batch, Column, ColumnData, NullBitmap};
+use crate::vm::batch::{
+    BATCH_SIZE, Batch, Column, ColumnData, MutableColumnData, NullBitmapBuilder,
+};
 use crate::vm::ops::VmTable;
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 const DEFAULT_ROW_GROUP_ROWS: usize = 65_536;
 const MAX_PARQUET_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PARQUET_PAGE_VALUES: usize = 16 * 1024 * 1024;
+const MAX_PARQUET_CHUNK_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PARQUET_FOOTER_BYTES: usize = 32 * 1024 * 1024;
 const MAX_THRIFT_SKIP_DEPTH: usize = 64;
 
@@ -52,6 +55,7 @@ const CT_STRUCT: u8 = 12;
 const PT_BOOLEAN: i32 = 0;
 const PT_INT32: i32 = 1;
 const PT_INT64: i32 = 2;
+const PT_INT96: i32 = 3;
 const PT_FLOAT: i32 = 4;
 const PT_DOUBLE: i32 = 5;
 const PT_BYTE_ARRAY: i32 = 6;
@@ -73,13 +77,18 @@ const REP_REPEATED: i32 = 2;
 const ENC_PLAIN: i32 = 0;
 const ENC_PLAIN_DICTIONARY: i32 = 2;
 const ENC_RLE: i32 = 3;
+const ENC_DELTA_BINARY_PACKED: i32 = 5;
+const ENC_DELTA_LENGTH_BYTE_ARRAY: i32 = 6;
+const ENC_DELTA_BYTE_ARRAY: i32 = 7;
 const ENC_RLE_DICTIONARY: i32 = 8;
+const ENC_BYTE_STREAM_SPLIT: i32 = 9;
 
 // Parquet CompressionCodec enum
 const CODEC_UNCOMPRESSED: i32 = 0;
 const CODEC_SNAPPY: i32 = 1;
 const CODEC_GZIP: i32 = 2;
 const CODEC_ZSTD: i32 = 6;
+const CODEC_LZ4_RAW: i32 = 7;
 
 // Parquet PageType enum
 const PAGE_DATA_V1: i32 = 0;
@@ -90,6 +99,7 @@ const PAGE_DATA_V2: i32 = 3;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ParquetCompression {
     Uncompressed,
+    Snappy,
     Gzip,
     #[default]
     Zstd,
@@ -99,6 +109,7 @@ impl ParquetCompression {
     const fn to_thrift_codec(self) -> i32 {
         match self {
             Self::Uncompressed => CODEC_UNCOMPRESSED,
+            Self::Snappy => CODEC_SNAPPY,
             Self::Gzip => CODEC_GZIP,
             Self::Zstd => CODEC_ZSTD,
         }
@@ -274,6 +285,7 @@ fn snappy_copy(
 fn compress_page_bytes(raw: &[u8], codec: ParquetCompression) -> Result<Vec<u8>, String> {
     match codec {
         ParquetCompression::Uncompressed => Ok(raw.to_vec()),
+        ParquetCompression::Snappy => Ok(snappy_literals(raw)),
         ParquetCompression::Gzip => {
             let mut w = GzipWriter::new(Vec::new()).map_err(|e| e.to_string())?;
             w.write_all(raw).map_err(|e| e.to_string())?;
@@ -296,6 +308,11 @@ fn decompress_page_bytes(
     let out = match codec {
         CODEC_UNCOMPRESSED => compressed.to_vec(),
         CODEC_SNAPPY => snappy_decompress(compressed, expected_uncompressed)?,
+        CODEC_LZ4_RAW => {
+            let mut out = Vec::new();
+            lz4_block_into(compressed, &mut out, expected_uncompressed)?;
+            out
+        }
         CODEC_GZIP => {
             let r = GzipReader::new(Cursor::new(compressed)).map_err(|e| e.to_string())?;
             let mut limited = r.take((expected_uncompressed + 1) as u64);
@@ -716,6 +733,7 @@ enum LogicalType {
         is_adjusted_to_utc: bool,
         unit: TimeUnit,
     },
+    Unsigned,
     Other,
 }
 
@@ -732,6 +750,13 @@ struct SchemaElement {
     logical_type: Option<LogicalType>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct Statistics {
+    null_count: Option<i64>,
+    min: Option<Vec<u8>>,
+    max: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 struct ColumnMetaData {
     phys_type: i32,
@@ -743,7 +768,7 @@ struct ColumnMetaData {
     total_compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
-    null_count: Option<i64>,
+    statistics: Statistics,
 }
 
 #[derive(Clone, Debug)]
@@ -767,6 +792,7 @@ struct FileMetaData {
     row_groups: Vec<RowGroup>,
     key_value_metadata: Vec<(String, Option<String>)>,
     created_by: Option<String>,
+    type_order_columns: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -792,7 +818,7 @@ struct DataPageHeaderV2 {
     is_compressed: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PageHeader {
     page_type: i32,
     uncompressed_page_size: i32,
@@ -841,7 +867,7 @@ fn write_logical_type(w: &mut ThriftWriter, lt: LogicalType) {
             w.write_stop();
             w.write_stop();
         }
-        LogicalType::Other => {}
+        LogicalType::Unsigned | LogicalType::Other => {}
     }
     w.write_stop();
 }
@@ -898,6 +924,22 @@ fn write_column_metadata(w: &mut ThriftWriter, cm: &ColumnMetaData) {
     if let Some(doff) = cm.dictionary_page_offset {
         w.write_i64_field(&mut last, 11, doff);
     }
+    let stats = &cm.statistics;
+    if stats.null_count.is_some() || stats.min.is_some() || stats.max.is_some() {
+        w.write_field_header(&mut last, 12, CT_STRUCT);
+        let mut last = 0;
+        if let Some(n) = stats.null_count {
+            w.write_i64_field(&mut last, 3, n);
+        }
+        for (field, bound) in [(5, &stats.max), (6, &stats.min)] {
+            if let Some(bytes) = bound {
+                w.write_field_header(&mut last, field, CT_BINARY);
+                w.write_varint_u64(bytes.len() as u64);
+                w.buf.extend_from_slice(bytes);
+            }
+        }
+        w.write_stop();
+    }
     w.write_stop();
 }
 
@@ -952,6 +994,15 @@ fn write_file_metadata(w: &mut ThriftWriter, fm: &FileMetaData) {
     if let Some(cb) = &fm.created_by {
         w.write_str_field(&mut last, 6, cb);
     }
+    if fm.type_order_columns != 0 {
+        w.write_field_header(&mut last, 7, CT_LIST);
+        w.write_list_header(CT_STRUCT, fm.type_order_columns);
+        for _ in 0..fm.type_order_columns {
+            w.write_field_header(&mut 0, 1, CT_STRUCT);
+            w.write_stop();
+            w.write_stop();
+        }
+    }
     w.write_stop();
 }
 
@@ -967,6 +1018,13 @@ fn write_page_header(w: &mut ThriftWriter, ph: &PageHeader) {
         w.write_i32_field(&mut dlast, 2, dph.encoding);
         w.write_i32_field(&mut dlast, 3, dph.definition_level_encoding);
         w.write_i32_field(&mut dlast, 4, dph.repetition_level_encoding);
+        w.write_stop();
+    }
+    if let Some(header) = &ph.dictionary_page_header {
+        w.write_field_header(&mut last, 7, CT_STRUCT);
+        let mut last = 0;
+        w.write_i32_field(&mut last, 1, header.num_values);
+        w.write_i32_field(&mut last, 2, header.encoding);
         w.write_stop();
     }
     w.write_stop();
@@ -1036,6 +1094,15 @@ fn read_logical_type(r: &mut ThriftReader<'_>) -> Result<LogicalType, String> {
                     unit,
                 };
             }
+            (10, CT_STRUCT) => {
+                let mut last = 0;
+                while let Some((field, ty)) = r.read_field_header(&mut last)? {
+                    match (field, ty) {
+                        (2, CT_BOOL_FALSE) => result = LogicalType::Unsigned,
+                        _ => r.skip_field(ty)?,
+                    }
+                }
+            }
             _ => r.skip_field(ct)?,
         }
     }
@@ -1084,7 +1151,7 @@ fn read_column_metadata(r: &mut ThriftReader<'_>) -> Result<ColumnMetaData, Stri
         total_compressed_size: 0,
         data_page_offset: 0,
         dictionary_page_offset: None,
-        null_count: None,
+        statistics: Statistics::default(),
     };
     while let Some((fid, ct)) = r.read_field_header(&mut last)? {
         match (fid, ct) {
@@ -1107,23 +1174,41 @@ fn read_column_metadata(r: &mut ThriftReader<'_>) -> Result<ColumnMetaData, Stri
             (7, CT_I64) => cm.total_compressed_size = r.read_zigzag_i64()?,
             (9, CT_I64) => cm.data_page_offset = r.read_zigzag_i64()?,
             (11, CT_I64) => cm.dictionary_page_offset = Some(r.read_zigzag_i64()?),
-            (12, CT_STRUCT) => cm.null_count = read_column_statistics(r)?,
+            (12, CT_STRUCT) => cm.statistics = read_column_statistics(r)?,
             _ => r.skip_field(ct)?,
         }
     }
     Ok(cm)
 }
 
-fn read_column_statistics(r: &mut ThriftReader<'_>) -> Result<Option<i64>, String> {
-    let mut last = 0i16;
-    let mut null_count = None;
+fn read_column_statistics(r: &mut ThriftReader<'_>) -> Result<Statistics, String> {
+    let mut last = 0;
+    let mut stats = Statistics::default();
+    let (mut old_min, mut old_max) = (None, None);
+    let (mut min_exact, mut max_exact) = (true, true);
     while let Some((fid, ct)) = r.read_field_header(&mut last)? {
         match (fid, ct) {
-            (3, CT_I64) => null_count = Some(r.read_zigzag_i64()?),
+            (1, CT_BINARY) => old_max = Some(r.read_binary()?.to_vec()),
+            (2, CT_BINARY) => old_min = Some(r.read_binary()?.to_vec()),
+            (3, CT_I64) => stats.null_count = Some(r.read_zigzag_i64()?),
+            (5, CT_BINARY) => stats.max = Some(r.read_binary()?.to_vec()),
+            (6, CT_BINARY) => stats.min = Some(r.read_binary()?.to_vec()),
+            (7, CT_BOOL_FALSE) => max_exact = false,
+            (8, CT_BOOL_FALSE) => min_exact = false,
             _ => r.skip_field(ct)?,
         }
     }
-    Ok(null_count)
+    stats.min = if min_exact {
+        stats.min.or(old_min)
+    } else {
+        None
+    };
+    stats.max = if max_exact {
+        stats.max.or(old_max)
+    } else {
+        None
+    };
+    Ok(stats)
 }
 
 fn read_column_chunk(r: &mut ThriftReader<'_>) -> Result<ColumnChunk, String> {
@@ -1174,6 +1259,7 @@ fn read_file_metadata(r: &mut ThriftReader<'_>) -> Result<FileMetaData, String> 
         row_groups: Vec::new(),
         key_value_metadata: Vec::new(),
         created_by: None,
+        type_order_columns: 0,
     };
     while let Some((fid, ct)) = r.read_field_header(&mut last)? {
         match (fid, ct) {
@@ -1208,6 +1294,25 @@ fn read_file_metadata(r: &mut ThriftReader<'_>) -> Result<FileMetaData, String> 
                 }
             }
             (6, CT_BINARY) => fm.created_by = Some(r.read_string()?),
+            (7, CT_LIST) => {
+                let (ty, count) = r.read_list_header()?;
+                if ty != CT_STRUCT {
+                    return Err("invalid Parquet column order list".to_string());
+                }
+                let mut known = true;
+                for _ in 0..count {
+                    let mut last = 0;
+                    let mut matched = false;
+                    while let Some((field, ty)) = r.read_field_header(&mut last)? {
+                        matched |= field == 1 && ty == CT_STRUCT;
+                        r.skip_field(ty)?;
+                    }
+                    known &= matched;
+                }
+                if known {
+                    fm.type_order_columns = count;
+                }
+            }
             _ => r.skip_field(ct)?,
         }
     }
@@ -1484,6 +1589,25 @@ fn decode_plain_values(
             }
             for &arr in data[..need].as_chunks::<4>().0 {
                 vals.push(RawParquetVal::Int32(i32::from_le_bytes(arr)));
+            }
+            pos = need;
+        }
+        PT_INT96 => {
+            let need = count.checked_mul(12).ok_or("Parquet INT96 size overflow")?;
+            let bytes = data.get(..need).ok_or("truncated Parquet INT96")?;
+            for chunk in bytes.as_chunks::<12>().0 {
+                let nanos =
+                    u64::from_le_bytes(chunk[..8].try_into().map_err(|_| "invalid INT96 nanos")?);
+                let days =
+                    u32::from_le_bytes(chunk[8..].try_into().map_err(|_| "invalid INT96 day")?);
+                if nanos >= 86_400_000_000_000 {
+                    return Err("invalid Parquet INT96 nanoseconds-of-day".to_string());
+                }
+                let micros =
+                    (i128::from(days) - 2_440_588) * 86_400_000_000 + i128::from(nanos / 1_000);
+                vals.push(RawParquetVal::Int64(
+                    i64::try_from(micros).map_err(|_| "Parquet INT96 timestamp overflow")?,
+                ));
             }
             pos = need;
         }
@@ -1841,6 +1965,11 @@ fn parquet_timestamp_unit(se: &SchemaElement) -> Option<TimeUnit> {
     }
 }
 
+fn is_unsigned(se: &SchemaElement) -> bool {
+    matches!(se.logical_type, Some(LogicalType::Unsigned))
+        || matches!(se.converted_type, Some(11..=14))
+}
+
 fn is_parquet_date(se: &SchemaElement) -> bool {
     matches!(se.logical_type, Some(LogicalType::Date)) || se.converted_type == Some(CONV_DATE)
 }
@@ -1877,7 +2006,9 @@ fn verify_parquet_col_compat(col: &ColSpec, se: &SchemaElement) -> Result<(), St
         ScalarTy::Text => pt == PT_BYTE_ARRAY && parquet_decimal_scale(se).is_none(),
         ScalarTy::Bytes => matches!(pt, PT_BYTE_ARRAY | PT_FIXED_LEN_BYTE_ARRAY),
         ScalarTy::Date => pt == PT_INT32 && is_parquet_date(se),
-        ScalarTy::Timestamp => pt == PT_INT64 && parquet_timestamp_unit(se).is_some(),
+        ScalarTy::Timestamp => {
+            pt == PT_INT96 || (pt == PT_INT64 && parquet_timestamp_unit(se).is_some())
+        }
         ScalarTy::Duration => {
             pt == PT_INT64
                 && parquet_decimal_scale(se).is_none()
@@ -1969,10 +2100,20 @@ fn raw_parquet_to_dana(
     se: &SchemaElement,
 ) -> Result<Val, String> {
     let (inner, _) = peel_option(&col.ty);
+    let unsigned = is_unsigned(se);
     match (inner, raw) {
         (ScalarTy::Bool, RawParquetVal::Bool(b)) => Ok(Val::Bool(*b)),
-        (ScalarTy::Int, RawParquetVal::Int64(n)) => Ok(Val::Int(BigInt::from(*n))),
-        (ScalarTy::Int, RawParquetVal::Int32(n)) => Ok(Val::Int(BigInt::from(i64::from(*n)))),
+        (ScalarTy::Int, RawParquetVal::Int64(n)) => {
+            if unsigned && *n < 0 {
+                return Err("Parquet UINT64 value exceeds Dana Int range".to_string());
+            }
+            Ok(Val::Int(BigInt::from(*n)))
+        }
+        (ScalarTy::Int, RawParquetVal::Int32(n)) => Ok(Val::Int(BigInt::from(if unsigned {
+            i64::from(*n as u32)
+        } else {
+            i64::from(*n)
+        }))),
         (ScalarTy::Float, RawParquetVal::Double(f)) => Ok(Val::Float(Float64::from_f64(*f))),
         (ScalarTy::Float, RawParquetVal::Float(f)) => {
             Ok(Val::Float(Float64::from_f64(f64::from(*f))))
@@ -2006,6 +2147,9 @@ fn raw_parquet_to_dana(
         (ScalarTy::Bytes, RawParquetVal::Bytes(bs)) => Ok(Val::Bytes(bs.clone())),
         (ScalarTy::Date, RawParquetVal::Int32(days)) => {
             Ok(Val::Date(BigInt::from(i64::from(*days))))
+        }
+        (ScalarTy::Timestamp, RawParquetVal::Int64(v)) if se.phys_type == Some(PT_INT96) => {
+            Ok(Val::Timestamp(BigInt::from(*v)))
         }
         (ScalarTy::Timestamp, RawParquetVal::Int64(v)) => {
             let unit = parquet_timestamp_unit(se).ok_or_else(|| {
@@ -2107,154 +2251,39 @@ pub fn write_parquet_bytes_with_options(
     tv: &TableVal,
     opts: ParquetWriteOptions,
 ) -> Result<Vec<u8>, String> {
-    if opts.row_group_rows == 0 {
-        return Err("Parquet row_group_rows must be positive".to_string());
-    }
-
-    let resolved_cols: Vec<ColSpec> = tv
-        .cols
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| {
-            if c.ty == ScalarTy::Unit {
-                let mut cloned = c.clone();
-                cloned.ty = infer_col_scalar_ty(&tv.rows, ci);
-                cloned
-            } else {
-                c.clone()
-            }
-        })
-        .collect();
-
-    let mut schema_elems = Vec::with_capacity(1 + resolved_cols.len());
-    schema_elems.push(SchemaElement {
-        phys_type: None,
-        type_length: None,
-        repetition_type: None,
-        name: "dana_schema".to_string(),
-        num_children: Some(
-            i32::try_from(resolved_cols.len())
-                .map_err(|_| "Parquet column count overflow".to_string())?,
-        ),
-        converted_type: None,
-        scale: None,
-        precision: None,
-        logical_type: None,
-    });
-    for col in &resolved_cols {
-        schema_elems.push(schema_element_for_col(col)?);
-    }
-
     let mut out = Vec::new();
-    out.extend_from_slice(PARQUET_MAGIC);
-
-    let mut row_groups = Vec::new();
-    for chunk_rows in tv.rows.chunks(opts.row_group_rows) {
-        let rg_num_rows = chunk_rows.len();
-        let rg_num_rows_i32 = i32::try_from(rg_num_rows)
-            .map_err(|_| "Parquet row group size exceeds i32".to_string())?;
-        let mut columns = Vec::with_capacity(resolved_cols.len());
-        let mut rg_uncompressed_total = 0i64;
-
-        for (ci, col) in resolved_cols.iter().enumerate() {
-            let se = &schema_elems[ci + 1];
-            let phys_type = se
-                .phys_type
-                .ok_or_else(|| "missing physical type for Parquet leaf".to_string())?;
-            let (plain_bytes, def_levels_opt) = encode_plain_column(col, chunk_rows, ci)?;
-
-            let mut uncompressed_page = Vec::new();
-            let mut encodings = Vec::new();
-            if let Some(def_levels) = def_levels_opt {
-                let rle = encode_rle_hybrid(&def_levels, 1);
-                let rle_len = u32::try_from(rle.len())
-                    .map_err(|_| "Parquet definition levels exceed u32".to_string())?;
-                uncompressed_page.extend_from_slice(&rle_len.to_le_bytes());
-                uncompressed_page.extend_from_slice(&rle);
-                encodings.push(ENC_RLE);
-            }
-            uncompressed_page.extend_from_slice(&plain_bytes);
-            encodings.push(ENC_PLAIN);
-
-            let compressed_page = compress_page_bytes(&uncompressed_page, opts.compression)?;
-            let uncomp_sz = i32::try_from(uncompressed_page.len())
-                .map_err(|_| "Parquet uncompressed page exceeds i32".to_string())?;
-            let comp_sz = i32::try_from(compressed_page.len())
-                .map_err(|_| "Parquet compressed page exceeds i32".to_string())?;
-
-            let page_hdr = PageHeader {
-                page_type: PAGE_DATA_V1,
-                uncompressed_page_size: uncomp_sz,
-                compressed_page_size: comp_sz,
-                data_page_header: Some(DataPageHeader {
-                    num_values: rg_num_rows_i32,
-                    encoding: ENC_PLAIN,
-                    definition_level_encoding: ENC_RLE,
-                    repetition_level_encoding: ENC_RLE,
-                }),
-                dictionary_page_header: None,
-                data_page_header_v2: None,
-            };
-            let mut hdr_w = ThriftWriter::new();
-            write_page_header(&mut hdr_w, &page_hdr);
-            let hdr_bytes = hdr_w.into_bytes();
-
-            let data_page_offset = i64::try_from(out.len())
-                .map_err(|_| "Parquet file offset exceeds i64".to_string())?;
-            out.extend_from_slice(&hdr_bytes);
-            out.extend_from_slice(&compressed_page);
-
-            let total_uncomp = i64::try_from(hdr_bytes.len() + uncompressed_page.len())
-                .map_err(|_| "Parquet total_uncompressed_size overflow".to_string())?;
-            let total_comp = i64::try_from(hdr_bytes.len() + compressed_page.len())
-                .map_err(|_| "Parquet total_compressed_size overflow".to_string())?;
-            rg_uncompressed_total = rg_uncompressed_total
-                .checked_add(total_uncomp)
-                .ok_or_else(|| "Parquet row group size overflow".to_string())?;
-
-            columns.push(ColumnChunk {
-                file_offset: data_page_offset,
-                meta_data: Some(ColumnMetaData {
-                    phys_type,
-                    encodings,
-                    path_in_schema: vec![col.name.clone()],
-                    codec: opts.compression.to_thrift_codec(),
-                    num_values: rg_num_rows as i64,
-                    total_uncompressed_size: total_uncomp,
-                    total_compressed_size: total_comp,
-                    data_page_offset,
-                    dictionary_page_offset: None,
-                    null_count: None,
-                }),
-            });
-        }
-
-        row_groups.push(RowGroup {
-            columns,
-            total_byte_size: rg_uncompressed_total,
-            num_rows: rg_num_rows as i64,
-        });
-    }
-
-    let file_meta = FileMetaData {
-        version: 1,
-        schema: schema_elems,
-        num_rows: tv.rows.len() as i64,
-        row_groups,
-        key_value_metadata: Vec::new(),
-        created_by: Some("dana native parquet writer 0.6".to_string()),
-    };
-    let mut fm_w = ThriftWriter::new();
-    write_file_metadata(&mut fm_w, &file_meta);
-    let fm_bytes = fm_w.into_bytes();
-    let fm_len = u32::try_from(fm_bytes.len())
-        .map_err(|_| "Parquet footer metadata exceeds u32".to_string())?;
-
-    out.extend_from_slice(&fm_bytes);
-    out.extend_from_slice(&fm_len.to_le_bytes());
-    out.extend_from_slice(PARQUET_MAGIC);
-
+    write_parquet_table_with_layout(&mut out, tv, opts, WriteLayout::Legacy)?;
     Ok(out)
+}
+
+pub fn write_parquet_table_to_writer(
+    writer: &mut impl Write,
+    tv: &TableVal,
+    opts: ParquetWriteOptions,
+) -> Result<(), String> {
+    write_parquet_table_with_layout(writer, tv, opts, WriteLayout::WithStatistics)
+}
+
+fn write_parquet_table_with_layout(
+    writer: &mut impl Write,
+    tv: &TableVal,
+    opts: ParquetWriteOptions,
+    layout: WriteLayout,
+) -> Result<(), String> {
+    let mut resolved = tv.cols.clone();
+    for (ci, col) in resolved.iter_mut().enumerate() {
+        if col.ty == ScalarTy::Unit {
+            col.ty = infer_col_scalar_ty(&tv.rows, ci);
+        }
+    }
+    write_parquet_groups(
+        writer,
+        &resolved,
+        tv.rows.len(),
+        opts,
+        layout,
+        |start, rows, ci| encode_plain_column(&resolved[ci], &tv.rows[start..start + rows], ci),
+    )
 }
 
 /// Write a [`TableVal`] to an Apache Parquet file on disk using the specified compression codec.
@@ -2266,8 +2295,46 @@ pub fn write_parquet_table(
     tv: &TableVal,
     compression: ParquetCompression,
 ) -> Result<(), String> {
-    let bytes = write_parquet_bytes(tv, compression)?;
-    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let make_temp = || {
+        let mut filename = path.file_name().unwrap_or_default().to_os_string();
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        filename.push(format!(".dana-parquet-{}-{seq}.tmp", std::process::id()));
+        path.with_file_name(filename)
+    };
+    let (temp, file) = loop {
+        let temp = make_temp();
+        match fs::File::options().create_new(true).write(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let result = (|| {
+        if let Ok(meta) = fs::metadata(path) {
+            file.set_permissions(meta.permissions())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut writer = BufWriter::new(file);
+        write_parquet_table_to_writer(
+            &mut writer,
+            tv,
+            ParquetWriteOptions {
+                compression,
+                ..ParquetWriteOptions::default()
+            },
+        )?;
+        writer.flush().map_err(|e| e.to_string())?;
+        writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+        drop(writer);
+        fs::rename(&temp, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2286,34 +2353,50 @@ pub fn write_parquet_table(
 pub fn read_parquet_bytes_with_schema<F>(
     bytes: &[u8],
     schema: &TableTy,
+    check_constraint: F,
+) -> Result<TableVal, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_with_schema(&mut Cursor::new(bytes), schema, check_constraint)
+}
+
+pub(crate) struct ParquetInput<R> {
+    pub(crate) reader: R,
+    pub(crate) tail_only: bool,
+}
+
+pub(crate) fn read_parquet_with_schema<F>(
+    reader: &mut (impl Read + Seek),
+    schema: &TableTy,
+    check_constraint: F,
+) -> Result<TableVal, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_source_with_schema(
+        &mut ParquetInput {
+            reader,
+            tail_only: false,
+        },
+        schema,
+        check_constraint,
+    )
+}
+
+pub(crate) fn read_parquet_source_with_schema<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    schema: &TableTy,
     mut check_constraint: F,
 ) -> Result<TableVal, String>
 where
     F: FnMut(usize, &Val) -> bool,
 {
-    if bytes.len() < 12 {
-        return Err("Parquet file too short (minimum 12 bytes)".to_string());
-    }
-    if &bytes[..4] != PARQUET_MAGIC || &bytes[bytes.len() - 4..] != PARQUET_MAGIC {
-        return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
-    }
-    let footer_len_slice: [u8; 4] = bytes[bytes.len() - 8..bytes.len() - 4]
-        .try_into()
-        .map_err(|_| "failed to read Parquet footer length".to_string())?;
-    let footer_len = u32::from_le_bytes(footer_len_slice) as usize;
-    if footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12 > bytes.len() {
-        return Err(format!("invalid Parquet footer length ({footer_len})"));
-    }
-    let footer_start = bytes.len() - 8 - footer_len;
-    let footer_bytes = &bytes[footer_start..bytes.len() - 8];
-
-    let mut fm_reader = ThriftReader::new(footer_bytes);
-    let fm = read_file_metadata(&mut fm_reader)?;
+    let (fm, footer_start) = read_footer(reader)?;
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
     }
 
-    // Collect top-level leaf columns from `fm.schema[1..]`
     let mut leaf_by_name: HashMap<String, (usize, &SchemaElement)> = HashMap::new();
     let mut leaf_idx = 0usize;
     for se in fm.schema.iter().skip(1) {
@@ -2356,7 +2439,7 @@ where
         let mut col_data: Vec<Vec<Val>> = Vec::with_capacity(schema.cols.len());
         for (ci, col) in schema.cols.iter().enumerate() {
             let (pq_idx, se) = mapped_cols[ci];
-            // Find matching column chunk by path_in_schema or positional index
+
             let chunk = rg
                 .columns
                 .iter()
@@ -2375,7 +2458,7 @@ where
                     col.name
                 )
             })?;
-            let vals = decode_column_chunk(bytes, footer_start, meta, col, se, rg_rows)?;
+            let vals = decode_column_chunk(reader, footer_start, meta, col, se, rg_rows)?;
             col_data.push(vals);
         }
 
@@ -2425,8 +2508,8 @@ pub fn read_parquet_file_with_schema<F>(
 where
     F: FnMut(usize, &Val) -> bool,
 {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    read_parquet_bytes_with_schema(&bytes, schema, check_constraint)
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_parquet_with_schema(&mut file, schema, check_constraint)
 }
 
 fn infer_parquet_inferred_ty(se: &SchemaElement) -> Result<InferredTy, String> {
@@ -2454,6 +2537,7 @@ fn infer_parquet_inferred_ty(se: &SchemaElement) -> Result<InferredTy, String> {
                 Ok(InferredTy::Int)
             }
         }
+        PT_INT96 => Ok(InferredTy::Timestamp),
         PT_INT64 => {
             if parquet_timestamp_unit(se).is_some() {
                 Ok(InferredTy::Timestamp)
@@ -2480,23 +2564,101 @@ fn infer_parquet_inferred_ty(se: &SchemaElement) -> Result<InferredTy, String> {
 }
 
 fn read_parquet_footer(bytes: &[u8]) -> Result<FileMetaData, String> {
-    if bytes.len() < 12 {
+    read_footer(&mut ParquetInput {
+        reader: Cursor::new(bytes),
+        tail_only: false,
+    })
+    .map(|(metadata, _)| metadata)
+}
+
+fn read_footer(input: &mut ParquetInput<impl Read + Seek>) -> Result<(FileMetaData, u64), String> {
+    let reader = &mut input.reader;
+    let len = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if len < 12 {
         return Err("Parquet file too short (minimum 12 bytes)".to_string());
     }
-    if &bytes[..4] != PARQUET_MAGIC || &bytes[bytes.len() - 4..] != PARQUET_MAGIC {
+    if !input.tail_only {
+        let mut magic = [0; 4];
+        reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != PARQUET_MAGIC {
+            return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
+        }
+    }
+    let mut trailer = [0; 8];
+    reader.seek(SeekFrom::End(-8)).map_err(|e| e.to_string())?;
+    reader.read_exact(&mut trailer).map_err(|e| e.to_string())?;
+    if &trailer[4..] != PARQUET_MAGIC {
         return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
     }
-    let footer_len_slice: [u8; 4] = bytes[bytes.len() - 8..bytes.len() - 4]
-        .try_into()
-        .map_err(|_| "failed to read Parquet footer length".to_string())?;
-    let footer_len = u32::from_le_bytes(footer_len_slice) as usize;
-    if footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12 > bytes.len() {
-        return Err(format!("invalid Parquet footer length ({footer_len})"));
+    let size = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as usize;
+    if size > MAX_PARQUET_FOOTER_BYTES || size as u64 + 12 > len {
+        return Err(format!("invalid Parquet footer length ({size})"));
     }
-    let footer_start = bytes.len() - 8 - footer_len;
-    let footer_bytes = &bytes[footer_start..bytes.len() - 8];
-    let mut fm_reader = ThriftReader::new(footer_bytes);
-    read_file_metadata(&mut fm_reader)
+    let start = len - 8 - size as u64;
+    let bytes = read_region(input, start, size)?;
+    Ok((read_file_metadata(&mut ThriftReader::new(&bytes))?, start))
+}
+
+fn read_region(
+    input: &mut ParquetInput<impl Read + Seek>,
+    offset: u64,
+    size: usize,
+) -> Result<Vec<u8>, String> {
+    let reader = &mut input.reader;
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    if input.tail_only {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        bytes.resize(size, 0);
+        reader.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::with_capacity(size.min(64 * 1024));
+    reader
+        .take(size as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() != size {
+        return Err("truncated Parquet file region".to_string());
+    }
+    Ok(bytes)
+}
+
+fn read_chunk(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    footer_start: u64,
+    meta: &ColumnMetaData,
+    col: &ColSpec,
+    se: &SchemaElement,
+) -> Result<Vec<u8>, String> {
+    if meta.path_in_schema.as_slice() != [col.name.as_str()] || Some(meta.phys_type) != se.phys_type
+    {
+        return Err(format!(
+            "Parquet column chunk metadata mismatch for `{}`",
+            col.name
+        ));
+    }
+    let offset = meta
+        .dictionary_page_offset
+        .filter(|offset| *offset > 0 && *offset < meta.data_page_offset)
+        .unwrap_or(meta.data_page_offset);
+    let start = u64::try_from(offset).map_err(|_| "negative Parquet column offset")?;
+    let size =
+        usize::try_from(meta.total_compressed_size).map_err(|_| "negative Parquet column size")?;
+    if size > MAX_PARQUET_CHUNK_BYTES
+        || start < 4
+        || start > footer_start
+        || size as u64 > footer_start - start
+    {
+        return Err(format!(
+            "invalid Parquet column chunk bounds for `{}`",
+            col.name
+        ));
+    }
+    read_region(reader, start, size)
 }
 
 /// Infer a Dana [`InferredSchema`] directly from Parquet `FileMetaData` footer bytes.
@@ -2507,7 +2669,7 @@ pub fn infer_parquet_schema_from_bytes(
     bytes: &[u8],
     schema_name: &str,
 ) -> Result<InferredSchema, String> {
-    let (schema, _) = read_parquet_bytes_untyped(bytes, schema_name)?;
+    let (schema, _) = read_parquet_untyped(&mut Cursor::new(bytes), schema_name)?;
     Ok(schema)
 }
 
@@ -2519,8 +2681,7 @@ pub fn infer_parquet_schema_from_file(
     path: &Path,
     schema_name: &str,
 ) -> Result<InferredSchema, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    infer_parquet_schema_from_bytes(&bytes, schema_name)
+    read_parquet_file_untyped(path, schema_name).map(|(schema, _)| schema)
 }
 
 /// Read an Apache Parquet file without a pre-declared schema (used by REPL `untyped.read_parquet`).
@@ -2539,7 +2700,7 @@ fn parquet_stats_non_null_counts(fm: &FileMetaData, leaf_count: usize) -> Vec<Op
                     .columns
                     .get(leaf_idx)
                     .and_then(|c| c.meta_data.as_ref())?;
-                let nulls = meta.null_count?;
+                let nulls = meta.statistics.null_count?;
                 if nulls < 0 || meta.num_values < nulls {
                     return None;
                 }
@@ -2608,18 +2769,21 @@ fn observe_parquet_row(
     }
 }
 
-fn read_parquet_bytes_untyped(
-    bytes: &[u8],
+fn read_parquet_untyped(
+    reader: &mut (impl Read + Seek),
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
-    let fm = read_parquet_footer(bytes)?;
+    let (fm, _) = read_footer(&mut ParquetInput {
+        reader: &mut *reader,
+        tail_only: false,
+    })?;
     let (mut inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
     let stats_non_null = parquet_stats_non_null_counts(&fm, raw_schema.cols.len());
     let mut trackers: Vec<InferredColumnTracker> = inferred_cols
         .iter()
         .map(|c| InferredColumnTracker::new(&c.name, TAG_SCAN_VALUES))
         .collect();
-    let mut tv = read_parquet_bytes_with_schema(bytes, &raw_schema, |_, _| true)?;
+    let mut tv = read_parquet_with_schema(reader, &raw_schema, |_, _| true)?;
     for row in &tv.rows {
         observe_parquet_row(&mut inferred_cols, &mut trackers, &row.cells);
     }
@@ -2649,8 +2813,12 @@ pub(crate) fn read_parquet_file_columnar_untyped(
     schema_name: &str,
     row_cap: RowCap<'_>,
 ) -> Result<(InferredSchema, VmTable), String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let fm = read_parquet_footer(&bytes)?;
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file = ParquetInput {
+        reader: file,
+        tail_only: false,
+    };
+    let (fm, _) = read_footer(&mut file)?;
     let (inferred_cols, raw_schema) = parquet_untyped_schema(&fm)?;
     let mut inferred = InferredSchema {
         name: schema_name.to_string(),
@@ -2659,12 +2827,12 @@ pub(crate) fn read_parquet_file_columnar_untyped(
     };
     let cap = row_cap(&inferred);
     let mut table = read_parquet_row_groups(
-        &bytes,
+        &mut file,
         &raw_schema,
         BATCH_SIZE,
         &[],
         |_, _| true,
-        cap.map_or(usize::MAX, |n| n.max(TAG_SCAN_VALUES)),
+        (cap.map_or(usize::MAX, |n| n.max(TAG_SCAN_VALUES)), &[]),
     )?;
     let mut trackers: Vec<InferredColumnTracker> = inferred
         .cols
@@ -2719,41 +2887,26 @@ pub fn read_parquet_file_untyped(
     path: &Path,
     schema_name: &str,
 ) -> Result<(InferredSchema, TableVal), String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    read_parquet_bytes_untyped(&bytes, schema_name)
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_parquet_untyped(&mut file, schema_name)
 }
 
 fn decode_column_chunk(
-    file_bytes: &[u8],
-    footer_start: usize,
+    reader: &mut ParquetInput<impl Read + Seek>,
+    footer_start: u64,
     meta: &ColumnMetaData,
     col: &ColSpec,
     se: &SchemaElement,
     expected_rows: usize,
 ) -> Result<Vec<Val>, String> {
-    let start_i64 = match meta.dictionary_page_offset {
-        Some(doff) if doff > 0 && doff < meta.data_page_offset => doff,
-        _ => meta.data_page_offset,
-    };
-    let start = usize::try_from(start_i64)
-        .map_err(|_| format!("negative Parquet page offset for column `{}`", col.name))?;
-    let comp_len = usize::try_from(meta.total_compressed_size)
-        .map_err(|_| format!("negative Parquet compressed size for column `{}`", col.name))?;
-    let end = start
-        .checked_add(comp_len)
-        .ok_or_else(|| "Parquet column chunk bounds overflow".to_string())?;
-    if end > footer_start || end > file_bytes.len() {
-        return Err(format!(
-            "Parquet column chunk for `{}` extends past file data region",
-            col.name
-        ));
-    }
+    let file_bytes = read_chunk(reader, footer_start, meta, col, se)?;
+    let end = file_bytes.len();
 
     let is_pq_optional = se.repetition_type == Some(REP_OPTIONAL);
     let is_dana_optional = col.ty.is_option();
     let max_def_level: u32 = u32::from(is_pq_optional);
 
-    let mut cursor = start;
+    let mut cursor = 0;
     let mut dictionary: Option<Vec<RawParquetVal>> = None;
     let mut out_vals: Vec<Val> = Vec::with_capacity(expected_rows.min(65_536));
 
@@ -2912,7 +3065,6 @@ fn decode_column_chunk(
                 )?;
             }
             other => {
-                // Skip non-data pages such as INDEX_PAGE (1) if present.
                 if other != 1 {
                     return Err(format!("unsupported Parquet page type `{other}`"));
                 }
@@ -2930,6 +3082,224 @@ fn decode_column_chunk(
     Ok(out_vals)
 }
 
+pub(crate) fn lz4_block_into(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), String> {
+    fn length(data: &[u8], pos: &mut usize, base: u8) -> Result<usize, String> {
+        let mut len = usize::from(base);
+        if base == 15 {
+            loop {
+                let byte = *data.get(*pos).ok_or("truncated LZ4 length")?;
+                *pos += 1;
+                len = len
+                    .checked_add(usize::from(byte))
+                    .ok_or("LZ4 length overflow")?;
+                if byte != 255 {
+                    break;
+                }
+            }
+        }
+        Ok(len)
+    }
+
+    let start = out.len();
+    let mut pos = 0;
+    while let Some(&token) = data.get(pos) {
+        pos += 1;
+        let literals = length(data, &mut pos, token >> 4)?;
+        let end = pos
+            .checked_add(literals)
+            .ok_or("LZ4 literal length overflow")?;
+        if literals > limit.saturating_sub(out.len()) {
+            return Err("LZ4 output exceeds expected size".to_string());
+        }
+        out.extend_from_slice(data.get(pos..end).ok_or("truncated LZ4 literals")?);
+        pos = end;
+        if pos == data.len() {
+            break;
+        }
+        let offset = u16::from_le_bytes(
+            data.get(pos..pos + 2)
+                .ok_or("truncated LZ4 back reference")?
+                .try_into()
+                .map_err(|_| "invalid LZ4 offset")?,
+        ) as usize;
+        pos += 2;
+        let count = length(data, &mut pos, token & 15)?
+            .checked_add(4)
+            .ok_or("LZ4 match length overflow")?;
+        if offset == 0 || offset > out.len() - start || count > limit.saturating_sub(out.len()) {
+            return Err("invalid LZ4 back reference".to_string());
+        }
+        for _ in 0..count {
+            out.push(out[out.len() - offset]);
+        }
+    }
+    Ok(())
+}
+
+fn snappy_literals(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_uvarint(&mut out, data.len() as u64);
+    for literal in data.chunks(65_536) {
+        let len = literal.len() - 1;
+        if len < 60 {
+            out.push((len as u8) << 2);
+        } else if len <= 255 {
+            out.extend_from_slice(&[60 << 2, len as u8]);
+        } else {
+            out.push(61 << 2);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+        }
+        out.extend_from_slice(literal);
+    }
+    out
+}
+
+fn delta_integers(data: &[u8], count: usize, bits: u8) -> Result<(Vec<i64>, usize), String> {
+    let mut pos = 0;
+    let block =
+        usize::try_from(read_uvarint(data, &mut pos)?).map_err(|_| "invalid delta block")?;
+    let minis =
+        usize::try_from(read_uvarint(data, &mut pos)?).map_err(|_| "invalid delta miniblocks")?;
+    let encoded_count = read_uvarint(data, &mut pos)?;
+    if block == 0
+        || block > MAX_PARQUET_PAGE_VALUES
+        || !block.is_multiple_of(128)
+        || minis == 0
+        || !block.is_multiple_of(minis)
+        || !(block / minis).is_multiple_of(32)
+        || encoded_count != count as u64
+    {
+        return Err("invalid Parquet delta header".to_string());
+    }
+    let signed = |x: u64| ((x >> 1) as i64) ^ -((x & 1) as i64);
+    let normalize = |x: i64| if bits == 32 { i64::from(x as i32) } else { x };
+    let mut prev = normalize(signed(read_uvarint(data, &mut pos)?));
+    let mut values = Vec::with_capacity(count.min(65_536));
+    if count != 0 {
+        values.push(prev);
+    }
+    let mini_size = block / minis;
+    while values.len() < count {
+        let min_delta = signed(read_uvarint(data, &mut pos)?);
+        let widths = data
+            .get(pos..pos + minis)
+            .ok_or("truncated Parquet delta widths")?;
+        pos += minis;
+        for &width in widths {
+            if values.len() == count {
+                break;
+            }
+            if width > bits {
+                return Err("invalid Parquet delta bit width".to_string());
+            }
+            let bytes = mini_size * usize::from(width) / 8;
+            let mini = data
+                .get(pos..pos + bytes)
+                .ok_or("truncated Parquet delta miniblock")?;
+            pos += bytes;
+            if width == 0 {
+                for _ in 0..mini_size.min(count - values.len()) {
+                    prev = normalize(prev.wrapping_add(min_delta));
+                    values.push(prev);
+                }
+                continue;
+            }
+            let width = usize::from(width);
+            for idx in 0..mini_size.min(count - values.len()) {
+                let mut value = 0u64;
+                let mut read_bits = 0;
+                while read_bits < width {
+                    let absolute_bit = idx * width + read_bits;
+                    let shift = absolute_bit % 8;
+                    let take = (8 - shift).min(width - read_bits);
+                    let mask = (1u64 << take) - 1;
+                    value |= ((u64::from(mini[absolute_bit / 8] >> shift)) & mask) << read_bits;
+                    read_bits += take;
+                }
+                prev = normalize(prev.wrapping_add(min_delta).wrapping_add(value as i64));
+                values.push(prev);
+            }
+        }
+    }
+    Ok((values, pos))
+}
+
+fn delta_lengths(data: &[u8], count: usize) -> Result<Vec<&[u8]>, String> {
+    let (lengths, mut pos) = delta_integers(data, count, 32)?;
+    let mut values = Vec::with_capacity(count.min(65_536));
+    for len in lengths {
+        let len = usize::try_from(len).map_err(|_| "negative Parquet delta byte-array length")?;
+        let end = pos
+            .checked_add(len)
+            .ok_or("Parquet delta byte-array length overflow")?;
+        values.push(
+            data.get(pos..end)
+                .ok_or("truncated Parquet delta byte array")?,
+        );
+        pos = end;
+    }
+    Ok(values)
+}
+
+fn delta_byte_arrays(
+    data: &[u8],
+    count: usize,
+    fixed: Option<i32>,
+) -> Result<Vec<RawParquetVal>, String> {
+    let (prefixes, pos) = delta_integers(data, count, 32)?;
+    let suffixes = delta_lengths(&data[pos..], count)?;
+    let mut prev = Vec::new();
+    let mut values = Vec::with_capacity(count.min(65_536));
+    let mut decoded_bytes = 0usize;
+    for (prefix, suffix) in prefixes.into_iter().zip(suffixes) {
+        let prefix = usize::try_from(prefix).map_err(|_| "negative Parquet delta prefix")?;
+        if prefix > prev.len() {
+            return Err("invalid Parquet delta prefix".to_string());
+        }
+        let size = prefix + suffix.len();
+        decoded_bytes = decoded_bytes
+            .checked_add(size)
+            .ok_or("Parquet delta size overflow")?;
+        if decoded_bytes > MAX_PARQUET_CHUNK_BYTES || fixed.is_some_and(|n| n as usize != size) {
+            return Err("invalid reconstructed Parquet delta byte array size".to_string());
+        }
+        prev.truncate(prefix);
+        prev.extend_from_slice(suffix);
+        values.push(RawParquetVal::Bytes(prev.clone()));
+    }
+    Ok(values)
+}
+
+fn byte_stream_split(
+    data: &[u8],
+    phys: i32,
+    fixed: Option<i32>,
+    count: usize,
+) -> Result<Vec<RawParquetVal>, String> {
+    let width = match phys {
+        PT_INT32 | PT_FLOAT => 4,
+        PT_INT64 | PT_DOUBLE => 8,
+        PT_FIXED_LEN_BYTE_ARRAY => fixed
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("invalid Parquet byte-stream-split width")?,
+        _ => return Err("unsupported Parquet byte-stream-split type".to_string()),
+    };
+    let len = count
+        .checked_mul(width)
+        .ok_or("Parquet byte-stream-split size overflow")?;
+    if data.len() != len {
+        return Err("invalid Parquet byte-stream-split buffer length".to_string());
+    }
+    let mut plain = vec![0; len];
+    for (lane, bytes) in data.chunks_exact(count).enumerate() {
+        for (row, &byte) in bytes.iter().enumerate() {
+            plain[row * width + lane] = byte;
+        }
+    }
+    decode_plain_values(&plain, phys, fixed, count).map(|(values, _)| values)
+}
+
 fn decode_page_values(
     data: &[u8],
     encoding: i32,
@@ -2941,7 +3311,50 @@ fn decode_page_values(
     if non_null_count == 0 {
         return Ok(Vec::new());
     }
+    if non_null_count > MAX_PARQUET_PAGE_VALUES {
+        return Err("Parquet page value count exceeds limit".to_string());
+    }
     match encoding {
+        ENC_RLE if phys_type == PT_BOOLEAN => {
+            let size = u32::from_le_bytes(
+                data.get(..4)
+                    .ok_or("missing Parquet BOOLEAN RLE length")?
+                    .try_into()
+                    .map_err(|_| "invalid Parquet BOOLEAN RLE length")?,
+            ) as usize;
+            let payload = data
+                .get(4..)
+                .filter(|b| b.len() == size)
+                .ok_or("invalid Parquet BOOLEAN RLE payload")?;
+            Ok(decode_rle_hybrid(payload, 1, non_null_count)?
+                .into_iter()
+                .map(|v| RawParquetVal::Bool(v != 0))
+                .collect())
+        }
+        ENC_DELTA_BINARY_PACKED if matches!(phys_type, PT_INT32 | PT_INT64) => {
+            let bits = if phys_type == PT_INT32 { 32 } else { 64 };
+            let (values, _) = delta_integers(data, non_null_count, bits)?;
+            Ok(values
+                .into_iter()
+                .map(|v| {
+                    if bits == 32 {
+                        RawParquetVal::Int32(v as i32)
+                    } else {
+                        RawParquetVal::Int64(v)
+                    }
+                })
+                .collect())
+        }
+        ENC_DELTA_LENGTH_BYTE_ARRAY if phys_type == PT_BYTE_ARRAY => {
+            Ok(delta_lengths(data, non_null_count)?
+                .into_iter()
+                .map(|v| RawParquetVal::Bytes(v.to_vec()))
+                .collect())
+        }
+        ENC_DELTA_BYTE_ARRAY if matches!(phys_type, PT_BYTE_ARRAY | PT_FIXED_LEN_BYTE_ARRAY) => {
+            delta_byte_arrays(data, non_null_count, type_length)
+        }
+        ENC_BYTE_STREAM_SPLIT => byte_stream_split(data, phys_type, type_length, non_null_count),
         ENC_PLAIN => {
             let (vals, _) = decode_plain_values(data, phys_type, type_length, non_null_count)?;
             Ok(vals)
@@ -3234,15 +3647,15 @@ fn decode_typed_dict(
     let mut builder = TypedColChunk::new(inner_ty, false, dict_count);
     builder.append_plain_non_null(payload, phys_type, se, col, dict_count)?;
     match builder.data {
-        ColumnData::Bool(v) => Ok(TypedDict::Bool(v)),
-        ColumnData::Int(v) => Ok(TypedDict::Int(v)),
-        ColumnData::Float(v) => Ok(TypedDict::Float(v)),
-        ColumnData::Decimal(v) => Ok(TypedDict::Decimal(v)),
-        ColumnData::Text { offsets, data } => Ok(TypedDict::Text { offsets, data }),
-        ColumnData::Bytes { offsets, data } => Ok(TypedDict::Bytes { offsets, data }),
-        ColumnData::Date(v) => Ok(TypedDict::Date(v)),
-        ColumnData::Timestamp(v) => Ok(TypedDict::Timestamp(v)),
-        ColumnData::Duration(v) => Ok(TypedDict::Duration(v)),
+        MutableColumnData::Bool(v) => Ok(TypedDict::Bool(v)),
+        MutableColumnData::Int(v) => Ok(TypedDict::Int(v)),
+        MutableColumnData::Float(v) => Ok(TypedDict::Float(v)),
+        MutableColumnData::Decimal(v) => Ok(TypedDict::Decimal(v)),
+        MutableColumnData::Text { offsets, data } => Ok(TypedDict::Text { offsets, data }),
+        MutableColumnData::Bytes { offsets, data } => Ok(TypedDict::Bytes { offsets, data }),
+        MutableColumnData::Date(v) => Ok(TypedDict::Date(v)),
+        MutableColumnData::Timestamp(v) => Ok(TypedDict::Timestamp(v)),
+        MutableColumnData::Duration(v) => Ok(TypedDict::Duration(v)),
         _ => Err(format!(
             "unsupported dictionary type `{:?}` for column `{}`",
             col.ty, col.name
@@ -3251,22 +3664,22 @@ fn decode_typed_dict(
 }
 
 struct TypedColChunk {
-    data: ColumnData,
-    validity: Option<NullBitmap>,
+    data: MutableColumnData,
+    validity: Option<NullBitmapBuilder>,
 }
 
 impl TypedColChunk {
     fn new(inner_ty: &ScalarTy, is_optional: bool, cap: usize) -> Self {
         let cap_clamped = cap.min(1_048_576);
         let data = match inner_ty {
-            ScalarTy::Bool => ColumnData::Bool(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Int => ColumnData::Int(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Float => ColumnData::Float(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Decimal => ColumnData::Decimal(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Bool => MutableColumnData::Bool(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Int => MutableColumnData::Int(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Float => MutableColumnData::Float(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Decimal => MutableColumnData::Decimal(Vec::with_capacity(cap_clamped)),
             ScalarTy::Text => {
                 let mut offsets = Vec::with_capacity(cap_clamped + 1);
                 offsets.push(0);
-                ColumnData::Text {
+                MutableColumnData::Text {
                     offsets,
                     data: Vec::with_capacity(cap_clamped.saturating_mul(8)),
                 }
@@ -3274,18 +3687,18 @@ impl TypedColChunk {
             ScalarTy::Bytes => {
                 let mut offsets = Vec::with_capacity(cap_clamped + 1);
                 offsets.push(0);
-                ColumnData::Bytes {
+                MutableColumnData::Bytes {
                     offsets,
                     data: Vec::with_capacity(cap_clamped.saturating_mul(8)),
                 }
             }
-            ScalarTy::Date => ColumnData::Date(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Timestamp => ColumnData::Timestamp(Vec::with_capacity(cap_clamped)),
-            ScalarTy::Duration => ColumnData::Duration(Vec::with_capacity(cap_clamped)),
-            _ => ColumnData::Generic(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Date => MutableColumnData::Date(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Timestamp => MutableColumnData::Timestamp(Vec::with_capacity(cap_clamped)),
+            ScalarTy::Duration => MutableColumnData::Duration(Vec::with_capacity(cap_clamped)),
+            _ => MutableColumnData::Generic(Vec::with_capacity(cap_clamped)),
         };
-        let validity = if is_optional && !matches!(data, ColumnData::Generic(_)) {
-            Some(NullBitmap::with_capacity(cap_clamped))
+        let validity = if is_optional && !matches!(data, MutableColumnData::Generic(_)) {
+            Some(NullBitmapBuilder::with_capacity(cap_clamped))
         } else {
             None
         };
@@ -3293,7 +3706,20 @@ impl TypedColChunk {
     }
 
     fn len(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            MutableColumnData::Unit(n) => *n,
+            MutableColumnData::Bool(v) => v.len(),
+            MutableColumnData::Int(v)
+            | MutableColumnData::Date(v)
+            | MutableColumnData::Timestamp(v)
+            | MutableColumnData::Duration(v) => v.len(),
+            MutableColumnData::Decimal(v) => v.len(),
+            MutableColumnData::Float(v) => v.len(),
+            MutableColumnData::Text { offsets, .. } | MutableColumnData::Bytes { offsets, .. } => {
+                offsets.len().saturating_sub(1)
+            }
+            MutableColumnData::Generic(v) => v.len(),
+        }
     }
 
     fn push_nulls(&mut self, count: usize) {
@@ -3303,19 +3729,20 @@ impl TypedColChunk {
             }
         }
         match &mut self.data {
-            ColumnData::Unit(n) => *n += count,
-            ColumnData::Bool(v) => v.resize(v.len() + count, 0),
-            ColumnData::Int(v)
-            | ColumnData::Date(v)
-            | ColumnData::Timestamp(v)
-            | ColumnData::Duration(v) => v.resize(v.len() + count, 0),
-            ColumnData::Decimal(v) => v.resize(v.len() + count, 0),
-            ColumnData::Float(v) => v.resize(v.len() + count, 0),
-            ColumnData::Text { offsets, data } | ColumnData::Bytes { offsets, data } => {
+            MutableColumnData::Unit(n) => *n += count,
+            MutableColumnData::Bool(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Int(v)
+            | MutableColumnData::Date(v)
+            | MutableColumnData::Timestamp(v)
+            | MutableColumnData::Duration(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Decimal(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Float(v) => v.resize(v.len() + count, 0),
+            MutableColumnData::Text { offsets, data }
+            | MutableColumnData::Bytes { offsets, data } => {
                 let end = data.len();
                 offsets.resize(offsets.len() + count, end);
             }
-            ColumnData::Generic(v) => v.resize(v.len() + count, Val::OptNone),
+            MutableColumnData::Generic(v) => v.resize(v.len() + count, Val::OptNone),
         }
     }
 
@@ -3344,7 +3771,7 @@ impl TypedColChunk {
             ));
         }
         match (&mut self.data, phys_type) {
-            (ColumnData::Bool(out), PT_BOOLEAN) => {
+            (MutableColumnData::Bool(out), PT_BOOLEAN) => {
                 let need = count.div_ceil(8);
                 if need > payload.len() {
                     return Err("truncated Parquet BOOLEAN PLAIN payload".to_string());
@@ -3354,7 +3781,8 @@ impl TypedColChunk {
                     out.push((payload[i >> 3] >> (i & 7)) & 1);
                 }
             }
-            (ColumnData::Int(out), PT_INT64) | (ColumnData::Duration(out), PT_INT64) => {
+            (MutableColumnData::Int(out), PT_INT64)
+            | (MutableColumnData::Duration(out), PT_INT64) => {
                 let need = count
                     .checked_mul(8)
                     .ok_or_else(|| "Parquet INT64 byte size overflow".to_string())?;
@@ -3366,7 +3794,7 @@ impl TypedColChunk {
                     out.push(i64::from_le_bytes(ch));
                 }
             }
-            (ColumnData::Int(out), PT_INT32) | (ColumnData::Date(out), PT_INT32) => {
+            (MutableColumnData::Int(out), PT_INT32) | (MutableColumnData::Date(out), PT_INT32) => {
                 let need = count
                     .checked_mul(4)
                     .ok_or_else(|| "Parquet INT32 byte size overflow".to_string())?;
@@ -3378,7 +3806,7 @@ impl TypedColChunk {
                     out.push(i64::from(i32::from_le_bytes(ch)));
                 }
             }
-            (ColumnData::Timestamp(out), PT_INT64) => {
+            (MutableColumnData::Timestamp(out), PT_INT64) => {
                 let unit = parquet_timestamp_unit(se).ok_or_else(|| {
                     format!(
                         "Parquet column `{}` missing TIMESTAMP unit metadata",
@@ -3397,7 +3825,7 @@ impl TypedColChunk {
                     out.push(convert_timestamp_unit(raw, unit)?);
                 }
             }
-            (ColumnData::Float(out), PT_DOUBLE) => {
+            (MutableColumnData::Float(out), PT_DOUBLE) => {
                 let need = count
                     .checked_mul(8)
                     .ok_or_else(|| "Parquet DOUBLE byte size overflow".to_string())?;
@@ -3410,7 +3838,7 @@ impl TypedColChunk {
                     out.push(Float64::from_f64(f).bits);
                 }
             }
-            (ColumnData::Float(out), PT_FLOAT) => {
+            (MutableColumnData::Float(out), PT_FLOAT) => {
                 let need = count
                     .checked_mul(4)
                     .ok_or_else(|| "Parquet FLOAT byte size overflow".to_string())?;
@@ -3423,7 +3851,7 @@ impl TypedColChunk {
                     out.push(Float64::from_f64(f64::from(f)).bits);
                 }
             }
-            (ColumnData::Decimal(out), pt) => {
+            (MutableColumnData::Decimal(out), pt) => {
                 let src_scale = parquet_decimal_scale(se).ok_or_else(|| {
                     format!(
                         "Parquet column `{}` missing DECIMAL scale metadata",
@@ -3511,7 +3939,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Text { offsets, data }, PT_BYTE_ARRAY) => {
+            (MutableColumnData::Text { offsets, data }, PT_BYTE_ARRAY) => {
                 offsets.reserve(count);
                 let mut pos = 0usize;
                 for _ in 0..count {
@@ -3540,7 +3968,7 @@ impl TypedColChunk {
                     pos = end;
                 }
             }
-            (ColumnData::Bytes { offsets, data }, PT_BYTE_ARRAY) => {
+            (MutableColumnData::Bytes { offsets, data }, PT_BYTE_ARRAY) => {
                 offsets.reserve(count);
                 let mut pos = 0usize;
                 for _ in 0..count {
@@ -3565,7 +3993,7 @@ impl TypedColChunk {
                     pos = end;
                 }
             }
-            (ColumnData::Bytes { offsets, data }, PT_FIXED_LEN_BYTE_ARRAY) => {
+            (MutableColumnData::Bytes { offsets, data }, PT_FIXED_LEN_BYTE_ARRAY) => {
                 let flen = usize::try_from(
                     se.type_length
                         .ok_or_else(|| "FIXED_LEN_BYTE_ARRAY missing `type_length`".to_string())?,
@@ -3602,7 +4030,7 @@ impl TypedColChunk {
     fn append_dict_non_null(&mut self, dict: &TypedDict, indices: &[u32]) -> Result<(), String> {
         let dlen = dict.len();
         match (&mut self.data, dict) {
-            (ColumnData::Bool(out), TypedDict::Bool(dv)) => {
+            (MutableColumnData::Bool(out), TypedDict::Bool(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3611,10 +4039,10 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Int(out), TypedDict::Int(dv))
-            | (ColumnData::Date(out), TypedDict::Date(dv))
-            | (ColumnData::Timestamp(out), TypedDict::Timestamp(dv))
-            | (ColumnData::Duration(out), TypedDict::Duration(dv)) => {
+            (MutableColumnData::Int(out), TypedDict::Int(dv))
+            | (MutableColumnData::Date(out), TypedDict::Date(dv))
+            | (MutableColumnData::Timestamp(out), TypedDict::Timestamp(dv))
+            | (MutableColumnData::Duration(out), TypedDict::Duration(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3623,7 +4051,7 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Float(out), TypedDict::Float(dv)) => {
+            (MutableColumnData::Float(out), TypedDict::Float(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3632,7 +4060,7 @@ impl TypedColChunk {
                     out.push(v);
                 }
             }
-            (ColumnData::Decimal(out), TypedDict::Decimal(dv)) => {
+            (MutableColumnData::Decimal(out), TypedDict::Decimal(dv)) => {
                 out.reserve(indices.len());
                 for &idx in indices {
                     let &v = dv.get(idx as usize).ok_or_else(|| {
@@ -3642,14 +4070,14 @@ impl TypedColChunk {
                 }
             }
             (
-                ColumnData::Text { offsets, data },
+                MutableColumnData::Text { offsets, data },
                 TypedDict::Text {
                     offsets: doff,
                     data: ddata,
                 },
             )
             | (
-                ColumnData::Bytes { offsets, data },
+                MutableColumnData::Bytes { offsets, data },
                 TypedDict::Bytes {
                     offsets: doff,
                     data: ddata,
@@ -3674,7 +4102,11 @@ impl TypedColChunk {
         Ok(())
     }
 
-    fn append_mixed_from_temp(&mut self, levels: &[u8], temp: &ColumnData) -> Result<(), String> {
+    fn append_mixed_from_temp(
+        &mut self,
+        levels: &[u8],
+        temp: &MutableColumnData,
+    ) -> Result<(), String> {
         let mut val_idx = 0usize;
         if let Some(bm) = &mut self.validity {
             for &lvl in levels {
@@ -3682,7 +4114,7 @@ impl TypedColChunk {
             }
         }
         match (&mut self.data, temp) {
-            (ColumnData::Bool(out), ColumnData::Bool(src)) => {
+            (MutableColumnData::Bool(out), MutableColumnData::Bool(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3696,10 +4128,10 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Int(out), ColumnData::Int(src))
-            | (ColumnData::Date(out), ColumnData::Date(src))
-            | (ColumnData::Timestamp(out), ColumnData::Timestamp(src))
-            | (ColumnData::Duration(out), ColumnData::Duration(src)) => {
+            (MutableColumnData::Int(out), MutableColumnData::Int(src))
+            | (MutableColumnData::Date(out), MutableColumnData::Date(src))
+            | (MutableColumnData::Timestamp(out), MutableColumnData::Timestamp(src))
+            | (MutableColumnData::Duration(out), MutableColumnData::Duration(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3713,7 +4145,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Float(out), ColumnData::Float(src)) => {
+            (MutableColumnData::Float(out), MutableColumnData::Float(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3727,7 +4159,7 @@ impl TypedColChunk {
                     }
                 }
             }
-            (ColumnData::Decimal(out), ColumnData::Decimal(src)) => {
+            (MutableColumnData::Decimal(out), MutableColumnData::Decimal(src)) => {
                 out.reserve(levels.len());
                 for &lvl in levels {
                     if lvl != 0 {
@@ -3742,15 +4174,15 @@ impl TypedColChunk {
                 }
             }
             (
-                ColumnData::Text { offsets, data },
-                ColumnData::Text {
+                MutableColumnData::Text { offsets, data },
+                MutableColumnData::Text {
                     offsets: soff,
                     data: sdata,
                 },
             )
             | (
-                ColumnData::Bytes { offsets, data },
-                ColumnData::Bytes {
+                MutableColumnData::Bytes { offsets, data },
+                MutableColumnData::Bytes {
                     offsets: soff,
                     data: sdata,
                 },
@@ -3874,42 +4306,36 @@ impl TypedColChunk {
 }
 
 fn decode_column_chunk_typed(
-    file_bytes: &[u8],
-    footer_start: usize,
+    reader: &mut ParquetInput<impl Read + Seek>,
+    footer_start: u64,
     meta: &ColumnMetaData,
     col: &ColSpec,
     se: &SchemaElement,
     expected_rows: usize,
 ) -> Result<Column, String> {
     let (inner_ty, is_dana_optional) = peel_option(&col.ty);
-    if inner_ty.is_option() {
-        // Rare nested `Option(Option(T))`: fall back cleanly to boxed `Val` decode.
-        let vals = decode_column_chunk(file_bytes, footer_start, meta, col, se, expected_rows)?;
+    if inner_ty.is_option()
+        || se.phys_type == Some(PT_INT96)
+        || is_unsigned(se)
+        || meta.encodings.iter().any(|&enc| {
+            !matches!(
+                enc,
+                ENC_PLAIN | ENC_RLE | ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY
+            )
+        })
+        || (meta.phys_type == PT_BOOLEAN && meta.encodings.contains(&ENC_RLE))
+    {
+        let vals = decode_column_chunk(reader, footer_start, meta, col, se, expected_rows)?;
         return Ok(Column::from_vals(col.clone(), &vals));
     }
 
-    let start_i64 = match meta.dictionary_page_offset {
-        Some(doff) if doff > 0 && doff < meta.data_page_offset => doff,
-        _ => meta.data_page_offset,
-    };
-    let start = usize::try_from(start_i64)
-        .map_err(|_| format!("negative Parquet page offset for column `{}`", col.name))?;
-    let comp_len = usize::try_from(meta.total_compressed_size)
-        .map_err(|_| format!("negative Parquet compressed size for column `{}`", col.name))?;
-    let end = start
-        .checked_add(comp_len)
-        .ok_or_else(|| "Parquet column chunk bounds overflow".to_string())?;
-    if end > footer_start || end > file_bytes.len() {
-        return Err(format!(
-            "Parquet column chunk for `{}` extends past file data region",
-            col.name
-        ));
-    }
+    let file_bytes = read_chunk(reader, footer_start, meta, col, se)?;
+    let end = file_bytes.len();
 
     let is_pq_optional = se.repetition_type == Some(REP_OPTIONAL);
     let max_def_level: u32 = u32::from(is_pq_optional);
 
-    let mut cursor = start;
+    let mut cursor = 0;
     let mut dictionary: Option<TypedDict> = None;
     let mut chunk = TypedColChunk::new(inner_ty, is_dana_optional, expected_rows);
 
@@ -4072,8 +4498,8 @@ fn decode_column_chunk_typed(
     }
     Ok(Column {
         spec: col.clone(),
-        data: chunk.data,
-        validity: chunk.validity,
+        data: chunk.data.freeze(),
+        validity: chunk.validity.map(NullBitmapBuilder::finish),
     })
 }
 
@@ -4099,45 +4525,158 @@ pub fn read_parquet_bytes_to_vm_table<F>(
 where
     F: FnMut(usize, &Val) -> bool,
 {
-    read_parquet_row_groups(
-        bytes,
+    read_parquet_from_reader(
+        &mut Cursor::new(bytes),
         schema,
         batch_size,
         fast_constraints,
         fallback_constraint,
-        usize::MAX,
+        &[],
     )
 }
 
-fn read_parquet_row_groups<F>(
-    bytes: &[u8],
+#[derive(Clone, Copy, Debug)]
+pub enum ParquetPruning<'a> {
+    IntRange { column: &'a str, min: i64, max: i64 },
+    IsNull { column: &'a str },
+    IsNotNull { column: &'a str },
+}
+
+fn row_group_excluded(fm: &FileMetaData, rg: &RowGroup, pred: ParquetPruning<'_>) -> bool {
+    let name = match pred {
+        ParquetPruning::IntRange { column, .. }
+        | ParquetPruning::IsNull { column }
+        | ParquetPruning::IsNotNull { column } => column,
+    };
+    let Some(meta) = rg
+        .columns
+        .iter()
+        .filter_map(|c| c.meta_data.as_ref())
+        .find(|m| m.path_in_schema.as_slice() == [name])
+    else {
+        return false;
+    };
+    let Some(se) = fm
+        .schema
+        .iter()
+        .skip(1)
+        .find(|s| s.name == name && s.phys_type == Some(meta.phys_type))
+    else {
+        return false;
+    };
+    if se.repetition_type == Some(REP_REPEATED) || meta.num_values != rg.num_rows {
+        return false;
+    }
+    let stats = &meta.statistics;
+    match pred {
+        ParquetPruning::IsNull { .. } => stats.null_count == Some(0),
+        ParquetPruning::IsNotNull { .. } => stats.null_count == Some(rg.num_rows),
+        ParquetPruning::IntRange { min, max, .. } => {
+            if is_unsigned(se)
+                || parquet_decimal_scale(se).is_some()
+                || is_parquet_date(se)
+                || parquet_timestamp_unit(se).is_some()
+            {
+                return false;
+            }
+            let bound = |data: &[u8]| match meta.phys_type {
+                PT_INT32 => Some(i64::from(i32::from_le_bytes(data.try_into().ok()?))),
+                PT_INT64 => Some(i64::from_le_bytes(data.try_into().ok()?)),
+                _ => None,
+            };
+            let low = stats.min.as_deref().and_then(bound);
+            let high = stats.max.as_deref().and_then(bound);
+            if low.zip(high).is_some_and(|(lo, hi)| lo > hi) {
+                return false;
+            }
+            stats.null_count == Some(rg.num_rows)
+                || low.is_some_and(|lo| lo > max)
+                || high.is_some_and(|hi| hi < min)
+        }
+    }
+}
+
+pub fn read_parquet_from_reader<F>(
+    reader: &mut (impl Read + Seek),
     schema: &TableTy,
     batch_size: usize,
     fast_constraints: &[FastColConstraint],
-    mut fallback_constraint: F,
-    max_rows: usize,
+    fallback_constraint: F,
+    pruning: &[ParquetPruning<'_>],
 ) -> Result<VmTable, String>
 where
     F: FnMut(usize, &Val) -> bool,
 {
-    if bytes.len() < 12 {
-        return Err("Parquet file too short (minimum 12 bytes)".to_string());
-    }
-    if &bytes[..4] != PARQUET_MAGIC || &bytes[bytes.len() - 4..] != PARQUET_MAGIC {
-        return Err("invalid Parquet header/footer magic (expected `PAR1`)".to_string());
-    }
-    let footer_len_slice: [u8; 4] = bytes[bytes.len() - 8..bytes.len() - 4]
-        .try_into()
-        .map_err(|_| "failed to read Parquet footer length".to_string())?;
-    let footer_len = u32::from_le_bytes(footer_len_slice) as usize;
-    if footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12 > bytes.len() {
-        return Err(format!("invalid Parquet footer length ({footer_len})"));
-    }
-    let footer_start = bytes.len() - 8 - footer_len;
-    let footer_bytes = &bytes[footer_start..bytes.len() - 8];
+    read_parquet_source_to_vm(
+        &mut ParquetInput {
+            reader,
+            tail_only: false,
+        },
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        pruning,
+    )
+}
 
-    let mut fm_reader = ThriftReader::new(footer_bytes);
-    let fm = read_file_metadata(&mut fm_reader)?;
+pub fn read_parquet_from_s3<F>(
+    reader: &mut crate::net::s3::RangeReader<'_>,
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+    pruning: &[ParquetPruning<'_>],
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_source_to_vm(
+        &mut ParquetInput {
+            reader,
+            tail_only: true,
+        },
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        pruning,
+    )
+}
+
+pub(crate) fn read_parquet_source_to_vm<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
+    fallback_constraint: F,
+    pruning: &[ParquetPruning<'_>],
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_parquet_row_groups(
+        reader,
+        schema,
+        batch_size,
+        fast_constraints,
+        fallback_constraint,
+        (usize::MAX, pruning),
+    )
+}
+
+fn read_parquet_row_groups<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    schema: &TableTy,
+    batch_size: usize,
+    fast_constraints: &[FastColConstraint],
+    mut fallback_constraint: F,
+    (max_rows, pruning): (usize, &[ParquetPruning<'_>]),
+) -> Result<VmTable, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    let (fm, footer_start) = read_footer(reader)?;
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
     }
@@ -4169,7 +4708,7 @@ where
         .map_err(|_| "Parquet file has negative num_rows".to_string())?;
     let chunk_size = batch_size.clamp(1, usize::from(u16::MAX));
     let mut all_batches: Vec<Batch> =
-        Vec::with_capacity(total_rows.min(max_rows).div_ceil(chunk_size));
+        Vec::with_capacity(total_rows.min(max_rows).min(65_536).div_ceil(chunk_size));
     let mut global_row_offset = 0usize;
 
     for rg in &fm.row_groups {
@@ -4178,6 +4717,12 @@ where
         }
         let rg_rows = usize::try_from(rg.num_rows)
             .map_err(|_| "Parquet row group has negative num_rows".to_string())?;
+        if pruning
+            .iter()
+            .any(|pred| row_group_excluded(&fm, rg, *pred))
+        {
+            continue;
+        }
         if rg_rows == 0 {
             continue;
         }
@@ -4187,7 +4732,6 @@ where
             ));
         }
 
-        // Resolve column metadata references upfront so parallel column decoding has clean borrows.
         let mut col_tasks: Vec<(&ColSpec, &SchemaElement, &ColumnMetaData)> =
             Vec::with_capacity(schema.cols.len());
         for (ci, col) in schema.cols.iter().enumerate() {
@@ -4213,39 +4757,18 @@ where
             col_tasks.push((col, se, meta));
         }
 
-        let rg_cols: Vec<Column> = if rg_rows >= 8_192 && col_tasks.len() >= 2 {
-            std::thread::scope(|scope| -> Result<Vec<Column>, String> {
-                let mut handles = Vec::with_capacity(col_tasks.len());
-                for &(col, se, meta) in &col_tasks {
-                    handles.push(scope.spawn(move || {
-                        decode_column_chunk_typed(bytes, footer_start, meta, col, se, rg_rows)
-                    }));
-                }
-                let mut decoded = Vec::with_capacity(col_tasks.len());
-                for h in handles {
-                    let res = h
-                        .join()
-                        .map_err(|_| "Parquet column decode worker panicked".to_string())?;
-                    decoded.push(res?);
-                }
-                Ok(decoded)
-            })?
-        } else {
-            let mut decoded = Vec::with_capacity(col_tasks.len());
-            for &(col, se, meta) in &col_tasks {
-                decoded.push(decode_column_chunk_typed(
-                    bytes,
-                    footer_start,
-                    meta,
-                    col,
-                    se,
-                    rg_rows,
-                )?);
-            }
-            decoded
-        };
+        let mut rg_cols = Vec::with_capacity(col_tasks.len());
+        for (col, se, meta) in col_tasks {
+            rg_cols.push(decode_column_chunk_typed(
+                reader,
+                footer_start,
+                meta,
+                col,
+                se,
+                rg_rows,
+            )?);
+        }
 
-        // Vectorized schema `where` validation preserving exact earliest 1-based `(row, col)` error!
         let mut earliest_fail: Option<(usize, usize)> = None;
         for (ci, col_data) in rg_cols.iter().enumerate() {
             let fc = fast_constraints
@@ -4269,7 +4792,6 @@ where
             ));
         }
 
-        // Slice row group columns into `chunk_size` (2,048-row) VM batches.
         if rg_rows <= chunk_size {
             all_batches.push(Batch {
                 cols: rg_cols,
@@ -4669,73 +5191,232 @@ fn encode_single_val_plain(
     Ok(())
 }
 
-struct EncodedParquetColPage {
-    phys_type: i32,
-    col_name: String,
-    encodings: Vec<i32>,
-    hdr_bytes: Vec<u8>,
-    compressed_page: Vec<u8>,
-    uncompressed_page_len: usize,
+type PlainColumn = (Vec<u8>, Option<Vec<u32>>);
+
+fn column_statistics(col: &ColSpec, plain: &[u8], rows: usize, defs: Option<&[u32]>) -> Statistics {
+    let count = defs.map_or(rows, |d| d.iter().filter(|&&v| v == 1).count());
+    let mut stats = Statistics {
+        null_count: Some((rows - count) as i64),
+        ..Statistics::default()
+    };
+    if peel_option(&col.ty).0 == &ScalarTy::Int && count != 0 {
+        let mut min = i64::MAX;
+        let mut max = i64::MIN;
+        for bytes in plain.as_chunks::<8>().0 {
+            let value = i64::from_le_bytes(*bytes);
+            min = min.min(value);
+            max = max.max(value);
+        }
+        stats.min = Some(min.to_le_bytes().to_vec());
+        stats.max = Some(max.to_le_bytes().to_vec());
+    }
+    stats
 }
 
-fn encode_vm_col_page(
-    col: &ColSpec,
-    phys_type: i32,
-    slices: &[BatchRowSlice<'_>],
-    ci: usize,
-    rg_num_rows: usize,
-    rg_num_rows_i32: i32,
-    compression: ParquetCompression,
-) -> Result<EncodedParquetColPage, String> {
-    let (plain_bytes, def_levels_opt) = encode_plain_column_vm(col, slices, ci, rg_num_rows)?;
-    let mut encodings = Vec::with_capacity(2);
-    let uncompressed_page = if let Some(def_levels) = def_levels_opt {
-        let rle = encode_rle_hybrid(&def_levels, 1);
-        let rle_len = u32::try_from(rle.len())
-            .map_err(|_| "Parquet definition levels exceed u32".to_string())?;
-        let mut page = Vec::with_capacity(4 + rle.len() + plain_bytes.len());
-        page.extend_from_slice(&rle_len.to_le_bytes());
-        page.extend_from_slice(&rle);
-        page.extend_from_slice(&plain_bytes);
-        encodings.push(ENC_RLE);
-        encodings.push(ENC_PLAIN);
-        page
-    } else {
-        encodings.push(ENC_PLAIN);
-        plain_bytes
+fn byte_array_dictionary(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, i32)> {
+    let mut positions = HashMap::new();
+    let mut dictionary = Vec::new();
+    let mut indices = Vec::new();
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let len = u32::from_le_bytes(remaining.first_chunk::<4>().copied()?) as usize;
+        let (raw, rest) = remaining.split_at_checked(len + 4)?;
+        remaining = rest;
+        let next = positions.len();
+        let index = match positions.entry(raw) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if next >= 4096 || dictionary.len().checked_add(raw.len())? > 1024 * 1024 {
+                    return None;
+                }
+                dictionary.extend_from_slice(raw);
+                *e.insert(next as u32)
+            }
+        };
+        indices.push(index);
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    let width = (usize::BITS - (positions.len() - 1).leading_zeros()).max(1) as u8;
+    let mut encoded = vec![width];
+    encoded.extend_from_slice(&encode_rle_hybrid(&indices, width));
+    (dictionary.len() + encoded.len() + 32 < data.len()).then_some((
+        dictionary,
+        encoded,
+        positions.len() as i32,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteLayout {
+    Legacy,
+    WithStatistics,
+}
+
+fn write_parquet_groups(
+    writer: &mut impl Write,
+    cols: &[ColSpec],
+    total_rows: usize,
+    opts: ParquetWriteOptions,
+    layout: WriteLayout,
+    mut encode: impl FnMut(usize, usize, usize) -> Result<PlainColumn, String>,
+) -> Result<(), String> {
+    if opts.row_group_rows == 0 {
+        return Err("Parquet row_group_rows must be positive".to_string());
+    }
+    let mut schema = vec![SchemaElement {
+        phys_type: None,
+        type_length: None,
+        repetition_type: None,
+        name: "dana_schema".to_string(),
+        num_children: Some(i32::try_from(cols.len()).map_err(|_| "Parquet column count overflow")?),
+        converted_type: None,
+        scale: None,
+        precision: None,
+        logical_type: None,
+    }];
+    for col in cols {
+        schema.push(schema_element_for_col(col)?);
+    }
+    let statistics_enabled = layout == WriteLayout::WithStatistics;
+    let version = if statistics_enabled { "0.7.3" } else { "0.6" };
+    let mut file = FileMetaData {
+        version: 1,
+        schema,
+        num_rows: i64::try_from(total_rows).map_err(|_| "Parquet row count overflow")?,
+        row_groups: Vec::new(),
+        key_value_metadata: Vec::new(),
+        created_by: Some(format!("dana native parquet writer {version}")),
+        type_order_columns: if statistics_enabled { cols.len() } else { 0 },
     };
+    writer.write_all(PARQUET_MAGIC).map_err(|e| e.to_string())?;
+    let mut offset = 4i64;
+    for start in (0..total_rows).step_by(opts.row_group_rows) {
+        let rows = opts.row_group_rows.min(total_rows - start);
+        let rows_i32 = i32::try_from(rows).map_err(|_| "Parquet row group size exceeds i32")?;
+        let mut group = RowGroup {
+            columns: Vec::new(),
+            total_byte_size: 0,
+            num_rows: i64::from(rows_i32),
+        };
+        for (ci, col) in cols.iter().enumerate() {
+            let phys_type = file.schema[ci + 1]
+                .phys_type
+                .ok_or("missing Parquet physical type")?;
+            let (plain, defs) = encode(start, rows, ci)?;
+            let statistics = if statistics_enabled {
+                column_statistics(col, &plain, rows, defs.as_deref())
+            } else {
+                Statistics::default()
+            };
+            let mut meta = ColumnMetaData {
+                phys_type,
+                encodings: Vec::new(),
+                path_in_schema: vec![col.name.clone()],
+                codec: opts.compression.to_thrift_codec(),
+                num_values: i64::from(rows_i32),
+                statistics,
+                total_uncompressed_size: 0,
+                total_compressed_size: 0,
+                data_page_offset: offset,
+                dictionary_page_offset: None,
+            };
+            let mut data = Vec::new();
+            if let Some(defs) = defs {
+                let encoded = encode_rle_hybrid(&defs, 1);
+                let size = u32::try_from(encoded.len())
+                    .map_err(|_| "Parquet definition levels exceed u32")?;
+                data.extend_from_slice(&size.to_le_bytes());
+                data.extend_from_slice(&encoded);
+                meta.encodings.push(ENC_RLE);
+            }
+            meta.encodings.push(ENC_PLAIN);
+            let mut encoding = ENC_PLAIN;
+            if statistics_enabled
+                && phys_type == PT_BYTE_ARRAY
+                && let Some((dictionary, indices, count)) = byte_array_dictionary(&plain)
+            {
+                meta.dictionary_page_offset = Some(offset);
+                let header = PageHeader {
+                    page_type: PAGE_DICTIONARY,
+                    dictionary_page_header: Some(DictionaryPageHeader {
+                        num_values: count,
+                        encoding: ENC_PLAIN,
+                    }),
+                    ..PageHeader::default()
+                };
+                let (raw, compressed) =
+                    write_encoded_page(writer, header, &dictionary, opts.compression)?;
+                meta.total_uncompressed_size = raw;
+                meta.total_compressed_size = compressed;
+                offset += compressed;
+                encoding = ENC_RLE_DICTIONARY;
+                meta.encodings.push(encoding);
+                data.extend_from_slice(&indices);
+            } else {
+                data.extend_from_slice(&plain);
+            }
+            meta.data_page_offset = offset;
+            let header = PageHeader {
+                page_type: PAGE_DATA_V1,
+                data_page_header: Some(DataPageHeader {
+                    num_values: rows_i32,
+                    encoding,
+                    definition_level_encoding: ENC_RLE,
+                    repetition_level_encoding: ENC_RLE,
+                }),
+                ..PageHeader::default()
+            };
+            let (raw, compressed) = write_encoded_page(writer, header, &data, opts.compression)?;
+            offset += compressed;
+            meta.total_uncompressed_size += raw;
+            meta.total_compressed_size += compressed;
+            group.total_byte_size += meta.total_uncompressed_size;
+            group.columns.push(ColumnChunk {
+                file_offset: meta.data_page_offset,
+                meta_data: Some(meta),
+            });
+        }
+        file.row_groups.push(group);
+    }
+    let mut footer = ThriftWriter::new();
+    write_file_metadata(&mut footer, &file);
+    let bytes = footer.into_bytes();
+    if bytes.len() > MAX_PARQUET_FOOTER_BYTES {
+        return Err("Parquet footer exceeds size limit".to_string());
+    }
+    writer
+        .write_all(&bytes)
+        .and_then(|()| writer.write_all(&(bytes.len() as u32).to_le_bytes()))
+        .and_then(|()| writer.write_all(PARQUET_MAGIC))
+        .map_err(|e| e.to_string())
+}
 
-    let compressed_page = compress_page_bytes(&uncompressed_page, compression)?;
-    let uncomp_sz = i32::try_from(uncompressed_page.len())
-        .map_err(|_| "Parquet uncompressed page exceeds i32".to_string())?;
-    let comp_sz = i32::try_from(compressed_page.len())
-        .map_err(|_| "Parquet compressed page exceeds i32".to_string())?;
-
-    let page_hdr = PageHeader {
-        page_type: PAGE_DATA_V1,
-        uncompressed_page_size: uncomp_sz,
-        compressed_page_size: comp_sz,
-        data_page_header: Some(DataPageHeader {
-            num_values: rg_num_rows_i32,
-            encoding: ENC_PLAIN,
-            definition_level_encoding: ENC_RLE,
-            repetition_level_encoding: ENC_RLE,
-        }),
-        dictionary_page_header: None,
-        data_page_header_v2: None,
-    };
-    let mut hdr_w = ThriftWriter::new();
-    write_page_header(&mut hdr_w, &page_hdr);
-    let hdr_bytes = hdr_w.into_bytes();
-
-    Ok(EncodedParquetColPage {
-        phys_type,
-        col_name: col.name.clone(),
-        encodings,
-        hdr_bytes,
-        compressed_page,
-        uncompressed_page_len: uncompressed_page.len(),
-    })
+fn write_encoded_page(
+    writer: &mut impl Write,
+    mut header: PageHeader,
+    body: &[u8],
+    codec: ParquetCompression,
+) -> Result<(i64, i64), String> {
+    if body.len() > MAX_PARQUET_PAGE_BYTES {
+        return Err("Parquet page exceeds size limit".to_string());
+    }
+    let compressed = compress_page_bytes(body, codec)?;
+    header.uncompressed_page_size = body.len() as i32;
+    header.compressed_page_size =
+        i32::try_from(compressed.len()).map_err(|_| "Parquet compressed page exceeds i32")?;
+    let mut thrift = ThriftWriter::new();
+    write_page_header(&mut thrift, &header);
+    let bytes = thrift.into_bytes();
+    writer
+        .write_all(&bytes)
+        .and_then(|()| writer.write_all(&compressed))
+        .map_err(|e| e.to_string())?;
+    Ok((
+        (bytes.len() + body.len()) as i64,
+        (bytes.len() + compressed.len()) as i64,
+    ))
 }
 
 /// Encode a columnar [`VmTable`] directly into Apache Parquet binary bytes using default options
@@ -4765,193 +5446,65 @@ pub fn write_parquet_vm_table_bytes_with_options(
     tbl: &VmTable,
     opts: ParquetWriteOptions,
 ) -> Result<Vec<u8>, String> {
-    if opts.row_group_rows == 0 {
-        return Err("Parquet row_group_rows must be positive".to_string());
-    }
-
-    let resolved_cols: Vec<ColSpec> = tbl
-        .cols
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| {
-            if c.ty == ScalarTy::Unit {
-                let mut cloned = c.clone();
-                cloned.ty = infer_vm_col_scalar_ty(tbl, ci);
-                cloned
-            } else {
-                c.clone()
-            }
-        })
-        .collect();
-
-    let mut schema_elems = Vec::with_capacity(1 + resolved_cols.len());
-    schema_elems.push(SchemaElement {
-        phys_type: None,
-        type_length: None,
-        repetition_type: None,
-        name: "dana_schema".to_string(),
-        num_children: Some(
-            i32::try_from(resolved_cols.len())
-                .map_err(|_| "Parquet column count overflow".to_string())?,
-        ),
-        converted_type: None,
-        scale: None,
-        precision: None,
-        logical_type: None,
-    });
-    let mut phys_types = Vec::with_capacity(resolved_cols.len());
-    for col in &resolved_cols {
-        let se = schema_element_for_col(col)?;
-        let pt = se
-            .phys_type
-            .ok_or_else(|| "missing physical type for Parquet leaf".to_string())?;
-        phys_types.push(pt);
-        schema_elems.push(se);
-    }
-
-    let total_rows = tbl.total_rows();
     let mut out = Vec::new();
-    out.extend_from_slice(PARQUET_MAGIC);
-
-    // Partition active batch rows into row groups of `opts.row_group_rows` without copying rows.
-    let mut rg_plans: Vec<(usize, Vec<BatchRowSlice<'_>>)> = Vec::new();
-    let mut cur_slices: Vec<BatchRowSlice<'_>> = Vec::new();
-    let mut cur_rows = 0usize;
-    for b in &tbl.batches {
-        let active = b.active_len();
-        if active == 0 {
-            continue;
-        }
-        let mut pos = 0usize;
-        while pos < active {
-            let room = opts.row_group_rows - cur_rows;
-            let take = (active - pos).min(room);
-            cur_slices.push(BatchRowSlice {
-                batch: b,
-                active_start: pos,
-                count: take,
-            });
-            cur_rows += take;
-            pos += take;
-            if cur_rows >= opts.row_group_rows {
-                rg_plans.push((cur_rows, std::mem::take(&mut cur_slices)));
-                cur_rows = 0;
-            }
-        }
-    }
-    if cur_rows > 0 {
-        rg_plans.push((cur_rows, cur_slices));
-    }
-
-    let mut row_groups = Vec::with_capacity(rg_plans.len());
-    for (rg_num_rows, slices) in &rg_plans {
-        let rg_num_rows = *rg_num_rows;
-        let rg_num_rows_i32 = i32::try_from(rg_num_rows)
-            .map_err(|_| "Parquet row group size exceeds i32".to_string())?;
-
-        let encoded_cols: Vec<EncodedParquetColPage> =
-            if rg_num_rows >= 8_192 && resolved_cols.len() >= 2 {
-                std::thread::scope(|scope| -> Result<Vec<EncodedParquetColPage>, String> {
-                    let mut handles = Vec::with_capacity(resolved_cols.len());
-                    for (ci, col) in resolved_cols.iter().enumerate() {
-                        let pt = phys_types[ci];
-                        let sl_ref: &[BatchRowSlice<'_>] = slices;
-                        handles.push(scope.spawn(move || {
-                            encode_vm_col_page(
-                                col,
-                                pt,
-                                sl_ref,
-                                ci,
-                                rg_num_rows,
-                                rg_num_rows_i32,
-                                opts.compression,
-                            )
-                        }));
-                    }
-                    let mut pages = Vec::with_capacity(resolved_cols.len());
-                    for h in handles {
-                        let res = h
-                            .join()
-                            .map_err(|_| "Parquet column encode worker panicked".to_string())?;
-                        pages.push(res?);
-                    }
-                    Ok(pages)
-                })?
-            } else {
-                let mut pages = Vec::with_capacity(resolved_cols.len());
-                for (ci, col) in resolved_cols.iter().enumerate() {
-                    pages.push(encode_vm_col_page(
-                        col,
-                        phys_types[ci],
-                        slices,
-                        ci,
-                        rg_num_rows,
-                        rg_num_rows_i32,
-                        opts.compression,
-                    )?);
-                }
-                pages
-            };
-
-        let mut columns = Vec::with_capacity(encoded_cols.len());
-        let mut rg_uncompressed_total = 0i64;
-        for ep in encoded_cols {
-            let data_page_offset = i64::try_from(out.len())
-                .map_err(|_| "Parquet file offset exceeds i64".to_string())?;
-            out.extend_from_slice(&ep.hdr_bytes);
-            out.extend_from_slice(&ep.compressed_page);
-
-            let total_uncomp = i64::try_from(ep.hdr_bytes.len() + ep.uncompressed_page_len)
-                .map_err(|_| "Parquet total_uncompressed_size overflow".to_string())?;
-            let total_comp = i64::try_from(ep.hdr_bytes.len() + ep.compressed_page.len())
-                .map_err(|_| "Parquet total_compressed_size overflow".to_string())?;
-            rg_uncompressed_total = rg_uncompressed_total
-                .checked_add(total_uncomp)
-                .ok_or_else(|| "Parquet row group size overflow".to_string())?;
-
-            columns.push(ColumnChunk {
-                file_offset: data_page_offset,
-                meta_data: Some(ColumnMetaData {
-                    phys_type: ep.phys_type,
-                    encodings: ep.encodings,
-                    path_in_schema: vec![ep.col_name],
-                    codec: opts.compression.to_thrift_codec(),
-                    num_values: rg_num_rows as i64,
-                    total_uncompressed_size: total_uncomp,
-                    total_compressed_size: total_comp,
-                    data_page_offset,
-                    dictionary_page_offset: None,
-                    null_count: None,
-                }),
-            });
-        }
-
-        row_groups.push(RowGroup {
-            columns,
-            total_byte_size: rg_uncompressed_total,
-            num_rows: rg_num_rows as i64,
-        });
-    }
-
-    let file_meta = FileMetaData {
-        version: 1,
-        schema: schema_elems,
-        num_rows: total_rows as i64,
-        row_groups,
-        key_value_metadata: Vec::new(),
-        created_by: Some("dana native parquet writer 0.6".to_string()),
-    };
-    let mut fm_w = ThriftWriter::new();
-    write_file_metadata(&mut fm_w, &file_meta);
-    let fm_bytes = fm_w.into_bytes();
-    let fm_len = u32::try_from(fm_bytes.len())
-        .map_err(|_| "Parquet footer metadata exceeds u32".to_string())?;
-
-    out.extend_from_slice(&fm_bytes);
-    out.extend_from_slice(&fm_len.to_le_bytes());
-    out.extend_from_slice(PARQUET_MAGIC);
-
+    write_parquet_vm_table_with_layout(&mut out, tbl, opts, WriteLayout::Legacy)?;
     Ok(out)
+}
+
+pub fn write_parquet_vm_table_to_writer(
+    writer: &mut impl Write,
+    tbl: &VmTable,
+    opts: ParquetWriteOptions,
+) -> Result<(), String> {
+    write_parquet_vm_table_with_layout(writer, tbl, opts, WriteLayout::WithStatistics)
+}
+
+fn write_parquet_vm_table_with_layout(
+    writer: &mut impl Write,
+    tbl: &VmTable,
+    opts: ParquetWriteOptions,
+    layout: WriteLayout,
+) -> Result<(), String> {
+    let mut resolved = tbl.cols.clone();
+    for (ci, col) in resolved.iter_mut().enumerate() {
+        if col.ty == ScalarTy::Unit {
+            col.ty = infer_vm_col_scalar_ty(tbl, ci);
+        }
+    }
+    let mut batch_cursor = (0, 0);
+    let mut slices = Vec::new();
+    write_parquet_groups(
+        writer,
+        &resolved,
+        tbl.total_rows(),
+        opts,
+        layout,
+        |_, rows, ci| {
+            if ci == 0 {
+                slices.clear();
+                let mut remaining = rows;
+                while remaining != 0 {
+                    let (idx, start) = batch_cursor;
+                    let batch = &tbl.batches[idx];
+                    let take = remaining.min(batch.active_len() - start);
+                    if take != 0 {
+                        slices.push(BatchRowSlice {
+                            batch,
+                            active_start: start,
+                            count: take,
+                        });
+                        remaining -= take;
+                    }
+                    batch_cursor = if start + take == batch.active_len() {
+                        (idx + 1, 0)
+                    } else {
+                        (idx, start + take)
+                    };
+                }
+            }
+            encode_plain_column_vm(&resolved[ci], &slices, ci, rows)
+        },
+    )
 }
 
 /// Read all `key_value_metadata` entries from a Parquet file's footer.

@@ -796,6 +796,8 @@ end
   | .option inner => ScalarTy.isSortable_toTy inner
 
 def progDatasSortableForNI (prog : Program) (_L : TagSet) : Bool :=
+  prog.isDataTagClosed &&
+  distinctIdents (prog.datas.map DataDecl.name) &&
   prog.datas.all (fun d =>
     d.ctors.all (fun c =>
       c.fields.all (fun f => isSortableTy f.ty)))
@@ -840,9 +842,9 @@ theorem valWf_sortable {prog : Program} {L : TagSet}
     case ctor dName cName _ _ cDecl hfindD hfindC hvs =>
       have hdAll : ∀ d ∈ prog.datas, ∀ c ∈ d.ctors, ∀ f ∈ c.fields, isSortableTy f.ty = true := by
         unfold progDatasSortableForNI at hd
-        simp only [List.all_eq_true] at hd
+        simp only [Bool.and_eq_true, List.all_eq_true] at hd
         intro d hdMem c hcMem f hfMem
-        exact hd d hdMem c hcMem f hfMem
+        exact hd.2 d hdMem c hcMem f hfMem
       have hfieldsS : isSortableLTyList cDecl.fields = true :=
         isSortableLTyList_of_forall (fun f hf =>
           hdAll _ (List.mem_of_find?_eq_some hfindD) _ (List.mem_of_find?_eq_some hfindC) f hf)
@@ -883,7 +885,10 @@ def tySinksAllowed (L : TagSet) : Ty → Bool
   | .console allows
   | .writeFiles _ allows
   | .writeTable _ _ _ _ allows
-  | .httpsAllow _ allows => allows.subset L
+  | .httpsAllow _ allows
+  | .localHttpAllow _ allows
+  | .s3Allow _ allows
+  | .localSocketAllow _ allows => allows.subset L
   | _ => true
 
 def ltySinksAllowed (L : TagSet) : LTy → Bool
@@ -918,9 +923,24 @@ def primOpSafeForNI (L : TagSet) : PrimOp → Bool
   | .mapLit k v => ltySinksAllowed L k && ltySinksAllowed L v
   | _ => true
 
+def extHostOpSafeForNI (_L : TagSet) : ExtHostOp → Bool
+  | .fakeArgsOf | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
+  | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount
+  | .fakeConsoleLines | .fakeConsoleErrors | .fakeConsoleTables
+  | .fakeHttps _ _ | .fakeHttpsRequests | .fakeHttpsBodies
+  | .fakeS3 _ _ => false
+  | .fakeLocalHttp _ _ | .fakeLocalSocket _ _
+  | .fakeLocalHttpRequests | .fakeLocalHttpBodies
+  | .fakeLocalSocketRequests | .fakeLocalSocketBodies
+  | .rebindFakeSecret _ | .rebindFakeHttps _ _
+  | .rebindFakeLocalHttp _ _ | .rebindFakeLocalSocket _ _ => false
+  | _ => true
+
 def hostOpSafeForNI (L : TagSet) : HostOp → Bool
   | .declassifyApprove clearTags => clearTags.subset L
   | .fakeConsole _ | .fakeFiles _ | .fakeDB _ | .fakeHttps _ _ | .fakeSecret _ => false
+  | .ext op => extHostOpSafeForNI L op
   | _ => true
 
 mutual
@@ -987,18 +1007,20 @@ def caseArmsSafeForNI (L : TagSet) : List CaseArm → Bool
 def planSafeForNI (L : TagSet) : Plan → Bool
   | .sourceExpr e => exprSafeForNI L e
   | .sourceDB cap _ _ => exprSafeForNI L cap
-  | .select p _ | .drop p _ | .rename p _ | .distinct p _
+  | .select p _ | .drop p _ | .rename p _ | .distinct p _ | .dedupeBy p _ _ _
   | .sort p _ | .limit p _ | .groupBy p _ | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
-  | .redact p _ _ => planSafeForNI L p
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _
+  | .crosstab p _ _ _ _ | .redact p _ _
+  | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ => planSafeForNI L p
   | .derive p items => planSafeForNI L p && items.all (deriveItemSafeForNI L)
   | .filter p pred => planSafeForNI L p && rowExprSafeForNI L pred
   | .join _ l r _ _ | .union l r => planSafeForNI L l && planSafeForNI L r
   | .summarize p aggs _ => planSafeForNI L p && aggs.all (aggItemSafeForNI L)
-  | .suppressSmallGroups p _ _ _ => planSafeForNI L p
-  | .suppressSmallCells _ _ _ _ => false
-  | .pseudonymize p _ sec =>
-    L.mem "pii" && L.mem "secret" && planSafeForNI L p && exprSafeForNI L sec
+  | .summaryPost p derives _ =>
+    planSafeForNI L p && derives.all (fun (_, re, _) => rowExprSafeForNI L re)
+  | .shuffle p seed => planSafeForNI L p && exprSafeForNI L seed
+  | .pseudonymize p _ sec _ clears =>
+    (TagSet.ofList clears).subset L && L.mem "secret" && planSafeForNI L p && exprSafeForNI L sec
 end
 
 mutual
@@ -1036,11 +1058,14 @@ def planNoSpecCalls (prog : Program) : Plan → Bool
   | .sourceExpr e => exprNoSpecCalls prog e
   | .sourceDB cap _ _ => exprNoSpecCalls prog cap
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
-  | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _ | .summarize p _ _
-  | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
-  | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _ | .redact p _ _ => planNoSpecCalls prog p
+  | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
+  | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
+  | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
+  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .redact p _ _ => planNoSpecCalls prog p
   | .join _ l r _ _ | .union l r => planNoSpecCalls prog l && planNoSpecCalls prog r
-  | .pseudonymize p _ sec => planNoSpecCalls prog p && exprNoSpecCalls prog sec
+  | .shuffle p seed => planNoSpecCalls prog p && exprNoSpecCalls prog seed
+  | .pseudonymize p _ sec _ _ => planNoSpecCalls prog p && exprNoSpecCalls prog sec
 end
 
 /-- `SuppressSmallGroups` clears no sensitivity tag outside observer clearance `L`. -/
@@ -1048,6 +1073,16 @@ def suppressClearsOnlyL (L : TagSet) (tt : TableTy) : Bool :=
   tt.rowTags.subset L &&
   tt.cols.all (fun c =>
     if (decide (c.aggKind = .groupKey) && c.bucketed) || decide (c.aggKind = .blending) then
+      c.tags.subset L
+    else true)
+
+/-- `SuppressSmallCells` clears no sensitivity tag (on rows, order, or columns) outside `L`. -/
+def suppressCellsClearsOnlyL (L : TagSet) (byCols : List Ident) (distinctBy : Option Ident)
+    (tt : TableTy) : Bool :=
+  tt.rowTags.subset L &&
+  tt.orderTags.subset L &&
+  tt.cols.all (fun c =>
+    if byCols.contains c.name || c.bucketed || decide (distinctBy = some c.name) then
       c.tags.subset L
     else true)
 
@@ -1068,8 +1103,8 @@ def exprSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
   | .caseE scrut arms =>
     match checkExpr prog env [] pc false scrut with
     | .ok sLTy =>
-      let armPc := pc.union sLTy.effectiveTags
-      match expectedCaseSpecs prog sLTy.ty sLTy.effectiveTags with
+      let armPc := pc.union sLTy.tags
+      match expectedCaseSpecs prog sLTy.ty sLTy.tags with
       | .ok specs =>
         exprSuppressSafe prog L env pc scrut &&
         caseArmsSuppressSafe prog L env armPc specs arms
@@ -1115,8 +1150,9 @@ def planSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
   | .sourceExpr e => exprSuppressSafe prog L env pc e
   | .sourceDB cap _ _ => exprSuppressSafe prog L env pc cap
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
-  | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _ | .summarize p _ _
-  | .window p _ | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
+  | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
+  | .summarize p _ _ | .summaryPost p _ _ | .window p _ | .fillGaps p _ _ _ _
+  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planSuppressSafe prog L env pc p
   | .join _ l r _ _ | .union l r =>
     planSuppressSafe prog L env pc l && planSuppressSafe prog L env pc r
@@ -1125,8 +1161,18 @@ def planSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
     match checkPlan prog env pc false inp with
     | .ok (.table tt) => suppressClearsOnlyL L tt
     | _ => false
-  | .suppressSmallCells _ _ _ _ => false
-  | .pseudonymize p _ sec =>
+  | .shuffle inp seed =>
+    planSuppressSafe prog L env pc inp &&
+    exprSuppressSafe prog L env pc seed &&
+    match checkPlan prog env pc false inp with
+    | .ok (.table tt) => tt.orderTags.subset L
+    | _ => false
+  | .suppressSmallCells inp byCols _ distinctBy =>
+    planSuppressSafe prog L env pc inp &&
+    match checkPlan prog env pc false inp with
+    | .ok (.table tt) => suppressCellsClearsOnlyL L byCols distinctBy tt
+    | _ => false
+  | .pseudonymize p _ sec _ _ =>
     planSuppressSafe prog L env pc p && exprSuppressSafe prog L env pc sec
 end
 
@@ -1236,8 +1282,12 @@ theorem checkExpr_noSpecCalls {prog : Program} :
     cases hd : checkExpr prog _ [] _ false d <;> rw [hd] at hchk <;> try contradiction
     dsimp only [exprNoSpecCalls]
     exact checkExpr_noSpecCalls hd
-  | _, _, _, .fail _, _, hchk => by
-    unfold checkExpr at hchk; contradiction
+  | _, _, _, .fail msg, _, hchk => by
+    unfold checkExpr at hchk; split at hchk <;> try contradiction
+    simp only [bind, Except.bind] at hchk
+    cases hm : checkExpr prog _ [] _ false msg <;> rw [hm] at hchk <;> try contradiction
+    dsimp only [exprNoSpecCalls]
+    exact checkExpr_noSpecCalls hm
 
 theorem checkExprList_noSpecCalls {prog : Program} :
     ∀ {env : TyEnv} {pc : TagSet} {es : List Expr} {ltys : List LTy},
@@ -1281,12 +1331,12 @@ theorem checkPlan_noSpecCalls {prog : Program} :
     exact checkExpr_noSpecCalls hc
   | _, _, .select p _, _, hchk | _, _, .drop p _, _, hchk | _, _, .rename p _, _, hchk
   | _, _, .derive p _, _, hchk | _, _, .filter p _, _, hchk | _, _, .distinct p _, _, hchk
-  | _, _, .sort p _, _, hchk | _, _, .limit p _, _, hchk | _, _, .groupBy p _, _, hchk
-  | _, _, .summarize p _ _, _, hchk | _, _, .suppressSmallGroups p _ _ _, _, hchk
-  | _, _, .suppressSmallCells p _ _ _, _, hchk
+  | _, _, .dedupeBy p _ _ _, _, hchk | _, _, .sort p _, _, hchk | _, _, .limit p _, _, hchk
+  | _, _, .groupBy p _, _, hchk | _, _, .summarize p _ _, _, hchk | _, _, .summaryPost p _ _, _, hchk
+  | _, _, .suppressSmallGroups p _ _ _, _, hchk | _, _, .suppressSmallCells p _ _ _, _, hchk
   | _, _, .window p _, _, hchk | _, _, .fillGaps p _ _ _ _, _, hchk
-  | _, _, .pivotWider p _ _ _ _, _, hchk | _, _, .crosstab p _ _ _ _, _, hchk
-  | _, _, .redact p _ _, _, hchk => by
+  | _, _, .pivotWider p _ _ _ _, _, hchk | _, _, .pivotLonger p _ _ _ _ _, _, hchk
+  | _, _, .crosstab p _ _ _ _, _, hchk | _, _, .redact p _ _, _, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hp : checkPlan prog _ _ false p <;> rw [hp] at hchk <;> try contradiction
     dsimp only [planNoSpecCalls]
@@ -1297,7 +1347,13 @@ theorem checkPlan_noSpecCalls {prog : Program} :
     dsimp only at hchk
     cases hr : checkPlan prog _ _ false r <;> rw [hr] at hchk <;> try contradiction
     simp [planNoSpecCalls, checkPlan_noSpecCalls hl, checkPlan_noSpecCalls hr]
-  | _, _, .pseudonymize p _ sec, _, hchk => by
+  | _, _, .shuffle p seed, _, hchk => by
+    unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+    cases hp : checkPlan prog _ _ false p <;> rw [hp] at hchk <;> try contradiction
+    dsimp only at hchk
+    cases hs : checkExpr prog _ [] _ false seed <;> rw [hs] at hchk <;> try contradiction
+    simp [planNoSpecCalls, checkPlan_noSpecCalls hp, checkExpr_noSpecCalls hs]
+  | _, _, .pseudonymize p _ sec _ _, _, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hp : checkPlan prog _ _ false p <;> rw [hp] at hchk <;> try contradiction
     dsimp only at hchk
@@ -1407,12 +1463,236 @@ theorem checkLiteral_sinksAllowed {prog : Program} {L pc : TagSet} {lit : Litera
     tySinksAllowed L l.ty = ltySinksAllowed L l := by
   cases l; rfl
 
+mutual
+theorem tyTagSubtype_imp_tySinksAllowed (L : TagSet) :
+    ∀ {t1 t2 : Ty}, tyTagSubtype t1 t2 = true → tySinksAllowed L t2 = true
+  | t1, t2, h => by
+    cases t1 <;> cases t2 <;> simp only [tyTagSubtype] at h
+    case option.option =>
+      simp only [tySinksAllowed]
+      exact tyTagSubtype_imp_tySinksAllowed L h
+    case result.result =>
+      simp only [Bool.and_eq_true] at h
+      exact (Bool.and_eq_true _ _).mpr
+        ⟨tyTagSubtype_imp_tySinksAllowed L h.1, tyTagSubtype_imp_tySinksAllowed L h.2⟩
+    case tuple.tuple =>
+      simp only [tySinksAllowed]
+      exact ltyListTagSubtype_imp_sinksAllowed L h
+    case list.list =>
+      simp only [tySinksAllowed]
+      exact ltyTagSubtype_imp_sinksAllowed L h
+    case map.map =>
+      simp only [Bool.and_eq_true] at h
+      exact (Bool.and_eq_true _ _).mpr
+        ⟨ltyTagSubtype_imp_sinksAllowed L h.1, ltyTagSubtype_imp_sinksAllowed L h.2⟩
+    all_goals first | contradiction | rfl
+  termination_by _ t2 _ => sizeOf t2
+
+theorem ltyTagSubtype_imp_sinksAllowed (L : TagSet) :
+    ∀ {l1 l2 : LTy}, ltyTagSubtype l1 l2 = true → ltySinksAllowed L l2 = true
+  | .mk t1 _, .mk t2 _, h => by
+    simp only [ltyTagSubtype, Bool.and_eq_true] at h
+    exact tyTagSubtype_imp_tySinksAllowed L h.1
+  termination_by _ l2 _ => sizeOf l2
+
+theorem ltyListTagSubtype_imp_sinksAllowed (L : TagSet) :
+    ∀ {ls1 ls2 : List LTy}, ltyListTagSubtype ls1 ls2 = true → ltyListSinksAllowed L ls2 = true
+  | [], [], _ => rfl
+  | _ :: _, _ :: _, h => by
+    simp only [ltyListTagSubtype, Bool.and_eq_true] at h
+    simp [ltyListSinksAllowed, ltyTagSubtype_imp_sinksAllowed L h.1, ltyListTagSubtype_imp_sinksAllowed L h.2]
+  | [], _ :: _, h => by simp [ltyListTagSubtype] at h
+  | _ :: _, [], h => by simp [ltyListTagSubtype] at h
+  termination_by _ ls2 _ => sizeOf ls2
+end
+
+private theorem checkExtPrimOpArith1_sinksAllowed {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpArith1 pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOpArith1 at hchk
+  split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
+
+private theorem checkExtPrimOpArith2_sinksAllowed {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpArith2 pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOpArith2 at hchk
+  split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
+
+private theorem checkExtPrimOpText1_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpText1 prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOpText1 at hchk
+  split at hchk
+  · split at hchk
+    · injection hchk with h; subst h; rfl
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rfl
+  all_goals first | contradiction | (injection hchk with h; subst h; rfl)
+
+private theorem checkExtPrimOpTimeColl_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hargs : ltyListSinksAllowed L args = true)
+    (hchk : checkExtPrimOpTimeColl prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  cases op with
+  | listFirst | listFirstBang =>
+    cases args with
+    | cons a tl =>
+      cases tl with
+      | nil =>
+        cases a with | mk ty _ =>
+        cases ty <;> simp only [checkExtPrimOpTimeColl] at hchk <;> try contradiction
+        all_goals (
+          try (split at hchk <;> try contradiction)
+          injection hchk with h; subst h
+          simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, ltySinksAllowed_addTags,
+            tySinksAllowed_ty, Bool.and_true] at hargs ⊢
+          first | exact hargs | (cases ‹LTy›; exact hargs)
+        )
+      | cons _ _ => simp [checkExtPrimOpTimeColl] at hchk
+    | nil => simp [checkExtPrimOpTimeColl] at hchk
+  | _ =>
+    unfold checkExtPrimOpTimeColl at hchk
+    split at hchk <;>
+      repeat (
+        try dsimp only at hchk
+        first
+        | contradiction
+        | (injection hchk with h; subst h; rfl)
+        | (split at hchk <;> try contradiction)
+      )
+
+private theorem checkExtPrimOpStats_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hprog : progSafeForNI prog L = true)
+    (hchk : checkExtPrimOpStats prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  cases op with
+  | tableColSum col =>
+    cases args with
+    | cons h1 t1 =>
+      cases t1 with
+      | nil =>
+        cases h1 with | mk hty hts =>
+        cases hty <;> simp only [checkExtPrimOpStats] at hchk <;> try contradiction
+        cases hf : TableTy.findCol? _ col <;> rw [hf] at hchk <;> try contradiction
+        dsimp only at hchk
+        cases hn : numericCoreOfScalar? _ <;> rw [hn] at hchk <;> try contradiction
+        injection hchk with h; subst h; simp [ltySinksAllowed, ScalarTy.tySinksAllowed_toTy]
+      | cons _ _ => simp [checkExtPrimOpStats] at hchk
+    | nil => simp [checkExtPrimOpStats] at hchk
+  | recordField typeName _ idx =>
+    cases args with
+    | cons h1 t1 =>
+      cases t1 with
+      | nil =>
+        cases h1 with | mk hty hts =>
+        cases hty with
+        | linearModel =>
+          unfold checkExtPrimOpStats at hchk
+          repeat (dsimp only at hchk; split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl))
+        | statTest =>
+          unfold checkExtPrimOpStats at hchk
+          repeat (dsimp only at hchk; split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl))
+        | data dName =>
+          unfold checkExtPrimOpStats at hchk
+          dsimp only at hchk
+          split at hchk <;> try contradiction
+          cases hfd : prog.findData? dName with
+          | none => rw [hfd] at hchk; contradiction
+          | some dDecl =>
+            rw [hfd] at hchk; dsimp only at hchk
+            cases hcs : dDecl.ctors with
+            | nil => rw [hcs] at hchk; contradiction
+            | cons cDecl rest =>
+              rw [hcs] at hchk
+              cases rest with
+              | cons _ _ => dsimp only at hchk; contradiction
+              | nil =>
+                dsimp only at hchk
+                cases hg : cDecl.fields[idx]? with
+                | none => rw [hg] at hchk; contradiction
+                | some fLTy =>
+                  rw [hg] at hchk; injection hchk with h; subst h
+                  simp only [progSafeForNI, Bool.and_eq_true, List.all_eq_true] at hprog
+                  have hcOk := hprog.1.1.2 dDecl (List.mem_of_find?_eq_some hfd) cDecl (by rw [hcs]; exact .head _)
+                  rw [ltyListSinksAllowed_iff] at hcOk
+                  simpa using hcOk fLTy (List.mem_of_getElem? hg)
+        | _ => simp [checkExtPrimOpStats] at hchk
+      | cons _ _ => cases h1 with | mk hty _ => cases hty <;> simp [checkExtPrimOpStats] at hchk
+    | nil => simp [checkExtPrimOpStats] at hchk
+  | _ =>
+    unfold checkExtPrimOpStats at hchk
+    split at hchk <;>
+      repeat (
+        try dsimp only at hchk
+        first
+        | contradiction
+        | (injection hchk with h; subst h; rfl)
+        | (split at hchk <;> try contradiction)
+      )
+
+private theorem checkExtPrimOpReportMisc_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpReportMisc prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOpReportMisc at hchk
+  split at hchk
+  all_goals (
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h)
+      | (split at hchk <;> try contradiction)
+    )
+  )
+  all_goals rfl
+
+private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hprog : progSafeForNI prog L = true)
+    (hargs : ltyListSinksAllowed L args = true)
+    (hchk : checkExtPrimOp prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOp at hchk
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact checkExtPrimOpArith1_sinksAllowed hchk
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact checkExtPrimOpArith2_sinksAllowed hchk
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact checkExtPrimOpText1_sinksAllowed hchk
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact checkExtPrimOpTimeColl_sinksAllowed hargs hchk
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact checkExtPrimOpStats_sinksAllowed hprog hchk
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact checkExtPrimOpReportMisc_sinksAllowed hchk
+
 theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
     {args : List LTy} {lty : LTy}
+    (hprog : progSafeForNI prog L = true)
     (hsafe : primOpSafeForNI L op = true)
     (hargs : ltyListSinksAllowed L args = true)
     (hchk : checkPrimOp prog pc op args = .ok lty) :
     ltySinksAllowed L lty = true := by
+  have hargs0 := hargs
   unfold checkPrimOp at hchk
   split at hchk
   all_goals (
@@ -1426,7 +1706,7 @@ theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
   )
   all_goals (
     try simp only [primOpSafeForNI, ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed,
-      ltySinksAllowed_addTags, tySinksAllowed_ty, Bool.and_eq_true, and_self] at hsafe hargs ⊢
+      ltySinksAllowed_addTags, tySinksAllowed_ty, Bool.and_eq_true] at hsafe hargs ⊢
   )
   all_goals (
     first
@@ -1435,9 +1715,126 @@ theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
     | exact hsafe
     | exact hargs.1
     | exact hargs.1.2
+    | exact hargs.2.1
     | exact ⟨hargs.1, hsafe⟩
     | exact ⟨hsafe, hargs.1⟩
+    | exact ltyTagSubtype_imp_sinksAllowed L (by first | (cases ‹_›; simp_all) | (cases ‹_›; simp_all [ltySubtype]))
+    | exact (by rw [← tySinksAllowed_ty]; simp only [Bool.and_eq_true] at *; rcases ‹((_ ∧ _) ∧ _) ∧ _› with ⟨⟨⟨_, _⟩, hsub⟩, _⟩; exact tyTagSubtype_imp_tySinksAllowed L hsub)
+    | exact checkExtPrimOp_sinksAllowed hprog hargs0 ‹checkExtPrimOp _ _ _ _ = .ok _›
   )
+
+private theorem checkExtHostOpWritePrivate_sinksAllowed {prog : Program} {L pc : TagSet}
+    {tg : WritePrivateTarget} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpWritePrivate prog pc tg args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  cases tg <;> unfold checkExtHostOpWritePrivate at hchk <;> dsimp only at hchk <;>
+    repeat (
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rfl)
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOpFilesDb_sinksAllowed {prog : Program} {L pc : TagSet}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpFilesDb prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtHostOpFilesDb at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rfl)
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOpNetJson_sinksAllowed {prog : Program} {L pc : TagSet}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpNetJson prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtHostOpNetJson at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rfl)
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hsafe : extHostOpSafeForNI L op = true)
+    (hchk : checkExtHostOp prog pc inSpec op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtHostOp at hchk
+  cases op with
+  | writePrivate tg => exact checkExtHostOpWritePrivate_sinksAllowed hchk
+  | argsFirst =>
+    unfold checkExtHostOpFakeIO at hchk
+    dsimp only at hchk
+    split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
+  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    simp [extHostOpSafeForNI] at hsafe
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact checkExtHostOpFilesDb_sinksAllowed hchk
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact checkExtHostOpNetJson_sinksAllowed hchk
+  | fakeS3 _ _ => simp [extHostOpSafeForNI] at hsafe
+  | s3List | s3ReadParquet _ =>
+    unfold checkExtHostOpS3 at hchk
+    repeat' (split at hchk <;> (try dsimp only at hchk) <;> try contradiction)
+    all_goals injection hchk with h
+    all_goals subst lty
+    all_goals rfl
+
+mutual
+private theorem stripTagsFromTy_sinksAllowed (L clear : TagSet) :
+    ∀ (t : Ty), tySinksAllowed L t = true → tySinksAllowed L (stripTagsFromTy clear t) = true
+  | t, h => by
+    cases t with
+    | option inner => exact stripTagsFromTy_sinksAllowed L clear inner h
+    | result okT errT =>
+      simp only [stripTagsFromTy, tySinksAllowed, Bool.and_eq_true] at h ⊢
+      exact ⟨stripTagsFromTy_sinksAllowed L clear okT h.1, stripTagsFromTy_sinksAllowed L clear errT h.2⟩
+    | tuple elems => exact stripTagsFromLTyList_sinksAllowed L clear elems h
+    | list el => exact stripTagsFromLTy_sinksAllowed L clear el h
+    | map k v =>
+      simp only [stripTagsFromTy, tySinksAllowed, Bool.and_eq_true] at h ⊢
+      exact ⟨stripTagsFromLTy_sinksAllowed L clear k h.1, stripTagsFromLTy_sinksAllowed L clear v h.2⟩
+    | table _ => rfl
+    | _ => exact h
+  termination_by t _ => sizeOf t
+
+private theorem stripTagsFromLTy_sinksAllowed (L clear : TagSet) :
+    ∀ (l : LTy), ltySinksAllowed L l = true → ltySinksAllowed L (stripTagsFromLTy clear l) = true
+  | .mk ty _, h => stripTagsFromTy_sinksAllowed L clear ty h
+  termination_by l _ => sizeOf l
+
+private theorem stripTagsFromLTyList_sinksAllowed (L clear : TagSet) :
+    ∀ (ls : List LTy), ltyListSinksAllowed L ls = true → ltyListSinksAllowed L (stripTagsFromLTyList clear ls) = true
+  | [], h => h
+  | l :: ls, h => by
+    simp only [stripTagsFromLTyList, ltyListSinksAllowed, Bool.and_eq_true] at h ⊢
+    exact ⟨stripTagsFromLTy_sinksAllowed L clear l h.1, stripTagsFromLTyList_sinksAllowed L clear ls h.2⟩
+  termination_by ls _ => sizeOf ls
+end
 
 theorem checkHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {inSpec : Bool}
     {op : HostOp} {args : List LTy} {lty : LTy}
@@ -1445,24 +1842,46 @@ theorem checkHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {inSpec : Bool
     (hargs : ltyListSinksAllowed L args = true)
     (hchk : checkHostOp prog pc inSpec op args = .ok lty) :
     ltySinksAllowed L lty = true := by
-  unfold checkHostOp at hchk
-  split at hchk
-  all_goals (try (simp [hostOpSafeForNI] at hsafe))
-  all_goals (
-    repeat (
-      try dsimp only at hchk
-      first
-      | contradiction
-      | (injection hchk with h; subst h)
-      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
-      | (split at hchk <;> try contradiction)
+  cases op with
+  | ext eop =>
+    dsimp only [hostOpSafeForNI] at hsafe
+    unfold checkHostOp at hchk
+    exact checkExtHostOp_sinksAllowed hsafe hchk
+  | declassifyApprove clearTags =>
+    cases args with
+    | cons a1 tl1 => cases tl1 with
+      | cons a2 tl2 => cases tl2 with
+        | cons a3 tl3 => cases tl3 with
+          | cons _ _ => simp [checkHostOp] at hchk
+          | nil =>
+            cases a1 with | mk ty1 _ =>
+            cases a3 with | mk ty3 _ =>
+            cases ty1 <;> cases ty3 <;> simp only [checkHostOp] at hchk <;> try contradiction
+            simp only [bind, Except.bind] at hchk
+            repeat ((try dsimp only at hchk); split at hchk <;> try contradiction)
+            injection hchk with h; subst h
+            cases a2 with | mk ty2 _ =>
+            rw [ltyListSinksAllowed, ltyListSinksAllowed, ltySinksAllowed, ltySinksAllowed,
+              Bool.and_eq_true, Bool.and_eq_true] at hargs
+            exact stripTagsFromTy_sinksAllowed L clearTags ty2 hargs.2.1
+        | nil => simp [checkHostOp] at hchk
+      | nil => simp [checkHostOp] at hchk
+    | nil => simp [checkHostOp] at hchk
+  | _ =>
+    unfold checkHostOp at hchk
+    split at hchk
+    all_goals (try (simp [hostOpSafeForNI] at hsafe))
+    all_goals (
+      repeat (
+        try dsimp only at hchk
+        first
+        | contradiction
+        | (injection hchk with h; subst h)
+        | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+        | (split at hchk <;> try contradiction)
+      )
     )
-  )
-  all_goals (
-    try simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed,
-      tySinksAllowed_ty, Bool.and_eq_true, and_self] at hargs ⊢
-  )
-  all_goals (first | rfl | trivial | exact hargs.2.1)
+    all_goals first | rfl | trivial
 
 theorem extendTyEnv_sinksAllowed {L : TagSet} {env : TyEnv} {bindings : List (Ident × LTy)}
     (henv : tyEnvSinksAllowed L env = true)
@@ -1512,8 +1931,8 @@ theorem inferBranchLTy_sinksAllowed {prog : Program} {L : TagSet}
     simp only [exprSafeForNI, Bool.and_eq_true] at hs
     simp only [exprNoSpecCalls, Bool.and_eq_true] at hns
     simp only [inferBranchLTy] at hinf
-    cases ht : inferBranchLTy prog env jenv (curPc.union (exprQuickTags prog env cond)) skip tBr <;>
-      cases he : inferBranchLTy prog env jenv (curPc.union (exprQuickTags prog env cond)) skip eBr <;>
+    cases ht : inferBranchLTy prog env jenv (curPc.union (exprQuickOuterTags prog env cond)) skip tBr <;>
+      cases he : inferBranchLTy prog env jenv (curPc.union (exprQuickOuterTags prog env cond)) skip eBr <;>
       simp only [ht, he] at hinf
     · nomatch hinf
     · injection hinf with h; subst h; simp [inferBranchLTy_sinksAllowed hprog henv hjenv hs.2 hns.2 he]
@@ -1612,7 +2031,7 @@ theorem inferBranchLTy_sinksAllowed {prog : Program} {L : TagSet}
       have hltys := inferBranchList_sinksAllowed hprog henv hjenv hs.2 hns hl
       cases hc : checkPrimOp prog curPc op ltys with
       | error _ => rw [hc] at hinf; nomatch hinf
-      | ok res => rw [hc] at hinf; injection hinf with h; subst h; exact checkPrimOp_sinksAllowed hs.1 hltys hc
+      | ok res => rw [hc] at hinf; injection hinf with h; subst h; exact checkPrimOp_sinksAllowed hprog hs.1 hltys hc
   | _, _, curPc, skip, .rel p, lty, _, _, _, _, hinf => by
     clear hprog
     cases p <;> simp only [inferBranchLTy, inferQuickPlanLTy] at hinf
@@ -1812,12 +2231,12 @@ theorem checkExpr_sinksAllowed {prog : Program} {L : TagSet}
     | error _ => simp [hsc] at hchk
     | ok scrutLTy =>
       simp only [hsc] at hchk
-      cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags with
+      cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags with
       | error _ => simp [hsp] at hchk
       | ok specs =>
         simp only [hsp] at hchk
         split at hchk <;> try contradiction
-        cases ha : checkCaseArms prog env jenv (pc.union scrutLTy.effectiveTags) inSpec specs arms with
+        cases ha : checkCaseArms prog env jenv (pc.union scrutLTy.tags) inSpec specs arms with
         | error _ => simp [ha] at hchk
         | ok armLTys =>
           simp only [ha] at hchk; try dsimp only at hchk
@@ -2001,7 +2420,7 @@ theorem checkExpr_sinksAllowed {prog : Program} {L : TagSet}
     | error _ => simp [ha] at hchk
     | ok argLTys =>
       simp only [ha] at hchk
-      exact checkPrimOp_sinksAllowed hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) hchk
+      exact checkPrimOp_sinksAllowed hprog hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) hchk
   | env, _, pc, inSpec, .rel plan, _, _, _, _, _, hchk => by
     unfold checkExpr at hchk
     split at hchk <;> try contradiction
@@ -2195,13 +2614,688 @@ private theorem valListSafeForNI_append_one {L : TagSet} {elems : List Val} {ite
   · exact he x h1
   · simp at h2; subst h2; exact hi
 
-theorem evalPrimOp_safeForNI {L : TagSet} {op : PrimOp} {vs : List Val} {v : Val}
-    (hsafe : valListSafeForNI L vs = true)
+mutual
+private theorem retagValToTy_valSafe (L : TagSet) :
+    ∀ (t : Ty) (v : Val), valSafeForNI L v = true → valSafeForNI L (retagValToTy t v) = true
+  | t, v, h => by
+    cases t with
+    | option inner =>
+      cases v with
+      | optSome iv => exact retagValToTy_valSafe L inner iv h
+      | _ => exact h
+    | result okTy errTy =>
+      cases v with
+      | resOk okV => exact retagValToTy_valSafe L okTy okV h
+      | resErr errV => exact retagValToTy_valSafe L errTy errV h
+      | _ => exact h
+    | tuple tys =>
+      cases v with
+      | tuple vs => exact retagValToLTyList_valSafe L tys vs h
+      | _ => exact h
+    | list el =>
+      cases el with | mk elTy _ =>
+      cases v with
+      | list vs => exact retagValToSameTyList_valSafe L elTy vs h
+      | _ => exact h
+    | map kl vl =>
+      cases kl with | mk kTy _ =>
+      cases vl with | mk vTy _ =>
+      cases v with
+      | map kvs => exact retagValToPairs_valSafe L kTy vTy kvs h
+      | _ => exact h
+    | table tt =>
+      cases v with
+      | table tv => rfl
+      | _ => exact h
+    | _ => cases v <;> exact h
+  termination_by _ v _ => sizeOf v
+
+private theorem retagValToSameTyList_valSafe (L : TagSet) (elTy : Ty) :
+    ∀ (vs : List Val), valListSafeForNI L vs = true → valListSafeForNI L (retagValToSameTyList elTy vs) = true
+  | [], h => h
+  | v :: vs, h => by
+    simp only [retagValToSameTyList, valListSafeForNI, Bool.and_eq_true] at h ⊢
+    exact ⟨retagValToTy_valSafe L elTy v h.1, retagValToSameTyList_valSafe L elTy vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem retagValToLTyList_valSafe (L : TagSet) :
+    ∀ (ts : List LTy) (vs : List Val), valListSafeForNI L vs = true → valListSafeForNI L (retagValToLTyList ts vs) = true
+  | _, [], h => h
+  | [], _ :: _, h => h
+  | .mk t _ :: ts, v :: vs, h => by
+    simp only [retagValToLTyList, valListSafeForNI, Bool.and_eq_true] at h ⊢
+    exact ⟨retagValToTy_valSafe L t v h.1, retagValToLTyList_valSafe L ts vs h.2⟩
+  termination_by _ vs _ => sizeOf vs
+
+private theorem retagValToPairs_valSafe (L : TagSet) (kTy vTy : Ty) :
+    ∀ (kvs : List (Val × Val)), valPairsSafeForNI L kvs = true → valPairsSafeForNI L (retagValToPairs kTy vTy kvs) = true
+  | [], h => h
+  | (k, v) :: rest, h => by
+    simp only [retagValToPairs, valPairsSafeForNI, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨retagValToTy_valSafe L kTy k h.1.1, retagValToTy_valSafe L vTy v h.1.2⟩,
+      retagValToPairs_valSafe L kTy vTy rest h.2⟩
+  termination_by kvs _ => sizeOf kvs
+private theorem stripTagsFromVal_valSafe (L clear : TagSet) :
+    ∀ (v : Val), valSafeForNI L v = true → valSafeForNI L (stripTagsFromVal clear v) = true
+  | v, h => by
+    cases v with
+    | optSome u => exact stripTagsFromVal_valSafe L clear u h
+    | resOk u => exact stripTagsFromVal_valSafe L clear u h
+    | resErr u => exact stripTagsFromVal_valSafe L clear u h
+    | tuple vs => exact stripTagsFromValList_valSafe L clear vs h
+    | list vs => exact stripTagsFromValList_valSafe L clear vs h
+    | ctor _ _ vs => exact h
+    | map kvs => exact stripTagsFromValPairs_valSafe L clear kvs h
+    | table _ => rfl
+    | _ => exact h
+  termination_by v _ => sizeOf v
+
+private theorem stripTagsFromValList_valSafe (L clear : TagSet) :
+    ∀ (vs : List Val), valListSafeForNI L vs = true → valListSafeForNI L (stripTagsFromValList clear vs) = true
+  | [], h => h
+  | v :: vs, h => by
+    simp only [stripTagsFromValList, valListSafeForNI, Bool.and_eq_true] at h ⊢
+    exact ⟨stripTagsFromVal_valSafe L clear v h.1, stripTagsFromValList_valSafe L clear vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem stripTagsFromValPairs_valSafe (L clear : TagSet) :
+    ∀ (kvs : List (Val × Val)), valPairsSafeForNI L kvs = true → valPairsSafeForNI L (stripTagsFromValPairs clear kvs) = true
+  | [], h => h
+  | (k, v) :: rest, h => by
+    simp only [stripTagsFromValPairs, valPairsSafeForNI, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨stripTagsFromVal_valSafe L clear k h.1.1, stripTagsFromVal_valSafe L clear v h.1.2⟩,
+      stripTagsFromValPairs_valSafe L clear rest h.2⟩
+  termination_by kvs _ => sizeOf kvs
+end
+
+private def isSimpleScalarVal : Val → Bool
+  | .int _ | .decimal _ | .float _ | .optNone => true
+  | .optSome (.int _) | .optSome (.decimal _) | .optSome (.float _) => true
+  | _ => false
+
+private def isSimplePrimVal : Val → Bool
+  | .unit | .bool _ | .int _ | .decimal _ | .float _ | .text _
+  | .date _ | .timestamp _ | .duration _ | .optNone
+  | .profile _ | .chart _ | .report _ | .table _ | .capReadDB _ _ => true
+  | .optSome (.int _) | .optSome (.decimal _) | .optSome (.float _)
+  | .optSome (.date _) | .optSome (.text _) => true
+  | _ => false
+
+private theorem valListWf_singleton {prog : Program} {x : Val} {ts : List LTy}
+    (h : ValListWf prog [x] ts) : ∃ t : LTy, ValWf prog x t.ty := by
+  cases ts with
+  | nil => cases h
+  | cons t _ => cases h with | cons hx _ => exact ⟨t, hx⟩
+
+private theorem rowsWf_head {prog : Program} {r0 : TableRow} {rest : List TableRow}
+    {cols : List ColSpec} {sumB dkB : Bool}
+    (h : RowsWf prog (r0 :: rest) cols sumB dkB) : CellsWf prog r0.cells cols := by
+  cases h with | cons hcells _ _ => exact hcells
+
+private theorem rowsWf_mem {prog : Program} {cols : List ColSpec} {sumB dkB : Bool} :
+    ∀ {rs : List TableRow} {r : TableRow},
+      RowsWf prog rs cols sumB dkB → r ∈ rs → CellsWf prog r.cells cols
+  | [], _, _, hm => nomatch hm
+  | _ :: _, _, .cons hcells _ htl, hm => by
+    rcases List.mem_cons.mp hm with rfl | hrest
+    · exact hcells
+    · exact rowsWf_mem htl hrest
+
+private theorem cellsWf_mem {prog : Program} :
+    ∀ {cells : List Val} {cs : List ColSpec} {cell : Val},
+      CellsWf prog cells cs → cell ∈ cells → ∃ c : ColSpec, ValWf prog cell c.ty.toTy
+  | [], [], _, _, hm => nomatch hm
+  | _ :: _, c :: _, _, .cons hv htl, hm => by
+    rcases List.mem_cons.mp hm with rfl | hrest
+    · exact ⟨c, hv⟩
+    · exact cellsWf_mem htl hrest
+
+private theorem sumSortedInts_scalar_pre {xs : List Val} {v : Val}
+    (h : sumSortedInts xs = .ok v) : isSimpleScalarVal v = true := by
+  induction xs generalizing v with
+  | nil => simp [sumSortedInts] at h; subst h; rfl
+  | cons x rest ih =>
+    cases x <;> simp [sumSortedInts] at h
+    case int a =>
+      cases hrest : sumSortedInts rest with
+      | stopped _ | wrong | outOfFuel => rw [hrest] at h; contradiction
+      | ok rv =>
+        rw [hrest] at h; try dsimp only at h
+        cases rv with
+        | int b =>
+          try dsimp only at h
+          unfold checkedInt at h; split at h <;> try contradiction
+          injection h with e; subst e; rfl
+        | _ => contradiction
+
+private theorem sumSortedDecimals_scalar_pre {xs : List Val} {v : Val}
+    (h : sumSortedDecimals xs = .ok v) : isSimpleScalarVal v = true := by
+  induction xs generalizing v with
+  | nil => simp [sumSortedDecimals] at h; subst h; rfl
+  | cons x rest ih =>
+    cases x <;> simp [sumSortedDecimals] at h
+    case decimal a =>
+      cases hrest : sumSortedDecimals rest with
+      | stopped _ | wrong | outOfFuel => rw [hrest] at h; contradiction
+      | ok rv =>
+        rw [hrest] at h; try dsimp only at h
+        cases rv with
+        | decimal b =>
+          try dsimp only at h
+          unfold checkedDecimal at h; split at h <;> try contradiction
+          injection h with e; subst e; rfl
+        | _ => contradiction
+
+private theorem evalAggClean_sumMeanStddev_scalar_pre {op : AggOp} {outTy : ScalarTy}
+    {rawVals : List Val} {v : Val}
+    (hop : op = .sum ∨ op = .mean ∨ op = .stddev)
+    (h : evalAggClean op outTy rawVals = .ok v) : isSimpleScalarVal v = true := by
+  rcases hop with rfl | rfl | rfl <;> unfold evalAggClean at h <;> dsimp only at h
+  · cases outTy <;> dsimp only at h <;>
+      first | contradiction | exact sumSortedInts_scalar_pre h | exact sumSortedDecimals_scalar_pre h | (injection h with e; subst e; rfl)
+  · split at h
+    · injection h with e; subst e; rfl
+    · cases outTy with
+      | option inner =>
+        cases inner <;> dsimp only at h <;> try contradiction
+        · cases hs : sumSortedDecimals (insertionSortBy valLt (rawVals.filterMap _)) with
+          | stopped _ | wrong | outOfFuel => rw [hs] at h; contradiction
+          | ok rv =>
+            rw [hs] at h; try dsimp only at h
+            cases rv <;> try dsimp only at h <;> try contradiction
+            split at h <;> try contradiction
+            injection h with e; subst e; rfl
+        · injection h with e; subst e; rfl
+      | _ => contradiction
+  · split at h
+    · injection h with e; subst e; rfl
+    · injection h with e; subst e; rfl
+
+private theorem evalExtPrimOpStats_tableCol_scalar {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hop : (∃ col, op = .tableColSum col) ∨ (∃ col, op = .tableColMean col) ∨ (∃ col, op = .tableColStddev col))
+    (hev : evalExtPrimOpStats op vs = .ok v) : isSimpleScalarVal v = true := by
+  rcases hop with ⟨col, rfl⟩ | ⟨col, rfl⟩ | ⟨col, rfl⟩ <;>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        split at hev <;> try contradiction
+        split at hev <;> try contradiction
+        all_goals exact evalAggClean_sumMeanStddev_scalar_pre (by first | exact .inl rfl | exact .inr (.inl rfl) | exact .inr (.inr rfl)) hev
+      | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+
+private theorem isSimplePrimVal_valSafe (L : TagSet) {v : Val}
+    (hs : isSimplePrimVal v = true) : valSafeForNI L v = true := by
+  cases v with
+  | unit | bool _ | int _ | decimal _ | float _ | text _
+  | date _ | timestamp _ | duration _ | optNone
+  | profile _ | chart _ | report _ | table _ | capReadDB _ _ => rfl
+  | optSome u =>
+    cases u with
+    | int _ | decimal _ | float _ | date _ | text _ => rfl
+    | _ => simp [isSimplePrimVal] at hs
+  | _ => simp [isSimplePrimVal] at hs
+
+private theorem isSimplePrimVal_of_scalar {v : Val}
+    (hs : isSimpleScalarVal v = true) : isSimplePrimVal v = true := by
+  cases v with
+  | int _ | decimal _ | float _ | optNone => rfl
+  | optSome u =>
+    cases u with
+    | int _ | decimal _ | float _ => rfl
+    | _ => simp [isSimpleScalarVal] at hs
+  | _ => simp [isSimpleScalarVal] at hs
+
+private theorem checkedInt_simple {n : Int} {v : Val}
+    (h : checkedInt n = .ok v) : isSimplePrimVal v = true := by
+  unfold checkedInt at h; split at h
+  · injection h with e; subst e; rfl
+  · contradiction
+
+private theorem checkedDecimal_simple {d : Int} {v : Val}
+    (h : checkedDecimal d = .ok v) : isSimplePrimVal v = true := by
+  unfold checkedDecimal at h; split at h
+  · injection h with e; subst e; rfl
+  · contradiction
+
+private theorem isSimplePrimVal_optSome_checkedInt {n : Int} {v : Val}
+    (h : checkedInt n = .ok v) : isSimplePrimVal (.optSome v) = true := by
+  unfold checkedInt at h; split at h
+  · injection h with e; subst e; rfl
+  · contradiction
+
+private theorem isSimplePrimVal_optSome_checkedDecimal {d : Int} {v : Val}
+    (h : checkedDecimal d = .ok v) : isSimplePrimVal (.optSome v) = true := by
+  unfold checkedDecimal at h; split at h
+  · injection h with e; subst e; rfl
+  · contradiction
+
+private theorem tryParseDateText_simple (s : String) :
+    isSimplePrimVal (tryParseDateText s) = true := by
+  unfold tryParseDateText; dsimp only
+  split
+  · rfl
+  · split
+    · split
+      · split <;> rfl
+      · rfl
+    · rfl
+
+private theorem tryParseIntText_simple (s : String) :
+    isSimplePrimVal (tryParseIntText s) = true := by
+  unfold tryParseIntText; dsimp only
+  split
+  · split <;> rfl
+  · rfl
+
+private theorem roundToFloatVal_simple {x step : Float64} {even : Bool} {v : Val}
+    (h : roundToFloatVal x step even = .ok v) : isSimplePrimVal v = true := by
+  unfold roundToFloatVal at h; dsimp only at h
+  split at h
+  · contradiction
+  · split at h
+    · contradiction
+    · cases even
+      · (try dsimp only at h); split at h <;> (try contradiction); split at h <;> first | contradiction | (injection h with e; subst e; rfl)
+      · (try dsimp only at h); split at h <;> (try contradiction); split at h <;> first | contradiction | (injection h with e; subst e; rfl)
+
+private theorem tryParseDecimalText_simple (s : String) :
+    isSimplePrimVal (tryParseDecimalText s) = true := by
+  unfold tryParseDecimalText
+  repeat ((try dsimp only); first | rfl | split)
+
+private theorem evalExtPrimOpArith1_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith1 op vs = .ok v) : isSimplePrimVal v = true := by
+  unfold evalExtPrimOpArith1 at hev
+  split at hev <;>
+    repeat (
+      first
+      | contradiction
+      | (injection hev with e; subst e; rfl)
+      | (simp only [checkedInt, checkedDecimal, roundDecimalVal, floatToIntChecked] at hev; split at hev <;> try contradiction)
+      | (split at hev <;> try contradiction)
+    )
+  all_goals ((try injection hev with e; try subst e); rfl)
+
+private theorem evalExtPrimOpArith2_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith2 op vs = .ok v) : isSimplePrimVal v = true := by
+  unfold evalExtPrimOpArith2 at hev
+  split at hev
+  · exact (by unfold floatToIntChecked at hev; dsimp only at hev; repeat (first | contradiction | exact checkedInt_simple hev | (split at hev <;> try contradiction)))
+  · exact checkedInt_simple (by unfold decimalToIntChecked at hev; dsimp only at hev; exact hev)
+  · exact checkedInt_simple (by unfold decimalToIntChecked at hev; dsimp only at hev; exact hev)
+  · exact checkedInt_simple (by unfold decimalToIntChecked at hev; dsimp only at hev; exact hev)
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+  · dsimp only at hev; split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+  · split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+  · exact roundToFloatVal_simple hev
+  · exact roundToFloatVal_simple hev
+  · injection hev with e; subst e; rfl
+  · rename_i a b
+    cases hci : checkedInt (a - b) with
+    | ok u => rw [hci] at hev; injection hev with e; subst e; exact isSimplePrimVal_optSome_checkedInt hci
+    | stopped _ | wrong | outOfFuel => rw [hci] at hev; contradiction
+  · injection hev with e; subst e; rfl
+  · rename_i a b
+    cases hcd : checkedDecimal (a - b) with
+    | ok u => rw [hcd] at hev; injection hev with e; subst e; exact isSimplePrimVal_optSome_checkedDecimal hcd
+    | stopped _ | wrong | outOfFuel => rw [hcd] at hev; contradiction
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · contradiction
+
+private theorem primOk_inj {a b : Val} (h : PrimResult.ok a = PrimResult.ok b) : a = b := by
+  cases h; rfl
+
+private theorem evalExtPrimOpText1_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpText1 op vs = .ok v) : isSimplePrimVal v = true := by
+  unfold evalExtPrimOpText1 at hev
+  split at hev
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · exact checkedInt_simple hev
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · injection hev with e; subst e; rfl
+  · contradiction
+  · contradiction
+  · contradiction
+  · contradiction
+  · rw [← primOk_inj hev]; exact tryParseDateText_simple _
+  · rw [← primOk_inj hev]; exact tryParseIntText_simple _
+  · rw [← primOk_inj hev]; exact tryParseDecimalText_simple _
+  · contradiction
+  · contradiction
+
+private theorem evalExtPrimOpTimeColl_other_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (h1 : op ≠ .listFirst) (h2 : op ≠ .listFirstBang)
+    (h3 : ∀ rt, op ≠ .tableFirstBang rt) (h4 : ∀ rt, op ≠ .tableRowsToList rt)
+    (hev : evalExtPrimOpTimeColl op vs = .ok v) : isSimplePrimVal v = true := by
+  cases op with
+  | listFirst => exact absurd rfl h1
+  | listFirstBang => exact absurd rfl h2
+  | tableFirstBang rt => exact absurd rfl (h3 rt)
+  | tableRowsToList rt => exact absurd rfl (h4 rt)
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | tableEmpty =>
+    unfold evalExtPrimOpTimeColl at hev
+    repeat (
+      (try dsimp only at hev)
+      first
+      | contradiction
+      | exact checkedInt_simple hev
+      | (injection hev with e; subst e; rfl)
+      | (split at hev <;> try contradiction)
+    )
+  | _ => simp [evalExtPrimOpTimeColl] at hev
+
+private theorem evalExtPrimOpReportMisc_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpReportMisc op vs = .ok v) : isSimplePrimVal v = true := by
+  unfold evalExtPrimOpReportMisc at hev
+  split at hev <;>
+    repeat (
+      (try dsimp only at hev)
+      first
+      | contradiction
+      | (injection hev with e; subst e; rfl)
+      | (split at hev <;> try contradiction)
+    )
+
+private theorem isSimpleScalarVal_valSafe (L : TagSet) {v : Val}
+    (hs : isSimpleScalarVal v = true) : valSafeForNI L v = true :=
+  isSimplePrimVal_valSafe L (isSimplePrimVal_of_scalar hs)
+
+private theorem sumSortedInts_scalar {xs : List Val} {v : Val}
+    (h : sumSortedInts xs = .ok v) : isSimpleScalarVal v = true := by
+  induction xs generalizing v with
+  | nil => simp [sumSortedInts] at h; subst h; rfl
+  | cons x rest ih =>
+    cases x <;> simp [sumSortedInts] at h
+    case int a =>
+      cases hrest : sumSortedInts rest with
+      | stopped _ | wrong | outOfFuel => rw [hrest] at h; contradiction
+      | ok rv =>
+        rw [hrest] at h; try dsimp only at h
+        cases rv with
+        | int b =>
+          try dsimp only at h
+          unfold checkedInt at h; split at h <;> try contradiction
+          injection h with e; subst e; rfl
+        | _ => contradiction
+
+private theorem sumSortedDecimals_scalar {xs : List Val} {v : Val}
+    (h : sumSortedDecimals xs = .ok v) : isSimpleScalarVal v = true := by
+  induction xs generalizing v with
+  | nil => simp [sumSortedDecimals] at h; subst h; rfl
+  | cons x rest ih =>
+    cases x <;> simp [sumSortedDecimals] at h
+    case decimal a =>
+      cases hrest : sumSortedDecimals rest with
+      | stopped _ | wrong | outOfFuel => rw [hrest] at h; contradiction
+      | ok rv =>
+        rw [hrest] at h; try dsimp only at h
+        cases rv with
+        | decimal b =>
+          try dsimp only at h
+          unfold checkedDecimal at h; split at h <;> try contradiction
+          injection h with e; subst e; rfl
+        | _ => contradiction
+
+private theorem evalAggClean_sumMeanStddev_scalar {op : AggOp} {outTy : ScalarTy}
+    {rawVals : List Val} {v : Val}
+    (hop : op = .sum ∨ op = .mean ∨ op = .stddev)
+    (h : evalAggClean op outTy rawVals = .ok v) : isSimpleScalarVal v = true := by
+  rcases hop with rfl | rfl | rfl <;> unfold evalAggClean at h <;> dsimp only at h
+  · cases outTy <;> dsimp only at h <;>
+      first | contradiction | exact sumSortedInts_scalar h | exact sumSortedDecimals_scalar h | (injection h with e; subst e; rfl)
+  · split at h
+    · injection h with e; subst e; rfl
+    · cases outTy with
+      | option inner =>
+        cases inner <;> dsimp only at h <;> try contradiction
+        · cases hs : sumSortedDecimals (insertionSortBy valLt (rawVals.filterMap _)) with
+          | stopped _ | wrong | outOfFuel => rw [hs] at h; contradiction
+          | ok rv =>
+            rw [hs] at h; try dsimp only at h
+            cases rv <;> try dsimp only at h <;> try contradiction
+            split at h <;> try contradiction
+            injection h with e; subst e; rfl
+        · injection h with e; subst e; rfl
+      | _ => contradiction
+  · split at h
+    · injection h with e; subst e; rfl
+    · injection h with e; subst e; rfl
+
+private theorem evalExtPrimOpArith1_safeForNI {L : TagSet} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith1 op vs = .ok v) :
+    valSafeForNI L v = true :=
+  isSimplePrimVal_valSafe L (evalExtPrimOpArith1_simple hev)
+
+private theorem evalExtPrimOpArith2_safeForNI {L : TagSet} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith2 op vs = .ok v) :
+    valSafeForNI L v = true :=
+  isSimplePrimVal_valSafe L (evalExtPrimOpArith2_simple hev)
+
+private theorem evalExtPrimOpText1_safeForNI {L : TagSet} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpText1 op vs = .ok v) :
+    valSafeForNI L v = true :=
+  isSimplePrimVal_valSafe L (evalExtPrimOpText1_simple hev)
+
+private theorem evalExtPrimOpTimeColl_safeForNI {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hargs : valListSafeForNI L vs = true)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOpTimeColl op vs = .ok v) :
+    valSafeForNI L v = true := by
+  cases op with
+  | listFirst =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => simp at hev; subst hev; rfl
+          | cons u _ =>
+            simp at hev; subst hev
+            simp only [valListSafeForNI, valSafeForNI, Bool.and_eq_true] at hargs
+            exact hargs.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | listFirstBang =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => contradiction
+          | cons u _ =>
+            simp at hev; subst hev
+            simp only [valListSafeForNI, valSafeForNI, Bool.and_eq_true] at hargs
+            exact hargs.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableFirstBang rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | @table _ tt _ _ hrWf =>
+          cases hr : tv.rows.head? with
+          | none => rw [hr] at hev; contradiction
+          | some r0 =>
+            rw [hr] at hev; injection hev with hvEq; subst hvEq
+            have hcells0 : CellsWf prog r0.cells tt.cols := by
+              cases hrows : tv.rows with
+              | nil => simp [hrows] at hr
+              | cons hd0 tl0 =>
+                simp only [hrows, List.head?] at hr
+                injection hr with hrEq; subst hrEq
+                rw [hrows] at hrWf
+                exact rowsWf_head hrWf
+            simp only [valSafeForNI, valListSafeForNI_iff]
+            intro cell hcell
+            rcases cellsWf_mem hcells0 hcell with ⟨_, hcWf⟩
+            exact valWf_scalar_safeForNI hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableRowsToList rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | table _ _ hrWf =>
+          injection hev with h; subst h
+          simp only [valSafeForNI, valListSafeForNI_iff]
+          intro rv hrv
+          rw [List.mem_map] at hrv
+          rcases hrv with ⟨r, hrMem, rfl⟩
+          have hcells1 := rowsWf_mem hrWf hrMem
+          simp only [valSafeForNI, valListSafeForNI_iff]
+          intro cell hcell
+          rcases cellsWf_mem hcells1 hcell with ⟨_, hcWf⟩
+          exact valWf_scalar_safeForNI hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | _ =>
+    exact isSimplePrimVal_valSafe L
+      (evalExtPrimOpTimeColl_other_simple (by intro h; cases h) (by intro h; cases h)
+        (by intro _ h; cases h) (by intro _ h; cases h) hev)
+
+private theorem evalExtPrimOpStats_safeForNI {L : TagSet} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hargs : valListSafeForNI L vs = true)
+    (hev : evalExtPrimOpStats op vs = .ok v) :
+    valSafeForNI L v = true := by
+  cases op with
+  | tableColSum col =>
+    exact isSimpleScalarVal_valSafe L (evalExtPrimOpStats_tableCol_scalar (.inl ⟨col, rfl⟩) hev)
+  | tableColMean col =>
+    exact isSimpleScalarVal_valSafe L (evalExtPrimOpStats_tableCol_scalar (.inr (.inl ⟨col, rfl⟩)) hev)
+  | tableColStddev col =>
+    exact isSimpleScalarVal_valSafe L (evalExtPrimOpStats_tableCol_scalar (.inr (.inr ⟨col, rfl⟩)) hev)
+  | recordField typeName _ idx =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        all_goals (
+          split at hev <;> try contradiction
+          all_goals try (split at hev <;> try contradiction)
+          all_goals try (split at hev <;> try contradiction)
+          all_goals first
+            | contradiction
+            | (injection hev with e; subst e;
+               try (simp only [valListSafeForNI, valSafeForNI, Bool.and_eq_true] at hargs;
+                    rw [valListSafeForNI_iff] at hargs;
+                    exact hargs.1 _ (List.mem_of_getElem? ‹_›));
+               try rfl)
+        )
+      | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | tableBuildDynamic schema =>
+    unfold evalExtPrimOpStats at hev; dsimp only at hev
+    split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+  | tableCoerce target =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpStats] at hev
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+    | nil => simp [evalExtPrimOpStats] at hev
+  | linearModelPredict =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons b tl2 =>
+        cases tl2 with
+        | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+        | nil =>
+          cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+          split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+      | nil => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | _ =>
+    unfold evalExtPrimOpStats at hev
+    split at hev <;>
+      repeat ((try dsimp only at hev); first | contradiction | (split at hev <;> try contradiction))
+
+private theorem evalExtPrimOpReportMisc_safeForNI {L : TagSet} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpReportMisc op vs = .ok v) :
+    valSafeForNI L v = true :=
+  isSimplePrimVal_valSafe L (evalExtPrimOpReportMisc_simple hev)
+
+private theorem evalExtPrimOp_safeForNI {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hargs : valListSafeForNI L vs = true)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOp op vs = .ok v) :
+    valSafeForNI L v = true := by
+  unfold evalExtPrimOp at hev
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact evalExtPrimOpArith1_safeForNI hev
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact evalExtPrimOpArith2_safeForNI hev
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact evalExtPrimOpText1_safeForNI hev
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact evalExtPrimOpTimeColl_safeForNI hd hargs hwf hev
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact evalExtPrimOpStats_safeForNI hargs hev
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact evalExtPrimOpReportMisc_safeForNI hev
+
+theorem evalPrimOp_safeForNI {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : PrimOp} {vs : List Val} {v : Val}
+    (hargs : valListSafeForNI L vs = true)
+    (hwf : ValListWf prog vs argLTys)
     (hev : evalPrimOp op vs = .ok v) :
     valSafeForNI L v = true := by
+  have hargs0 := hargs
   unfold evalPrimOp at hev
   split at hev
-  all_goals (try simp only [valListSafeForNI, valSafeForNI, Bool.and_eq_true] at hsafe)
+  all_goals (try simp only [valListSafeForNI, valSafeForNI, Bool.and_eq_true] at hargs)
   all_goals (
     repeat (
       (try simp only [] at hev)
@@ -2218,23 +3312,36 @@ theorem evalPrimOp_safeForNI {L : TagSet} {op : PrimOp} {vs : List Val} {v : Val
     first
     | rfl
     | trivial
-    | exact hsafe
-    | exact hsafe.1
-    | exact hsafe.2.1
-    | exact valListSafeForNI_append_one hsafe.1 hsafe.2.1
-    | exact flattenValLists_safeForNI hsafe.1 ‹flattenValLists _ = some _›
-    | exact buildPairs_safeForNI hsafe ‹buildPairs _ = some _›
-    | exact valPairsSafeForNI_snd hsafe.1 _ (List.mem_of_find?_eq_some ‹List.find? _ _ = some _›)
+    | exact hargs
+    | exact hargs.1
+    | exact hargs.2.1
+    | exact valListSafeForNI_append_one hargs.1 hargs.2.1
+    | exact flattenValLists_safeForNI hargs.1 ‹flattenValLists _ = some _›
+    | exact buildPairs_safeForNI hargs ‹buildPairs _ = some _›
+    | exact valPairsSafeForNI_snd hargs.1 _ (List.mem_of_find?_eq_some ‹List.find? _ _ = some _›)
+    | exact retagValToTy_valSafe L _ _ hargs.1
+    | exact (by rw [valListSafeForNI_iff] at hargs; exact hargs.1 _ (List.mem_of_getElem? ‹_›))
+    | exact evalExtPrimOp_safeForNI hd hargs0 hwf hev
   )
 
 def outcomeWorldEq (w : World) : Outcome → Prop
   | .ok _ w' | .stopped _ w' | .failed _ w' | .jumped _ _ w' => w' = w
   | .wrong | .outOfFuel => True
 
+private theorem outcomeWorldEq_ok (w : World) (v : Val) : outcomeWorldEq w (.ok v w) := rfl
+private theorem outcomeWorldEq_stopped (w : World) (b : Bug) : outcomeWorldEq w (.stopped b w) := rfl
+private theorem outcomeWorldEq_wrong (w : World) : outcomeWorldEq w .wrong := trivial
+
 def outcomeValSafe (L : TagSet) : Outcome → Prop
   | .ok v _ => valSafeForNI L v = true
   | .jumped _ vs _ => valListSafeForNI L vs = true
   | _ => True
+
+private theorem outcomeValSafe_ok {L : TagSet} {v : Val} {w : World} (h : valSafeForNI L v = true) :
+    outcomeValSafe L (.ok v w) := h
+private theorem outcomeValSafe_stopped (L : TagSet) (b : Bug) (w : World) :
+    outcomeValSafe L (.stopped b w) := trivial
+private theorem outcomeValSafe_wrong (L : TagSet) : outcomeValSafe L .wrong := trivial
 
 private theorem checkedInt_valSafe {L : TagSet} {n : Int} {v : Val}
     (h : checkedInt n = .ok v) : valSafeForNI L v = true := by
@@ -2243,22 +3350,118 @@ private theorem checkedInt_valSafe {L : TagSet} {n : Int} {v : Val}
   · injection h with h; rw [← h]; rfl
   · nomatch h
 
+private theorem evalExtHostOpWritePrivate_valSafe {L : TagSet} {tg : WritePrivateTarget}
+    {args : List Val} {w : World} :
+    outcomeValSafe L (evalExtHostOpWritePrivate tg args w) := by
+  cases tg <;> unfold evalExtHostOpWritePrivate
+  all_goals split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeValSafe_stopped _ _ _ | exact outcomeValSafe_wrong _ | exact outcomeValSafe_ok rfl)
+
+private theorem evalExtHostOpFilesDb_valSafe {prog : Program} {L : TagSet} {op : ExtHostOp}
+    {args : List Val} {w : World} :
+    outcomeValSafe L (evalExtHostOpFilesDb prog op args w) := by
+  unfold evalExtHostOpFilesDb
+  split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeValSafe_stopped _ _ _ | exact outcomeValSafe_wrong _ | exact outcomeValSafe_ok rfl)
+
+private theorem evalExtHostOpNetJson_valSafe {prog : Program} {L : TagSet} {op : ExtHostOp}
+    {args : List Val} {w : World} :
+    outcomeValSafe L (evalExtHostOpNetJson prog op args w) := by
+  unfold evalExtHostOpNetJson
+  split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeValSafe_stopped _ _ _ | exact outcomeValSafe_wrong _ | exact outcomeValSafe_ok rfl)
+
+private theorem evalExtHostOp_valSafe {prog : Program} {L : TagSet} {op : ExtHostOp}
+    {args : List Val} {w : World}
+    (hsafeOp : extHostOpSafeForNI L op = true) :
+    outcomeValSafe L (evalExtHostOp prog op args w) := by
+  unfold evalExtHostOp
+  cases op with
+  | writePrivate tg => exact evalExtHostOpWritePrivate_valSafe
+  | argsFirst =>
+    dsimp only [evalExtHostOpFakeIO]
+    split <;> first | trivial | rfl | (split <;> rfl)
+  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    simp [extHostOpSafeForNI] at hsafeOp
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact evalExtHostOpFilesDb_valSafe
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact evalExtHostOpNetJson_valSafe
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => trivial
+
 private theorem evalHostOp_valSafe {prog : Program} {L : TagSet} {op : HostOp}
     {args : List Val} {w : World}
+    (hsafeOp : hostOpSafeForNI L op = true)
     (hargSafe : valListSafeForNI L args = true) :
     outcomeValSafe L (evalHostOp prog op args w) := by
-  unfold evalHostOp
-  split
-  · simp only [outcomeValSafe, valSafeForNI]
-    rw [valListSafeForNI_iff]
-    intro v hv; rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; rfl
-  all_goals (try simp only [valListSafeForNI, Bool.and_eq_true] at hargSafe)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals (try simp only [outcomeValSafe, valSafeForNI])
-  all_goals (first | rfl | trivial | exact hargSafe.2.1 | exact checkedInt_valSafe ‹_›)
+  cases op with
+  | ext eop =>
+    dsimp only [hostOpSafeForNI] at hsafeOp
+    unfold evalHostOp
+    exact evalExtHostOp_valSafe hsafeOp
+  | declassifyApprove clearTags =>
+    unfold evalHostOp
+    cases args with
+    | cons v1 tl1 =>
+      cases v1 <;> try trivial
+      cases tl1 with
+      | cons v2 tl2 =>
+        cases tl2 with
+        | cons v3 tl3 =>
+          cases v3 <;> try trivial
+          cases tl3 with
+          | nil =>
+            simp only [valListSafeForNI, Bool.and_eq_true] at hargSafe
+            exact stripTagsFromVal_valSafe L clearTags v2 hargSafe.2.1
+          | cons _ _ => trivial
+        | nil => trivial
+      | nil => trivial
+    | nil => trivial
+  | _ =>
+    unfold evalHostOp
+    split
+    · simp only [outcomeValSafe, valSafeForNI]
+      rw [valListSafeForNI_iff]
+      intro v hv; rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; rfl
+    all_goals (try simp only [valListSafeForNI, Bool.and_eq_true] at hargSafe)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals (try simp only [outcomeValSafe, valSafeForNI])
+    all_goals (
+      first
+      | rfl
+      | trivial
+      | exact hargSafe.2.1
+      | exact checkedInt_valSafe ‹_›
+    )
 
 private theorem pc_not_subset_allows {pc allows L : TagSet}
     (ha : allows.subset L = true) (hpcF : pc.subset L = false) :
@@ -2266,6 +3469,104 @@ private theorem pc_not_subset_allows {pc allows L : TagSet}
   cases h : pc.subset allows
   · rfl
   · have := TagSet.subset_trans h ha; rw [hpcF] at this; nomatch this
+
+private theorem evalExtHostOpWritePrivate_confined {prog : Program} {L pc : TagSet}
+    {tg : WritePrivateTarget} {argLTys : List LTy} {args : List Val} {lty : LTy} {w : World}
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hchk : checkExtHostOpWritePrivate prog pc tg argLTys = .ok lty)
+    (hpcF : pc.subset L = false) :
+    outcomeWorldEq w (evalExtHostOpWritePrivate tg args w) := by
+  exfalso
+  cases tg <;> unfold checkExtHostOpWritePrivate at hchk <;> dsimp only at hchk <;>
+    split at hchk <;> try contradiction
+  all_goals (
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    simp only [bind, Except.bind] at hchk
+    repeat (split at hchk <;> try contradiction)
+    simp only [TagSet.union_subset_iff, pc_not_subset_allows hargSinks.1 hpcF,
+      Bool.false_and] at *
+    try contradiction
+  )
+
+private theorem evalExtHostOpFilesDb_confined {prog : Program} {L pc : TagSet}
+    {op : ExtHostOp} {argLTys : List LTy} {args : List Val} {lty : LTy} {w : World}
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hchk : checkExtHostOpFilesDb prog pc op argLTys = .ok lty)
+    (hpcF : pc.subset L = false) :
+    outcomeWorldEq w (evalExtHostOpFilesDb prog op args w) := by
+  cases op with
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile =>
+    exfalso
+    unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+    all_goals (
+      simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+      simp only [bind, Except.bind] at hchk
+      repeat (split at hchk <;> try contradiction)
+      simp only [TagSet.union_subset_iff, pc_not_subset_allows hargSinks.1 hpcF,
+        Bool.false_and] at *
+      try contradiction
+    )
+  | readJsonl _ | readCsvEx _ _ _ _ | readParquetVerified _ | openSqlite | readXlsx _ _
+  | writeCsv | writeJsonl | writeReportMarkdown | writeChartSvg
+  | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    all_goals unfold evalExtHostOpFilesDb
+    all_goals split
+    all_goals try contradiction
+    all_goals try ((try dsimp only); split; all_goals try contradiction)
+    all_goals try ((try dsimp only); split; all_goals try contradiction)
+    all_goals try ((try dsimp only); split; all_goals try contradiction)
+    all_goals try ((try dsimp only); split; all_goals try contradiction)
+    all_goals (first | exact outcomeWorldEq_ok _ _ | exact outcomeWorldEq_stopped _ _ | exact outcomeWorldEq_wrong _)
+  | _ =>
+    unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+
+private theorem evalExtHostOpNetJson_confined {prog : Program} {op : ExtHostOp}
+    {args : List Val} {w : World} :
+    outcomeWorldEq w (evalExtHostOpNetJson prog op args w) := by
+  unfold evalExtHostOpNetJson
+  split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeWorldEq_ok _ _ | exact outcomeWorldEq_stopped _ _ | exact outcomeWorldEq_wrong _)
+
+private theorem evalExtHostOp_confined {prog : Program} {L pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {args : List Val} {lty : LTy} {w : World}
+    (hsafeOp : extHostOpSafeForNI L op = true)
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hchk : checkExtHostOp prog pc inSpec op argLTys = .ok lty)
+    (hpcF : pc.subset L = false) :
+    outcomeWorldEq w (evalExtHostOp prog op args w) := by
+  unfold checkExtHostOp at hchk
+  unfold evalExtHostOp
+  cases op with
+  | writePrivate tg => exact evalExtHostOpWritePrivate_confined hargSinks hchk hpcF
+  | argsFirst =>
+    dsimp only [evalExtHostOpFakeIO]
+    split <;> first | trivial | rfl | (split <;> rfl)
+  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    simp [extHostOpSafeForNI] at hsafeOp
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact evalExtHostOpFilesDb_confined hargSinks hchk hpcF
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact evalExtHostOpNetJson_confined
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeWorldEq_stopped _ _
 
 theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : Bool}
     {op : HostOp} {argLTys : List LTy} {args : List Val} {lty : LTy} {w : World}
@@ -2275,7 +3576,7 @@ theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : 
     (hchk : checkHostOp prog pc inSpec op argLTys = .ok lty) :
     outcomeValSafe L (evalHostOp prog op args w) ∧
     (pc.subset L = false → outcomeWorldEq w (evalHostOp prog op args w)) := by
-  refine ⟨evalHostOp_valSafe hargSafe, ?_⟩
+  refine ⟨evalHostOp_valSafe hsafeOp hargSafe, ?_⟩
   intro hpcF
   unfold evalHostOp
   split
@@ -2284,6 +3585,7 @@ theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : 
     first
     | rfl
     | trivial
+    | exact evalExtHostOp_confined hsafeOp hargSinks (by unfold checkHostOp at hchk; exact hchk) hpcF
     | (exfalso
        unfold checkHostOp at hchk
        split at hchk <;> try contradiction
@@ -2292,8 +3594,8 @@ theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : 
        (try (split at hchk <;> try contradiction))
        (try simp only [] at hchk)
        simp only [TagSet.union_subset_iff, pc_not_subset_allows hargSinks.1 hpcF,
-         Bool.false_and, Bool.not_false] at hchk
-       (try simp only [Bool.false_eq_true, ↓reduceIte] at hchk)
+         Bool.false_and, Bool.not_false] at *
+       (try simp only [Bool.false_eq_true, ↓reduceIte] at *)
        (try (split at hchk <;> try contradiction))
        contradiction)
     | skip
@@ -2334,6 +3636,37 @@ def outcomeNoSpecCalls (prog : Program) : Outcome → Prop
   | .ok v _ => valNoSpecCalls prog v = true
   | .jumped _ vs _ => valListNoSpecCalls prog vs = true
   | _ => True
+
+private theorem outcomeNoSpecCalls_ok {prog : Program} {v : Val} {w : World} (h : valNoSpecCalls prog v = true) :
+    outcomeNoSpecCalls prog (.ok v w) := h
+private theorem outcomeNoSpecCalls_stopped (prog : Program) (b : Bug) (w : World) :
+    outcomeNoSpecCalls prog (.stopped b w) := trivial
+private theorem outcomeNoSpecCalls_wrong (prog : Program) : outcomeNoSpecCalls prog .wrong := trivial
+
+mutual
+theorem sortableVal_noSpecCalls (prog : Program) :
+    ∀ {v : Val}, SortableVal v → valNoSpecCalls prog v = true
+  | _, .optNone | _, .unit | _, .bool _ | _, .int _ | _, .decimal _ | _, .float _
+  | _, .text _ | _, .bytes _ | _, .date _ | _, .timestamp _ | _, .duration _
+  | _, .linearModel _ _ _ | _, .statTest _ _ => by simp [valNoSpecCalls]
+  | _, .optSome hv => by simp [valNoSpecCalls, sortableVal_noSpecCalls prog hv]
+  | _, .resOk hv => by simp [valNoSpecCalls, sortableVal_noSpecCalls prog hv]
+  | _, .resErr hv => by simp [valNoSpecCalls, sortableVal_noSpecCalls prog hv]
+  | _, .tuple hvs => by simp [valNoSpecCalls, sortableValList_noSpecCalls prog hvs]
+  | _, .list hvs => by simp [valNoSpecCalls, sortableValList_noSpecCalls prog hvs]
+  | _, .ctor _ _ hfs => by simp [valNoSpecCalls, sortableValList_noSpecCalls prog hfs]
+
+theorem sortableValList_noSpecCalls (prog : Program) :
+    ∀ {vs : List Val}, SortableValList vs → valListNoSpecCalls prog vs = true
+  | [], .nil => by simp [valListNoSpecCalls]
+  | _ :: _, .cons hv hvs => by
+    simp [valListNoSpecCalls, sortableVal_noSpecCalls prog hv, sortableValList_noSpecCalls prog hvs]
+end
+
+theorem valWf_scalar_noSpecCalls {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) {sTy : ScalarTy} {v : Val}
+    (hv : ValWf prog v sTy.toTy) : valNoSpecCalls prog v = true :=
+  sortableVal_noSpecCalls prog (valWf_sortable hd hv (ScalarTy.isSortable_toTy sTy))
 
 private theorem valListNoSpecCalls_iff {prog : Program} {vs : List Val} :
     valListNoSpecCalls prog vs = true ↔ ∀ v ∈ vs, valNoSpecCalls prog v = true := by
@@ -2422,9 +3755,344 @@ private theorem valPairsNoSpecCalls_snd {prog : Program} :
     · exact h.1.2
     · exact valPairsNoSpecCalls_snd h.2 _ hrest
 
-private theorem evalPrimOp_noSpecCalls {prog : Program} {op : PrimOp} {vs : List Val} {v : Val}
-    (hns : valListNoSpecCalls prog vs = true) (hev : evalPrimOp op vs = .ok v) :
+mutual
+private theorem retagValToTy_noSpecCalls (prog : Program) :
+    ∀ (t : Ty) (v : Val), valNoSpecCalls prog v = true → valNoSpecCalls prog (retagValToTy t v) = true
+  | t, v, h => by
+    cases t with
+    | option inner =>
+      cases v with
+      | optSome iv => exact retagValToTy_noSpecCalls prog inner iv h
+      | _ => exact h
+    | result okTy errTy =>
+      cases v with
+      | resOk okV => exact retagValToTy_noSpecCalls prog okTy okV h
+      | resErr errV => exact retagValToTy_noSpecCalls prog errTy errV h
+      | _ => exact h
+    | tuple tys =>
+      cases v with
+      | tuple vs => exact retagValToLTyList_noSpecCalls prog tys vs h
+      | _ => exact h
+    | list el =>
+      cases el with | mk elTy _ =>
+      cases v with
+      | list vs => exact retagValToSameTyList_noSpecCalls prog elTy vs h
+      | _ => exact h
+    | map kl vl =>
+      cases kl with | mk kTy _ =>
+      cases vl with | mk vTy _ =>
+      cases v with
+      | map kvs => exact retagValToPairs_noSpecCalls prog kTy vTy kvs h
+      | _ => exact h
+    | table tt =>
+      cases v with
+      | table tv => rfl
+      | _ => exact h
+    | _ => cases v <;> exact h
+  termination_by _ v _ => sizeOf v
+
+private theorem retagValToSameTyList_noSpecCalls (prog : Program) (elTy : Ty) :
+    ∀ (vs : List Val), valListNoSpecCalls prog vs = true → valListNoSpecCalls prog (retagValToSameTyList elTy vs) = true
+  | [], h => h
+  | v :: vs, h => by
+    simp only [retagValToSameTyList, valListNoSpecCalls, Bool.and_eq_true] at h ⊢
+    exact ⟨retagValToTy_noSpecCalls prog elTy v h.1, retagValToSameTyList_noSpecCalls prog elTy vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem retagValToLTyList_noSpecCalls (prog : Program) :
+    ∀ (ts : List LTy) (vs : List Val), valListNoSpecCalls prog vs = true → valListNoSpecCalls prog (retagValToLTyList ts vs) = true
+  | _, [], h => h
+  | [], _ :: _, h => h
+  | .mk t _ :: ts, v :: vs, h => by
+    simp only [retagValToLTyList, valListNoSpecCalls, Bool.and_eq_true] at h ⊢
+    exact ⟨retagValToTy_noSpecCalls prog t v h.1, retagValToLTyList_noSpecCalls prog ts vs h.2⟩
+  termination_by _ vs _ => sizeOf vs
+
+private theorem retagValToPairs_noSpecCalls (prog : Program) (kTy vTy : Ty) :
+    ∀ (kvs : List (Val × Val)), valPairsNoSpecCalls prog kvs = true → valPairsNoSpecCalls prog (retagValToPairs kTy vTy kvs) = true
+  | [], h => h
+  | (k, v) :: rest, h => by
+    simp only [retagValToPairs, valPairsNoSpecCalls, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨retagValToTy_noSpecCalls prog kTy k h.1.1, retagValToTy_noSpecCalls prog vTy v h.1.2⟩,
+      retagValToPairs_noSpecCalls prog kTy vTy rest h.2⟩
+  termination_by kvs _ => sizeOf kvs
+
+private theorem stripTagsFromVal_noSpecCalls (prog : Program) (clear : TagSet) :
+    ∀ (v : Val), valNoSpecCalls prog v = true → valNoSpecCalls prog (stripTagsFromVal clear v) = true
+  | v, h => by
+    cases v with
+    | optSome u => exact stripTagsFromVal_noSpecCalls prog clear u h
+    | resOk u => exact stripTagsFromVal_noSpecCalls prog clear u h
+    | resErr u => exact stripTagsFromVal_noSpecCalls prog clear u h
+    | tuple vs => exact stripTagsFromValList_noSpecCalls prog clear vs h
+    | list vs => exact stripTagsFromValList_noSpecCalls prog clear vs h
+    | ctor _ _ vs => exact h
+    | map kvs => exact stripTagsFromValPairs_noSpecCalls prog clear kvs h
+    | table _ => rfl
+    | _ => exact h
+  termination_by v _ => sizeOf v
+
+private theorem stripTagsFromValList_noSpecCalls (prog : Program) (clear : TagSet) :
+    ∀ (vs : List Val), valListNoSpecCalls prog vs = true → valListNoSpecCalls prog (stripTagsFromValList clear vs) = true
+  | [], h => h
+  | v :: vs, h => by
+    simp only [stripTagsFromValList, valListNoSpecCalls, Bool.and_eq_true] at h ⊢
+    exact ⟨stripTagsFromVal_noSpecCalls prog clear v h.1, stripTagsFromValList_noSpecCalls prog clear vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem stripTagsFromValPairs_noSpecCalls (prog : Program) (clear : TagSet) :
+    ∀ (kvs : List (Val × Val)), valPairsNoSpecCalls prog kvs = true → valPairsNoSpecCalls prog (stripTagsFromValPairs clear kvs) = true
+  | [], h => h
+  | (k, v) :: rest, h => by
+    simp only [stripTagsFromValPairs, valPairsNoSpecCalls, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨stripTagsFromVal_noSpecCalls prog clear k h.1.1, stripTagsFromVal_noSpecCalls prog clear v h.1.2⟩,
+      stripTagsFromValPairs_noSpecCalls prog clear rest h.2⟩
+  termination_by kvs _ => sizeOf kvs
+end
+
+private theorem isSimplePrimVal_noSpecCalls (prog : Program) {v : Val}
+    (hs : isSimplePrimVal v = true) : valNoSpecCalls prog v = true := by
+  cases v with
+  | unit | bool _ | int _ | decimal _ | float _ | text _
+  | date _ | timestamp _ | duration _ | optNone
+  | profile _ | chart _ | report _ | table _ | capReadDB _ _ => rfl
+  | optSome u =>
+    cases u with
+    | int _ | decimal _ | float _ | date _ | text _ => rfl
+    | _ => simp [isSimplePrimVal] at hs
+  | _ => simp [isSimplePrimVal] at hs
+
+private theorem isSimpleScalarVal_noSpecCalls (prog : Program) {v : Val}
+    (hs : isSimpleScalarVal v = true) : valNoSpecCalls prog v = true :=
+  isSimplePrimVal_noSpecCalls prog (isSimplePrimVal_of_scalar hs)
+
+private theorem valListNoSpecCalls_getElem? {prog : Program} {vs : List Val} {idx : Nat} {v : Val}
+    (h : valListNoSpecCalls prog vs = true) (hg : vs[idx]? = some v) :
     valNoSpecCalls prog v = true := by
+  rw [valListNoSpecCalls_iff] at h
+  exact h v (List.mem_of_getElem? hg)
+
+private theorem evalExtPrimOpArith1_noSpecCalls {prog : Program} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith1 op vs = .ok v) :
+    valNoSpecCalls prog v = true :=
+  isSimplePrimVal_noSpecCalls prog (evalExtPrimOpArith1_simple hev)
+
+private theorem evalExtPrimOpArith2_noSpecCalls {prog : Program} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith2 op vs = .ok v) :
+    valNoSpecCalls prog v = true :=
+  isSimplePrimVal_noSpecCalls prog (evalExtPrimOpArith2_simple hev)
+
+private theorem evalExtPrimOpText1_noSpecCalls {prog : Program} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpText1 op vs = .ok v) :
+    valNoSpecCalls prog v = true :=
+  isSimplePrimVal_noSpecCalls prog (evalExtPrimOpText1_simple hev)
+
+private theorem evalExtPrimOpTimeColl_noSpecCalls {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hns : valListNoSpecCalls prog vs = true)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOpTimeColl op vs = .ok v) :
+    valNoSpecCalls prog v = true := by
+  cases op with
+  | listFirst =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => simp at hev; subst hev; rfl
+          | cons u _ =>
+            simp at hev; subst hev
+            simp only [valListNoSpecCalls, valNoSpecCalls, Bool.and_eq_true] at hns
+            exact hns.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | listFirstBang =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => contradiction
+          | cons u _ =>
+            simp at hev; subst hev
+            simp only [valListNoSpecCalls, valNoSpecCalls, Bool.and_eq_true] at hns
+            exact hns.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableFirstBang rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | @table _ tt _ _ hrWf =>
+          cases hr : tv.rows.head? with
+          | none => rw [hr] at hev; contradiction
+          | some r0 =>
+            rw [hr] at hev; injection hev with hvEq; subst hvEq
+            have hcells0 : CellsWf prog r0.cells tt.cols := by
+              cases hrows : tv.rows with
+              | nil => simp [hrows] at hr
+              | cons hd0 tl0 =>
+                simp only [hrows, List.head?] at hr
+                injection hr with hrEq; subst hrEq
+                rw [hrows] at hrWf
+                exact rowsWf_head hrWf
+            simp only [valNoSpecCalls, valListNoSpecCalls_iff]
+            intro cell hcell
+            rcases cellsWf_mem hcells0 hcell with ⟨_, hcWf⟩
+            exact valWf_scalar_noSpecCalls hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableRowsToList rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | table _ _ hrWf =>
+          injection hev with h; subst h
+          simp only [valNoSpecCalls, valListNoSpecCalls_iff]
+          intro rv hrv
+          rw [List.mem_map] at hrv
+          rcases hrv with ⟨r, hrMem, rfl⟩
+          have hcells1 := rowsWf_mem hrWf hrMem
+          simp only [valNoSpecCalls, valListNoSpecCalls_iff]
+          intro cell hcell
+          rcases cellsWf_mem hcells1 hcell with ⟨_, hcWf⟩
+          exact valWf_scalar_noSpecCalls hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | _ =>
+    exact isSimplePrimVal_noSpecCalls prog
+      (evalExtPrimOpTimeColl_other_simple (by intro h; cases h) (by intro h; cases h)
+        (by intro _ h; cases h) (by intro _ h; cases h) hev)
+
+private theorem evalExtPrimOpStats_noSpecCalls {prog : Program} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hns : valListNoSpecCalls prog vs = true)
+    (hev : evalExtPrimOpStats op vs = .ok v) :
+    valNoSpecCalls prog v = true := by
+  cases op with
+  | tableColSum col =>
+    exact isSimpleScalarVal_noSpecCalls prog (evalExtPrimOpStats_tableCol_scalar (.inl ⟨col, rfl⟩) hev)
+  | tableColMean col =>
+    exact isSimpleScalarVal_noSpecCalls prog (evalExtPrimOpStats_tableCol_scalar (.inr (.inl ⟨col, rfl⟩)) hev)
+  | tableColStddev col =>
+    exact isSimpleScalarVal_noSpecCalls prog (evalExtPrimOpStats_tableCol_scalar (.inr (.inr ⟨col, rfl⟩)) hev)
+  | recordField typeName _ idx =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        all_goals (
+          split at hev <;> try contradiction
+          all_goals try (split at hev <;> try contradiction)
+          all_goals try (split at hev <;> try contradiction)
+          all_goals first
+            | contradiction
+            | (injection hev with e; subst e;
+               try (simp only [valListNoSpecCalls, valNoSpecCalls, Bool.and_eq_true] at hns;
+                    rw [valListNoSpecCalls_iff] at hns;
+                    exact hns.1 _ (List.mem_of_getElem? ‹_›));
+               try rfl)
+        )
+      | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | tableBuildDynamic schema =>
+    unfold evalExtPrimOpStats at hev; dsimp only at hev
+    split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+  | tableCoerce target =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpStats] at hev
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+    | nil => simp [evalExtPrimOpStats] at hev
+  | linearModelPredict =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons b tl2 =>
+        cases tl2 with
+        | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+        | nil =>
+          cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+          split at hev <;> first | contradiction | (injection hev with e; subst e; rfl)
+      | nil => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | _ =>
+    unfold evalExtPrimOpStats at hev
+    split at hev <;>
+      repeat ((try dsimp only at hev); first | contradiction | (split at hev <;> try contradiction))
+
+private theorem evalExtPrimOpReportMisc_noSpecCalls {prog : Program} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpReportMisc op vs = .ok v) :
+    valNoSpecCalls prog v = true :=
+  isSimplePrimVal_noSpecCalls prog (evalExtPrimOpReportMisc_simple hev)
+
+private theorem evalExtPrimOp_noSpecCalls {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hns : valListNoSpecCalls prog vs = true)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOp op vs = .ok v) :
+    valNoSpecCalls prog v = true := by
+  unfold evalExtPrimOp at hev
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact evalExtPrimOpArith1_noSpecCalls hev
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact evalExtPrimOpArith2_noSpecCalls hev
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact evalExtPrimOpText1_noSpecCalls hev
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact evalExtPrimOpTimeColl_noSpecCalls hd hns hwf hev
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact evalExtPrimOpStats_noSpecCalls hns hev
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact evalExtPrimOpReportMisc_noSpecCalls hev
+
+private theorem evalPrimOp_noSpecCalls {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : PrimOp} {vs : List Val} {v : Val}
+    (hns : valListNoSpecCalls prog vs = true)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalPrimOp op vs = .ok v) :
+    valNoSpecCalls prog v = true := by
+  have hns0 := hns
   unfold evalPrimOp at hev
   split at hev
   all_goals (try simp only [valListNoSpecCalls, valNoSpecCalls, Bool.and_eq_true] at hns)
@@ -2451,6 +4119,9 @@ private theorem evalPrimOp_noSpecCalls {prog : Program} {op : PrimOp} {vs : List
     | exact flattenValLists_noSpecCalls hns.1 ‹flattenValLists _ = some _›
     | exact buildPairs_noSpecCalls hns ‹buildPairs _ = some _›
     | exact valPairsNoSpecCalls_snd hns.1 _ (List.mem_of_find?_eq_some ‹List.find? _ _ = some _›)
+    | exact retagValToTy_noSpecCalls prog _ _ hns.1
+    | exact (by rw [valListNoSpecCalls_iff] at hns; exact hns.1 _ (List.mem_of_getElem? ‹_›))
+    | exact evalExtPrimOp_noSpecCalls hd hns0 hwf hev
   )
 
 private theorem checkedInt_noSpecCalls {prog : Program} {n : Int} {v : Val}
@@ -2459,22 +4130,112 @@ private theorem checkedInt_noSpecCalls {prog : Program} {n : Int} {v : Val}
   · injection h with h; rw [← h]; rfl
   · nomatch h
 
-private theorem evalHostOp_noSpecCalls {prog : Program} {op : HostOp}
+private theorem evalExtHostOpWritePrivate_noSpecCalls {prog : Program} {tg : WritePrivateTarget}
+    {args : List Val} {w : World} :
+    outcomeNoSpecCalls prog (evalExtHostOpWritePrivate tg args w) := by
+  cases tg <;> unfold evalExtHostOpWritePrivate
+  all_goals split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeNoSpecCalls_stopped _ _ _ | exact outcomeNoSpecCalls_wrong _ | exact outcomeNoSpecCalls_ok rfl)
+
+private theorem evalExtHostOpFilesDb_noSpecCalls {prog : Program} {op : ExtHostOp}
+    {args : List Val} {w : World} :
+    outcomeNoSpecCalls prog (evalExtHostOpFilesDb prog op args w) := by
+  unfold evalExtHostOpFilesDb
+  split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeNoSpecCalls_stopped _ _ _ | exact outcomeNoSpecCalls_wrong _ | exact outcomeNoSpecCalls_ok rfl)
+
+private theorem evalExtHostOpNetJson_noSpecCalls {prog : Program} {op : ExtHostOp}
+    {args : List Val} {w : World} :
+    outcomeNoSpecCalls prog (evalExtHostOpNetJson prog op args w) := by
+  unfold evalExtHostOpNetJson
+  split
+  all_goals try contradiction
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals try ((try dsimp only); split; all_goals try contradiction)
+  all_goals (first | exact outcomeNoSpecCalls_stopped _ _ _ | exact outcomeNoSpecCalls_wrong _ | exact outcomeNoSpecCalls_ok rfl)
+
+private theorem evalExtHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : ExtHostOp}
     {args : List Val} {w : World}
+    (hsafeOp : extHostOpSafeForNI L op = true) :
+    outcomeNoSpecCalls prog (evalExtHostOp prog op args w) := by
+  unfold evalExtHostOp
+  cases op with
+  | writePrivate tg => exact evalExtHostOpWritePrivate_noSpecCalls
+  | argsFirst =>
+    dsimp only [evalExtHostOpFakeIO]
+    split <;> first | trivial | rfl | (split <;> rfl)
+  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    simp [extHostOpSafeForNI] at hsafeOp
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact evalExtHostOpFilesDb_noSpecCalls
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact evalExtHostOpNetJson_noSpecCalls
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeNoSpecCalls_stopped _ _ _
+
+private theorem evalHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : HostOp}
+    {args : List Val} {w : World}
+    (hsafeOp : hostOpSafeForNI L op = true)
     (hns : valListNoSpecCalls prog args = true) :
     outcomeNoSpecCalls prog (evalHostOp prog op args w) := by
-  unfold evalHostOp
-  split
-  · simp only [outcomeNoSpecCalls, valNoSpecCalls]
-    rw [valListNoSpecCalls_iff]
-    intro v hv; rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; rfl
-  all_goals (try simp only [valListNoSpecCalls, Bool.and_eq_true] at hns)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals ((try simp only []); try split)
-  all_goals (try simp only [outcomeNoSpecCalls, valNoSpecCalls])
-  all_goals (first | rfl | trivial | exact hns.2.1 | exact checkedInt_noSpecCalls ‹_›)
+  cases op with
+  | ext eop =>
+    dsimp only [hostOpSafeForNI] at hsafeOp
+    unfold evalHostOp
+    exact evalExtHostOp_noSpecCalls hsafeOp
+  | declassifyApprove clearTags =>
+    unfold evalHostOp
+    cases args with
+    | cons v1 tl1 =>
+      cases v1 <;> try trivial
+      cases tl1 with
+      | cons v2 tl2 =>
+        cases tl2 with
+        | cons v3 tl3 =>
+          cases v3 <;> try trivial
+          cases tl3 with
+          | nil =>
+            simp only [valListNoSpecCalls, Bool.and_eq_true] at hns
+            exact stripTagsFromVal_noSpecCalls prog clearTags v2 hns.2.1
+          | cons _ _ => trivial
+        | nil => trivial
+      | nil => trivial
+    | nil => trivial
+  | _ =>
+    unfold evalHostOp
+    split
+    · simp only [outcomeNoSpecCalls, valNoSpecCalls]
+      rw [valListNoSpecCalls_iff]
+      intro v hv; rw [List.mem_map] at hv; rcases hv with ⟨_, _, rfl⟩; rfl
+    all_goals (try simp only [valListNoSpecCalls, Bool.and_eq_true] at hns)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals ((try simp only []); try split)
+    all_goals (try simp only [outcomeNoSpecCalls, valNoSpecCalls])
+    all_goals (first | rfl | trivial | exact hns.2.1 | exact checkedInt_noSpecCalls ‹_›)
 
 private theorem matchCaseVal_noSpecCalls {prog : Program} {armPc : TagSet}
     {sVal : Val} {scrutLTy : LTy} {cName : Ident} {typedVals : List (LTy × Val)}
@@ -2805,6 +4566,66 @@ theorem evalSummarizeGroups_world_and_safe {prog : Program} {L : TagSet}
       | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
         rw [hrest] at ih; exact ih
 
+private theorem evalSummaryPost_not_jumped {prog : Program} {tEnv : TyEnv}
+    {evalRE : List ColSpec → TableRow → RowExpr → PrimResult}
+    {cols : List ColSpec} {rows : List TableRow}
+    {derives : List (Ident × RowExpr × AggKind)} {drops : List Ident}
+    {l : Ident} {vs : List Val} {w : World} :
+    evalSummaryPost prog tEnv evalRE cols rows derives drops ≠ .jumped l vs w := by
+  induction derives generalizing cols rows with
+  | nil => simp [evalSummaryPost]
+  | cons hd tl ih =>
+    rcases hd with ⟨n, re, k⟩
+    intro h
+    unfold evalSummaryPost at h
+    cases h1 : checkRowExpr prog tEnv cols re <;> rw [h1] at h <;> try contradiction
+    dsimp only at h
+    cases h2 : evalArgOnGroupRows evalRE cols re rows <;> rw [h2] at h <;> try contradiction
+    dsimp only at h
+    cases h3 : applySummaryPostColRows cols n _ _ k _ rows <;> rw [h3] at h <;> try contradiction
+    exact ih h
+
+private theorem evalSummaryPost_props {prog : Program} {L : TagSet} {w1 : World} {colsOut : List ColSpec}
+    {env : TyEnv} {evalRE : List ColSpec → TableRow → RowExpr → PrimResult} :
+    ∀ {cols : List ColSpec} {rows : List TableRow}
+      {derives : List (Ident × RowExpr × AggKind)} {drops : List Ident},
+      let out :=
+        match evalSummaryPost prog env evalRE cols rows derives drops with
+        | .ok (.table resTV) _ => .ok (.table { cols := colsOut, rows := resTV.rows }) w1
+        | .ok _ _ => .wrong
+        | .stopped b _ => .stopped b w1
+        | .outOfFuel => .outOfFuel
+        | .failed m _ => .failed m w1
+        | .jumped l vs _ => .jumped l vs w1
+        | .wrong => .wrong
+      outcomeValSafe L out ∧ outcomeNoSpecCalls prog out ∧ outcomeWorldEq w1 out
+  | cols, rows, [], drops => by
+    simp [evalSummaryPost, outcomeValSafe, valSafeForNI, outcomeNoSpecCalls, valNoSpecCalls, outcomeWorldEq]
+  | cols, rows, (nm, re, kind) :: rest, drops => by
+    unfold evalSummaryPost
+    cases hre : checkRowExpr prog env cols re with
+    | error _ =>
+      dsimp only [outcomeValSafe, outcomeNoSpecCalls, outcomeWorldEq]
+      exact ⟨trivial, trivial, trivial⟩
+    | ok p =>
+      dsimp only
+      cases ha : evalArgOnGroupRows evalRE cols re rows with
+      | stopped b =>
+        dsimp only [outcomeValSafe, outcomeNoSpecCalls, outcomeWorldEq]
+        exact ⟨trivial, trivial, rfl⟩
+      | outOfFuel | wrong =>
+        dsimp only [outcomeValSafe, outcomeNoSpecCalls, outcomeWorldEq]
+        exact ⟨trivial, trivial, trivial⟩
+      | ok newVals =>
+        dsimp only
+        cases happ : applySummaryPostColRows cols nm p.1 p.2 kind newVals rows with
+        | none =>
+          dsimp only [outcomeValSafe, outcomeNoSpecCalls, outcomeWorldEq]
+          exact ⟨trivial, trivial, trivial⟩
+        | some pr =>
+          dsimp only
+          exact evalSummaryPost_props
+
 theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
     ∀ (fuel : Nat),
       ExprSafeAndConfinedAt fuel prog L ∧
@@ -2924,12 +4745,12 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
         | error _ => simp [hsc] at hchk
         | ok scrutLTy =>
           simp only [hsc] at hchk
-          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags with
+          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags with
           | error _ => simp [hsp] at hchk
           | ok specs =>
             simp only [hsp] at hchk
             split at hchk <;> try contradiction
-            cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.effectiveTags) inSpec specs arms with
+            cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec specs arms with
             | error _ => simp [ha] at hchk
             | ok _ =>
               rw [checkExpr_inSpec_true hsc]; dsimp only
@@ -2944,7 +4765,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                 dsimp only
                 rw [houtS] at hscWf hscSafe hscNs hscConf
                 cases hscWf with | ok hsValWf hw1 =>
-                cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.effectiveTags) with
+                cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.tags) with
                 | none => dsimp only; exact ⟨trivial, trivial, fun _ => trivial⟩
                 | some pair =>
                   rcases pair with ⟨cName, typedVals⟩
@@ -2962,7 +4783,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                       dsimp only at hbeq
                       have hcEq : cName = ac := (beq_iff_eq.mp hbeq).symm
                       subst hcEq
-                      rcases matchCaseVal_sound hsValWf hsp (armPc := pc.union scrutLTy.effectiveTags) with
+                      rcases matchCaseVal_sound hsValWf hsp (armPc := pc.union scrutLTy.tags) with
                         ⟨cName2, fieldLTys, typedVals2, hm2, hspecFind, htvLTys, htvWf⟩
                       rw [hm] at hm2; injection hm2 with hpEq; injection hpEq with hc2 htv2; subst hc2; subst htv2
                       rcases checkCaseArms_props ha with ⟨_, harmFindProp⟩
@@ -2987,7 +4808,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                       have htvSafe := matchCaseVal_safeForNI hsafeProg hscSink hscSafe hm
                       have htvNs := matchCaseVal_noSpecCalls hscNs hm
                       rcases envWf_armEntries binders
-                        (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags)))
+                        (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))
                         (typedVals.map Prod.snd) typedVals env
                         (by simp [hbindLen]) htvLTys rfl htvWf henvWf with
                         ⟨harmEnvWf, harmTyEq⟩
@@ -3024,7 +4845,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                               simp [List.zip_cons_cons, envNoSpecCalls, hp tv (.head _), ihb tvsTl (fun q hq => hp q (.tail _ hq))]
                         exact haux binders typedVals htvNs
                       rw [extendTyEnv, ← harmTyEq] at harmBodyChk
-                      rcases ihE hprog hsafeProg (armEntries ++ env) jenv (pc.union scrutLTy.effectiveTags) inSpec w1 armBody armLTy
+                      rcases ihE hprog hsafeProg (armEntries ++ env) jenv (pc.union scrutLTy.tags) inSpec w1 armBody armLTy
                         harmEnvWf harmEnvSafe harmEnvNs hjenvSafe hw1 harmSafeNs.1 harmSafeNs.2 harmBodyChk with ⟨hbSafe, hbNs, hbConf⟩
                       refine ⟨hbSafe, hbNs, fun hpcF => ?_⟩
                       have hw1Eq : w1 = w := hscConf hpcF; subst hw1Eq
@@ -3373,12 +5194,16 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
               (hsound.2.2.1 hprog env [] pc inSpec w' e' eLTy henvWf hw' he')
               (ihE hprog hsafeProg env [] pc inSpec w' e' eLTy henvWf henvSafe henvNs (by rfl) hw' hes' hns' he')
           have hseq := evalSeq_safe_and_confined (eval fuel' prog env pc) hseqStep hwWf hesafe.2 hens ha
+          have haWf := evalSeq_sound (eval fuel' prog env pc)
+            (fun w' e' eLTy hw' he' => hsound.2.2.1 hprog env [] pc inSpec w' e' eLTy henvWf hw' he') hwWf ha
+          have hdSortable : progDatasSortableForNI prog L = true := by
+            simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
           cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
           | aborted out => dsimp only; rw [hseqOut] at hseq; exact hseq
           | ok vs w1 =>
-            rw [hseqOut] at hseq; dsimp only
+            rw [hseqOut] at hseq haWf; dsimp only
             cases hp : evalPrimOp op vs with
-            | ok v => dsimp only; exact ⟨evalPrimOp_safeForNI hseq.1 hp, evalPrimOp_noSpecCalls hseq.2.1 hp, hseq.2.2.2⟩
+            | ok v => dsimp only; exact ⟨evalPrimOp_safeForNI hdSortable hseq.1 haWf.1 hp, evalPrimOp_noSpecCalls hdSortable hseq.2.1 haWf.1 hp, hseq.2.2.2⟩
             | stopped _ => dsimp only; exact ⟨trivial, trivial, hseq.2.2.2⟩
             | outOfFuel | wrong => dsimp only; exact ⟨trivial, trivial, fun _ => trivial⟩
       | rel plan =>
@@ -3410,7 +5235,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
           | ok vs w1 =>
             rw [hseqOut] at hseq; dsimp only
             rcases evalHostOp_safe_and_confined hesafe.1 hargSinks hseq.1 hchk (w := w1) with ⟨hhSafe, hhConf⟩
-            refine ⟨hhSafe, evalHostOp_noSpecCalls hseq.2.1, fun hpcF => ?_⟩
+            refine ⟨hhSafe, evalHostOp_noSpecCalls hesafe.1 hseq.2.1, fun hpcF => ?_⟩
             have hw1Eq : w1 = w := hseq.2.2.2 hpcF; subst hw1Eq
             exact hhConf hpcF
       | stop kind detail =>
@@ -3435,7 +5260,6 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
       | fail msgExpr =>
         dsimp only
         unfold checkExpr at hchk
-        split at hchk <;> try contradiction
         split at hchk <;> try contradiction
         simp only [bind, Except.bind] at hchk
         cases hm : checkExpr prog (envToTyEnv env) [] pc inSpec msgExpr with
@@ -3493,8 +5317,59 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
     · intro hprog hsafeProg env pc inSpec w plan pTy henvWf henvSafe henvNs hwWf hpsafe hpns hchk
       unfold evalPlan
       cases plan with
-      | suppressSmallCells _ _ _ _ =>
-        simp [planSafeForNI] at hpsafe
+      | suppressSmallCells inp byCols minK distinctBy =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          rcases ihP hprog hsafeProg env pc inSpec w inp inP henvWf henvSafe henvNs hwWf hpsafe hpns hi with ⟨hiSafe, hiNs, hiConf⟩
+          cases houtI : evalPlan fuel' prog env pc w inp with
+          | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+            try dsimp only; rw [houtI] at hiSafe hiNs hiConf; exact ⟨hiSafe, hiNs, hiConf⟩
+          | ok iv w1 =>
+            try dsimp only
+            rw [houtI] at hiConf
+            cases iv <;> (try dsimp only) <;> try exact ⟨trivial, trivial, fun _ => trivial⟩
+            refine ⟨?_, ?_, fun hpcF => ?_⟩
+            · repeat (first | rfl | trivial | split)
+            · repeat (first | rfl | trivial | split)
+            · have hw1Eq : w1 = w := hiConf hpcF; subst hw1Eq
+              repeat (first | rfl | trivial | split)
+      | shuffle inp seedExpr =>
+        dsimp only
+        simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
+        simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+        | error _ => simp [hi] at hchk
+        | ok inP =>
+          simp only [hi] at hchk
+          cases hs : checkExpr prog (envToTyEnv env) [] pc inSpec seedExpr with
+          | error _ => simp [hs] at hchk
+          | ok seedLTy =>
+            have hiWf := hsound.2.2.2.2 hprog env pc inSpec w inp inP henvWf hwWf hi
+            rcases ihP hprog hsafeProg env pc inSpec w inp inP henvWf henvSafe henvNs hwWf hpsafe.1 hpns.1 hi with ⟨hiSafe, hiNs, hiConf⟩
+            cases houtI : evalPlan fuel' prog env pc w inp with
+            | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+              try dsimp only; rw [houtI] at hiSafe hiNs hiConf; exact ⟨hiSafe, hiNs, hiConf⟩
+            | ok iv w1 =>
+              try dsimp only
+              rw [houtI] at hiWf hiConf
+              cases hiWf with | ok _ hw1 =>
+              cases iv <;> (try dsimp only) <;> try exact ⟨trivial, trivial, fun _ => trivial⟩
+              rcases ihE hprog hsafeProg env [] pc inSpec w1 seedExpr seedLTy henvWf henvSafe henvNs (by rfl) hw1 hpsafe.2 hpns.2 hs with ⟨hsSafe, hsNs, hsConf⟩
+              cases houtS : eval fuel' prog env pc w1 seedExpr with
+              | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+                try dsimp only; rw [houtS] at hsSafe hsNs hsConf
+                refine ⟨hsSafe, hsNs, fun hpcF => ?_⟩
+                have hw1Eq : w1 = w := hiConf hpcF; subst hw1Eq; exact hsConf hpcF
+              | ok sv w2 =>
+                try dsimp only
+                rw [houtS] at hsConf
+                cases sv <;> (try dsimp only) <;> try exact ⟨trivial, trivial, fun _ => trivial⟩
+                refine ⟨rfl, rfl, fun hpcF => ?_⟩
+                exact (hsConf hpcF).trans (hiConf hpcF)
       | sourceExpr e =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -3562,8 +5437,9 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                     | some st =>
                       dsimp only
                       cases decide (st.schema.cols.map ColSpec.ty = schema.cols.map ColSpec.ty) <;> rfl
-      | select inp _ | drop inp _ | rename inp _ | distinct inp _ | sort inp _
-      | limit inp _ | groupBy inp _ | suppressSmallGroups inp _ _ _ | crosstab inp _ _ _ _ | redact inp _ _ =>
+      | select inp _ | drop inp _ | rename inp _ | distinct inp _ | dedupeBy inp _ _ _ | sort inp _
+      | limit inp _ | groupBy inp _ | suppressSmallGroups inp _ _ _ | pivotLonger inp _ _ _ _ _
+      | crosstab inp _ _ _ _ | redact inp _ _ =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
         cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
@@ -3748,7 +5624,39 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
               · repeat (first | rfl | trivial | split)
               · have hw1Eq : w1 = w := hiConf hpcF; subst hw1Eq
                 repeat (first | rfl | trivial | split)
-      | pseudonymize inp col secretExpr =>
+      | summaryPost inp derives drops =>
+        dsimp only
+        simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
+        rw [checkPlan_inSpec_true hchk]; try dsimp only
+        cases pTy with
+        | dynamic _ => try dsimp only; exact ⟨trivial, trivial, fun _ => trivial⟩
+        | table outTT =>
+          try dsimp only
+          unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+          cases hi : checkPlan prog (envToTyEnv env) pc inSpec inp with
+          | error _ => simp [hi] at hchk
+          | ok inP =>
+            rcases ihP hprog hsafeProg env pc inSpec w inp inP henvWf henvSafe henvNs hwWf hpsafe.1 hpns hi with ⟨hiSafe, hiNs, hiConf⟩
+            cases houtI : evalPlan fuel' prog env pc w inp with
+            | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+              try dsimp only; rw [houtI] at hiSafe hiNs hiConf; exact ⟨hiSafe, hiNs, hiConf⟩
+            | ok iv w1 =>
+              try dsimp only
+              rw [houtI] at hiConf
+              cases iv with
+              | table tv =>
+                dsimp only
+                have hsp := evalSummaryPost_props (prog := prog) (L := L) (w1 := w1) (colsOut := outTT.cols)
+                  (env := envToTyEnv env) (evalRE := evalRowExpr fuel' prog env)
+                  (cols := tv.cols) (rows := tv.rows) (derives := derives) (drops := drops)
+                dsimp only at hsp
+                refine ⟨hsp.1, hsp.2.1, fun hpcF => ?_⟩
+                have hw1Eq : w1 = w := hiConf hpcF; subst hw1Eq
+                exact hsp.2.2
+              | _ =>
+                dsimp only
+                exact ⟨trivial, trivial, fun _ => trivial⟩
+      | pseudonymize inp col secretExpr _ _ =>
         dsimp only
         simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
         simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
@@ -3943,7 +5851,6 @@ inductive ValPayloadEquiv (prog : Program) (L : TagSet) : Val → Val → Ty →
   | ctor {dName cName : Ident} {vs1 vs2 : List Val} {dDecl : DataDecl} {cDecl : CtorDecl}
       (hd : prog.findData? dName = some dDecl)
       (hc : dDecl.ctors.find? (fun c => c.name == cName) = some cDecl)
-      (heq : vs1 = vs2)
       (hvs : ValListEquiv prog L vs1 vs2 cDecl.fields) :
       ValPayloadEquiv prog L (.ctor dName cName vs1) (.ctor dName cName vs2) (.data dName)
   | table {tv1 tv2 : TableVal} {tt : TableTy}
@@ -3989,6 +5896,12 @@ inductive ValPayloadEquiv (prog : Program) (L : TagSet) : Val → Val → Ty →
       ValPayloadEquiv prog L (.capRawReadDB db) (.capRawReadDB db) (.rawReadDB db)
   | capHttpsAllow (h : CapHandle) (host : String) (allows : TagSet) :
       ValPayloadEquiv prog L (.capHttpsAllow h host allows) (.capHttpsAllow h host allows) (.httpsAllow host allows)
+  | capLocalHttpAllow (h : CapHandle) (target : LocalHttpTarget) (allows : TagSet) :
+      ValPayloadEquiv prog L (.capLocalHttpAllow h target allows) (.capLocalHttpAllow h target allows) (.localHttpAllow target allows)
+  | capS3Allow (h : CapHandle) (target : String) (allows : TagSet) :
+      ValPayloadEquiv prog L (.capS3Allow h target allows) (.capS3Allow h target allows) (.s3Allow target allows)
+  | capLocalSocketAllow (h : CapHandle) (target : LocalSocketTarget) (allows : TagSet) :
+      ValPayloadEquiv prog L (.capLocalSocketAllow h target allows) (.capLocalSocketAllow h target allows) (.localSocketAllow target allows)
   | capSecret (h : CapHandle) (name : String) :
       ValPayloadEquiv prog L (.capSecret h name) (.capSecret h name) (.secret name)
   | capDeclassify (allows : TagSet) :
@@ -4234,7 +6147,7 @@ private def valTagIdx : Val → Nat
   | .capArgs => 26 | .capClock => 27 | .capConsole _ _ => 28 | .capReadFiles _ => 29
   | .capWriteFiles _ _ _ => 30 | .capReadDB _ _ => 31 | .capWriteTable _ _ _ => 32
   | .capRawReadDB _ => 33 | .capHttpsAllow _ _ _ => 34 | .capSecret _ _ => 35
-  | .capDeclassify _ => 36
+  | .capDeclassify _ => 36 | .capLocalHttpAllow _ _ _ => 37 | .capLocalSocketAllow _ _ _ => 38 | .capS3Allow _ _ _ => 39
 
 private theorem valTagIdx_stripGroupMeta (v : Val) : valTagIdx (stripGroupMeta v) = valTagIdx v := by
   cases v <;> (try cases ‹TableVal›) <;> rfl
@@ -4343,12 +6256,193 @@ theorem isSortableLTyList_imp_isEquatableLTyList (ls : List LTy) (hs : isSortabl
   termination_by structural ls
 end
 
+private theorem TableTy.allColTags_subset_union_fullTags (datas : List DataDecl) (cols : List ColSpec) :
+    (TagSet.unionList (cols.map ColSpec.tags)).subset (TagSet.unionList (cols.map (ColSpec.fullTags datas))) = true := by
+  rw [TagSet.unionList_subset_iff]
+  intro ts hts
+  rw [List.mem_map] at hts
+  rcases hts with ⟨c, hc, rfl⟩
+  exact TagSet.subset_trans (TagSet.subset_union_left c.tags (c.ty.fullTags datas))
+    (TagSet.subset_unionList_of_mem (List.mem_map_of_mem hc))
+
+theorem TableTy.totalTags_subset_fullTags (datas : List DataDecl) (tt : TableTy) :
+    tt.totalTags.subset (tt.fullTags datas) = true := by
+  unfold TableTy.totalTags TableTy.allColTags TableTy.fullTags
+  simp only [TagSet.union_subset_iff, Bool.and_eq_true]
+  exact ⟨⟨TagSet.subset_trans (TagSet.subset_union_left _ _) (TagSet.subset_union_left _ _),
+          TagSet.subset_trans (TagSet.subset_union_right _ _) (TagSet.subset_union_left _ _)⟩,
+         TagSet.subset_trans (TableTy.allColTags_subset_union_fullTags datas tt.cols) (TagSet.subset_union_right _ _)⟩
+
+@[simp] theorem ScalarTy.fullTags_toTy (datas : List DataDecl) :
+    ∀ (s : ScalarTy), s.toTy.fullTags datas = s.fullTags datas
+  | .unit | .bool | .int | .decimal | .float | .text | .bytes
+  | .date | .timestamp | .duration | .data _ => rfl
+  | .option inner => ScalarTy.fullTags_toTy datas inner
+
+private theorem unionList_map_append {α : Type} (f : α → TagSet) :
+    ∀ (xs ys : List α) {L : TagSet},
+      (TagSet.unionList (xs.map f)).subset L = true →
+      (TagSet.unionList (ys.map f)).subset L = true →
+      (TagSet.unionList ((xs ++ ys).map f)).subset L = true
+  | xs, ys, _, hx, hy => by
+    rw [TagSet.unionList_subset_iff] at hx hy ⊢
+    intro t ht
+    rw [List.mem_map] at ht
+    rcases ht with ⟨a, ha, rfl⟩
+    rcases List.mem_append.mp ha with h1 | h2
+    · exact hx (f a) (List.mem_map_of_mem h1)
+    · exact hy (f a) (List.mem_map_of_mem h2)
+
+private theorem scalarTy_fullTags_subset_dataNames (datas : List DataDecl) :
+    ∀ (s : ScalarTy) {L : TagSet},
+      (∀ n ∈ s.dataNames, (datasTagBound datas n).subset L = true) →
+      (s.fullTags datas).subset L = true
+  | .data n, L, h => by
+    simp only [ScalarTy.fullTags]
+    exact h n (by simp [ScalarTy.dataNames])
+  | .option inner, L, h => scalarTy_fullTags_subset_dataNames datas inner h
+  | .unit, _, _ | .bool, _, _ | .int, _, _ | .decimal, _, _ | .float, _, _ | .text, _, _ | .bytes, _, _
+  | .date, _, _ | .timestamp, _, _ | .duration, _, _ => rfl
+
+private theorem tableTy_fullTags_subset_bound (datas : List DataDecl) (tt : TableTy) {L : TagSet}
+    (htot : tt.totalTags.subset L = true)
+    (hd : ∀ n ∈ tt.dataNames, (datasTagBound datas n).subset L = true) :
+    (tt.fullTags datas).subset L = true := by
+  unfold TableTy.totalTags TableTy.allColTags at htot
+  simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at htot
+  unfold TableTy.fullTags
+  simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff]
+  refine ⟨htot.1, ?_⟩
+  intro ts hts
+  rw [List.mem_map] at hts
+  rcases hts with ⟨c, hcIn, rfl⟩
+  simp only [ColSpec.fullTags, TagSet.union_subset_iff, Bool.and_eq_true]
+  refine ⟨htot.2 c.tags (List.mem_map_of_mem hcIn), scalarTy_fullTags_subset_dataNames datas c.ty ?_⟩
+  intro n hn
+  exact hd n (by simp only [TableTy.dataNames, List.mem_flatMap]; exact ⟨c, hcIn, hn⟩)
+
 mutual
-theorem ValPayloadEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
+private theorem ty_fullTags_subset_bound (datas : List DataDecl) :
+    ∀ {ty : Ty} {L : TagSet},
+      isEquatableTy ty = true →
+      ty.allTags.subset L = true →
+      (∀ n ∈ tyDataNames ty, (datasTagBound datas n).subset L = true) →
+      (ty.fullTags datas).subset L = true
+  | ty, L, heq, hall, hd => by
+    cases ty with
+    | unit | bool | int | decimal | float | text | bytes
+    | date | timestamp | duration | linearModel | statTest => rfl
+    | data n => exact hd n (by simp [tyDataNames])
+    | option inner => exact ty_fullTags_subset_bound (ty := inner) datas heq hall hd
+    | result okTy errTy =>
+      simp only [isEquatableTy, Ty.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+      simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨ty_fullTags_subset_bound datas heq.1 hall.1 (fun n hn => hd n (by simp [tyDataNames, hn])),
+             ty_fullTags_subset_bound datas heq.2 hall.2 (fun n hn => hd n (by simp [tyDataNames, hn]))⟩
+    | tuple elems => exact ltyList_fullTags_subset_bound datas heq hall hd
+    | list elem => exact lty_fullTags_subset_bound datas heq hall hd
+    | map k v =>
+      simp only [isEquatableTy, Ty.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+      simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨lty_fullTags_subset_bound datas heq.1 hall.1 (fun n hn => hd n (by simp [tyDataNames, hn])),
+             lty_fullTags_subset_bound datas heq.2 hall.2 (fun n hn => hd n (by simp [tyDataNames, hn]))⟩
+    | table tt => exact tableTy_fullTags_subset_bound datas tt hall hd
+    | _ => simp [isEquatableTy] at heq
+  termination_by ty _ _ _ _ => sizeOf ty
+
+private theorem lty_fullTags_subset_bound (datas : List DataDecl) :
+    ∀ {l : LTy} {L : TagSet},
+      isEquatableLTy l = true →
+      l.allTags.subset L = true →
+      (∀ n ∈ ltyDataNames l, (datasTagBound datas n).subset L = true) →
+      (l.fullTags datas).subset L = true
+  | .mk ty ts, L, heq, hall, hd => by
+    simp only [isEquatableLTy, LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    simp only [LTy.fullTags, TagSet.union_subset_iff, Bool.and_eq_true]
+    exact ⟨ty_fullTags_subset_bound datas heq hall.1 hd, hall.2⟩
+  termination_by l _ _ _ _ => sizeOf l
+
+private theorem ltyList_fullTags_subset_bound (datas : List DataDecl) :
+    ∀ {ls : List LTy} {L : TagSet},
+      isEquatableLTyList ls = true →
+      (LTy.allTagsList ls).subset L = true →
+      (∀ n ∈ ltyListDataNames ls, (datasTagBound datas n).subset L = true) →
+      (LTy.fullTagsList datas ls).subset L = true
+  | [], _, _, _, _ => rfl
+  | l :: ls, L, heq, hall, hd => by
+    simp only [isEquatableLTyList, LTy.allTagsList, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    simp only [LTy.fullTagsList, TagSet.union_subset_iff, Bool.and_eq_true]
+    exact ⟨lty_fullTags_subset_bound datas heq.1 hall.1 (fun n hn => hd n (by simp [ltyListDataNames, hn])),
+           ltyList_fullTags_subset_bound datas heq.2 hall.2 (fun n hn => hd n (by simp [ltyListDataNames, hn]))⟩
+  termination_by ls _ _ _ _ => sizeOf ls
+end
+
+theorem isDataFieldTagClosed_imp_fullTags_subset {datas : List DataDecl} {dName : Ident} {f : LTy} {L : TagSet}
+    (heq : isEquatableTy f.ty = true)
+    (hclosed : isDataFieldTagClosed datas dName f = true)
+    (hbound : (datasTagBound datas dName).subset L = true) :
+    (f.fullTags datas).subset L = true := by
+  cases f with | mk fty fts =>
+  unfold isDataFieldTagClosed at hclosed
+  simp only [Bool.and_eq_true, List.all_eq_true] at hclosed
+  exact lty_fullTags_subset_bound datas heq
+    (TagSet.subset_trans hclosed.1 hbound)
+    (fun n hn => TagSet.subset_trans (hclosed.2 n hn) hbound)
+
+private theorem isEquatableLTyList_and_fullTags_ctor {prog : Program} {dName : Ident}
+    {dDecl : DataDecl} {cDecl : CtorDecl} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    (hfd : prog.findData? dName = some dDecl)
+    (hfc : cDecl ∈ dDecl.ctors)
+    (hbound : (datasTagBound prog.datas dName).subset L = true) :
+    isEquatableLTyList cDecl.fields = true ∧
+    (LTy.fullTagsList prog.datas cDecl.fields).subset L = true := by
+  have hdCopy := hd
+  unfold progDatasSortableForNI at hdCopy
+  simp only [Bool.and_eq_true, List.all_eq_true] at hdCopy
+  have hdClosed : isDatasTagClosed prog.datas = true := hdCopy.1.1
+  have hfd0 := hfd
+  have hdnEq : dDecl.name = dName := by
+    unfold Program.findData? at hfd
+    generalize hds : prog.datas = ds at hfd
+    clear hds
+    induction ds with
+    | nil => contradiction
+    | cons d ds ih =>
+      simp only [List.find?] at hfd
+      cases hq : (d.name == dName) <;> simp [hq] at hfd
+      · exact ih hfd
+      · subst hfd; exact beq_iff_eq.mp hq
+  have hdMem : dDecl ∈ prog.datas := List.mem_of_find?_eq_some hfd0
+  have hrec : ∀ (fs : List LTy),
+      (∀ f ∈ fs, isSortableTy f.ty = true) →
+      (∀ f ∈ fs, isDataFieldTagClosed prog.datas dName f = true) →
+      isEquatableLTyList fs = true ∧ (LTy.fullTagsList prog.datas fs).subset L = true := by
+    intro fs hfsS hfsC
+    induction fs with
+    | nil => exact ⟨rfl, rfl⟩
+    | cons f rest ih =>
+      rcases f with ⟨fty, fts⟩
+      have heqF : isEquatableTy fty = true :=
+        isSortableTy_imp_isEquatableTy fty (hfsS ⟨fty, fts⟩ (.head _))
+      have hfullF : (LTy.fullTags prog.datas ⟨fty, fts⟩).subset L = true :=
+        isDataFieldTagClosed_imp_fullTags_subset heqF (hfsC ⟨fty, fts⟩ (.head _)) hbound
+      have htl := ih (fun g hg => hfsS g (.tail _ hg)) (fun g hg => hfsC g (.tail _ hg))
+      refine ⟨by simp [isEquatableLTyList, isEquatableLTy, heqF, htl.1], ?_⟩
+      simp only [LTy.fullTagsList, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨hfullF, htl.2⟩
+  refine hrec cDecl.fields (fun f hf => hdCopy.2 dDecl hdMem cDecl hfc f hf) ?_
+  intro f hf
+  unfold isDatasTagClosed at hdClosed
+  simp only [List.all_eq_true] at hdClosed
+  exact hdnEq ▸ hdClosed dDecl hdMem cDecl hfc f hf
+
+mutual
+theorem ValPayloadEquiv.fullTags_strip_eq {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {v1 v2 : Val} {ty : Ty}
     (heq : isEquatableTy ty = true)
-    (hall : ty.allTags.subset L = true)
+    (hall : (ty.fullTags prog.datas).subset L = true)
     (hp : ValPayloadEquiv prog L v1 v2 ty) :
     stripGroupMeta v1 = stripGroupMeta v2 := by
   cases hp with
@@ -4356,28 +6450,32 @@ theorem ValPayloadEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
   | date _ | timestamp _ | duration _ | optNone _
   | linearModel _ _ _ | statTest _ _ => rfl
   | optSome hu =>
-    simp only [isEquatableTy, Ty.allTags] at heq hall
-    exact congrArg Val.optSome (ValPayloadEquiv.allTags_strip_eq hd heq hall hu)
+    simp only [isEquatableTy, Ty.fullTags] at heq hall
+    exact congrArg Val.optSome (ValPayloadEquiv.fullTags_strip_eq hd heq hall hu)
   | resOk hu =>
-    simp only [isEquatableTy, Ty.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
-    exact congrArg Val.resOk (ValPayloadEquiv.allTags_strip_eq hd heq.1 hall.1 hu)
+    simp only [isEquatableTy, Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    exact congrArg Val.resOk (ValPayloadEquiv.fullTags_strip_eq hd heq.1 hall.1 hu)
   | resErr he =>
-    simp only [isEquatableTy, Ty.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
-    exact congrArg Val.resErr (ValPayloadEquiv.allTags_strip_eq hd heq.2 hall.2 he)
+    simp only [isEquatableTy, Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    exact congrArg Val.resErr (ValPayloadEquiv.fullTags_strip_eq hd heq.2 hall.2 he)
   | tuple hvs =>
-    simp only [isEquatableTy, Ty.allTags] at heq hall
-    exact congrArg Val.tuple (ValListEquiv.allTags_strip_eq hd heq hall hvs)
+    simp only [isEquatableTy, Ty.fullTags] at heq hall
+    exact congrArg Val.tuple (ValListEquiv.fullTags_strip_eq hd heq hall hvs)
   | list hvs =>
-    simp only [isEquatableTy, Ty.allTags] at heq hall
-    exact congrArg Val.list (ValAllEquiv.allTags_strip_eq hd heq hall hvs)
+    simp only [isEquatableTy, Ty.fullTags] at heq hall
+    exact congrArg Val.list (ValAllEquiv.fullTags_strip_eq hd heq hall hvs)
   | map hkvs =>
-    simp only [isEquatableTy, Ty.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
-    exact congrArg Val.map (ValPairsEquiv.allTags_strip_eq hd heq.1 heq.2 hall.1 hall.2 hkvs)
-  | @ctor tn cn vs1 vs2 _ _ _ _ heqVs _ =>
-    subst heqVs; rfl
+    simp only [isEquatableTy, Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    exact congrArg Val.map (ValPairsEquiv.fullTags_strip_eq hd heq.1 heq.2 hall.1 hall.2 hkvs)
+  | @ctor tn cn vs1 vs2 dDecl cDecl hfd hfc hvs =>
+    simp only [Ty.fullTags] at hall
+    rcases isEquatableLTyList_and_fullTags_ctor hd hfd (List.mem_of_find?_eq_some hfc) hall with
+      ⟨heqFs, hallFs⟩
+    exact congrArg (Val.ctor tn cn) (ValListEquiv.fullTags_strip_eq hd heqFs hallFs hvs)
   | @table tv1 tv2 tt ht =>
-    simp only [Ty.allTags] at hall
-    rcases ht.totalTags_cells_eq hall with ⟨hcols, hcells⟩
+    simp only [Ty.fullTags] at hall
+    have htot := TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas tt) hall
+    rcases ht.totalTags_cells_eq htot with ⟨hcols, hcells⟩
     cases tv1 with | mk c1 r1 =>
     cases tv2 with | mk c2 r2 =>
     dsimp only at hcols hcells
@@ -4385,7 +6483,7 @@ theorem ValPayloadEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
     simp only [stripGroupMeta]
     have hrowsEq : r1.map (fun r => ({ cells := r.cells, groupMeta := none } : TableRow)) =
         r2.map (fun r => ({ cells := r.cells, groupMeta := none } : TableRow)) := by
-      clear ht hall
+      clear ht hall htot
       induction r1 generalizing r2 with
       | nil => cases r2 <;> simp at hcells ⊢
       | cons x1 xs1 ih =>
@@ -4398,118 +6496,106 @@ theorem ValPayloadEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
   | _ => contradiction
   termination_by sizeOf v1
 
-theorem ValListEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
+theorem ValListEquiv.fullTags_strip_eq {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {vs1 vs2 : List Val} {ltys : List LTy}
     (heq : isEquatableLTyList ltys = true)
-    (hall : (LTy.allTagsList ltys).subset L = true)
+    (hall : (LTy.fullTagsList prog.datas ltys).subset L = true)
     (hvs : ValListEquiv prog L vs1 vs2 ltys) :
     stripGroupMetaList vs1 = stripGroupMetaList vs2 := by
   cases hvs with
   | nil => rfl
   | @cons _ _ _ _ l _ hv htl =>
-    cases l with | mk ty ts =>
-    have hvPay := hv.payload (by
-      simp only [LTy.allTagsList, LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at hall
-      exact hall.1.2)
-    simp only [isEquatableLTyList, isEquatableLTy, LTy.allTagsList, LTy.allTags,
+    cases l with | mk lty tyTs =>
+    simp only [isEquatableLTyList, isEquatableLTy, LTy.fullTagsList, LTy.fullTags,
       TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+    have hvPay := hv.payload hall.1.2
     exact congrArg2 List.cons
-      (ValPayloadEquiv.allTags_strip_eq hd heq.1 hall.1.1 hvPay)
-      (ValListEquiv.allTags_strip_eq hd heq.2 hall.2 htl)
+      (ValPayloadEquiv.fullTags_strip_eq hd heq.1 hall.1.1 hvPay)
+      (ValListEquiv.fullTags_strip_eq hd heq.2 hall.2 htl)
   termination_by sizeOf vs1
 
-theorem ValAllEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
-    (hd : progDatasSortableForNI prog L = true)
-    {vs1 vs2 : List Val} {elem : LTy}
-    (heq : isEquatableLTy elem = true)
-    (hall : elem.allTags.subset L = true)
-    (hvs : ValAllEquiv prog L vs1 vs2 elem) :
-    stripGroupMetaList vs1 = stripGroupMetaList vs2 := by
-  cases hvs with
-  | nil _ => rfl
-  | cons hv htl =>
-    cases elem with | mk ty ts =>
-    have heq' := heq
-    have hall' := hall
-    simp only [isEquatableLTy, LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
+theorem ValAllEquiv.fullTags_strip_eq {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ {vs1 vs2 : List Val} {elem : LTy},
+      isEquatableLTy elem = true →
+      (elem.fullTags prog.datas).subset L = true →
+      ValAllEquiv prog L vs1 vs2 elem →
+      stripGroupMetaList vs1 = stripGroupMetaList vs2
+  | _, _, _, _, _, .nil _ => rfl
+  | _, _, .mk ety eTs, heq, hall, .cons hv htl => by
+    have heq' : isEquatableLTy (.mk ety eTs) = true := heq
+    have hall' : ((LTy.mk ety eTs).fullTags prog.datas).subset L = true := hall
+    simp only [isEquatableLTy, LTy.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at heq hall
     exact congrArg2 List.cons
-      (ValPayloadEquiv.allTags_strip_eq hd heq hall.1 (hv.payload hall.2))
-      (ValAllEquiv.allTags_strip_eq hd heq' hall' htl)
-  termination_by sizeOf vs1
+      (ValPayloadEquiv.fullTags_strip_eq hd heq hall.1 (hv.payload hall.2))
+      (ValAllEquiv.fullTags_strip_eq hd heq' hall' htl)
+  termination_by vs1 _ _ _ _ _ => sizeOf vs1
 
-theorem ValPairsEquiv.allTags_strip_eq {prog : Program} {L : TagSet}
-    (hd : progDatasSortableForNI prog L = true)
-    {kvs1 kvs2 : List (Val × Val)} {kLTy vLTy : LTy}
-    (heqk : isEquatableLTy kLTy = true)
-    (heqv : isEquatableLTy vLTy = true)
-    (hallk : kLTy.allTags.subset L = true)
-    (hallv : vLTy.allTags.subset L = true)
-    (hkvs : ValPairsEquiv prog L kvs1 kvs2 kLTy vLTy) :
-    stripGroupMetaPairs kvs1 = stripGroupMetaPairs kvs2 := by
-  cases hkvs with
-  | nil _ _ => rfl
-  | cons hk hv htl =>
-    cases kLTy with | mk kt kts =>
-    cases vLTy with | mk vt vts =>
-    have heqk' := heqk; have heqv' := heqv
-    have hallk' := hallk; have hallv' := hallv
-    simp only [isEquatableLTy, LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heqk heqv hallk hallv
-    have hkEq := ValPayloadEquiv.allTags_strip_eq hd heqk hallk.1 (hk.payload hallk.2)
-    have hvEq := ValPayloadEquiv.allTags_strip_eq hd heqv hallv.1 (hv.payload hallv.2)
-    simp only [stripGroupMetaPairs, hkEq, hvEq]
-    congr 1
-    exact ValPairsEquiv.allTags_strip_eq hd heqk' heqv' hallk' hallv' htl
-  termination_by sizeOf kvs1
+theorem ValPairsEquiv.fullTags_strip_eq {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ {kvs1 kvs2 : List (Val × Val)} {kLTy vLTy : LTy},
+      isEquatableLTy kLTy = true →
+      isEquatableLTy vLTy = true →
+      (kLTy.fullTags prog.datas).subset L = true →
+      (vLTy.fullTags prog.datas).subset L = true →
+      ValPairsEquiv prog L kvs1 kvs2 kLTy vLTy →
+      stripGroupMetaPairs kvs1 = stripGroupMetaPairs kvs2
+  | _, _, _, _, _, _, _, _, .nil _ _ => rfl
+  | _, _, .mk kty kTs, .mk vty vTs, heqk, heqv, hallk, hallv, .cons hk hv htl => by
+    have heqk' : isEquatableLTy (.mk kty kTs) = true := heqk
+    have heqv' : isEquatableLTy (.mk vty vTs) = true := heqv
+    have hallk' : ((LTy.mk kty kTs).fullTags prog.datas).subset L = true := hallk
+    have hallv' : ((LTy.mk vty vTs).fullTags prog.datas).subset L = true := hallv
+    simp only [isEquatableLTy, LTy.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at heqk heqv hallk hallv
+    have hkEq := ValPayloadEquiv.fullTags_strip_eq hd heqk hallk.1 (hk.payload hallk.2)
+    have hvEq := ValPayloadEquiv.fullTags_strip_eq hd heqv hallv.1 (hv.payload hallv.2)
+    exact congrArg2 List.cons (congrArg2 Prod.mk hkEq hvEq)
+      (ValPairsEquiv.fullTags_strip_eq hd heqk' heqv' hallk' hallv' htl)
+  termination_by kvs1 _ _ _ _ _ _ _ _ => sizeOf kvs1
 end
 
-theorem LTy.effectiveTags_eq_allTags_of_equatable {lty : LTy} (heq : isEquatableTy lty.ty = true) :
-    lty.effectiveTags = lty.allTags := by
-  cases lty with | mk ty ts =>
-  cases ty <;> try rfl
-  all_goals simp [isEquatableTy] at heq
-
-theorem ValEquiv.effectiveTags_strip_eq {prog : Program} {L : TagSet}
+theorem ValEquiv.fullTags_strip_eq {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {v1 v2 : Val} {lty : LTy}
     (heq : isEquatableTy lty.ty = true)
-    (heff : lty.effectiveTags.subset L = true)
+    (hfull : (prog.ltyFullTags lty).subset L = true)
     (hv : ValEquiv prog L v1 v2 lty) :
     stripGroupMeta v1 = stripGroupMeta v2 := by
-  rw [LTy.effectiveTags_eq_allTags_of_equatable heq] at heff
   cases lty with | mk ty ts =>
-  simp only [LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true] at heff
-  exact ValPayloadEquiv.allTags_strip_eq hd heq heff.1 (hv.payload heff.2)
+  unfold Program.ltyFullTags LTy.fullTags at hfull
+  simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+  exact ValPayloadEquiv.fullTags_strip_eq hd heq hfull.1 (hv.payload hfull.2)
 
-theorem ValEquiv.effectiveTags_valEq {prog : Program} {L : TagSet}
+theorem ValEquiv.fullTags_valEq {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {a1 a2 b1 b2 : Val} {la lb : LTy}
     (heqA : isEquatableTy la.ty = true)
     (heqB : isEquatableTy lb.ty = true)
-    (heffA : la.effectiveTags.subset L = true)
-    (heffB : lb.effectiveTags.subset L = true)
+    (hfullA : (prog.ltyFullTags la).subset L = true)
+    (hfullB : (prog.ltyFullTags lb).subset L = true)
     (ha : ValEquiv prog L a1 a2 la)
     (hb : ValEquiv prog L b1 b2 lb) :
     valEq a1 b1 = valEq a2 b2 := by
   rw [← valEq_stripGroupMeta a1 b1, ← valEq_stripGroupMeta a2 b2,
-      ha.effectiveTags_strip_eq hd heqA heffA,
-      hb.effectiveTags_strip_eq hd heqB heffB]
+      ha.fullTags_strip_eq hd heqA hfullA,
+      hb.fullTags_strip_eq hd heqB hfullB]
 
-theorem ValEquiv.effectiveTags_renderPublicVal {prog : Program} {L : TagSet}
+theorem ValEquiv.fullTags_renderPublicVal {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {v1 v2 : Val} {lty : LTy}
     (heq : isEquatableTy lty.ty = true)
-    (heff : lty.effectiveTags.subset L = true)
+    (hfull : (prog.ltyFullTags lty).subset L = true)
     (hv : ValEquiv prog L v1 v2 lty) :
     renderPublicVal v1 = renderPublicVal v2 := by
   rw [← renderPublicVal_stripGroupMeta v1, ← renderPublicVal_stripGroupMeta v2,
-      hv.effectiveTags_strip_eq hd heq heff]
+      hv.fullTags_strip_eq hd heq hfull]
 
-theorem ValEquiv.effectiveTags_sortable_eq {prog : Program} {L : TagSet}
+theorem ValEquiv.fullTags_sortable_eq {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {v1 v2 : Val} {lty : LTy}
     (hs : isSortableTy lty.ty = true)
-    (heff : lty.effectiveTags.subset L = true)
+    (hfull : (prog.ltyFullTags lty).subset L = true)
     (hv : ValEquiv prog L v1 v2 lty) :
     v1 = v2 := by
   have heq : isEquatableTy lty.ty = true :=
@@ -4517,7 +6603,7 @@ theorem ValEquiv.effectiveTags_sortable_eq {prog : Program} {L : TagSet}
   have hs1 := stripGroupMeta_eq_of_sortable (valWf_sortable hd hv.wf_left hs)
   have hs2 := stripGroupMeta_eq_of_sortable (valWf_sortable hd hv.wf_right hs)
   rw [← hs1, ← hs2]
-  exact hv.effectiveTags_strip_eq hd heq heff
+  exact hv.fullTags_strip_eq hd heq hfull
 
 /-! ### `WorldEquiv` and Observable `ExecReport` Equality -/
 
@@ -4580,12 +6666,14 @@ def planRespectsDB (w : World) : Plan → Prop
     (∀ st ∈ w.realDBTables, st.tableName = tableName → st.schema = schema) ∧
     (∀ fdb ∈ w.fakeDBs, ∀ st ∈ fdb.tables, st.tableName = tableName → st.schema = schema)
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
-  | .distinct p _ | .sort p _ | .limit p _ | .groupBy p _
-  | .summarize p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .crosstab p _ _ _ _
+  | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
+  | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
+  | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
+  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planRespectsDB w p
   | .join _ l r _ _ | .union l r => planRespectsDB w l ∧ planRespectsDB w r
-  | .pseudonymize p _ sec => planRespectsDB w p ∧ exprRespectsDB w sec
+  | .shuffle p seed => planRespectsDB w p ∧ exprRespectsDB w seed
+  | .pseudonymize p _ sec _ _ => planRespectsDB w p ∧ exprRespectsDB w sec
 end
 
 def progRespectsDB (w : World) (prog : Program) : Prop :=
@@ -4729,13 +6817,13 @@ theorem ValPayloadEquiv.refl_of_sortable {prog : Program} {L : TagSet}
     case ctor dName cName _ _ cDecl hfindD hfindC hvs =>
       have hdAll : ∀ d ∈ prog.datas, ∀ c ∈ d.ctors, ∀ f ∈ c.fields, isSortableTy f.ty = true := by
         unfold progDatasSortableForNI at hd
-        simp only [List.all_eq_true] at hd
+        simp only [Bool.and_eq_true, List.all_eq_true] at hd
         intro d hdMem c hcMem f hfMem
-        exact hd d hdMem c hcMem f hfMem
+        exact hd.2 d hdMem c hcMem f hfMem
       have hfieldsS : isSortableLTyList cDecl.fields = true :=
         isSortableLTyList_of_forall (fun f hf =>
           hdAll _ (List.mem_of_find?_eq_some hfindD) _ (List.mem_of_find?_eq_some hfindC) f hf)
-      exact .ctor hfindD hfindC rfl (ValListEquiv.refl_of_sortable hd hvs hfieldsS)
+      exact .ctor hfindD hfindC (ValListEquiv.refl_of_sortable hd hvs hfieldsS)
     case linearModel s i r2 => exact .linearModel s i r2
     case statTest s p => exact .statTest s p
     all_goals contradiction
@@ -4828,6 +6916,33 @@ theorem valListEquiv_three {prog L vs1 vs2 l1 l2 l3}
         cases htl3
         exact ⟨_, _, _, _, _, _, rfl, rfl, ha, hb, hc⟩
 
+theorem valListEquiv_four {prog L vs1 vs2 l1 l2 l3 l4}
+    (h : ValListEquiv prog L vs1 vs2 [l1, l2, l3, l4]) :
+    ∃ a1 a2 b1 b2 c1 c2 d1 d2, vs1 = [a1, b1, c1, d1] ∧ vs2 = [a2, b2, c2, d2] ∧
+      ValEquiv prog L a1 a2 l1 ∧ ValEquiv prog L b1 b2 l2 ∧
+      ValEquiv prog L c1 c2 l3 ∧ ValEquiv prog L d1 d2 l4 := by
+  cases h with | cons ha htl =>
+    cases htl with | cons hb htl2 =>
+      cases htl2 with | cons hc htl3 =>
+        cases htl3 with | cons hd htl4 =>
+          cases htl4
+          exact ⟨_, _, _, _, _, _, _, _, rfl, rfl, ha, hb, hc, hd⟩
+
+theorem valListEquiv_five {prog L vs1 vs2 l1 l2 l3 l4 l5}
+    (h : ValListEquiv prog L vs1 vs2 [l1, l2, l3, l4, l5]) :
+    ∃ a1 a2 b1 b2 c1 c2 d1 d2 e1 e2,
+      vs1 = [a1, b1, c1, d1, e1] ∧ vs2 = [a2, b2, c2, d2, e2] ∧
+      ValEquiv prog L a1 a2 l1 ∧ ValEquiv prog L b1 b2 l2 ∧
+      ValEquiv prog L c1 c2 l3 ∧ ValEquiv prog L d1 d2 l4 ∧
+      ValEquiv prog L e1 e2 l5 := by
+  cases h with | cons ha htl =>
+    cases htl with | cons hb htl2 =>
+      cases htl2 with | cons hc htl3 =>
+        cases htl3 with | cons hd htl4 =>
+          cases htl4 with | cons he htl5 =>
+            cases htl5
+            exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, rfl, ha, hb, hc, hd, he⟩
+
 theorem ValAllEquiv.length_eq {prog L} :
     ∀ {vs1 vs2 elem}, ValAllEquiv prog L vs1 vs2 elem → vs1.length = vs2.length
   | [], [], _, .nil _ => rfl
@@ -4906,22 +7021,250 @@ theorem checkLiteral_pc_subset_tags {prog : Program} {pc : TagSet} {lit : Litera
   all_goals (try (split at hchk <;> try contradiction))
   all_goals (injection hchk with h; subst h; exact TagSet.subset_refl pc)
 
+private theorem checkExtPrimOpArith1_pc_subset_tags {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpArith1 pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpArith1 at hchk
+  split at hchk <;> first | contradiction | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+
+private theorem checkExtPrimOpArith2_pc_subset_tags {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpArith2 pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpArith2 at hchk
+  split at hchk <;> first | contradiction | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+
+private theorem checkExtPrimOpText1_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpText1 prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpText1 at hchk
+  split at hchk
+  · split at hchk
+    · injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht]
+    · split at hchk <;> try contradiction
+      injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht]
+  all_goals first | contradiction | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+
+@[simp] theorem LTy.tags_addTags (extra : TagSet) (l : LTy) :
+    (l.addTags extra).tags = l.tags.union extra := by
+  cases l; rfl
+
+@[simp] theorem LTy.ty_addTags (extra : TagSet) (l : LTy) :
+    (l.addTags extra).ty = l.ty := by
+  cases l; rfl
+
+private theorem checkExtPrimOpTimeColl_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpTimeColl prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpTimeColl at hchk
+  split at hchk
+  all_goals try contradiction
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals (
+    try dsimp only at hchk
+    injection hchk with h; subst h
+    (try repeat rw [LTy.tags_addTags])
+    rw [TagSet.subset_iff]; intro t ht
+    simp [LTy.tags, TagSet.mem_union, ht]
+  )
+
+private theorem checkExtPrimOpStats_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpStats prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpStats at hchk
+  split at hchk
+  all_goals try contradiction
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals (
+    try dsimp only at hchk
+    injection hchk with h; subst h
+    (try repeat rw [LTy.tags_addTags])
+    rw [TagSet.subset_iff]; intro t ht
+    simp [LTy.tags, TagSet.mem_union, ht]
+  )
+
+private theorem checkExtPrimOpReportMisc_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpReportMisc prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpReportMisc at hchk
+  split at hchk
+  all_goals try contradiction
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals (
+    try dsimp only at hchk
+    injection hchk with h; subst h
+    (try repeat rw [LTy.tags_addTags])
+    rw [TagSet.subset_iff]; intro t ht
+    simp [LTy.tags, TagSet.mem_union, ht]
+  )
+
+private theorem checkExtPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOp prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOp at hchk
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact checkExtPrimOpArith1_pc_subset_tags hchk
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact checkExtPrimOpArith2_pc_subset_tags hchk
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact checkExtPrimOpText1_pc_subset_tags hchk
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact checkExtPrimOpTimeColl_pc_subset_tags hchk
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact checkExtPrimOpStats_pc_subset_tags hchk
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact checkExtPrimOpReportMisc_pc_subset_tags hchk
+
 theorem checkPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : PrimOp}
     {args : List LTy} {lty : LTy}
     (hchk : checkPrimOp prog pc op args = .ok lty) :
     pc.subset lty.tags = true := by
   unfold checkPrimOp at hchk
   split at hchk
+  all_goals try contradiction
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
+  all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
   all_goals (
+    try dsimp only at hchk
+    first
+    | exact checkExtPrimOp_pc_subset_tags ‹checkExtPrimOp _ _ _ _ = .ok _›
+    | (injection hchk with h; subst h; (try repeat rw [LTy.tags_addTags]); rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, TagSet.mem_union, ht])
+  )
+
+private theorem checkExtHostOpWritePrivate_pc_subset_tags {prog : Program} {pc : TagSet}
+    {tg : WritePrivateTarget} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpWritePrivate prog pc tg args = .ok lty) :
+    pc.subset lty.tags = true := by
+  cases tg <;> unfold checkExtHostOpWritePrivate at hchk <;> dsimp only at hchk <;>
     repeat (
-      (try dsimp only at hchk)
       first
       | contradiction
-      | (injection hchk with h; subst h)
+      | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
       | (split at hchk <;> try contradiction)
     )
-  )
-  all_goals (rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+
+private theorem checkExtHostOpFakeIO_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpFakeIO prog pc inSpec op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtHostOpFakeIO at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOpFakeNet_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpFakeNet prog pc inSpec op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtHostOpFakeNet at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOpFilesDb_pc_subset_tags {prog : Program} {pc : TagSet}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpFilesDb prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtHostOpFilesDb at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOpNetJson_pc_subset_tags {prog : Program} {pc : TagSet}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOpNetJson prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtHostOpNetJson at hchk
+  split at hchk <;>
+    repeat (
+      try dsimp only at hchk
+      first
+      | contradiction
+      | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+      | (simp only [bind, Except.bind] at hchk; split at hchk <;> try contradiction)
+      | (split at hchk <;> try contradiction)
+    )
+
+private theorem checkExtHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {args : List LTy} {lty : LTy}
+    (hchk : checkExtHostOp prog pc inSpec op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtHostOp at hchk
+  cases op with
+  | writePrivate tg => exact checkExtHostOpWritePrivate_pc_subset_tags hchk
+  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
+    exact checkExtHostOpFakeIO_pc_subset_tags hchk
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    exact checkExtHostOpFakeNet_pc_subset_tags hchk
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact checkExtHostOpFilesDb_pc_subset_tags hchk
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    exact checkExtHostOpNetJson_pc_subset_tags hchk
+  | fakeS3 _ _ | s3List | s3ReadParquet _ =>
+    unfold checkExtHostOpS3 at hchk
+    split at hchk <;> try contradiction
+    try dsimp only at hchk
+    repeat' (split at hchk <;> try contradiction)
+    all_goals injection hchk with h
+    all_goals subst lty
+    all_goals first
+      | exact TagSet.subset_union_right _ _
+      | exact TagSet.subset_trans (TagSet.subset_union_left _ _) (TagSet.subset_union_left _ _)
 
 theorem checkHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool}
     {op : HostOp} {args : List LTy} {lty : LTy}
@@ -4939,7 +7282,11 @@ theorem checkHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool
       | (split at hchk <;> try contradiction)
     )
   )
-  all_goals (rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+  all_goals (
+    first
+    | exact checkExtHostOp_pc_subset_tags ‹checkExtHostOp _ _ _ _ _ = .ok _›
+    | (rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+  )
 
 theorem lookupJoinEnv_mem {jenv : JoinEnv} {label : Ident} {sig : JoinSig}
     (hlook : lookupJoinEnv jenv label = some sig) :
@@ -4952,14 +7299,6 @@ theorem lookupJoinEnv_mem {jenv : JoinEnv} {label : Ident} {sig : JoinSig}
     split at hlook
     · rename_i heq; subst heq; injection hlook with h; subst h; exact .head _
     · exact .tail _ (ih hlook)
-
-@[simp] theorem LTy.tags_addTags (extra : TagSet) (l : LTy) :
-    (l.addTags extra).tags = l.tags.union extra := by
-  cases l; rfl
-
-@[simp] theorem LTy.ty_addTags (extra : TagSet) (l : LTy) :
-    (l.addTags extra).ty = l.ty := by
-  cases l; rfl
 
 theorem checkExpr_pc_subset_tags {prog : Program} :
     ∀ {env : TyEnv} {jenv : JoinEnv} {pc : TagSet} {inSpec : Bool} {e : Expr} {lty : LTy},
@@ -5168,7 +7507,6 @@ theorem checkExpr_pc_subset_tags {prog : Program} :
   | env, _, pc, inSpec, .fail msg, _, _, hchk => by
     unfold checkExpr at hchk
     split at hchk <;> try contradiction
-    split at hchk <;> try contradiction
     simp only [bind, Except.bind] at hchk
     cases hm : checkExpr prog env [] pc inSpec msg <;> rw [hm] at hchk <;> try contradiction
     dsimp only at hchk
@@ -5209,8 +7547,26 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     repeat (split at hchk <;> try contradiction)
     injection hchk with h; subst h
     rw [TagSet.subset_iff]; intro t ht; simp [planTyMainTags, ht]
-  | env, pc, inSpec, .suppressSmallCells _ _ _ _, _, hs, hchk => by
-    simp [planSafeForNI] at hs
+  | env, pc, inSpec, .suppressSmallCells inp byCols minK distinctBy, _, hs, hchk => by
+    unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+    cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+    dsimp only at hchk
+    rename_i inP; cases inP <;> try contradiction
+    dsimp only at hchk
+    repeat (split at hchk <;> try contradiction)
+    injection hchk with h; subst h
+    rw [TagSet.subset_iff]; intro t ht; simp [planTyMainTags, ht]
+  | env, pc, inSpec, .shuffle inp seedExpr, _, hs, hchk => by
+    simp only [planSafeForNI, Bool.and_eq_true] at hs
+    unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+    cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+    have ih := checkPlan_pc_subset_tags (plan := inp) hs.1 hi
+    dsimp only at hchk
+    cases hs2 : checkExpr prog env [] pc inSpec seedExpr <;> rw [hs2] at hchk <;> try contradiction
+    dsimp only at hchk
+    rename_i inP sLTy; cases inP <;> cases hsty : sLTy.ty <;> rw [hsty] at hchk <;> try contradiction
+    dsimp only [planTyMainTags] at ih hchk
+    injection hchk with h; subst h; exact ih
   | env, pc, inSpec, .crosstab inp rC cC vC fill, _, _, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -5230,6 +7586,7 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
   | env, pc, inSpec, .drop inp _, _, hs, hchk
   | env, pc, inSpec, .rename inp _, _, hs, hchk
   | env, pc, inSpec, .distinct inp _, _, hs, hchk
+  | env, pc, inSpec, .dedupeBy inp _ _ _, _, hs, hchk
   | env, pc, inSpec, .sort inp _, _, hs, hchk
   | env, pc, inSpec, .limit inp _, _, hs, hchk
   | env, pc, inSpec, .groupBy inp _, _, hs, hchk => by
@@ -5349,6 +7706,26 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     rw [TagSet.subset_iff]; intro t ht
     have h1 := (TagSet.subset_iff _ _).mp ih t ht
     simp [planTyMainTags, h1]
+  | env, pc, inSpec, .summaryPost inp derives drops, _, hs, hchk => by
+    simp only [planSafeForNI, Bool.and_eq_true] at hs
+    unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+    cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+    have ih := checkPlan_pc_subset_tags (plan := inp) hs.1 hi
+    rename_i inP; cases inP <;> try contradiction
+    dsimp only [planTyMainTags] at ih hchk
+    split at hchk <;> try contradiction
+    cases hd : applySummaryDerives prog env _ derives <;> rw [hd] at hchk <;> try contradiction
+    dsimp only at hchk
+    repeat (split at hchk <;> try contradiction)
+    injection hchk with h; subst h; exact ih
+  | env, pc, inSpec, .pivotLonger inp cols _ _ _ _, _, hs, hchk => by
+    unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+    cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+    have ih := checkPlan_pc_subset_tags (plan := inp) hs hi
+    rename_i inP; cases inP <;> try contradiction
+    dsimp only [planTyMainTags] at ih hchk
+    repeat (split at hchk <;> try contradiction)
+    injection hchk with h; subst h; exact ih
   | env, pc, inSpec, .pivotWider inp nf vf _ fill, _, hs, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -5375,7 +7752,7 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     cases hf : TableTy.findCol? _ col <;> rw [hf] at hchk <;> try contradiction
     dsimp only at hchk; split at hchk <;> try contradiction
     injection hchk with h; subst h; exact ih
-  | env, pc, inSpec, .pseudonymize inp col sec, _, hs, hchk => by
+  | env, pc, inSpec, .pseudonymize inp col sec _ _, _, hs, hchk => by
     simp only [planSafeForNI, Bool.and_eq_true] at hs
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -5385,6 +7762,7 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     dsimp only at hchk
     rename_i inP sLTy; cases inP <;> cases hsty : sLTy.ty <;> rw [hsty] at hchk <;> try contradiction
     dsimp only [planTyMainTags] at ih hchk
+    split at hchk <;> try contradiction
     cases hf : TableTy.findCol? _ col <;> rw [hf] at hchk <;> try contradiction
     dsimp only at hchk; split at hchk <;> try contradiction
     injection hchk with h; subst h; exact ih
@@ -5581,7 +7959,7 @@ private theorem mapGet_equiv {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {kLTy vLTy : LTy} {qKey1 qKey2 : Val} {qTs : TagSet}
     (heqK : isEquatableTy kLTy.ty = true)
-    (hkEff : kLTy.effectiveTags.subset L = true)
+    (hkFull : (prog.ltyFullTags kLTy).subset L = true)
     (hvLow : vLTy.tags.subset L = true)
     (hqLow : qTs.subset L = true)
     (hq : ValEquiv prog L qKey1 qKey2 (.mk kLTy.ty qTs)) :
@@ -5593,15 +7971,16 @@ private theorem mapGet_equiv {prog : Program} {L : TagSet}
         (.option vLTy.ty)
   | [], [], .nil _ _ => .optNone vLTy.ty
   | (k1, u1) :: r1, (k2, u2) :: r2, .cons hk hu htl => by
-    have hqEff : (LTy.mk kLTy.ty qTs).effectiveTags.subset L = true := by
-      rw [LTy.effectiveTags_eq_allTags]
-      simp only [LTy.allTags, TagSet.union_subset_iff, Bool.and_eq_true]
-      exact ⟨TagSet.subset_trans kLTy.ty_allTags_subset_effectiveTags hkEff, hqLow⟩
-    have hkeq := ValEquiv.effectiveTags_valEq (la := kLTy) (lb := .mk kLTy.ty qTs)
-      hd heqK heqK hkEff hqEff hk hq
+    have hqFull : (prog.ltyFullTags (.mk kLTy.ty qTs)).subset L = true := by
+      cases kLTy
+      unfold Program.ltyFullTags LTy.fullTags at hkFull ⊢
+      simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hkFull ⊢
+      exact ⟨hkFull.1, hqLow⟩
+    have hkeq := ValEquiv.fullTags_valEq (la := kLTy) (lb := .mk kLTy.ty qTs)
+      hd heqK heqK hkFull hqFull hk hq
     simp only [List.find?, hkeq]
     cases valEq k2 qKey2
-    · exact mapGet_equiv hd heqK hkEff hvLow hqLow hq htl
+    · exact mapGet_equiv hd heqK hkFull hvLow hqLow hq htl
     · exact .optSome (hu.payload hvLow)
 
 private theorem cellsEquiv_reset_raw {L : TagSet} :
@@ -5727,6 +8106,1993 @@ private theorem gatherChartSeries_eq_of_low {L : TagSet} {tv1 tv2 : TableVal} {t
 
 /-! ### Standalone Primitive Evaluation Non-Interference (`evalPrimOp_ni`) -/
 
+private theorem Program.colTags_subset_colFullTags (prog : Program) (c : ColSpec) :
+    c.tags.subset (prog.colFullTags c) = true :=
+  TagSet.subset_union_left c.tags (c.ty.fullTags prog.datas)
+
+private theorem chartMake_colTags_low {prog : Program} {L : TagSet} {tt : TableTy} {cols : List Ident}
+    (h : (TagSet.unionList (cols.filterMap (fun cn => (tt.findCol? cn).map prog.colFullTags))).subset L = true) :
+    (TagSet.unionList (cols.filterMap (fun cn => (tt.findCol? cn).map ColSpec.tags))).subset L = true := by
+  rw [TagSet.unionList_subset_iff] at h ⊢
+  intro ts hts
+  rw [List.mem_filterMap] at hts
+  rcases hts with ⟨cn, hcn, hcMap⟩
+  cases hf : tt.findCol? cn with
+  | none => simp [hf] at hcMap
+  | some c =>
+    simp only [hf, Option.map] at hcMap
+    injection hcMap with hcEq; subst hcEq
+    have hfull := h (prog.colFullTags c) (List.mem_filterMap.mpr ⟨cn, hcn, by simp [hf]⟩)
+    exact TagSet.subset_trans (prog.colTags_subset_colFullTags c) hfull
+
+private theorem TableTy.rowTags_subset_fullTags (datas : List DataDecl) (tt : TableTy) :
+    tt.rowTags.subset (tt.fullTags datas) = true :=
+  TagSet.subset_trans (TagSet.subset_union_left _ _) (TagSet.subset_union_left _ _)
+
+private theorem TableTy.orderTags_subset_fullTags (datas : List DataDecl) (tt : TableTy) :
+    tt.orderTags.subset (tt.fullTags datas) = true :=
+  TagSet.subset_trans (TagSet.subset_union_right _ _) (TagSet.subset_union_left _ _)
+
+private theorem valListEquiv_getElem? {prog : Program} {L : TagSet} :
+    ∀ {vs1 vs2 : List Val} {ltys : List LTy} {idx : Nat} {eLTy : LTy},
+      ValListEquiv prog L vs1 vs2 ltys →
+      ltys[idx]? = some eLTy →
+      ∃ v1 v2, vs1[idx]? = some v1 ∧ vs2[idx]? = some v2 ∧ ValEquiv prog L v1 v2 eLTy
+  | [], [], [], _, _, .nil, hget => by simp at hget
+  | _ :: _, _ :: _, _ :: _, 0, _, .cons hv _, hget => by
+    simp at hget; subst hget; exact ⟨_, _, rfl, rfl, hv⟩
+  | _ :: _, _ :: _, _ :: _, n + 1, _, .cons _ htl, hget => by
+    simp only [List.getElem?_cons_succ] at hget ⊢
+    exact valListEquiv_getElem? htl hget
+
+private theorem valAllEquiv_getElem? {prog : Program} {L : TagSet} :
+    ∀ {vs1 vs2 : List Val} {elem : LTy} {idx : Nat} {v1 v2 : Val},
+      ValAllEquiv prog L vs1 vs2 elem →
+      vs1[idx]? = some v1 →
+      vs2[idx]? = some v2 →
+      ValEquiv prog L v1 v2 elem
+  | [], [], _, _, _, _, .nil _, h1, _ => by simp at h1
+  | _ :: _, _ :: _, _, 0, _, _, .cons hv _, h1, h2 => by
+    simp at h1 h2; subst h1; subst h2; exact hv
+  | _ :: _, _ :: _, _, n + 1, _, _, .cons _ htl, h1, h2 => by
+    simp only [List.getElem?_cons_succ] at h1 h2
+    exact valAllEquiv_getElem? htl h1 h2
+
+private theorem stripGroupMetaList_map_renderPublicVal :
+    ∀ (vs : List Val), (stripGroupMetaList vs).map renderPublicVal = vs.map renderPublicVal
+  | [] => rfl
+  | v :: vs => by
+    simp only [stripGroupMetaList, List.map_cons, renderPublicVal_stripGroupMeta,
+      stripGroupMetaList_map_renderPublicVal vs]
+
+mutual
+private theorem valPayloadEquiv_renderPublicVal_nonCap (prog : Program) (L : TagSet)
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ (v1 v2 : Val) (ty : Ty),
+      hasCapOrFnTy ty = false →
+      (ty.fullTags prog.datas).subset L = true →
+      ValPayloadEquiv prog L v1 v2 ty →
+      renderPublicVal v1 = renderPublicVal v2
+  | _, _, _, _, _, .unit => rfl
+  | _, _, _, _, _, .bool _ => rfl
+  | _, _, _, _, _, .int _ => rfl
+  | _, _, _, _, _, .decimal _ => rfl
+  | _, _, _, _, _, .float _ => rfl
+  | _, _, _, _, _, .text _ => rfl
+  | _, _, _, _, _, .bytes _ => rfl
+  | _, _, _, _, _, .date _ => rfl
+  | _, _, _, _, _, .timestamp _ => rfl
+  | _, _, _, _, _, .duration _ => rfl
+  | _, _, _, _, _, .optNone _ => rfl
+  | .optSome u1, .optSome u2, .option inner, hnc, hfull, .optSome hu => by
+    simp only [hasCapOrFnTy] at hnc
+    simp only [Ty.fullTags] at hfull
+    simp only [renderPublicVal, valPayloadEquiv_renderPublicVal_nonCap prog L hd u1 u2 inner hnc hfull hu]
+  | .resOk u1, .resOk u2, .result okTy errTy, hnc, hfull, .resOk hu => by
+    simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+    simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+    simp only [renderPublicVal, valPayloadEquiv_renderPublicVal_nonCap prog L hd u1 u2 okTy hnc.1 hfull.1 hu]
+  | .resErr e1, .resErr e2, .result okTy errTy, hnc, hfull, .resErr he => by
+    simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+    simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+    simp only [renderPublicVal, valPayloadEquiv_renderPublicVal_nonCap prog L hd e1 e2 errTy hnc.2 hfull.2 he]
+  | .tuple vs1, .tuple vs2, .tuple ltys, hnc, hfull, .tuple hvs => by
+    simp only [hasCapOrFnTy] at hnc
+    simp only [Ty.fullTags] at hfull
+    have hmapEq := valListEquiv_renderPublicVal_nonCap prog L hd vs1 vs2 ltys hnc hfull hvs
+    simp only [renderPublicVal, hmapEq]
+  | .list vs1, .list vs2, .list elem, hnc, hfull, .list hvs => by
+    simp only [hasCapOrFnTy] at hnc
+    cases elem with | mk elTy elTs =>
+    simp only [hasCapOrFnLTy] at hnc
+    simp only [Ty.fullTags] at hfull
+    have hmapEq := valAllEquiv_renderPublicVal_nonCap prog L hd vs1 vs2 (.mk elTy elTs) hnc hfull hvs
+    simp only [renderPublicVal, hmapEq]
+  | .map _, .map _, .map _ _, _, _, .map _ => by simp [renderPublicVal]
+  | .ctor _ _ vs1, .ctor _ _ vs2, .data dName, _, hfull, .ctor hfd hfc hvs => by
+    simp only [Ty.fullTags] at hfull
+    rcases isEquatableLTyList_and_fullTags_ctor hd hfd (List.mem_of_find?_eq_some hfc) hfull with
+      ⟨heqFs, hallFs⟩
+    have hstrip := ValListEquiv.fullTags_strip_eq hd heqFs hallFs hvs
+    have hmap : vs1.map renderPublicVal = vs2.map renderPublicVal := by
+      rw [← stripGroupMetaList_map_renderPublicVal vs1, ← stripGroupMetaList_map_renderPublicVal vs2, hstrip]
+    have hlen : vs1.length = vs2.length := hvs.length_eq.1.trans hvs.length_eq.2.symm
+    have hisEmpty : vs1.isEmpty = vs2.isEmpty := by
+      cases vs1 <;> cases vs2 <;> simp at hlen ⊢
+    simp only [renderPublicVal, hisEmpty, hmap]
+  | .table tv1, .table tv2, .table tt, _, hfull, .table ht => by
+    simp only [Ty.fullTags] at hfull
+    have hrowLow := TagSet.subset_trans (TableTy.rowTags_subset_fullTags prog.datas tt) hfull
+    simp only [renderPublicVal, ht.length_eq hrowLow]
+  | .dynTable _ _, .dynTable _ _, .dynamicTable _, _, hfull, .dynTable hlow => by
+    rcases hlow hfull with ⟨rfl, rfl⟩; rfl
+  | .chart _, .chart _, .chart _, _, hfull, .chart hlow => by
+    simp only [Ty.fullTags] at hfull
+    rw [hlow hfull]
+  | .report _, .report _, .report _, _, hfull, .report hlow => by
+    simp only [Ty.fullTags] at hfull
+    rw [hlow hfull]
+  | .profile _, .profile _, .profile _, _, hfull, .profile hlow => by
+    simp only [Ty.fullTags] at hfull
+    rw [hlow hfull]
+  | _, _, _, _, _, .linearModel _ _ _ => rfl
+  | _, _, _, _, _, .statTest _ _ => rfl
+  | _, _, _, hnc, _, .closure _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capArgs => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capClock => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capConsole _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capReadFiles _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capWriteFiles _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capReadDB _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capWriteTable _ _ _ _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capRawReadDB _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capHttpsAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capLocalHttpAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capS3Allow _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capLocalSocketAllow _ _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capSecret _ _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capDeclassify _ => by simp [hasCapOrFnTy] at hnc
+
+private theorem valEquiv_renderPublicVal_nonCap (prog : Program) (L : TagSet)
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ (v1 v2 : Val) (lty : LTy),
+      hasCapOrFnTy lty.ty = false →
+      (prog.ltyFullTags lty).subset L = true →
+      ValEquiv prog L v1 v2 lty →
+      renderPublicVal v1 = renderPublicVal v2
+  | v1, v2, .mk ty ts, hnc, hfull, hv => by
+    unfold Program.ltyFullTags LTy.fullTags at hfull
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+    exact valPayloadEquiv_renderPublicVal_nonCap prog L hd v1 v2 ty hnc hfull.1 (hv.payload hfull.2)
+
+private theorem valListEquiv_renderPublicVal_nonCap (prog : Program) (L : TagSet)
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ (vs1 vs2 : List Val) (ltys : List LTy),
+      hasCapOrFnLTyList ltys = false →
+      (LTy.fullTagsList prog.datas ltys).subset L = true →
+      ValListEquiv prog L vs1 vs2 ltys →
+      vs1.map renderPublicVal = vs2.map renderPublicVal
+  | [], [], [], _, _, .nil => rfl
+  | v1 :: vs1, v2 :: vs2, l :: ls, hnc, hfull, .cons hv htl => by
+    simp only [hasCapOrFnLTyList, Bool.or_eq_false_iff] at hnc
+    simp only [LTy.fullTagsList, TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+    have hl : hasCapOrFnTy l.ty = false := by cases l; exact hnc.1
+    have hhd := valEquiv_renderPublicVal_nonCap prog L hd v1 v2 l hl hfull.1 hv
+    have hrest := valListEquiv_renderPublicVal_nonCap prog L hd vs1 vs2 ls hnc.2 hfull.2 htl
+    simp only [List.map_cons, hhd, hrest]
+
+private theorem valAllEquiv_renderPublicVal_nonCap (prog : Program) (L : TagSet)
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ (vs1 vs2 : List Val) (elem : LTy),
+      hasCapOrFnTy elem.ty = false →
+      (elem.fullTags prog.datas).subset L = true →
+      ValAllEquiv prog L vs1 vs2 elem →
+      vs1.map renderPublicVal = vs2.map renderPublicVal
+  | [], [], _, _, _, .nil _ => rfl
+  | v1 :: vs1, v2 :: vs2, elem, hnc, hfull, .cons hv htl => by
+    have hhd := valEquiv_renderPublicVal_nonCap prog L hd v1 v2 elem hnc hfull hv
+    have hrest := valAllEquiv_renderPublicVal_nonCap prog L hd vs1 vs2 elem hnc hfull htl
+    simp only [List.map_cons, hhd, hrest]
+end
+
+private theorem cellsEquiv_colSpecTagSubtype {L : TagSet} :
+    ∀ {cs1 cs2 : List ColSpec} {a b : List Val},
+      cs1.length = cs2.length →
+      (List.zip cs1 cs2).all (fun p => colSpecTagSubtype p.1 p.2) = true →
+      CellsEquiv L cs1 a b →
+      CellsEquiv L cs2 a b
+  | [], [], [], [], _, _, .nil => .nil
+  | c1 :: cs1, c2 :: cs2, x1 :: xs1, x2 :: xs2, hlen, hall, .cons hcell htl => by
+    simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at hall
+    simp only [colSpecTagSubtype, Bool.and_eq_true] at hall
+    have hlen' : cs1.length = cs2.length := Nat.succ.inj hlen
+    exact .cons (fun hl2 => hcell (TagSet.subset_trans hall.1.2 hl2))
+      (cellsEquiv_colSpecTagSubtype hlen' hall.2 htl)
+  | [], _ :: _, _, _, hlen, _, _ => by simp at hlen
+  | _ :: _, [], _, _, hlen, _, _ => by simp at hlen
+
+private theorem tableEquiv_retagCols {prog : Program} {L : TagSet}
+    {t1 t2 : TableTy} {tv1 tv2 : TableVal}
+    (hsub : tableTyTagSubtype t1 t2 = true)
+    (hwf1 : ValWf prog (.table { tv1 with cols := t2.cols }) (.table t2))
+    (hwf2 : ValWf prog (.table { tv2 with cols := t2.cols }) (.table t2))
+    (ht : TableEquiv prog L tv1 tv2 t1) :
+    TableEquiv prog L { tv1 with cols := t2.cols } { tv2 with cols := t2.cols } t2 := by
+  simp only [tableTyTagSubtype, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hsub
+  rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨hlen, hzip⟩, hrow⟩, hord⟩, _⟩, _⟩, _⟩, hnsum⟩, hgrp⟩
+  refine ⟨hwf1, hwf2, ?_, ?_, ?_⟩
+  · intro hr2 c hcmem hgk
+    simp only [List.all_eq_true] at hgrp
+    have hgkC := hgrp c hcmem
+    simp only [Bool.or_eq_true, decide_eq_true_eq, hgk, bne_self_eq_false] at hgkC
+    exact TagSet.subset_trans (hgkC.resolve_left (by decide)) hr2
+  · intro hr2
+    have hr1 : t1.rowTags.subset L = true := TagSet.subset_trans hrow hr2
+    have hrelMap : ∀ {rs1 rs2 : List TableRow},
+        RelList (RowEquiv L t1.cols) rs1 rs2 → RelList (RowEquiv L t2.cols) rs1 rs2 := by
+      intro rs1 rs2 hrel
+      induction hrel with
+      | nil => exact .nil
+      | cons hcell _ ih => exact .cons (cellsEquiv_colSpecTagSubtype hlen hzip hcell) ih
+    split
+    · case isTrue ho2 =>
+      have ho1 : t1.orderTags.subset L = true := TagSet.subset_trans hord ho2
+      have hlr := ht.lowRows hr1
+      simp only [ho1, ↓reduceIte] at hlr
+      exact hrelMap hlr
+    · rcases ht.perm_rows hr1 with ⟨rows1', hp, hrel⟩
+      exact ⟨rows1', hp, hrelMap hrel⟩
+  · intro hsum
+    rw [hnsum] at hsum; contradiction
+
+private theorem ltyListTagSubtype_length :
+    ∀ {as bs : List LTy}, ltyListTagSubtype as bs = true → as.length = bs.length
+  | [], [], _ => rfl
+  | _ :: as, _ :: bs, h => by
+    simp only [ltyListTagSubtype, Bool.and_eq_true] at h
+    exact congrArg (· + 1) (ltyListTagSubtype_length h.2)
+  | [], _ :: _, h => by simp [ltyListTagSubtype] at h
+  | _ :: _, [], h => by simp [ltyListTagSubtype] at h
+
+private theorem valEquiv_list_cons_wf {prog : Program} :
+    ∀ {v : Val} {vs : List Val} {el : LTy},
+      ValWf prog (.list (v :: vs)) (.list el) →
+      ValWf prog v el.ty ∧ ValWf prog (.list vs) (.list el)
+  | v, vs, el, h => by
+    cases h with | list hvs =>
+    cases hvs with | cons hv htl =>
+    exact ⟨hv, .list htl⟩
+
+private theorem valEquiv_map_cons_wf {prog : Program} :
+    ∀ {k v : Val} {rest : List (Val × Val)} {kLTy vLTy : LTy},
+      ValWf prog (.map ((k, v) :: rest)) (.map kLTy vLTy) →
+      ValWf prog k kLTy.ty ∧ ValWf prog v vLTy.ty ∧ ValWf prog (.map rest) (.map kLTy vLTy)
+  | k, v, rest, kLTy, vLTy, h => by
+    cases h with | map hkvs =>
+    cases hkvs with | cons hk hv htl =>
+    exact ⟨hk, hv, .map htl⟩
+
+mutual
+private theorem valPayloadEquiv_retagValToTy (prog : Program) (L : TagSet) :
+    ∀ (t1 t2 : Ty) (v1 v2 : Val),
+      hasCapOrFnTy t1 = false →
+      tyTagSubtype t1 t2 = true →
+      ValPayloadEquiv prog L v1 v2 t1 →
+      ValWf prog (retagValToTy t2 v1) t2 →
+      ValWf prog (retagValToTy t2 v2) t2 →
+      ValPayloadEquiv prog L (retagValToTy t2 v1) (retagValToTy t2 v2) t2
+  | _, t2, _, _, _, hsub, .unit, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .unit
+  | _, t2, _, _, _, hsub, .bool b, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .bool b
+  | _, t2, _, _, _, hsub, .int n, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .int n
+  | _, t2, _, _, _, hsub, .decimal d, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .decimal d
+  | _, t2, _, _, _, hsub, .float f, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .float f
+  | _, t2, _, _, _, hsub, .text s, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .text s
+  | _, t2, _, _, _, hsub, .bytes bs, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .bytes bs
+  | _, t2, _, _, _, hsub, .date d, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .date d
+  | _, t2, _, _, _, hsub, .timestamp ts, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .timestamp ts
+  | _, t2, _, _, _, hsub, .duration dur, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .duration dur
+  | _, t2, _, _, _, hsub, .linearModel s i r2, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .linearModel s i r2
+  | _, t2, _, _, _, hsub, .statTest s p, _, _ => by cases t2 <;> simp [tyTagSubtype] at hsub; exact .statTest s p
+  | .option i1, t2, _, _, hnc, hsub, .optNone _, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub; exact .optNone _
+  | .option i1, t2, .optSome u1, .optSome u2, hnc, hsub, .optSome hu, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case option i2 =>
+      simp only [hasCapOrFnTy] at hnc
+      cases hwf1 with | optSome hw1 =>
+      cases hwf2 with | optSome hw2 =>
+      exact .optSome (valPayloadEquiv_retagValToTy prog L i1 i2 u1 u2 hnc hsub hu hw1 hw2)
+  | .result o1 e1, t2, .resOk u1, .resOk u2, hnc, hsub, .resOk hu, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype, Bool.and_eq_true] at hsub
+    case result o2 e2 =>
+      simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+      cases hwf1 with | resOk hw1 =>
+      cases hwf2 with | resOk hw2 =>
+      exact .resOk (valPayloadEquiv_retagValToTy prog L o1 o2 u1 u2 hnc.1 hsub.1 hu hw1 hw2)
+  | .result o1 e1, t2, .resErr u1, .resErr u2, hnc, hsub, .resErr he, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype, Bool.and_eq_true] at hsub
+    case result o2 e2 =>
+      simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+      cases hwf1 with | resErr hw1 =>
+      cases hwf2 with | resErr hw2 =>
+      exact .resErr (valPayloadEquiv_retagValToTy prog L e1 e2 u1 u2 hnc.2 hsub.2 he hw1 hw2)
+  | .tuple as1, t2, .tuple vs1, .tuple vs2, hnc, hsub, .tuple hvs, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case tuple bs1 =>
+      simp only [hasCapOrFnTy] at hnc
+      cases hwf1 with | tuple hw1 =>
+      cases hwf2 with | tuple hw2 =>
+      exact .tuple (valListEquiv_retagValToLTyList prog L as1 bs1 vs1 vs2 hnc hsub hvs hw1 hw2)
+  | .list (.mk el1 ts1), t2, .list vs1, .list vs2, hnc, hsub, .list hvs, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case list bLTy =>
+      cases bLTy with | mk el2 bTs =>
+      simp only [hasCapOrFnTy, hasCapOrFnLTy] at hnc
+      simp only [ltyTagSubtype, Bool.and_eq_true] at hsub
+      exact .list (valAllEquiv_retagValToSameTyList prog L el1 ts1 el2 bTs vs1 vs2 hnc hsub.1 hsub.2 hvs hwf1 hwf2)
+  | .map (.mk k1 kTs1) (.mk v1 vTs1), t2, .map kvs1, .map kvs2, hnc, hsub, .map hkvs, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype, Bool.and_eq_true] at hsub
+    case map kL2 vL2 =>
+      cases kL2 with | mk k2 kTs2 =>
+      cases vL2 with | mk v2 vTs2 =>
+      simp only [hasCapOrFnTy, hasCapOrFnLTy, Bool.or_eq_false_iff] at hnc
+      simp only [ltyTagSubtype, Bool.and_eq_true] at hsub
+      exact .map (valPairsEquiv_retagValToPairs prog L k1 kTs1 v1 vTs1 k2 kTs2 v2 vTs2 kvs1 kvs2
+        hnc.1 hnc.2 hsub.1.1 hsub.1.2 hsub.2.1 hsub.2.2 hkvs hwf1 hwf2)
+  | .data d1, t2, .ctor _ cName vs1, .ctor _ _ vs2, _, hsub, .ctor hfd hfc hvs, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case data d2 => subst hsub; exact .ctor hfd hfc hvs
+  | .table tt1, t2, .table tv1, .table tv2, _, hsub, .table ht, hwf1, hwf2 => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case table tt2 => exact .table (tableEquiv_retagCols hsub hwf1 hwf2 ht)
+  | .dynamicTable ts1, t2, .dynTable hs1 rs1, .dynTable hs2 rs2, _, hsub, .dynTable hlow, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case dynamicTable ts2 => exact .dynTable (fun hs => hlow (TagSet.subset_trans hsub hs))
+  | .chart ts1, t2, .chart cv1, .chart cv2, _, hsub, .chart hlow, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case chart ts2 => exact .chart (fun hs => hlow (TagSet.subset_trans hsub hs))
+  | .report ts1, t2, .report rv1, .report rv2, _, hsub, .report hlow, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case report ts2 => exact .report (fun hs => hlow (TagSet.subset_trans hsub hs))
+  | .profile ts1, t2, .profile pv1, .profile pv2, _, hsub, .profile hlow, _, _ => by
+    cases t2 <;> simp [tyTagSubtype] at hsub
+    case profile ts2 => exact .profile (fun hs => hlow (TagSet.subset_trans hsub hs))
+  | _, _, _, _, hnc, _, .closure _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capArgs, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capClock, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capConsole _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capReadFiles _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capWriteFiles _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capReadDB _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capWriteTable _ _ _ _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capRawReadDB _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capHttpsAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capLocalHttpAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capS3Allow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capLocalSocketAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capSecret _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capDeclassify _, _, _ => by simp [hasCapOrFnTy] at hnc
+  termination_by _ _ v1 _ _ _ _ _ _ => sizeOf v1
+
+private theorem valListEquiv_retagValToLTyList (prog : Program) (L : TagSet) :
+    ∀ (as1 bs1 : List LTy) (vs1 vs2 : List Val),
+      hasCapOrFnLTyList as1 = false →
+      ltyListTagSubtype as1 bs1 = true →
+      ValListEquiv prog L vs1 vs2 as1 →
+      ValListWf prog (retagValToLTyList bs1 vs1) bs1 →
+      ValListWf prog (retagValToLTyList bs1 vs2) bs1 →
+      ValListEquiv prog L (retagValToLTyList bs1 vs1) (retagValToLTyList bs1 vs2) bs1
+  | [], [], [], [], _, _, .nil, _, _ => .nil
+  | .mk t1 ts1 :: as1, .mk t2 ts2 :: bs1, x1 :: xs1, x2 :: xs2, hnc, hsub, .cons hv htl, hwf1, hwf2 => by
+    simp only [hasCapOrFnLTyList, hasCapOrFnLTy, Bool.or_eq_false_iff] at hnc
+    simp only [ltyListTagSubtype, ltyTagSubtype, Bool.and_eq_true] at hsub
+    dsimp only [retagValToLTyList] at hwf1 hwf2 ⊢
+    cases hwf1 with | cons hw1 hwt1 =>
+    cases hwf2 with | cons hw2 hwt2 =>
+    have hs1 : valSafeForNI L (retagValToTy t2 x1) = true := retagValToTy_valSafe L t2 x1 hv.safe_left
+    have hs2 : valSafeForNI L (retagValToTy t2 x2) = true := retagValToTy_valSafe L t2 x2 hv.safe_right
+    refine .cons (ValEquiv.mk_smart hw1 hw2 hs1 hs2 (fun hlow2 =>
+      valPayloadEquiv_retagValToTy prog L t1 t2 x1 x2 hnc.1 hsub.1.1
+        (hv.payload (TagSet.subset_trans hsub.1.2 hlow2)) hw1 hw2))
+      (valListEquiv_retagValToLTyList prog L as1 bs1 xs1 xs2 hnc.2 hsub.2 htl hwt1 hwt2)
+  | _ :: _, [], _ :: _, _, _, hsub, _, _, _ => by simp [ltyListTagSubtype] at hsub
+  | [], _ :: _, _, _, _, hsub, _, _, _ => by simp [ltyListTagSubtype] at hsub
+  | _ :: _, _ :: _, [], _, _, _, hvs, _, _ => by nomatch hvs
+  | _ :: _, _ :: _, _ :: _, [], _, _, hvs, _, _ => by nomatch hvs
+  termination_by _ _ vs1 _ _ _ _ _ _ => sizeOf vs1
+
+private theorem valAllEquiv_retagValToSameTyList (prog : Program) (L : TagSet)
+    (el1 : Ty) (ts1 : TagSet) (el2 : Ty) (ts2 : TagSet) :
+    ∀ (vs1 vs2 : List Val),
+      hasCapOrFnTy el1 = false →
+      tyTagSubtype el1 el2 = true →
+      ts1.subset ts2 = true →
+      ValAllEquiv prog L vs1 vs2 (.mk el1 ts1) →
+      ValWf prog (.list (retagValToSameTyList el2 vs1)) (.list (.mk el2 ts2)) →
+      ValWf prog (.list (retagValToSameTyList el2 vs2)) (.list (.mk el2 ts2)) →
+      ValAllEquiv prog L (retagValToSameTyList el2 vs1) (retagValToSameTyList el2 vs2) (.mk el2 ts2)
+  | [], [], _, _, _, .nil _, _, _ => .nil _
+  | x1 :: xs1, x2 :: xs2, hnc, hsubTy, hsubTs, .cons hv htl, hwf1, hwf2 => by
+    rcases valEquiv_list_cons_wf hwf1 with ⟨hw1, hwt1⟩
+    rcases valEquiv_list_cons_wf hwf2 with ⟨hw2, hwt2⟩
+    have hs1 : valSafeForNI L (retagValToTy el2 x1) = true := retagValToTy_valSafe L el2 x1 hv.safe_left
+    have hs2 : valSafeForNI L (retagValToTy el2 x2) = true := retagValToTy_valSafe L el2 x2 hv.safe_right
+    exact .cons (ValEquiv.mk_smart hw1 hw2 hs1 hs2 (fun hlow2 =>
+      valPayloadEquiv_retagValToTy prog L el1 el2 x1 x2 hnc hsubTy
+        (hv.payload (TagSet.subset_trans hsubTs hlow2)) hw1 hw2))
+      (valAllEquiv_retagValToSameTyList prog L el1 ts1 el2 ts2 xs1 xs2 hnc hsubTy hsubTs htl hwt1 hwt2)
+  termination_by vs1 _ _ _ _ _ _ _ => sizeOf vs1
+
+private theorem valPairsEquiv_retagValToPairs (prog : Program) (L : TagSet)
+    (k1 : Ty) (kTs1 : TagSet) (v1 : Ty) (vTs1 : TagSet)
+    (k2 : Ty) (kTs2 : TagSet) (v2 : Ty) (vTs2 : TagSet) :
+    ∀ (kvs1 kvs2 : List (Val × Val)),
+      hasCapOrFnTy k1 = false →
+      hasCapOrFnTy v1 = false →
+      tyTagSubtype k1 k2 = true →
+      kTs1.subset kTs2 = true →
+      tyTagSubtype v1 v2 = true →
+      vTs1.subset vTs2 = true →
+      ValPairsEquiv prog L kvs1 kvs2 (.mk k1 kTs1) (.mk v1 vTs1) →
+      ValWf prog (.map (retagValToPairs k2 v2 kvs1)) (.map (.mk k2 kTs2) (.mk v2 vTs2)) →
+      ValWf prog (.map (retagValToPairs k2 v2 kvs2)) (.map (.mk k2 kTs2) (.mk v2 vTs2)) →
+      ValPairsEquiv prog L (retagValToPairs k2 v2 kvs1) (retagValToPairs k2 v2 kvs2) (.mk k2 kTs2) (.mk v2 vTs2)
+  | [], [], _, _, _, _, _, _, .nil _ _, _, _ => .nil _ _
+  | (ka1, va1) :: rest1, (ka2, va2) :: rest2, hncK, hncV, hsubK, hsubKT, hsubV, hsubVT, .cons hk hv htl, hwf1, hwf2 => by
+    rcases valEquiv_map_cons_wf hwf1 with ⟨hwK1, hwV1, hwt1⟩
+    rcases valEquiv_map_cons_wf hwf2 with ⟨hwK2, hwV2, hwt2⟩
+    have hsK1 := retagValToTy_valSafe L k2 ka1 hk.safe_left
+    have hsK2 := retagValToTy_valSafe L k2 ka2 hk.safe_right
+    have hsV1 := retagValToTy_valSafe L v2 va1 hv.safe_left
+    have hsV2 := retagValToTy_valSafe L v2 va2 hv.safe_right
+    exact .cons
+      (ValEquiv.mk_smart hwK1 hwK2 hsK1 hsK2 (fun hlowK =>
+        valPayloadEquiv_retagValToTy prog L k1 k2 ka1 ka2 hncK hsubK
+          (hk.payload (TagSet.subset_trans hsubKT hlowK)) hwK1 hwK2))
+      (ValEquiv.mk_smart hwV1 hwV2 hsV1 hsV2 (fun hlowV =>
+        valPayloadEquiv_retagValToTy prog L v1 v2 va1 va2 hncV hsubV
+          (hv.payload (TagSet.subset_trans hsubVT hlowV)) hwV1 hwV2))
+      (valPairsEquiv_retagValToPairs prog L k1 kTs1 v1 vTs1 k2 kTs2 v2 vTs2 rest1 rest2
+        hncK hncV hsubK hsubKT hsubV hsubVT htl hwt1 hwt2)
+  termination_by kvs1 _ _ _ _ _ _ _ _ _ _ => sizeOf kvs1
+end
+
+private theorem evalInList_nonOpt : ∀ {v : Val} {ys : List Val},
+    (v ≠ .optNone) → (∀ u, v ≠ .optSome u) →
+    evalInList v ys = ys.any (valEq v) := by
+  intro v ys hn hs
+  cases v <;> simp_all [evalInList]
+
+private theorem stripGroupMeta_ne_optNone (v : Val) (hv : v ≠ .optNone) :
+    stripGroupMeta v ≠ .optNone := by
+  cases v with
+  | optNone => exact absurd rfl hv
+  | table tv => cases tv; intro h; cases h
+  | _ => intro h; cases h
+
+private theorem stripGroupMeta_ne_optSome (v : Val) (hv : ∀ u, v ≠ .optSome u) (u : Val) :
+    stripGroupMeta v ≠ .optSome u := by
+  cases v with
+  | optSome _ => exact absurd rfl (hv _)
+  | table tv => cases tv; intro h; cases h
+  | _ => intro h; cases h
+
+private theorem evalInList_stripGroupMeta :
+    ∀ (v : Val) (xs : List Val),
+      evalInList (stripGroupMeta v) (stripGroupMetaList xs) = evalInList v xs
+  | .optNone, _ => rfl
+  | .optSome inner, xs => by
+    simp only [stripGroupMeta, evalInList]
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      simp only [stripGroupMetaList, List.any_cons, valEq_stripGroupMeta, ih]
+  | .unit, xs | .bool _, xs | .int _, xs | .decimal _, xs | .float _, xs
+  | .text _, xs | .bytes _, xs | .date _, xs | .timestamp _, xs | .duration _, xs
+  | .resOk _, xs | .resErr _, xs | .tuple _, xs | .list _, xs | .map _, xs
+  | .ctor _ _ _, xs | .table _, xs | .dynTable _ _, xs | .chart _, xs | .report _, xs
+  | .profile _, xs | .linearModel _ _ _, xs | .statTest _ _, xs
+  | .closure _ _ _ _ _, xs | .capArgs, xs | .capClock, xs | .capConsole _ _, xs
+  | .capReadFiles _, xs | .capWriteFiles _ _ _, xs | .capReadDB _ _, xs
+  | .capWriteTable _ _ _, xs | .capRawReadDB _, xs | .capHttpsAllow _ _ _, xs
+  | .capLocalHttpAllow _ _ _, xs | .capLocalSocketAllow _ _ _, xs | .capS3Allow _ _ _, xs
+  | .capSecret _ _, xs | .capDeclassify _, xs => by
+    rw [evalInList_nonOpt (stripGroupMeta_ne_optNone _ (by intro h; cases h))
+          (stripGroupMeta_ne_optSome _ (fun _ h => by cases h)),
+        evalInList_nonOpt (by intro h; cases h) (fun _ => by intro h; cases h)]
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      simp only [stripGroupMetaList, List.any_cons, valEq_stripGroupMeta, ih]
+
+private theorem cellsEquiv_to_valListEquiv {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ {fs : List LTy} {cols : List ColSpec} {cs1 cs2 : List Val},
+      fs.length = cols.length →
+      (List.zip fs cols).all (fun (f, c) => decide (f.ty = c.ty.toTy) && c.tags.subset f.tags) = true →
+      CellsWf prog cs1 cols →
+      CellsWf prog cs2 cols →
+      CellsEquiv L cols cs1 cs2 →
+      ValListEquiv prog L cs1 cs2 fs
+  | [], [], [], [], _, _, _, _, .nil => .nil
+  | f :: fs, c :: cols, x1 :: xs1, x2 :: xs2, hlen, hall, .cons hwf1 hcw1, .cons hwf2 hcw2, .cons hcell htl => by
+    simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hall
+    rcases hall with ⟨⟨hfTy, hcSub⟩, hallTl⟩
+    have hw1 : ValWf prog x1 f.ty := hfTy ▸ hwf1
+    have hw2 : ValWf prog x2 f.ty := hfTy ▸ hwf2
+    have hs1 : valSafeForNI L x1 = true :=
+      (valWf_sortable hd hwf1 (ScalarTy.isSortable_toTy c.ty)).valSafeForNI L
+    have hs2 : valSafeForNI L x2 = true :=
+      (valWf_sortable hd hwf2 (ScalarTy.isSortable_toTy c.ty)).valSafeForNI L
+    refine .cons (ValEquiv.mk_smart hw1 hw2 hs1 hs2 (fun hfLow => ?_))
+      (cellsEquiv_to_valListEquiv hd (Nat.succ.inj hlen) hallTl hcw1 hcw2 htl)
+    have hxEq : x1 = x2 := hcell (TagSet.subset_trans hcSub hfLow)
+    subst hxEq
+    exact ValPayloadEquiv.refl_of_sortable hd hw1 (hfTy ▸ ScalarTy.isSortable_toTy c.ty)
+  | [], _ :: _, _, _, hlen, _, _, _, _ => by simp at hlen
+  | _ :: _, [], _, _, hlen, _, _, _, _ => by simp at hlen
+
+private theorem valListEquiv_take {prog : Program} {L : TagSet} :
+    ∀ (n : Nat) {vs1 vs2 : List Val} {ltys : List LTy},
+      ValListEquiv prog L vs1 vs2 ltys →
+      ValListEquiv prog L (vs1.take n) (vs2.take n) (ltys.take n)
+  | 0, _, _, _, _ => by simp; exact .nil
+  | _ + 1, [], [], [], .nil => by simp; exact .nil
+  | k + 1, _ :: _, _ :: _, _ :: _, .cons hv htl => by
+    simp only [List.take_succ_cons]
+    exact .cons hv (valListEquiv_take k htl)
+
+private theorem valListEquiv_drop {prog : Program} {L : TagSet} :
+    ∀ (n : Nat) {vs1 vs2 : List Val} {ltys : List LTy},
+      ValListEquiv prog L vs1 vs2 ltys →
+      ValListEquiv prog L (vs1.drop n) (vs2.drop n) (ltys.drop n)
+  | 0, _, _, _, h => by simp; exact h
+  | _ + 1, [], [], [], .nil => by simp; exact .nil
+  | k + 1, _ :: _, _ :: _, _ :: _, .cons _ htl => by
+    simp only [List.drop_succ_cons]
+    exact valListEquiv_drop k htl
+
+private theorem buildDynamicRow_cellsEquiv {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) (rowTags : TagSet) (hr : rowTags.subset L = true) :
+    ∀ {cols : List ColSpec} {argLTys : List LTy} {xs1 xs2 : List Val},
+      checkTableBuildRow prog rowTags cols argLTys = true →
+      ValListEquiv prog L xs1 xs2 argLTys →
+      CellsEquiv L cols xs1 xs2
+  | [], [], [], [], _, .nil => .nil
+  | c :: cs, a :: rs, x1 :: xs1, x2 :: xs2, hchk, .cons hv htl => by
+    simp only [checkTableBuildRow, Bool.and_eq_true, decide_eq_true_eq] at hchk
+    rcases hchk with ⟨⟨haTy, haSub⟩, htlChk⟩
+    refine .cons (fun hcLow => ?_) (buildDynamicRow_cellsEquiv hd rowTags hr htlChk htl)
+    have hfull : (prog.ltyFullTags a).subset L = true :=
+      TagSet.subset_trans haSub (by rw [TagSet.union_subset_iff, Bool.and_eq_true]; exact ⟨hcLow, hr⟩)
+    exact ValEquiv.fullTags_sortable_eq hd (haTy ▸ ScalarTy.isSortable_toTy c.ty) hfull hv
+  | [], _ :: _, _, _, hchk, _ => by simp [checkTableBuildRow] at hchk
+  | _ :: _, [], _, _, hchk, _ => by simp [checkTableBuildRow] at hchk
+
+private theorem buildDynamicTableRows_ni {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) (cols : List ColSpec) (rowTags : TagSet)
+    (hr : rowTags.subset L = true) :
+    ∀ (k : Nat) {argLTys : List LTy} {vs1 vs2 : List Val} {rows1 rows2 : List TableRow},
+      cols.isEmpty = false →
+      checkTableBuildArgs.go prog cols rowTags k argLTys = true →
+      ValListEquiv prog L vs1 vs2 argLTys →
+      buildDynamicTableRows.go cols.length k vs1 = some rows1 →
+      buildDynamicTableRows.go cols.length k vs2 = some rows2 →
+      RelList (RowEquiv L cols) rows1 rows2
+  | 0, _, _, _, _, _, _, hchk, _, _, _ => by simp [checkTableBuildArgs.go] at hchk
+  | k + 1, [], [], [], rows1, rows2, _, _, .nil, h1, h2 => by
+    simp [buildDynamicTableRows.go] at h1 h2; subst h1; subst h2; exact .nil
+  | k + 1, [], _ :: _, _, _, _, _, _, hvs, _, _ => by nomatch hvs
+  | k + 1, [], _, _ :: _, _, _, _, _, hvs, _, _ => by nomatch hvs
+  | k + 1, a :: as1, v1 :: vs1, v2 :: vs2, rows1, rows2, hne, hchk, hvs, h1, h2 => by
+    have hlenEq : (v1 :: vs1).length = (a :: as1).length ∧ (v2 :: vs2).length = (a :: as1).length :=
+      hvs.length_eq
+    unfold checkTableBuildArgs.go at hchk
+    unfold buildDynamicTableRows.go at h1 h2
+    rw [hlenEq.1] at h1; rw [hlenEq.2] at h2
+    split at hchk
+    · contradiction
+    · case isFalse hlt =>
+      simp only [hlt, ↓reduceIte, Bool.and_eq_true, bind, Option.bind] at hchk h1 h2
+      cases hg1 : buildDynamicTableRows.go cols.length k ((v1 :: vs1).drop cols.length) with
+      | none => rw [hg1] at h1; simp at h1
+      | some tl1 =>
+        cases hg2 : buildDynamicTableRows.go cols.length k ((v2 :: vs2).drop cols.length) with
+        | none => rw [hg2] at h2; simp at h2
+        | some tl2 =>
+          rw [hg1] at h1; rw [hg2] at h2
+          simp only [Option.some.injEq] at h1 h2
+          subst h1; subst h2
+          refine .cons (buildDynamicRow_cellsEquiv hd rowTags hr hchk.1 (valListEquiv_take cols.length hvs))
+            (buildDynamicTableRows_ni hd cols rowTags hr k hne hchk.2 (valListEquiv_drop cols.length hvs) hg1 hg2)
+  | k + 1, _ :: _, [], _, _, _, _, _, hvs, _, _ => by nomatch hvs
+  | k + 1, _ :: _, _, [], _, _, _, _, hvs, _, _ => by nomatch hvs
+
+private theorem coerceTableRows_perm (srcCols dstCols : List ColSpec) :
+    ∀ {rs1 rs2 out1 : List TableRow},
+      List.Perm rs1 rs2 →
+      coerceTableRows srcCols dstCols rs1 = some out1 →
+      ∃ out2, List.Perm out1 out2 ∧ coerceTableRows srcCols dstCols rs2 = some out2
+  | [], [], out1, .nil, h1 => by simp [coerceTableRows] at h1; subst h1; exact ⟨[], .nil, rfl⟩
+  | r :: rs1, _ :: rs2, out1, .cons _ hperm, h1 => by
+    unfold coerceTableRows at h1
+    rcases Option.bind_eq_some_iff.mp h1 with ⟨cells, hc, h1'⟩
+    rcases Option.bind_eq_some_iff.mp h1' with ⟨rest1, htl, h1''⟩
+    simp only [Option.some.injEq] at h1''; subst h1''
+    rcases coerceTableRows_perm srcCols dstCols hperm htl with ⟨rest2, hpRest, htl2⟩
+    refine ⟨{ cells := cells, groupMeta := none } :: rest2, .cons _ hpRest, ?_⟩
+    unfold coerceTableRows; rw [hc]; simp only [bind, Option.bind, htl2]
+  | x :: y :: rs, _, out1, .swap _ _ _, h1 => by
+    unfold coerceTableRows at h1
+    rcases Option.bind_eq_some_iff.mp h1 with ⟨cx, hx, h1'⟩
+    rcases Option.bind_eq_some_iff.mp h1' with ⟨tl1, htl1, h1''⟩
+    simp only [Option.some.injEq] at h1''; subst h1''
+    unfold coerceTableRows at htl1
+    rcases Option.bind_eq_some_iff.mp htl1 with ⟨cy, hy, htl1'⟩
+    rcases Option.bind_eq_some_iff.mp htl1' with ⟨rest, htl, htl1''⟩
+    simp only [Option.some.injEq] at htl1''; subst htl1''
+    refine ⟨{ cells := cy, groupMeta := none } :: { cells := cx, groupMeta := none } :: rest,
+      .swap _ _ _, ?_⟩
+    unfold coerceTableRows; rw [hy]; simp only [bind, Option.bind]
+    unfold coerceTableRows; rw [hx]; simp only [bind, Option.bind, htl]
+  | _, _, _, .trans hp12 hp23, h1 => by
+    rcases coerceTableRows_perm srcCols dstCols hp12 h1 with ⟨mid, hp1, hm⟩
+    rcases coerceTableRows_perm srcCols dstCols hp23 hm with ⟨out2, hp2, h2⟩
+    exact ⟨out2, hp1.trans hp2, h2⟩
+
+private theorem coerceTableRows_rel {L : TagSet} {tt target : TableTy}
+    (hsub : ∀ dc ∈ target.cols, ∃ sc, tt.findCol? dc.name = some sc ∧ sc.tags.subset dc.tags = true) :
+    ∀ {rs1 rs2 out1 out2 : List TableRow},
+      RelList (RowEquiv L tt.cols) rs1 rs2 →
+      coerceTableRows tt.cols target.cols rs1 = some out1 →
+      coerceTableRows tt.cols target.cols rs2 = some out2 →
+      RelList (RowEquiv L target.cols) out1 out2
+  | [], [], [], [], .nil, _, _ => .nil
+  | [], [], _, _, .nil, h1, h2 => by simp [coerceTableRows] at h1 h2; subst h1; subst h2; exact .nil
+  | r1 :: rs1, r2 :: rs2, out1, out2, .cons hr htl, h1, h2 => by
+    unfold coerceTableRows at h1 h2
+    rcases Option.bind_eq_some_iff.mp h1 with ⟨cs1, hm1, h1'⟩
+    rcases Option.bind_eq_some_iff.mp h1' with ⟨tl1, htl1, h1''⟩
+    simp only [Option.some.injEq] at h1''; subst h1''
+    rcases Option.bind_eq_some_iff.mp h2 with ⟨cs2, hm2, h2'⟩
+    rcases Option.bind_eq_some_iff.mp h2' with ⟨tl2, htl2, h2''⟩
+    simp only [Option.some.injEq] at h2''; subst h2''
+    have hrow : RowEquiv L target.cols { cells := cs1, groupMeta := none } { cells := cs2, groupMeta := none } := by
+      change CellsEquiv L target.cols cs1 cs2
+      have aux : ∀ (dcs : List ColSpec) (ys1 ys2 : List Val),
+          (∀ dc ∈ dcs, ∃ sc, tt.findCol? dc.name = some sc ∧ sc.tags.subset dc.tags = true) →
+          dcs.mapM (fun dc => do let (si, _) ← lookupColIdx? tt.cols dc.name; let cell ← r1.cells[si]?; some (coerceCellToScalar cell dc.ty)) = some ys1 →
+          dcs.mapM (fun dc => do let (si, _) ← lookupColIdx? tt.cols dc.name; let cell ← r2.cells[si]?; some (coerceCellToScalar cell dc.ty)) = some ys2 →
+          CellsEquiv L dcs ys1 ys2 := by
+        intro dcs ys1 ys2 hdcs hy1 hy2
+        induction dcs generalizing ys1 ys2 with
+        | nil => simp at hy1 hy2; subst hy1; subst hy2; exact .nil
+                | cons dc dcs ih =>
+                  rcases hdcs dc (.head _) with ⟨sc, hfind, hscSub⟩
+                  rw [List.mapM_cons] at hy1 hy2
+                  rcases Option.bind_eq_some_iff.mp hy1 with ⟨head1, hh1, hy1'⟩
+                  rcases Option.bind_eq_some_iff.mp hy1' with ⟨zs1, hrest1, he1⟩
+                  injection he1 with he1; subst he1
+                  rcases Option.bind_eq_some_iff.mp hy2 with ⟨head2, hh2, hy2'⟩
+                  rcases Option.bind_eq_some_iff.mp hy2' with ⟨zs2, hrest2, he2⟩
+                  injection he2 with he2; subst he2
+                  rcases Option.bind_eq_some_iff.mp hh1 with ⟨pair1, hlk1, hh1'⟩
+                  rcases Option.bind_eq_some_iff.mp hh2 with ⟨pair2, hlk2, hh2'⟩
+                  rcases pair1 with ⟨si, sc'⟩
+                  rw [hlk1] at hlk2; injection hlk2 with ep; subst ep
+                  have hscEq : sc' = sc := by
+                    have h := lookupColIdx?_snd_eq_find? tt.cols dc.name
+                    rw [hlk1] at h
+                    change some sc' = tt.findCol? dc.name at h
+                    rw [hfind] at h; injection h
+                  subst hscEq
+                  rcases lookupColIdx?_props hlk1 with ⟨hgetSc, _⟩
+                  rcases Option.bind_eq_some_iff.mp hh1' with ⟨c1, hc1, hco1⟩
+                  rcases Option.bind_eq_some_iff.mp hh2' with ⟨c2, hc2, hco2⟩
+                  simp only [Option.some.injEq] at hco1 hco2
+                  subst hco1; subst hco2
+                  refine .cons (fun hdcLow => ?_) (ih zs1 zs2 (fun d hd => hdcs d (.tail _ hd)) hrest1 hrest2)
+                  have hcellEq := hr.getElem?_eq hgetSc (TagSet.subset_trans hscSub hdcLow)
+                  rw [hc1, hc2] at hcellEq; injection hcellEq with e; subst e; rfl
+      exact aux target.cols cs1 cs2 hsub hm1 hm2
+    exact .cons hrow (coerceTableRows_rel hsub htl htl1 htl2)
+
+private theorem numericCore_isSortable :
+    ∀ {s : ScalarTy} {n : ScalarTy}, numericCoreOfScalar? s = some n →
+      isSortableTy s.toTy = true ∧ isSortableTy n.toTy = true
+  | _, _, _ => ⟨ScalarTy.isSortable_toTy _, ScalarTy.isSortable_toTy _⟩
+
+private theorem projectColCells_gather_perm (idx : Nat) :
+    ∀ {rs1 rs2 : List TableRow} {vs1 : List Val},
+      List.Perm rs1 rs2 →
+      projectColCells.gather idx rs1 = some vs1 →
+      ∃ vs2, List.Perm vs1 vs2 ∧ projectColCells.gather idx rs2 = some vs2
+  | [], [], vs1, .nil, h1 => by simp [projectColCells.gather] at h1; subst h1; exact ⟨[], .nil, rfl⟩
+  | r :: rs1, _ :: rs2, vs1, .cons _ hperm, h1 => by
+    unfold projectColCells.gather at h1
+    simp only [bind, Option.bind] at h1
+    cases hc : r.cells[idx]? with
+    | none => rw [hc] at h1; contradiction
+    | some c =>
+      cases htl : projectColCells.gather idx rs1 with
+      | none => rw [hc, htl] at h1; contradiction
+      | some tl1 =>
+        rw [hc, htl] at h1; simp only [Option.some.injEq] at h1; subst h1
+        rcases projectColCells_gather_perm idx hperm htl with ⟨tl2, hp, htl2⟩
+        refine ⟨c :: tl2, .cons _ hp, ?_⟩
+        unfold projectColCells.gather; simp [bind, Option.bind, hc, htl2]
+  | x :: y :: rs, _, vs1, .swap _ _ _, h1 => by
+    unfold projectColCells.gather at h1
+    simp only [bind, Option.bind] at h1
+    cases hx : x.cells[idx]? with
+    | none => rw [hx] at h1; contradiction
+    | some cx =>
+      rw [hx] at h1; dsimp only at h1
+      unfold projectColCells.gather at h1; simp only [bind, Option.bind] at h1
+      cases hy : y.cells[idx]? with
+      | none => rw [hy] at h1; contradiction
+      | some cy =>
+        cases htl : projectColCells.gather idx rs with
+        | none => rw [hy, htl] at h1; contradiction
+        | some rest =>
+          rw [hy, htl] at h1; simp only [Option.some.injEq] at h1; subst h1
+          refine ⟨cy :: cx :: rest, .swap _ _ _, ?_⟩
+          unfold projectColCells.gather; simp only [bind, Option.bind, hy]
+          unfold projectColCells.gather; simp only [bind, Option.bind, hx, htl]
+  | _, _, _, .trans hp12 hp23, h1 => by
+    rcases projectColCells_gather_perm idx hp12 h1 with ⟨mid, hp1, hm⟩
+    rcases projectColCells_gather_perm idx hp23 hm with ⟨vs2, hp2, h2⟩
+    exact ⟨vs2, hp1.trans hp2, h2⟩
+
+private theorem projectColCells_gather_sortable {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) {cols : List ColSpec} {idx : Nat} {c : ColSpec}
+    (hget : cols[idx]? = some c) :
+    ∀ {rs : List TableRow} {vals : List Val},
+      (∀ r ∈ rs, CellsWf prog r.cells cols) →
+      projectColCells.gather idx rs = some vals →
+      ∀ u ∈ vals.filterMap (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other),
+        SortableVal u
+  | [], vals, _, h, _, hu => by simp [projectColCells.gather] at h; subst h; simp at hu
+  | r :: rs, vals, hwf, h, u, hu => by
+    unfold projectColCells.gather at h
+    cases hc : r.cells[idx]? with
+    | none => simp [hc] at h
+    | some cell =>
+      cases htl : projectColCells.gather idx rs with
+      | none => simp [hc, htl] at h
+      | some rest =>
+        simp [hc, htl] at h; subst h
+        have hcw := hwf r (.head _)
+        rcases hcw.getElem?_wf hget with ⟨cell', hc', hwcell⟩
+        rw [hc] at hc'; injection hc' with e; subst e
+        have hheadSort : SortableVal cell := valWf_sortable hd hwcell (ScalarTy.isSortable_toTy c.ty)
+        cases cell with
+        | optNone =>
+          simp only [List.filterMap_cons] at hu
+          exact projectColCells_gather_sortable hd hget (fun r' hm' => hwf r' (.tail _ hm')) htl u hu
+        | optSome inner =>
+          simp only [List.filterMap_cons, List.mem_cons] at hu
+          rcases hu with rfl | hrest
+          · cases hheadSort; assumption
+          · exact projectColCells_gather_sortable hd hget (fun r' hm' => hwf r' (.tail _ hm')) htl u hrest
+        | unit | bool _ | int _ | decimal _ | float _ | text _ | bytes _ | date _ | timestamp _
+        | duration _ | resOk _ | resErr _ | tuple _ | list _ | map _ | ctor _ _ _
+        | table _ | dynTable _ _ | chart _ | report _ | profile _ | linearModel _ _ _
+        | statTest _ _ | closure _ _ _ _ _ | capArgs | capClock | capConsole _ _
+        | capReadFiles _ | capWriteFiles _ _ _ | capReadDB _ _ | capWriteTable _ _ _
+        | capRawReadDB _ | capHttpsAllow _ _ _ | capLocalHttpAllow _ _ _
+        | capLocalSocketAllow _ _ _ | capS3Allow _ _ _ | capSecret _ _ | capDeclassify _ =>
+          simp only [List.filterMap_cons, List.mem_cons] at hu
+          rcases hu with rfl | hrest
+          · exact hheadSort
+          · exact projectColCells_gather_sortable hd hget (fun r' hm' => hwf r' (.tail _ hm')) htl u hrest
+
+private theorem projectColCells_perm_eq {prog : Program} {L : TagSet} {tt : TableTy}
+    {tv1 tv2 : TableVal} {col : Ident} {c : ColSpec} {c1 c2 : ColSpec} {vals1 vals2 : List Val}
+    (ht : TableEquiv prog L tv1 tv2 tt)
+    (hfind : tt.findCol? col = some c)
+    (hrowLow : tt.rowTags.subset L = true)
+    (hcLow : c.tags.subset L = true)
+    (hp1 : projectColCells tv1 col = some (c1, vals1))
+    (hp2 : projectColCells tv2 col = some (c2, vals2)) :
+    List.Perm vals1 vals2 ∧
+    ∃ idx, lookupColIdx? tt.cols col = some (idx, c) ∧ tt.cols[idx]? = some c ∧
+      projectColCells.gather idx tv1.rows = some vals1 := by
+  rcases lookupColIdx?_of_find? hfind with ⟨idx, hlk, hgetC⟩
+  rcases ht.cols_eq with ⟨hc1Eq, hc2Eq⟩
+  unfold projectColCells at hp1 hp2
+  rw [hc1Eq, hlk] at hp1
+  rw [hc2Eq, hlk] at hp2
+  dsimp only [bind, Option.bind] at hp1 hp2
+  cases hg1 : projectColCells.gather idx tv1.rows with
+  | none => rw [hg1] at hp1; contradiction
+  | some g1 =>
+    cases hg2 : projectColCells.gather idx tv2.rows with
+    | none => rw [hg2] at hp2; contradiction
+    | some g2 =>
+      rw [hg1] at hp1; rw [hg2] at hp2
+      injection hp1 with hp1'; injection hp1' with _ hv1; subst hv1
+      injection hp2 with hp2'; injection hp2' with _ hv2; subst hv2
+      rcases ht.perm_rows hrowLow with ⟨rows1', hperm, hrel⟩
+      rcases projectColCells_gather_perm idx hperm hg1 with ⟨g1', hpG, hg1'⟩
+      have heqG := projectColCells_gather_eq_of_low hgetC hcLow hrel
+      rw [hg1', hg2] at heqG
+      injection heqG with e; subst e
+      exact ⟨hpG, idx, hlk, hgetC, hg1⟩
+
+private theorem ext_unary_prim {prog : Program} {L : TagSet} (f : List Val → PrimResult)
+    (hd : progDatasSortableForNI prog L = true)
+    {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    {ty1 : Ty} {t1 : TagSet}
+    (h1 : ValListEquiv prog L vs1 vs2 [.mk ty1 t1])
+    (hsArg : isSortableTy ty1 = true)
+    (hft1 : ty1.fullTags prog.datas = TagSet.empty)
+    (ht1 : t1.subset L = true)
+    (hwf1 : ValWf prog v1 lty.ty) (hsRet : isSortableTy lty.ty = true)
+    (hev1 : f vs1 = .ok v1) (hev2 : f vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  rcases valListEquiv_one h1 with ⟨a1, a2, rfl, rfl, ha⟩
+  have hfull1 : (prog.ltyFullTags (.mk ty1 t1)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags
+    rw [hft1, TagSet.union_subset_iff, Bool.and_eq_true]
+    exact ⟨TagSet.empty_subset L, ht1⟩
+  have haEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty1 t1) hd hsArg hfull1 ha
+  subst haEq
+  rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
+  exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
+
+private theorem ext_binary_prim {prog : Program} {L : TagSet} (f : List Val → PrimResult)
+    (hd : progDatasSortableForNI prog L = true)
+    {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    {ty1 ty2 : Ty} {t1 t2 : TagSet}
+    (h2 : ValListEquiv prog L vs1 vs2 [.mk ty1 t1, .mk ty2 t2])
+    (hs1 : isSortableTy ty1 = true) (hs2 : isSortableTy ty2 = true)
+    (hft1 : ty1.fullTags prog.datas = TagSet.empty) (hft2 : ty2.fullTags prog.datas = TagSet.empty)
+    (ht1 : t1.subset L = true) (ht2 : t2.subset L = true)
+    (hwf1 : ValWf prog v1 lty.ty) (hsRet : isSortableTy lty.ty = true)
+    (hev1 : f vs1 = .ok v1) (hev2 : f vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  rcases valListEquiv_two h2 with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+  have hfull1 : (prog.ltyFullTags (.mk ty1 t1)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags
+    rw [hft1, TagSet.union_subset_iff, Bool.and_eq_true]
+    exact ⟨TagSet.empty_subset L, ht1⟩
+  have hfull2 : (prog.ltyFullTags (.mk ty2 t2)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags
+    rw [hft2, TagSet.union_subset_iff, Bool.and_eq_true]
+    exact ⟨TagSet.empty_subset L, ht2⟩
+  have haEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty1 t1) hd hs1 hfull1 ha
+  have hbEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty2 t2) hd hs2 hfull2 hb
+  subst haEq; subst hbEq
+  rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
+  exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
+
+private theorem ext_ternary_prim {prog : Program} {L : TagSet} (f : List Val → PrimResult)
+    (hd : progDatasSortableForNI prog L = true)
+    {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    {ty1 ty2 ty3 : Ty} {t1 t2 t3 : TagSet}
+    (h3 : ValListEquiv prog L vs1 vs2 [.mk ty1 t1, .mk ty2 t2, .mk ty3 t3])
+    (hs1 : isSortableTy ty1 = true) (hs2 : isSortableTy ty2 = true) (hs3 : isSortableTy ty3 = true)
+    (hft1 : ty1.fullTags prog.datas = TagSet.empty)
+    (hft2 : ty2.fullTags prog.datas = TagSet.empty)
+    (hft3 : ty3.fullTags prog.datas = TagSet.empty)
+    (ht1 : t1.subset L = true) (ht2 : t2.subset L = true) (ht3 : t3.subset L = true)
+    (hwf1 : ValWf prog v1 lty.ty) (hsRet : isSortableTy lty.ty = true)
+    (hev1 : f vs1 = .ok v1) (hev2 : f vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  rcases valListEquiv_three h3 with ⟨a1, a2, b1, b2, c1, c2, rfl, rfl, ha, hb, hc⟩
+  have hfull1 : (prog.ltyFullTags (.mk ty1 t1)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags; rw [hft1, TagSet.union_subset_iff, Bool.and_eq_true]; exact ⟨TagSet.empty_subset L, ht1⟩
+  have hfull2 : (prog.ltyFullTags (.mk ty2 t2)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags; rw [hft2, TagSet.union_subset_iff, Bool.and_eq_true]; exact ⟨TagSet.empty_subset L, ht2⟩
+  have hfull3 : (prog.ltyFullTags (.mk ty3 t3)).subset L = true := by
+    unfold Program.ltyFullTags LTy.fullTags; rw [hft3, TagSet.union_subset_iff, Bool.and_eq_true]; exact ⟨TagSet.empty_subset L, ht3⟩
+  have haEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty1 t1) hd hs1 hfull1 ha
+  have hbEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty2 t2) hd hs2 hfull2 hb
+  have hcEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty3 t3) hd hs3 hfull3 hc
+  subst haEq; subst hbEq; subst hcEq
+  rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
+  exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
+
+private theorem evalExtPrimOpArith1_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpArith1 pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpArith1 op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpArith1 op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpArith1 at hchk
+  split at hchk <;> try contradiction
+  all_goals (
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    first
+    | exact ext_unary_prim (evalExtPrimOpArith1 _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    | exact ext_binary_prim (evalExtPrimOpArith1 _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  )
+
+private theorem evalExtPrimOpArith2_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpArith2 pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpArith2 op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpArith2 op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpArith2 at hchk
+  split at hchk <;> try contradiction
+  all_goals (
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    first
+    | exact ext_unary_prim (evalExtPrimOpArith2 _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    | exact ext_binary_prim (evalExtPrimOpArith2 _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+    | exact ext_ternary_prim (evalExtPrimOpArith2 _) hd hargs rfl rfl rfl rfl rfl rfl hlow.1.1.1 hlow.1.1.2 hlow.1.2 hwf1 rfl hev1 hev2
+  )
+
+private theorem evalExtPrimOpText1_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpText1 prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpText1 op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpText1 op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpText1 at hchk
+  split at hchk
+  · -- valToText
+    split at hchk
+    · rename_i sname heq
+      injection hchk with hret; subst hret
+      rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+      simp only [evalExtPrimOpText1, PrimResult.ok.injEq] at hev1 hev2
+      subst hev1; subst hev2
+      have hwfL := ha.wf_left
+      have hwfR := ha.wf_right
+      rw [heq] at hwfL hwfR
+      cases hwfL; cases hwfR
+      simp [renderPublicVal]; exact .text _
+    · split at hchk <;> try contradiction
+      case isTrue hnoncap =>
+        injection hchk with hret; subst hret
+        simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+        simp only [Bool.not_eq_true'] at hnoncap
+        rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+        simp only [evalExtPrimOpText1, PrimResult.ok.injEq] at hev1 hev2
+        subst hev1; subst hev2
+        rw [valEquiv_renderPublicVal_nonCap prog L hd a1 a2 _ hnoncap hlow.1 ha]
+        exact .text _
+  all_goals try contradiction
+  all_goals (
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    first
+    | exact ext_unary_prim (evalExtPrimOpText1 _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    | exact ext_binary_prim (evalExtPrimOpText1 _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+    | exact ext_ternary_prim (evalExtPrimOpText1 _) hd hargs rfl rfl rfl rfl rfl rfl hlow.1.1.1 hlow.1.1.2 hlow.1.2 hwf1 rfl hev1 hev2
+  )
+
+private theorem evalExtPrimOpTimeColl_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpTimeColl prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpTimeColl op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpTimeColl op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpTimeColl at hchk
+  split at hchk
+  -- 1..11. date/time ops
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_unary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_unary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_unary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  · injection hchk with hret; subst hret; simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    exact ext_binary_prim (evalExtPrimOpTimeColl _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  -- 12. inList
+  · split at hchk <;> try contradiction
+    · dsimp only at hchk; split at hchk <;> try contradiction
+      rename_i hcond
+      injection hchk with hret; subst hret
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      rcases valListEquiv_two hargs with ⟨a1, a2, l1, l2, rfl, rfl, ha, hl⟩
+      obtain ⟨xs1, rfl⟩ : ∃ xs, l1 = .list xs := by cases hl.wf_left; exact ⟨_, rfl⟩
+      obtain ⟨xs2, rfl⟩ : ∃ xs, l2 = .list xs := by cases hl.wf_right; exact ⟨_, rfl⟩
+      have hlFull := hlow.1.2
+      unfold Program.ltyFullTags LTy.fullTags at hlFull
+      simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hlFull
+      cases hl.payload hlFull.2 with | list hxs =>
+      have haStrip := ValEquiv.fullTags_strip_eq hd hcond.2 hlow.1.1 ha
+      have hel : ∀ l : LTy, isEquatableTy l.ty = true → isEquatableLTy l = true := fun ⟨_, _⟩ h => h
+      have hxsStrip := ValAllEquiv.fullTags_strip_eq hd (hel _ (by rw [← hcond.1]; simp_all [isEquatableTy])) hlFull.1 hxs
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      rw [← evalInList_stripGroupMeta a1 xs1, ← evalInList_stripGroupMeta a2 xs2, haStrip, hxsStrip]
+      exact .bool _
+    · dsimp only at hchk; split at hchk <;> try contradiction
+      rename_i hcond
+      injection hchk with hret; subst hret
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      rcases valListEquiv_two hargs with ⟨a1, a2, l1, l2, rfl, rfl, ha, hl⟩
+      obtain ⟨xs1, rfl⟩ : ∃ xs, l1 = .list xs := by cases hl.wf_left; exact ⟨_, rfl⟩
+      obtain ⟨xs2, rfl⟩ : ∃ xs, l2 = .list xs := by cases hl.wf_right; exact ⟨_, rfl⟩
+      have hlFull := hlow.1.2
+      unfold Program.ltyFullTags LTy.fullTags at hlFull
+      simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hlFull
+      cases hl.payload hlFull.2 with | list hxs =>
+      have haStrip := ValEquiv.fullTags_strip_eq hd hcond.2 hlow.1.1 ha
+      have hel : ∀ l : LTy, isEquatableTy l.ty = true → isEquatableLTy l = true := fun ⟨_, _⟩ h => h
+      have hxsStrip := ValAllEquiv.fullTags_strip_eq hd (hel _ (by rw [← hcond.1]; exact hcond.2)) hlFull.1 hxs
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      rw [← evalInList_stripGroupMeta a1 xs1, ← evalInList_stripGroupMeta a2 xs2, haStrip, hxsStrip]
+      exact .bool _
+  -- 13. isVariant
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+    dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    have hvarEq : valVariantName a1 = valVariantName a2 := by
+      rcases (⟨_, ha.payload hlow.1⟩ : ∃ ty, ValPayloadEquiv prog L a1 a2 ty) with ⟨ty, hp⟩
+      cases hp <;> rfl
+    rw [hvarEq]; exact .bool _
+  -- 14. listFirst
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases valListEquiv_one hargs with ⟨l1, l2, rfl, rfl, hl⟩
+    cases hl.payload hlow.1.2 with | list hxs =>
+    cases hxs with
+    | nil _ =>
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      exact .optNone _
+    | cons hv _ =>
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      exact .optSome (hv.payload hlow.1.1)
+  -- 15. listFirstBang
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_one hargs with ⟨l1, l2, rfl, rfl, hl⟩
+    rw [LTy.tags_addTags] at hlow
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    cases hl.payload hlow.2.1 with | list hxs =>
+    cases hxs with
+    | nil _ => simp [evalExtPrimOpTimeColl] at hev1
+    | cons hv _ =>
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      have helTy : ∀ {ex} (el' : LTy), (LTy.addTags ex el').ty = el'.ty := by
+        intro ex el'; cases el'; rfl
+      rw [helTy]
+      exact hv.payload hlow.1
+  -- 16. tableEmpty
+  · injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+    cases htV.payload hlow.1.2 with | @table tv1 tv2 _ ht =>
+    dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    have hlen := ht.length_eq hlow.1.1
+    have hEmp : tv1.rows.isEmpty = tv2.rows.isEmpty := by
+      cases h1 : tv1.rows <;> cases h2 : tv2.rows <;> simp_all
+    rw [hEmp]; exact .bool _
+  -- 17. tableFirstBang
+  · split at hchk <;> try contradiction
+    rename_i dDecl hfd
+    split at hchk <;> try contradiction
+    rename_i cDecl heqCtors
+    split at hchk <;> try contradiction
+    rename_i hmatch
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
+    rcases hmatch with ⟨⟨hcName, hlenEq⟩, hzipAll⟩
+    rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+    cases htV.payload hlow.1.2 with | @table tv1 tv2 _ ht =>
+    have hlr := ht.lowRows hlow.1.1.1
+    simp only [hlow.1.1.2, ↓reduceIte] at hlr
+    cases tv1 with | mk cols1 rows1 =>
+    cases tv2 with | mk cols2 rows2 =>
+    cases hlr with
+    | nil => simp [evalExtPrimOpTimeColl] at hev1
+    | @cons r1 r2 _ _ hrow _ =>
+      dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+      injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+      cases ht.wf1 with | table _ _ hrWf1 =>
+      cases ht.wf2 with | table _ _ hrWf2 =>
+      have hvals := cellsEquiv_to_valListEquiv hd hlenEq hzipAll
+        (hrWf1.to_forall r1 (.head _)) (hrWf2.to_forall r2 (.head _)) hrow
+      have hfc : dDecl.ctors.find? (fun c => c.name == "__TableRow") = some cDecl := by
+        rw [heqCtors]; simp [hcName]
+      exact .ctor hfd hfc hvals
+  -- 18. tableRowsToList
+  · split at hchk <;> try contradiction
+    rename_i dDecl hfd
+    split at hchk <;> try contradiction
+    rename_i cDecl heqCtors
+    split at hchk <;> try contradiction
+    rename_i hmatch
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
+    rcases hmatch with ⟨⟨hcName, hlenEq⟩, hzipAll⟩
+    rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+    cases htV.payload hlow.1.2 with | table ht =>
+    have hlr := ht.lowRows hlow.1.1.1
+    simp only [hlow.1.1.2, ↓reduceIte] at hlr
+    dsimp only [evalExtPrimOpTimeColl] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    have hfc : dDecl.ctors.find? (fun c => c.name == "__TableRow") = some cDecl := by
+      rw [heqCtors]; simp [hcName]
+    cases ht.wf1 with | table _ _ hrWf1 =>
+    cases ht.wf2 with | table _ _ hrWf2 =>
+    have aux : ∀ {rowType : Ident} {tt : TableTy} {outTs : TagSet},
+        prog.findData? rowType = some dDecl →
+        cDecl.fields.length = tt.cols.length →
+        (List.zip cDecl.fields tt.cols).all (fun (f, c) => decide (f.ty = c.ty.toTy) && c.tags.subset f.tags) = true →
+        ∀ {rs1 rs2 : List TableRow},
+          (∀ r ∈ rs1, CellsWf prog r.cells tt.cols) →
+          (∀ r ∈ rs2, CellsWf prog r.cells tt.cols) →
+          RelList (RowEquiv L tt.cols) rs1 rs2 →
+          ValAllEquiv prog L
+            (rs1.map (fun r => .ctor rowType "__TableRow" r.cells))
+            (rs2.map (fun r => .ctor rowType "__TableRow" r.cells))
+            (.mk (.data rowType) outTs) := by
+      intro rowType tt outTs hfd' hlen' hzip' rs1 rs2 haWf1 haWf2 hrel
+      induction hrel with
+      | nil => exact .nil _
+      | @cons a1 a2 _ _ haRow _ ih =>
+        have hwA1 := haWf1 a1 (.head _)
+        have hwA2 := haWf2 a2 (.head _)
+        have hvs := cellsEquiv_to_valListEquiv hd hlen' hzip' hwA1 hwA2 haRow
+        have hwC1 : ValWf prog (.ctor rowType "__TableRow" a1.cells) (.data rowType) :=
+          .ctor hfd' hfc hvs.wf_left
+        have hwC2 : ValWf prog (.ctor rowType "__TableRow" a2.cells) (.data rowType) :=
+          .ctor hfd' hfc hvs.wf_right
+        have hsC1 : valSafeForNI L (.ctor rowType "__TableRow" a1.cells) = true := by
+          simpa [valSafeForNI] using hvs.safe_left
+        have hsC2 : valSafeForNI L (.ctor rowType "__TableRow" a2.cells) = true := by
+          simpa [valSafeForNI] using hvs.safe_right
+        exact .cons (ValEquiv.mk_smart hwC1 hwC2 hsC1 hsC2 (fun _ => .ctor hfd' hfc hvs))
+          (ih (fun r hr => haWf1 r (.tail _ hr)) (fun r hr => haWf2 r (.tail _ hr)))
+    exact .list (aux hfd hlenEq hzipAll hrWf1.to_forall hrWf2.to_forall hlr)
+  -- 19. catch-all
+  · contradiction
+
+theorem perm_filterMap {α β : Type} (f : α → Option β) :
+    ∀ {xs ys : List α}, List.Perm xs ys → List.Perm (xs.filterMap f) (ys.filterMap f)
+  | _, _, .nil => .nil
+  | x :: _, _ :: _, .cons _ hp => by
+    simp only [List.filterMap_cons]
+    cases f x
+    · exact perm_filterMap f hp
+    · exact .cons _ (perm_filterMap f hp)
+  | _, _, .swap x y rest => by
+    simp only [List.filterMap_cons]
+    cases f x <;> cases f y
+    · exact .refl _
+    · exact .refl _
+    · exact .refl _
+    · exact .swap _ _ (rest.filterMap f)
+  | _, _, .trans h1 h2 => (perm_filterMap f h1).trans (perm_filterMap f h2)
+
+theorem evalAggClean_perm_eq {op : AggOp} {outTy : ScalarTy} {raw1 raw2 : List Val}
+    {c1 c2 : Val}
+    (hord : op.isOrderSensitive = false)
+    (hperm : List.Perm raw1 raw2)
+    (hsort : ∀ u ∈ raw1.filterMap (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other), SortableVal u)
+    (hev1 : evalAggClean op outTy raw1 = .ok c1)
+    (hev2 : evalAggClean op outTy raw2 = .ok c2) :
+    c1 = c2 := by
+  have hlenEq : raw1.length = raw2.length := hperm.length_eq
+  have hsortEq : ∀ (f : Val → Option Val),
+      (∀ v, f v = match v with | .optNone => none | .optSome inner => some inner | other => some other) →
+      insertionSortBy valLt (raw1.filterMap f) = insertionSortBy valLt (raw2.filterMap f) := by
+    intro f hf
+    have hfeq : f = (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other) := funext hf
+    rw [hfeq]
+    exact insertionSortBy_perm_eq valLt_irrefl valLt_trans valLt_trichotomy hsort (perm_filterMap _ hperm)
+  unfold evalAggClean at hev1 hev2
+  dsimp only at hev1 hev2
+  cases op with
+  | first | last => simp [AggOp.isOrderSensitive] at hord
+  | count => rw [hlenEq] at hev1; rw [hev2] at hev1; injection hev1 with e; exact e.symm
+  | countIf =>
+    rw [(hperm.filter _).length_eq] at hev1
+    rw [hev2] at hev1
+    injection hev1 with e
+    exact e.symm
+  | countDistinct | sum | mean | median | stddev | variance | percentile _ | min | max =>
+    rw [hsortEq _ (fun v => by cases v <;> rfl)] at hev1
+    rw [hev2] at hev1
+    injection hev1 with e; exact e.symm
+
+private theorem tableColAgg_ni {prog : Program} {L : TagSet} {tt : TableTy} {col : Ident}
+    {c c1 c2 : ColSpec} {aggOp : AggOp} {outTy : ScalarTy}
+    {tv1 tv2 : TableVal} {vals1 vals2 : List Val} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hfind : tt.findCol? col = some c)
+    (hord : aggOp.isOrderSensitive = false)
+    (hrowLow : tt.rowTags.subset L = true)
+    (hcolFull : (prog.colFullTags c).subset L = true)
+    (ht : TableEquiv prog L tv1 tv2 tt)
+    (hp1 : projectColCells tv1 col = some (c1, vals1))
+    (hp2 : projectColCells tv2 col = some (c2, vals2))
+    (hev1 : evalAggClean aggOp outTy vals1 = .ok v1)
+    (hev2 : evalAggClean aggOp outTy vals2 = .ok v2)
+    (hwf1 : ValWf prog v1 outTy.toTy) :
+    ValPayloadEquiv prog L v1 v2 outTy.toTy := by
+  have hcLow : c.tags.subset L = true := TagSet.subset_trans (prog.colTags_subset_colFullTags c) hcolFull
+  rcases projectColCells_perm_eq ht hfind hrowLow hcLow hp1 hp2 with ⟨hperm, idx, _, hgetC, hg1⟩
+  cases ht.wf1 with | table _ _ hrWf1 =>
+  have hsort := projectColCells_gather_sortable hd hgetC hrWf1.to_forall hg1
+  have hvEq := evalAggClean_perm_eq hord hperm hsort hev1 hev2
+  subst hvEq
+  exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy _)
+
+private theorem projectColCells_col_eq {tt : TableTy} {tv : TableVal} {col : Ident}
+    {c c' : ColSpec} {vals : List Val}
+    (hcols : tv.cols = tt.cols) (hfind : tt.findCol? col = some c)
+    (hp : projectColCells tv col = some (c', vals)) : c' = c := by
+  rcases lookupColIdx?_of_find? hfind with ⟨idx, hlk, _⟩
+  unfold projectColCells at hp
+  rw [hcols, hlk] at hp
+  cases hg : projectColCells.gather idx tv.rows <;> simp [hg] at hp
+  exact hp.1.symm
+
+private theorem parseChartExArgs_eq {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) :
+    ∀ {hasTitle hasTrend hasBins : Bool} {rest : List LTy} {optTags : TagSet}
+      {rs1 rs2 : List Val} {t1 t2 : String},
+      parseChartExOptArgs hasTitle hasTrend hasBins rest = some optTags →
+      optTags.subset L = true →
+      ValListEquiv prog L rs1 rs2 rest →
+      parseChartExArgs hasTitle hasTrend hasBins rs1 = some t1 →
+      parseChartExArgs hasTitle hasTrend hasBins rs2 = some t2 →
+      t1 = t2 := by
+  intro hasTitle hasTrend hasBins rest optTags rs1 rs2 t1 t2 hopt hlow hargs hp1 hp2
+  cases hasTitle <;> cases hasTrend <;> cases hasBins <;>
+    unfold parseChartExOptArgs at hopt <;>
+    split at hopt <;> try contradiction
+  all_goals (
+    injection hopt with hoptEq; subst hoptEq
+    try simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    first
+    | (rcases valListEquiv_zero hargs with ⟨rfl, rfl⟩
+       rw [hp1] at hp2; injection hp2)
+    | (rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+       have haEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow]) ha
+       subst haEq; rw [hp1] at hp2; injection hp2)
+    | (rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+       have haEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.1]) ha
+       have hbEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.2]) hb
+       subst haEq; subst hbEq; rw [hp1] at hp2; injection hp2)
+    | (rcases valListEquiv_three hargs with ⟨a1, a2, b1, b2, c1, c2, rfl, rfl, ha, hb, hc⟩
+       have haEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.1.1]) ha
+       have hbEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.1.2]) hb
+       have hcEq := ValEquiv.fullTags_sortable_eq hd rfl
+         (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.2]) hc
+       subst haEq; subst hbEq; subst hcEq; rw [hp1] at hp2; injection hp2)
+  )
+
+private theorem evalReportKpiItems_eq_go {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) {elems : List LTy} {elTs : TagSet}
+    (hncList : hasCapOrFnLTyList elems = false)
+    (hElemsFull : (LTy.fullTagsList prog.datas elems).subset L = true)
+    (helLow : elTs.subset L = true)
+    (hlen : elems.length = 2 ∨ elems.length = 3) :
+    ∀ (xs1 xs2 : List Val),
+      ValAllEquiv prog L xs1 xs2 (.mk (.tuple elems) elTs) →
+      evalReportKpiItems xs1 = evalReportKpiItems xs2
+  | [], [], .nil _ => rfl
+  | x1 :: xs1, x2 :: xs2, .cons hx htl => by
+    have ih := evalReportKpiItems_eq_go hd hncList hElemsFull helLow hlen xs1 xs2 htl
+    cases hx.payload helLow with | tuple hvs =>
+    rcases hlen with h2 | h3
+    · cases elems with
+      | nil => simp at h2
+      | cons k rest1 =>
+        cases rest1 with
+        | nil => simp at h2
+        | cons v rest2 =>
+          cases rest2 with
+          | cons _ _ => simp at h2
+          | nil =>
+            rcases valListEquiv_two hvs with ⟨k1, k2, v1, v2, rfl, rfl, _, _⟩
+            have hmapEq := valListEquiv_renderPublicVal_nonCap prog L hd [k1, v1] [k2, v2] [k, v] hncList hElemsFull hvs
+            simp only [List.map_cons, List.cons.injEq] at hmapEq
+            simp only [evalReportKpiItems, hmapEq.1, hmapEq.2.1, ih]
+    · cases elems with
+      | nil => simp at h3
+      | cons k rest1 =>
+        cases rest1 with
+        | nil => simp at h3
+        | cons v rest2 =>
+          cases rest2 with
+          | nil => simp at h3
+          | cons d rest3 =>
+            cases rest3 with
+            | cons _ _ => simp at h3
+            | nil =>
+              rcases valListEquiv_three hvs with ⟨k1, k2, v1, v2, d1, d2, rfl, rfl, _, _, _⟩
+              have hmapEq := valListEquiv_renderPublicVal_nonCap prog L hd [k1, v1, d1] [k2, v2, d2] [k, v, d] hncList hElemsFull hvs
+              simp only [List.map_cons, List.cons.injEq] at hmapEq
+              simp only [evalReportKpiItems, hmapEq.1, hmapEq.2.1, hmapEq.2.2.1, ih]
+  termination_by xs1 => sizeOf xs1
+
+private theorem evalReportKpiItems_eq {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) {el : LTy}
+    (hval : validReportKpiElem el = true)
+    (hfull : (prog.ltyFullTags el).subset L = true) :
+    ∀ {xs1 xs2 : List Val},
+      ValAllEquiv prog L xs1 xs2 el →
+      evalReportKpiItems xs1 = evalReportKpiItems xs2 := by
+  cases el with | mk elTy elTs =>
+  cases elTy with
+  | tuple elems =>
+    unfold validReportKpiElem at hval
+    dsimp only [LTy.ty] at hval
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hval
+    unfold Program.ltyFullTags LTy.fullTags at hfull
+    simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hfull
+    rcases hval with ⟨hlen, hnoncap⟩
+    have hncList : ∀ ls : List LTy, (∀ e ∈ ls, hasCapOrFnTy e.ty = false) → hasCapOrFnLTyList ls = false := by
+      intro ls hnc
+      induction ls with
+      | nil => rfl
+      | cons e es ihE =>
+        cases e with | mk eTy eTs =>
+        simp only [hasCapOrFnLTyList, Bool.or_eq_false_iff, hasCapOrFnLTy]
+        exact ⟨hnc _ (.head _), ihE (fun f hf => hnc f (.tail _ hf))⟩
+    intro xs1 xs2 hxs
+    exact evalReportKpiItems_eq_go hd (hncList elems hnoncap) hfull.1 hfull.2 hlen xs1 xs2 hxs
+  | _ => dsimp only [validReportKpiElem, LTy.ty] at hval; contradiction
+
+private theorem evalReportTabsItems_eq_go {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true)
+    {tLTy rLTy : LTy} {rTsOuter elTs : TagSet}
+    (htText : tLTy.ty = .text)
+    (hfull' : ((LTy.fullTagsList prog.datas [tLTy, LTy.mk (Ty.report rTsOuter) rLTy.tags]).subset L = true) ∧
+      (elTs.subset L = true)) :
+    ∀ (xs1 xs2 : List Val),
+      ValAllEquiv prog L xs1 xs2 (.mk (.tuple [tLTy, .mk (.report rTsOuter) rLTy.tags]) elTs) →
+      evalReportTabsItems xs1 = evalReportTabsItems xs2
+  | [], [], .nil _ => rfl
+  | x1 :: xs1, x2 :: xs2, .cons hx htl => by
+    have ih := evalReportTabsItems_eq_go hd htText hfull' xs1 xs2 htl
+    cases hx.payload hfull'.2 with | tuple hvs =>
+    rcases valListEquiv_two hvs with ⟨lbl1, lbl2, rep1, rep2, rfl, rfl, hlbl, hrep⟩
+    have hlowText : (tLTy.fullTags prog.datas).subset L = true ∧
+        ((rTsOuter.subset L = true ∧ rLTy.tags.subset L = true) ∧ True) := by
+      simpa [LTy.fullTagsList, LTy.fullTags, Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] using hfull'.1
+    have hlblLow : (prog.ltyFullTags tLTy).subset L = true := hlowText.1
+    have hlblEq := ValEquiv.fullTags_sortable_eq (lty := tLTy) hd (htText ▸ rfl) hlblLow hlbl
+    have hwL1 : ValWf prog lbl1 .text := htText ▸ hlbl.wf_left
+    have hwL2 : ValWf prog lbl2 .text := htText ▸ hlbl.wf_right
+    cases hwL1; cases hwL2
+    cases hrep.wf_left; cases hrep.wf_right
+    cases hrep.payload hlowText.2.1.2 with | report hr =>
+    have hrEq := hr hlowText.2.1.1
+    injection hlblEq with hsEq; subst hsEq; subst hrEq
+    simp only [evalReportTabsItems, ih]
+  termination_by xs1 => sizeOf xs1
+
+private theorem evalReportTabsItems_eq {prog : Program} {L : TagSet}
+    (hd : progDatasSortableForNI prog L = true) {el : LTy}
+    (tLTy rLTy : LTy) (rTsOuter : TagSet)
+    (hel : el = .mk (.tuple [tLTy, .mk (.report rTsOuter) rLTy.tags]) el.tags)
+    (htText : tLTy.ty = .text)
+    (hfull : (prog.ltyFullTags el).subset L = true) :
+    ∀ {xs1 xs2 : List Val},
+      ValAllEquiv prog L xs1 xs2 el →
+      evalReportTabsItems xs1 = evalReportTabsItems xs2 := by
+  have hfull' := hfull
+  rw [hel] at hfull'
+  unfold Program.ltyFullTags LTy.fullTags at hfull'
+  simp only [Ty.fullTags, TagSet.union_subset_iff, Bool.and_eq_true] at hfull'
+  intro xs1 xs2 hxs
+  rw [hel] at hxs
+  exact evalReportTabsItems_eq_go hd htText hfull' xs1 xs2 hxs
+
+private theorem checkExtPrimOpStats_tableCoerce_inv {prog : Program} {pc : TagSet}
+    {target : TableTy} {argLTys : List LTy} {lty : LTy}
+    (h : checkExtPrimOpStats prog pc (.tableCoerce target) argLTys = .ok lty) :
+    ∃ tt tTs, argLTys = [.mk (.table tt) tTs] := by
+  unfold checkExtPrimOpStats at h
+  split at h <;> try contradiction
+  exact ⟨_, _, rfl⟩
+
+private theorem checkExtPrimOpStats_recordField_inv {prog : Program} {pc : TagSet}
+    {typeName fn : Ident} {idx : Nat} {argLTys : List LTy} {lty : LTy}
+    (h : checkExtPrimOpStats prog pc (.recordField typeName fn idx) argLTys = .ok lty) :
+    ∃ aTy aTs, argLTys = [.mk aTy aTs] ∧
+      (aTy = .linearModel ∨ aTy = .statTest ∨ ∃ dName, aTy = .data dName) := by
+  unfold checkExtPrimOpStats at h
+  split at h <;> try contradiction
+  · exact ⟨_, _, rfl, .inl rfl⟩
+  · exact ⟨_, _, rfl, .inr (.inl rfl)⟩
+  · exact ⟨_, _, rfl, .inr (.inr ⟨_, rfl⟩)⟩
+
+private theorem checkExtPrimOpStats_linearModelPredict_inv {prog : Program} {pc : TagSet}
+    {argLTys : List LTy} {lty : LTy}
+    (h : checkExtPrimOpStats prog pc .linearModelPredict argLTys = .ok lty) :
+    ∃ mTs xTy xTs, argLTys = [.mk .linearModel mTs, .mk xTy xTs] := by
+  unfold checkExtPrimOpStats at h
+  split at h <;> try contradiction
+  exact ⟨_, _, _, rfl⟩
+
+private theorem evalExtPrimOpStats_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpStats prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpStats op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpStats op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  cases op with
+  | tableColSum col =>
+    dsimp only [checkExtPrimOpStats] at hchk
+    split at hchk <;> try contradiction
+    rename_i col' schema tTs hcolEq
+    injection hcolEq with hcolEq; subst hcolEq
+    cases hfind : schema.findCol? col with
+    | none => rw [hfind] at hchk; dsimp only at hchk; contradiction
+    | some c =>
+      rw [hfind] at hchk; dsimp only at hchk
+      cases hnum : numericCoreOfScalar? c.ty with
+      | none => rw [hnum] at hchk; dsimp only at hchk; contradiction
+      | some nTy =>
+        rw [hnum] at hchk; dsimp only at hchk
+        injection hchk with hret; subst hret
+        simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+        rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+        cases htV.payload hlow.1.2 with | @table tv1 tv2 _ ht =>
+        dsimp only [evalExtPrimOpStats] at hev1 hev2
+        cases hp1 : projectColCells tv1 col with
+        | none => rw [hp1] at hev1; contradiction
+        | some p1 =>
+          cases hp2 : projectColCells tv2 col with
+          | none => rw [hp2] at hev2; contradiction
+          | some p2 =>
+            rcases p1 with ⟨c1, vals1⟩; rcases p2 with ⟨c2, vals2⟩
+            rw [hp1] at hev1; rw [hp2] at hev2; dsimp only at hev1 hev2
+            have hc1Eq := projectColCells_col_eq ht.cols_eq.1 hfind hp1
+            have hc2Eq := projectColCells_col_eq ht.cols_eq.2 hfind hp2
+            subst hc1Eq; subst hc2Eq; rw [hnum] at hev1 hev2
+            exact tableColAgg_ni hd hfind rfl hlow.1.1.1 hlow.1.1.2 ht hp1 hp2 hev1 hev2 hwf1
+  | tableColMean col =>
+    dsimp only [checkExtPrimOpStats] at hchk
+    split at hchk <;> try contradiction
+    rename_i col' schema tTs hcolEq
+    injection hcolEq with hcolEq; subst hcolEq
+    cases hfind : schema.findCol? col with
+    | none => rw [hfind] at hchk; dsimp only at hchk; contradiction
+    | some c =>
+      rw [hfind] at hchk; dsimp only at hchk
+      cases hnc : numericCoreOfScalar? c.ty with
+      | none => rw [hnc] at hchk; dsimp only at hchk; contradiction
+      | some core =>
+        rw [hnc] at hchk
+        cases core <;> try dsimp only at hchk <;> (
+          injection hchk with hret; subst hret
+          simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+          rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+          cases htV.payload hlow.1.2 with | @table tv1 tv2 _ ht =>
+          dsimp only [evalExtPrimOpStats] at hev1 hev2
+          cases hp1 : projectColCells tv1 col with
+          | none => rw [hp1] at hev1; contradiction
+          | some p1 =>
+            cases hp2 : projectColCells tv2 col with
+            | none => rw [hp2] at hev2; contradiction
+            | some p2 =>
+              rcases p1 with ⟨c1, vals1⟩; rcases p2 with ⟨c2, vals2⟩
+              rw [hp1] at hev1; rw [hp2] at hev2; dsimp only at hev1 hev2
+              have hc1Eq := projectColCells_col_eq ht.cols_eq.1 hfind hp1
+              have hc2Eq := projectColCells_col_eq ht.cols_eq.2 hfind hp2
+              rw [hc1Eq] at hp1 hev1; rw [hc2Eq] at hp2 hev2
+              rw [hnc] at hev1 hev2; try dsimp only at hev1 hev2
+              exact tableColAgg_ni hd hfind rfl hlow.1.1.1 hlow.1.1.2 ht hp1 hp2 hev1 hev2 hwf1
+        )
+  | tableColStddev col =>
+    dsimp only [checkExtPrimOpStats] at hchk
+    split at hchk <;> try contradiction
+    rename_i col' schema tTs hcolEq
+    injection hcolEq with hcolEq; subst hcolEq
+    cases hfind : schema.findCol? col with
+    | none => rw [hfind] at hchk; dsimp only at hchk; contradiction
+    | some c =>
+      rw [hfind] at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      case isTrue hnum =>
+            injection hchk with hret; subst hret
+            simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+            rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+            cases htV.payload hlow.1.2 with | @table tv1 tv2 _ ht =>
+            dsimp only [evalExtPrimOpStats] at hev1 hev2
+            cases hp1 : projectColCells tv1 col with
+            | none => rw [hp1] at hev1; contradiction
+            | some p1 =>
+              cases hp2 : projectColCells tv2 col with
+              | none => rw [hp2] at hev2; contradiction
+              | some p2 =>
+                rcases p1 with ⟨c1, vals1⟩; rcases p2 with ⟨c2, vals2⟩
+                rw [hp1] at hev1; rw [hp2] at hev2; dsimp only at hev1 hev2
+                have hc1Eq := projectColCells_col_eq ht.cols_eq.1 hfind hp1
+                have hc2Eq := projectColCells_col_eq ht.cols_eq.2 hfind hp2
+                rw [hc1Eq] at hp1 hev1; rw [hc2Eq] at hp2 hev2
+                cases hnc : numericCoreOfScalar? c.ty with
+                | none => rw [hnc] at hnum; simp at hnum
+                | some core =>
+                  rw [hnc] at hev1 hev2
+                  exact tableColAgg_ni hd hfind rfl hlow.1.1.1 hlow.1.1.2 ht hp1 hp2 hev1 hev2 hwf1
+  | tableBuildDynamic schema =>
+    dsimp only [checkExtPrimOpStats] at hchk
+    split at hchk <;> try contradiction
+    case isTrue hc =>
+      injection hchk with hret; subst hret
+      simp only [Bool.and_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none, List.all_eq_true] at hc
+      rcases hc with ⟨⟨⟨⟨⟨_, hnsum⟩, _⟩, _⟩, hcolsAll⟩, hbuildArgs⟩
+      dsimp only [evalExtPrimOpStats] at hev1 hev2
+      cases hb1 : buildDynamicTableRows schema.cols.length vs1 with
+      | none => rw [hb1] at hev1; contradiction
+      | some rows1 =>
+        cases hb2 : buildDynamicTableRows schema.cols.length vs2 with
+        | none => rw [hb2] at hev2; contradiction
+        | some rows2 =>
+          rw [hb1] at hev1; rw [hb2] at hev2
+          injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+          refine .table ⟨hwf1, hwf2, ?_, ?_, ?_⟩
+          · intro _ c hcMem hgk
+            have hraw := hcolsAll c hcMem
+            simp only [decide_eq_true_eq] at hraw
+            rw [hraw.2] at hgk; contradiction
+          · intro hrLow
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+            unfold buildDynamicTableRows at hb1 hb2
+            unfold checkTableBuildArgs at hbuildArgs
+            have hrel : RelList (RowEquiv L schema.cols) rows1 rows2 := by
+              cases hcolsEmp : schema.cols.isEmpty with
+              | true =>
+                have hcs : schema.cols = [] := List.isEmpty_iff.mp hcolsEmp
+                rw [hcs] at hb1 hb2
+                simp only [hcolsEmp, ↓reduceIte] at hbuildArgs
+                have hl1 : vs1 = [] := by cases vs1 <;> simp_all
+                have hl2 : vs2 = [] := by cases vs2 <;> simp_all
+                subst hl1; subst hl2; simp at hb1 hb2; subst hb1; subst hb2; exact .nil
+              | false =>
+                have hlenPos : (schema.cols.length == 0) = false := by
+                  cases hcs : schema.cols <;> simp_all [List.isEmpty]
+                simp only [hcolsEmp, Bool.false_eq_true, ↓reduceIte] at hbuildArgs
+                simp only [hlenPos, Bool.false_eq_true, ↓reduceIte] at hb1 hb2
+                have hlen1 := hargs.length_eq.1
+                have hlen2 := hargs.length_eq.2
+                rw [hlen1] at hb1; rw [hlen2] at hb2
+                exact buildDynamicTableRows_ni hd schema.cols schema.rowTags hrLow.1 (argLTys.length + 1)
+                  hcolsEmp hbuildArgs hargs hb1 hb2
+            split
+            · exact hrel
+            · exact ⟨rows1, .refl _, hrel⟩
+          · intro hsum; dsimp only at hsum; rw [hnsum] at hsum; contradiction
+  | tableCoerce target =>
+    rcases checkExtPrimOpStats_tableCoerce_inv hchk with ⟨tt, tTs, rfl⟩
+    unfold checkExtPrimOpStats at hchk; dsimp only at hchk
+    split at hchk <;> try contradiction
+    case isTrue hc =>
+          injection hchk with hret; subst hret
+          simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true, Bool.not_eq_true',
+            Option.isNone_iff_eq_none, List.all_eq_true] at hlow hc
+          rcases hc with ⟨⟨⟨⟨⟨⟨⟨_, hcolsMap⟩, hrowSub⟩, hordSub⟩, hnsum⟩, _⟩, _⟩, hcolsAll⟩
+          rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+          cases htV.payload hlow.1 with | @table tv1 tv2 _ ht =>
+          dsimp only [evalExtPrimOpStats] at hev1 hev2
+          cases hc1 : coerceTableRows tv1.cols target.cols tv1.rows with
+          | none => rw [hc1] at hev1; contradiction
+          | some rows1 =>
+            cases hc2 : coerceTableRows tv2.cols target.cols tv2.rows with
+            | none => rw [hc2] at hev2; contradiction
+            | some rows2 =>
+              rw [hc1] at hev1; rw [hc2] at hev2
+              injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+              rcases ht.cols_eq with ⟨hcolEq1, hcolEq2⟩
+              rw [hcolEq1] at hc1; rw [hcolEq2] at hc2
+              have hsubMap : ∀ dc ∈ target.cols, ∃ sc, tt.findCol? dc.name = some sc ∧ sc.tags.subset dc.tags = true := by
+                intro dc hdcMem
+                have hm := hcolsMap dc hdcMem
+                cases hf : tt.findCol? dc.name with
+                | none => simp [hf] at hm
+                | some sc =>
+                  simp only [hf, Bool.and_eq_true] at hm
+                  exact ⟨sc, rfl, hm.2⟩
+              refine .table ⟨hwf1, hwf2, ?_, ?_, ?_⟩
+              · intro _ c hcMem hgk
+                have hraw := hcolsAll c hcMem
+                simp only [decide_eq_true_eq] at hraw
+                rw [hraw.2] at hgk; contradiction
+              · intro hr2
+                have hr1 : tt.rowTags.subset L = true := TagSet.subset_trans hrowSub hr2
+                split
+                · case isTrue ho2 =>
+                  have ho1 : tt.orderTags.subset L = true := TagSet.subset_trans hordSub ho2
+                  have hlr := ht.lowRows hr1
+                  simp only [ho1, ↓reduceIte] at hlr
+                  exact coerceTableRows_rel hsubMap hlr hc1 hc2
+                · rcases ht.perm_rows hr1 with ⟨rows1', hpIn, hrelIn⟩
+                  rcases coerceTableRows_perm tt.cols target.cols hpIn hc1 with ⟨rows1Out', hpOut, hc1'⟩
+                  exact ⟨rows1Out', hpOut, coerceTableRows_rel hsubMap hrelIn hc1' hc2⟩
+              · intro hsum; rw [hnsum] at hsum; contradiction
+  | recordField typeName _ idx =>
+    rcases checkExtPrimOpStats_recordField_inv hchk with ⟨aTy, aTs, rfl, hty⟩
+    rcases hty with rfl | rfl | ⟨dName, rfl⟩
+    · unfold checkExtPrimOpStats at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      injection hchk with hret; subst hret
+      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      exact ext_unary_prim (evalExtPrimOpStats _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    · unfold checkExtPrimOpStats at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      injection hchk with hret; subst hret
+      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      exact ext_unary_prim (evalExtPrimOpStats _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    · unfold checkExtPrimOpStats at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      case isTrue hdName =>
+        have hnameEq : typeName = dName := of_decide_eq_true hdName
+        subst hnameEq
+        split at hchk <;> try contradiction
+        rename_i dDecl hfd
+        split at hchk <;> try contradiction
+        rename_i cDecl hctors
+        split at hchk <;> try contradiction
+        rename_i fLTy hfield
+        injection hchk with hret; subst hret
+        cases fLTy with | mk fTy fTs =>
+        rw [LTy.tags_addTags] at hlow
+        simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+        rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+        cases ha.payload hlow.2.1 with | @ctor _ _ fs1 fs2 _ _ hfd' hfc' hfs =>
+        rw [hfd] at hfd'; injection hfd' with hdEq; subst hdEq
+        have hmem := List.mem_of_find?_eq_some hfc'
+        rw [hctors, List.mem_singleton] at hmem; subst hmem
+        dsimp only [evalExtPrimOpStats] at hev1 hev2
+        simp only [beq_self_eq_true, ↓reduceIte] at hev1 hev2
+        cases hg1 : fs1[idx]? with
+        | none => rw [hg1] at hev1; contradiction
+        | some fv1 =>
+          cases hg2 : fs2[idx]? with
+          | none => rw [hg2] at hev2; contradiction
+          | some fv2 =>
+            rw [hg1] at hev1; rw [hg2] at hev2
+            injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+            rcases valListEquiv_getElem? hfs hfield with ⟨x1, x2, hx1, hx2, hxEv⟩
+            rw [hg1] at hx1; rw [hg2] at hx2
+            injection hx1 with ex1; injection hx2 with ex2; subst ex1; subst ex2
+            exact hxEv.payload hlow.1
+  | statsWelchTTest _ | statsCorrSpearman _ _
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    all_goals (
+      unfold evalExtPrimOpStats at hev1
+      try dsimp only at hev1
+      split at hev1 <;> try contradiction
+      split at hev1 <;> try contradiction
+    )
+  | linearModelPredict =>
+    rcases checkExtPrimOpStats_linearModelPredict_inv hchk with ⟨mTs, xTy, xTs, rfl⟩
+    unfold checkExtPrimOpStats at hchk; dsimp only at hchk
+    split at hchk <;> try contradiction
+    case isTrue hnum =>
+      injection hchk with hret; subst hret
+      simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      cases xTy <;> simp [isNumericTy] at hnum <;>
+        exact ext_binary_prim (evalExtPrimOpStats _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+  | _ =>
+    dsimp only [checkExtPrimOpStats] at hchk; contradiction
+
+private theorem reportAddText_ni {prog : Program} {L : TagSet}
+    {rTs roTs sTs pc : TagSet} {rv1 rv2 : ReportVal} {s1 s2 : String}
+    (ha : ValEquiv prog L (.report rv1) (.report rv2) (.mk (.report rTs) roTs))
+    (hb : ValEquiv prog L (.text s1) (.text s2) (.mk .text sTs)) :
+    ValPayloadEquiv prog L
+      (.report { rv1 with summaries := rv1.summaries ++ [s1] })
+      (.report { rv2 with summaries := rv2.summaries ++ [s2] })
+      (.report (((rTs.union roTs).union sTs).union pc)) := by
+  apply ValPayloadEquiv.report
+  intro hrLow
+  simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+  cases ha.payload hrLow.1.1.2 with | report hrv =>
+  cases hb.payload hrLow.1.2
+  rw [hrv hrLow.1.1.1]
+
+private theorem evalExtPrimOpReportMisc_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpReportMisc prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpReportMisc op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpReportMisc op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpReportMisc at hchk
+  split at hchk
+  -- 1. tableProfileEx
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+    obtain ⟨tv1, rfl⟩ : ∃ tv, t1 = .table tv := by cases htV.wf_left; exact ⟨_, rfl⟩
+    obtain ⟨tv2, rfl⟩ : ∃ tv, t2 = .table tv := by cases htV.wf_right; exact ⟨_, rfl⟩
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    cases hb1 : buildProfileCols tv1 0 tv1.cols with
+    | none => rw [hb1] at hev1; contradiction
+    | some p1 =>
+      cases hb2 : buildProfileCols tv2 0 tv2.cols with
+      | none => rw [hb2] at hev2; contradiction
+      | some p2 =>
+        rw [hb1] at hev1; rw [hb2] at hev2
+        injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+        apply ValPayloadEquiv.profile
+        intro hpLow
+        simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hpLow
+        cases htV.payload hpLow.1.1.1.2 with | table ht =>
+        rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) hpLow.1.1.1.1) with
+          ⟨hcolsEq, hcellsEq⟩
+        rw [buildProfileCols_eq_of_cells_eq hcolsEq hcellsEq, hb2] at hb1
+        injection hb1 with e; subst e; rfl
+  -- 2. chartMakeEx
+  · rename_i kind xCol yCol cCol vCol hasTitle hasTrend hasBins tt tTs rest
+    cases hopt : parseChartExOptArgs hasTitle hasTrend hasBins rest with
+    | none =>
+      rw [hopt] at hchk; dsimp only at hchk; split at hchk <;> contradiction
+    | some optTags =>
+      rw [hopt] at hchk; dsimp only at hchk
+      split at hchk <;> try contradiction
+      injection hchk with hret; subst hret
+      cases hargs with | @cons t1 t2 rs1 rs2 _ _ ha hrest =>
+      obtain ⟨tv1, rfl⟩ : ∃ tv, t1 = .table tv := by cases ha.wf_left; exact ⟨_, rfl⟩
+      obtain ⟨tv2, rfl⟩ : ∃ tv, t2 = .table tv := by cases ha.wf_right; exact ⟨_, rfl⟩
+      dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+      cases hp1 : parseChartExArgs hasTitle hasTrend hasBins rs1 with
+      | none => rw [hp1] at hev1; contradiction
+      | some title1 =>
+        cases hg1 : gatherChartSeries tv1 _ with
+        | none => rw [hp1, hg1] at hev1; contradiction
+        | some ser1 =>
+          cases hp2 : parseChartExArgs hasTitle hasTrend hasBins rs2 with
+          | none => rw [hp2] at hev2; contradiction
+          | some title2 =>
+            cases hg2 : gatherChartSeries tv2 _ with
+            | none => rw [hp2, hg2] at hev2; contradiction
+            | some ser2 =>
+              rw [hp1, hg1] at hev1; rw [hp2, hg2] at hev2
+              injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+              apply ValPayloadEquiv.chart
+              intro hcLow
+              simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hcLow
+              cases ha.payload hcLow.1.1.1.2 with | @table _ _ tt ht =>
+              rcases ht.cols_eq with ⟨hc1, hc2⟩
+              have hlr := ht.lowRows hcLow.1.1.1.1.1
+              simp only [hcLow.1.1.1.1.2, ↓reduceIte] at hlr
+              have hcolTags := chartMake_colTags_low hcLow.1.1.2
+              have hdedupTags : (TagSet.unionList ((dedupPreserveIdents ([xCol, yCol, cCol, vCol].filterMap id)).filterMap
+                  (fun cn => (tt.findCol? cn).map ColSpec.tags))).subset L = true := by
+                rw [TagSet.unionList_subset_iff] at hcolTags ⊢
+                intro ts hts
+                rw [List.mem_filterMap] at hts
+                rcases hts with ⟨cn, hcnDedup, hcMap⟩
+                exact hcolTags ts (List.mem_filterMap.mpr ⟨cn, mem_dedupPreserveIdents hcnDedup, hcMap⟩)
+              have hserEq := gatherChartSeries_eq_of_low hc1 hc2 hlr _ hdedupTags
+              rw [hserEq, hg2] at hg1
+              injection hg1 with hser; subst hser
+              have htitleEq := parseChartExArgs_eq hd hopt hcLow.1.2 hrest hp1 hp2
+              subst htitleEq; rfl
+  -- 3. tableEq
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+    cases ha.payload hlow.1.1.2 with | @table tv1 tv2 _ ht1 =>
+    cases hb.payload hlow.1.2 with | @table tv1' tv2' _ ht2 =>
+    rcases ht1.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) hlow.1.1.1.1) with
+      ⟨hcEq1, hrEq1⟩
+    rcases ht2.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) hlow.1.1.1.2) with
+      ⟨hcEq2, hrEq2⟩
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    have hreset : ∀ tv : TableVal, stripGroupMeta (.table tv) = .table (resetGroupMetaTV tv) := by
+      intro ⟨_, _⟩; rfl
+    have hveq : valEq (.table tv1) (.table tv1') = valEq (.table tv2) (.table tv2') := by
+      rw [← valEq_stripGroupMeta (.table tv1) (.table tv1'), ← valEq_stripGroupMeta (.table tv2) (.table tv2'),
+          hreset tv1, hreset tv1', hreset tv2, hreset tv2',
+          resetGroupMetaTV_eq_of_cells_eq hcEq1 hrEq1, resetGroupMetaTV_eq_of_cells_eq hcEq2 hrEq2]
+    rw [hveq]; exact .bool _
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, _, b1, _, rfl, _, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; simp [evalExtPrimOpReportMisc] at hev1
+  -- 4..5. formatCsv, jsonEncode
+  · rcases valListEquiv_two hargs with ⟨t1, _, b1, _, rfl, _, ht, hb⟩
+    cases ht.wf_left; cases hb.wf_left
+    simp [evalExtPrimOpReportMisc] at hev1
+  · split at hchk <;> try contradiction
+    rcases valListEquiv_one hargs with ⟨a1, _, rfl, _, _⟩
+    simp [evalExtPrimOpReportMisc] at hev1
+  -- 6. listJoin
+  · injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases valListEquiv_two hargs with ⟨l1, l2, s1, s2, rfl, rfl, hl, hs⟩
+    have hlEq := ValEquiv.fullTags_sortable_eq hd rfl
+      (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, LTy.fullTags, hlow.1.1]) hl
+    have hsEq := ValEquiv.fullTags_sortable_eq hd rfl
+      (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hlow.1.2]) hs
+    subst hlEq; subst hsEq
+    rw [hev1] at hev2; injection hev2 with e; subst e
+    exact ValPayloadEquiv.refl_of_sortable hd hwf1 rfl
+  -- 7. promiseAll
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_one hargs with ⟨t1, t2, rfl, rfl, htV⟩
+    cases htV.wf_left; cases htV.wf_right
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    exact .bool _
+  -- 8..10. reportAddHeading, reportAddMarkdown, reportAddCallout
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; cases ha.wf_right; cases hb.wf_right
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    exact reportAddText_ni ha hb
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; cases ha.wf_right; cases hb.wf_right
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    exact reportAddText_ni ha hb
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; cases ha.wf_right; cases hb.wf_right
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    exact reportAddText_ni ha hb
+  -- 11. reportAddProfile
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+    cases ha.wf_left; cases hb.wf_left; cases ha.wf_right; cases hb.wf_right
+    dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+    injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+    apply ValPayloadEquiv.report
+    intro hrLow; simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+    cases ha.payload hrLow.1.1.1.2 with | report hrv =>
+    cases hb.payload hrLow.1.2 with | profile hpv =>
+    rw [hrv hrLow.1.1.1.1, hpv hrLow.1.1.2]
+  -- 12. reportAddKpiRow
+  · split at hchk <;> try contradiction
+    case isTrue hkpi =>
+      injection hchk with hret; subst hret
+      rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+      cases ha.wf_left; cases ha.wf_right
+      obtain ⟨xs1, rfl⟩ : ∃ xs, b1 = .list xs := by cases hb.wf_left; exact ⟨_, rfl⟩
+      obtain ⟨xs2, rfl⟩ : ∃ xs, b2 = .list xs := by cases hb.wf_right; exact ⟨_, rfl⟩
+      dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+      cases hk1 : evalReportKpiItems xs1 with
+      | none => rw [hk1] at hev1; contradiction
+      | some k1 =>
+        cases hk2 : evalReportKpiItems xs2 with
+        | none => rw [hk2] at hev2; contradiction
+        | some k2 =>
+          rw [hk1] at hev1; rw [hk2] at hev2
+          injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+          apply ValPayloadEquiv.report
+          intro hrLow; simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+          cases ha.payload hrLow.1.1.1.2 with | report hrv =>
+          cases hb.payload hrLow.1.2 with | list hxs =>
+          have hkeq := evalReportKpiItems_eq hd hkpi hrLow.1.1.2 hxs
+          rw [hk1, hk2] at hkeq; injection hkeq with eK; subst eK
+          rw [hrv hrLow.1.1.1.1]
+  -- 13. reportAddTabs
+  · rename_i rTs roTs el loTs
+    cases el with | mk elTy elTs =>
+    dsimp only [LTy.ty] at hchk
+    split at hchk <;> try contradiction
+    · rename_i tTs rTsOuter rOTs
+      injection hchk with hret; subst hret
+      rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
+      cases ha.wf_left; cases ha.wf_right
+      obtain ⟨xs1, rfl⟩ : ∃ xs, b1 = .list xs := by cases hb.wf_left; exact ⟨_, rfl⟩
+      obtain ⟨xs2, rfl⟩ : ∃ xs, b2 = .list xs := by cases hb.wf_right; exact ⟨_, rfl⟩
+      dsimp only [evalExtPrimOpReportMisc] at hev1 hev2
+      cases ht1 : evalReportTabsItems xs1 with
+      | none => rw [ht1] at hev1; contradiction
+      | some acc1 =>
+        cases ht2 : evalReportTabsItems xs2 with
+        | none => rw [ht2] at hev2; contradiction
+        | some acc2 =>
+          rw [ht1] at hev1; rw [ht2] at hev2
+          injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+          apply ValPayloadEquiv.report
+          intro hrLow; simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+          cases ha.payload hrLow.1.1.1.2 with | report hrv =>
+          cases hb.payload hrLow.1.2 with | list hxs =>
+          have hteq := evalReportTabsItems_eq hd (.mk .text tTs) (.mk (.report rTsOuter) rOTs) rTsOuter rfl rfl hrLow.1.1.2 hxs
+          rw [ht1, ht2] at hteq; injection hteq with eT; subst eT
+          rw [hrv hrLow.1.1.1.1]
+  -- 14. catch-all
+  · contradiction
+
+private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOp prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOp op vs1 = .ok v1)
+    (hev2 : evalExtPrimOp op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOp at hchk
+  unfold evalExtPrimOp at hev1 hev2
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact evalExtPrimOpArith1_ni hd hargs hchk hwf1 hlow hev1 hev2
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact evalExtPrimOpArith2_ni hd hargs hchk hwf1 hlow hev1 hev2
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact evalExtPrimOpText1_ni hd hargs hchk hwf1 hlow hev1 hev2
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact evalExtPrimOpTimeColl_ni hd hargs hchk hwf1 hlow hev1 hev2
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact evalExtPrimOpStats_ni hd hargs hchk hwf1 hwf2 hlow hev1 hev2
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact evalExtPrimOpReportMisc_ni hd hargs hchk hwf1 hlow hev1 hev2
+
+set_option maxHeartbeats 400000 in
 theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
     (hsafeProg : progSafeForNI prog L = true)
@@ -5744,23 +10110,25 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
   have hwf2 : ValWf prog v2 lty.ty := by
     have hs := evalPrimOp_sound hchk hargs.wf_right
     rw [hev2] at hs; cases hs; assumption
-  have hsafe1 : valSafeForNI L v1 = true := evalPrimOp_safeForNI hargs.safe_left hev1
-  have hsafe2 : valSafeForNI L v2 = true := evalPrimOp_safeForNI hargs.safe_right hev2
+  have hsafe1 : valSafeForNI L v1 = true := evalPrimOp_safeForNI hd hargs.safe_left hargs.wf_left hev1
+  have hsafe2 : valSafeForNI L v2 = true := evalPrimOp_safeForNI hd hargs.safe_right hargs.wf_right hev2
   apply ValEquiv.mk_smart hwf1 hwf2 hsafe1 hsafe2
   intro hlow
   -- Helpers for unary/binary sortable scalar ops whose argument tags sit inside `lty.tags`
   have unary_prim : ∀ {ty1 : Ty} {t1 : TagSet},
       ValListEquiv prog L vs1 vs2 [.mk ty1 t1] →
       isSortableTy ty1 = true →
-      ty1.allTags = TagSet.empty →
+      ty1.fullTags prog.datas = TagSet.empty →
       t1.subset L = true →
       isSortableTy lty.ty = true →
       ValPayloadEquiv prog L v1 v2 lty.ty := by
-    intro ty1 t1 h1 hsArg hall1 ht1 hsRet
+    intro ty1 t1 h1 hsArg hft1 ht1 hsRet
     rcases valListEquiv_one h1 with ⟨a1, a2, rfl, rfl, ha⟩
-    have heff1 : (LTy.mk ty1 t1).effectiveTags.subset L = true := by
-      rw [LTy.effectiveTags_eq_allTags]; simp [LTy.allTags, hall1, ht1]
-    have haEq := ValEquiv.effectiveTags_sortable_eq (lty := .mk ty1 t1) hd hsArg heff1 ha
+    have hfull1 : (prog.ltyFullTags (.mk ty1 t1)).subset L = true := by
+      unfold Program.ltyFullTags LTy.fullTags
+      rw [hft1, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨TagSet.empty_subset L, ht1⟩
+    have haEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty1 t1) hd hsArg hfull1 ha
     subst haEq
     rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
     exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
@@ -5768,20 +10136,24 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
       ValListEquiv prog L vs1 vs2 [.mk ty1 t1, .mk ty2 t2] →
       isSortableTy ty1 = true →
       isSortableTy ty2 = true →
-      ty1.allTags = TagSet.empty →
-      ty2.allTags = TagSet.empty →
+      ty1.fullTags prog.datas = TagSet.empty →
+      ty2.fullTags prog.datas = TagSet.empty →
       t1.subset L = true →
       t2.subset L = true →
       isSortableTy lty.ty = true →
       ValPayloadEquiv prog L v1 v2 lty.ty := by
-    intro ty1 ty2 t1 t2 h2 hs1 hs2 hall1 hall2 ht1 ht2 hsRet
+    intro ty1 ty2 t1 t2 h2 hs1 hs2 hft1 hft2 ht1 ht2 hsRet
     rcases valListEquiv_two h2 with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
-    have heff1 : (LTy.mk ty1 t1).effectiveTags.subset L = true := by
-      rw [LTy.effectiveTags_eq_allTags]; simp [LTy.allTags, hall1, ht1]
-    have heff2 : (LTy.mk ty2 t2).effectiveTags.subset L = true := by
-      rw [LTy.effectiveTags_eq_allTags]; simp [LTy.allTags, hall2, ht2]
-    have haEq := ValEquiv.effectiveTags_sortable_eq (lty := .mk ty1 t1) hd hs1 heff1 ha
-    have hbEq := ValEquiv.effectiveTags_sortable_eq (lty := .mk ty2 t2) hd hs2 heff2 hb
+    have hfull1 : (prog.ltyFullTags (.mk ty1 t1)).subset L = true := by
+      unfold Program.ltyFullTags LTy.fullTags
+      rw [hft1, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨TagSet.empty_subset L, ht1⟩
+    have hfull2 : (prog.ltyFullTags (.mk ty2 t2)).subset L = true := by
+      unfold Program.ltyFullTags LTy.fullTags
+      rw [hft2, TagSet.union_subset_iff, Bool.and_eq_true]
+      exact ⟨TagSet.empty_subset L, ht2⟩
+    have haEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty1 t1) hd hs1 hfull1 ha
+    have hbEq := ValEquiv.fullTags_sortable_eq (lty := .mk ty2 t2) hd hs2 hfull2 hb
     subst haEq; subst hbEq
     rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
     exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
@@ -5789,14 +10161,14 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
       ValListEquiv prog L vs1 vs2 [l1, l2] →
       isSortableTy l1.ty = true →
       isSortableTy l2.ty = true →
-      l1.effectiveTags.subset L = true →
-      l2.effectiveTags.subset L = true →
+      (prog.ltyFullTags l1).subset L = true →
+      (prog.ltyFullTags l2).subset L = true →
       isSortableTy lty.ty = true →
       ValPayloadEquiv prog L v1 v2 lty.ty := by
-    intro l1 l2 h2 hs1 hs2 heff1 heff2 hsRet
+    intro l1 l2 h2 hs1 hs2 hfull1 hfull2 hsRet
     rcases valListEquiv_two h2 with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
-    have haEq := ValEquiv.effectiveTags_sortable_eq (lty := l1) hd hs1 heff1 ha
-    have hbEq := ValEquiv.effectiveTags_sortable_eq (lty := l2) hd hs2 heff2 hb
+    have haEq := ValEquiv.fullTags_sortable_eq (lty := l1) hd hs1 hfull1 ha
+    have hbEq := ValEquiv.fullTags_sortable_eq (lty := l2) hd hs2 hfull2 hb
     subst haEq; subst hbEq
     rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
     exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
@@ -5910,7 +10282,7 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
       simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
       rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
-      have heqVal := ValEquiv.effectiveTags_valEq hd hc.2 (hc.1 ▸ hc.2) hlow.1.1 hlow.1.2 ha hb
+      have heqVal := ValEquiv.fullTags_valEq hd hc.2 (hc.1 ▸ hc.2) hlow.1.1 hlow.1.2 ha hb
       simp only [evalPrimOp, PrimResult.ok.injEq] at hev1 hev2
       subst hev1; subst hev2; rw [heqVal]; exact .bool _
   · split at hchk <;> try contradiction
@@ -5919,7 +10291,7 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
       simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
       rcases valListEquiv_two hargs with ⟨a1, a2, b1, b2, rfl, rfl, ha, hb⟩
-      have heqVal := ValEquiv.effectiveTags_valEq hd hc.2 (hc.1 ▸ hc.2) hlow.1.1 hlow.1.2 ha hb
+      have heqVal := ValEquiv.fullTags_valEq hd hc.2 (hc.1 ▸ hc.2) hlow.1.1 hlow.1.2 ha hb
       simp only [evalPrimOp, PrimResult.ok.injEq] at hev1 hev2
       subst hev1; subst hev2; rw [heqVal]; exact .bool _
   -- 23..26. lt, le, gt, ge
@@ -6127,7 +10499,7 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     intro hpLow
     simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hpLow
     cases ha.payload hpLow.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq hpLow.1.1 with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) hpLow.1.1) with ⟨hcolsEq, hcellsEq⟩
     rw [buildProfileCols_eq_of_cells_eq hcolsEq hcellsEq, hb2] at hb1
     injection hb1 with hsEq; subst hsEq; rfl
   -- 50..52. statsCorr, statsLinReg, statsTTest
@@ -6147,7 +10519,9 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     rename_i raw1 raw2
     dsimp only at hev1 hev2
     have hsortPairsEq : insertionSortBy valListLt raw1 = insertionSortBy valListLt raw2 :=
-      extractPairVals_sort_eq hd ht hx hy hlow.1.1.1.1 hlow.1.1.2 hlow.1.2 hp1 hp2
+      extractPairVals_sort_eq hd ht hx hy hlow.1.1.1.1
+        (TagSet.subset_trans (prog.colTags_subset_colFullTags cX) hlow.1.1.2)
+        (TagSet.subset_trans (prog.colTags_subset_colFullTags cY) hlow.1.2) hp1 hp2
     rw [hsortPairsEq] at hev1
     rw [hev2] at hev1; injection hev1 with hvEq; subst hvEq
     exact ValPayloadEquiv.refl_of_sortable hd hwf1 rfl
@@ -6167,7 +10541,9 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     rename_i raw1 raw2
     dsimp only at hev1 hev2
     have hsortEq : insertionSortBy valListLt raw1 = insertionSortBy valListLt raw2 :=
-      extractPairVals_sort_eq hd ht hx hy hlow.1.1.1.1 hlow.1.1.2 hlow.1.2 hp1 hp2
+      extractPairVals_sort_eq hd ht hx hy hlow.1.1.1.1
+        (TagSet.subset_trans (prog.colTags_subset_colFullTags cX) hlow.1.1.2)
+        (TagSet.subset_trans (prog.colTags_subset_colFullTags cY) hlow.1.2) hp1 hp2
     rw [hsortEq] at hev1
     rw [hev2] at hev1; injection hev1 with hvEq; subst hvEq
     cases hwf1; exact .linearModel _ _ _
@@ -6197,7 +10573,7 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     rcases ht.cols_eq with ⟨hc1, hc2⟩
     have hlr := ht.lowRows hcLow.1.1.1.1
     simp only [hcLow.1.1.1.2, ↓reduceIte] at hlr
-    rw [gatherChartSeries_eq_of_low hc1 hc2 hlr _ hcLow.1.2, hg2] at hg1
+    rw [gatherChartSeries_eq_of_low hc1 hc2 hlr _ (chartMake_colTags_low hcLow.1.2), hg2] at hg1
     injection hg1 with hsEq; subst hsEq; rfl
   -- 54..57. reportNew, reportAddSummary, reportAddChart, reportAddTable
   · injection hchk with hret; subst hret
@@ -6233,9 +10609,73 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     intro hrLow; simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
     cases ha.payload hrLow.1.1.1.2 with | report hrv =>
     cases hb.payload hrLow.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq hrLow.1.1.2 with ⟨hcEq, hrEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) hrLow.1.1.2) with ⟨hcEq, hrEq⟩
     rw [hrv hrLow.1.1.1.1, hcEq, hrEq]
-  -- 58. error catch-all
+  -- 58. upcastLTy
+  · split at hchk <;> try contradiction
+    case isTrue hc =>
+      rename_i target a
+      injection hchk with hret; subst hret
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
+      rcases hc with ⟨⟨⟨hnc, _hval⟩, hsubTy⟩, hsubTags⟩
+      rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+      simp only [evalPrimOp, PrimResult.ok.injEq] at hev1 hev2
+      subst hev1; subst hev2
+      cases target with | mk tTy tTs =>
+      cases a with | mk aTy aTs =>
+      dsimp only [LTy.addTags, LTy.tags, LTy.ty] at hlow hnc hsubTy hsubTags hwf1 hwf2 ⊢
+      simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      have haLow : aTs.subset L = true :=
+        TagSet.subset_trans (TagSet.subset_trans (TagSet.subset_union_left _ _) hsubTags) hlow.1
+      exact valPayloadEquiv_retagValToTy prog L aTy tTy a1 a2 hnc hsubTy (ha.payload haLow) hwf1 hwf2
+  -- 59. assertCond
+  · injection hchk with hret; subst hret
+    rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+    cases ha.wf_left; cases ha.wf_right
+    have hv1 : v1 = .unit := by cases hwf1; rfl
+    have hv2 : v2 = .unit := by cases hwf2; rfl
+    subst hv1; subst hv2; exact .unit
+  -- 60. promiseUnique
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
+    cases ha.wf_left; cases ha.wf_right
+    have hv1 : v1 = .unit := by cases hwf1; rfl
+    have hv2 : v2 = .unit := by cases hwf2; rfl
+    subst hv1; subst hv2; exact .unit
+  -- 61. listNth
+  · rename_i elemLTy lTs iTs
+    injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨l1, l2, i1, i2, rfl, rfl, hl, hi⟩
+    obtain ⟨xs1, rfl⟩ : ∃ xs, l1 = .list xs := by cases hl.wf_left; exact ⟨_, rfl⟩
+    obtain ⟨xs2, rfl⟩ : ∃ xs, l2 = .list xs := by cases hl.wf_right; exact ⟨_, rfl⟩
+    obtain ⟨idx, rfl⟩ : ∃ n : Int, i1 = .int n := by cases hi.wf_left; exact ⟨_, rfl⟩
+    obtain ⟨_, rfl⟩ : ∃ n : Int, i2 = .int n := by cases hi.wf_right; exact ⟨_, rfl⟩
+    cases elemLTy with | mk elTy elTs =>
+    dsimp only [LTy.addTags, LTy.tags, LTy.ty] at hlow hwf1 hwf2 ⊢
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    rcases hlow with ⟨helLow, ⟨⟨hlLow, hiLow⟩, _⟩⟩
+    have hiEq := ValEquiv.fullTags_sortable_eq hd rfl
+      (by unfold Program.ltyFullTags LTy.fullTags; simp [Ty.fullTags, hiLow]) hi
+    injection hiEq with hiEq; subst hiEq
+    cases hl.payload hlLow with | list hxs =>
+    dsimp only [evalPrimOp] at hev1 hev2
+    split at hev1
+    · contradiction
+    · case isFalse hneg =>
+      simp only [hneg, ↓reduceIte] at hev2
+      cases hg1 : xs1[idx.toNat]? with
+      | none => rw [hg1] at hev1; contradiction
+      | some ev1 =>
+        cases hg2 : xs2[idx.toNat]? with
+        | none => rw [hg2] at hev2; contradiction
+        | some ev2 =>
+          rw [hg1] at hev1; rw [hg2] at hev2
+          injection hev1 with e1; injection hev2 with e2; subst e1; subst e2
+          exact (valAllEquiv_getElem? hxs hg1 hg2).payload helLow
+  -- 62. ext
+  · exact evalExtPrimOp_ni hd hargs hchk hwf1 hwf2 hlow hev1 hev2
+  -- 63. error catch-all
   · contradiction
 
 /-! ### Standalone `RowExpr` Non-Interference (`evalRowExpr_ni` & `evalRowExprList_ni`) -/
@@ -6253,7 +10693,7 @@ def RowExprNIAt (fuel : Nat) (prog : Program) (L : TagSet) : Prop :=
     checkRowExpr prog (envToTyEnv env1) cols re = .ok (sTy, rTags) →
     evalRowExpr fuel prog env1 cols r1 re = .ok v1 →
     evalRowExpr fuel prog env2 cols r2 re = .ok v2 →
-    ValEquiv prog L v1 v2 (.mk sTy.toTy rTags)
+    ValEquiv prog L v1 v2 (.mk sTy.toTy rTags) ∧ (rTags.subset L = true → v1 = v2)
 
 def RowExprListNIAt (fuel : Nat) (prog : Program) (L : TagSet) : Prop :=
   checkProgram prog = .ok () →
@@ -6268,34 +10708,8 @@ def RowExprListNIAt (fuel : Nat) (prog : Program) (L : TagSet) : Prop :=
     checkRowExprList prog (envToTyEnv env1) cols rs = .ok pairs →
     evalRowExprList fuel prog env1 cols r1 rs = .ok vs1 →
     evalRowExprList fuel prog env2 cols r2 rs = .ok vs2 →
-    ValListEquiv prog L vs1 vs2 (pairs.map (fun (st, ts) => LTy.mk st.toTy ts))
-
-theorem ValEquiv.scalar_low_eq {prog : Program} {L : TagSet}
-    (hd : progDatasSortableForNI prog L = true)
-    {v1 v2 : Val} {sTy : ScalarTy} {ts : TagSet}
-    (hv : ValEquiv prog L v1 v2 (.mk sTy.toTy ts))
-    (hts : ts.subset L = true) : v1 = v2 := by
-  have heff : (LTy.mk sTy.toTy ts).effectiveTags.subset L = true := by
-    rw [LTy.effectiveTags_eq_allTags]; simp [LTy.allTags, hts]
-  exact ValEquiv.effectiveTags_sortable_eq (lty := .mk sTy.toTy ts)
-    hd (ScalarTy.isSortable_toTy sTy) heff hv
-
-private theorem valListEquiv_scalar_all_low_eq {prog : Program} {L : TagSet}
-    (hd : progDatasSortableForNI prog L = true) :
-    ∀ {vs1 vs2 : List Val} {pairs : List (ScalarTy × TagSet)},
-      ValListEquiv prog L vs1 vs2 (pairs.map (fun (st, ts) => LTy.mk st.toTy ts)) →
-      (TagSet.unionList (pairs.map Prod.snd)).subset L = true →
-      vs1 = vs2
-  | [], [], [], .nil, _ => rfl
-  | _ :: _, _ :: _, (st, ts) :: rest, .cons hv htl, hlow => by
-    have htsLow : ts.subset L = true := by
-      rw [TagSet.unionList_subset_iff] at hlow
-      exact hlow ts (.head _)
-    have hrestLow : (TagSet.unionList (rest.map Prod.snd)).subset L = true := by
-      rw [TagSet.unionList_subset_iff] at hlow ⊢
-      intro s hs; exact hlow s (.tail _ hs)
-    have hvEq := ValEquiv.scalar_low_eq (sTy := st) hd hv htsLow
-    exact congrArg2 List.cons hvEq (valListEquiv_scalar_all_low_eq hd htl hrestLow)
+    ValListEquiv prog L vs1 vs2 (pairs.map (fun (st, ts) => LTy.mk st.toTy ts)) ∧
+    ((TagSet.unionList (pairs.map Prod.snd)).subset L = true → vs1 = vs2)
 
 theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
     RowExprNIAt fuel prog L ∧ RowExprListNIAt fuel prog L := by
@@ -6312,7 +10726,7 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
         unfold checkRowExprList at hchk; injection hchk with h; subst h
         unfold evalRowExprList at hev1 hev2
         injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-        exact .nil
+        exact ⟨.nil, fun _ => rfl⟩
       | cons _ _ => unfold evalRowExprList at hev1; contradiction
   | succ fuel' ih =>
     rcases ih with ⟨ihRE, ihREL⟩
@@ -6334,15 +10748,20 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
         (valWf_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)).valSafeForNI L
       have hsafe2 : valSafeForNI L v2 = true :=
         (valWf_sortable hd hwf2 (ScalarTy.isSortable_toTy sTy)).valSafeForNI L
-      apply ValEquiv.mk_smart hwf1 hwf2 hsafe1 hsafe2
-      intro hlow
-      dsimp only [LTy.tags, LTy.ty] at hlow ⊢
+      have mkOut : (hlowEq : rTags.subset L = true → v1 = v2) →
+          ValEquiv prog L v1 v2 (.mk sTy.toTy rTags) ∧ (rTags.subset L = true → v1 = v2) := by
+        intro hlowEq
+        refine ⟨ValEquiv.mk_smart hwf1 hwf2 hsafe1 hsafe2 (fun hlow => ?_), hlowEq⟩
+        dsimp only [LTy.tags, LTy.ty] at hlow ⊢
+        have hvEq := hlowEq hlow
+        subst hvEq
+        exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
       unfold evalRowExpr at hev1 hev2
       cases re with
       | lit lit =>
         dsimp only at hev1 hev2
         injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-        exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+        exact mkOut (fun _ => rfl)
       | col name =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk
@@ -6361,14 +10780,14 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
             subst hcEq
             rcases lookupColIdx?_props hlk with ⟨hcolIdx, _⟩
             rw [hlk] at hev1 hev2; dsimp only at hev1 hev2
+            refine mkOut (fun hlow => ?_)
             have hcellEq := hrowEq.getElem?_eq hcolIdx hlow
             rw [hcellEq] at hev1
             cases hcell : r2.cells[idx]? with
             | none => rw [hcell] at hev1; contradiction
             | some _ =>
               rw [hcell] at hev1 hev2
-              injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-              exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy c'.ty)
+              injection hev1 with h1; injection hev2 with h2; subst h1; subst h2; rfl
       | outerVar name =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk
@@ -6384,10 +10803,9 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
             rcases henv.lookup hlt with ⟨u1, u2, hlk1, hlk2, huEq⟩
             rw [hlk1] at hev1; rw [hlk2] at hev2
             injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
+            refine mkOut (fun hlow => ?_)
             have htyEq := Ty.toScalarTy?_some_imp hs
-            have hvEq := ValEquiv.effectiveTags_sortable_eq (lty := oLTy) hd (htyEq ▸ ScalarTy.isSortable_toTy sTy) hlow huEq
-            subst hvEq
-            exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+            exact ValEquiv.fullTags_sortable_eq (lty := oLTy) hd (htyEq ▸ ScalarTy.isSortable_toTy sTy) hlow huEq
       | constRef name =>
         dsimp only at hev1 hev2
         cases hc : prog.findConst? name with
@@ -6395,7 +10813,7 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
         | some _ =>
           rw [hc] at hev1 hev2
           injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-          exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+          exact mkOut (fun _ => rfl)
       | prim op args =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk; simp only [bind, Except.bind] at hchk
@@ -6414,13 +10832,12 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
               injection hchk with hpEq; rcases hpEq with ⟨rfl, rfl⟩
               cases hrl1 : evalRowExprList fuel' prog env1 cols r1 args <;> rw [hrl1] at hev1 <;> try contradiction
               cases hrl2 : evalRowExprList fuel' prog env2 cols r2 args <;> rw [hrl2] at hev2 <;> try contradiction
-              have hargsEq := ihREL hprog hsafeProg env1 env2 cols r1 r2 args pairs _ _
-                henv hcols hr1Wf hr2Wf hrowEq ha hrl1 hrl2
+              have hargsEq := (ihREL hprog hsafeProg env1 env2 cols r1 r2 args pairs _ _
+                henv hcols hr1Wf hr2Wf hrowEq ha hrl1 hrl2).1
               have hprimEq := evalPrimOp_ni hsafeProg hargsEq hp hev1 hev2
+              refine mkOut (fun hlow => ?_)
               have htyEq := Ty.toScalarTy?_some_imp hs
-              have hvEq := ValEquiv.effectiveTags_sortable_eq (lty := resLTy) hd (htyEq ▸ ScalarTy.isSortable_toTy sTy) hlow hprimEq
-              subst hvEq
-              exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+              exact ValEquiv.fullTags_sortable_eq (lty := resLTy) hd (htyEq ▸ ScalarTy.isSortable_toTy sTy) hlow hprimEq
       | ifE cond tBr eBr =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk; simp only [bind, Except.bind] at hchk
@@ -6440,25 +10857,21 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
               rename_i htyOk; simp only [Bool.and_eq_true, decide_eq_true_eq] at htyOk
               rcases htyOk with ⟨rfl, rfl⟩
               injection hchk with hpEq; rcases hpEq with ⟨rfl, rfl⟩
-              simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
               cases hcv1 : evalRowExpr fuel' prog env1 cols r1 cond <;> rw [hcv1] at hev1 <;> try contradiction
               cases hcv2 : evalRowExpr fuel' prog env2 cols r2 cond <;> rw [hcv2] at hev2 <;> try contradiction
-              have hcEqV := ValEquiv.scalar_low_eq (sTy := .bool) hd
-                (ihRE hprog hsafeProg env1 env2 cols r1 r2 cond .bool cTags _ _
-                  henv hcols hr1Wf hr2Wf hrowEq hc hcv1 hcv2) hlow.1.1
+              refine mkOut (fun hlow => ?_)
+              simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+              have hcEqV := (ihRE hprog hsafeProg env1 env2 cols r1 r2 cond .bool cTags _ _
+                henv hcols hr1Wf hr2Wf hrowEq hc hcv1 hcv2).2 hlow.1.1
               subst hcEqV
               rename_i cVal
               cases cVal <;> try contradiction
               rename_i b
               cases b
-              · have hbEq := ValEquiv.scalar_low_eq (sTy := sTy) hd
-                  (ihRE hprog hsafeProg env1 env2 cols r1 r2 eBr sTy eTags _ _
-                    henv hcols hr1Wf hr2Wf hrowEq he hev1 hev2) hlow.2
-                subst hbEq; exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
-              · have hbEq := ValEquiv.scalar_low_eq (sTy := sTy) hd
-                  (ihRE hprog hsafeProg env1 env2 cols r1 r2 tBr sTy tTags _ _
-                    henv hcols hr1Wf hr2Wf hrowEq ht hev1 hev2) hlow.1.2
-                subst hbEq; exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+              · exact (ihRE hprog hsafeProg env1 env2 cols r1 r2 eBr sTy eTags _ _
+                  henv hcols hr1Wf hr2Wf hrowEq he hev1 hev2).2 hlow.2
+              · exact (ihRE hprog hsafeProg env1 env2 cols r1 r2 tBr sTy tTags _ _
+                  henv hcols hr1Wf hr2Wf hrowEq ht hev1 hev2).2 hlow.1.2
       | coalesce optE defE =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk; simp only [bind, Except.bind] at hchk
@@ -6474,21 +10887,18 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
             dsimp only at hchk; split at hchk <;> try contradiction
             rename_i hinner; have hinnerEq := of_decide_eq_true hinner; subst hinnerEq
             injection hchk with hpEq; rcases hpEq with ⟨rfl, rfl⟩
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
             cases hov1 : evalRowExpr fuel' prog env1 cols r1 optE <;> rw [hov1] at hev1 <;> try contradiction
             cases hov2 : evalRowExpr fuel' prog env2 cols r2 optE <;> rw [hov2] at hev2 <;> try contradiction
-            have hoEqV := ValEquiv.scalar_low_eq (sTy := .option sTy) hd
-              (ihRE hprog hsafeProg env1 env2 cols r1 r2 optE (.option sTy) oTags _ _
-                henv hcols hr1Wf hr2Wf hrowEq ho hov1 hov2) hlow.1
+            refine mkOut (fun hlow => ?_)
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+            have hoEqV := (ihRE hprog hsafeProg env1 env2 cols r1 r2 optE (.option sTy) oTags _ _
+              henv hcols hr1Wf hr2Wf hrowEq ho hov1 hov2).2 hlow.1
             subst hoEqV
             rename_i optVal
             cases optVal <;> try contradiction
-            · have hdEqV := ValEquiv.scalar_low_eq (sTy := sTy) hd
-                (ihRE hprog hsafeProg env1 env2 cols r1 r2 defE sTy dTags _ _
-                  henv hcols hr1Wf hr2Wf hrowEq hde hev1 hev2) hlow.2
-              subst hdEqV; exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
-            · injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-              exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+            · exact (ihRE hprog hsafeProg env1 env2 cols r1 r2 defE sTy dTags _ _
+                henv hcols hr1Wf hr2Wf hrowEq hde hev1 hev2).2 hlow.2
+            · injection hev1 with h1; injection hev2 with h2; subst h1; subst h2; rfl
       | callPure fnName args =>
         dsimp only at hev1 hev2
         unfold checkRowExpr at hchk; simp only [bind, Except.bind] at hchk
@@ -6505,15 +10915,14 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
         dsimp only at hchk
         split at hchk <;> try contradiction
         injection hchk with hpEq; rcases hpEq with ⟨rfl, rfl⟩
-        simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
         cases hrl1 : evalRowExprList fuel' prog env1 cols r1 args <;> rw [hrl1] at hev1 <;> try contradiction
         cases hrl2 : evalRowExprList fuel' prog env2 cols r2 args <;> rw [hrl2] at hev2 <;> try contradiction
-        have hargsEq := ihREL hprog hsafeProg env1 env2 cols r1 r2 args pairs _ _
-          henv hcols hr1Wf hr2Wf hrowEq ha hrl1 hrl2
-        have hvsEq := valListEquiv_scalar_all_low_eq hd hargsEq hlow.2
+        refine mkOut (fun hlow => ?_)
+        simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+        have hvsEq := (ihREL hprog hsafeProg env1 env2 cols r1 r2 args pairs _ _
+          henv hcols hr1Wf hr2Wf hrowEq ha hrl1 hrl2).2 hlow.2
         subst hvsEq
-        rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
-        exact ValPayloadEquiv.refl_of_sortable hd hwf1 (ScalarTy.isSortable_toTy sTy)
+        rw [hev1] at hev2; injection hev2
     · unfold RowExprListNIAt
       intro hprog hsafeProg env1 env2 cols r1 r2 rs pairs vs1 vs2 henv hcols hr1Wf hr2Wf hrowEq hchk hev1 hev2
       cases rs with
@@ -6521,7 +10930,7 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
         unfold checkRowExprList at hchk; injection hchk with h; subst h
         unfold evalRowExprList at hev1 hev2
         injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-        exact .nil
+        exact ⟨.nil, fun _ => rfl⟩
       | cons r rest =>
         unfold checkRowExprList at hchk; simp only [bind, Except.bind] at hchk
         unfold evalRowExprList at hev1 hev2; dsimp only at hev1 hev2
@@ -6538,9 +10947,12 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
             cases htl1 : evalRowExprList fuel' prog env1 cols r1 rest <;> rw [htl1] at hev1 <;> try contradiction
             cases htl2 : evalRowExprList fuel' prog env2 cols r2 rest <;> rw [htl2] at hev2 <;> try contradiction
             injection hev1 with h1; injection hev2 with h2; subst h1; subst h2
-            exact .cons
-              (ihRE hprog hsafeProg env1 env2 cols r1 r2 r st ts _ _ henv hcols hr1Wf hr2Wf hrowEq hr he1 he2)
-              (ihREL hprog hsafeProg env1 env2 cols r1 r2 rest _ _ _ henv hcols hr1Wf hr2Wf hrowEq hrest htl1 htl2)
+            have hdR := ihRE hprog hsafeProg env1 env2 cols r1 r2 r st ts _ _ henv hcols hr1Wf hr2Wf hrowEq hr he1 he2
+            have htlR := ihREL hprog hsafeProg env1 env2 cols r1 r2 rest _ _ _ henv hcols hr1Wf hr2Wf hrowEq hrest htl1 htl2
+            refine ⟨.cons hdR.1 htlR.1, fun hlow => ?_⟩
+            rw [TagSet.unionList_subset_iff] at hlow
+            exact congrArg2 List.cons (hdR.2 (hlow ts (by simp)))
+              (htlR.2 ((TagSet.unionList_subset_iff _ _).mpr fun s hs => hlow s (by simp [hs])))
 
 theorem evalRowExpr_low_eq {fuel : Nat} {prog : Program} {L : TagSet}
     (hprog : checkProgram prog = .ok ())
@@ -6556,12 +10968,9 @@ theorem evalRowExpr_low_eq {fuel : Nat} {prog : Program} {L : TagSet}
     (hlow : rTags.subset L = true)
     (hev1 : evalRowExpr fuel prog env1 cols r1 re = .ok v1)
     (hev2 : evalRowExpr fuel prog env2 cols r2 re = .ok v2) :
-    v1 = v2 := by
-  have hd : progDatasSortableForNI prog L = true := by
-    simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
-  have hvEq := (evalRowExpr_ni_all fuel prog L).1 hprog hsafeProg env1 env2 cols r1 r2
-    re sTy rTags v1 v2 henv hcols hr1Wf hr2Wf hrowEq hchk hev1 hev2
-  exact ValEquiv.scalar_low_eq (sTy := sTy) hd hvEq hlow
+    v1 = v2 :=
+  ((evalRowExpr_ni_all fuel prog L).1 hprog hsafeProg env1 env2 cols r1 r2
+    re sTy rTags v1 v2 henv hcols hr1Wf hr2Wf hrowEq hchk hev1 hev2).2 hlow
 
 /-! ### Standalone Host Capability Evaluation Non-Interference (`evalHostOp_ni`) -/
 
@@ -6591,6 +11000,809 @@ private theorem declassify_tags_subset_L {vTags capTs pc clearTags L : TagSet}
     simp [ht, hmem]
   · exact (TagSet.subset_iff _ _).mp hcl t hmem
 
+private theorem diff_subset_of_subset_L {ts clear L : TagSet}
+    (hcl : clear.subset L = true) (h : (ts.diff clear).subset L = true) :
+    ts.subset L = true := by
+  rw [TagSet.subset_iff]
+  intro t ht
+  cases hmem : clear.mem t
+  · exact (TagSet.subset_iff _ _).mp h t (by simp [ht, hmem])
+  · exact (TagSet.subset_iff _ _).mp hcl t hmem
+
+private theorem cellsEquiv_stripTags {L : TagSet} (clear : TagSet)
+    (hcl : clear.subset L = true) :
+    ∀ {cols : List ColSpec} {a b : List Val},
+      CellsEquiv L cols a b →
+      CellsEquiv L (cols.map (stripTagsFromColSpec clear)) a b
+  | [], [], [], .nil => .nil
+  | _ :: _, _ :: _, _ :: _, .cons hc htl =>
+    .cons (fun hsub => hc (diff_subset_of_subset_L hcl hsub))
+      (cellsEquiv_stripTags clear hcl htl)
+
+private theorem relList_rowEquiv_stripTags {L : TagSet} (clear : TagSet)
+    (hcl : clear.subset L = true) {cols : List ColSpec} :
+    ∀ {rs1 rs2 : List TableRow},
+      RelList (RowEquiv L cols) rs1 rs2 →
+      RelList (RowEquiv L (cols.map (stripTagsFromColSpec clear))) rs1 rs2
+  | [], [], .nil => .nil
+  | _ :: _, _ :: _, .cons hr htl =>
+    .cons (cellsEquiv_stripTags clear hcl hr) (relList_rowEquiv_stripTags clear hcl htl)
+
+private theorem tableEquiv_stripTags {prog : Program} {L : TagSet} (clear : TagSet)
+    (hcl : clear.subset L = true) {tt : TableTy} {tv1 tv2 : TableVal}
+    (hwf1 : ValWf prog (.table { tv1 with cols := tt.cols.map (stripTagsFromColSpec clear) })
+      (.table (stripTagsFromTableTy clear tt)))
+    (hwf2 : ValWf prog (.table { tv2 with cols := tt.cols.map (stripTagsFromColSpec clear) })
+      (.table (stripTagsFromTableTy clear tt)))
+    (ht : TableEquiv prog L tv1 tv2 tt) :
+    TableEquiv prog L
+      { tv1 with cols := tt.cols.map (stripTagsFromColSpec clear) }
+      { tv2 with cols := tt.cols.map (stripTagsFromColSpec clear) }
+      (stripTagsFromTableTy clear tt) := by
+  refine ⟨hwf1, hwf2, ?_, ?_, ?_⟩
+  · intro hrLow c' hc'Mem hgk'
+    dsimp only [stripTagsFromTableTy] at hrLow hc'Mem
+    rw [List.mem_map] at hc'Mem
+    rcases hc'Mem with ⟨c, hcMem, rfl⟩
+    dsimp only [stripTagsFromColSpec] at hgk' ⊢
+    have hgk : c.tags.subset L = true :=
+      ht.groupingLow (diff_subset_of_subset_L hcl hrLow) c hcMem hgk'
+    exact TagSet.subset_trans (TagSet.diff_subset c.tags clear) hgk
+  · intro hrLow
+    dsimp only [stripTagsFromTableTy] at hrLow ⊢
+    have hr := diff_subset_of_subset_L hcl hrLow
+    by_cases hoLow : (tt.orderTags.diff clear).subset L = true <;> simp only [hoLow, Bool.false_eq_true, ↓reduceIte]
+    · have ho := diff_subset_of_subset_L hcl hoLow
+      have hlr := ht.lowRows hr
+      simp only [ho, ↓reduceIte] at hlr
+      exact relList_rowEquiv_stripTags clear hcl hlr
+    · rcases ht.perm_rows hr with ⟨rows1', hp, hrel⟩
+      exact ⟨rows1', hp, relList_rowEquiv_stripTags clear hcl hrel⟩
+  · intro hsum hrLow
+    dsimp only [stripTagsFromTableTy] at hsum hrLow ⊢
+    have hr := diff_subset_of_subset_L hcl hrLow
+    have hm := ht.sumMetaEq hsum hr
+    have aux : ∀ {rs1 rs2 : List TableRow},
+        RelList (fun r1 r2 => RowEquiv L tt.cols r1 r2 ∧ r1.groupMeta = r2.groupMeta) rs1 rs2 →
+        RelList (fun r1 r2 => RowEquiv L (tt.cols.map (stripTagsFromColSpec clear)) r1 r2 ∧ r1.groupMeta = r2.groupMeta) rs1 rs2 := by
+      intro rs1 rs2 hrel
+      induction hrel with
+      | nil => exact .nil
+      | cons h _ ih => exact .cons ⟨cellsEquiv_stripTags clear hcl h.1, h.2⟩ ih
+    by_cases hoLow : (tt.orderTags.diff clear).subset L = true <;> simp only [hoLow, Bool.false_eq_true, ↓reduceIte]
+    · have ho := diff_subset_of_subset_L hcl hoLow
+      simp only [ho, ↓reduceIte] at hm
+      exact aux hm
+    · split at hm
+      · exact ⟨_, .refl _, aux hm⟩
+      · rcases hm with ⟨rows1', hp, hrel⟩
+        exact ⟨rows1', hp, aux hrel⟩
+
+mutual
+private theorem valPayloadEquiv_stripTagsFromVal (prog : Program) (L clear : TagSet)
+    (hcl : clear.subset L = true) :
+    ∀ (ty : Ty) (v1 v2 : Val),
+      hasCapOrFnTy ty = false →
+      ValPayloadEquiv prog L v1 v2 ty →
+      ValWf prog (stripTagsFromVal clear v1) (stripTagsFromTy clear ty) →
+      ValWf prog (stripTagsFromVal clear v2) (stripTagsFromTy clear ty) →
+      ValPayloadEquiv prog L (stripTagsFromVal clear v1) (stripTagsFromVal clear v2) (stripTagsFromTy clear ty)
+  | _, _, _, _, .unit, _, _ => .unit
+  | _, _, _, _, .bool b, _, _ => .bool b
+  | _, _, _, _, .int n, _, _ => .int n
+  | _, _, _, _, .decimal d, _, _ => .decimal d
+  | _, _, _, _, .float f, _, _ => .float f
+  | _, _, _, _, .text s, _, _ => .text s
+  | _, _, _, _, .bytes bs, _, _ => .bytes bs
+  | _, _, _, _, .date d, _, _ => .date d
+  | _, _, _, _, .timestamp ts, _, _ => .timestamp ts
+  | _, _, _, _, .duration dur, _, _ => .duration dur
+  | _, _, _, _, .linearModel s i r2, _, _ => .linearModel s i r2
+  | _, _, _, _, .statTest s p, _, _ => .statTest s p
+  | .option i, _, _, _, .optNone _, _, _ => .optNone _
+  | .option i, .optSome u1, .optSome u2, hnc, .optSome hu, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy] at hwf1 hwf2 ⊢
+    cases hwf1 with | optSome hw1 =>
+    cases hwf2 with | optSome hw2 =>
+    exact .optSome (valPayloadEquiv_stripTagsFromVal prog L clear hcl i u1 u2 hnc hu hw1 hw2)
+  | .result o e, .resOk u1, .resOk u2, hnc, .resOk hu, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy] at hwf1 hwf2 ⊢
+    cases hwf1 with | resOk hw1 =>
+    cases hwf2 with | resOk hw2 =>
+    exact .resOk (valPayloadEquiv_stripTagsFromVal prog L clear hcl o u1 u2 hnc.1 hu hw1 hw2)
+  | .result o e, .resErr u1, .resErr u2, hnc, .resErr he, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy, Bool.or_eq_false_iff] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy] at hwf1 hwf2 ⊢
+    cases hwf1 with | resErr hw1 =>
+    cases hwf2 with | resErr hw2 =>
+    exact .resErr (valPayloadEquiv_stripTagsFromVal prog L clear hcl e u1 u2 hnc.2 he hw1 hw2)
+  | .tuple ltys, .tuple vs1, .tuple vs2, hnc, .tuple hvs, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy] at hwf1 hwf2 ⊢
+    cases hwf1 with | tuple hw1 =>
+    cases hwf2 with | tuple hw2 =>
+    exact .tuple (valListEquiv_stripTagsFromValList prog L clear hcl ltys vs1 vs2 hnc hvs hw1 hw2)
+  | .list (.mk elTy elTs), .list vs1, .list vs2, hnc, .list hvs, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy, hasCapOrFnLTy] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy, stripTagsFromLTy] at hwf1 hwf2 ⊢
+    exact .list (valAllEquiv_stripTagsFromSame prog L clear hcl elTy elTs vs1 vs2 hnc hvs hwf1 hwf2)
+  | .map (.mk kTy kTs) (.mk vTy vTs), .map kvs1, .map kvs2, hnc, .map hkvs, hwf1, hwf2 => by
+    simp only [hasCapOrFnTy, hasCapOrFnLTy, Bool.or_eq_false_iff] at hnc
+    dsimp only [stripTagsFromVal, stripTagsFromTy, stripTagsFromLTy] at hwf1 hwf2 ⊢
+    exact .map (valPairsEquiv_stripTagsFromPairs prog L clear hcl kTy kTs vTy vTs kvs1 kvs2 hnc.1 hnc.2 hkvs hwf1 hwf2)
+  | .data _, .ctor _ _ _, .ctor _ _ _, _, .ctor hfd hfc hvs, _, _ => .ctor hfd hfc hvs
+  | .table tt, .table tv1, .table tv2, _, .table ht, hwf1, hwf2 => by
+    dsimp only [stripTagsFromVal, stripTagsFromTy] at hwf1 hwf2 ⊢
+    rcases ht.cols_eq with ⟨hc1, hc2⟩
+    rw [hc1] at hwf1 ⊢; rw [hc2] at hwf2 ⊢
+    exact .table (tableEquiv_stripTags clear hcl hwf1 hwf2 ht)
+  | .dynamicTable _, .dynTable _ _, .dynTable _ _, _, .dynTable hlow, _, _ =>
+    .dynTable (fun h => hlow (diff_subset_of_subset_L hcl h))
+  | .chart _, .chart _, .chart _, _, .chart hlow, _, _ =>
+    .chart (fun h => hlow (diff_subset_of_subset_L hcl h))
+  | .report _, .report _, .report _, _, .report hlow, _, _ =>
+    .report (fun h => hlow (diff_subset_of_subset_L hcl h))
+  | .profile _, .profile _, .profile _, _, .profile hlow, _, _ =>
+    .profile (fun h => hlow (diff_subset_of_subset_L hcl h))
+  | _, _, _, hnc, .closure _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capArgs, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capClock, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capConsole _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capReadFiles _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capWriteFiles _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capReadDB _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capWriteTable _ _ _ _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capRawReadDB _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capHttpsAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capLocalHttpAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capS3Allow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capLocalSocketAllow _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capSecret _ _, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capDeclassify _, _, _ => by simp [hasCapOrFnTy] at hnc
+  termination_by _ v1 _ _ _ _ _ => sizeOf v1
+
+private theorem valListEquiv_stripTagsFromValList (prog : Program) (L clear : TagSet)
+    (hcl : clear.subset L = true) :
+    ∀ (ltys : List LTy) (vs1 vs2 : List Val),
+      hasCapOrFnLTyList ltys = false →
+      ValListEquiv prog L vs1 vs2 ltys →
+      ValListWf prog (stripTagsFromValList clear vs1) (stripTagsFromLTyList clear ltys) →
+      ValListWf prog (stripTagsFromValList clear vs2) (stripTagsFromLTyList clear ltys) →
+      ValListEquiv prog L (stripTagsFromValList clear vs1) (stripTagsFromValList clear vs2) (stripTagsFromLTyList clear ltys)
+  | [], [], [], _, .nil, _, _ => .nil
+  | .mk t ts :: ls, x1 :: xs1, x2 :: xs2, hnc, .cons hv htl, hwf1, hwf2 => by
+    simp only [hasCapOrFnLTyList, hasCapOrFnLTy, Bool.or_eq_false_iff] at hnc
+    dsimp only [stripTagsFromValList, stripTagsFromLTyList, stripTagsFromLTy] at hwf1 hwf2 ⊢
+    cases hwf1 with | cons hw1 hwt1 =>
+    cases hwf2 with | cons hw2 hwt2 =>
+    have hs1 := stripTagsFromVal_valSafe L clear x1 hv.safe_left
+    have hs2 := stripTagsFromVal_valSafe L clear x2 hv.safe_right
+    exact .cons (ValEquiv.mk_smart hw1 hw2 hs1 hs2 (fun hlow =>
+      valPayloadEquiv_stripTagsFromVal prog L clear hcl t x1 x2 hnc.1
+        (hv.payload (diff_subset_of_subset_L hcl hlow)) hw1 hw2))
+      (valListEquiv_stripTagsFromValList prog L clear hcl ls xs1 xs2 hnc.2 htl hwt1 hwt2)
+  termination_by _ vs1 _ _ _ _ _ => sizeOf vs1
+
+private theorem valAllEquiv_stripTagsFromSame (prog : Program) (L clear : TagSet)
+    (hcl : clear.subset L = true) (elTy : Ty) (elTs : TagSet) :
+    ∀ (vs1 vs2 : List Val),
+      hasCapOrFnTy elTy = false →
+      ValAllEquiv prog L vs1 vs2 (.mk elTy elTs) →
+      ValWf prog (.list (stripTagsFromValList clear vs1)) (.list (stripTagsFromLTy clear (.mk elTy elTs))) →
+      ValWf prog (.list (stripTagsFromValList clear vs2)) (.list (stripTagsFromLTy clear (.mk elTy elTs))) →
+      ValAllEquiv prog L (stripTagsFromValList clear vs1) (stripTagsFromValList clear vs2)
+        (stripTagsFromLTy clear (.mk elTy elTs))
+  | [], [], _, .nil _, _, _ => .nil _
+  | x1 :: xs1, x2 :: xs2, hnc, .cons hv htl, hwf1, hwf2 => by
+    dsimp only [stripTagsFromValList, stripTagsFromLTy] at hwf1 hwf2 ⊢
+    rcases valEquiv_list_cons_wf hwf1 with ⟨hw1, hwt1⟩
+    rcases valEquiv_list_cons_wf hwf2 with ⟨hw2, hwt2⟩
+    have hs1 := stripTagsFromVal_valSafe L clear x1 hv.safe_left
+    have hs2 := stripTagsFromVal_valSafe L clear x2 hv.safe_right
+    exact .cons (ValEquiv.mk_smart hw1 hw2 hs1 hs2 (fun hlow =>
+      valPayloadEquiv_stripTagsFromVal prog L clear hcl elTy x1 x2 hnc
+        (hv.payload (diff_subset_of_subset_L hcl hlow)) hw1 hw2))
+      (valAllEquiv_stripTagsFromSame prog L clear hcl elTy elTs xs1 xs2 hnc htl hwt1 hwt2)
+  termination_by vs1 _ _ _ _ => sizeOf vs1
+
+private theorem valPairsEquiv_stripTagsFromPairs (prog : Program) (L clear : TagSet)
+    (hcl : clear.subset L = true) (kTy : Ty) (kTs : TagSet) (vTy : Ty) (vTs : TagSet) :
+    ∀ (kvs1 kvs2 : List (Val × Val)),
+      hasCapOrFnTy kTy = false →
+      hasCapOrFnTy vTy = false →
+      ValPairsEquiv prog L kvs1 kvs2 (.mk kTy kTs) (.mk vTy vTs) →
+      ValWf prog (.map (stripTagsFromValPairs clear kvs1))
+        (.map (stripTagsFromLTy clear (.mk kTy kTs)) (stripTagsFromLTy clear (.mk vTy vTs))) →
+      ValWf prog (.map (stripTagsFromValPairs clear kvs2))
+        (.map (stripTagsFromLTy clear (.mk kTy kTs)) (stripTagsFromLTy clear (.mk vTy vTs))) →
+      ValPairsEquiv prog L (stripTagsFromValPairs clear kvs1) (stripTagsFromValPairs clear kvs2)
+        (stripTagsFromLTy clear (.mk kTy kTs)) (stripTagsFromLTy clear (.mk vTy vTs))
+  | [], [], _, _, .nil _ _, _, _ => .nil _ _
+  | (ka1, va1) :: rest1, (ka2, va2) :: rest2, hncK, hncV, .cons hk hv htl, hwf1, hwf2 => by
+    dsimp only [stripTagsFromValPairs, stripTagsFromLTy] at hwf1 hwf2 ⊢
+    rcases valEquiv_map_cons_wf hwf1 with ⟨hwK1, hwV1, hwt1⟩
+    rcases valEquiv_map_cons_wf hwf2 with ⟨hwK2, hwV2, hwt2⟩
+    have hsK1 := stripTagsFromVal_valSafe L clear ka1 hk.safe_left
+    have hsK2 := stripTagsFromVal_valSafe L clear ka2 hk.safe_right
+    have hsV1 := stripTagsFromVal_valSafe L clear va1 hv.safe_left
+    have hsV2 := stripTagsFromVal_valSafe L clear va2 hv.safe_right
+    exact .cons
+      (ValEquiv.mk_smart hwK1 hwK2 hsK1 hsK2 (fun hlow =>
+        valPayloadEquiv_stripTagsFromVal prog L clear hcl kTy ka1 ka2 hncK
+          (hk.payload (diff_subset_of_subset_L hcl hlow)) hwK1 hwK2))
+      (ValEquiv.mk_smart hwV1 hwV2 hsV1 hsV2 (fun hlow =>
+        valPayloadEquiv_stripTagsFromVal prog L clear hcl vTy va1 va2 hncV
+          (hv.payload (diff_subset_of_subset_L hcl hlow)) hwV1 hwV2))
+      (valPairsEquiv_stripTagsFromPairs prog L clear hcl kTy kTs vTy vTs rest1 rest2 hncK hncV htl hwt1 hwt2)
+  termination_by kvs1 _ _ _ _ => sizeOf kvs1
+end
+
+private theorem mkWorldEq_ext {prog : Program} {L : TagSet} {w1 w2 w1' w2' : World}
+    (hw : WorldEquiv prog L w1 w2) (hwwf1 : WorldWf prog w1') (hwwf2 : WorldWf prog w2')
+    (h1 : w1'.args = w2'.args) (h2 : w1'.clockMicros = w2'.clockMicros)
+    (h3 : w1'.stdout = w2'.stdout) (h4 : w1'.stderr = w2'.stderr)
+    (h5 : w1'.writtenFiles = w2'.writtenFiles) (h6 : w1'.writtenTables = w2'.writtenTables)
+    (h7 : w1'.runtimeAllowExport = w2'.runtimeAllowExport)
+    (h8 : w1'.fakeConsoles = w2'.fakeConsoles) (h9 : w1'.fakeFiles = w2'.fakeFiles)
+    (h10 : w1'.fakeHttps = w2'.fakeHttps)
+    (hc1 : w1'.realCsvFixtures = w1.realCsvFixtures) (hc2 : w2'.realCsvFixtures = w2.realCsvFixtures)
+    (hd1 : w1'.realDBTables = w1.realDBTables) (hd2 : w2'.realDBTables = w2.realDBTables)
+    (hf1 : w1'.fakeDBs = w1.fakeDBs) (hf2 : w2'.fakeDBs = w2.fakeDBs)
+    (hs1' : w1'.realSecrets = w1.realSecrets) (hs2' : w2'.realSecrets = w2.realSecrets)
+    (hfs1 : w1'.fakeSecrets = w1.fakeSecrets) (hfs2 : w2'.fakeSecrets = w2.fakeSecrets) :
+    WorldEquiv prog L w1' w2' :=
+  { wf1 := hwwf1, wf2 := hwwf2, argsEq := h1, clockEq := h2,
+    stdoutEq := h3, stderrEq := h4, writtenFilesEq := h5, writtenTablesEq := h6,
+    allowExportEq := h7, fakeConsolesEq := h8, fakeFilesEq := h9, fakeHttpsEq := h10,
+    csvFixturesEquiv := hc1 ▸ hc2 ▸ hw.csvFixturesEquiv,
+    realDBTablesEquiv := hd1 ▸ hd2 ▸ hw.realDBTablesEquiv,
+    fakeDBsEquiv := hf1 ▸ hf2 ▸ hw.fakeDBsEquiv,
+    secretsLowEq := fun hl => by rw [hs1', hs2', hfs1, hfs2]; exact hw.secretsLowEq hl }
+
+private theorem evalExtHostOpWritePrivate_ni {prog : Program} {L pc : TagSet}
+    {tg : WritePrivateTarget} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
+    {w1 w2 w1' w2' : World} {v1 v2 : Val}
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hw : WorldEquiv prog L w1 w2)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hwwf1 : WorldWf prog w1') (hwwf2 : WorldWf prog w2')
+    (hs1 : valSafeForNI L v1 = true) (hs2 : valSafeForNI L v2 = true)
+    (hchk : checkExtHostOpWritePrivate prog pc tg argLTys = .ok lty)
+    (hev1 : evalExtHostOpWritePrivate tg vs1 w1 = .ok v1 w1')
+    (hev2 : evalExtHostOpWritePrivate tg vs2 w2 = .ok v2 w2') :
+    ValEquiv prog L v1 v2 lty ∧ WorldEquiv prog L w1' w2' := by
+  unfold checkExtHostOpWritePrivate at hchk
+  split at hchk
+  -- 1. writeFile
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, x1, x2, b1, b2, rfl, rfl, hc, hp, hx, hb⟩
+    cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.2 with | text relPath =>
+    cases hx.payload heffLow.2 with | text content =>
+    cases hb.wf_left; cases hb.wf_right
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real =>
+          dsimp only at hev1 hev2
+          rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+          exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+            mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+              (by simp [hw.writtenFilesEq]) hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq
+              hw.fakeFilesEq hw.fakeHttpsEq rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 2. writeReportHtml
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, r1, r2, b1, b2, rfl, rfl, hc, hp, hr, hb⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases hr.payload heffLow.2 with | report hrV =>
+    have hrEq := hrV heffLow.1.2
+    cases hb.wf_left; cases hb.wf_right
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real =>
+          dsimp only at hev1 hev2; subst hrEq
+          rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+          exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+            mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+              (by simp [hw.writtenFilesEq]) hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq
+              hw.fakeFilesEq hw.fakeHttpsEq rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+        | fake fid =>
+          dsimp only at hev1 hev2; subst hrEq
+          rw [hw.fakeFilesEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 3. writeParquet
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, hb⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    cases hb.wf_left; cases hb.wf_right
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, hb⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    cases hb.wf_left; cases hb.wf_right
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 4. writeXlsx
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, t1, t2, b1, b2, rfl, rfl, hc, hp, htV, _⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq
+                hw.writtenFilesEq hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 5. writeXlsx (multi-sheet tuple)
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_four hargs with ⟨c1, c2, p1, p2, s1, s2, b1, b2, rfl, rfl, hc, hp, hsV, _⟩
+    cases hc.payload heffLow.1.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.1.2 with | text relPath =>
+    cases hsV.wf_left; cases hsV.wf_right
+    dsimp only [evalExtHostOpWritePrivate] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1
+        contradiction
+  -- 6. catch-all
+  · contradiction
+
+private theorem evalExtHostOpFakeIO_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
+    {w1 w2 w1' w2' : World} {v1 v2 : Val}
+    (hsafeOp : extHostOpSafeForNI L op = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hw : WorldEquiv prog L w1 w2)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hs1 : valSafeForNI L v1 = true) (hs2 : valSafeForNI L v2 = true)
+    (hchk : checkExtHostOpFakeIO prog pc inSpec op argLTys = .ok lty)
+    (hev1 : evalExtHostOpFakeIO op vs1 w1 = .ok v1 w1')
+    (hev2 : evalExtHostOpFakeIO op vs2 w2 = .ok v2 w2') :
+    ValEquiv prog L v1 v2 lty ∧ WorldEquiv prog L w1' w2' := by
+  cases op with
+  | argsFirst =>
+    unfold checkExtHostOpFakeIO at hchk
+    split at hchk <;> try contradiction
+    injection hchk with hchk; subst hchk
+    rcases valListEquiv_one hargs with ⟨c1, c2, rfl, rfl, hc⟩
+    cases hc.wf_left; cases hc.wf_right
+    unfold evalExtHostOpFakeIO at hev1 hev2
+    dsimp only at hev1 hev2
+    rw [hw.argsEq] at hev1
+    cases hh : w2.args.head? with
+    | none =>
+      rw [hh] at hev1 hev2
+      injection hev1 with e1 ew1; injection hev2 with e2 ew2
+      subst e1; subst e2; subst ew1; subst ew2
+      exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .optNone _), hw⟩
+    | some s =>
+      rw [hh] at hev1 hev2
+      injection hev1 with e1 ew1; injection hev2 with e2 ew2
+      subst e1; subst e2; subst ew1; subst ew2
+      exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .optSome (.text s)), hw⟩
+  | _ =>
+    first
+    | (simp [extHostOpSafeForNI] at hsafeOp; done)
+    | (unfold checkExtHostOpFakeIO at hchk; simp at hchk)
+
+private theorem evalExtHostOpFilesDb_ok_op {prog : Program} {op : ExtHostOp}
+    {args : List Val} {w w' : World} {v : Val}
+    (h : evalExtHostOpFilesDb prog op args w = .ok v w') :
+    op = .consolePrintDynamicTable ∨ op = .consolePrintChart ∨
+    op = .consolePrintProfile ∨ op = .openSqlite := by
+  cases op with
+  | consolePrintDynamicTable => exact Or.inl rfl
+  | consolePrintChart => exact Or.inr (Or.inl rfl)
+  | consolePrintProfile => exact Or.inr (Or.inr (Or.inl rfl))
+  | openSqlite => exact Or.inr (Or.inr (Or.inr rfl))
+  | _ =>
+    dsimp only [evalExtHostOpFilesDb] at h
+    repeat (split at h <;> try contradiction)
+    try contradiction
+
+private theorem evalExtHostOpFilesDb_ni {prog : Program} {L pc : TagSet}
+    {op : ExtHostOp} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
+    {w1 w2 w1' w2' : World} {v1 v2 : Val}
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hw : WorldEquiv prog L w1 w2)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hwwf1 : WorldWf prog w1') (hwwf2 : WorldWf prog w2')
+    (hs1 : valSafeForNI L v1 = true) (hs2 : valSafeForNI L v2 = true)
+    (hchk : checkExtHostOpFilesDb prog pc op argLTys = .ok lty)
+    (hev1 : evalExtHostOpFilesDb prog op vs1 w1 = .ok v1 w1')
+    (hev2 : evalExtHostOpFilesDb prog op vs2 w2 = .ok v2 w2') :
+    ValEquiv prog L v1 v2 lty ∧ WorldEquiv prog L w1' w2' := by
+  rcases evalExtHostOpFilesDb_ok_op hev1 with rfl | rfl | rfl | rfl
+  -- 1. consolePrintDynamicTable
+  · unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+    dsimp only at hchk
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_two hargs with ⟨c1, c2, d1, d2, rfl, rfl, hc, hdV⟩
+    cases hc.payload heffLow.1.1.2 with | capConsole h _ =>
+    cases hdV.payload heffLow.2 with | dynTable hdyn =>
+    rcases hdyn heffLow.1.2 with ⟨rfl, rfl⟩
+    dsimp only [evalExtHostOpFilesDb] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases h with
+      | real =>
+        dsimp only at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+          mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq (by simp [hw.stdoutEq]) hw.stderrEq hw.writtenFilesEq
+            hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq hw.fakeFilesEq hw.fakeHttpsEq
+            rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+      | fake fid =>
+        dsimp only at hev1 hev2; rw [hw.fakeConsolesEq] at hev1
+        cases hfc : w2.fakeConsoles[fid]? with
+        | none => rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩; exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit), hw⟩
+        | some _ =>
+          rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+          exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+            mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+              hw.writtenTablesEq hw.allowExportEq rfl hw.fakeFilesEq hw.fakeHttpsEq
+              rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 2. consolePrintChart
+  · unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+    dsimp only at hchk
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_two hargs with ⟨c1, c2, d1, d2, rfl, rfl, hc, hcV⟩
+    cases hc.payload heffLow.1.1.2 with | capConsole h _ =>
+    cases hcV.payload heffLow.2 with | chart hcv =>
+    have hcvEq := hcv heffLow.1.2; subst hcvEq
+    dsimp only [evalExtHostOpFilesDb] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases h with
+      | real =>
+        dsimp only at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+          mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq (by simp [hw.stdoutEq]) hw.stderrEq hw.writtenFilesEq
+            hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq hw.fakeFilesEq hw.fakeHttpsEq
+            rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+      | fake fid =>
+        dsimp only at hev1 hev2; rw [hw.fakeConsolesEq] at hev1
+        cases hfc : w2.fakeConsoles[fid]? with
+        | none => rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩; exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit), hw⟩
+        | some _ =>
+          rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+          exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+            mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+              hw.writtenTablesEq hw.allowExportEq rfl hw.fakeFilesEq hw.fakeHttpsEq
+              rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 3. consolePrintProfile
+  · unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+    dsimp only at hchk
+    simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_two hargs with ⟨c1, c2, p1, p2, rfl, rfl, hc, hpV⟩
+    cases hc.payload heffLow.1.1.2 with | capConsole h _ =>
+    cases hpV.payload heffLow.2 with | profile hpv =>
+    have hpvEq := hpv heffLow.1.2; subst hpvEq
+    dsimp only [evalExtHostOpFilesDb] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases h with
+      | real =>
+        dsimp only at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+          mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq (by simp [hw.stdoutEq]) hw.stderrEq hw.writtenFilesEq
+            hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq hw.fakeFilesEq hw.fakeHttpsEq
+            rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+      | fake fid =>
+        dsimp only at hev1 hev2; rw [hw.fakeConsolesEq] at hev1
+        cases hfc : w2.fakeConsoles[fid]? with
+        | none => rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩; exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit), hw⟩
+        | some _ =>
+          rw [hfc] at hev1 hev2; rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+          exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .unit),
+            mkWorldEq_ext hw hwwf1 hwwf2 hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+              hw.writtenTablesEq hw.allowExportEq rfl hw.fakeFilesEq hw.fakeHttpsEq
+              rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  -- 4. openSqlite
+  · unfold checkExtHostOpFilesDb at hchk
+    split at hchk <;> try contradiction
+    try dsimp only at hchk
+    injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨c1, c2, p1, p2, rfl, rfl, hc, hp⟩
+    cases hc.wf_left; cases hc.wf_right; cases hp.wf_left; cases hp.wf_right
+    dsimp only [evalExtHostOpFilesDb] at hev1 hev2
+    rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+    exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .capReadDB .real "SqliteFile"), hw⟩
+
+private theorem evalExtHostOpNetJson_not_ok {prog : Program} {op : ExtHostOp} {args : List Val}
+    {w w' : World} {v : Val} (h : evalExtHostOpNetJson prog op args w = .ok v w') : False := by
+  cases op <;> dsimp only [evalExtHostOpNetJson] at h <;> try contradiction
+  all_goals (repeat (split at h <;> try contradiction))
+
+private theorem evalExtHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
+    {op : ExtHostOp} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
+    {w1 w2 w1' w2' : World} {v1 v2 : Val}
+    (hsafeOp : extHostOpSafeForNI L op = true)
+    (hargSinks : ltyListSinksAllowed L argLTys = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hw : WorldEquiv prog L w1 w2)
+    (hwf1 : ValWf prog v1 lty.ty) (hwf2 : ValWf prog v2 lty.ty)
+    (hwwf1 : WorldWf prog w1') (hwwf2 : WorldWf prog w2')
+    (hs1 : valSafeForNI L v1 = true) (hs2 : valSafeForNI L v2 = true)
+    (hchk : checkExtHostOp prog pc inSpec op argLTys = .ok lty)
+    (hev1 : evalExtHostOp prog op vs1 w1 = .ok v1 w1')
+    (hev2 : evalExtHostOp prog op vs2 w2 = .ok v2 w2') :
+    ValEquiv prog L v1 v2 lty ∧ WorldEquiv prog L w1' w2' := by
+  unfold checkExtHostOp at hchk
+  unfold evalExtHostOp at hev1 hev2
+  cases op with
+  | writePrivate tg =>
+    exact evalExtHostOpWritePrivate_ni hargSinks hargs hw hwf1 hwf2 hwwf1 hwwf2 hs1 hs2 hchk hev1 hev2
+  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+  | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+  | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
+    exact evalExtHostOpFakeIO_ni hsafeOp hargs hw hwf1 hwf2 hs1 hs2 hchk hev1 hev2
+  | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+  | fakeLocalHttp _ _ | fakeLocalSocket _ _
+  | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+  | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+    simp [extHostOpSafeForNI] at hsafeOp
+  | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+  | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+  | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+    exact evalExtHostOpFilesDb_ni hargSinks hargs hw hwf1 hwf2 hwwf1 hwwf2 hs1 hs2 hchk hev1 hev2
+  | httpsGetJsonEx | httpsPostJson | httpsPutJson
+  | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+  | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+  | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+    all_goals exact absurd hev1 evalExtHostOpNetJson_not_ok
+  | fakeS3 _ _ | s3List | s3ReadParquet _ => contradiction
+
 set_option maxHeartbeats 400000 in
 theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     {op : HostOp} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
@@ -6608,8 +11820,8 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
   have hwfOut2 := evalHostOp_sound hprog hchk hargs.wf_right hw.wf2
   rw [hev1] at hwfOut1; cases hwfOut1 with | ok hwf1 hwwf1 =>
   rw [hev2] at hwfOut2; cases hwfOut2 with | ok hwf2 hwwf2 =>
-  have hs1 := evalHostOp_valSafe (prog := prog) (op := op) (w := w1) hargs.safe_left
-  have hs2 := evalHostOp_valSafe (prog := prog) (op := op) (w := w2) hargs.safe_right
+  have hs1 := evalHostOp_valSafe (prog := prog) (w := w1) hsafeOp hargs.safe_left
+  have hs2 := evalHostOp_valSafe (prog := prog) (w := w2) hsafeOp hargs.safe_right
   rw [hev1] at hs1; rw [hev2] at hs2
   dsimp only [outcomeValSafe] at hs1 hs2
   -- Helper to rebuild `WorldEquiv` when DB/CSV/secret heaps are untouched
@@ -6766,7 +11978,7 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     rcases valListEquiv_two hargs with ⟨c1, c2, t1, t2, rfl, rfl, hc, htV⟩
     cases hc.payload heffLow.1.1.2 with | capConsole h _ =>
     cases htV.payload heffLow.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq heffLow.2 with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
     have hlineEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
     dsimp only [evalHostOp] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -7008,7 +12220,16 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     rcases valListEquiv_two hargs with ⟨c1, c2, t1, t2, rfl, rfl, hc, htV⟩
     cases hc.payload heffLow.1.1.1.2 with | capWriteTable h _ _ =>
     cases htV.payload heffLow.1.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq (by unfold TableTy.totalTags; simp [heffLow.1.2.1, heffLow.1.2.2, heffLow.2]) with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (by
+      unfold TableTy.totalTags TableTy.allColTags
+      rw [TagSet.union_subset_iff, TagSet.union_subset_iff, Bool.and_eq_true, Bool.and_eq_true]
+      refine ⟨⟨heffLow.1.2.1, heffLow.1.2.2⟩, ?_⟩
+      have hcolsFull := (TagSet.unionList_subset_iff _ _).mp heffLow.2
+      rw [TagSet.unionList_subset_iff]
+      intro ts hts
+      rcases List.mem_map.mp hts with ⟨c, hcMem, rfl⟩
+      exact TagSet.subset_trans (prog.colTags_subset_colFullTags c)
+        (hcolsFull (prog.colFullTags c) (List.mem_map.mpr ⟨c, hcMem, rfl⟩))) with ⟨hcolsEq, hcellsEq⟩
     dsimp only [evalHostOp] at hev1 hev2
     rw [hcolsEq, hcellsEq] at hev1
     cases hci : checkedInt _ <;> rw [hci] at hev1 hev2 <;> try contradiction
@@ -7030,16 +12251,23 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
       exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk (.int n)), hw⟩
   -- 10. declassifyApprove
   · simp only [bind, Except.bind] at hchk
-    repeat (split at hchk <;> try contradiction)
-    injection hchk with hret; subst hret
-    unfold hostOpSafeForNI at hsafeOp
-    rcases valListEquiv_three hargs with ⟨c1, c2, u1, u2, r1, r2, rfl, rfl, hc, hu, hr⟩
-    cases hc.wf_left; cases hr.wf_left; cases hc.wf_right; cases hr.wf_right
-    dsimp only [evalHostOp] at hev1 hev2
-    injection hev1 with hv1 hw1'; injection hev2 with hv2 hw2'
-    subst hv1; subst hv2; subst hw1'; subst hw2'
-    exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2
-      (fun hresLow => hu.payload (declassify_tags_subset_L hsafeOp hresLow)), hw⟩
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    case isFalse hnc =>
+      simp only [Bool.not_eq_true] at hnc
+      injection hchk with hret; subst hret
+      unfold hostOpSafeForNI at hsafeOp
+      rcases valListEquiv_three hargs with ⟨c1, c2, u1, u2, r1, r2, rfl, rfl, hc, hu, hr⟩
+      cases hc.wf_left; cases hr.wf_left; cases hc.wf_right; cases hr.wf_right
+      dsimp only [evalHostOp] at hev1 hev2
+      injection hev1 with hv1 hw1'; injection hev2 with hv2 hw2'
+      subst hv1; subst hv2; subst hw1'; subst hw2'
+      exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2
+        (fun hresLow => valPayloadEquiv_stripTagsFromVal prog L _ hsafeOp _ u1 u2 hnc
+          (hu.payload (declassify_tags_subset_L hsafeOp hresLow)) hwf1 hwf2), hw⟩
   -- 11. rawSqlQuery
   · rcases valListEquiv_two hargs with ⟨c1, _, s1, _, rfl, _, hc, hsV⟩
     cases hc.wf_left; cases hsV.wf_left
@@ -7101,6 +12329,22 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
         unfold evalHostOp at hev1 hev2
         rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
         exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+  · split at hchk <;> try contradiction
+    injection hchk with hret; subst hret
+    rcases valListEquiv_two hargs with ⟨c1, c2, p1, p2, rfl, rfl, hc, hp⟩
+    cases hc.wf_left with | capReadFiles h1 =>
+    cases hp.wf_left
+    cases hc.wf_right with | capReadFiles h2 =>
+    cases hp.wf_right
+    cases h1 with
+    | real => unfold evalHostOp at hev1; contradiction
+    | fake _ =>
+      cases h2 with
+      | real => unfold evalHostOp at hev2; contradiction
+      | fake _ =>
+        unfold evalHostOp at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
   -- 14..15. writeParquet, writeXlsx
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
@@ -7114,7 +12358,7 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.2 with | text relPath =>
     cases htV.payload heffLow.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq heffLow.2 with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
     have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
     dsimp only [evalHostOp] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -7160,7 +12404,53 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
     cases hp.payload heffLow.1.1.2 with | text relPath =>
     cases htV.payload heffLow.1.2 with | table ht =>
-    rcases ht.totalTags_cells_eq heffLow.2 with ⟨hcolsEq, hcellsEq⟩
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
+    have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
+    dsimp only [evalHostOp] at hev1 hev2
+    have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
+      fun al => by simp [checkRuntimeExportGate, hw.allowExportEq]
+    rw [hgate] at hev1
+    cases hcg : checkRuntimeExportGate h _ w2 with
+    | some _ => rw [hcg] at hev1; contradiction
+    | none =>
+      rw [hcg] at hev1 hev2
+      cases hsafe : isSafeRelativePath relPath with
+      | false =>
+        simp only [hsafe, Bool.not_false, ↓reduceIte] at hev1 hev2
+        rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+        exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resErr (.text _)), hw⟩
+      | true =>
+        simp only [hsafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+        cases h with
+        | real => contradiction
+        | fake fid =>
+          dsimp only at hev1 hev2
+          rw [hw.fakeFilesEq, hreprEq] at hev1
+          cases hff : w2.fakeFiles[fid]? with
+          | none =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit), hw⟩
+          | some _ =>
+            rw [hff] at hev1 hev2
+            rcases hev1 with ⟨rfl, rfl⟩; rcases hev2 with ⟨rfl, rfl⟩
+            exact ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => .resOk .unit),
+              mkWorldEq hw.argsEq hw.clockEq hw.stdoutEq hw.stderrEq hw.writtenFilesEq
+                hw.writtenTablesEq hw.allowExportEq hw.fakeConsolesEq rfl hw.fakeHttpsEq
+                rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩
+  · simp only [bind, Except.bind] at hchk
+    split at hchk <;> try contradiction
+    split at hchk <;> try contradiction
+    rename_i heffSub
+    injection hchk with hret; subst hret
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
+    have heffLow := TagSet.subset_trans heffSub hargSinks.1
+    simp only [TagSet.union_subset_iff, Bool.and_eq_true] at heffLow
+    rcases valListEquiv_three hargs with ⟨c1, c2, p1, p2, t1, t2, rfl, rfl, hc, hp, htV⟩
+    cases hc.payload heffLow.1.1.1.2 with | capWriteFiles h _ _ =>
+    cases hp.payload heffLow.1.1.2 with | text relPath =>
+    cases htV.payload heffLow.1.2 with | table ht =>
+    rcases ht.totalTags_cells_eq (TagSet.subset_trans (TableTy.totalTags_subset_fullTags prog.datas _) heffLow.2) with ⟨hcolsEq, hcellsEq⟩
     have hreprEq := renderTableText_eq_of_cells_eq hcolsEq hcellsEq
     dsimp only [evalHostOp] at hev1 hev2
     have hgate : ∀ al, checkRuntimeExportGate h al w1 = checkRuntimeExportGate h al w2 :=
@@ -7200,7 +12490,10 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
   · simp [hostOpSafeForNI] at hsafeOp
   · simp [hostOpSafeForNI] at hsafeOp
   · simp [hostOpSafeForNI] at hsafeOp
-  -- 21. catch-all
+  -- 21. ext
+  · dsimp only [evalHostOp] at hev1 hev2
+    exact evalExtHostOp_ni hsafeOp hargSinks hargs hw hwf1 hwf2 hwwf1 hwwf2 hs1 hs2 hchk hev1 hev2
+  -- 22. catch-all
   · contradiction
 
 
@@ -7266,20 +12559,24 @@ theorem planRespectsDB_congr {w1 w2 : World} (hw : WorldDBSame w1 w2) :
   | .derive p _, h => planRespectsDB_congr hw (p := p) h
   | .filter p _, h => planRespectsDB_congr hw (p := p) h
   | .distinct p _, h => planRespectsDB_congr hw (p := p) h
+  | .dedupeBy p _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .sort p _, h => planRespectsDB_congr hw (p := p) h
   | .limit p _, h => planRespectsDB_congr hw (p := p) h
   | .groupBy p _, h => planRespectsDB_congr hw (p := p) h
   | .summarize p _ _, h => planRespectsDB_congr hw (p := p) h
+  | .summaryPost p _ _, h => planRespectsDB_congr hw (p := p) h
   | .suppressSmallGroups p _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .suppressSmallCells p _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .window p _, h => planRespectsDB_congr hw (p := p) h
   | .fillGaps p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .pivotWider p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
+  | .pivotLonger p _ _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .crosstab p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .redact p _ _, h => planRespectsDB_congr hw (p := p) h
   | .join _ l r _ _, h => ⟨planRespectsDB_congr hw (p := l) h.1, planRespectsDB_congr hw (p := r) h.2⟩
   | .union l r, h => ⟨planRespectsDB_congr hw (p := l) h.1, planRespectsDB_congr hw (p := r) h.2⟩
-  | .pseudonymize p _ sec, h => ⟨planRespectsDB_congr hw (p := p) h.1, exprRespectsDB_congr hw (e := sec) h.2⟩
+  | .shuffle p seed, h => ⟨planRespectsDB_congr hw (p := p) h.1, exprRespectsDB_congr hw (e := seed) h.2⟩
+  | .pseudonymize p _ sec _ _, h => ⟨planRespectsDB_congr hw (p := p) h.1, exprRespectsDB_congr hw (e := sec) h.2⟩
   termination_by p => sizeOf p
 end
 
@@ -7317,6 +12614,30 @@ def envClosureSafe (prog : Program) (L : TagSet) (w : World) : List EnvEntry →
 end
 
 mutual
+theorem sortableVal_closureSafe (prog : Program) (L : TagSet) (w : World) :
+    ∀ {v : Val}, SortableVal v → valClosureSafe prog L w v
+  | _, .optNone | _, .unit | _, .bool _ | _, .int _ | _, .decimal _ | _, .float _
+  | _, .text _ | _, .bytes _ | _, .date _ | _, .timestamp _ | _, .duration _
+  | _, .linearModel _ _ _ | _, .statTest _ _ => trivial
+  | _, .optSome hv => by dsimp only [valClosureSafe]; exact sortableVal_closureSafe prog L w hv
+  | _, .resOk hv => by dsimp only [valClosureSafe]; exact sortableVal_closureSafe prog L w hv
+  | _, .resErr hv => by dsimp only [valClosureSafe]; exact sortableVal_closureSafe prog L w hv
+  | _, .tuple hvs => by dsimp only [valClosureSafe]; exact sortableValList_closureSafe prog L w hvs
+  | _, .list hvs => by dsimp only [valClosureSafe]; exact sortableValList_closureSafe prog L w hvs
+  | _, .ctor _ _ hfs => by dsimp only [valClosureSafe]; exact sortableValList_closureSafe prog L w hfs
+
+theorem sortableValList_closureSafe (prog : Program) (L : TagSet) (w : World) :
+    ∀ {vs : List Val}, SortableValList vs → valListClosureSafe prog L w vs
+  | [], .nil => trivial
+  | _ :: _, .cons hv hvs => ⟨sortableVal_closureSafe prog L w hv, sortableValList_closureSafe prog L w hvs⟩
+end
+
+theorem valWf_scalar_closureSafe {prog : Program} {L : TagSet} {w : World}
+    (hd : progDatasSortableForNI prog L = true) {sTy : ScalarTy} {v : Val}
+    (hv : ValWf prog v sTy.toTy) : valClosureSafe prog L w v :=
+  sortableVal_closureSafe prog L w (valWf_sortable hd hv (ScalarTy.isSortable_toTy sTy))
+
+mutual
 theorem valClosureSafe_imp_noSpecCalls {prog : Program} {L : TagSet} {w : World} :
     {v : Val} → valClosureSafe prog L w v → valNoSpecCalls prog v = true
   | .optSome u, h => valClosureSafe_imp_noSpecCalls (v := u) h
@@ -7333,6 +12654,7 @@ theorem valClosureSafe_imp_noSpecCalls {prog : Program} {L : TagSet} {w : World}
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
   | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
+  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => rfl
   termination_by v => sizeOf v
 
@@ -7376,6 +12698,7 @@ theorem valClosureSafe_congr {prog : Program} {L : TagSet} {w1 w2 : World} (hw :
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
   | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
+  | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => trivial
   termination_by v => sizeOf v
 
@@ -7474,11 +12797,354 @@ private theorem valPairsClosureSafe_snd {prog : Program} {L : TagSet} {w : World
     · exact hv
     · exact valPairsClosureSafe_snd htl _ hrest
 
-private theorem evalPrimOp_closureSafe {prog : Program} {L : TagSet} {w : World} {op : PrimOp}
-    {vs : List Val} {v : Val}
+mutual
+private theorem retagValToTy_closureSafe (prog : Program) (L : TagSet) (w : World) :
+    ∀ (t : Ty) (v : Val), valClosureSafe prog L w v → valClosureSafe prog L w (retagValToTy t v)
+  | t, v, h => by
+    cases t with
+    | option inner =>
+      cases v with
+      | optSome iv => exact retagValToTy_closureSafe prog L w inner iv h
+      | _ => exact h
+    | result okTy errTy =>
+      cases v with
+      | resOk okV => exact retagValToTy_closureSafe prog L w okTy okV h
+      | resErr errV => exact retagValToTy_closureSafe prog L w errTy errV h
+      | _ => exact h
+    | tuple tys =>
+      cases v with
+      | tuple vs => exact retagValToLTyList_closureSafe prog L w tys vs h
+      | _ => exact h
+    | list el =>
+      cases el with | mk elTy _ =>
+      cases v with
+      | list vs => exact retagValToSameTyList_closureSafe prog L w elTy vs h
+      | _ => exact h
+    | map kl vl =>
+      cases kl with | mk kTy _ =>
+      cases vl with | mk vTy _ =>
+      cases v with
+      | map kvs => exact retagValToPairs_closureSafe prog L w kTy vTy kvs h
+      | _ => exact h
+    | table tt =>
+      cases v with
+      | table tv => trivial
+      | _ => exact h
+    | _ => cases v <;> exact h
+  termination_by _ v _ => sizeOf v
+
+private theorem retagValToSameTyList_closureSafe (prog : Program) (L : TagSet) (w : World) (elTy : Ty) :
+    ∀ (vs : List Val), valListClosureSafe prog L w vs → valListClosureSafe prog L w (retagValToSameTyList elTy vs)
+  | [], h => h
+  | v :: vs, h =>
+    ⟨retagValToTy_closureSafe prog L w elTy v h.1, retagValToSameTyList_closureSafe prog L w elTy vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem retagValToLTyList_closureSafe (prog : Program) (L : TagSet) (w : World) :
+    ∀ (ts : List LTy) (vs : List Val), valListClosureSafe prog L w vs → valListClosureSafe prog L w (retagValToLTyList ts vs)
+  | _, [], h => h
+  | [], _ :: _, h => h
+  | .mk t _ :: ts, v :: vs, h =>
+    ⟨retagValToTy_closureSafe prog L w t v h.1, retagValToLTyList_closureSafe prog L w ts vs h.2⟩
+  termination_by _ vs _ => sizeOf vs
+
+private theorem retagValToPairs_closureSafe (prog : Program) (L : TagSet) (w : World) (kTy vTy : Ty) :
+    ∀ (kvs : List (Val × Val)), valPairsClosureSafe prog L w kvs → valPairsClosureSafe prog L w (retagValToPairs kTy vTy kvs)
+  | [], h => h
+  | (k, v) :: rest, h =>
+    ⟨retagValToTy_closureSafe prog L w kTy k h.1,
+     retagValToTy_closureSafe prog L w vTy v h.2.1,
+     retagValToPairs_closureSafe prog L w kTy vTy rest h.2.2⟩
+  termination_by kvs _ => sizeOf kvs
+
+private theorem stripTagsFromVal_closureSafe (prog : Program) (L : TagSet) (w : World) (clear : TagSet) :
+    ∀ (v : Val), valClosureSafe prog L w v → valClosureSafe prog L w (stripTagsFromVal clear v)
+  | v, h => by
+    cases v with
+    | optSome u => exact stripTagsFromVal_closureSafe prog L w clear u h
+    | resOk u => exact stripTagsFromVal_closureSafe prog L w clear u h
+    | resErr u => exact stripTagsFromVal_closureSafe prog L w clear u h
+    | tuple vs => exact stripTagsFromValList_closureSafe prog L w clear vs h
+    | list vs => exact stripTagsFromValList_closureSafe prog L w clear vs h
+    | ctor _ _ vs => exact h
+    | map kvs => exact stripTagsFromValPairs_closureSafe prog L w clear kvs h
+    | table _ => trivial
+    | _ => exact h
+  termination_by v _ => sizeOf v
+
+private theorem stripTagsFromValList_closureSafe (prog : Program) (L : TagSet) (w : World) (clear : TagSet) :
+    ∀ (vs : List Val), valListClosureSafe prog L w vs → valListClosureSafe prog L w (stripTagsFromValList clear vs)
+  | [], h => h
+  | v :: vs, h =>
+    ⟨stripTagsFromVal_closureSafe prog L w clear v h.1,
+     stripTagsFromValList_closureSafe prog L w clear vs h.2⟩
+  termination_by vs _ => sizeOf vs
+
+private theorem stripTagsFromValPairs_closureSafe (prog : Program) (L : TagSet) (w : World) (clear : TagSet) :
+    ∀ (kvs : List (Val × Val)), valPairsClosureSafe prog L w kvs → valPairsClosureSafe prog L w (stripTagsFromValPairs clear kvs)
+  | [], h => h
+  | (k, v) :: rest, h =>
+    ⟨stripTagsFromVal_closureSafe prog L w clear k h.1,
+     stripTagsFromVal_closureSafe prog L w clear v h.2.1,
+     stripTagsFromValPairs_closureSafe prog L w clear rest h.2.2⟩
+  termination_by kvs _ => sizeOf kvs
+end
+
+private theorem isSimplePrimVal_closureSafe (prog : Program) (L : TagSet) (w : World) {v : Val}
+    (hs : isSimplePrimVal v = true) : valClosureSafe prog L w v := by
+  cases v with
+  | unit | bool _ | int _ | decimal _ | float _ | text _
+  | date _ | timestamp _ | duration _ | optNone
+  | profile _ | chart _ | report _ | table _ | capReadDB _ _ => trivial
+  | optSome u =>
+    cases u with
+    | int _ | decimal _ | float _ | date _ | text _ => trivial
+    | _ => simp [isSimplePrimVal] at hs
+  | _ => simp [isSimplePrimVal] at hs
+
+private theorem isSimpleScalarVal_closureSafe (prog : Program) (L : TagSet) (w : World) {v : Val}
+    (hs : isSimpleScalarVal v = true) : valClosureSafe prog L w v :=
+  isSimplePrimVal_closureSafe prog L w (isSimplePrimVal_of_scalar hs)
+
+private theorem valListClosureSafe_getElem? {prog : Program} {L : TagSet} {w : World}
+    {vs : List Val} {idx : Nat} {v : Val}
+    (h : valListClosureSafe prog L w vs) (hg : vs[idx]? = some v) :
+    valClosureSafe prog L w v := by
+  induction vs generalizing idx with
+  | nil => simp at hg
+  | cons u us ih =>
+    cases idx with
+    | zero => simp at hg; subst hg; exact h.1
+    | succ k => simp at hg; exact ih h.2 hg
+
+private theorem valListClosureSafe_iff {prog : Program} {L : TagSet} {w : World} {vs : List Val} :
+    valListClosureSafe prog L w vs ↔ ∀ v ∈ vs, valClosureSafe prog L w v := by
+  induction vs with
+  | nil => simp [valListClosureSafe]
+  | cons v rest ih => simp [valListClosureSafe, ih]
+
+private theorem evalExtPrimOpArith1_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith1 op vs = .ok v) :
+    valClosureSafe prog L w v :=
+  isSimplePrimVal_closureSafe prog L w (evalExtPrimOpArith1_simple hev)
+
+private theorem evalExtPrimOpArith2_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpArith2 op vs = .ok v) :
+    valClosureSafe prog L w v :=
+  isSimplePrimVal_closureSafe prog L w (evalExtPrimOpArith2_simple hev)
+
+private theorem evalExtPrimOpText1_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpText1 op vs = .ok v) :
+    valClosureSafe prog L w v :=
+  isSimplePrimVal_closureSafe prog L w (evalExtPrimOpText1_simple hev)
+
+private theorem evalExtPrimOpTimeColl_closureSafe {prog : Program} {L : TagSet} {w : World}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
     (hvs : valListClosureSafe prog L w vs)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOpTimeColl op vs = .ok v) :
+    valClosureSafe prog L w v := by
+  cases op with
+  | listFirst =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => simp at hev; subst hev; trivial
+          | cons u _ =>
+            simp at hev; subst hev
+            exact hvs.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | listFirstBang =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | list xs =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          cases xs with
+          | nil => contradiction
+          | cons u _ =>
+            simp at hev; subst hev
+            exact hvs.1.1
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableFirstBang rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | @table _ tt _ _ hrWf =>
+          cases hr : tv.rows.head? with
+          | none => rw [hr] at hev; contradiction
+          | some r0 =>
+            rw [hr] at hev; injection hev with hvEq; subst hvEq
+            have hcells0 : CellsWf prog r0.cells tt.cols := by
+              cases hrows : tv.rows with
+              | nil => simp [hrows] at hr
+              | cons hd0 tl0 =>
+                simp only [hrows, List.head?] at hr
+                injection hr with hrEq; subst hrEq
+                rw [hrows] at hrWf
+                exact rowsWf_head hrWf
+            simpa [valClosureSafe, valListClosureSafe_iff] using fun cell hc =>
+              let ⟨_, hcWf⟩ := cellsWf_mem hcells0 hc
+              valWf_scalar_closureSafe hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | tableRowsToList rt =>
+    cases vs with
+    | cons x tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpTimeColl] at hev
+      | nil =>
+        cases x with
+        | table tv =>
+          simp only [evalExtPrimOpTimeColl] at hev
+          rcases valListWf_singleton hwf with ⟨⟨_, _⟩, htv⟩
+          cases htv with | table _ _ hrWf =>
+          injection hev with h; subst h
+          dsimp only [valClosureSafe]
+          rw [valListClosureSafe_iff]
+          intro rv hrv
+          rw [List.mem_map] at hrv
+          rcases hrv with ⟨r, hrMem, rfl⟩
+          have hcells1 := rowsWf_mem hrWf hrMem
+          simp only [valClosureSafe, valListClosureSafe_iff]
+          intro cell hc
+          rcases cellsWf_mem hcells1 hc with ⟨_, hcWf⟩
+          exact valWf_scalar_closureSafe hd hcWf
+        | _ => simp [evalExtPrimOpTimeColl] at hev
+    | nil => simp [evalExtPrimOpTimeColl] at hev
+  | _ =>
+    exact isSimplePrimVal_closureSafe prog L w
+      (evalExtPrimOpTimeColl_other_simple (by intro h; cases h) (by intro h; cases h)
+        (by intro _ h; cases h) (by intro _ h; cases h) hev)
+
+private theorem evalExtPrimOpStats_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hvs : valListClosureSafe prog L w vs)
+    (hev : evalExtPrimOpStats op vs = .ok v) :
+    valClosureSafe prog L w v := by
+  cases op with
+  | tableColSum col =>
+    exact isSimpleScalarVal_closureSafe prog L w (evalExtPrimOpStats_tableCol_scalar (.inl ⟨col, rfl⟩) hev)
+  | tableColMean col =>
+    exact isSimpleScalarVal_closureSafe prog L w (evalExtPrimOpStats_tableCol_scalar (.inr (.inl ⟨col, rfl⟩)) hev)
+  | tableColStddev col =>
+    exact isSimpleScalarVal_closureSafe prog L w (evalExtPrimOpStats_tableCol_scalar (.inr (.inr ⟨col, rfl⟩)) hev)
+  | recordField typeName _ idx =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        all_goals (
+          split at hev <;> try contradiction
+          all_goals try (split at hev <;> try contradiction)
+          all_goals try (split at hev <;> try contradiction)
+          all_goals first
+            | contradiction
+            | (injection hev with e; subst e;
+               try exact valListClosureSafe_getElem? hvs.1 ‹_›;
+               try trivial)
+        )
+      | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | tableBuildDynamic schema =>
+    unfold evalExtPrimOpStats at hev; dsimp only at hev
+    split at hev <;> first | contradiction | (injection hev with e; subst e; trivial)
+  | tableCoerce target =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons _ _ => simp [evalExtPrimOpStats] at hev
+      | nil =>
+        cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+        split at hev <;> first | contradiction | (injection hev with e; subst e; trivial)
+    | nil => simp [evalExtPrimOpStats] at hev
+  | linearModelPredict =>
+    cases vs with
+    | cons a tl =>
+      cases tl with
+      | cons b tl2 =>
+        cases tl2 with
+        | cons _ _ => cases a <;> simp [evalExtPrimOpStats] at hev
+        | nil =>
+          cases a <;> simp only [evalExtPrimOpStats] at hev <;> try contradiction
+          split at hev <;> first | contradiction | (injection hev with e; subst e; trivial)
+      | nil => cases a <;> simp [evalExtPrimOpStats] at hev
+    | nil => simp [evalExtPrimOpStats] at hev
+  | _ =>
+    unfold evalExtPrimOpStats at hev
+    split at hev <;>
+      repeat ((try dsimp only at hev); first | contradiction | (split at hev <;> try contradiction))
+
+private theorem evalExtPrimOpReportMisc_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hev : evalExtPrimOpReportMisc op vs = .ok v) :
+    valClosureSafe prog L w v :=
+  isSimplePrimVal_closureSafe prog L w (evalExtPrimOpReportMisc_simple hev)
+
+private theorem evalExtPrimOp_closureSafe {prog : Program} {L : TagSet} {w : World}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hvs : valListClosureSafe prog L w vs)
+    (hwf : ValListWf prog vs argLTys)
+    (hev : evalExtPrimOp op vs = .ok v) :
+    valClosureSafe prog L w v := by
+  unfold evalExtPrimOp at hev
+  cases op with
+  | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
+  | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
+    exact evalExtPrimOpArith1_closureSafe hev
+  | truncFloat | ceilDecimal | floorDecimal | truncDecimal | intToFloat | decToFloat
+  | clampInt | clampFloat | clampDecimal | roundToFloat | roundToFloatEven
+  | optSubInt | optSubDec | optSubFloat =>
+    exact evalExtPrimOpArith2_closureSafe hev
+  | valToText | lowerText | upperText | textLen | sliceText | startsWithText | endsWithText
+  | regexMatch | regexExtract | regexReplace | jsonGet
+  | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
+    exact evalExtPrimOpText1_closureSafe hev
+  | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
+  | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
+  | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
+  | tableFirstBang _ | tableRowsToList _ =>
+    exact evalExtPrimOpTimeColl_closureSafe hd hvs hwf hev
+  | tableColSum _ | tableColMean _ | tableColStddev _ | tableBuildDynamic _ | tableCoerce _
+  | recordField _ _ _ | statsWelchTTest _ | statsCorrSpearman _ _ | linearModelPredict
+  | statsChiSquareIndependence _ _ | statsChiSquareGof _ _ | statsOutliers _ _ _ _ =>
+    exact evalExtPrimOpStats_closureSafe hvs hev
+  | tableProfileEx _ _ | chartMakeEx _ _ _ _ _ _ _ _ | tableEq | formatCsv | jsonEncode _
+  | listJoin | promiseAll | reportAddHeading _ | reportAddMarkdown | reportAddKpiRow
+  | reportAddCallout _ | reportAddProfile | reportAddTabs =>
+    exact evalExtPrimOpReportMisc_closureSafe hev
+
+private theorem evalPrimOp_closureSafe {prog : Program} {L : TagSet} {w : World}
+    (hd : progDatasSortableForNI prog L = true)
+    {argLTys : List LTy} {op : PrimOp} {vs : List Val} {v : Val}
+    (hvs : valListClosureSafe prog L w vs)
+    (hwf : ValListWf prog vs argLTys)
     (hev : evalPrimOp op vs = .ok v) :
     valClosureSafe prog L w v := by
+  have hvs0 := hvs
   unfold evalPrimOp at hev
   split at hev
   all_goals (try simp only [valListClosureSafe, valClosureSafe] at hvs)
@@ -7504,6 +13170,9 @@ private theorem evalPrimOp_closureSafe {prog : Program} {L : TagSet} {w : World}
     | exact flattenValLists_closureSafe hvs.1 ‹flattenValLists _ = some _›
     | exact buildPairs_closureSafe hvs ‹buildPairs _ = some _›
     | exact valPairsClosureSafe_snd hvs.1 _ (List.mem_of_find?_eq_some ‹List.find? _ _ = some _›)
+    | exact retagValToTy_closureSafe prog L w _ _ hvs.1
+    | exact valListClosureSafe_getElem? hvs.1 ‹_›
+    | exact evalExtPrimOp_closureSafe hd hvs0 hwf hev
   )
 
 def outcomeDBAndClosureSafe (prog : Program) (L : TagSet) (w : World) : Outcome → Prop
@@ -7511,6 +13180,14 @@ def outcomeDBAndClosureSafe (prog : Program) (L : TagSet) (w : World) : Outcome 
   | .stopped _ w' | .failed _ w' => WorldDBSame w w'
   | .jumped _ vs w' => valListClosureSafe prog L w vs ∧ WorldDBSame w w'
   | .wrong | .outOfFuel => True
+
+private theorem outcomeDBAndClosureSafe_ok {prog : Program} {L : TagSet} {w w' : World} {v : Val}
+    (hv : valClosureSafe prog L w v) (hdb : w.realDBTables = w'.realDBTables) (hfdb : w.fakeDBs = w'.fakeDBs) :
+    outcomeDBAndClosureSafe prog L w (.ok v w') := ⟨hv, hdb.symm, hfdb.symm⟩
+private theorem outcomeDBAndClosureSafe_stopped (prog : Program) (L : TagSet) (w : World) (b : Bug) :
+    outcomeDBAndClosureSafe prog L w (.stopped b w) := ⟨rfl, rfl⟩
+private theorem outcomeDBAndClosureSafe_wrong (prog : Program) (L : TagSet) (w : World) :
+    outcomeDBAndClosureSafe prog L w .wrong := trivial
 
 private theorem outcomeDBAndClosureSafe_trans {prog : Program} {L : TagSet} {w1 w2 : World} {out : Outcome}
     (hw12 : WorldDBSame w1 w2)
@@ -7561,7 +13238,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
           | outOfFuel | wrong => trivial
       | nil => trivial
     | nil => trivial
-  | declassifyApprove _ =>
+  | declassifyApprove clearTags =>
     unfold evalHostOp
     cases vs with
     | cons v1 tl1 =>
@@ -7572,27 +13249,106 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
         | cons v3 tl3 =>
           cases v3 <;> try trivial
           cases tl3 with
-          | nil => exact ⟨hvs.2.1, WorldDBSame.refl w⟩
+          | nil =>
+            simp only [valListClosureSafe] at hvs
+            exact ⟨stripTagsFromVal_closureSafe prog L w clearTags v2 hvs.2.1, WorldDBSame.refl w⟩
           | cons _ _ => trivial
         | nil => trivial
       | nil => trivial
     | nil => trivial
-  | _ =>
+  | ext eop =>
     unfold evalHostOp
-    try (simp [hostOpSafeForNI] at hsafe)
-    all_goals ((try simp only []); try split)
-    all_goals ((try simp only []); try split)
-    all_goals ((try simp only []); try split)
-    all_goals ((try simp only []); try split)
-    all_goals ((try simp only []); try split)
-    all_goals ((try simp only []); try split)
-    all_goals (try simp only [outcomeDBAndClosureSafe, valClosureSafe, valListClosureSafe, WorldDBSame])
+    cases eop with
+    | writePrivate tg =>
+      cases tg <;> dsimp only [evalExtHostOp] <;> unfold evalExtHostOpWritePrivate
+      all_goals (try split; all_goals try contradiction)
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (first
+        | exact outcomeDBAndClosureSafe_stopped _ _ _ _
+        | exact outcomeDBAndClosureSafe_wrong _ _ _
+        | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
+        | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe, valListClosureSafe]))
+    | argsFirst =>
+      dsimp only [evalExtHostOp]
+      cases vs with
+      | nil => exact outcomeDBAndClosureSafe_wrong _ _ _
+      | cons a tl =>
+        cases a <;> cases tl with
+        | nil =>
+          dsimp only [evalExtHostOpFakeIO]
+          try (exact outcomeDBAndClosureSafe_wrong _ _ _)
+          try (split <;> exact outcomeDBAndClosureSafe_ok trivial rfl rfl)
+        | cons _ _ => exact outcomeDBAndClosureSafe_wrong _ _ _
+    | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+    | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
+    | fakeWriteTableUpsertCount | fakeWriteTableRowCount
+    | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
+    | fakeHttps _ _ | fakeHttpsRequests | fakeHttpsBodies
+    | fakeLocalHttp _ _ | fakeLocalSocket _ _
+    | fakeLocalHttpRequests | fakeLocalHttpBodies | fakeLocalSocketRequests | fakeLocalSocketBodies
+    | rebindFakeSecret _ | rebindFakeHttps _ _ | rebindFakeLocalHttp _ _ | rebindFakeLocalSocket _ _ =>
+      simp [hostOpSafeForNI, extHostOpSafeForNI] at hsafe
+    | consolePrintDynamicTable | consolePrintChart | consolePrintProfile | readJsonl _ | openSqlite
+    | readCsvEx _ _ _ _ | readParquetVerified _ | readXlsx _ _ | writeCsv | writeJsonl
+    | writeReportMarkdown | writeChartSvg | writeTableUpsert _ _ | rawSqlQuery _ _ _ =>
+      all_goals (dsimp only [evalExtHostOp]; unfold evalExtHostOpFilesDb)
+      all_goals (try split; all_goals try contradiction)
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (first
+        | exact outcomeDBAndClosureSafe_stopped _ _ _ _
+        | exact outcomeDBAndClosureSafe_wrong _ _ _
+        | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
+        | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe, valListClosureSafe]))
+    | fakeS3 _ _ | s3List | s3ReadParquet _ => exact outcomeDBAndClosureSafe_stopped _ _ _ _
+    | httpsGetJsonEx | httpsPostJson | httpsPutJson
+    | localHttpGetJson | localHttpPostJson | localHttpPutJson | localHttpDeleteJson
+    | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
+    | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
+      all_goals (dsimp only [evalExtHostOp]; unfold evalExtHostOpNetJson)
+      all_goals (try split; all_goals try contradiction)
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (try ((try dsimp only); split; all_goals try contradiction))
+      all_goals (first
+        | exact outcomeDBAndClosureSafe_stopped _ _ _ _
+        | exact outcomeDBAndClosureSafe_wrong _ _ _
+        | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
+        | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe]))
+  | fakeConsole _ | fakeFiles _ | fakeDB _ | fakeHttps _ _ | fakeSecret _ =>
+    simp [hostOpSafeForNI] at hsafe
+  | consolePrint | consoleError | consolePrintTable | readCsv _ | writeFile
+  | writeReportHtml | rawSqlQuery _ _ | httpsGetJson | readParquet _ | readArrow _ | writeParquet | writeArrow | writeXlsx =>
+    all_goals (unfold evalHostOp)
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
+    all_goals (try ((try simp only []); split; all_goals try contradiction))
     all_goals (
       first
-      | trivial
-      | exact ⟨trivial, rfl, rfl⟩
-      | exact ⟨⟨trivial, trivial, trivial⟩, rfl, rfl⟩
-      | exact ⟨rfl, rfl⟩
+      | contradiction
+      | exact outcomeDBAndClosureSafe_stopped _ _ _ _
+      | exact outcomeDBAndClosureSafe_wrong _ _ _
+      | exact outcomeDBAndClosureSafe_ok trivial rfl rfl
+      | exact outcomeDBAndClosureSafe_ok ⟨trivial, trivial, trivial⟩ rfl rfl
+      | (refine outcomeDBAndClosureSafe_ok ?_ rfl rfl; simp [valClosureSafe])
+      | (dsimp only [outcomeDBAndClosureSafe, valClosureSafe, valListClosureSafe, WorldDBSame]
+         first
+         | trivial
+         | exact ⟨trivial, rfl, rfl⟩
+         | exact ⟨⟨trivial, trivial, trivial⟩, rfl, rfl⟩
+         | exact ⟨rfl, rfl⟩
+         | (refine ⟨?_, rfl, rfl⟩; simp [valClosureSafe, valListClosureSafe]))
     )
 
 private theorem matchCaseVal_closureSafe {prog : Program} {L armPc : TagSet} {w : World}
@@ -7644,13 +13400,13 @@ private theorem matchCaseVal_fst_eq_expectedCaseSpecs {prog : Program} {armPc : 
     {sVal : Val} {sLTy : LTy} {specs : List (Ident × List LTy)}
     {cName : Ident} {typedVals : List (LTy × Val)}
     (hm : matchCaseVal prog sVal sLTy armPc = some (cName, typedVals))
-    (hsp : expectedCaseSpecs prog sLTy.ty sLTy.effectiveTags = .ok specs) :
+    (hsp : expectedCaseSpecs prog sLTy.ty sLTy.tags = .ok specs) :
     ∃ fieldLTys,
       specs.find? (fun (sn, _) => sn == cName) = some (cName, fieldLTys) ∧
       typedVals.map Prod.fst = fieldLTys.map (fun f => f.addTags armPc) := by
   unfold matchCaseVal at hm
   cases sLTy with | mk sty sts =>
-  dsimp only [LTy.ty] at hm hsp
+  dsimp only [LTy.ty, LTy.tags] at hm hsp
   have haddEq : ∀ (f : LTy) (a b : TagSet), (f.addTags a).addTags b = f.addTags (a.union b) := by
     intro f a b; cases f with | mk _ t =>
     simp only [LTy.addTags, LTy.mk.injEq, true_and]
@@ -7665,15 +13421,15 @@ private theorem matchCaseVal_fst_eq_expectedCaseSpecs {prog : Program} {armPc : 
   case option.optSome inner u =>
     injection hsp with esp; subst esp
     injection hm with h; injection h with h1 h2; subst h1; subst h2
-    exact ⟨[LTy.mk inner (LTy.mk (.option inner) sts).effectiveTags], rfl, by simp [LTy.addTags]⟩
+    exact ⟨[LTy.mk inner sts], rfl, by simp [LTy.addTags]⟩
   case result.resOk okTy errTy u =>
     injection hsp with esp; subst esp
     injection hm with h; injection h with h1 h2; subst h1; subst h2
-    exact ⟨[LTy.mk okTy (LTy.mk (.result okTy errTy) sts).effectiveTags], rfl, by simp [LTy.addTags]⟩
+    exact ⟨[LTy.mk okTy sts], rfl, by simp [LTy.addTags]⟩
   case result.resErr okTy errTy e =>
     injection hsp with esp; subst esp
     injection hm with h; injection h with h1 h2; subst h1; subst h2
-    exact ⟨[LTy.mk errTy (LTy.mk (.result okTy errTy) sts).effectiveTags], rfl, by simp [LTy.addTags]⟩
+    exact ⟨[LTy.mk errTy sts], rfl, by simp [LTy.addTags]⟩
   case data.ctor dName vType cn fields =>
     split at hm; nomatch hm
     cases hd : prog.findData? dName with
@@ -7693,9 +13449,9 @@ private theorem matchCaseVal_fst_eq_expectedCaseSpecs {prog : Program} {armPc : 
           have hs := List.find?_some hc; exact beq_iff_eq.mp hs
         have hfindMap : ∀ (cs : List CtorDecl),
             cs.find? (fun c => c.name == cn) = some cDecl →
-            (cs.map (fun c => (c.name, c.fields.map (fun f => f.addTags (LTy.mk (.data dName) sts).effectiveTags)))).find?
+            (cs.map (fun c => (c.name, c.fields.map (fun f => f.addTags sts)))).find?
               (fun (sn, _) => sn == cn) =
-            some (cn, cDecl.fields.map (fun f => f.addTags (LTy.mk (.data dName) sts).effectiveTags)) := by
+            some (cn, cDecl.fields.map (fun f => f.addTags sts)) := by
           intro cs hfc
           induction cs with
           | nil => simp at hfc
@@ -7704,17 +13460,25 @@ private theorem matchCaseVal_fst_eq_expectedCaseSpecs {prog : Program} {armPc : 
             cases hcb : (c.name == cn) <;> simp only [hcb] at hfc ⊢
             · exact ih hfc
             · injection hfc with ec; subst ec; simp [hcnEq]
-        refine ⟨cDecl.fields.map (fun f => f.addTags (LTy.mk (.data dName) sts).effectiveTags), hfindMap dDecl.ctors hc, ?_⟩
+        refine ⟨cDecl.fields.map (fun f => f.addTags sts), hfindMap dDecl.ctors hc, ?_⟩
         rw [List.map_fst_zip (by simp [hlenEq]), List.map_map]
         apply List.map_congr_left
         intro f _; exact (haddEq f _ armPc).symm
 
-private theorem evalSeq_db_and_closureSafe {prog : Program} {L pc : TagSet} {env : TyEnv} {w0 : World}
+private theorem evalSeq_db_and_closureSafe {prog : Program} {L pc : TagSet} {env : TyEnv}
+    {inSpec : Bool} {w0 : World}
     (step : World → Expr → Outcome)
-    (hstep : ∀ w e, WorldDBSame w0 w → exprSafeForNI L e = true → exprNoSpecCalls prog e = true →
-      exprSuppressSafe prog L env pc e = true → exprRespectsDB w e → outcomeDBAndClosureSafe prog L w (step w e)) :
-    ∀ {es : List Expr} {w : World},
+    (hstep : ∀ w e lty, WorldDBSame w0 w → WorldWf prog w →
+      checkExpr prog env [] pc inSpec e = .ok lty →
+      exprSafeForNI L e = true → exprNoSpecCalls prog e = true →
+      exprSuppressSafe prog L env pc e = true → exprRespectsDB w e →
+      outcomeDBAndClosureSafe prog L w (step w e))
+    (hsound : ∀ w e lty, WorldWf prog w → checkExpr prog env [] pc inSpec e = .ok lty →
+      OutcomeWf prog [] lty.ty (step w e)) :
+    ∀ {es : List Expr} {ltys : List LTy} {w : World},
       WorldDBSame w0 w →
+      WorldWf prog w →
+      checkExprList prog env pc inSpec es = .ok ltys →
       exprListSafeForNI L es = true →
       exprListNoSpecCalls prog es = true →
       exprListSuppressSafe prog L env pc es = true →
@@ -7722,21 +13486,27 @@ private theorem evalSeq_db_and_closureSafe {prog : Program} {L pc : TagSet} {env
       match evalSeq step w es with
       | .ok vs w' => valListClosureSafe prog L w vs ∧ WorldDBSame w w'
       | .aborted out => outcomeDBAndClosureSafe prog L w out
-  | [], w, _, _, _, _, _ => ⟨trivial, WorldDBSame.refl w⟩
-  | e :: rest, w, hw0, hs, hns, hsup, hr => by
+  | [], _, w, _, _, _, _, _, _, _ => ⟨trivial, WorldDBSame.refl w⟩
+  | e :: rest, _, w, hw0, hwWf, hchk, hs, hns, hsup, hr => by
     simp only [exprListSafeForNI, Bool.and_eq_true] at hs
     simp only [exprListNoSpecCalls, Bool.and_eq_true] at hns
     simp only [exprListSuppressSafe, Bool.and_eq_true] at hsup
     rcases hr with ⟨hr1, hr2⟩
-    have h1 := hstep w e hw0 hs.1 hns.1 hsup.1 hr1
+    unfold checkExprList at hchk; simp only [bind, Except.bind] at hchk
+    cases he : checkExpr prog env [] pc inSpec e <;> rw [he] at hchk <;> try contradiction
+    rename_i hdLTy; dsimp only at hchk
+    cases ht : checkExprList prog env pc inSpec rest <;> rw [ht] at hchk <;> try contradiction
+    have h1 := hstep w e hdLTy hw0 hwWf he hs.1 hns.1 hsup.1 hr1
+    have h1Wf := hsound w e hdLTy hwWf he
     simp only [evalSeq]
     cases hout : step w e with
     | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
       dsimp only; rw [hout] at h1; exact h1
     | ok v w1 =>
-      dsimp only; rw [hout] at h1
+      dsimp only; rw [hout] at h1 h1Wf
       rcases h1 with ⟨hv, hw1⟩
-      have ih := evalSeq_db_and_closureSafe step hstep (hw0.trans hw1) hs.2 hns.2 hsup.2 (listRespectsDB_congr hw1 hr2)
+      cases h1Wf with | ok _ hw1Wf =>
+      have ih := evalSeq_db_and_closureSafe step hstep hsound (hw0.trans hw1) hw1Wf ht hs.2 hns.2 hsup.2 (listRespectsDB_congr hw1 hr2)
       cases hrest : evalSeq step w1 rest with
       | aborted out =>
         dsimp only; rw [hrest] at ih
@@ -7745,12 +13515,27 @@ private theorem evalSeq_db_and_closureSafe {prog : Program} {L pc : TagSet} {env
         dsimp only; rw [hrest] at ih
         exact ⟨⟨hv, valListClosureSafe_congr ⟨hw1.1.symm, hw1.2.symm⟩ ih.1⟩, hw1.trans ih.2⟩
 
-private theorem valListClosureSafe_getElem? {prog : Program} {L : TagSet} {w : World} :
-    ∀ {vs : List Val} {idx : Nat} {v : Val},
-      valListClosureSafe prog L w vs → vs[idx]? = some v → valClosureSafe prog L w v
-  | [], _, _, _, hg => by simp at hg
-  | _ :: _, 0, _, ⟨hv, _⟩, hg => by simp at hg; subst hg; exact hv
-  | _ :: _, n + 1, _, ⟨_, htl⟩, hg => valListClosureSafe_getElem? htl hg
+private theorem evalSummaryPost_safe_outcome {prog : Program} {env : TyEnv}
+    {evalRE : List ColSpec → TableRow → RowExpr → PrimResult} :
+    ∀ (derives : List (Ident × RowExpr × AggKind)) (cols : List ColSpec) (rows : List TableRow) (drops : List Ident),
+      match evalSummaryPost prog env evalRE cols rows derives drops with
+      | .ok v _ => ∃ tv, v = .table tv
+      | .stopped _ _ | .wrong | .outOfFuel => True
+      | .failed _ _ | .jumped _ _ _ => False
+  | [], _, _, _ => ⟨_, rfl⟩
+  | (_, re, _) :: rest, cols, rows, drops => by
+    unfold evalSummaryPost
+    cases checkRowExpr prog env cols re with
+    | error _ => trivial
+    | ok _ =>
+      dsimp only
+      cases evalArgOnGroupRows evalRE cols re rows with
+      | stopped _ | wrong | outOfFuel => trivial
+      | ok _ =>
+        dsimp only
+        cases applySummaryPostColRows cols _ _ _ _ _ rows with
+        | none => trivial
+        | some pair => exact evalSummaryPost_safe_outcome rest pair.1 pair.2 drops
 
 private theorem evalDeriveItems_aux {prog : Program} {tEnv : TyEnv}
     (evalRE : List ColSpec → TableRow → RowExpr → PrimResult) (w1 : World) :
@@ -7836,7 +13621,10 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
     ∀ (fuel : Nat),
       (checkProgram prog = .ok () →
         progSafeForNI prog L = true →
-        ∀ env pc w e,
+        ∀ env jenv pc inSpec w e lty,
+          EnvWf prog env →
+          WorldWf prog w →
+          checkExpr prog (envToTyEnv env) jenv pc inSpec e = .ok lty →
           progRespectsDB w prog →
           envClosureSafe prog L w env →
           exprSafeForNI L e = true →
@@ -7846,11 +13634,18 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
           outcomeDBAndClosureSafe prog L w (eval fuel prog env pc w e)) ∧
       (checkProgram prog = .ok () →
         progSafeForNI prog L = true →
-        ∀ baseEnv curEnv label params joinPc rhs w,
+        ∀ baseEnv curEnv jenv label params joinPc retLTy rLTy inSpec rhs w,
+          EnvWf prog baseEnv →
+          EnvWf prog curEnv →
+          envToTyEnv curEnv = extendTyEnv (envToTyEnv baseEnv) params →
+          WorldWf prog w →
+          checkExpr prog (extendTyEnv (envToTyEnv baseEnv) params)
+            ((label, { params := params, joinPc := joinPc, retLTy := retLTy }) :: jenv)
+            joinPc inSpec rhs = .ok rLTy →
+          rLTy.ty = retLTy.ty →
           progRespectsDB w prog →
           envClosureSafe prog L w baseEnv →
           envClosureSafe prog L w curEnv →
-          envToTyEnv curEnv = extendTyEnv (envToTyEnv baseEnv) params →
           exprSafeForNI L rhs = true →
           exprNoSpecCalls prog rhs = true →
           exprSuppressSafe prog L (extendTyEnv (envToTyEnv baseEnv) params) joinPc rhs = true →
@@ -7858,7 +13653,10 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
           outcomeDBAndClosureSafe prog L w (evalJoinLoop fuel prog baseEnv label params joinPc rhs curEnv w)) ∧
       (checkProgram prog = .ok () →
         progSafeForNI prog L = true →
-        ∀ env pc w plan,
+        ∀ env pc inSpec w plan pTy,
+          EnvWf prog env →
+          WorldWf prog w →
+          checkPlan prog (envToTyEnv env) pc inSpec plan = .ok pTy →
           progRespectsDB w prog →
           envClosureSafe prog L w env →
           planSafeForNI L plan = true →
@@ -7871,14 +13669,24 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
           by intros; unfold evalPlan; trivial⟩
   | fuel' + 1 => by
     rcases eval_preserves_db_all prog L fuel' with ⟨ihE, ihJL, ihP⟩
+    have hsound := eval_fuel_sound prog fuel'
+    have hdSortable : progSafeForNI prog L = true → progDatasSortableForNI prog L = true := by
+      intro hs; simp only [progSafeForNI, Bool.and_eq_true] at hs; exact hs.1.1.1
     refine ⟨?_, ?_, ?_⟩
     -- 1. Expr
-    · intro hprog hsafeProg env pc w e hprogDB henv hes hns hsup her
-      have hstep : ∀ w' e', WorldDBSame w w' → exprSafeForNI L e' = true → exprNoSpecCalls prog e' = true →
+    · intro hprog hsafeProg env jenv pc inSpec w e lty henvWf hwWf hchk hprogDB henv hes hns hsup her
+      have hstep : ∀ w' e' eLTy, WorldDBSame w w' → WorldWf prog w' →
+          checkExpr prog (envToTyEnv env) [] pc inSpec e' = .ok eLTy →
+          exprSafeForNI L e' = true → exprNoSpecCalls prog e' = true →
           exprSuppressSafe prog L (envToTyEnv env) pc e' = true → exprRespectsDB w' e' →
           outcomeDBAndClosureSafe prog L w' (eval fuel' prog env pc w' e') :=
-        fun w' e' hww' hs' hns' hsup' hr' =>
-          ihE hprog hsafeProg env pc w' e' (progRespectsDB_congr hww' hprogDB) (envClosureSafe_congr hww' henv) hs' hns' hsup' hr'
+        fun w' e' eLTy hww' hw' he' hs' hns' hsup' hr' =>
+          ihE hprog hsafeProg env [] pc inSpec w' e' eLTy henvWf hw' he'
+            (progRespectsDB_congr hww' hprogDB) (envClosureSafe_congr hww' henv) hs' hns' hsup' hr'
+      have hstepSound : ∀ w' e' eLTy, WorldWf prog w' →
+          checkExpr prog (envToTyEnv env) [] pc inSpec e' = .ok eLTy →
+          OutcomeWf prog [] eLTy.ty (eval fuel' prog env pc w' e') :=
+        fun w' e' eLTy hw' he' => hsound.2.2.1 hprog env [] pc inSpec w' e' eLTy henvWf hw' he'
       unfold eval
       cases e with
       | lit v => exact ⟨evalLiteral_closureSafe prog L w v, WorldDBSame.refl w⟩
@@ -7898,17 +13706,31 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
         simp only [exprNoSpecCalls, Bool.and_eq_true] at hns
         simp only [exprSuppressSafe, Bool.and_eq_true] at hsup
         rcases her with ⟨her1, her2⟩
-        have hb := ihE hprog hsafeProg env pc w bound hprogDB henv hes.1.2 hns.1 hsup.1 her1
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases hbc : checkExpr prog (envToTyEnv env) [] pc inSpec bound <;> rw [hbc] at hchk <;> try contradiction
+        dsimp only at hchk
+        split at hchk <;> try contradiction
+        rename_i bLTy hsub
+        simp only [Bool.not_eq_true', Bool.not_eq_false, ltySubtype, Bool.and_eq_true, decide_eq_true_eq] at hsub
+        have hbWf := hsound.2.2.1 hprog env [] pc inSpec w bound bLTy henvWf hwWf hbc
+        have hb := ihE hprog hsafeProg env [] pc inSpec w bound bLTy henvWf hwWf hbc hprogDB henv hes.1.2 hns.1 hsup.1 her1
         cases houtB : eval fuel' prog env pc w bound with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtB] at hb; exact hb
         | ok bVal w1 =>
-          dsimp only; rw [houtB] at hb
+          dsimp only; rw [houtB] at hb hbWf
           rcases hb with ⟨hbVal, hw1⟩
+          cases hbWf with | ok hbValWf hw1Wf =>
+          have henv'Wf : EnvWf prog ({ name := name, lty := declLTy.addTags pc, val := bVal } :: env) :=
+            .cons (by simpa [hsub.1] using hbValWf) henvWf
           have henv' : envClosureSafe prog L w1 ({ name := name, lty := declLTy.addTags pc, val := bVal } :: env) :=
             ⟨valClosureSafe_congr hw1 hbVal, envClosureSafe_congr hw1 henv⟩
           exact outcomeDBAndClosureSafe_trans hw1
-            (ihE hprog hsafeProg _ pc w1 body (progRespectsDB_congr hw1 hprogDB) henv' hes.2 hns.2 hsup.2 (exprRespectsDB_congr hw1 her2))
+            (ihE hprog hsafeProg _ jenv pc inSpec w1 body lty henv'Wf hw1Wf hchk
+              (progRespectsDB_congr hw1 hprogDB) henv' hes.2 hns.2 hsup.2 (exprRespectsDB_congr hw1 her2))
       | ifE cond tBr eBr =>
         dsimp only
         simp only [exprSafeForNI, Bool.and_eq_true] at hes
@@ -7916,23 +13738,40 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
         unfold exprSuppressSafe at hsup
         cases hchkC : checkExpr prog (envToTyEnv env) [] pc false cond with
         | error _ => rw [hchkC] at hsup; nomatch hsup
-        | ok cLTy =>
+        | ok cLTyF =>
           rw [hchkC] at hsup; simp only [Bool.and_eq_true] at hsup
-          rw [checkExpr_inSpec_true hchkC]; dsimp only
           rcases her with ⟨herC, herT, herE⟩
-          have hc := ihE hprog hsafeProg env pc w cond hprogDB henv hes.1.1 hns.1.1 hsup.1.1 herC
+          unfold checkExpr at hchk
+          split at hchk <;> try contradiction
+          simp only [bind, Except.bind] at hchk
+          cases hcChk : checkExpr prog (envToTyEnv env) [] pc inSpec cond <;> rw [hcChk] at hchk <;> try contradiction
+          rename_i cLTy; dsimp only at hchk
+          have hcEq : cLTyF = cLTy := by
+            have h1 := checkExpr_inSpec_true hchkC; rw [checkExpr_inSpec_true hcChk] at h1; exact (Except.ok.inj h1).symm
+          subst hcEq
+          split at hchk <;> try contradiction
+          cases htChk : checkExpr prog (envToTyEnv env) jenv (pc.union cLTyF.tags) inSpec tBr <;> rw [htChk] at hchk <;> try contradiction
+          rename_i tLTy; dsimp only at hchk
+          cases heChk : checkExpr prog (envToTyEnv env) jenv (pc.union cLTyF.tags) inSpec eBr <;> rw [heChk] at hchk <;> try contradiction
+          rename_i eLTy
+          rw [checkExpr_inSpec_true hcChk]; dsimp only
+          have hcWf := hsound.2.2.1 hprog env [] pc inSpec w cond cLTyF henvWf hwWf hcChk
+          have hc := ihE hprog hsafeProg env [] pc inSpec w cond cLTyF henvWf hwWf hcChk hprogDB henv hes.1.1 hns.1.1 hsup.1.1 herC
           cases houtC : eval fuel' prog env pc w cond with
           | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
             dsimp only; rw [houtC] at hc; exact hc
           | ok cv w1 =>
-            rw [houtC] at hc; rcases hc with ⟨_, hw1⟩
+            rw [houtC] at hc hcWf; rcases hc with ⟨_, hw1⟩
+            cases hcWf with | ok _ hw1Wf =>
             cases cv with
             | bool b =>
               cases b
               · exact outcomeDBAndClosureSafe_trans hw1
-                  (ihE hprog hsafeProg env _ w1 eBr (progRespectsDB_congr hw1 hprogDB) (envClosureSafe_congr hw1 henv) hes.2 hns.2 hsup.2 (exprRespectsDB_congr hw1 herE))
+                  (ihE hprog hsafeProg env jenv _ inSpec w1 eBr eLTy henvWf hw1Wf heChk
+                    (progRespectsDB_congr hw1 hprogDB) (envClosureSafe_congr hw1 henv) hes.2 hns.2 hsup.2 (exprRespectsDB_congr hw1 herE))
               · exact outcomeDBAndClosureSafe_trans hw1
-                  (ihE hprog hsafeProg env _ w1 tBr (progRespectsDB_congr hw1 hprogDB) (envClosureSafe_congr hw1 henv) hes.1.2 hns.1.2 hsup.1.2 (exprRespectsDB_congr hw1 herT))
+                  (ihE hprog hsafeProg env jenv _ inSpec w1 tBr tLTy henvWf hw1Wf htChk
+                    (progRespectsDB_congr hw1 hprogDB) (envClosureSafe_congr hw1 henv) hes.1.2 hns.1.2 hsup.1.2 (exprRespectsDB_congr hw1 herT))
             | _ => trivial
       | caseE scrut arms =>
         dsimp only
@@ -7943,19 +13782,37 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
         | error _ => rw [hchkS] at hsup; nomatch hsup
         | ok scrutLTy =>
           rw [hchkS] at hsup; dsimp only at hsup
-          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags with
+          cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags with
           | error _ => rw [hsp] at hsup; nomatch hsup
           | ok specs =>
             rw [hsp] at hsup; simp only [Bool.and_eq_true] at hsup
-            rw [checkExpr_inSpec_true hchkS]; dsimp only
             rcases her with ⟨herS, herA⟩
-            have hs := ihE hprog hsafeProg env pc w scrut hprogDB henv hes.1 hns.1 hsup.1 herS
+            unfold checkExpr at hchk
+            split at hchk <;> try contradiction
+            simp only [bind, Except.bind] at hchk
+            cases hscChk : checkExpr prog (envToTyEnv env) [] pc inSpec scrut <;> rw [hscChk] at hchk <;> try contradiction
+            rename_i scrutLTy2; dsimp only at hchk
+            have hscEq : scrutLTy = scrutLTy2 := by
+              have h1 := checkExpr_inSpec_true hchkS; rw [checkExpr_inSpec_true hscChk] at h1; exact (Except.ok.inj h1).symm
+            subst hscEq
+            cases hsp2 : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags <;> rw [hsp2] at hchk <;> try contradiction
+            rename_i specs2; dsimp only at hchk
+            have hspecsEq : specs = specs2 := by rw [hsp] at hsp2; exact Except.ok.inj hsp2
+            subst hspecsEq
+            split at hchk <;> try contradiction
+            cases haChk : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec specs arms <;>
+              rw [haChk] at hchk <;> try contradiction
+            rename_i armLTys
+            rw [checkExpr_inSpec_true hscChk]; dsimp only
+            have hsWf := hsound.2.2.1 hprog env [] pc inSpec w scrut scrutLTy henvWf hwWf hscChk
+            have hs := ihE hprog hsafeProg env [] pc inSpec w scrut scrutLTy henvWf hwWf hscChk hprogDB henv hes.1 hns.1 hsup.1 herS
             cases houtS : eval fuel' prog env pc w scrut with
             | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
               dsimp only; rw [houtS] at hs; exact hs
             | ok sVal w1 =>
-              dsimp only; rw [houtS] at hs; rcases hs with ⟨hsVal, hw1⟩
-              cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.effectiveTags) with
+              dsimp only; rw [houtS] at hs hsWf; rcases hs with ⟨hsVal, hw1⟩
+              cases hsWf with | ok hsValWf hw1Wf =>
+              cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.tags) with
               | none => trivial
               | some pair =>
                 rcases pair with ⟨cName, typedVals⟩; dsimp only
@@ -7971,34 +13828,60 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                       have hs := List.find?_some hfind; dsimp only at hs; exact (beq_iff_eq.mp hs).symm
                     subst hcEq
                     rcases matchCaseVal_fst_eq_expectedCaseSpecs hm hsp with ⟨fieldLTys, hspecFind, htvFst⟩
+                    rcases matchCaseVal_sound hsValWf hsp (armPc := pc.union scrutLTy.tags) with
+                      ⟨cName2, _, _, hm2, hspFind2, htvLTys, htvWf⟩
+                    rw [hm] at hm2; injection hm2 with hpEq; injection hpEq with hcnEq htvEq
+                    subst hcnEq; subst htvEq
+                    have hfindEq : (fun (p : Ident × List LTy) => match p with | (sn, _) => sn == cName) = (fun p => p.1 == cName) :=
+                      funext (fun ⟨_, _⟩ => rfl)
+                    have hspecFind' := hfindEq ▸ hspecFind
+                    rw [hspecFind'] at hspFind2; injection hspFind2 with hsEq2; injection hsEq2 with _ hfEq2; subst hfEq2
                     have hmem := List.mem_of_find?_eq_some hfind
                     have harmProps : exprSafeForNI L armBody = true ∧ exprNoSpecCalls prog armBody = true ∧
-                        exprSuppressSafe prog L (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags))))) (pc.union scrutLTy.effectiveTags) armBody = true ∧
-                        exprRespectsDB w armBody := by
-                      have haux : ∀ (as1 : List CaseArm), CaseArm.mk cName binders armBody ∈ as1 →
+                        exprSuppressSafe prog L (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags))))) (pc.union scrutLTy.tags) armBody = true ∧
+                        exprRespectsDB w armBody ∧
+                        ∃ armLTy, checkExpr prog (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags))))) jenv (pc.union scrutLTy.tags) inSpec armBody = .ok armLTy := by
+                      have haux : ∀ (as1 : List CaseArm) {als1 : List LTy}, CaseArm.mk cName binders armBody ∈ as1 →
                           caseArmsSafeForNI L as1 = true → caseArmsNoSpecCalls prog as1 = true →
-                          caseArmsSuppressSafe prog L (envToTyEnv env) (pc.union scrutLTy.effectiveTags) specs as1 = true →
+                          caseArmsSuppressSafe prog L (envToTyEnv env) (pc.union scrutLTy.tags) specs as1 = true →
                           armsRespectsDB w as1 →
+                          checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec specs as1 = .ok als1 →
                           exprSafeForNI L armBody = true ∧ exprNoSpecCalls prog armBody = true ∧
-                          exprSuppressSafe prog L (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags))))) (pc.union scrutLTy.effectiveTags) armBody = true ∧
-                          exprRespectsDB w armBody := by
-                        intro as1 hm0 hc0 hn0 hsu0 hr0
-                        induction as1 with
+                          exprSuppressSafe prog L (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags))))) (pc.union scrutLTy.tags) armBody = true ∧
+                          exprRespectsDB w armBody ∧
+                          ∃ armLTy, checkExpr prog (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags))))) jenv (pc.union scrutLTy.tags) inSpec armBody = .ok armLTy := by
+                        intro as1 als1 hm0 hc0 hn0 hsu0 hr0 hca0
+                        induction as1 generalizing als1 with
                         | nil => nomatch hm0
                         | cons hd tl iha =>
                           cases hd
                           simp only [caseArmsSafeForNI, Bool.and_eq_true] at hc0
                           simp only [caseArmsNoSpecCalls, Bool.and_eq_true] at hn0
-                          unfold caseArmsSuppressSafe at hsu0
-                          split at hsu0 <;> try contradiction
-                          simp only [Bool.and_eq_true] at hsu0
                           rcases List.mem_cons.mp hm0 with heq | htl
                           · injection heq with ec eb1 eb2; subst ec; subst eb1; subst eb2
-                            rename_i hsp'
-                            rw [hspecFind] at hsp'; injection hsp' with hp'; injection hp' with _ hf'; subst hf'
-                            exact ⟨hc0.1, hn0.1, hsu0.1, hr0.1⟩
-                          · exact iha htl hc0.2 hn0.2 hsu0.2 hr0.2
-                      exact haux arms hmem hes.2 hns.2 hsup.2 herA
+                            unfold caseArmsSuppressSafe at hsu0
+                            rw [hspecFind] at hsu0; dsimp only at hsu0
+                            simp only [Bool.and_eq_true] at hsu0
+                            unfold checkCaseArms at hca0
+                            rw [hspecFind] at hca0; dsimp only at hca0
+                            split at hca0 <;> try contradiction
+                            simp only [bind, Except.bind] at hca0
+                            cases hbdChk : checkExpr prog
+                                (extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))))
+                                jenv (pc.union scrutLTy.tags) inSpec armBody <;>
+                              rw [hbdChk] at hca0 <;> try contradiction
+                            exact ⟨hc0.1, hn0.1, hsu0.1, hr0.1, _, rfl⟩
+                          · unfold caseArmsSuppressSafe at hsu0
+                            split at hsu0 <;> try contradiction
+                            simp only [Bool.and_eq_true] at hsu0
+                            unfold checkCaseArms at hca0
+                            split at hca0 <;> try contradiction
+                            split at hca0 <;> try contradiction
+                            simp only [bind, Except.bind] at hca0
+                            split at hca0 <;> try contradiction
+                            cases htlChk : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec specs tl <;> rw [htlChk] at hca0 <;> try contradiction
+                            exact iha htl hc0.2 hn0.2 hsu0.2 hr0.2 htlChk
+                      exact haux arms hmem hes.2 hns.2 hsup.2 herA haChk
                     have htvSafe := matchCaseVal_closureSafe (valClosureSafe_congr hw1 hsVal) hm
                     have harmEnv : envClosureSafe prog L w1
                         ((List.zip binders typedVals).map (fun (bName, (bLTy, bVal)) => { name := bName, lty := bLTy, val := bVal }) ++ env) := by
@@ -8013,26 +13896,21 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                           | nil => trivial
                           | cons tv tvsTl => exact ⟨hp tv (.head _), ihb tvsTl (fun q hq => hp q (.tail _ hq))⟩
                       exact envClosureSafe_append (hzip binders typedVals htvSafe) (envClosureSafe_congr hw1 henv)
+                    have hbindLen : binders.length = fieldLTys.length := by
+                      have h := congrArg List.length htvFst
+                      simp only [List.length_map] at h
+                      exact hlenOk.trans h
+                    rcases envWf_armEntries binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))
+                      (typedVals.map Prod.snd) typedVals env (by simp [hbindLen]) htvLTys rfl htvWf henvWf with
+                      ⟨harmEnvWf, harmTyEq2⟩
                     have harmTyEq : envToTyEnv ((List.zip binders typedVals).map (fun (bName, (bLTy, bVal)) => { name := bName, lty := bLTy, val := bVal }) ++ env) =
-                        extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags)))) := by
-                      rw [envToTyEnv_append, extendTyEnv]; congr 1
-                      rw [← htvFst]
-                      have hzipMap : ∀ (bs : List Ident) (tvs : List (LTy × Val)),
-                          envToTyEnv ((List.zip bs tvs).map (fun (bName, (bLTy, bVal)) => { name := bName, lty := bLTy, val := bVal })) =
-                          List.zip bs (tvs.map Prod.fst) := by
-                        intro bs; induction bs with
-                        | nil => intro _; rfl
-                        | cons b bs ih =>
-                          intro tvs; cases tvs with
-                          | nil => rfl
-                          | cons tv tvs =>
-                            rcases tv with ⟨tl, tv'⟩
-                            simp only [List.map_cons, List.zip_cons_cons, envToTyEnv]
-                            exact congrArg _ (ih tvs)
-                      exact hzipMap binders typedVals
+                        extendTyEnv (envToTyEnv env) (List.zip binders (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))) := by
+                      rw [extendTyEnv, harmTyEq2]
+                    rcases harmProps.2.2.2.2 with ⟨armLTy, harmBodyChk⟩
                     exact outcomeDBAndClosureSafe_trans hw1
-                      (ihE hprog hsafeProg _ _ w1 armBody (progRespectsDB_congr hw1 hprogDB) harmEnv
-                        harmProps.1 harmProps.2.1 (harmTyEq ▸ harmProps.2.2.1) (exprRespectsDB_congr hw1 harmProps.2.2.2))
+                      (ihE hprog hsafeProg _ jenv _ inSpec w1 armBody armLTy harmEnvWf hw1Wf (harmTyEq ▸ harmBodyChk)
+                        (progRespectsDB_congr hw1 hprogDB) harmEnv
+                        harmProps.1 harmProps.2.1 (harmTyEq ▸ harmProps.2.2.1) (exprRespectsDB_congr hw1 harmProps.2.2.2.1))
       | lam _ _ _ body =>
         simp only [exprSafeForNI, Bool.and_eq_true] at hes
         exact ⟨⟨hes.2, hns, hsup, her, henv⟩, WorldDBSame.refl w⟩
@@ -8042,29 +13920,51 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
         simp only [exprNoSpecCalls, Bool.and_eq_true] at hns
         simp only [exprSuppressSafe, Bool.and_eq_true] at hsup
         rcases her with ⟨herF, herA⟩
-        have hf := ihE hprog hsafeProg env pc w fnExpr hprogDB henv hes.1 hns.1 hsup.1 herF
-        cases houtF : eval fuel' prog env pc w fnExpr with
-        | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
-          dsimp only; rw [houtF] at hf; exact hf
-        | ok fv w1 =>
-          rw [houtF] at hf; rcases hf with ⟨hfVal, hw1⟩
-          cases fv <;> try trivial
-          case closure params fnPc _ body capEnv =>
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases hfChk : checkExpr prog (envToTyEnv env) [] pc inSpec fnExpr <;> rw [hfChk] at hchk <;> try contradiction
+        rename_i fnLTy; dsimp only at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        rename_i argLTys; dsimp only at hchk
+        cases hfty : fnLTy.ty <;> simp only [hfty] at hchk <;> try contradiction
+        case fn paramLTys fnPc retLTy =>
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          rename_i hzipSub
+          simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true, ltySubtype, Bool.and_eq_true, decide_eq_true_eq] at hzipSub
+          have hfWf := hsound.2.2.1 hprog env [] pc inSpec w fnExpr fnLTy henvWf hwWf hfChk
+          rw [hfty] at hfWf
+          have hf := ihE hprog hsafeProg env [] pc inSpec w fnExpr fnLTy henvWf hwWf hfChk hprogDB henv hes.1 hns.1 hsup.1 herF
+          cases houtF : eval fuel' prog env pc w fnExpr with
+          | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+            dsimp only; rw [houtF] at hf; exact hf
+          | ok fv w1 =>
+            rw [houtF] at hf hfWf; rcases hf with ⟨hfVal, hw1⟩
+            cases hfWf with | ok hfvWf hw1Wf =>
+            cases hfvWf with | @closure params _ _ bodyLTy body capEnv hcapWf hbChk _ =>
             dsimp only
             rcases valClosureSafe_congr hw1 hfVal with ⟨hbodySafe, hbodyNs, hbodySup, hbodyDB, hcapEnv⟩
-            have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hw1 hes.2 hns.2 hsup.2 (listRespectsDB_congr hw1 herA)
+            have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound hw1 hw1Wf haChk hes.2 hns.2 hsup.2 (listRespectsDB_congr hw1 herA)
+            have haWf := evalSeq_sound (eval fuel' prog env pc) hstepSound hw1Wf haChk
             cases hseqOut : evalSeq (eval fuel' prog env pc) w1 args with
             | aborted out =>
               rw [hseqOut] at hseq; dsimp only
               exact outcomeDBAndClosureSafe_trans hw1 hseq
             | ok argVals w2 =>
-              rw [hseqOut] at hseq; dsimp only
+              rw [hseqOut] at hseq haWf; dsimp only
               rcases hseq with ⟨hargsSafe, hw12⟩
+              cases haWf with | intro haValWf hw2Wf =>
               split
               · trivial
               · rename_i hlenOk
                 simp only [Bool.not_eq_true, bne_eq_false_iff_eq] at hlenOk
                 have hw02 := hw1.trans hw12
+                have hvsParamsWf := valListWf_of_zip_tyEq (bs1 := params.map Prod.snd) haValWf
+                  (by rw [← haValWf.length_eq, hlenOk, List.length_map])
+                  (fun p hp => (hzipSub p hp).1)
+                have hcallEnvWf := extendEnv_wf hvsParamsWf hcapWf
                 have hcallEnv : envClosureSafe prog L w2
                     ((List.zip params argVals).map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal }) ++ capEnv) :=
                   envClosureSafe_append
@@ -8073,29 +13973,39 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                 have hcallTy : envToTyEnv ((List.zip params argVals).map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal }) ++ capEnv) =
                     extendTyEnv (envToTyEnv capEnv) params := by
                   rw [envToTyEnv_append, envToTyEnv_zip_params params argVals hlenOk, extendTyEnv]
-                have hb := ihE hprog hsafeProg _ fnPc w2 body (progRespectsDB_congr hw02 hprogDB) hcallEnv
+                have hb := ihE hprog hsafeProg _ [] fnPc true w2 body bodyLTy hcallEnvWf hw2Wf (hcallTy ▸ hbChk)
+                  (progRespectsDB_congr hw02 hprogDB) hcallEnv
                   hbodySafe hbodyNs (hcallTy ▸ hbodySup) (exprRespectsDB_congr hw12 hbodyDB)
                 cases houtB : eval fuel' prog _ fnPc w2 body with
-                | jumped _ _ _ => dsimp only; trivial
+                | jumped _ _ _ => trivial
                 | ok _ _ | stopped _ _ | failed _ _ | wrong | outOfFuel =>
-                  dsimp only; rw [houtB] at hb; exact outcomeDBAndClosureSafe_trans hw02 hb
+                  rw [houtB] at hb; exact outcomeDBAndClosureSafe_trans hw02 hb
       | call fnName args =>
         dsimp only
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        rename_i argLTys; dsimp only at hchk
         cases hf : prog.findFun? fnName with
-        | none =>
-          simp only [exprNoSpecCalls, hf, Bool.true_and] at hns
-          have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes hns hsup her
-          cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
-          | aborted out => rw [hseqOut] at hseq; exact hseq
-          | ok argVals w1 => dsimp only; trivial
+        | none => simp [hf] at hchk
         | some fDecl =>
+          rw [hf] at hchk; dsimp only at hchk
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          rename_i hzipSub
+          simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true, ltySubtype, Bool.and_eq_true, decide_eq_true_eq] at hzipSub
           simp only [exprNoSpecCalls, hf, Bool.and_eq_true, Bool.not_eq_true'] at hns
-          have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes hns.2 hsup her
+          have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes hns.2 hsup her
+          have haWf := evalSeq_sound (eval fuel' prog env pc) hstepSound hwWf haChk
           cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
           | aborted out => rw [hseqOut] at hseq; exact hseq
           | ok argVals w1 =>
-            rw [hseqOut] at hseq; dsimp only
+            rw [hseqOut] at hseq haWf; dsimp only
             rcases hseq with ⟨hargsSafe, hw1⟩
+            cases haWf with | intro haValWf hw1Wf =>
             split
             · trivial
             · rename_i hlenOk
@@ -8104,11 +14014,17 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
               simp only [progSafeForNI, Bool.and_eq_true, List.all_eq_true] at hsp
               have hfd := hsp.2 fDecl (List.mem_of_find?_eq_some hf)
               simp only [hns.1, Bool.false_or, Bool.and_eq_true] at hfd
-              rcases checkFunDecl_valid hprog hf with ⟨_, hbodyChk, _⟩
+              rcases checkFunDecl_valid hprog hf with ⟨bodyLTy, hbodyChk, _⟩
               rw [hns.1] at hbodyChk
               have hfNs := checkExpr_noSpecCalls hbodyChk
               have hfDB : exprRespectsDB w1 fDecl.body :=
                 exprRespectsDB_congr hw1 (hprogDB fDecl (List.mem_of_find?_eq_some hf) hns.1)
+              have hvsParamsWf := valListWf_of_zip_tyEq (bs1 := fDecl.params.map Prod.snd) haValWf
+                (by rw [← haValWf.length_eq, hlenOk, List.length_map])
+                (fun p hp => (hzipSub p hp).1)
+              have hcallEnvWf : EnvWf prog
+                  ((List.zip fDecl.params argVals).reverse.map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal })) := by
+                rw [List.map_reverse]; simpa [List.append_nil] using (extendEnv_wf hvsParamsWf .nil).reverse
               have hcallEnv : envClosureSafe prog L w1
                   ((List.zip fDecl.params argVals).reverse.map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal })) := by
                 rw [List.map_reverse]
@@ -8116,52 +14032,114 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
               have hcallTy : envToTyEnv ((List.zip fDecl.params argVals).reverse.map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal })) =
                   fDecl.params.reverse := by
                 rw [List.map_reverse, envToTyEnv_reverse, envToTyEnv_zip_params fDecl.params argVals hlenOk]
-              have hb := ihE hprog hsafeProg _ fDecl.pc w1 fDecl.body (progRespectsDB_congr hw1 hprogDB) hcallEnv
-                hfd.1.2 hfNs (hcallTy ▸ hfd.2) hfDB
+              have hb := ihE hprog hsafeProg _ [] fDecl.pc false w1 fDecl.body bodyLTy hcallEnvWf hw1Wf (hcallTy ▸ hbodyChk)
+                (progRespectsDB_congr hw1 hprogDB) hcallEnv hfd.1.2 hfNs (hcallTy ▸ hfd.2) hfDB
               cases houtB : eval fuel' prog _ fDecl.pc w1 fDecl.body with
-              | jumped _ _ _ => dsimp only; trivial
+              | jumped _ _ _ => trivial
               | ok _ _ | stopped _ _ | failed _ _ | wrong | outOfFuel =>
-                dsimp only; rw [houtB] at hb; exact outcomeDBAndClosureSafe_trans hw1 hb
+                rw [houtB] at hb; exact outcomeDBAndClosureSafe_trans hw1 hb
       | join label params rhs body =>
         dsimp only
         simp only [exprSafeForNI, Bool.and_eq_true] at hes
         simp only [exprNoSpecCalls, Bool.and_eq_true] at hns
         simp only [exprSuppressSafe, Bool.and_eq_true] at hsup
         rcases her with ⟨herR, herB⟩
-        have hb := ihE hprog hsafeProg env pc w body hprogDB henv hes.2 hns.2 hsup.2 herB
-        cases houtB : eval fuel' prog env pc w body with
-        | ok _ _ | stopped _ _ | failed _ _ | wrong | outOfFuel =>
-          dsimp only; rw [houtB] at hb; exact hb
-        | jumped lbl jVals w1 =>
-          dsimp only; rw [houtB] at hb; rcases hb with ⟨hjSafe, hw1⟩
-          cases (lbl == label)
-          · simp only [Bool.false_eq_true, ↓reduceIte]; exact ⟨hjSafe, hw1⟩
-          · simp only [↓reduceIte]; split
-            · trivial
-            · rename_i hlenOk
-              simp only [Bool.not_eq_true, bne_eq_false_iff_eq] at hlenOk
-              have hcurEnv : envClosureSafe prog L w1
-                  ((List.zip params jVals).map (fun ((pName, pLTy), jVal) => { name := pName, lty := pLTy, val := jVal }) ++ env) :=
-                envClosureSafe_append
-                  (envClosureSafe_zip_params (valListClosureSafe_congr hw1 hjSafe))
-                  (envClosureSafe_congr hw1 henv)
-              have hcurTy : envToTyEnv ((List.zip params jVals).map (fun ((pName, pLTy), jVal) => { name := pName, lty := pLTy, val := jVal }) ++ env) =
-                  extendTyEnv (envToTyEnv env) params := by
-                rw [envToTyEnv_append, envToTyEnv_zip_params params jVals hlenOk, extendTyEnv]
-              exact outcomeDBAndClosureSafe_trans hw1
-                (ihJL hprog hsafeProg env _ label params _ rhs w1 (progRespectsDB_congr hw1 hprogDB)
-                  (envClosureSafe_congr hw1 henv) hcurEnv hcurTy hes.1.2 hns.1 hsup.1 (exprRespectsDB_congr hw1 herR))
+        unfold checkExpr at hchk; split at hchk <;> try contradiction
+        dsimp only at hchk
+        let tEnv := envToTyEnv env
+        let guess1 := pc.union (inferJumpPc prog label tEnv pc body)
+        let rhsTEnv := extendTyEnv tEnv params
+        let joinPc := guess1.union (inferJumpPc prog label rhsTEnv guess1 rhs)
+        cases hinf : inferJoinRetLTy prog rhsTEnv jenv joinPc label rhs body with
+        | none => rw [hinf] at hchk; contradiction
+        | some candRetLTy =>
+          rw [hinf] at hchk; dsimp only [bind, Except.bind] at hchk
+          split at hchk <;> try contradiction
+          have hjoinCheck : ∃ effRet rLTy bLTy,
+              checkExpr prog rhsTEnv ((label, { params := params, joinPc := joinPc, retLTy := effRet }) :: jenv) joinPc inSpec rhs = .ok rLTy ∧
+              checkExpr prog tEnv ((label, { params := params, joinPc := joinPc, retLTy := effRet }) :: jenv) pc inSpec body = .ok bLTy ∧
+              rLTy.ty = effRet.ty := by
+            cases hr1 : checkExpr prog rhsTEnv _ joinPc inSpec rhs with
+            | error _ => rw [hr1] at hchk; contradiction
+            | ok r1 =>
+              rw [hr1] at hchk; dsimp only at hchk
+              cases hb1 : checkExpr prog tEnv _ pc inSpec body with
+              | error _ => rw [hb1] at hchk; contradiction
+              | ok b1 =>
+                rw [hb1] at hchk; dsimp only at hchk
+                split at hchk <;> try contradiction
+                rename_i htyEq
+                simp only [Bool.and_eq_true, decide_eq_true_eq] at htyEq
+                split at hchk
+                · exact ⟨candRetLTy.addTags joinPc, r1, b1, hr1, hb1, htyEq.1⟩
+                · cases hr2 : checkExpr prog rhsTEnv _ joinPc inSpec rhs with
+                  | error _ => rw [hr2] at hchk; contradiction
+                  | ok r2 =>
+                    rw [hr2] at hchk; dsimp only at hchk
+                    cases hb2 : checkExpr prog tEnv _ pc inSpec body with
+                    | error _ => rw [hb2] at hchk; contradiction
+                    | ok b2 =>
+                      rw [hb2] at hchk; dsimp only at hchk
+                      split at hchk <;> try contradiction
+                      rename_i hsub2
+                      simp only [Bool.and_eq_true, ltySubtype, decide_eq_true_eq] at hsub2
+                      exact ⟨_, r2, b2, hr2, hb2, hsub2.1.1⟩
+          rcases hjoinCheck with ⟨effRet, rLTy, bLTy, hrChk, hbChk, hrTyEq⟩
+          have hbWf := hsound.2.2.1 hprog env _ pc inSpec w body bLTy henvWf hwWf hbChk
+          have hb := ihE hprog hsafeProg env _ pc inSpec w body bLTy henvWf hwWf hbChk hprogDB henv hes.2 hns.2 hsup.2 herB
+          cases houtB : eval fuel' prog env pc w body with
+          | ok _ _ | stopped _ _ | failed _ _ | wrong | outOfFuel =>
+            dsimp only; rw [houtB] at hb; exact hb
+          | jumped lbl jVals w1 =>
+            dsimp only; rw [houtB] at hb hbWf; rcases hb with ⟨hjSafe, hw1⟩
+            cases hbWf with | @jumped _ _ _ otherSig hlookJ hjValsWf hw1Wf =>
+            cases hlbl : (lbl == label)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact ⟨hjSafe, hw1⟩
+            · simp only [↓reduceIte]
+              have heq : label = lbl := (beq_iff_eq.mp hlbl).symm
+              simp only [lookupJoinEnv, heq, ↓reduceIte, Option.some.injEq] at hlookJ
+              subst hlookJ
+              split
+              · trivial
+              · rename_i hlenOk
+                simp only [Bool.not_eq_true, bne_eq_false_iff_eq] at hlenOk
+                have hcurEnvWf := extendEnv_wf hjValsWf henvWf
+                have hcurEnv : envClosureSafe prog L w1
+                    ((List.zip params jVals).map (fun ((pName, pLTy), jVal) => { name := pName, lty := pLTy, val := jVal }) ++ env) :=
+                  envClosureSafe_append
+                    (envClosureSafe_zip_params (valListClosureSafe_congr hw1 hjSafe))
+                    (envClosureSafe_congr hw1 henv)
+                have hcurTy : envToTyEnv ((List.zip params jVals).map (fun ((pName, pLTy), jVal) => { name := pName, lty := pLTy, val := jVal }) ++ env) =
+                    extendTyEnv (envToTyEnv env) params := by
+                  rw [envToTyEnv_append, envToTyEnv_zip_params params jVals hlenOk, extendTyEnv]
+                exact outcomeDBAndClosureSafe_trans hw1
+                  (ihJL hprog hsafeProg env _ jenv label params joinPc effRet rLTy inSpec rhs w1
+                    henvWf hcurEnvWf hcurTy hw1Wf hrChk hrTyEq (progRespectsDB_congr hw1 hprogDB)
+                    (envClosureSafe_congr hw1 henv) hcurEnv hes.1.2 hns.1 hsup.1 (exprRespectsDB_congr hw1 herR))
       | jump _ args =>
         dsimp only
-        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes hns hsup her
         cases hseqOut : evalSeq (eval fuel' prog env pc) w args <;> (rw [hseqOut] at hseq; exact hseq)
       | tuple elems =>
         dsimp only
-        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec elems <;> rw [haChk] at hchk <;> try contradiction
+        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes hns hsup her
         cases hseqOut : evalSeq (eval fuel' prog env pc) w elems <;> (rw [hseqOut] at hseq; exact hseq)
       | proj tup idx =>
         dsimp only
-        have ht := ihE hprog hsafeProg env pc w tup hprogDB henv hes hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases htChk : checkExpr prog (envToTyEnv env) [] pc inSpec tup <;> rw [htChk] at hchk <;> try contradiction
+        rename_i tupLTy
+        have ht := ihE hprog hsafeProg env [] pc inSpec w tup tupLTy henvWf hwWf htChk hprogDB henv hes hns hsup her
         cases houtT : eval fuel' prog env pc w tup with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtT] at ht; exact ht
@@ -8175,27 +14153,46 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
             | some v => exact ⟨valListClosureSafe_getElem? htVal hget, hw1⟩
       | ctor _ _ args =>
         dsimp only
-        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes hns hsup her
         cases hseqOut : evalSeq (eval fuel' prog env pc) w args <;> (rw [hseqOut] at hseq; exact hseq)
       | tableLit _ _ => exact ⟨trivial, WorldDBSame.refl w⟩
       | prim op args =>
         dsimp only
         simp only [exprSafeForNI, Bool.and_eq_true] at hes
-        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes.2 hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes.2 hns hsup her
+        have haWf := evalSeq_sound (eval fuel' prog env pc) hstepSound hwWf haChk
         cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
         | aborted out => rw [hseqOut] at hseq; exact hseq
         | ok vs w1 =>
-          rw [hseqOut] at hseq; dsimp only
+          rw [hseqOut] at hseq haWf; dsimp only
           rcases hseq with ⟨hvs, hw1⟩
           cases hp : evalPrimOp op vs with
-          | ok v => exact ⟨evalPrimOp_closureSafe hvs hp, hw1⟩
+          | ok v => exact ⟨evalPrimOp_closureSafe (hdSortable hsafeProg) hvs haWf.1 hp, hw1⟩
           | stopped _ => exact hw1
           | outOfFuel | wrong => trivial
-      | rel plan => exact ihP hprog hsafeProg env pc w plan hprogDB henv hes hns hsup her
+      | rel plan =>
+        dsimp only
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases hpChk : checkPlan prog (envToTyEnv env) pc inSpec plan <;> rw [hpChk] at hchk <;> try contradiction
+        exact ihP hprog hsafeProg env pc inSpec w plan _ henvWf hwWf hpChk hprogDB henv hes hns hsup her
       | host op args =>
         dsimp only
         simp only [exprSafeForNI, Bool.and_eq_true] at hes
-        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep (WorldDBSame.refl w) hes.2 hns hsup her
+        unfold checkExpr at hchk
+        split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases haChk : checkExprList prog (envToTyEnv env) pc inSpec args <;> rw [haChk] at hchk <;> try contradiction
+        have hseq := evalSeq_db_and_closureSafe (eval fuel' prog env pc) hstep hstepSound (WorldDBSame.refl w) hwWf haChk hes.2 hns hsup her
         cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
         | aborted out => rw [hseqOut] at hseq; exact hseq
         | ok vs w1 =>
@@ -8205,42 +14202,55 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
             (evalHostOp_db_and_closureSafe hes.1 (valListClosureSafe_congr hw1 hvs))
       | stop _ detail =>
         dsimp only
+        unfold checkExpr at hchk
         cases detail with
         | none => exact WorldDBSame.refl w
         | some dExpr =>
-          dsimp only
-          cases checkExpr prog (envToTyEnv env) [] pc true dExpr with
-          | error _ => trivial
-          | ok _ =>
-            dsimp only
-            have hd := ihE hprog hsafeProg env pc w dExpr hprogDB henv hes hns hsup her
-            cases houtD : eval fuel' prog env pc w dExpr with
-            | ok _ w1 => rw [houtD] at hd; exact hd.2
-            | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
-              dsimp only; rw [houtD] at hd; exact hd
+          dsimp only at hchk ⊢
+          split at hchk <;> try contradiction
+          simp only [bind, Except.bind] at hchk
+          cases hdChk : checkExpr prog (envToTyEnv env) [] pc inSpec dExpr <;> rw [hdChk] at hchk <;> try contradiction
+          rw [checkExpr_inSpec_true hdChk]; dsimp only
+          have hd := ihE hprog hsafeProg env [] pc inSpec w dExpr _ henvWf hwWf hdChk hprogDB henv hes hns hsup her
+          cases houtD : eval fuel' prog env pc w dExpr with
+          | ok _ w1 => rw [houtD] at hd; exact hd.2
+          | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+            dsimp only; rw [houtD] at hd; exact hd
       | fail msgExpr =>
         dsimp only
-        have hm := ihE hprog hsafeProg env pc w msgExpr hprogDB henv hes hns hsup her
+        unfold checkExpr at hchk; split at hchk <;> try contradiction
+        simp only [bind, Except.bind] at hchk
+        cases hmChk : checkExpr prog (envToTyEnv env) [] pc inSpec msgExpr <;> rw [hmChk] at hchk <;> try contradiction
+        have hm := ihE hprog hsafeProg env [] pc inSpec w msgExpr _ henvWf hwWf hmChk hprogDB henv hes hns hsup her
         cases houtM : eval fuel' prog env pc w msgExpr with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtM] at hm; exact hm
         | ok mv w1 =>
           rw [houtM] at hm; cases mv <;> first | trivial | exact hm.2
     -- 2. JoinLoop
-    · intro hprog hsafeProg baseEnv curEnv label params joinPc rhs w hprogDB hbase hcur hcurTy hes hns hsup her
+    · intro hprog hsafeProg baseEnv curEnv jenv label params joinPc retLTy rLTy inSpec rhs w
+        hbaseWf hcurWf hcurTy hwWf hrChk hrTyEq hprogDB hbase hcur hes hns hsup her
       unfold evalJoinLoop
-      have hr := ihE hprog hsafeProg curEnv joinPc w rhs hprogDB hcur hes hns (hcurTy ▸ hsup) her
+      have hrChk' := hrChk; rw [← hcurTy] at hrChk'
+      have hrWf := hsound.2.2.1 hprog curEnv _ joinPc inSpec w rhs rLTy hcurWf hwWf hrChk'
+      have hr := ihE hprog hsafeProg curEnv _ joinPc inSpec w rhs rLTy hcurWf hwWf hrChk' hprogDB hcur hes hns (hcurTy ▸ hsup) her
       cases houtR : eval fuel' prog curEnv joinPc w rhs with
       | ok _ _ | stopped _ _ | failed _ _ | wrong | outOfFuel =>
         dsimp only; rw [houtR] at hr; exact hr
       | jumped lbl jVals w1 =>
-        dsimp only; rw [houtR] at hr; rcases hr with ⟨hjSafe, hw1⟩
-        cases (lbl == label)
+        dsimp only; rw [houtR] at hr hrWf; rcases hr with ⟨hjSafe, hw1⟩
+        cases hrWf with | @jumped _ _ _ otherSig hlookJ hjValsWf hw1Wf =>
+        cases hlbl : (lbl == label)
         · simp only [Bool.false_eq_true, ↓reduceIte]; exact ⟨hjSafe, hw1⟩
-        · simp only [↓reduceIte]; split
+        · simp only [↓reduceIte]
+          have heq : label = lbl := (beq_iff_eq.mp hlbl).symm
+          simp only [lookupJoinEnv, heq, ↓reduceIte, Option.some.injEq] at hlookJ
+          subst hlookJ
+          split
           · trivial
           · rename_i hlenOk
             simp only [Bool.not_eq_true, bne_eq_false_iff_eq] at hlenOk
+            have hnextEnvWf := extendEnv_wf hjValsWf hbaseWf
             have hnextEnv : envClosureSafe prog L w1
                 ((List.zip params jVals).map (fun ((pName, pLTy), jVal) => { name := pName, lty := pLTy, val := jVal }) ++ baseEnv) :=
               envClosureSafe_append
@@ -8250,15 +14260,18 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                 extendTyEnv (envToTyEnv baseEnv) params := by
               rw [envToTyEnv_append, envToTyEnv_zip_params params jVals hlenOk, extendTyEnv]
             exact outcomeDBAndClosureSafe_trans hw1
-              (ihJL hprog hsafeProg baseEnv _ label params joinPc rhs w1 (progRespectsDB_congr hw1 hprogDB)
-                (envClosureSafe_congr hw1 hbase) hnextEnv hnextTy hes hns hsup (exprRespectsDB_congr hw1 her))
+              (ihJL hprog hsafeProg baseEnv _ jenv label params joinPc retLTy rLTy inSpec rhs w1
+                hbaseWf hnextEnvWf hnextTy hw1Wf hrChk hrTyEq (progRespectsDB_congr hw1 hprogDB)
+                (envClosureSafe_congr hw1 hbase) hnextEnv hes hns hsup (exprRespectsDB_congr hw1 her))
     -- 3. Plan
-    · intro hprog hsafeProg env pc w plan hprogDB henv hps hpns hpsup hpr
+    · intro hprog hsafeProg env pc inSpec w plan pTy henvWf hwWf hchk hprogDB henv hps hpns hpsup hpr
       unfold evalPlan
       cases plan with
       | sourceExpr e =>
         dsimp only
-        have he := ihE hprog hsafeProg env pc w e hprogDB henv hps hpns hpsup hpr
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases heChk : checkExpr prog (envToTyEnv env) [] pc inSpec e <;> rw [heChk] at hchk <;> try contradiction
+        have he := ihE hprog hsafeProg env [] pc inSpec w e _ henvWf hwWf heChk hprogDB henv hps hpns hpsup hpr
         cases houtE : eval fuel' prog env pc w e with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtE] at he; exact he
@@ -8266,7 +14279,9 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
           rw [houtE] at he; cases ev <;> first | trivial | exact ⟨trivial, he.2⟩
       | sourceDB cap tableName schema =>
         dsimp only
-        have hc := ihE hprog hsafeProg env pc w cap hprogDB henv hps hpns hpsup hpr.1
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hcChk : checkExpr prog (envToTyEnv env) [] pc inSpec cap <;> rw [hcChk] at hchk <;> try contradiction
+        have hc := ihE hprog hsafeProg env [] pc inSpec w cap _ henvWf hwWf hcChk hprogDB henv hps hpns hpsup hpr.1
         cases houtC : eval fuel' prog env pc w cap with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtC] at hc; exact hc
@@ -8291,12 +14306,55 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
                 | none => exact ⟨trivial, hw1⟩
                 | some st => simp only []; split <;> first | exact ⟨trivial, hw1⟩ | exact hw1
           | _ => trivial
-      | suppressSmallCells _ _ _ _ =>
-        simp [planSuppressSafe] at hpsup
-      | select inp _ | drop inp _ | rename inp _ | distinct inp _ | sort inp _
-      | limit inp _ | groupBy inp _ | crosstab inp _ _ _ _ | redact inp _ _ =>
+      | suppressSmallCells inp _ _ _ =>
         dsimp only
-        have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps hpns hpsup hpr
+        simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps hpns hpsup.1 hpr
+        cases houtI : evalPlan fuel' prog env pc w inp with
+        | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+          dsimp only; rw [houtI] at hi; exact hi
+        | ok iv w1 =>
+          rw [houtI] at hi; rcases hi with ⟨_, hw1⟩
+          cases iv <;> try trivial
+          repeat ((try simp only []); first | exact ⟨trivial, hw1⟩ | exact hw1 | trivial | split)
+      | shuffle inp seed =>
+        dsimp only
+        simp only [planSafeForNI, Bool.and_eq_true] at hps
+        simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
+        simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
+        rcases hpr with ⟨hprI, hprS⟩
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        dsimp only at hchk
+        cases hsChk : checkExpr prog (envToTyEnv env) [] pc inSpec seed <;> rw [hsChk] at hchk <;> try contradiction
+        have hiWf := hsound.2.2.2.2 hprog env pc inSpec w inp _ henvWf hwWf hiChk
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1 hpns.1 hpsup.1.1 hprI
+        cases houtI : evalPlan fuel' prog env pc w inp with
+        | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+          dsimp only; rw [houtI] at hi; exact hi
+        | ok iv w1 =>
+          rw [houtI] at hi hiWf; rcases hi with ⟨_, hw1⟩
+          cases hiWf with | ok _ hw1Wf =>
+          cases iv <;> try trivial
+          dsimp only
+          have hs := ihE hprog hsafeProg env [] pc inSpec w1 seed _ henvWf hw1Wf hsChk
+            (progRespectsDB_congr hw1 hprogDB) (envClosureSafe_congr hw1 henv) hps.2 hpns.2 hpsup.1.2 (exprRespectsDB_congr hw1 hprS)
+          cases houtS : eval fuel' prog env pc w1 seed with
+          | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+            dsimp only; rw [houtS] at hs; exact outcomeDBAndClosureSafe_trans hw1 hs
+          | ok sv w2 =>
+            rw [houtS] at hs; rcases hs with ⟨_, hw12⟩
+            have hw02 := hw1.trans hw12
+            cases sv <;> first | trivial | exact ⟨trivial, hw02⟩
+      | select inp _ | drop inp _ | rename inp _ | distinct inp _ | dedupeBy inp _ _ _
+      | sort inp _ | limit inp _ | groupBy inp _ | pivotLonger inp _ _ _ _ _
+      | crosstab inp _ _ _ _ | redact inp _ _ =>
+        dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps hpns hpsup hpr
         cases houtI : evalPlan fuel' prog env pc w inp with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtI] at hi; exact hi
@@ -8307,7 +14365,9 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
       | suppressSmallGroups inp _ _ _ =>
         dsimp only
         simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
-        have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps hpns hpsup.1 hpr
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps hpns hpsup.1 hpr
         cases houtI : evalPlan fuel' prog env pc w inp with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtI] at hi; exact hi
@@ -8315,14 +14375,45 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
           rw [houtI] at hi; rcases hi with ⟨_, hw1⟩
           cases iv <;> try trivial
           repeat ((try simp only []); first | exact ⟨trivial, hw1⟩ | exact hw1 | trivial | split)
+      | summaryPost inp derives drops =>
+        dsimp only
+        simp only [planSafeForNI, Bool.and_eq_true] at hps
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        cases checkPlan prog (envToTyEnv env) pc true (.summaryPost inp derives drops) with
+        | error _ => trivial
+        | ok pTy2 =>
+          cases pTy2 <;> try trivial
+          dsimp only
+          have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1 hpns hpsup hpr
+          cases houtI : evalPlan fuel' prog env pc w inp with
+          | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
+            dsimp only; rw [houtI] at hi; exact hi
+          | ok iv w1 =>
+            rw [houtI] at hi; rcases hi with ⟨_, hw1⟩
+            cases iv with
+            | table tv =>
+              dsimp only
+              have hspOut := evalSummaryPost_safe_outcome (prog := prog) (env := envToTyEnv env)
+                (evalRE := evalRowExpr fuel' prog env) derives tv.cols tv.rows drops
+              cases hesp : evalSummaryPost prog (envToTyEnv env) (evalRowExpr fuel' prog env) tv.cols tv.rows derives drops with
+              | ok rv _ =>
+                rw [hesp] at hspOut; rcases hspOut with ⟨rtv, rfl⟩
+                exact ⟨trivial, hw1⟩
+              | stopped _ _ => exact hw1
+              | wrong | outOfFuel => trivial
+              | failed _ _ | jumped _ _ _ => rw [hesp] at hspOut; exact False.elim hspOut
+            | _ => trivial
       | window inp _ | fillGaps inp _ _ _ _ | pivotWider inp _ _ _ _ =>
         dsimp only
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
         cases checkPlan prog (envToTyEnv env) pc true _ with
         | error _ => trivial
-        | ok pTy =>
-          cases pTy <;> try trivial
+        | ok pTy2 =>
+          cases pTy2 <;> try trivial
           dsimp only
-          have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps hpns hpsup hpr
+          have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps hpns hpsup hpr
           cases houtI : evalPlan fuel' prog env pc w inp with
           | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
             dsimp only; rw [houtI] at hi; exact hi
@@ -8333,7 +14424,9 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
       | derive inp items =>
         dsimp only
         simp only [planSafeForNI, Bool.and_eq_true] at hps
-        have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps.1 hpns hpsup hpr
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1 hpns hpsup hpr
         cases houtI : evalPlan fuel' prog env pc w inp with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtI] at hi; exact hi
@@ -8351,7 +14444,9 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
       | filter inp pred =>
         dsimp only
         simp only [planSafeForNI, Bool.and_eq_true] at hps
-        have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps.1 hpns hpsup hpr
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1 hpns hpsup hpr
         cases houtI : evalPlan fuel' prog env pc w inp with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtI] at hi; exact hi
@@ -8370,12 +14465,14 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
       | summarize inp aggs dk =>
         dsimp only
         simp only [planSafeForNI, Bool.and_eq_true] at hps
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
         cases checkPlan prog (envToTyEnv env) pc true (.summarize inp aggs dk) with
         | error _ => trivial
-        | ok pTy =>
-          cases pTy <;> try trivial
+        | ok pTy2 =>
+          cases pTy2 <;> try trivial
           dsimp only
-          have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps.1 hpns hpsup hpr
+          have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1 hpns hpsup hpr
           cases houtI : evalPlan fuel' prog env pc w inp with
           | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
             dsimp only; rw [houtI] at hi; exact hi
@@ -8401,15 +14498,21 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
         simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
         simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
         rcases hpr with ⟨hprL, hprR⟩
-        have hl := ihP hprog hsafeProg env pc w lP hprogDB henv hps.1 hpns.1 hpsup.1 hprL
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hlChk : checkPlan prog (envToTyEnv env) pc inSpec lP <;> rw [hlChk] at hchk <;> try contradiction
+        dsimp only at hchk
+        cases hrChk : checkPlan prog (envToTyEnv env) pc inSpec rP <;> rw [hrChk] at hchk <;> try contradiction
+        have hlWf := hsound.2.2.2.2 hprog env pc inSpec w lP _ henvWf hwWf hlChk
+        have hl := ihP hprog hsafeProg env pc inSpec w lP _ henvWf hwWf hlChk hprogDB henv hps.1 hpns.1 hpsup.1 hprL
         cases houtL : evalPlan fuel' prog env pc w lP with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtL] at hl; exact hl
         | ok lv w1 =>
-          rw [houtL] at hl; rcases hl with ⟨_, hw1⟩
+          rw [houtL] at hl hlWf; rcases hl with ⟨_, hw1⟩
+          cases hlWf with | ok _ hw1Wf =>
           cases lv <;> try trivial
           dsimp only
-          have hr := ihP hprog hsafeProg env pc w1 rP (progRespectsDB_congr hw1 hprogDB)
+          have hr := ihP hprog hsafeProg env pc inSpec w1 rP _ henvWf hw1Wf hrChk (progRespectsDB_congr hw1 hprogDB)
             (envClosureSafe_congr hw1 henv) hps.2 hpns.2 hpsup.2 (planRespectsDB_congr hw1 hprR)
           cases houtR : evalPlan fuel' prog env pc w1 rP with
           | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
@@ -8419,21 +14522,27 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
             have hw02 := hw1.trans hw12
             cases rv <;> try trivial
             repeat ((try simp only []); first | exact ⟨trivial, hw02⟩ | exact hw02 | trivial | split)
-      | pseudonymize inp col sec =>
+      | pseudonymize inp col sec _ _ =>
         dsimp only
         simp only [planSafeForNI, Bool.and_eq_true] at hps
         simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
         simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
         rcases hpr with ⟨hprI, hprS⟩
-        have hi := ihP hprog hsafeProg env pc w inp hprogDB henv hps.1.2 hpns.1 hpsup.1 hprI
+        unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+        cases hiChk : checkPlan prog (envToTyEnv env) pc inSpec inp <;> rw [hiChk] at hchk <;> try contradiction
+        dsimp only at hchk
+        cases hsChk : checkExpr prog (envToTyEnv env) [] pc inSpec sec <;> rw [hsChk] at hchk <;> try contradiction
+        have hiWf := hsound.2.2.2.2 hprog env pc inSpec w inp _ henvWf hwWf hiChk
+        have hi := ihP hprog hsafeProg env pc inSpec w inp _ henvWf hwWf hiChk hprogDB henv hps.1.2 hpns.1 hpsup.1 hprI
         cases houtI : evalPlan fuel' prog env pc w inp with
         | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
           dsimp only; rw [houtI] at hi; exact hi
         | ok iv w1 =>
-          rw [houtI] at hi; rcases hi with ⟨_, hw1⟩
+          rw [houtI] at hi hiWf; rcases hi with ⟨_, hw1⟩
+          cases hiWf with | ok _ hw1Wf =>
           cases iv <;> try trivial
           dsimp only
-          have hs := ihE hprog hsafeProg env pc w1 sec (progRespectsDB_congr hw1 hprogDB)
+          have hs := ihE hprog hsafeProg env [] pc inSpec w1 sec _ henvWf hw1Wf hsChk (progRespectsDB_congr hw1 hprogDB)
             (envClosureSafe_congr hw1 henv) hps.2 hpns.2 hpsup.2 (exprRespectsDB_congr hw1 hprS)
           cases houtS : eval fuel' prog env pc w1 sec with
           | stopped _ _ | failed _ _ | jumped _ _ _ | wrong | outOfFuel =>
@@ -8580,10 +14689,10 @@ theorem eval_high_pc_jump_sig_all (prog : Program) (L : TagSet) :
         cases hsc : checkExpr prog (envToTyEnv env) [] pc inSpec scrut <;> rw [hsc] at hchk <;> try contradiction
         dsimp only at hchk
         rename_i scrutLTy
-        cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.effectiveTags <;> rw [hsp] at hchk <;> try contradiction
+        cases hsp : expectedCaseSpecs prog scrutLTy.ty scrutLTy.tags <;> rw [hsp] at hchk <;> try contradiction
         dsimp only at hchk
         split at hchk <;> try contradiction
-        cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.effectiveTags) inSpec _ arms <;> rw [ha] at hchk <;> try contradiction
+        cases ha : checkCaseArms prog (envToTyEnv env) jenv (pc.union scrutLTy.tags) inSpec _ arms <;> rw [ha] at hchk <;> try contradiction
         rw [checkExpr_inSpec_true hsc] at hev; dsimp only at hev
         have hscWf := hsound.2.2.1 hprog env [] pc inSpec w scrut scrutLTy henv hw hsc
         cases houtS : eval fuel' prog env pc w scrut with
@@ -8591,7 +14700,7 @@ theorem eval_high_pc_jump_sig_all (prog : Program) (L : TagSet) :
         | stopped _ _ | failed _ _ | wrong | outOfFuel => rw [houtS] at hev; nomatch hev
         | ok sVal w1 =>
           rw [houtS] at hev hscWf; dsimp only at hev; cases hscWf with | ok hsValWf hw1 =>
-          cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.effectiveTags) with
+          cases hm : matchCaseVal prog sVal scrutLTy (pc.union scrutLTy.tags) with
           | none => rw [hm] at hev; nomatch hev
           | some pair =>
             rcases pair with ⟨cName, typedVals⟩; rw [hm] at hev; dsimp only at hev
@@ -8607,13 +14716,13 @@ theorem eval_high_pc_jump_sig_all (prog : Program) (L : TagSet) :
                 dsimp only at hbeq
                 have hcEq : cName = ac := (beq_iff_eq.mp hbeq).symm
                 subst hcEq
-                rcases matchCaseVal_sound hsValWf hsp (armPc := pc.union scrutLTy.effectiveTags) with
+                rcases matchCaseVal_sound hsValWf hsp (armPc := pc.union scrutLTy.tags) with
                   ⟨cName2, fieldLTys, typedVals2, hm2, hspecFind, htvLTys, htvWf⟩
                 rw [hm] at hm2; injection hm2 with hpEq; injection hpEq with hc2 htv2; subst hc2; subst htv2
                 rcases (checkCaseArms_props ha).2 cName binders armBody fieldLTys hfindArm hspecFind with
                   ⟨hbindLen, armLTy, _, harmBodyChk⟩
                 rcases envWf_armEntries binders
-                  (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.effectiveTags)))
+                  (fieldLTys.map (fun f => f.addTags (pc.union scrutLTy.tags)))
                   (typedVals.map Prod.snd) typedVals env
                   (by simp [hbindLen]) htvLTys rfl htvWf henv with ⟨harmEnvWf, harmTyEq⟩
                 rw [extendTyEnv, ← harmTyEq] at harmBodyChk
@@ -8911,23 +15020,6 @@ theorem perm_filter {α : Type} (p : α → Bool) :
     · exact .refl _
     · exact .swap x y (rest.filter p)
   | _, _, .trans h1 h2 => (perm_filter p h1).trans (perm_filter p h2)
-
-theorem perm_filterMap {α β : Type} (f : α → Option β) :
-    ∀ {xs ys : List α}, List.Perm xs ys → List.Perm (xs.filterMap f) (ys.filterMap f)
-  | _, _, .nil => .nil
-  | x :: _, _ :: _, .cons _ hp => by
-    simp only [List.filterMap_cons]
-    cases f x
-    · exact perm_filterMap f hp
-    · exact .cons _ (perm_filterMap f hp)
-  | _, _, .swap x y rest => by
-    simp only [List.filterMap_cons]
-    cases f x <;> cases f y
-    · exact .refl _
-    · exact .refl _
-    · exact .refl _
-    · exact .swap _ _ (rest.filterMap f)
-  | _, _, .trans h1 h2 => (perm_filterMap f h1).trans (perm_filterMap f h2)
 
 theorem extractKeyVals_congr_of_low {L : TagSet} {cols : List ColSpec} {r1 r2 : TableRow}
     (hrow : RowEquiv L cols r1 r2) :
@@ -9479,7 +15571,7 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
     | error _ => rw [hre] at happly; contradiction
     | ok pair =>
       rcases pair with ⟨sTy, rTags⟩; rw [hre] at happly; simp only [] at happly
-      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := .raw }
+      let nc : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := isRowExprCoarsened re && validBucketedTy sTy, aggKind := .raw }
       have hnextEq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c) else cols ++ [nc]) := by
         dsimp only [nc]; split at happly <;> simp_all
@@ -9542,7 +15634,7 @@ theorem evalDeriveItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
       {ot : TagSet} {resTV1 resTV2 : TableVal} {w1' w2' : World},
       curTV1.cols = curCols → curTV2.cols = curCols →
       distinctIdents (curCols.map ColSpec.name) = true →
-      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       RowsWf prog curTV1.rows curCols false false →
       RowsWf prog curTV2.rows curCols false false →
       applyDeriveItems prog (envToTyEnv env1) curCols items = .ok outCols →
@@ -10443,32 +16535,6 @@ theorem evalArgOnGroupRows_eq_filterMap
         refine ⟨by simp [rowExprOpt, hc, ihEq], ?_⟩
         intro x hx; rcases List.mem_cons.mp hx with rfl | hr; exact ⟨cv, hc⟩; exact ihAll x hr
 
-theorem evalAggClean_perm_eq {op : AggOp} {outTy : ScalarTy} {raw1 raw2 : List Val}
-    {c1 c2 : Val}
-    (hord : op.isOrderSensitive = false)
-    (hperm : List.Perm raw1 raw2)
-    (hsort : ∀ u ∈ raw1.filterMap (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other), SortableVal u)
-    (hev1 : evalAggClean op outTy raw1 = .ok c1)
-    (hev2 : evalAggClean op outTy raw2 = .ok c2) :
-    c1 = c2 := by
-  have hlenEq : raw1.length = raw2.length := hperm.length_eq
-  have hsortEq : ∀ (f : Val → Option Val),
-      (∀ v, f v = match v with | .optNone => none | .optSome inner => some inner | other => some other) →
-      insertionSortBy valLt (raw1.filterMap f) = insertionSortBy valLt (raw2.filterMap f) := by
-    intro f hf
-    have hfeq : f = (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other) := funext hf
-    rw [hfeq]
-    exact insertionSortBy_perm_eq valLt_irrefl valLt_trans valLt_trichotomy hsort (perm_filterMap _ hperm)
-  unfold evalAggClean at hev1 hev2
-  dsimp only at hev1 hev2
-  cases op with
-  | first | last => simp [AggOp.isOrderSensitive] at hord
-  | count => rw [hlenEq] at hev1; rw [hev2] at hev1; injection hev1 with e; exact e.symm
-  | countDistinct | sum | mean | median | stddev | variance | percentile _ | min | max =>
-    rw [hsortEq _ (fun v => by cases v <;> rfl)] at hev1
-    rw [hev2] at hev1
-    injection hev1 with e; exact e.symm
-
 theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     {env1 env2 : Env} {inTT : TableTy} {gRows1 gRows2 : List TableRow}
     (hprog : checkProgram prog = .ok ())
@@ -10542,20 +16608,30 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
         (evalGroupAggItems_ni hprog hsafeProg henv hcols hgWf1 hgWf2 hgRel htl hrest1 hrest2)
       have hargProps : ∃ sTy rTags,
           checkRowExpr prog (envToTyEnv env1) inTT.cols re = .ok (sTy, rTags) ∧
-          aSpec.tags = rTags.union (inTT.rowTags.union (if aItem.op.isOrderSensitive then inTT.orderTags else TagSet.empty)) := by
+          rTags.subset L = true ∧
+          (inTT.rowTags.union (if aItem.op.isOrderSensitive then inTT.orderTags else TagSet.empty)).subset L = true := by
         cases hre : checkRowExpr prog (envToTyEnv env1) inTT.cols re with
         | error _ =>
           cases hop : aItem.op <;> simp only [hop, bind, Except.bind, hre] at hhd <;> contradiction
         | ok pair =>
           rcases pair with ⟨sTy, rTags⟩
           cases hop : aItem.op <;> simp only [hop, bind, Except.bind, hre] at hhd <;> try contradiction
+          case countDistinct =>
+            split at hhd <;> try contradiction
+            injection hhd with e; subst e; dsimp only at hlow
+            simp only [AggOp.isOrderSensitive, Bool.false_eq_true, ↓reduceIte, TagSet.union_subset_iff,
+              TagSet.union_empty, Bool.and_eq_true] at hlow ⊢
+            exact ⟨sTy, rTags, rfl, hlow.1.1, hlow.2⟩
           all_goals (
             try dsimp only at hhd
-            repeat (first | contradiction | (injection hhd with e; subst e; exact ⟨sTy, rTags, rfl, by simp [AggOp.isOrderSensitive]⟩) | split at hhd)
+            repeat (first
+              | contradiction
+              | (injection hhd with e; subst e; dsimp only at hlow;
+                 simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true] at hlow;
+                 exact ⟨sTy, rTags, rfl, hlow.1, by simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true]; exact hlow.2⟩)
+              | split at hhd)
           )
-      rcases hargProps with ⟨sTy, rTags, hreChk, htagsEq⟩
-      rw [htagsEq] at hlow
-      simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+      rcases hargProps with ⟨sTy, rTags, hreChk, hrLow, hroLow⟩
       rcases evalArgOnGroupRows_eq_filterMap _ _ _ hv1 with ⟨hfm1, hall1⟩
       rcases evalArgOnGroupRows_eq_filterMap _ _ _ hv2 with ⟨hfm2, hall2⟩
       let f1 := rowExprOpt (evalRowExpr fuel' prog env1) inTT.cols re
@@ -10564,7 +16640,7 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
         intro gr1 gr2 hm1 hm2 hr
         rcases hall1 gr1 hm1 with ⟨c1, hc1⟩
         rcases hall2 gr2 hm2 with ⟨c2, hc2⟩
-        have hvEq := evalRowExpr_low_eq hprog hsafeProg henv hcols (hgWf1 gr1 hm1) (hgWf2 gr2 hm2) hr hreChk hlow.1 hc1 hc2
+        have hvEq := evalRowExpr_low_eq hprog hsafeProg henv hcols (hgWf1 gr1 hm1) (hgWf2 gr2 hm2) hr hreChk hrLow hc1 hc2
         dsimp only [f1, f2, rowExprOpt]; rw [hc1, hc2, hvEq]
       cases hos : aItem.op.isOrderSensitive
       · have hpVals : List.Perm (gRows1.filterMap f1) (gRows2.filterMap f2) := by
@@ -10581,8 +16657,8 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
         have hnnSort : ∀ u ∈ (gRows1.filterMap f1).filterMap (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other), SortableVal u :=
           fun u hu => valWf_sortable hd (hnnWf u hu) (ScalarTy.isSortable_toTy _)
         exact evalAggClean_perm_eq hos (hfm1 ▸ hfm2 ▸ hpVals) (hfm1 ▸ hnnSort) hac1 hac2
-      · simp only [hos, ↓reduceIte] at hlow
-        simp only [hlow.2.2, ↓reduceIte] at hgRel
+      · simp only [hos, ↓reduceIte, TagSet.union_subset_iff, Bool.and_eq_true] at hroLow
+        simp only [hroLow.2, ↓reduceIte] at hgRel
         have heqVals : gRows1.filterMap f1 = gRows2.filterMap f2 :=
           hgRel.with_mem.filterMap_congr (fun a b ⟨ha, hb, hr⟩ => hfCongr a b ha hb hr)
         rw [hfm1] at hac1; rw [hfm2] at hac2
@@ -11212,8 +17288,8 @@ theorem evalWindowOnTable_ni {prog : Program} {L ot : TagSet}
     {curCols curSpecCols nextCols nextSpecCols : List ColSpec}
     {item : WindowItem}
     (huniq : distinctIdents (curSpecCols.map ColSpec.name) = true)
-    (hcolsSpec : ∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
-    (hcolsCur : ∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw)
+    (hcolsSpec : ∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
+    (hcolsCur : ∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw)
     (hc1 : curTV1.cols = curCols) (hc2 : curTV2.cols = curCols)
     (hn : curCols.map ColSpec.name = curSpecCols.map ColSpec.name)
     (ht : curCols.map ColSpec.ty = curSpecCols.map ColSpec.ty)
@@ -11230,8 +17306,8 @@ theorem evalWindowOnTable_ni {prog : Program} {L ot : TagSet}
     nextTV1.cols = nextCols ∧
     nextTV2.cols = nextCols ∧
     distinctIdents (nextSpecCols.map ColSpec.name) = true ∧
-    (∀ c ∈ nextSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
-    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ nextSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
+    (∀ c ∈ nextCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) ∧
     nextCols.map ColSpec.name = nextSpecCols.map ColSpec.name ∧
     nextCols.map ColSpec.ty = nextSpecCols.map ColSpec.ty ∧
     RowsWf prog nextTV1.rows nextSpecCols false false ∧
@@ -11491,8 +17567,8 @@ theorem evalWindowItems_ni {prog : Program} {L ot : TagSet} :
     ∀ (items : List WindowItem) {curTV1 curTV2 winTV1 winTV2 : TableVal}
       {curCols curSpecCols outSpecCols : List ColSpec},
       distinctIdents (curSpecCols.map ColSpec.name) = true →
-      (∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
-      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curSpecCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
+      (∀ c ∈ curCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw) →
       curTV1.cols = curCols → curTV2.cols = curCols →
       curCols.map ColSpec.name = curSpecCols.map ColSpec.name →
       curCols.map ColSpec.ty = curSpecCols.map ColSpec.ty →
@@ -11531,143 +17607,395 @@ theorem evalWindowItems_ni {prog : Program} {L ot : TagSet} :
 
 /-! ### `FillGaps`, `PivotWider` & `Crosstab` Non-Interference Helpers -/
 
+private theorem overZip_find?_none_not_mem :
+    ∀ {over : List Ident} {overKey : List Val} {name : Ident},
+      overKey.length = over.length →
+      (over.zip overKey).find? (fun p => p.1 == name) = none →
+      over.contains name = false
+  | [], _, _, _, _ => rfl
+  | _ :: _, [], _, hlen, _ => by simp at hlen
+  | k :: ks, _ :: vs, name, hlen, hf => by
+    simp only [List.zip_cons_cons, List.find?] at hf
+    cases hkn : (k == name)
+    · simp only [hkn] at hf
+      have hnk : (name == k) = false := by
+        cases he : (name == k)
+        · rfl
+        · rw [beq_iff_eq.mp he] at hkn; simp at hkn
+      simp only [List.contains_cons, hnk, Bool.false_or]
+      exact overZip_find?_none_not_mem (Nat.succ.inj hlen) hf
+    · simp only [hkn] at hf; contradiction
+
+private theorem extractKeyVals_length :
+    ∀ (cols : List ColSpec) (keys : List Ident) (r : TableRow) {kv : List Val},
+      extractKeyVals cols keys r = some kv → kv.length = keys.length
+  | _, [], _, _, h => by unfold extractKeyVals extractKeyVals.go at h; injection h with e; subst e; rfl
+  | cols, k :: ks, r, _, h => by
+    unfold extractKeyVals extractKeyVals.go at h
+    cases hl : lookupColIdx? cols k with
+    | none => rw [hl] at h; contradiction
+    | some pair =>
+      rw [hl] at h; dsimp only [bind, Option.bind] at h
+      cases hc : r.cells[pair.1]? <;> rw [hc] at h <;> try contradiction
+      dsimp only at h
+      cases ht : extractKeyVals.go cols r ks <;> rw [ht] at h <;> try contradiction
+      injection h with e; subst e
+      exact congrArg (· + 1) (extractKeyVals_length cols ks r ht)
+
+private theorem fillGapsRowCells_equiv {L : TagSet} {cols : List ColSpec}
+    {timeCol : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tVal : Val} {overKey : List Val}
+    {ex1 ex2 : Option TableRow}
+    (hoverLen : overKey.length = over.length)
+    (hex : orderTags.subset L = true →
+      (ex1 = none ∧ ex2 = none) ∨ ∃ r1 r2, ex1 = some r1 ∧ ex2 = some r2 ∧ RowEquiv L cols r1 r2) :
+    ∀ (pairs : List (ColSpec × Nat)) {cells1 cells2 : List Val},
+      (∀ p ∈ pairs, cols[p.2]? = some p.1) →
+      fillGapsRowCells timeCol over fill overKey tVal ex1 pairs = some cells1 →
+      fillGapsRowCells timeCol over fill overKey tVal ex2 pairs = some cells2 →
+      CellsEquiv L ((pairs.map Prod.fst).map (fillGapsOutCol timeCol over fill newRowTags orderTags)) cells1 cells2
+  | [], _, _, _, h1, h2 => by
+    simp only [fillGapsRowCells, Option.some.injEq] at h1 h2
+    subst h1; subst h2; exact .nil
+  | (c, ci) :: rest, cells1, cells2, hpairs, h1, h2 => by
+    unfold fillGapsRowCells at h1 h2
+    dsimp only [bind, Option.bind] at h1 h2
+    by_cases htime : (c.name == timeCol) = true
+    · simp only [htime, ↓reduceIte] at h1 h2
+      cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [hr1] at h1 <;> try contradiction
+      cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [hr2] at h2 <;> try contradiction
+      injection h1 with e1; injection h2 with e2; subst e1; subst e2
+      change CellsEquiv L (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _) (tVal :: _) (tVal :: _)
+      exact .cons (fun _ => rfl) (fillGapsRowCells_equiv hoverLen hex rest (fun p hp => hpairs p (.tail _ hp)) hr1 hr2)
+    · have htimeF : (c.name == timeCol) = false := by cases he : (c.name == timeCol) <;> simp_all
+      simp only [htimeF, Bool.false_eq_true, ↓reduceIte] at h1 h2
+      cases hz : (over.zip overKey).find? (fun p => p.1 == c.name) with
+      | some p =>
+        rcases p with ⟨_, kv⟩
+        rw [hz] at h1 h2
+        cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [hr1] at h1 <;> try contradiction
+        cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [hr2] at h2 <;> try contradiction
+        injection h1 with e1; injection h2 with e2; subst e1; subst e2
+        change CellsEquiv L (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _) (kv :: _) (kv :: _)
+        exact .cons (fun _ => rfl) (fillGapsRowCells_equiv hoverLen hex rest (fun p hp => hpairs p (.tail _ hp)) hr1 hr2)
+      | none =>
+        rw [hz] at h1 h2
+        have hnotOver := overZip_find?_none_not_mem hoverLen hz
+        cases hfl : fill.find? (fun (fn, _) => fn == c.name) with
+        | some fl =>
+          rcases fl with ⟨_, lit⟩
+          rw [hfl] at h1 h2
+          have hx1 : ∃ v1 tl1, fillGapsRowCells timeCol over fill overKey tVal ex1 rest = some tl1 ∧
+              cells1 = v1 :: tl1 ∧
+              (ex1 = none → v1 = coerceCellToScalar (evalLiteral lit) c.ty) ∧
+              (∀ r1, ex1 = some r1 → r1.cells[ci]? = some v1) := by
+            cases hex1 : ex1 with
+            | none =>
+              rw [hex1] at h1; dsimp only [bind, Option.bind] at h1
+              cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [← hex1, hr1] at h1 <;> try contradiction
+              injection h1 with e1; exact ⟨_, _, hex1 ▸ hr1, e1.symm, fun _ => rfl, fun _ h => by contradiction⟩
+            | some r1 =>
+              rw [hex1] at h1; dsimp only [bind, Option.bind] at h1
+              cases hc1 : r1.cells[ci]? <;> rw [hc1] at h1 <;> try contradiction
+              cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [← hex1, hr1] at h1 <;> try contradiction
+              injection h1 with e1; exact ⟨_, _, hex1 ▸ hr1, e1.symm, fun h => by contradiction, fun _ he => by injection he with er; subst er; exact hc1⟩
+          have hx2 : ∃ v2 tl2, fillGapsRowCells timeCol over fill overKey tVal ex2 rest = some tl2 ∧
+              cells2 = v2 :: tl2 ∧
+              (ex2 = none → v2 = coerceCellToScalar (evalLiteral lit) c.ty) ∧
+              (∀ r2, ex2 = some r2 → r2.cells[ci]? = some v2) := by
+            cases hex2 : ex2 with
+            | none =>
+              rw [hex2] at h2; dsimp only [bind, Option.bind] at h2
+              cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [← hex2, hr2] at h2 <;> try contradiction
+              injection h2 with e2; exact ⟨_, _, hex2 ▸ hr2, e2.symm, fun _ => rfl, fun _ h => by contradiction⟩
+            | some r2 =>
+              rw [hex2] at h2; dsimp only [bind, Option.bind] at h2
+              cases hc2 : r2.cells[ci]? <;> rw [hc2] at h2 <;> try contradiction
+              cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [← hex2, hr2] at h2 <;> try contradiction
+              injection h2 with e2; exact ⟨_, _, hex2 ▸ hr2, e2.symm, fun h => by contradiction, fun _ he => by injection he with er; subst er; exact hc2⟩
+          rcases hx1 with ⟨v1, tl1, hr1, rfl, hn1f, hs1f⟩
+          rcases hx2 with ⟨v2, tl2, hr2, rfl, hn2f, hs2f⟩
+          change CellsEquiv L (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _) (v1 :: tl1) (v2 :: tl2)
+          refine .cons (fun hlow => ?_) (fillGapsRowCells_equiv hoverLen hex rest (fun p hp => hpairs p (.tail _ hp)) hr1 hr2)
+          unfold fillGapsOutCol at hlow; simp only [htimeF, hnotOver, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at hlow
+          simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+          rcases hex hlow.2 with ⟨hn1, hn2⟩ | ⟨r1, r2, he1, he2, hrEq⟩
+          · exact (hn1f hn1).trans (hn2f hn2).symm
+          · have hc1 := hs1f r1 he1
+            have hc2 := hs2f r2 he2
+            have hcellEq := hrEq.getElem?_eq (hpairs (c, ci) (.head _)) hlow.1.1
+            rw [hc1, hc2] at hcellEq; injection hcellEq
+        | none =>
+          rw [hfl] at h1 h2
+          have hx1 : ∃ v1 tl1, fillGapsRowCells timeCol over fill overKey tVal ex1 rest = some tl1 ∧
+              cells1 = v1 :: tl1 ∧
+              (ex1 = none → v1 = .optNone) ∧
+              (∀ r1, ex1 = some r1 → ∃ raw1, r1.cells[ci]? = some raw1 ∧ v1 = wrapIntoOptionVal c.ty raw1) := by
+            cases hex1 : ex1 with
+            | none =>
+              rw [hex1] at h1; dsimp only [bind, Option.bind] at h1
+              cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [← hex1, hr1] at h1 <;> try contradiction
+              injection h1 with e1; exact ⟨_, _, hex1 ▸ hr1, e1.symm, fun _ => rfl, fun _ h => by contradiction⟩
+            | some r1 =>
+              rw [hex1] at h1; dsimp only [bind, Option.bind] at h1
+              cases hc1 : r1.cells[ci]? <;> rw [hc1] at h1 <;> try contradiction
+              dsimp only at h1
+              cases hr1 : fillGapsRowCells timeCol over fill overKey tVal ex1 rest <;> rw [← hex1, hr1] at h1 <;> try contradiction
+              injection h1 with e1; exact ⟨_, _, hex1 ▸ hr1, e1.symm, fun h => by contradiction, fun _ he => by injection he with er; subst er; exact ⟨_, hc1, rfl⟩⟩
+          have hx2 : ∃ v2 tl2, fillGapsRowCells timeCol over fill overKey tVal ex2 rest = some tl2 ∧
+              cells2 = v2 :: tl2 ∧
+              (ex2 = none → v2 = .optNone) ∧
+              (∀ r2, ex2 = some r2 → ∃ raw2, r2.cells[ci]? = some raw2 ∧ v2 = wrapIntoOptionVal c.ty raw2) := by
+            cases hex2 : ex2 with
+            | none =>
+              rw [hex2] at h2; dsimp only [bind, Option.bind] at h2
+              cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [← hex2, hr2] at h2 <;> try contradiction
+              injection h2 with e2; exact ⟨_, _, hex2 ▸ hr2, e2.symm, fun _ => rfl, fun _ h => by contradiction⟩
+            | some r2 =>
+              rw [hex2] at h2; dsimp only [bind, Option.bind] at h2
+              cases hc2 : r2.cells[ci]? <;> rw [hc2] at h2 <;> try contradiction
+              dsimp only at h2
+              cases hr2 : fillGapsRowCells timeCol over fill overKey tVal ex2 rest <;> rw [← hex2, hr2] at h2 <;> try contradiction
+              injection h2 with e2; exact ⟨_, _, hex2 ▸ hr2, e2.symm, fun h => by contradiction, fun _ he => by injection he with er; subst er; exact ⟨_, hc2, rfl⟩⟩
+          rcases hx1 with ⟨v1, tl1, hr1, rfl, hn1f, hs1f⟩
+          rcases hx2 with ⟨v2, tl2, hr2, rfl, hn2f, hs2f⟩
+          change CellsEquiv L (fillGapsOutCol timeCol over fill newRowTags orderTags c :: _) (v1 :: tl1) (v2 :: tl2)
+          refine .cons (fun hlow => ?_) (fillGapsRowCells_equiv hoverLen hex rest (fun p hp => hpairs p (.tail _ hp)) hr1 hr2)
+          unfold fillGapsOutCol at hlow; simp only [htimeF, hnotOver, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at hlow
+          simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+          rcases hex hlow.2 with ⟨hn1, hn2⟩ | ⟨r1, r2, he1, he2, hrEq⟩
+          · exact (hn1f hn1).trans (hn2f hn2).symm
+          · rcases hs1f r1 he1 with ⟨raw1, hc1, rfl⟩
+            rcases hs2f r2 he2 with ⟨raw2, hc2, rfl⟩
+            have hcellEq := hrEq.getElem?_eq (hpairs (c, ci) (.head _)) hlow.1.1
+            rw [hc1, hc2] at hcellEq; injection hcellEq with eraw
+            exact congrArg (wrapIntoOptionVal c.ty) eraw
+
+private theorem fillGapsRange_equiv {L : TagSet} {cols : List ColSpec}
+    {timeCol : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tCol : ColSpec} {tIdx : Nat}
+    {step maxT : Int} {overKey : List Val}
+    {grows1 grows2 : List TableRow}
+    (htGet : cols[tIdx]? = some tCol)
+    (htColLow : tCol.tags.subset L = true)
+    (hoverLen : overKey.length = over.length)
+    (hgrows : orderTags.subset L = true → RelList (RowEquiv L cols) grows1 grows2) :
+    ∀ (budget : Nat) (cur : Int) {rows1 rows2 : List TableRow} {rem1 rem2 : Nat},
+      fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows1 budget cur = .ok (rows1, rem1) →
+      fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows2 budget cur = .ok (rows2, rem2) →
+      rem1 = rem2 ∧
+      RelList (RowEquiv L (cols.map (fillGapsOutCol timeCol over fill newRowTags orderTags))) rows1 rows2
+  | 0, _, _, _, _, _, h1, _ => by simp [fillGapsRange] at h1
+  | rem + 1, cur, _, _, _, _, h1, h2 => by
+    unfold fillGapsRange at h1 h2
+    by_cases hgt : cur > maxT
+    · simp only [hgt, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at h1 h2
+      rcases h1 with ⟨rfl, rfl⟩; rcases h2 with ⟨rfl, rfl⟩
+      exact ⟨rfl, .nil⟩
+    · simp only [hgt, ↓reduceIte] at h1 h2
+      cases hm : fillGapsMakeTimeVal tCol.ty cur with
+      | none =>
+        rw [hm] at h1 h2; dsimp only at h1 h2
+        injection h1 with p1; injection h2 with p2; injection p1 with e1 er1; injection p2 with e2 er2
+        subst e1; subst e2; rw [← er1, ← er2]; exact ⟨rfl, .nil⟩
+      | some tVal =>
+        rw [hm] at h1 h2; dsimp only at h1 h2
+        cases hc1 : fillGapsRowCells timeCol over fill overKey tVal
+            (grows1.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false)) cols.zipIdx <;>
+          erw [hc1] at h1 <;> try contradiction
+        cases hc2 : fillGapsRowCells timeCol over fill overKey tVal
+            (grows2.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false)) cols.zipIdx <;>
+          erw [hc2] at h2 <;> try contradiction
+        dsimp only at h1 h2
+        cases hr1 : fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows1 rem (cur + step) <;>
+          rw [hr1] at h1 <;> try contradiction
+        cases hr2 : fillGapsRange cols timeCol over fill tCol tIdx step maxT overKey grows2 rem (cur + step) <;>
+          rw [hr2] at h2 <;> try contradiction
+        injection h1 with e1; injection h2 with e2
+        rcases Prod.mk.inj e1 with ⟨er1, erem1⟩; rcases Prod.mk.inj e2 with ⟨er2, erem2⟩
+        subst er1; subst er2; subst erem1; subst erem2
+        rcases fillGapsRange_equiv htGet htColLow hoverLen hgrows rem (cur + step) hr1 hr2 with ⟨hrem, htlRel⟩
+        refine ⟨hrem, .cons ?_ htlRel⟩
+        have hexMatch : orderTags.subset L = true →
+            (grows1.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false) = none ∧
+             grows2.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false) = none) ∨
+            ∃ r1 r2,
+              grows1.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false) = some r1 ∧
+              grows2.find? (fun r => match r.cells[tIdx]? with | some v => valEq v tVal | none => false) = some r2 ∧
+              RowEquiv L cols r1 r2 := by
+          intro hord
+          exact (hgrows hord).find?_rel (fun a b hab => by rw [hab.getElem?_eq htGet htColLow])
+        have hzip := zipIdx_props_aux 0 cols
+        have hmapCols : (cols.zipIdx.map Prod.fst).map (fillGapsOutCol timeCol over fill newRowTags orderTags) =
+            cols.map (fillGapsOutCol timeCol over fill newRowTags orderTags) := by rw [hzip.1]
+        have hcRel := fillGapsRowCells_equiv (newRowTags := newRowTags) (orderTags := orderTags) hoverLen hexMatch
+          cols.zipIdx (fun p hp => (hzip.2 p hp).2) hc1 hc2
+        rw [hmapCols] at hcRel
+        exact hcRel
+
+private theorem evalFillGapsPartitions_equiv {L : TagSet}
+    {cols : List ColSpec} {tv1 tv2 : TableVal}
+    {col : Ident} {over : List Ident} {fill : List (Ident × Literal)}
+    {newRowTags orderTags : TagSet} {tCol : ColSpec} {tIdx : Nat} {step : Int}
+    (hc1 : tv1.cols = cols) (hc2 : tv2.cols = cols)
+    (htGet : cols[tIdx]? = some tCol)
+    (htColLow : tCol.tags.subset L = true)
+    (hperm : ∃ rows1', List.Perm tv1.rows rows1' ∧ RelList (RowEquiv L cols) rows1' tv2.rows)
+    (hlowOrd : orderTags.subset L = true → RelList (RowEquiv L cols) tv1.rows tv2.rows)
+    (hoverLow : ∀ k ∈ over, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true) :
+    ∀ (parts : List (List Val)) (budget : Nat) {out1 out2 : List TableRow},
+      (∀ ok ∈ parts, ok.length = over.length) →
+      evalFillGapsPartitions tv1 col tCol tIdx step over fill budget parts = .ok out1 →
+      evalFillGapsPartitions tv2 col tCol tIdx step over fill budget parts = .ok out2 →
+      RelList (RowEquiv L (cols.map (fillGapsOutCol col over fill newRowTags orderTags))) out1 out2
+  | [], _, _, _, _, h1, h2 => by
+    unfold evalFillGapsPartitions at h1 h2
+    injection h1 with e1; injection h2 with e2; subst e1; subst e2; exact .nil
+  | overKey :: rest, budget, out1, out2, hlen, h1, h2 => by
+    unfold evalFillGapsPartitions at h1 h2
+    rw [hc1] at h1; rw [hc2] at h2
+    dsimp only at h1 h2
+    rcases hperm with ⟨rows1', hpRows, hrelRows⟩
+    have hpredEq : ∀ a b, RowEquiv L cols a b →
+        (match extractKeyVals cols over a with | some kv => valListEq kv overKey | none => false) =
+        (match extractKeyVals cols over b with | some kv => valListEq kv overKey | none => false) := by
+      intro a b hab
+      rw [extractKeyVals_congr_of_low hab hoverLow]
+    have hpGrows := perm_filter
+      (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false) hpRows
+    have hrelGrows := RelList.filter_congr hpredEq hrelRows
+    have hpTs : List.Perm
+        ((tv1.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+          (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?))
+        ((tv2.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+          (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)) := by
+      have hfmEq :
+          (rows1'.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+            (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?) =
+          (tv2.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+            (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?) :=
+        RelList.filterMap_congr (fun a b hab => by rw [hab.getElem?_eq htGet htColLow]) hrelGrows
+      exact hfmEq ▸ perm_filterMap _ hpGrows
+    have htsEq :
+        insertionSortBy (fun a b => decide (a < b))
+          ((tv1.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+            (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)) =
+        insertionSortBy (fun a b => decide (a < b))
+          ((tv2.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+            (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)) :=
+      insertionSortBy_perm_eq (P := fun (_ : Int) => True)
+        (fun {_} _ => by simp)
+        (fun {_ _ _} _ _ _ h1' h2' => by simp only [decide_eq_true_eq] at h1' h2' ⊢; omega)
+        (fun {a b} _ _ => by
+          rcases Int.lt_trichotomy a b with hlt | heq | hgt
+          · exact Or.inl (decide_eq_true hlt)
+          · exact Or.inr (Or.inl heq)
+          · exact Or.inr (Or.inr (decide_eq_true hgt)))
+        (fun _ _ => trivial) hpTs
+    cases hts : insertionSortBy (fun a b => decide (a < b))
+        ((tv1.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)).filterMap
+          (fun r => r.cells[tIdx]?.bind fillGapsTimeInt?)) with
+    | nil =>
+      erw [hts] at h1
+      erw [← htsEq, hts] at h2
+      dsimp only at h1 h2
+      exact evalFillGapsPartitions_equiv (newRowTags := newRowTags) (orderTags := orderTags) hc1 hc2 htGet htColLow
+        ⟨rows1', hpRows, hrelRows⟩ hlowOrd hoverLow rest budget
+        (fun k hk => hlen k (.tail _ hk)) h1 h2
+    | cons minT tl =>
+      erw [hts] at h1
+      erw [← htsEq, hts] at h2
+      dsimp only at h1 h2
+      cases hp1 : fillGapsRange cols col over fill tCol tIdx step (tl.getLastD minT) overKey
+          (tv1.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false))
+          budget minT with
+      | error _ => erw [hp1] at h1; contradiction
+      | ok res1 =>
+        erw [hp1] at h1; dsimp only at h1
+        rcases res1 with ⟨partRows1, rem1'⟩
+        cases hp2 : fillGapsRange cols col over fill tCol tIdx step (tl.getLastD minT) overKey
+            (tv2.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false))
+            budget minT with
+        | error _ => erw [hp2] at h2; contradiction
+        | ok res2 =>
+          erw [hp2] at h2; dsimp only at h2
+          rcases res2 with ⟨partRows2, rem2'⟩
+          cases hrest1 : evalFillGapsPartitions tv1 col tCol tIdx step over fill rem1' rest with
+          | error _ => rw [hrest1] at h1; contradiction
+          | ok rr1 =>
+            rw [hrest1] at h1; dsimp only at h1
+            cases hrest2 : evalFillGapsPartitions tv2 col tCol tIdx step over fill rem2' rest with
+            | error _ => rw [hrest2] at h2; contradiction
+            | ok rr2 =>
+              rw [hrest2] at h2; dsimp only at h2
+              injection h1 with e1; injection h2 with e2; subst e1; subst e2
+              have hgrowsOrd : orderTags.subset L = true → RelList (RowEquiv L cols)
+                  (tv1.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false))
+                  (tv2.rows.filter (fun r => match extractKeyVals cols over r with | some kv => valListEq kv overKey | none => false)) :=
+                fun hord => RelList.filter_congr hpredEq (hlowOrd hord)
+              rcases fillGapsRange_equiv (newRowTags := newRowTags) (orderTags := orderTags)
+                htGet htColLow (hlen overKey (.head _)) hgrowsOrd budget minT hp1 hp2 with ⟨hrem, hrelPart⟩
+              subst hrem
+              have hrelRest := evalFillGapsPartitions_equiv (newRowTags := newRowTags) (orderTags := orderTags) hc1 hc2 htGet htColLow
+                ⟨rows1', hpRows, hrelRows⟩ hlowOrd hoverLow rest rem1'
+                (fun k hk => hlen k (.tail _ hk)) hrest1 hrest2
+              exact RelList.append hrelPart hrelRest
+
 theorem fillGaps_lowRows {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
-    {tv1 tv2 : TableVal} {tt : TableTy} {col : Ident} {over : List Ident} {newRowTags : TagSet}
+    {tv1 tv2 : TableVal} {tt : TableTy} {col : Ident} {step : Int}
+    {over : List Ident} {fill : List (Ident × Literal)}
+    {tCol : ColSpec} {tIdx budget : Nat} {newRowTags : TagSet}
+    {outRows1 outRows2 : List TableRow}
     (ht : TableEquiv prog L tv1 tv2 tt)
     (hrLow : tt.rowTags.subset L = true)
-    (hkeysExist : ∀ k ∈ over ++ [col], (tt.cols.find? (fun c => c.name == k)).isSome = true)
-    (hkeysLow : ∀ k ∈ over ++ [col], ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true) :
-    let outCols := tt.cols.map (fun c =>
-      if c.name == col || over.contains c.name then
-        { c with aggKind := .raw, bucketed := false }
-      else
-        { c with tags := (c.tags.union newRowTags).union tt.orderTags, aggKind := .raw, bucketed := false })
-    let sortSpec := (over ++ [col]).map (fun k => (k, SortDir.asc))
-    let sorted1 := insertionSortBy (rowLtByKeys tv1.cols sortSpec) (tv1.rows.map (fun r => { r with groupMeta := none }))
-    let sorted2 := insertionSortBy (rowLtByKeys tv2.cols sortSpec) (tv2.rows.map (fun r => { r with groupMeta := none }))
-    RelList (RowEquiv L outCols) sorted1 sorted2 := by
-  intro outCols sortSpec sorted1 sorted2
+    (hlookT : lookupColIdx? tt.cols col = some (tIdx, tCol))
+    (htColLow : tCol.tags.subset L = true)
+    (hoverLow : ∀ k ∈ over, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    (hfg1 : evalFillGapsRows budget tv1 col step over fill = .ok outRows1)
+    (hfg2 : evalFillGapsRows budget tv2 col step over fill = .ok outRows2) :
+    RelList (RowEquiv L (tt.cols.map (fillGapsOutCol col over fill newRowTags tt.orderTags))) outRows1 outRows2 := by
   rcases ht.cols_eq with ⟨hc1, hc2⟩
-  dsimp only [sorted1, sorted2]; rw [hc1, hc2]
-  cases ht.wf1 with | table _ hsch hrWf1 =>
-  cases ht.wf2 with | table _ _ hrWf2 =>
-  have huniq := (tableSchemaWf_cols_props hsch).1
-  have hcols := fun c hc => (tableSchemaWf_cols_props hsch).2 c hc |>.1
-  let resetGM : TableRow → TableRow := fun r => { r with groupMeta := none }
-  cases hord : tt.orderTags.subset L
-  · -- High `orderTags`: non-key columns have `.union tt.orderTags` (`⊈ L`), while key columns sort canonically!
-    have hlr := ht.lowRows hrLow
-    simp only [hord, Bool.false_eq_true, ↓reduceIte] at hlr
-    rcases hlr with ⟨rows1', hp, hrel⟩
-    let keys := over ++ [col]
-    let R : TableRow → List Val → Prop := fun r kv => extractKeyVals tt.cols keys r = some kv ∧ CellsWf prog r.cells tt.cols
-    have hmkRel : ∀ (rs : List TableRow), (∀ r ∈ rs, CellsWf prog r.cells tt.cols) →
-        ∃ kvs, kvs = rs.filterMap (extractKeyVals tt.cols keys) ∧ RelList R rs kvs := by
-      intro rs hrs
-      induction rs with
-      | nil => exact ⟨[], rfl, .nil⟩
-      | cons r rtl ih =>
-        have hrw := hrs r (.head _)
-        rcases extractKeyVals_some hrw keys hkeysExist with ⟨kv, hkv⟩
-        rcases ih (fun x hx => hrs x (.tail _ hx)) with ⟨tlKvs, htlEq, htlRel⟩
-        exact ⟨kv :: tlKvs, by simp [hkv, htlEq], .cons ⟨hkv, hrw⟩ htlRel⟩
-    have hr1sWf : ∀ r ∈ tv1.rows.map resetGM, CellsWf prog r.cells tt.cols := by
-      intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨o, ho, rfl⟩; exact hrWf1.to_forall o ho
-    have hr2sWf : ∀ r ∈ tv2.rows.map resetGM, CellsWf prog r.cells tt.cols := by
-      intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨o, ho, rfl⟩; exact hrWf2.to_forall o ho
-    rcases hmkRel (tv1.rows.map resetGM) hr1sWf with ⟨kvs1, hkvs1Eq, hrel1⟩
-    rcases hmkRel (tv2.rows.map resetGM) hr2sWf with ⟨kvs2, hkvs2Eq, hrel2⟩
-    have hsortCongr : ∀ a1 a2 b1 b2, R a1 b1 → R a2 b2 → rowLtByKeys tt.cols sortSpec a1 a2 = valListLt b1 b2 :=
-      fun _ _ _ _ ha hb => rowLtByKeys_asc_eq_valListLt ha.1 hb.1
-        (extractKeyVals_sortable hd hcols ha.2 ha.1) (extractKeyVals_sortable hd hcols hb.2 hb.1)
-    have hs1 := insertionSortBy_forall2 hsortCongr hrel1
-    have hs2 := insertionSortBy_forall2 hsortCongr hrel2
-    have hkvReset : ∀ r : TableRow, extractKeyVals tt.cols keys (resetGM r) = extractKeyVals tt.cols keys r := by
-      intro r; unfold extractKeyVals
-      let rec aux : ∀ ks, extractKeyVals.go tt.cols (resetGM r) ks = extractKeyVals.go tt.cols r ks
-        | [] => rfl
-        | k :: ks => by
-          unfold extractKeyVals.go
-          cases lookupColIdx? tt.cols k with
-          | none => rfl
-          | some p => rcases p with ⟨idx, _⟩; dsimp only [resetGM, bind, Option.bind]; rw [aux ks]
-      exact aux keys
-    have hpKvs : List.Perm kvs1 kvs2 := by
-      rw [hkvs1Eq, hkvs2Eq, List.filterMap_map, List.filterMap_map]
-      have heq' : rows1'.filterMap (extractKeyVals tt.cols keys ∘ resetGM) =
-          tv2.rows.filterMap (extractKeyVals tt.cols keys ∘ resetGM) :=
-        RelList.filterMap_congr (R := RowEquiv L tt.cols) (fun a b hr => by
-          simp only [Function.comp, hkvReset]; exact extractKeyVals_congr_of_low hr hkeysLow) hrel
-      exact heq' ▸ perm_filterMap _ hp
-    have hkvs1Sort : ∀ kv ∈ kvs1, SortableValList kv := by
-      intro kv hkv; rw [hkvs1Eq, List.mem_filterMap] at hkv
-      rcases hkv with ⟨r, hr, hkvEq⟩; exact extractKeyVals_sortable hd hcols (hr1sWf r hr) hkvEq
-    have hsortEq := insertionSortBy_perm_eq valListLt_irrefl valListLt_trans valListLt_trichotomy hkvs1Sort hpKvs
-    rw [hsortEq] at hs1
-    have hpaired : RelList (fun a b => ∃ kv, R a kv ∧ R b kv)
-        (insertionSortBy (rowLtByKeys tt.cols sortSpec) (tv1.rows.map resetGM))
-        (insertionSortBy (rowLtByKeys tt.cols sortSpec) (tv2.rows.map resetGM)) :=
-      hs1.trans (fun _ kv _ a b => ⟨kv, a, b⟩) hs2.symm
-    apply hpaired.imp
-    intro a b ⟨kv, ⟨haKv, haWf⟩, ⟨hbKv, hbWf⟩⟩
-    apply cellsEquiv_from_getElem? (by simp [outCols, haWf.length_eq]) (by simp [outCols, hbWf.length_eq])
-    intro i outC houtGet houtLow
-    rw [List.getElem?_map] at houtGet
-    cases hci : tt.cols[i]? with
-    | none => rw [hci] at houtGet; simp at houtGet
-    | some origC =>
-      rw [hci] at houtGet; simp only [Option.map_some, Option.some.injEq] at houtGet
-      cases hkeyB : (origC.name == col || over.contains origC.name)
-      · rw [hkeyB] at houtGet; simp only [Bool.false_eq_true, ↓reduceIte] at houtGet
-        subst houtGet; dsimp only at houtLow
-        simp only [TagSet.union_subset_iff, Bool.and_eq_true] at houtLow
-        rw [hord] at houtLow; nomatch houtLow.2
-      · have hkMem : origC.name ∈ keys := by
-          simp only [keys, List.mem_append, List.mem_singleton]
-          simp only [Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] at hkeyB
-          exact hkeyB.symm
-        have hfind := find_unique_of_mem huniq (List.mem_of_getElem? hci)
-        rcases lookupColIdx?_of_find? hfind with ⟨idx, hlk, hgetIdx⟩
-        have hiEq := distinctIdents_idx_unique huniq hci hgetIdx rfl; subst hiEq
-        let rec getEq (ks : List Ident) (kv0 : List Val) (hm : origC.name ∈ ks)
-            (h1 : extractKeyVals.go tt.cols a ks = some kv0) (h2 : extractKeyVals.go tt.cols b ks = some kv0) :
-            a.cells[i]? = b.cells[i]? := by
-          cases ks with
-          | nil => nomatch hm
-          | cons k0 rest =>
-            unfold extractKeyVals.go at h1 h2; simp only [bind, Option.bind] at h1 h2
-            cases hlk0 : lookupColIdx? tt.cols k0 with
-            | none => rw [hlk0] at h1; contradiction
-            | some p0 =>
-              rcases p0 with ⟨i0, _⟩; rw [hlk0] at h1 h2; dsimp only at h1 h2
-              cases ca : a.cells[i0]? <;> rw [ca] at h1 <;> try contradiction
-              cases cb : b.cells[i0]? <;> rw [cb] at h2 <;> try contradiction
-              dsimp only at h1 h2
-              cases ta : extractKeyVals.go tt.cols a rest <;> rw [ta] at h1 <;> try contradiction
-              cases tb : extractKeyVals.go tt.cols b rest <;> rw [tb] at h2 <;> try contradiction
-              injection h1 with e1; injection h2 with e2; subst e2; injection e1 with eh et
-              rcases List.mem_cons.mp hm with rfl | hrest
-              · rw [hlk] at hlk0; injection hlk0 with hpEq; injection hpEq with ei _; subst ei; rw [ca, cb, eh]
-              · exact getEq rest _ hrest ta (et ▸ tb)
-        exact getEq keys kv hkMem haKv hbKv
-  · -- Low `orderTags`: lockstep `insertionSortBy_forall2`
+  rcases lookupColIdx?_props hlookT with ⟨htGet, _⟩
+  unfold evalFillGapsRows at hfg1 hfg2
+  rw [hc1, hlookT] at hfg1; rw [hc2, hlookT] at hfg2
+  dsimp only at hfg1 hfg2
+  cases hx1 : extractAllRowsKeyVals tt.cols over tv1.rows <;> rw [hx1] at hfg1 <;> try contradiction
+  cases hx2 : extractAllRowsKeyVals tt.cols over tv2.rows <;> rw [hx2] at hfg2 <;> try contradiction
+  rename_i rawOver1 rawOver2
+  dsimp only at hfg1 hfg2
+  rcases extractAllRowsKeyVals_eq_filterMap tt.cols over hx1 with ⟨hfm1, _⟩
+  rcases extractAllRowsKeyVals_eq_filterMap tt.cols over hx2 with ⟨hfm2, _⟩
+  rcases ht.perm_rows hrLow with ⟨rows1', hp, hrelP⟩
+  have hpRaw : List.Perm rawOver1 rawOver2 := by
+    rw [hfm1, hfm2]
+    have heq' := RelList.filterMap_congr (R := RowEquiv L tt.cols)
+      (fun a b hr => extractKeyVals_congr_of_low hr hoverLow) hrelP
+    exact heq' ▸ perm_filterMap _ hp
+  cases ht.wf1 with | table _ hsch1 hrWf1 =>
+  have hcols1 := fun c hc => (tableSchemaWf_cols_props hsch1).2 c hc |>.1
+  have hsort : ∀ kv ∈ rawOver1, SortableValList kv := by
+    intro kv hkv; rw [hfm1, List.mem_filterMap] at hkv
+    rcases hkv with ⟨r, hr, hkvEq⟩
+    exact extractKeyVals_sortable hd hcols1 (hrWf1.to_forall r hr) hkvEq
+  have huoEq : dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver1) =
+      dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver2) :=
+    congrArg (dedupAdjacentBy valListEq)
+      (insertionSortBy_perm_eq valListLt_irrefl valListLt_trans valListLt_trichotomy hsort hpRaw)
+  rw [← huoEq] at hfg2
+  have huoLen : ∀ ok ∈ dedupAdjacentBy valListEq (insertionSortBy valListLt rawOver1), ok.length = over.length := by
+    intro ok hok
+    have h1 := mem_dedupAdjacentBy valListEq ok _ hok
+    have h2 := mem_insertionSortBy valListLt ok rawOver1 h1
+    rw [hfm1, List.mem_filterMap] at h2
+    rcases h2 with ⟨r, _, hrEq⟩
+    exact extractKeyVals_length tt.cols over r hrEq
+  have hlowOrd : tt.orderTags.subset L = true → RelList (RowEquiv L tt.cols) tv1.rows tv2.rows := fun hord => by
     have hlr := ht.lowRows hrLow
     simp only [hord, ↓reduceIte] at hlr
-    have hmap : RelList (RowEquiv L tt.cols) (tv1.rows.map resetGM) (tv2.rows.map resetGM) :=
-      hlr.map resetGM resetGM (fun _ _ h => h)
-    have hsortLow : ∀ p ∈ sortSpec, ∀ c, tt.cols.find? (fun x => x.name == p.1) = some c → c.tags.subset L = true := by
-      intro p hp c hfc; rw [List.mem_map] at hp; rcases hp with ⟨k, hk, rfl⟩
-      exact hkeysLow k hk c hfc
-    have hs := insertionSortBy_forall2 (R := RowEquiv L tt.cols)
-      (fun _ _ _ _ ha hb => rowLtByKeys_congr_of_low ha hb hsortLow) hmap
-    apply hs.imp
-    intro _ _ hr
-    apply cellsEquiv_map_tags _ hr
-    intro c _ hsub
-    split at hsub
-    · exact hsub
-    · simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hsub; exact hsub.1.1
+    exact hlr
+  exact evalFillGapsPartitions_equiv (newRowTags := newRowTags) (orderTags := tt.orderTags)
+    hc1 hc2 htGet htColLow ⟨rows1', hp, hrelP⟩ hlowOrd hoverLow _ budget huoLen hfg1 hfg2
 
 theorem pivotWider_lowRows {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
@@ -11960,7 +18288,7 @@ theorem matchCaseVal_ni {prog : Program} {L armPc : TagSet}
     {cName1 cName2 : Ident} {tvs1 tvs2 : List (LTy × Val)}
     (hsink : ltySinksAllowed L scrutLTy = true)
     (hsProg : progSafeForNI prog L = true)
-    (heffLow : scrutLTy.effectiveTags.subset L = true)
+    (htagsLow : scrutLTy.tags.subset L = true)
     (hv : ValEquiv prog L sVal1 sVal2 scrutLTy)
     (hm1 : matchCaseVal prog sVal1 scrutLTy armPc = some (cName1, tvs1))
     (hm2 : matchCaseVal prog sVal2 scrutLTy armPc = some (cName2, tvs2)) :
@@ -11968,8 +18296,6 @@ theorem matchCaseVal_ni {prog : Program} {L armPc : TagSet}
     ∀ binders, EnvEquiv prog L
       ((List.zip binders tvs1).map (fun (bName, (bLTy, bVal)) => { name := bName, lty := bLTy, val := bVal }))
       ((List.zip binders tvs2).map (fun (bName, (bLTy, bVal)) => { name := bName, lty := bLTy, val := bVal })) := by
-  have htagsLow : scrutLTy.tags.subset L = true :=
-    TagSet.subset_trans scrutLTy.tags_subset_effectiveTags heffLow
   have hpay := hv.payload htagsLow
   unfold matchCaseVal at hm1 hm2
   cases scrutLTy with | mk sty sts =>
@@ -12010,7 +18336,7 @@ theorem matchCaseVal_ni {prog : Program} {L armPc : TagSet}
     cases hv.wf_right with | resErr hw2 =>
     simp only [ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hsink
     exact ⟨rfl, hzipOne _ u1 u2 hsink.2 (ValEquiv.mk_smart hw1 hw2 hv.safe_left hv.safe_right (fun _ => he))⟩
-  | @ctor dName cName vs1 vs2 dDecl cDecl hfd hfc _ hvs =>
+  | @ctor dName cName vs1 vs2 dDecl cDecl hfd hfc hvs =>
     simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hfd, hfc] at hm1 hm2
     rcases hvs.length_eq with ⟨hl1, hl2⟩
     simp only [hl1, hl2, beq_self_eq_true, ↓reduceIte] at hm1 hm2
@@ -12020,7 +18346,7 @@ theorem matchCaseVal_ni {prog : Program} {L armPc : TagSet}
       exact hsProg.1.1.2 dDecl (List.mem_of_find?_eq_some hfd) cDecl (List.mem_of_find?_eq_some hfc)
     refine ⟨rfl, ?_⟩
     intro binders
-    let sTags := (LTy.mk (.data dName) sts).effectiveTags.union armPc
+    let sTags := (LTy.mk (.data dName) sts).tags.union armPc
     let rec goZip (bs : List Ident) {fs : List LTy} {xs1 xs2 : List Val}
         (hfs : ltyListSinksAllowed L fs = true) (hx : ValListEquiv prog L xs1 xs2 fs) :
         EnvEquiv prog L
@@ -12181,8 +18507,8 @@ theorem evalSeq_ni {fuel : Nat} {prog : Program} {L pc : TagSet} {inSpec : Bool}
     have hhdEq := ihE hprog hsafeProg env1 env2 [] pc inSpec w1 w2 e hdLTy henv rfl (fun _ hm => nomatch hm)
       hw hp1 hp2 hc1 hc2 hes.1 hns.1 hsup.1 hre1 hre2 he (by rw [ho1]; trivial) (by rw [ho2]; trivial)
     rw [ho1, ho2] at hhdEq; rcases hhdEq with ⟨hwm, hvEq⟩
-    have hdb1 := (eval_preserves_db_all prog L fuel).1 hprog hsafeProg env1 pc w1 e hp1 hc1 hes.1 hns.1 hsup.1 hre1
-    have hdb2 := (eval_preserves_db_all prog L fuel).1 hprog hsafeProg env2 pc w2 e hp2 hc2 hes.1 hns.1 (henv.envToTyEnv_eq ▸ hsup.1) hre2
+    have hdb1 := (eval_preserves_db_all prog L fuel).1 hprog hsafeProg env1 [] pc inSpec w1 e hdLTy henv.wf_left hw.wf1 he hp1 hc1 hes.1 hns.1 hsup.1 hre1
+    have hdb2 := (eval_preserves_db_all prog L fuel).1 hprog hsafeProg env2 [] pc inSpec w2 e hdLTy henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ he) hp2 hc2 hes.1 hns.1 (henv.envToTyEnv_eq ▸ hsup.1) hre2
     rw [ho1] at hdb1; rw [ho2] at hdb2
     rcases evalSeq_ni ihE hprog hsafeProg henv hwm
       (progRespectsDB_congr hdb1.2 hp1) (progRespectsDB_congr hdb2.2 hp2)
@@ -12226,6 +18552,14 @@ private theorem match_capSecret_eq_ok {out : Outcome} {v : Val} {w : World}
     ∃ ch s w1, out = .ok (.capSecret ch s) w1 ∧ f ch s w1 = .ok v w := by
   cases out with
   | ok v0 w1 => cases v0 <;> first | contradiction | exact ⟨_, _, _, rfl, h⟩
+  | _ => contradiction
+
+private theorem match_int_eq_ok {out : Outcome} {v : Val} {w : World}
+    {f : Int → World → Outcome}
+    (h : (match out with | .ok (.int n) w1 => f n w1 | .ok _ _ => .wrong | other => other) = .ok v w) :
+    ∃ n w1, out = .ok (.int n) w1 ∧ f n w1 = .ok v w := by
+  cases out with
+  | ok v0 w1 => cases v0 <;> first | contradiction | exact ⟨_, _, rfl, h⟩
   | _ => contradiction
 
 set_option maxHeartbeats 800000 in
@@ -12337,8 +18671,8 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 henv rfl (fun _ hm => nomatch hm) hw hprogDB1 hprogDB2 henvCl1 henvCl2
                 hesafe.1.2 hens.1 hesup.1 herB1 herB2 hb (by rw [hoB1]; trivial) (by rw [hoB2]; trivial)
               rw [hoB1, hoB2] at hbEq; rcases hbEq with ⟨hwb, hbValEq⟩
-              have hbDb1 := hdb'.1 hprog hsafeProg env1 pc w1 bound hprogDB1 henvCl1 hesafe.1.2 hens.1 hesup.1 herB1
-              have hbDb2 := hdb'.1 hprog hsafeProg env2 pc w2 bound hprogDB2 henvCl2 hesafe.1.2 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herB2
+              have hbDb1 := hdb'.1 hprog hsafeProg env1 [] pc inSpec w1 bound bLTy henv.wf_left hw.wf1 hb hprogDB1 henvCl1 hesafe.1.2 hens.1 hesup.1 herB1
+              have hbDb2 := hdb'.1 hprog hsafeProg env2 [] pc inSpec w2 bound bLTy henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hb) hprogDB2 henvCl2 hesafe.1.2 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herB2
               rw [hoB1] at hbDb1; rw [hoB2] at hbDb2
               have hentryEq : EnvEquiv prog L
                   ({ name := name, lty := declLTy.addTags pc, val := bVal1 } :: env1)
@@ -12446,8 +18780,8 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               · -- Low condition (`cLTyF.tags ⊆ L`): `b1 = b2`!
                 have hpay := hcvEq.payload hcLow
                 rw [hcBool] at hpay; cases hpay
-                have hcDb1 := hdb'.1 hprog hsafeProg env1 pc w1 cond hprogDB1 henvCl1 hesafe.1.1 hens.1.1 hesup.1.1 herC1
-                have hcDb2 := hdb'.1 hprog hsafeProg env2 pc w2 cond hprogDB2 henvCl2 hesafe.1.1 hens.1.1 (henv.envToTyEnv_eq ▸ hesup.1.1) herC2
+                have hcDb1 := hdb'.1 hprog hsafeProg env1 [] pc inSpec w1 cond cLTyF henv.wf_left hw.wf1 hc hprogDB1 henvCl1 hesafe.1.1 hens.1.1 hesup.1.1 herC1
+                have hcDb2 := hdb'.1 hprog hsafeProg env2 [] pc inSpec w2 cond cLTyF henv.wf_right hw.wf2 hc2 hprogDB2 henvCl2 hesafe.1.1 hens.1.1 (henv.envToTyEnv_eq ▸ hesup.1.1) herC2
                 rw [hoC1] at hcDb1; rw [hoC2] at hcDb2
                 cases b1
                 · dsimp only at hnj1 hnj2 ⊢
@@ -12479,7 +18813,7 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           | error _ => rw [hchkSF] at hesup; nomatch hesup
           | ok scrutLTyF =>
           rw [hchkSF] at hesup; dsimp only at hesup
-          cases hspF : expectedCaseSpecs prog scrutLTyF.ty scrutLTyF.effectiveTags with
+          cases hspF : expectedCaseSpecs prog scrutLTyF.ty scrutLTyF.tags with
           | error _ => rw [hspF] at hesup; nomatch hesup
           | ok specsF =>
           rw [hspF] at hesup; simp only [Bool.and_eq_true] at hesup
@@ -12491,12 +18825,12 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           have hsLTyEq : scrutLTyF = scrutLTy := by
             have h1 := checkExpr_inSpec_true hchkSF; rw [checkExpr_inSpec_true hscChk] at h1; exact (Except.ok.inj h1).symm
           subst hsLTyEq
-          cases hsp : expectedCaseSpecs prog scrutLTyF.ty scrutLTyF.effectiveTags <;> rw [hsp] at hchk <;> try contradiction
+          cases hsp : expectedCaseSpecs prog scrutLTyF.ty scrutLTyF.tags <;> rw [hsp] at hchk <;> try contradiction
           rename_i specs; dsimp only at hchk
           have hspecsEq : specsF = specs := by rw [hsp] at hspF; exact (Except.ok.inj hspF).symm
           subst hspecsEq
           split at hchk <;> try contradiction
-          cases ha : checkCaseArms prog (envToTyEnv env1) jenv (pc.union scrutLTyF.effectiveTags) inSpec specsF arms <;> rw [ha] at hchk <;> try contradiction
+          cases ha : checkCaseArms prog (envToTyEnv env1) jenv (pc.union scrutLTyF.tags) inSpec specsF arms <;> rw [ha] at hchk <;> try contradiction
           rename_i armLTys; dsimp only at hchk
           cases armLTys <;> try contradiction
           rename_i firstLTy restLTys; dsimp only at hchk
@@ -12522,14 +18856,14 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 henv rfl (fun _ hm => nomatch hm) hw hprogDB1 hprogDB2 henvCl1 henvCl2
                 hesafe.1 hens.1 hesup.1 herS1 herS2 hscChk (by rw [hoS1]; trivial) (by rw [hoS2]; trivial)
               rw [hoS1, hoS2] at hscEq; rcases hscEq with ⟨hws, hsValEq⟩
-              have hsDb1 := hdb'.1 hprog hsafeProg env1 pc w1 scrut hprogDB1 henvCl1 hesafe.1 hens.1 hesup.1 herS1
-              have hsDb2 := hdb'.1 hprog hsafeProg env2 pc w2 scrut hprogDB2 henvCl2 hesafe.1 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herS2
+              have hsDb1 := hdb'.1 hprog hsafeProg env1 [] pc inSpec w1 scrut scrutLTyF henv.wf_left hw.wf1 hscChk hprogDB1 henvCl1 hesafe.1 hens.1 hesup.1 herS1
+              have hsDb2 := hdb'.1 hprog hsafeProg env2 [] pc inSpec w2 scrut scrutLTyF henv.wf_right hw.wf2 hscChk2 hprogDB2 henvCl2 hesafe.1 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herS2
               rw [hoS1] at hsDb1; rw [hoS2] at hsDb2
-              cases hm1 : matchCaseVal prog sVal1 scrutLTyF (pc.union scrutLTyF.effectiveTags) with
+              cases hm1 : matchCaseVal prog sVal1 scrutLTyF (pc.union scrutLTyF.tags) with
               | none => rw [hm1] at hnj1; nomatch hnj1
               | some p1 =>
                 rcases p1 with ⟨cName1, tvs1⟩; rw [hm1] at hnj1; dsimp only at hnj1 ⊢
-                cases hm2 : matchCaseVal prog sVal2 scrutLTyF (pc.union scrutLTyF.effectiveTags) with
+                cases hm2 : matchCaseVal prog sVal2 scrutLTyF (pc.union scrutLTyF.tags) with
                 | none => rw [hm2] at hnj2; nomatch hnj2
                 | some p2 =>
                   rcases p2 with ⟨cName2, tvs2⟩; rw [hm2] at hnj2; dsimp only at hnj2 ⊢
@@ -12561,15 +18895,16 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                           cases tvs with
                           | nil => exact hbase
                           | cons tv tvsTl => simp [List.zip_cons_cons, envNoSpecCalls, hp tv (.head _), ih (fun q hq => hp q (.tail _ hq))]
-                      cases heffLow : scrutLTyF.effectiveTags.subset L
-                      · -- High scrutinee: both arms run at `armPc := pc.union scrutLTyF.effectiveTags ⊈ L`!
-                        have harmHigh : (pc.union scrutLTyF.effectiveTags).subset L = false := by
-                          cases h : (pc.union scrutLTyF.effectiveTags).subset L; rfl
+                      cases heffLow : scrutLTyF.tags.subset L
+                      · -- High scrutinee: both arms run at `armPc := pc.union scrutLTyF.tags ⊈ L`!
+                        have harmHigh : (pc.union scrutLTyF.tags).subset L = false := by
+                          cases h : (pc.union scrutLTyF.tags).subset L; rfl
                           simp only [TagSet.union_subset_iff, Bool.and_eq_true] at h
                           rw [heffLow] at h; exact absurd h.2 (by decide)
-                        have hltyHigh : (LTy.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.effectiveTags))).tags.subset L = false := by
-                          cases h : (LTy.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.effectiveTags))).tags.subset L; rfl
-                          simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at h
+                        have hltyHigh : (LTy.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.tags))).tags.subset L = false := by
+                          cases h : (LTy.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.tags))).tags.subset L; rfl
+                          change ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.tags)).subset L = true at h
+                          rw [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.union_subset_iff, Bool.and_eq_true] at h
                           rw [heffLow] at h; exact absurd h.2.2 (by decide)
                         rw [hoS1] at hscWf1; cases hscWf1 with | ok hsWf1 hws1 =>
                         rw [hoS2] at hscWf2; cases hscWf2 with | ok hsWf2 hws2 =>
@@ -12577,10 +18912,10 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                         have hcEq1 : cName1 = ac1 := (beq_iff_eq.mp hbeq1).symm; subst hcEq1
                         have hbeq2 := List.find?_some hfArm2; dsimp only at hbeq2
                         have hcEq2 : cName2 = ac2 := (beq_iff_eq.mp hbeq2).symm; subst hcEq2
-                        rcases matchCaseVal_sound hsWf1 hsp (armPc := pc.union scrutLTyF.effectiveTags) with ⟨_, fLTys1, _, hm1', hsp1, htvL1, htvW1⟩
+                        rcases matchCaseVal_sound hsWf1 hsp (armPc := pc.union scrutLTyF.tags) with ⟨_, fLTys1, _, hm1', hsp1, htvL1, htvW1⟩
                         rw [hm1] at hm1'; injection hm1' with hp1; rcases hp1 with ⟨_, rfl⟩
                         rcases (checkCaseArms_props ha).2 cName1 binders1 body1 fLTys1 hfArm1 hsp1 with ⟨hbLen1, aLTy1, haMem1, hbChk1⟩
-                        rcases envWf_armEntries binders1 (fLTys1.map (fun f => f.addTags (pc.union scrutLTyF.effectiveTags))) (tvs1.map Prod.snd) tvs1 env1 (by simp [hbLen1]) htvL1 rfl htvW1 henv.wf_left with ⟨haEnvWf1, haTyEq1⟩
+                        rcases envWf_armEntries binders1 (fLTys1.map (fun f => f.addTags (pc.union scrutLTyF.tags))) (tvs1.map Prod.snd) tvs1 env1 (by simp [hbLen1]) htvL1 rfl htvW1 henv.wf_left with ⟨haEnvWf1, haTyEq1⟩
                         rw [extendTyEnv, ← haTyEq1] at hbChk1
                         have hscSink := checkExpr_sinksAllowed hsafeProg (envSafeForNI_imp_tyEnv henv.safe_left) rfl hesafe.1 hens.1 hscChk
                         have haEnvSafe1 := envSafeForNI_armEntries binders1 hsafeProg hscSink hsValEq.safe_left hm1 henv.safe_left
@@ -12589,11 +18924,11 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                         have hb1Ns : exprNoSpecCalls prog body1 = true := hcaseArmNs arms (List.mem_of_find?_eq_some hfArm1) hens.2
                         rcases hsc'.1 hprog hsafeProg _ jenv _ inSpec ws1 body1 aLTy1 haEnvWf1 haEnvSafe1 haEnvNs1 hjenvSafe hws1 hb1Safe hb1Ns hbChk1 with ⟨hsB1, _, hcB1⟩
                         have hwfB1 := hsound'.2.2.1 hprog _ jenv _ inSpec ws1 body1 aLTy1 haEnvWf1 hws1 hbChk1
-                        have ha2 : checkCaseArms prog (envToTyEnv env2) jenv (pc.union scrutLTyF.effectiveTags) inSpec specsF arms = .ok (firstLTy :: restLTys) := henv.envToTyEnv_eq ▸ ha
-                        rcases matchCaseVal_sound hsWf2 hsp (armPc := pc.union scrutLTyF.effectiveTags) with ⟨_, fLTys2, _, hm2', hsp2, htvL2, htvW2⟩
+                        have ha2 : checkCaseArms prog (envToTyEnv env2) jenv (pc.union scrutLTyF.tags) inSpec specsF arms = .ok (firstLTy :: restLTys) := henv.envToTyEnv_eq ▸ ha
+                        rcases matchCaseVal_sound hsWf2 hsp (armPc := pc.union scrutLTyF.tags) with ⟨_, fLTys2, _, hm2', hsp2, htvL2, htvW2⟩
                         rw [hm2] at hm2'; injection hm2' with hp2; rcases hp2 with ⟨_, rfl⟩
                         rcases (checkCaseArms_props ha2).2 cName2 binders2 body2 fLTys2 hfArm2 hsp2 with ⟨hbLen2, aLTy2, haMem2, hbChk2⟩
-                        rcases envWf_armEntries binders2 (fLTys2.map (fun f => f.addTags (pc.union scrutLTyF.effectiveTags))) (tvs2.map Prod.snd) tvs2 env2 (by simp [hbLen2]) htvL2 rfl htvW2 henv.wf_right with ⟨haEnvWf2, haTyEq2⟩
+                        rcases envWf_armEntries binders2 (fLTys2.map (fun f => f.addTags (pc.union scrutLTyF.tags))) (tvs2.map Prod.snd) tvs2 env2 (by simp [hbLen2]) htvL2 rfl htvW2 henv.wf_right with ⟨haEnvWf2, haTyEq2⟩
                         rw [extendTyEnv, ← haTyEq2] at hbChk2
                         have haEnvSafe2 := envSafeForNI_armEntries binders2 hsafeProg hscSink hsValEq.safe_right hm2 henv.safe_right
                         have haEnvNs2 := htvNsZip (bs := binders2) (matchCaseVal_noSpecCalls (valClosureSafe_imp_noSpecCalls hsDb2.1) hm2) henvNs2
@@ -12605,13 +18940,13 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                         have hty2Eq : aLTy2.ty = firstLTy.ty := by rcases List.mem_cons.mp haMem2 with rfl | hr; rfl; exact hallRestTy aLTy2 hr
                         have hcB1' := hcB1 harmHigh; have hcB2' := hcB2 harmHigh
                         apply joinOutcomeEquiv_of_high hws hltyHigh hnj1 hnj2
-                        · cases ho : eval fuel' prog _ (pc.union scrutLTyF.effectiveTags) ws1 body1 <;> rw [ho] at hnj1 hcB1' <;> first | contradiction | exact hcB1'
-                        · cases ho : eval fuel' prog _ (pc.union scrutLTyF.effectiveTags) ws2 body2 <;> rw [ho] at hnj2 hcB2' <;> first | contradiction | exact hcB2'
+                        · cases ho : eval fuel' prog _ (pc.union scrutLTyF.tags) ws1 body1 <;> rw [ho] at hnj1 hcB1' <;> first | contradiction | exact hcB1'
+                        · cases ho : eval fuel' prog _ (pc.union scrutLTyF.tags) ws2 body2 <;> rw [ho] at hnj2 hcB2' <;> first | contradiction | exact hcB2'
                         · intro v w' ho; rw [ho] at hwfB1 hsB1; cases hwfB1 with | ok hv _ => exact ⟨hty1Eq ▸ hv, hsB1⟩
                         · intro v w' ho; rw [ho] at hwfB2 hsB2; cases hwfB2 with | ok hv _ => exact ⟨hty2Eq ▸ hv, hsB2⟩
                         · exact fun lbl vs w' ho => hjmp'.1 hprog _ jenv _ inSpec ws1 body1 aLTy1 lbl vs w' haEnvWf1 hws1 hbChk1 harmHigh ho
                         · exact fun lbl vs w' ho => hjmp'.1 hprog _ jenv _ inSpec ws2 body2 aLTy2 lbl vs w' haEnvWf2 hws2 hbChk2 harmHigh ho
-                      · -- Low scrutinee (`scrutLTyF.effectiveTags ⊆ L`): same constructor `cName1 = cName2` & `EnvEquiv`!
+                      · -- Low scrutinee (`scrutLTyF.tags ⊆ L`): same constructor `cName1 = cName2` & `EnvEquiv`!
                         have hscSink := checkExpr_sinksAllowed hsafeProg (envSafeForNI_imp_tyEnv henv.safe_left) rfl hesafe.1 hens.1 hscChk
                         rcases matchCaseVal_ni hscSink hsafeProg heffLow hsValEq hm1 hm2 with ⟨hcEq, hbindEq⟩
                         subst hcEq
@@ -12619,10 +18954,10 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                         rw [hoS1] at hscWf1; cases hscWf1 with | ok hsWf1 _ =>
                         have hbeq1 := List.find?_some hfArm1; dsimp only at hbeq1
                         have hcEq1 : cName1 = ac1 := (beq_iff_eq.mp hbeq1).symm; subst hcEq1
-                        rcases matchCaseVal_sound hsWf1 hsp (armPc := pc.union scrutLTyF.effectiveTags) with ⟨_, fLTys, _, hm1', hsp1, htvL1, htvW1⟩
+                        rcases matchCaseVal_sound hsWf1 hsp (armPc := pc.union scrutLTyF.tags) with ⟨_, fLTys, _, hm1', hsp1, htvL1, htvW1⟩
                         rw [hm1] at hm1'; injection hm1' with hp1; rcases hp1 with ⟨_, rfl⟩
                         rcases (checkCaseArms_props ha).2 cName1 binders1 body1 fLTys hfArm1 hsp1 with ⟨hbLen, aLTy, haMem, hbChk⟩
-                        rcases envWf_armEntries binders1 (fLTys.map (fun f => f.addTags (pc.union scrutLTyF.effectiveTags))) (tvs1.map Prod.snd) tvs1 env1 (by simp [hbLen]) htvL1 rfl htvW1 henv.wf_left with ⟨_, haTyEq⟩
+                        rcases envWf_armEntries binders1 (fLTys.map (fun f => f.addTags (pc.union scrutLTyF.tags))) (tvs1.map Prod.snd) tvs1 env1 (by simp [hbLen]) htvL1 rfl htvW1 henv.wf_left with ⟨_, haTyEq⟩
                         rw [extendTyEnv, ← haTyEq] at hbChk
                         have htvCl1 := matchCaseVal_closureSafe (valClosureSafe_congr hsDb1.2 hsDb1.1) hm1
                         have htvCl2 := matchCaseVal_closureSafe (valClosureSafe_congr hsDb2.2 hsDb2.1) hm2
@@ -12634,10 +18969,10 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                           | cons _ bsTl ih => cases tvs with | nil => trivial | cons tv tvsTl => exact ⟨hp tv (.head _), ih tvsTl (fun q hq => hp q (.tail _ hq))⟩
                         have harmProps : ∀ (as1 : List CaseArm), CaseArm.mk cName1 binders1 body1 ∈ as1 →
                             caseArmsSafeForNI L as1 = true → caseArmsNoSpecCalls prog as1 = true →
-                            caseArmsSuppressSafe prog L (envToTyEnv env1) (pc.union scrutLTyF.effectiveTags) specsF as1 = true →
+                            caseArmsSuppressSafe prog L (envToTyEnv env1) (pc.union scrutLTyF.tags) specsF as1 = true →
                             armsRespectsDB w1 as1 → armsRespectsDB w2 as1 →
                             exprSafeForNI L body1 = true ∧ exprNoSpecCalls prog body1 = true ∧
-                            exprSuppressSafe prog L (extendTyEnv (envToTyEnv env1) (List.zip binders1 (fLTys.map (fun f => f.addTags (pc.union scrutLTyF.effectiveTags))))) (pc.union scrutLTyF.effectiveTags) body1 = true ∧
+                            exprSuppressSafe prog L (extendTyEnv (envToTyEnv env1) (List.zip binders1 (fLTys.map (fun f => f.addTags (pc.union scrutLTyF.tags))))) (pc.union scrutLTyF.tags) body1 = true ∧
                             exprRespectsDB w1 body1 ∧ exprRespectsDB w2 body1 := by
                           intro as1 hm0 hs0 hn0 hsu0 hr10 hr20; induction as1 with
                           | nil => nomatch hm0
@@ -12655,7 +18990,7 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                               exact ⟨hs0.1, hn0.1, hsu0.1, hr10.1, hr20.1⟩
                             · exact ih htl hs0.2 hn0.2 hsu0.2 hr10.2 hr20.2
                         rcases harmProps arms (List.mem_of_find?_eq_some hfArm1) hesafe.2 hens.2 hesup.2 herA1 herA2 with ⟨hbSafe, hbNs, hbSup, hbr1, hbr2⟩
-                        have hsubArm : ltySubtype aLTy (.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.effectiveTags))) = true := by
+                        have hsubArm : ltySubtype aLTy (.mk firstLTy.ty ((TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)).union (pc.union scrutLTyF.tags))) = true := by
                           have htyEq : aLTy.ty = firstLTy.ty := by rcases List.mem_cons.mp haMem with rfl | hr; rfl; exact hallRestTy aLTy hr
                           have htagsSub : aLTy.tags.subset (TagSet.unionList ((firstLTy :: restLTys).map LTy.tags)) = true := by
                             rw [TagSet.subset_iff]; intro t htMem
@@ -12731,8 +19066,8 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           cases hfvWf1 with | @closure params1 _ _ bodyLTy1 body1 capEnv1 hcapWf1 hbChk1 hbSub1 =>
           cases hfvWf2 with | @closure params2 _ _ bodyLTy2 body2 capEnv2 hcapWf2 hbChk2 hbSub2 =>
           dsimp only at hnj1 hnj2 ⊢
-          have hfDb1 := hdb'.1 hprog hsafeProg env1 pc w1 fnExpr hprogDB1 henvCl1 hesafe.1 hens.1 hesup.1 herF1
-          have hfDb2 := hdb'.1 hprog hsafeProg env2 pc w2 fnExpr hprogDB2 henvCl2 hesafe.1 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herF2
+          have hfDb1 := hdb'.1 hprog hsafeProg env1 [] pc inSpec w1 fnExpr _ henv.wf_left hw.wf1 hf hprogDB1 henvCl1 hesafe.1 hens.1 hesup.1 herF1
+          have hfDb2 := hdb'.1 hprog hsafeProg env2 [] pc inSpec w2 fnExpr _ henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hf) hprogDB2 henvCl2 hesafe.1 hens.1 (henv.envToTyEnv_eq ▸ hesup.1) herF2
           rw [hoF1] at hfDb1; rw [hoF2] at hfDb2
           cases hseq1 : evalSeq (eval fuel' prog env1 pc) wf1 args with
           | aborted out =>
@@ -12769,14 +19104,18 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               simp only [hlen1, hlen2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hnj1 hnj2 ⊢
               have hargsSub : ValListEquiv prog L argVals1 argVals2 (params1.map Prod.snd) :=
                 hargsEq.subtype_zip harity hzipSub
-              have hseqStep1 := fun w' e' hww' hs' hns' hsup' hr' =>
-                hdb'.1 hprog hsafeProg env1 pc w' e' (progRespectsDB_congr hww' (progRespectsDB_congr hfDb1.2 hprogDB1))
+              have hseqStep1 := fun w' e' eLTy hww' hw' he' hs' hns' hsup' hr' =>
+                hdb'.1 hprog hsafeProg env1 [] pc inSpec w' e' eLTy henv.wf_left hw' he'
+                  (progRespectsDB_congr hww' (progRespectsDB_congr hfDb1.2 hprogDB1))
                   (envClosureSafe_congr hww' (envClosureSafe_congr hfDb1.2 henvCl1)) hs' hns' hsup' hr'
-              have hseqStep2 := fun w' e' hww' hs' hns' hsup' hr' =>
-                hdb'.1 hprog hsafeProg env2 pc w' e' (progRespectsDB_congr hww' (progRespectsDB_congr hfDb2.2 hprogDB2))
-                  (envClosureSafe_congr hww' (envClosureSafe_congr hfDb2.2 henvCl2)) hs' hns' (henv.envToTyEnv_eq ▸ hsup') hr'
-              have hsDb1 := evalSeq_db_and_closureSafe (eval fuel' prog env1 pc) hseqStep1 (WorldDBSame.refl wf1) hesafe.2 hens.2 hesup.2 (listRespectsDB_congr hfDb1.2 herA1)
-              have hsDb2 := evalSeq_db_and_closureSafe (eval fuel' prog env2 pc) hseqStep2 (WorldDBSame.refl wf2) hesafe.2 hens.2 hesup.2 (listRespectsDB_congr hfDb2.2 herA2)
+              have hseqStep2 := fun w' e' eLTy hww' hw' he' hs' hns' hsup' hr' =>
+                hdb'.1 hprog hsafeProg env2 [] pc inSpec w' e' eLTy henv.wf_right hw' he'
+                  (progRespectsDB_congr hww' (progRespectsDB_congr hfDb2.2 hprogDB2))
+                  (envClosureSafe_congr hww' (envClosureSafe_congr hfDb2.2 henvCl2)) hs' hns' hsup' hr'
+              have hseqSnd1 := fun w' e' eLTy hw' he' => hsound'.2.2.1 hprog env1 [] pc inSpec w' e' eLTy henv.wf_left hw' he'
+              have hseqSnd2 := fun w' e' eLTy hw' he' => hsound'.2.2.1 hprog env2 [] pc inSpec w' e' eLTy henv.wf_right hw' he'
+              have hsDb1 := evalSeq_db_and_closureSafe (eval fuel' prog env1 pc) hseqStep1 hseqSnd1 (WorldDBSame.refl wf1) hwf.wf1 ha hesafe.2 hens.2 hesup.2 (listRespectsDB_congr hfDb1.2 herA1)
+              have hsDb2 := evalSeq_db_and_closureSafe (eval fuel' prog env2 pc) hseqStep2 hseqSnd2 (WorldDBSame.refl wf2) hwf.wf2 (henv.envToTyEnv_eq ▸ ha) hesafe.2 hens.2 (henv.envToTyEnv_eq ▸ hesup.2) (listRespectsDB_congr hfDb2.2 herA2)
               rw [hseq1] at hsDb1; rw [hseq2] at hsDb2
               have hw1a := hfDb1.2.trans hsDb1.2
               have hw2a := hfDb2.2.trans hsDb2.2
@@ -12915,12 +19254,16 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 · exact ⟨hm.1.1.1, hm.1.2, hm.2⟩
               have hfNs : exprNoSpecCalls prog fDecl.body = true :=
                 checkExpr_noSpecCalls (hnotSpec ▸ hbChk)
-              have hseqStep1 := fun w' e' hww' hs' hns' hsup' hr' =>
-                hdb'.1 hprog hsafeProg env1 pc w' e' (progRespectsDB_congr hww' hprogDB1) (envClosureSafe_congr hww' henvCl1) hs' hns' hsup' hr'
-              have hseqStep2 := fun w' e' hww' hs' hns' hsup' hr' =>
-                hdb'.1 hprog hsafeProg env2 pc w' e' (progRespectsDB_congr hww' hprogDB2) (envClosureSafe_congr hww' henvCl2) hs' hns' (henv.envToTyEnv_eq ▸ hsup') hr'
-              have hsDb1 := evalSeq_db_and_closureSafe (eval fuel' prog env1 pc) hseqStep1 (WorldDBSame.refl w1) hesafe hensArgs hesup her1
-              have hsDb2 := evalSeq_db_and_closureSafe (eval fuel' prog env2 pc) hseqStep2 (WorldDBSame.refl w2) hesafe hensArgs hesup her2
+              have hseqStep1 := fun w' e' eLTy hww' hw' he' hs' hns' hsup' hr' =>
+                hdb'.1 hprog hsafeProg env1 [] pc inSpec w' e' eLTy henv.wf_left hw' he'
+                  (progRespectsDB_congr hww' hprogDB1) (envClosureSafe_congr hww' henvCl1) hs' hns' hsup' hr'
+              have hseqStep2 := fun w' e' eLTy hww' hw' he' hs' hns' hsup' hr' =>
+                hdb'.1 hprog hsafeProg env2 [] pc inSpec w' e' eLTy henv.wf_right hw' he'
+                  (progRespectsDB_congr hww' hprogDB2) (envClosureSafe_congr hww' henvCl2) hs' hns' hsup' hr'
+              have hseqSnd1 := fun w' e' eLTy hw' he' => hsound'.2.2.1 hprog env1 [] pc inSpec w' e' eLTy henv.wf_left hw' he'
+              have hseqSnd2 := fun w' e' eLTy hw' he' => hsound'.2.2.1 hprog env2 [] pc inSpec w' e' eLTy henv.wf_right hw' he'
+              have hsDb1 := evalSeq_db_and_closureSafe (eval fuel' prog env1 pc) hseqStep1 hseqSnd1 (WorldDBSame.refl w1) hw.wf1 ha hesafe hensArgs hesup her1
+              have hsDb2 := evalSeq_db_and_closureSafe (eval fuel' prog env2 pc) hseqStep2 hseqSnd2 (WorldDBSame.refl w2) hw.wf2 (henv.envToTyEnv_eq ▸ ha) hesafe hensArgs (henv.envToTyEnv_eq ▸ hesup) her2
               rw [hseq1] at hsDb1; rw [hseq2] at hsDb2
               have hcallEnvEq : EnvEquiv prog L
                   ((List.zip fDecl.params argVals1).reverse.map (fun ((pName, pLTy), aVal) => { name := pName, lty := pLTy, val := aVal }))
@@ -13028,8 +19371,8 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               hesafe.2 hens.2 hesup.2 herB1 herB2 hbChk hnjB1 hnjB2).subtype hbSub
             have hbWf1 := hsound'.2.2.1 hprog env1 ((label, sig) :: jenv) pc inSpec w1 body bLTy henv.wf_left hw.wf1 hbChk
             have hbWf2 := hsound'.2.2.1 hprog env2 ((label, sig) :: jenv) pc inSpec w2 body bLTy henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hbChk)
-            have hbDb1 := hdb'.1 hprog hsafeProg env1 pc w1 body hprogDB1 henvCl1 hesafe.2 hens.2 hesup.2 herB1
-            have hbDb2 := hdb'.1 hprog hsafeProg env2 pc w2 body hprogDB2 henvCl2 hesafe.2 hens.2 (henv.envToTyEnv_eq ▸ hesup.2) herB2
+            have hbDb1 := hdb'.1 hprog hsafeProg env1 ((label, sig) :: jenv) pc inSpec w1 body bLTy henv.wf_left hw.wf1 hbChk hprogDB1 henvCl1 hesafe.2 hens.2 hesup.2 herB1
+            have hbDb2 := hdb'.1 hprog hsafeProg env2 ((label, sig) :: jenv) pc inSpec w2 body bLTy henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hbChk) hprogDB2 henvCl2 hesafe.2 hens.2 (henv.envToTyEnv_eq ▸ hesup.2) herB2
             cases hjpLow : joinPc.subset L
             · -- High `joinPc`: if both jump to `lbl1 = lbl2 ≠ label` at low `joinPc` (`Or.inl`), lockstep outer jump;
               -- otherwise `lty.tags ⊈ L`, any `evalJoinLoop` is world-confined & jumps high in `jenv`!
@@ -13430,33 +19773,23 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 .ctor hfd hfc (valListWf_of_zip_tyEq hvsEq.wf_right harity htyAll)
               refine ⟨hwa, ValEquiv.mk_smart hcWf1 hcWf2 hvsEq.safe_left hvsEq.safe_right (fun hlow => ?_)⟩
               simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hlow
-              have hfSorts : ∀ f ∈ cDecl.fields, isSortableTy f.ty = true := by
-                unfold progDatasSortableForNI at hd
-                simp only [List.all_eq_true] at hd
-                exact fun f hf => hd dDecl (List.mem_of_find?_eq_some hfd) cDecl (List.mem_of_find?_eq_some hfc) f hf
-              have hvsIdent : vs1 = vs2 := by
-                let rec goEq {xs1 xs2 : List Val} {as1 fs : List LTy}
-                    (hx : ValListEquiv prog L xs1 xs2 as1) (hl : as1.length = fs.length)
-                    (ht : ∀ p ∈ List.zip as1 fs, p.1.ty = p.2.ty)
-                    (hfs : ∀ f ∈ fs, isSortableTy f.ty = true)
-                    (heff : ∀ a ∈ as1, a.effectiveTags.subset L = true) : xs1 = xs2 := by
-                  cases hx with
-                  | nil => rfl
-                  | @cons x1 x2 _ _ a _ hhd htl =>
-                    cases fs with
-                    | nil => simp at hl
-                    | cons f fsTl =>
-                      have haS : isSortableTy a.ty = true := ht (a, f) (.head _) ▸ hfs f (.head _)
-                      exact congrArg2 List.cons
-                        (hhd.effectiveTags_sortable_eq hd haS (heff a (.head _)))
-                        (goEq htl (Nat.succ.inj hl) (fun p hp => ht p (.tail _ hp))
-                          (fun g hg => hfs g (.tail _ hg)) (fun b hb => heff b (.tail _ hb)))
-                exact goEq hvsEq harity htyAll hfSorts (fun a ha => hlow.1 a.effectiveTags (List.mem_map_of_mem ha))
-              subst hvsIdent
-              cases hcWf1 with | ctor hfd' hfc' hvsC =>
-              rw [hfd] at hfd'; injection hfd' with ed; subst ed
-              rw [hfc] at hfc'; injection hfc' with ec; subst ec
-              exact .ctor hfd hfc rfl (ValListEquiv.refl_of_sortable hd hvsC (isSortableLTyList_of_forall hfSorts))
+              let rec goCast {xs1 xs2 : List Val} {as1 fs : List LTy}
+                  (hx : ValListEquiv prog L xs1 xs2 as1) (hl : as1.length = fs.length)
+                  (ht : ∀ p ∈ List.zip as1 fs, p.1.ty = p.2.ty)
+                  (hdiff : ∀ p ∈ List.zip as1 fs, (p.1.tags.diff p.2.tags).subset L = true) :
+                  ValListEquiv prog L xs1 xs2 fs := by
+                cases hx with
+                | nil => cases fs with | nil => exact .nil | cons _ _ => simp at hl
+                | @cons x1 x2 _ _ a _ hhd htl =>
+                  cases fs with
+                  | nil => simp at hl
+                  | cons f fsTl =>
+                    have htyE : a.ty = f.ty := ht (a, f) (.head _)
+                    exact .cons
+                      (ValEquiv.mk_smart (htyE ▸ hhd.wf_left) (htyE ▸ hhd.wf_right) hhd.safe_left hhd.safe_right
+                        (fun hfLow => htyE ▸ hhd.payload (diff_subset_of_subset_L hfLow (hdiff (a, f) (.head _)))))
+                      (goCast htl (Nat.succ.inj hl) (fun p hp => ht p (.tail _ hp)) (fun p hp => hdiff p (.tail _ hp)))
+              exact .ctor hfd hfc (goCast hvsEq harity htyAll (fun p hp => hlow.1 _ (List.mem_map_of_mem hp)))
         | tableLit schema rows =>
           have hwfOut1 := hsound.2.2.1 hprog env1 jenv pc inSpec w1 _ _ henv.wf_left hw.wf1 hchkOrig
           unfold eval at hwfOut1
@@ -13605,7 +19938,6 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           dsimp only at hnj1
           unfold checkExpr at hchk
           split at hchk <;> try contradiction
-          split at hchk <;> try contradiction
           simp only [bind, Except.bind] at hchk
           cases hmChk : checkExpr prog (envToTyEnv env1) [] pc inSpec msgExpr <;> rw [hmChk] at hchk <;> try contradiction
           have hmWf := hsound'.2.2.1 hprog env1 [] pc inSpec w1 msgExpr _ henv.wf_left hw.wf1 hmChk
@@ -13674,8 +20006,8 @@ private theorem joinLoop_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
         have hrEq := (ihE hprog hsafeProg curEnv1 curEnv2 ((label, sig) :: jenv) joinPc inSpec w1 w2 rhs rLTy
           henvCur hjenv'Safe hjenv'Sub hw hpDB1 hpDB2 hcCl1 hcCl2 hrSafe hrNs (hcurTy1.symm ▸ hrSup) hrr1 hrr2
           (hcurTy1 ▸ hrChk) hnjR1 hnjR2).subtype hrSub
-        have hrDb1 := hdb'.1 hprog hsafeProg curEnv1 joinPc w1 rhs hpDB1 hcCl1 hrSafe hrNs (hcurTy1.symm ▸ hrSup) hrr1
-        have hrDb2 := hdb'.1 hprog hsafeProg curEnv2 joinPc w2 rhs hpDB2 hcCl2 hrSafe hrNs ((henvCur.envToTyEnv_eq ▸ hcurTy1).symm ▸ hrSup) hrr2
+        have hrDb1 := hdb'.1 hprog hsafeProg curEnv1 ((label, sig) :: jenv) joinPc inSpec w1 rhs rLTy henvCur.wf_left hw.wf1 (hcurTy1 ▸ hrChk) hpDB1 hcCl1 hrSafe hrNs (hcurTy1.symm ▸ hrSup) hrr1
+        have hrDb2 := hdb'.1 hprog hsafeProg curEnv2 ((label, sig) :: jenv) joinPc inSpec w2 rhs rLTy henvCur.wf_right hw.wf2 (hcurTy2 ▸ hbase.envToTyEnv_eq ▸ hrChk) hpDB2 hcCl2 hrSafe hrNs ((henvCur.envToTyEnv_eq ▸ hcurTy1).symm ▸ hrSup) hrr2
         rcases hrEq with ⟨hwr, hrPay⟩
         cases hoR1 : eval fuel' prog curEnv1 joinPc w1 rhs <;> rw [hoR1] at hnjR1 hnj1 hrDb1 hwr hrPay <;> try contradiction
         all_goals (cases hoR2 : eval fuel' prog curEnv2 joinPc w2 rhs <;> rw [hoR2] at hnjR2 hnj2 hrDb2 hwr hrPay <;> try contradiction)
@@ -13929,6 +20261,758 @@ private theorem cellsEquiv_wrapAggCells {L pc : TagSet} (hpc : pc.subset L = tru
         exact hv hsub
       · exact hv (hclear c (.head _) (by simp [hak, hb]))
 
+/-! ### `SuppressSmallCells`, `Shuffle`, `DedupeBy`, `SummaryPost`, `PivotLonger` NI Helpers -/
+
+private theorem suppressSmallCellsKeep_congr {L : TagSet} {cols : List ColSpec}
+    {byCols : List Ident} {minK : Nat} {distinctBy : Option Ident}
+    (hbyLow : ∀ k ∈ byCols, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    (hdkLow : ∀ d, distinctBy = some d → ∀ i c, lookupColIdx? cols d = some (i, c) → c.tags.subset L = true)
+    {rows1 rows2 : List TableRow}
+    (hrows : RelList (RowEquiv L cols) rows1 rows2) :
+    ∀ {r1 r2 : TableRow}, RowEquiv L cols r1 r2 →
+      suppressSmallCellsKeep { cols := cols, rows := rows1 } byCols minK distinctBy r1 =
+      suppressSmallCellsKeep { cols := cols, rows := rows2 } byCols minK distinctBy r2 := by
+  intro r1 r2 hr
+  unfold suppressSmallCellsKeep
+  dsimp only
+  have hkEq := extractKeyVals_congr_of_low hr hbyLow
+  rw [hkEq]
+  cases extractKeyVals cols byCols r2 with
+  | none => rfl
+  | some key =>
+    dsimp only
+    have hgrp : RelList (RowEquiv L cols)
+        (rows1.filter (fun r => match extractKeyVals cols byCols r with | none => false | some k2 => valListEq k2 key))
+        (rows2.filter (fun r => match extractKeyVals cols byCols r with | none => false | some k2 => valListEq k2 key)) :=
+      hrows.filter_congr (fun a b hab => by rw [extractKeyVals_congr_of_low hab hbyLow])
+    cases hdby : distinctBy with
+    | none => exact congrArg (fun n => decide (n ≥ minK)) hgrp.length_eq
+    | some d =>
+      dsimp only
+      refine congrArg (fun n => decide (n ≥ minK)) ?_
+      have hresEq : ∀ (o : Option (Nat × ColSpec)),
+          o = lookupColIdx? cols d →
+          (match o with
+           | none => 0
+           | some (di, _) =>
+             (List.foldl (fun (acc : List Val) (r2 : TableRow) =>
+               match (match (r2.cells[di]? : Option Val) with
+                      | some Val.optNone | none => none
+                      | some (Val.optSome inner) => some inner
+                      | some v => some v) with
+               | none => acc
+               | some v => if acc.any (fun x => valEq x v) then acc else v :: acc) []
+               (rows1.filter (fun r => match extractKeyVals cols byCols r with | none => false | some k2 => valListEq k2 key))).length) =
+          (match o with
+           | none => 0
+           | some (di, _) =>
+             (List.foldl (fun (acc : List Val) (r2 : TableRow) =>
+               match (match (r2.cells[di]? : Option Val) with
+                      | some Val.optNone | none => none
+                      | some (Val.optSome inner) => some inner
+                      | some v => some v) with
+               | none => acc
+               | some v => if acc.any (fun x => valEq x v) then acc else v :: acc) []
+               (rows2.filter (fun r => match extractKeyVals cols byCols r with | none => false | some k2 => valListEq k2 key))).length) := by
+        intro o ho
+        cases o with
+        | none => rfl
+        | some p =>
+          rcases p with ⟨di, cD⟩
+          have hcDLow := hdkLow d hdby di cD ho.symm
+          have hdiGet := (lookupColIdx?_props ho.symm).1
+          let stepFn : List Val → TableRow → List Val := fun acc r2 =>
+            let cellOpt : Option Val :=
+              match (r2.cells[di]? : Option Val) with
+              | some Val.optNone | none => none
+              | some (Val.optSome inner) => some inner
+              | some v => some v
+            match cellOpt with
+            | none => acc
+            | some v => if acc.any (fun x => valEq x v) then acc else v :: acc
+          let rec hfoldEq : ∀ (acc : List Val) {as1 bs1 : List TableRow},
+              RelList (RowEquiv L cols) as1 bs1 →
+              as1.foldl stepFn acc = bs1.foldl stepFn acc
+            | acc, _, _, .nil => rfl
+            | acc, a :: _, b :: _, .cons hab htl => by
+              have hcell := hab.getElem?_eq hdiGet hcDLow
+              simp only [List.foldl_cons, stepFn, hcell]
+              exact hfoldEq _ htl
+          dsimp only
+          rw [hfoldEq [] hgrp]
+      exact hresEq (lookupColIdx? cols d) rfl
+
+private theorem relList_set {α β : Type} {R : α → β → Prop} {a : α} {b : β}
+    (hab : R a b) : ∀ (i : Nat) {xs : List α} {ys : List β},
+      RelList R xs ys → RelList R (xs.set i a) (ys.set i b)
+  | _, _, _, .nil => .nil
+  | 0, _ :: _, _ :: _, .cons _ htl => .cons hab htl
+  | n + 1, _ :: _, _ :: _, .cons hd htl => .cons hd (relList_set hab n htl)
+
+private theorem relList_getElem {α β : Type} {R : α → β → Prop} :
+    ∀ {xs : List α} {ys : List β} {i : Nat} (hx : i < xs.length) (hy : i < ys.length),
+      RelList R xs ys → R xs[i] ys[i]
+  | _ :: _, _ :: _, 0, _, _, .cons hd _ => hd
+  | _ :: _, _ :: _, _ + 1, hx, hy, .cons _ htl =>
+    relList_getElem (Nat.lt_of_succ_lt_succ hx) (Nat.lt_of_succ_lt_succ hy) htl
+
+private theorem relList_listSwap {α β : Type} {R : α → β → Prop} (i j : Nat)
+    {xs : List α} {ys : List β} (hrel : RelList R xs ys) :
+    RelList R (listSwap i j xs) (listSwap i j ys) := by
+  have hlen := hrel.length_eq
+  unfold listSwap
+  split
+  · rename_i h
+    have h' : i < ys.length ∧ j < ys.length ∧ i ≠ j := ⟨hlen ▸ h.1, hlen ▸ h.2.1, h.2.2⟩
+    split
+    · exact relList_set (relList_getElem h.1 h'.1 hrel) j (relList_set (relList_getElem h.2.1 h'.2.1 hrel) i hrel)
+    · contradiction
+  · rename_i h
+    split
+    · rename_i h'; rw [← hlen] at h'; contradiction
+    · exact hrel
+
+private theorem relList_shuffleLoop {R : TableRow → TableRow → Prop} :
+    ∀ (i : Nat) (st : UInt64) {rows1 rows2 : List TableRow},
+      RelList R rows1 rows2 →
+      RelList R (shuffleLoop i st rows1) (shuffleLoop i st rows2)
+  | 0, _, _, _, hrel => hrel
+  | k + 1, st, _, _, hrel => by
+    simp only [shuffleLoop]
+    exact relList_shuffleLoop k _ (relList_listSwap (k + 1) _ hrel)
+
+private theorem relList_shuffleTableRows {R : TableRow → TableRow → Prop}
+    {s1 s2 : Int} (hs : s1 = s2) {rows1 rows2 : List TableRow}
+    (hclean : RelList R (rows1.map (fun r => { r with groupMeta := none }))
+                        (rows2.map (fun r => { r with groupMeta := none }))) :
+    RelList R (shuffleTableRows s1 rows1) (shuffleTableRows s2 rows2) := by
+  subst hs
+  unfold shuffleTableRows
+  have hlen : (rows1.map (fun r => { r with groupMeta := none })).length =
+      (rows2.map (fun r => { r with groupMeta := none })).length := hclean.length_eq
+  dsimp only
+  generalize (rows1.map (fun r => { r with groupMeta := none })).length = n1 at hlen ⊢
+  rw [← hlen]
+  cases n1 with
+  | zero => exact hclean
+  | succ m =>
+    cases m with
+    | zero => exact hclean
+    | succ k => exact relList_shuffleLoop (k + 1) (seedFromInt s1) hclean
+
+private theorem dedupeOrderLt_congr {L : TagSet} {cols : List ColSpec}
+    {a1 a2 b1 b2 : TableRow} (ha : RowEquiv L cols a1 a2) (hb : RowEquiv L cols b1 b2) :
+    ∀ {orderBy : List (Ident × SortDir)},
+      (∀ k ∈ orderBy.map Prod.fst, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true) →
+      dedupeOrderLt cols orderBy a1 b1 = dedupeOrderLt cols orderBy a2 b2
+  | [], _ => rfl
+  | (k, dir) :: rest, hlow => by
+    unfold dedupeOrderLt
+    cases hlk : lookupColIdx? cols k with
+    | none => rfl
+    | some p =>
+      rcases p with ⟨idx, cSpec⟩
+      have hfind : cols.find? (fun x => x.name == k) = some cSpec := by
+        rw [← lookupColIdx?_snd_eq_find?, hlk]; rfl
+      have hcLow := hlow k (.head _) cSpec hfind
+      have hget := (lookupColIdx?_props hlk).1
+      have haEq := ha.getElem?_eq hget hcLow
+      have hbEq := hb.getElem?_eq hget hcLow
+      simp only [bind, Option.bind, haEq, hbEq]
+      cases a2.cells[idx]? with
+      | none => rfl
+      | some vNew =>
+        cases b2.cells[idx]? with
+        | none => rfl
+        | some vOld =>
+          dsimp only
+          rw [dedupeOrderLt_congr ha hb (fun m hm => hlow m (.tail _ hm))]
+
+private def WinnerEquiv (L : TagSet) (cols : List ColSpec) (w1 w2 : List Val × Nat × TableRow) : Prop :=
+  w1.1 = w2.1 ∧ w1.2.1 = w2.2.1 ∧ RowEquiv L cols w1.2.2 w2.2.2
+
+private theorem dedupeWinnersInsert_rel {L : TagSet} {cols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} {keep : DedupeKeep}
+    (hlowKeys : ∀ k ∈ keyNames, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    (hlowOrd : ∀ k ∈ orderBy.map Prod.fst, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    {r1 r2 : TableRow} {ri1 ri2 : Nat} (hri : ri1 = ri2) (hr : RowEquiv L cols r1 r2) :
+    ∀ {acc1 acc2 out1 out2 : List (List Val × Nat × TableRow)},
+      RelList (WinnerEquiv L cols) acc1 acc2 →
+      dedupeWinnersInsert cols keyNames orderBy keep r1 ri1 acc1 = some out1 →
+      dedupeWinnersInsert cols keyNames orderBy keep r2 ri2 acc2 = some out2 →
+      RelList (WinnerEquiv L cols) out1 out2
+  | _, _, _, _, .nil, ho1, ho2 => by
+    unfold dedupeWinnersInsert at ho1 ho2
+    simp only [bind, Option.bind] at ho1 ho2
+    rw [extractKeyVals_congr_of_low hr hlowKeys] at ho1
+    cases hkv : extractKeyVals cols keyNames r2 <;> rw [hkv] at ho1 ho2 <;> try contradiction
+    injection ho1 with e1; injection ho2 with e2; subst e1; subst e2
+    exact .cons ⟨rfl, hri, hr⟩ .nil
+  | (w1Kv, w1Idx, w1Row) :: _, (w2Kv, w2Idx, w2Row) :: _, _, _, .cons ⟨hkvW, hidxW, hrowW⟩ htl, ho1, ho2 => by
+    dsimp only at hkvW hidxW hrowW
+    subst hkvW; subst hidxW; subst hri
+    unfold dedupeWinnersInsert at ho1 ho2
+    simp only [bind, Option.bind] at ho1 ho2
+    rw [extractKeyVals_congr_of_low hr hlowKeys] at ho1
+    cases hkv : extractKeyVals cols keyNames r2 <;> rw [hkv] at ho1 ho2 <;> try contradiction
+    rename_i kv; dsimp only at ho1 ho2
+    cases hweq : valListEq w1Kv kv
+    · simp only [hweq, Bool.false_eq_true, ↓reduceIte] at ho1 ho2
+      cases ht1 : dedupeWinnersInsert cols keyNames orderBy keep r1 ri1 _ <;> rw [ht1] at ho1 <;> try contradiction
+      cases ht2 : dedupeWinnersInsert cols keyNames orderBy keep r2 ri1 _ <;> rw [ht2] at ho2 <;> try contradiction
+      injection ho1 with e1; injection ho2 with e2; subst e1; subst e2
+      exact .cons ⟨rfl, rfl, hrowW⟩ (dedupeWinnersInsert_rel hlowKeys hlowOrd rfl hr htl ht1 ht2)
+    · simp only [hweq, ↓reduceIte] at ho1 ho2
+      rw [dedupeOrderLt_congr hr hrowW hlowOrd] at ho1
+      cases hord : dedupeOrderLt cols orderBy r2 w2Row <;> rw [hord] at ho1 ho2 <;> try contradiction
+      rename_i ord; dsimp only at ho1 ho2
+      cases keep <;> cases ord <;> dsimp only at ho1 ho2 <;>
+        injection ho1 with e1 <;> injection ho2 with e2 <;> subst e1 <;> subst e2 <;>
+        first
+        | exact .cons ⟨rfl, rfl, hr⟩ htl
+        | exact .cons ⟨rfl, rfl, hrowW⟩ htl
+
+private theorem dedupeWinnersFold_rel {L : TagSet} {cols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} {keep : DedupeKeep}
+    (hlowKeys : ∀ k ∈ keyNames, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    (hlowOrd : ∀ k ∈ orderBy.map Prod.fst, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true) :
+    ∀ {zs1 zs2 : List (TableRow × Nat)} {acc1 acc2 out1 out2 : List (List Val × Nat × TableRow)},
+      RelList (fun p1 p2 => RowEquiv L cols p1.1 p2.1 ∧ p1.2 = p2.2) zs1 zs2 →
+      RelList (WinnerEquiv L cols) acc1 acc2 →
+      dedupeWinnersFold cols keyNames orderBy keep acc1 zs1 = some out1 →
+      dedupeWinnersFold cols keyNames orderBy keep acc2 zs2 = some out2 →
+      RelList (WinnerEquiv L cols) out1 out2
+  | [], [], _, _, _, _, .nil, hacc, ho1, ho2 => by
+    unfold dedupeWinnersFold at ho1 ho2
+    injection ho1 with e1; injection ho2 with e2; subst e1; subst e2; exact hacc
+  | (r1, ri1) :: _, (r2, ri2) :: _, _, _, _, _, .cons ⟨hr, hri⟩ htl, hacc, ho1, ho2 => by
+    unfold dedupeWinnersFold at ho1 ho2; simp only [bind, Option.bind] at ho1 ho2
+    cases hi1 : dedupeWinnersInsert cols keyNames orderBy keep r1 ri1 _ <;> rw [hi1] at ho1 <;> try contradiction
+    cases hi2 : dedupeWinnersInsert cols keyNames orderBy keep r2 ri2 _ <;> rw [hi2] at ho2 <;> try contradiction
+    exact dedupeWinnersFold_rel hlowKeys hlowOrd htl (dedupeWinnersInsert_rel hlowKeys hlowOrd hri hr hacc hi1 hi2) ho1 ho2
+
+private theorem dedupeByTableRows_relList {L : TagSet} {cols : List ColSpec}
+    {keyNames : List Ident} {orderBy : List (Ident × SortDir)} {keep : DedupeKeep}
+    (hlowKeys : ∀ k ∈ keyNames, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    (hlowOrd : ∀ k ∈ orderBy.map Prod.fst, ∀ c, cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true)
+    {rs1 rs2 out1 out2 : List TableRow}
+    (hrel : RelList (RowEquiv L cols) rs1 rs2)
+    (ho1 : dedupeByTableRows cols keyNames orderBy keep rs1 = some out1)
+    (ho2 : dedupeByTableRows cols keyNames orderBy keep rs2 = some out2) :
+    RelList (RowEquiv L (cols.map (fun c => { c with aggKind := .raw }))) out1 out2 := by
+  unfold dedupeByTableRows at ho1 ho2; simp only [bind, Option.bind] at ho1 ho2
+  cases hw1 : dedupeWinnersFold cols keyNames orderBy keep [] rs1.zipIdx <;> rw [hw1] at ho1 <;> try contradiction
+  cases hw2 : dedupeWinnersFold cols keyNames orderBy keep [] rs2.zipIdx <;> rw [hw2] at ho2 <;> try contradiction
+  injection ho1 with e1; injection ho2 with e2; subst e1; subst e2
+  have hwin := dedupeWinnersFold_rel hlowKeys hlowOrd (hrel.zipIdx_go 0) .nil hw1 hw2
+  have hsort := insertionSortBy_forall2 (R := WinnerEquiv L cols)
+    (lt1 := fun a b => decide (a.2.1 < b.2.1)) (lt2 := fun a b => decide (a.2.1 < b.2.1))
+    (fun _ _ _ _ ha hb => by rw [ha.2.1, hb.2.1]) hwin
+  refine hsort.map _ _ (fun _ _ ⟨_, _, hr⟩ =>
+    cellsEquiv_map_tags (fun c => { c with aggKind := .raw }) hr (fun _ _ h => h))
+
+private theorem applySummaryDerives_preserves_groupKeys {prog : Program} {tEnv : TyEnv} :
+    ∀ {derives : List (Ident × RowExpr × AggKind)} {cols outCols0 : List ColSpec},
+      applySummaryDerives prog tEnv cols derives = .ok outCols0 →
+      ∀ c ∈ outCols0, c.aggKind = .groupKey → c ∈ cols
+  | [], _, _, h, c, hc, _ => by unfold applySummaryDerives at h; injection h with e; subst e; exact hc
+  | (name, re, kind) :: rest, cols, outCols0, h, c, hc, hgk => by
+    unfold applySummaryDerives at h
+    split at h <;> try contradiction
+    rename_i hnotGk
+    simp only [bind, Except.bind] at h
+    cases hre : checkRowExpr prog tEnv cols re <;> rw [hre] at h <;> try contradiction
+    dsimp only at h
+    have hneGk : kind ≠ .groupKey := fun heq => by subst heq; simp at hnotGk
+    split at h <;> (try (split at h <;> try contradiction))
+    all_goals (
+      have hsub := applySummaryDerives_preserves_groupKeys h c hc hgk
+      split at hsub
+      · rw [List.mem_map] at hsub
+        rcases hsub with ⟨orig, horig, heq⟩
+        cases heqn : (orig.name == name) <;>
+          simp only [heqn, Bool.false_eq_true, ↓reduceIte] at heq <;> subst heq
+        · exact horig
+        · exact absurd hgk hneGk
+      · rw [List.mem_append, List.mem_singleton] at hsub
+        rcases hsub with hmem | rfl
+        · exact hmem
+        · exact absurd hgk hneGk
+    )
+
+private def evalRowZipPair (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
+    (cols : List ColSpec) (re : RowExpr) (r : TableRow) : Option (TableRow × Val) :=
+  match evalRE cols r re with
+  | .ok v => some (r, v)
+  | _ => none
+
+private theorem evalArgOnGroupRows_zip_props
+    (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
+    (cols : List ColSpec) (re : RowExpr) :
+    ∀ {rows : List TableRow} {newVals : List Val},
+      evalArgOnGroupRows evalRE cols re rows = .ok newVals →
+      newVals.length = rows.length ∧
+      List.zip rows newVals = rows.filterMap (evalRowZipPair evalRE cols re) ∧
+      (∀ r ∈ rows, ∃ v, evalRE cols r re = .ok v)
+  | [], _, h => by injection h with e; subst e; exact ⟨rfl, rfl, fun _ hm => nomatch hm⟩
+  | r :: rs, _, h => by
+    unfold evalArgOnGroupRows at h
+    cases hc : evalRE cols r re with
+    | stopped _ | outOfFuel | wrong => rw [hc] at h; nomatch h
+    | ok v =>
+      rw [hc] at h; dsimp only at h
+      cases ht : evalArgOnGroupRows evalRE cols re rs with
+      | stopped _ | outOfFuel | wrong => rw [ht] at h; nomatch h
+      | ok tl =>
+        rw [ht] at h; injection h with e; subst e
+        rcases evalArgOnGroupRows_zip_props evalRE cols re ht with ⟨hl, hz, hall⟩
+        refine ⟨by simp [hl], ?_, fun x hx => ?_⟩
+        · simp [evalRowZipPair, hc, hz]
+        · rcases List.mem_cons.mp hx with rfl | hmem; exact ⟨v, hc⟩; exact hall x hmem
+
+private theorem evalArgOnGroupRows_of_forall_ok
+    (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
+    (cols : List ColSpec) (re : RowExpr) :
+    ∀ {rows : List TableRow},
+      (∀ r ∈ rows, ∃ v, evalRE cols r re = .ok v) →
+      ∃ newVals, evalArgOnGroupRows evalRE cols re rows = .ok newVals
+  | [], _ => ⟨[], rfl⟩
+  | r :: rs, hall => by
+    rcases hall r (.head _) with ⟨v, hv⟩
+    rcases evalArgOnGroupRows_of_forall_ok evalRE cols re (fun x hx => hall x (.tail _ hx)) with ⟨tl, htl⟩
+    exact ⟨v :: tl, by unfold evalArgOnGroupRows; simp [hv, htl]⟩
+
+private theorem evalSummaryPost_perm {prog : Program} {env : TyEnv}
+    {evalRE : List ColSpec → TableRow → RowExpr → PrimResult} :
+    ∀ (derives : List (Ident × RowExpr × AggKind)) (drops : List Ident)
+      {cols : List ColSpec} {rows1 rows2 : List TableRow} {resTV1 : TableVal} {w1 : World},
+      List.Perm rows1 rows2 →
+      evalSummaryPost prog env evalRE cols rows1 derives drops = .ok (.table resTV1) w1 →
+      ∃ resTV2 w2,
+        evalSummaryPost prog env evalRE cols rows2 derives drops = .ok (.table resTV2) w2 ∧
+        resTV2.cols = resTV1.cols ∧
+        List.Perm resTV1.rows resTV2.rows
+  | [], drops, cols, rows1, rows2, resTV1, _, hp, hev => by
+    unfold evalSummaryPost at hev ⊢
+    injection hev with ev _; injection ev with et; subst et
+    exact ⟨_, {}, rfl, rfl, hp.map (dropColsFromRow cols drops)⟩
+  | (name, re, kind) :: rest, drops, cols, rows1, rows2, resTV1, _, hp, hev => by
+    unfold evalSummaryPost at hev ⊢
+    cases hre : checkRowExpr prog env cols re with
+    | error _ => rw [hre] at hev; contradiction
+    | ok pair =>
+      rcases pair with ⟨sTy, rTags⟩
+      rw [hre] at hev; dsimp only at hev ⊢
+      cases ha1 : evalArgOnGroupRows evalRE cols re rows1 <;> rw [ha1] at hev <;> try contradiction
+      rename_i nv1; dsimp only at hev
+      rcases evalArgOnGroupRows_zip_props evalRE cols re ha1 with ⟨hlen1, hzip1, hall1⟩
+      rcases evalArgOnGroupRows_of_forall_ok evalRE cols re (fun r hr => hall1 r (hp.symm.subset hr)) with ⟨nv2, ha2⟩
+      rw [ha2]; dsimp only
+      rcases evalArgOnGroupRows_zip_props evalRE cols re ha2 with ⟨hlen2, hzip2, _⟩
+      have hzipPerm : List.Perm (List.zip rows1 nv1) (List.zip rows2 nv2) := by
+        rw [hzip1, hzip2]; exact perm_filterMap _ hp
+      unfold applySummaryPostColRows at hev ⊢
+      have hne1 : (nv1.length != rows1.length) = false := bne_eq_false_iff_eq.mpr hlen1
+      have hne2 : (nv2.length != rows2.length) = false := bne_eq_false_iff_eq.mpr hlen2
+      simp only [hne1, hne2, Bool.false_eq_true, ↓reduceIte] at hev ⊢
+      cases hlk : lookupColIdx? cols name <;> (rw [hlk] at hev; dsimp only at hev ⊢)
+      · exact evalSummaryPost_perm rest drops (hzipPerm.map _) hev
+      · exact evalSummaryPost_perm rest drops (hzipPerm.map _) hev
+
+private theorem cellsEquiv_dropColsFromRow {L : TagSet} (drops : List Ident) :
+    ∀ {cols : List ColSpec} {cs1 cs2 : List Val},
+      CellsEquiv L cols cs1 cs2 →
+      CellsEquiv L (cols.filter (fun c => !drops.contains c.name))
+        ((List.zip cols cs1).filterMap (fun (c, v) => if drops.contains c.name then none else some v))
+        ((List.zip cols cs2).filterMap (fun (c, v) => if drops.contains c.name then none else some v))
+  | [], [], [], .nil => .nil
+  | c :: _, _ :: _, _ :: _, .cons hc htl => by
+    simp only [List.zip_cons_cons, List.filterMap_cons, List.filter_cons]
+    cases hd : drops.contains c.name
+    · simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+      exact .cons hc (cellsEquiv_dropColsFromRow drops htl)
+    · simp only [Bool.not_true, ↓reduceIte]
+      exact cellsEquiv_dropColsFromRow drops htl
+
+private theorem evalSummaryPost_ni {fuel' : Nat} {prog : Program} {L : TagSet}
+    {env1 env2 : Env}
+    (hprog : checkProgram prog = .ok ())
+    (hsafeProg : progSafeForNI prog L = true)
+    (henv : EnvEquiv prog L env1 env2) :
+    ∀ {derives : List (Ident × RowExpr × AggKind)} {drops : List Ident}
+      {cols outCols0 : List ColSpec} {rows1 rows2 : List TableRow}
+      {resTV1 resTV2 : TableVal} {w1' w2' : World},
+      distinctIdents (cols.map ColSpec.name) = true →
+      (∀ c ∈ cols, validScalarTy prog c.ty = true) →
+      (∀ r ∈ rows1, CellsWf prog r.cells cols) →
+      (∀ r ∈ rows2, CellsWf prog r.cells cols) →
+      RelList (fun r1 r2 => RowEquiv L cols r1 r2 ∧ r1.groupMeta = r2.groupMeta) rows1 rows2 →
+      applySummaryDerives prog (envToTyEnv env1) cols derives = .ok outCols0 →
+      evalSummaryPost prog (envToTyEnv env1) (evalRowExpr fuel' prog env1) cols rows1 derives drops = .ok (.table resTV1) w1' →
+      evalSummaryPost prog (envToTyEnv env2) (evalRowExpr fuel' prog env2) cols rows2 derives drops = .ok (.table resTV2) w2' →
+      RelList (fun r1 r2 => RowEquiv L (outCols0.filter (fun c => !drops.contains c.name)) r1 r2 ∧ r1.groupMeta = r2.groupMeta)
+        resTV1.rows resTV2.rows
+  | [], drops, cols, _, _, _, resTV1, resTV2, _, _, _, _, _, _, hrel, happly, hev1, hev2 => by
+    unfold applySummaryDerives at happly; injection happly with ec; subst ec
+    unfold evalSummaryPost at hev1 hev2
+    injection hev1 with e1 _; injection hev2 with e2 _; injection e1 with et1; injection e2 with et2
+    subst et1; subst et2
+    dsimp only
+    exact hrel.map (dropColsFromRow cols drops) (dropColsFromRow cols drops) (fun _ _ ⟨hc, hm⟩ =>
+      ⟨cellsEquiv_dropColsFromRow drops hc, hm⟩)
+  | (name, re, kind) :: rest, drops, cols, outCols0, rows1, rows2, resTV1, resTV2, _, _,
+    huniq, hcols, hrWf1, hrWf2, hrel, happly, hev1, hev2 => by
+    unfold applySummaryDerives at happly
+    split at happly <;> try contradiction
+    simp only [bind, Except.bind] at happly
+    cases hre : checkRowExpr prog (envToTyEnv env1) cols re with
+    | error _ => rw [hre] at happly; contradiction
+    | ok pair =>
+      rcases pair with ⟨sTy, rTags⟩
+      rw [hre] at happly; dsimp only at happly
+      have happlyNext : applySummaryDerives prog (envToTyEnv env1)
+          (if (cols.find? (fun c => c.name == name)).isSome then
+            cols.map (fun c => if c.name == name then { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind } else c)
+          else cols ++ [{ name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }]) rest = .ok outCols0 := by
+        split at happly
+        · split at happly <;> try contradiction
+          exact happly
+        · exact happly
+      unfold evalSummaryPost at hev1 hev2
+      rw [hre] at hev1
+      have hre2 : checkRowExpr prog (envToTyEnv env2) cols re = .ok (sTy, rTags) := by
+        rw [← henv.envToTyEnv_eq]; exact hre
+      rw [hre2] at hev2
+      dsimp only at hev1 hev2
+      cases ha1 : evalArgOnGroupRows (evalRowExpr fuel' prog env1) cols re rows1 <;>
+        rw [ha1] at hev1 <;> try contradiction
+      cases ha2 : evalArgOnGroupRows (evalRowExpr fuel' prog env2) cols re rows2 <;>
+        rw [ha2] at hev2 <;> try contradiction
+      rename_i newVals1 newVals2
+      dsimp only at hev1 hev2
+      have hzipRel :
+          ∀ {rs1 rs2 : List TableRow} {vs1 vs2 : List Val},
+            (∀ r ∈ rs1, CellsWf prog r.cells cols) →
+            (∀ r ∈ rs2, CellsWf prog r.cells cols) →
+            RelList (fun r1 r2 => RowEquiv L cols r1 r2 ∧ r1.groupMeta = r2.groupMeta) rs1 rs2 →
+            evalArgOnGroupRows (evalRowExpr fuel' prog env1) cols re rs1 = .ok vs1 →
+            evalArgOnGroupRows (evalRowExpr fuel' prog env2) cols re rs2 = .ok vs2 →
+            RelList (fun (p1 : TableRow × Val) (p2 : TableRow × Val) =>
+              RowEquiv L cols p1.1 p2.1 ∧ p1.1.groupMeta = p2.1.groupMeta ∧
+              (rTags.subset L = true → p1.2 = p2.2) ∧
+              CellsWf prog p1.1.cells cols ∧ CellsWf prog p2.1.cells cols ∧
+              ValWf prog p1.2 sTy.toTy ∧ ValWf prog p2.2 sTy.toTy)
+              (List.zip rs1 vs1) (List.zip rs2 vs2) := by
+        intro rs1 rs2 vs1 vs2 hw1 hw2 hrr hva1 hva2
+        induction hrr generalizing vs1 vs2 with
+        | nil =>
+          unfold evalArgOnGroupRows at hva1 hva2
+          injection hva1 with e1; injection hva2 with e2; subst e1; subst e2; exact .nil
+        | @cons a1 a2 _ _ hr htl ih =>
+          unfold evalArgOnGroupRows at hva1 hva2
+          cases he1 : evalRowExpr fuel' prog env1 cols a1 re <;> rw [he1] at hva1 <;> try contradiction
+          cases he2 : evalRowExpr fuel' prog env2 cols a2 re <;> rw [he2] at hva2 <;> try contradiction
+          rename_i v1 v2; dsimp only at hva1 hva2
+          cases htl1 : evalArgOnGroupRows (evalRowExpr fuel' prog env1) cols re _ <;> rw [htl1] at hva1 <;> try contradiction
+          cases htl2 : evalArgOnGroupRows (evalRowExpr fuel' prog env2) cols re _ <;> rw [htl2] at hva2 <;> try contradiction
+          injection hva1 with e1; injection hva2 with e2; subst e1; subst e2
+          simp only [List.zip_cons_cons]
+          have hwA1 := hw1 a1 (.head _)
+          have hwA2 := hw2 a2 (.head _)
+          have hvWf1 : ValWf prog v1 sTy.toTy := by
+            have hs := (eval_fuel_sound prog fuel').1 hprog env1 cols a1 re sTy rTags henv.wf_left hcols hwA1 hre
+            rw [he1] at hs; cases hs with | ok hv => exact hv
+          have hvWf2 : ValWf prog v2 sTy.toTy := by
+            have hs := (eval_fuel_sound prog fuel').1 hprog env2 cols a2 re sTy rTags henv.wf_right hcols hwA2 (henv.envToTyEnv_eq ▸ hre)
+            rw [he2] at hs; cases hs with | ok hv => exact hv
+          have hvEq : rTags.subset L = true → v1 = v2 := fun hlow =>
+            evalRowExpr_low_eq hprog hsafeProg henv hcols hwA1 hwA2 hr.1 hre hlow he1 he2
+          exact .cons ⟨hr.1, hr.2, hvEq, hwA1, hwA2, hvWf1, hvWf2⟩
+            (ih (fun x hx => hw1 x (.tail _ hx)) (fun x hx => hw2 x (.tail _ hx)) htl1 htl2)
+      have hzRel := hzipRel hrWf1 hrWf2 hrel ha1 ha2
+      rcases evalArgOnGroupRows_zip_props (evalRowExpr fuel' prog env1) cols re ha1 with ⟨hlen1, _, _⟩
+      rcases evalArgOnGroupRows_zip_props (evalRowExpr fuel' prog env2) cols re ha2 with ⟨hlen2, _, _⟩
+      let newCol : ColSpec := { name := name, ty := sTy, tags := rTags, bucketed := false, aggKind := kind }
+      let nextCols :=
+        if (cols.find? (fun c => c.name == name)).isSome then
+          cols.map (fun c => if c.name == name then newCol else c)
+        else cols ++ [newCol]
+      have huniq1 : distinctIdents (nextCols.map ColSpec.name) = true :=
+        distinctIdents_replace_or_append newCol cols huniq
+      have hsv := checkRowExpr_validScalarTy hcols hre
+      have hcols1 : ∀ c ∈ nextCols, validScalarTy prog c.ty = true := by
+        intro c hc
+        dsimp only [nextCols] at hc; split at hc
+        · rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
+          split; exact hsv; exact hcols o ho
+        · rw [List.mem_append, List.mem_singleton] at hc
+          rcases hc with hmem | rfl; exact hcols c hmem; exact hsv
+      unfold applySummaryPostColRows at hev1 hev2
+      simp only [bne_eq_false_iff_eq.mpr hlen1, bne_eq_false_iff_eq.mpr hlen2, Bool.false_eq_true, ↓reduceIte] at hev1 hev2
+      have hfindZ1 : ∀ {r0 v0} {zs1 zs2 : List (TableRow × Val)},
+          RelList (fun (p1 : TableRow × Val) (p2 : TableRow × Val) =>
+            RowEquiv L cols p1.1 p2.1 ∧ p1.1.groupMeta = p2.1.groupMeta ∧
+            (rTags.subset L = true → p1.2 = p2.2) ∧
+            CellsWf prog p1.1.cells cols ∧ CellsWf prog p2.1.cells cols ∧
+            ValWf prog p1.2 sTy.toTy ∧ ValWf prog p2.2 sTy.toTy) zs1 zs2 →
+          (r0, v0) ∈ zs1 →
+          CellsWf prog r0.cells cols ∧ ValWf prog v0 sTy.toTy := by
+        intro r0 v0 zs1 zs2 hzr hm
+        induction hzr with
+        | nil => nomatch hm
+        | cons hp htl ih =>
+          rcases List.mem_cons.mp hm with e | htlM
+          · subst e; exact ⟨hp.2.2.2.1, hp.2.2.2.2.2.1⟩
+          · exact ih htlM
+      have hfindZ2 : ∀ {r0 v0} {zs1 zs2 : List (TableRow × Val)},
+          RelList (fun (p1 : TableRow × Val) (p2 : TableRow × Val) =>
+            RowEquiv L cols p1.1 p2.1 ∧ p1.1.groupMeta = p2.1.groupMeta ∧
+            (rTags.subset L = true → p1.2 = p2.2) ∧
+            CellsWf prog p1.1.cells cols ∧ CellsWf prog p2.1.cells cols ∧
+            ValWf prog p1.2 sTy.toTy ∧ ValWf prog p2.2 sTy.toTy) zs1 zs2 →
+          (r0, v0) ∈ zs2 →
+          CellsWf prog r0.cells cols ∧ ValWf prog v0 sTy.toTy := by
+        intro r0 v0 zs1 zs2 hzr hm
+        induction hzr with
+        | nil => nomatch hm
+        | cons hp htl ih =>
+          rcases List.mem_cons.mp hm with e | htlM
+          · subst e; exact ⟨hp.2.2.2.2.1, hp.2.2.2.2.2.2⟩
+          · exact ih htlM
+      cases hlk : lookupColIdx? cols name with
+      | none =>
+        have hfNone : (cols.find? (fun c => c.name == name)).isSome = false := by
+          rw [(lookupColIdx?_none_iff_find?_none cols name).mp hlk]; rfl
+        have hncEq : nextCols = cols ++ [newCol] := by dsimp only [nextCols]; simp [hfNone]
+        simp only [hlk] at hev1 hev2
+        have happly' : applySummaryDerives prog (envToTyEnv env1) (cols ++ [newCol]) rest = .ok outCols0 := by
+          rw [hfNone] at happlyNext; exact happlyNext
+        have hwfNext1 : ∀ r ∈ (List.zip rows1 newVals1).map (fun (r, v) => { r with cells := r.cells ++ [v] }),
+            CellsWf prog r.cells (cols ++ [newCol]) := by
+          intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨⟨r0, v0⟩, hmem, rfl⟩
+          have hp := hfindZ1 hzRel hmem
+          exact hp.1.append (.cons hp.2 .nil)
+        have hwfNext2 : ∀ r ∈ (List.zip rows2 newVals2).map (fun (r, v) => { r with cells := r.cells ++ [v] }),
+            CellsWf prog r.cells (cols ++ [newCol]) := by
+          intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨⟨r0, v0⟩, hmem, rfl⟩
+          have hp := hfindZ2 hzRel hmem
+          exact hp.1.append (.cons hp.2 .nil)
+        have hrelNext : RelList (fun r1 r2 => RowEquiv L (cols ++ [newCol]) r1 r2 ∧ r1.groupMeta = r2.groupMeta)
+            ((List.zip rows1 newVals1).map (fun (r, v) => { r with cells := r.cells ++ [v] }))
+            ((List.zip rows2 newVals2).map (fun (r, v) => { r with cells := r.cells ++ [v] })) :=
+          hzRel.map _ _ (fun p1 p2 hp => ⟨hp.1.append (.cons (fun hl => hp.2.2.1 hl) .nil), hp.2.1⟩)
+        exact evalSummaryPost_ni hprog hsafeProg henv (hncEq ▸ huniq1) (hncEq ▸ hcols1) hwfNext1 hwfNext2 hrelNext happly' hev1 hev2
+      | some p =>
+        rcases p with ⟨idx, oldC⟩
+        have hfindSome : cols.find? (fun c => c.name == name) = some oldC := by
+          rw [← lookupColIdx?_snd_eq_find?, hlk]; rfl
+        have hfTrue : (cols.find? (fun c => c.name == name)).isSome = true := by simp [hfindSome]
+        have hncEq : nextCols = cols.map (fun c => if c.name == name then newCol else c) := by
+          dsimp only [nextCols]; simp [hfTrue]
+        simp only [hlk] at hev1 hev2
+        have happly' : applySummaryDerives prog (envToTyEnv env1) (cols.map (fun c => if c.name == name then newCol else c)) rest = .ok outCols0 := by
+          rw [hfTrue] at happlyNext; exact happlyNext
+        have hwfNext1 : ∀ r ∈ (List.zip rows1 newVals1).map (fun (r, v) => { r with cells := r.cells.set idx v }),
+            CellsWf prog r.cells (cols.map (fun c => if c.name == name then newCol else c)) := by
+          intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨⟨r0, v0⟩, hmem, rfl⟩
+          have hpair := hfindZ1 hzRel hmem
+          exact cellsWf_set_by_name (fun c => if c.name == name then newCol else c) huniq hlk hpair.1
+            (fun c _ => by split; exact hpair.2; rfl)
+        have hwfNext2 : ∀ r ∈ (List.zip rows2 newVals2).map (fun (r, v) => { r with cells := r.cells.set idx v }),
+            CellsWf prog r.cells (cols.map (fun c => if c.name == name then newCol else c)) := by
+          intro r hr; rw [List.mem_map] at hr; rcases hr with ⟨⟨r0, v0⟩, hmem, rfl⟩
+          have hpair := hfindZ2 hzRel hmem
+          exact cellsWf_set_by_name (fun c => if c.name == name then newCol else c) huniq hlk hpair.1
+            (fun c _ => by split; exact hpair.2; rfl)
+        have hcGet := (lookupColIdx?_props hlk).1
+        have hcnEq := (lookupColIdx?_props hlk).2
+        have hrelNext : RelList (fun r1 r2 => RowEquiv L (cols.map (fun c => if c.name == name then newCol else c)) r1 r2 ∧ r1.groupMeta = r2.groupMeta)
+            ((List.zip rows1 newVals1).map (fun (r, v) => { r with cells := r.cells.set idx v }))
+            ((List.zip rows2 newVals2).map (fun (r, v) => { r with cells := r.cells.set idx v })) := by
+          refine hzRel.map _ _ (fun p1 p2 hp => ?_)
+          refine ⟨cellsEquiv_set_at (fun c => if c.name == name then newCol else c) idx hp.1 ?_, hp.2.1⟩
+          intro i c hi
+          refine ⟨fun heq hsub => ?_, fun hne hsub => ?_⟩
+          · subst heq; rw [hcGet] at hi; injection hi with ec; subst ec
+            simp only [hcnEq, beq_self_eq_true, ↓reduceIte] at hsub
+            exact hp.2.2.1 hsub
+          · have hneName : (c.name == name) = false := by
+              cases hb : (c.name == name); rfl
+              exact absurd (distinctIdents_idx_unique huniq hi hcGet ((beq_iff_eq.mp hb).trans hcnEq.symm)) hne
+            simp only [hneName, Bool.false_eq_true, ↓reduceIte] at hsub
+            exact hsub
+        exact evalSummaryPost_ni hprog hsafeProg henv (hncEq ▸ huniq1) (hncEq ▸ hcols1) hwfNext1 hwfNext2 hrelNext happly' hev1 hev2
+
+private theorem RelList.flatten {α β : Type} {R : α → β → Prop} :
+    ∀ {xss : List (List α)} {yss : List (List β)},
+      RelList (RelList R) xss yss → RelList R xss.flatten yss.flatten
+  | [], [], .nil => .nil
+  | _ :: _, _ :: _, .cons hd tl => hd.append (RelList.flatten tl)
+
+private theorem perm_flatten {α : Type} :
+    ∀ {xss yss : List (List α)}, List.Perm xss yss → List.Perm xss.flatten yss.flatten
+  | _, _, .nil => .nil
+  | xs :: _, _ :: _, .cons _ hp => (List.Perm.refl xs).append (perm_flatten hp)
+  | xs :: ys :: _, _, .swap _ _ rest => by
+    simp only [List.flatten_cons, ← List.append_assoc]
+    exact List.perm_append_comm.append_right rest.flatten
+  | _, _, .trans h1 h2 => (perm_flatten h1).trans (perm_flatten h2)
+
+private theorem list_mapM_eq_filterMap {α β : Type} (f : α → Option β) :
+    ∀ {xs : List α} {ys : List β},
+      xs.mapM f = some ys → ys = xs.filterMap f
+  | [], _, h => by simp at h; subst h; rfl
+  | x :: xs, _, h => by
+    rw [List.mapM_cons] at h
+    simp only [bind, Option.bind, pure] at h
+    cases hx : f x <;> rw [hx] at h <;> try contradiction
+    cases htl : xs.mapM f <;> rw [htl] at h <;> try contradiction
+    injection h with e; subst e
+    simp [hx, list_mapM_eq_filterMap f htl]
+
+private theorem pivotLonger_meltPairs_tags {cols : List ColSpec} {valueTy : ScalarTy} {valueTags : TagSet} :
+    ∀ {meltCols : List Ident},
+      (∀ cn ∈ meltCols, ∃ c, cols.find? (fun x => x.name == cn) = some c ∧
+        canCoerceScalarTy c.ty valueTy = true ∧ c.tags.subset valueTags = true) →
+      ∃ pairs, meltCols.mapM (fun cn => (lookupColIdx? cols cn).map (fun (i, _) => (cn, i))) = some pairs ∧
+        ∀ p ∈ pairs, ∃ c, cols[p.2]? = some c ∧ canCoerceScalarTy c.ty valueTy = true ∧ c.tags.subset valueTags = true
+  | [], _ => ⟨[], rfl, fun _ hm => nomatch hm⟩
+  | cn :: rest, hall => by
+    rcases hall cn (.head _) with ⟨c, hcFind, hcan, htag⟩
+    rcases lookupColIdx?_of_find? hcFind with ⟨idx, hlook, hget⟩
+    rcases pivotLonger_meltPairs_tags (fun c' hc' => hall c' (.tail _ hc')) with ⟨tlPs, htlEq, htlProp⟩
+    refine ⟨(cn, idx) :: tlPs, ?_, ?_⟩
+    · rw [List.mapM_cons, hlook]; dsimp only [Option.map_some, bind, Option.bind, pure]; rw [htlEq]
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hrest
+      · exact ⟨c, hget, hcan, htag⟩
+      · exact htlProp p hrest
+
+private theorem option_mapM_cons_some {α β : Type} {f : α → Option β} {x : α} {xs : List α} {ys : List β}
+    (h : (x :: xs).mapM f = some ys) :
+    ∃ y ys', f x = some y ∧ xs.mapM f = some ys' ∧ ys = y :: ys' := by
+  rw [List.mapM_cons] at h
+  cases hfx : f x with
+  | none => simp [hfx] at h
+  | some y =>
+    cases htl : xs.mapM f with
+    | none => simp [hfx, htl] at h
+    | some ys' => simp [hfx, htl] at h; subst h; exact ⟨y, ys', rfl, rfl, rfl⟩
+
+private theorem evalPivotLongerRow_ni {L : TagSet} {inCols : List ColSpec}
+    {idPairs : List (ColSpec × Nat)} {meltPairs : List (Ident × Nat)}
+    {namesTo valuesTo : Ident} {valueTy : ScalarTy} {valueTags : TagSet}
+    (hidGet : ∀ p ∈ idPairs, inCols[p.2]? = some p.1)
+    (hmeltGet : ∀ p ∈ meltPairs, ∃ mc, inCols[p.2]? = some mc ∧ mc.tags.subset valueTags = true)
+    {r1 r2 : TableRow} (hr : RowEquiv L inCols r1 r2)
+    {sub1 sub2 : List TableRow}
+    (h1 : evalPivotLongerRow (idPairs.map Prod.snd) meltPairs valueTy r1 = some sub1)
+    (h2 : evalPivotLongerRow (idPairs.map Prod.snd) meltPairs valueTy r2 = some sub2) :
+    RelList (RowEquiv L
+      ((idPairs.map Prod.fst).map (fun c => { c with aggKind := .raw }) ++ [
+        { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+        { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]))
+      sub1 sub2 := by
+  unfold evalPivotLongerRow at h1 h2
+  simp only [bind, Option.bind] at h1 h2
+  cases hi1 : (idPairs.map Prod.snd).mapM (fun i => r1.cells[i]?) <;> rw [hi1] at h1 <;> try contradiction
+  cases hi2 : (idPairs.map Prod.snd).mapM (fun i => r2.cells[i]?) <;> rw [hi2] at h2 <;> try contradiction
+  rename_i idC1 idC2; dsimp only at h1 h2
+  have hidEquiv : CellsEquiv L ((idPairs.map Prod.fst).map (fun c => { c with aggKind := .raw })) idC1 idC2 := by
+    let rec go : ∀ (ps : List (ColSpec × Nat)),
+        (∀ p ∈ ps, inCols[p.2]? = some p.1) →
+        ∀ {c1 c2 : List Val},
+          (ps.map Prod.snd).mapM (fun i => r1.cells[i]?) = some c1 →
+          (ps.map Prod.snd).mapM (fun i => r2.cells[i]?) = some c2 →
+          CellsEquiv L ((ps.map Prod.fst).map (fun c => { c with aggKind := .raw })) c1 c2
+      | [], _, _, _, e1, e2 => by
+        injection e1 with x1; injection e2 with x2; subst x1; subst x2; exact .nil
+      | p :: ps, hget, _, _, e1, e2 => by
+        simp only [List.map_cons, List.mapM_cons, bind, Option.bind, pure] at e1 e2 ⊢
+        cases hg1 : r1.cells[p.2]? <;> rw [hg1] at e1 <;> try contradiction
+        cases hg2 : r2.cells[p.2]? <;> rw [hg2] at e2 <;> try contradiction
+        dsimp only at e1 e2
+        cases htl1 : (ps.map Prod.snd).mapM (fun i => r1.cells[i]?) <;> rw [htl1] at e1 <;> try contradiction
+        cases htl2 : (ps.map Prod.snd).mapM (fun i => r2.cells[i]?) <;> rw [htl2] at e2 <;> try contradiction
+        injection e1 with x1; injection e2 with x2; subst x1; subst x2
+        refine .cons (fun hl => ?_) (go ps (fun q hq => hget q (.tail _ hq)) htl1 htl2)
+        have hcell := hr.getElem?_eq (hget p (.head _)) hl
+        rw [hg1, hg2] at hcell; injection hcell
+    exact go idPairs hidGet hi1 hi2
+  clear hi1 hi2
+  induction meltPairs generalizing sub1 sub2 with
+  | nil => injection h1 with e1; injection h2 with e2; subst e1; subst e2; exact .nil
+  | cons p ps ih =>
+    rcases p with ⟨cn, mi⟩
+    rcases option_mapM_cons_some h1 with ⟨row1, tl1, hrow1, htl1, rfl⟩
+    rcases option_mapM_cons_some h2 with ⟨row2, tl2, hrow2, htl2, rfl⟩
+    dsimp only [bind, Option.bind] at hrow1 hrow2
+    cases hg1 : r1.cells[mi]? <;> rw [hg1] at hrow1 <;> try contradiction
+    cases hg2 : r2.cells[mi]? <;> rw [hg2] at hrow2 <;> try contradiction
+    rename_i v1 v2
+    injection hrow1 with e1; injection hrow2 with e2; subst e1; subst e2
+    refine .cons ?_ (ih (fun q hq => hmeltGet q (.tail _ hq)) htl1 htl2)
+    refine hidEquiv.append (.cons (fun _ => rfl) (.cons (fun hvtLow => ?_) .nil))
+    rcases hmeltGet (cn, mi) (.head _) with ⟨mc, hmcGet, hmcSub⟩
+    have hvEq := hr.getElem?_eq hmcGet (TagSet.subset_trans hmcSub hvtLow)
+    rw [hg1, hg2] at hvEq; injection hvEq with e; subst e; rfl
+
+private theorem evalPivotLongerRows_inv {inCols : List ColSpec} {rows : List TableRow}
+    {cols : List Ident} {valueTy : ScalarTy} {meltPairs : List (Ident × Nat)} {out : List TableRow}
+    (hm : cols.mapM (fun cn => (lookupColIdx? inCols cn).map (fun (i, _) => (cn, i))) = some meltPairs)
+    (ho : evalPivotLongerRows { cols := inCols, rows := rows } cols valueTy = some out) :
+    ∃ nested,
+      rows.mapM (evalPivotLongerRow ((inCols.zipIdx.filter (fun (c, _) => !cols.contains c.name)).map Prod.snd) meltPairs valueTy) = some nested ∧
+      out = nested.flatten := by
+  unfold evalPivotLongerRows at ho; dsimp only at ho; rw [hm] at ho; dsimp only [bind, Option.bind] at ho
+  cases hm2 : (rows.mapM (evalPivotLongerRow ((inCols.zipIdx.filter (fun (c, _) => !cols.contains c.name)).map Prod.snd) meltPairs valueTy) : Option (List (List TableRow))) <;>
+    rw [hm2] at ho <;> try contradiction
+  injection ho with e; subst e; exact ⟨_, rfl, rfl⟩
+
+private theorem evalPivotLongerRows_relList {L : TagSet} {inCols : List ColSpec}
+    {cols : List Ident} {namesTo valuesTo : Ident} {valueTy : ScalarTy} {valueTags : TagSet}
+    (hmelt : ∀ cn ∈ cols, ∃ c, inCols.find? (fun x => x.name == cn) = some c ∧
+      canCoerceScalarTy c.ty valueTy = true ∧ c.tags.subset valueTags = true)
+    {rows1 rows2 out1 out2 : List TableRow}
+    (hrel : RelList (RowEquiv L inCols) rows1 rows2)
+    (ho1 : evalPivotLongerRows { cols := inCols, rows := rows1 } cols valueTy = some out1)
+    (ho2 : evalPivotLongerRows { cols := inCols, rows := rows2 } cols valueTy = some out2) :
+    RelList (RowEquiv L
+      ((inCols.filter (fun c => !cols.contains c.name)).map (fun c => { c with aggKind := .raw }) ++ [
+        { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+        { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }]))
+      out1 out2 := by
+  rcases zipIdx_filter_props (fun c => !cols.contains c.name) inCols with ⟨hidFst, hidGet⟩
+  rcases pivotLonger_meltPairs_tags hmelt with ⟨meltPairs, hmEq, hmeltGet⟩
+  rcases evalPivotLongerRows_inv hmEq ho1 with ⟨n1, hn1, rfl⟩
+  rcases evalPivotLongerRows_inv hmEq ho2 with ⟨n2, hn2, rfl⟩
+  rw [← hidFst]
+  apply RelList.flatten
+  clear hmEq hmelt hidFst
+  let idIdxs := (inCols.zipIdx.filter (fun (c, _) => !cols.contains c.name)).map Prod.snd
+  let step := evalPivotLongerRow idIdxs meltPairs valueTy
+  have hrowsRel : ∀ {rs1 rs2 : List TableRow} {m1 m2 : List (List TableRow)},
+      RelList (RowEquiv L inCols) rs1 rs2 →
+      rs1.mapM step = some m1 →
+      rs2.mapM step = some m2 →
+      RelList (RelList (RowEquiv L
+        ((((inCols.zipIdx.filter (fun (c, _) => !cols.contains c.name)).map Prod.fst).map (fun c => { c with aggKind := .raw })) ++ [
+          { name := namesTo, ty := .text, tags := TagSet.empty, bucketed := false, aggKind := .raw },
+          { name := valuesTo, ty := valueTy, tags := valueTags, bucketed := false, aggKind := .raw }])))
+        m1 m2 := by
+    intro rs1 rs2 m1 m2 hr0 hm1 hm2
+    induction hr0 generalizing m1 m2 with
+    | nil =>
+      simp only [List.mapM_nil, pure, Option.some.injEq] at hm1 hm2
+      subst hm1; subst hm2; exact .nil
+    | @cons r1 r2 _ _ hr htl ih =>
+      rcases option_mapM_cons_some hm1 with ⟨sub1, rest1, hs1, ht1, rfl⟩
+      rcases option_mapM_cons_some hm2 with ⟨sub2, rest2, hs2, ht2, rfl⟩
+      exact .cons
+        (evalPivotLongerRow_ni hidGet (fun p hp => let ⟨mc, hm, _, ht⟩ := hmeltGet p hp; ⟨mc, hm, ht⟩) hr hs1 hs2)
+        (ih ht1 ht2)
+  exact hrowsRel hrel hn1 hn2
+
 set_option maxHeartbeats 1200000 in
 private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
     (ihE : ExprNIAt fuel' prog L) (ihP : PlanNIAt fuel' prog L) :
@@ -13960,8 +21044,89 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
       -- Low `pc` (`pc ⊆ L`)
       · unfold evalPlan at hev1 hev2
         cases plan with
-        | suppressSmallCells _ _ _ _ =>
-          simp [planSuppressSafe] at hpsup
+        | suppressSmallCells inp byCols minK distinctBy =>
+          dsimp only at hev1 hev2
+          unfold planSuppressSafe at hpsup
+          simp only [Bool.and_eq_true] at hpsup
+          rcases hpsup with ⟨hpsupInp, hsupClearMatch⟩
+          unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+          cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+          rename_i inP; cases inP <;> try contradiction
+          rename_i tt; dsimp only at hchk
+          have hsupClear : suppressCellsClearsOnlyL L byCols distinctBy tt = true := by
+            cases hiF : checkPlan prog (envToTyEnv env1) pc false inp with
+            | error _ => rw [hiF] at hsupClearMatch; nomatch hsupClearMatch
+            | ok pF =>
+              rw [hiF] at hsupClearMatch
+              cases pF with
+              | dynamic _ => nomatch hsupClearMatch
+              | table ttF =>
+                have h1 := checkPlan_inSpec_true hiF
+                rw [checkPlan_inSpec_true hi] at h1
+                injection h1 with ep; injection ep with ett; subst ett
+                exact hsupClearMatch
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          injection hchk with ep; subst ep
+          rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+          rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+          rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+            henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsupInp hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+          have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+          rcases ht.cols_eq with ⟨hc1, hc2⟩
+          cases tv1 with | mk _ rows1 =>
+          cases tv2 with | mk _ rows2 =>
+          dsimp only at hc1 hc2 ht hev1 hev2 ⊢; subst hc1; subst hc2
+          dsimp only [evalSuppressSmallCells, suppressSmallCellsRows] at hev1 hev2
+          injection hev1 with e1 ew1; injection hev2 with e2 ew2
+          subst e1; subst e2; subst ew1; subst ew2
+          simp only [suppressCellsClearsOnlyL, Bool.and_eq_true, List.all_eq_true] at hsupClear
+          rcases hsupClear with ⟨⟨hrInLow, hoInLow⟩, hcolsClear⟩
+          have hw1Raw := hvWf1.table_change_tags ((cellKeptTags tt.rowTags).union pc) tt.orderTags
+          have hw2Raw := hvWf2.table_change_tags ((cellKeptTags tt.rowTags).union pc) tt.orderTags
+          have hsch := hw1Raw.table_schemaWf
+          refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
+          intro _; dsimp only
+          simp only [hoInLow, ↓reduceIte]
+          have hlr := ht.lowRows hrInLow
+          simp only [hoInLow, ↓reduceIte] at hlr
+          have hbyLow : ∀ k ∈ byCols, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true := by
+            intro k hk c hfc
+            have hmem := List.mem_of_find?_eq_some hfc
+            have hfn := List.find?_some hfc
+            have hnEq := beq_iff_eq.mp hfn
+            have hcond : (byCols.contains c.name || c.bucketed || decide (distinctBy = some c.name)) = true := by
+              simp [hnEq, hk]
+            have h1 := hcolsClear c hmem
+            simp only [hcond, ↓reduceIte] at h1
+            exact h1
+          have hdkLow : ∀ d, distinctBy = some d → ∀ i c, lookupColIdx? tt.cols d = some (i, c) → c.tags.subset L = true := by
+            intro d hdEq i c hlk
+            rcases lookupColIdx?_props hlk with ⟨hget, hnEq⟩
+            have hmem := List.mem_of_getElem? hget
+            have hcond : (byCols.contains c.name || c.bucketed || decide (distinctBy = some c.name)) = true := by
+              simp [hdEq, hnEq]
+            have h1 := hcolsClear c hmem
+            simp only [hcond, ↓reduceIte] at h1
+            exact h1
+          have hfil := hlr.filter_congr (fun _ _ hr => suppressSmallCellsKeep_congr (minK := minK) hbyLow hdkLow hlr hr)
+          refine hfil.map _ _ (fun _ _ hr => ?_)
+          exact cellsEquiv_map_tags (suppressSmallCellsCol pc byCols) hr (fun c hc hsub => by
+            dsimp only [suppressSmallCellsCol] at hsub
+            split at hsub
+            · rename_i hcond
+              have hcond' : (byCols.contains c.name || c.bucketed || decide (distinctBy = some c.name)) = true := by
+                simp only [hcond, Bool.true_or]
+              have h1 := hcolsClear c hc
+              simp only [hcond', ↓reduceIte] at h1
+              exact h1
+            · exact hsub)
         | suppressSmallGroups inp minK distinctBy mode =>
           dsimp only at hev1 hev2
           unfold planSuppressSafe at hpsup
@@ -13997,7 +21162,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           simp only [suppressClearsOnlyL, Bool.and_eq_true, List.all_eq_true] at hsupClear
           rcases hsupClear with ⟨hrInLow, hcolsClear⟩
           have hmetaRel := ht.sumMetaEq hsumNotF hrInLow
-          let rawKeyTags := TagSet.unionList ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map ColSpec.tags)
+          let rawKeyTags := TagSet.unionList ((tt.cols.filter (fun c => decide (c.aggKind = .groupKey) && !c.bucketed)).map prog.colFullTags)
           have hcolsClear' : ∀ c ∈ tt.cols,
               ((decide (c.aggKind = .groupKey) && c.bucketed) || decide (c.aggKind = .blending)) = true → c.tags.subset L = true := by
             intro c hc hcond
@@ -14196,8 +21361,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             henv rfl (fun _ hm => nomatch hm) hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hprC1 hprC2 hc
             (by rw [hoC1]; trivial) (by rw [hoC2]; trivial)
           rw [hoC1, hoC2] at hcEq; rcases hcEq with ⟨hwc, hcapEq⟩
-          have hcDb1 := hdb'.1 hprog hsafeProg env1 pc w1 cap hpDB1 henvCl1 hpsafe hpns hpsup hprC1
-          have hcDb2 := hdb'.1 hprog hsafeProg env2 pc w2 cap hpDB2 henvCl2 hpsafe hpns (henv.envToTyEnv_eq ▸ hpsup) hprC2
+          have hcDb1 := hdb'.1 hprog hsafeProg env1 [] pc inSpec w1 cap _ henv.wf_left hw.wf1 hc hpDB1 henvCl1 hpsafe hpns hpsup hprC1
+          have hcDb2 := hdb'.1 hprog hsafeProg env2 [] pc inSpec w2 cap _ henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hc) hpDB2 henvCl2 hpsafe hpns (henv.envToTyEnv_eq ▸ hpsup) hprC2
           rw [hoC1] at hcDb1; rw [hoC2] at hcDb2
           have hworld1 : w1' = wc1 := by
             cases h1 with
@@ -14499,15 +21664,16 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           cases hd2 : dedupTableRows tt.cols _ [] tv2.rows <;> rw [hd2] at hev2 <;> try contradiction
           injection hev1 with e1 ew1; injection hev2 with e2 ew2
           subst e1; subst e2; subst ew1; subst ew2
-          let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+          let keyTags := TagSet.unionList (keyNames.filterMap (fun k => (tt.findCol? k).map prog.colFullTags))
           let ordDep := if keyNames.length == tt.cols.length then TagSet.empty else tt.orderTags
           have hw1Raw := hvWf1.table_change_tags ((tt.rowTags.union keyTags).union ordDep) tt.orderTags
           have hw2Raw := hvWf2.table_change_tags ((tt.rowTags.union keyTags).union ordDep) tt.orderTags
           have hsch := hw1Raw.table_schemaWf
           refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
           intro hrLow; dsimp only
-          simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hrLow
-          rcases hrLow with ⟨⟨hrInLow, hkTagsLow⟩, hordDepLow⟩
+          simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+          rcases hrLow with ⟨⟨hrInLow, hkFullLow⟩, hordDepLow⟩
+          have hkTagsLow := (TagSet.unionList_subset_iff _ _).mp (chartMake_colTags_low hkFullLow)
           have hlowKeys : ∀ k ∈ keyNames, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true :=
             fun k hk c hfc => hkTagsLow c.tags (List.mem_filterMap.mpr ⟨k, hk, by unfold TableTy.findCol?; simp [hfc]⟩)
           have hlr := ht.lowRows hrInLow
@@ -14562,6 +21728,46 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             refine ⟨_, hpermOut, RelList.refl_of_forall (fun r hr => ?_)⟩
             exact CellsEquiv.of_all_eq _ r.cells (by simp [(hp2 r hr).2.1.length_eq])
           · exact dedupTableRows_relList hlowKeys [] hlr hd1 hd2
+        | dedupeBy inp keys orderBy keep =>
+          dsimp only at hev1 hev2
+          unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+          cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+          rename_i inP; cases inP <;> try contradiction
+          rename_i tt; dsimp only at hchk
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          injection hchk with ep; subst ep
+          rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+          rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+          rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+            henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+          have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+          rcases ht.cols_eq with ⟨hc1, hc2⟩
+          rw [hc1] at hev1; rw [hc2] at hev2
+          cases hd1 : dedupeByTableRows tt.cols keys orderBy keep tv1.rows <;> rw [hd1] at hev1 <;> try contradiction
+          cases hd2 : dedupeByTableRows tt.cols keys orderBy keep tv2.rows <;> rw [hd2] at hev2 <;> try contradiction
+          injection hev1 with e1 ew1; injection hev2 with e2 ew2
+          subst e1; subst e2; subst ew1; subst ew2
+          let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map prog.colFullTags))
+          let ordTags := TagSet.unionList ((orderBy.map Prod.fst).filterMap (fun k => (tt.findCol? k).map prog.colFullTags))
+          have hw1Raw := hvWf1.table_change_tags (((tt.rowTags.union keyTags).union ordTags).union tt.orderTags) tt.orderTags
+          have hw2Raw := hvWf2.table_change_tags (((tt.rowTags.union keyTags).union ordTags).union tt.orderTags) tt.orderTags
+          have hsch := hw1Raw.table_schemaWf
+          refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
+          intro hrLow; dsimp only
+          simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+          rcases hrLow with ⟨⟨⟨hrInLow, hkFullLow⟩, hoFullLow⟩, hordLow⟩
+          simp only [hordLow, ↓reduceIte]
+          have hlr := ht.lowRows hrInLow
+          simp only [hordLow, ↓reduceIte] at hlr
+          have hkTagsLow := (TagSet.unionList_subset_iff _ _).mp (chartMake_colTags_low hkFullLow)
+          have hoTagsLow := (TagSet.unionList_subset_iff _ _).mp (chartMake_colTags_low hoFullLow)
+          have hlowKeys : ∀ k ∈ keys, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true :=
+            fun k hk c hfc => hkTagsLow c.tags (List.mem_filterMap.mpr ⟨k, hk, by unfold TableTy.findCol?; simp [hfc]⟩)
+          have hlowOrd : ∀ k ∈ orderBy.map Prod.fst, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true :=
+            fun k hk c hfc => hoTagsLow c.tags (List.mem_filterMap.mpr ⟨k, hk, by unfold TableTy.findCol?; simp [hfc]⟩)
+          exact dedupeByTableRows_relList hlowKeys hlowOrd hlr hd1 hd2
         | sort inp keys =>
           dsimp only at hev1 hev2
           unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -14578,7 +21784,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
           have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
           rcases ht.cols_eq with ⟨hc1, hc2⟩
-          let sortKeyTags := TagSet.unionList ((keys.map Prod.fst).filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+          let sortKeyTags := TagSet.unionList ((keys.map Prod.fst).filterMap (fun k => (tt.findCol? k).map prog.colFullTags))
           have hw1Raw := hvWf1.table_change_tags tt.rowTags (tt.orderTags.union sortKeyTags)
           have hw2Raw := hvWf2.table_change_tags tt.rowTags (tt.orderTags.union sortKeyTags)
           have hsch := hw1Raw.table_schemaWf
@@ -14597,15 +21803,89 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             exact ⟨rows1'', hpSort1.trans ((hpIn.map resetGM).trans hpMid), hrelOut⟩
           · simp only [↓reduceIte]
             dsimp only [sortKeyTags] at hord
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hord
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hord
+            have hskTagsLow := (TagSet.unionList_subset_iff _ _).mp (chartMake_colTags_low hord.2)
             have hlr := ht.lowRows hrLow
             simp only [hord.1, ↓reduceIte] at hlr
             have hlowKeys : ∀ p ∈ keys, ∀ c, tt.cols.find? (fun x => x.name == p.1) = some c → c.tags.subset L = true :=
-              fun p hp c hfc => hord.2 c.tags (List.mem_filterMap.mpr ⟨p.1, List.mem_map_of_mem hp, by unfold TableTy.findCol?; simp [hfc]⟩)
+              fun p hp c hfc => hskTagsLow c.tags (List.mem_filterMap.mpr ⟨p.1, List.mem_map_of_mem hp, by unfold TableTy.findCol?; simp [hfc]⟩)
             have hs := insertionSortBy_forall2 (R := RowEquiv L tt.cols)
               (fun _ _ _ _ ha hb => rowLtByKeys_congr_of_low ha hb hlowKeys)
               (hlr.map resetGM resetGM (fun _ _ h => h))
             exact hs.imp (fun _ _ hr => cellsEquiv_map_tags (fun c => { c with aggKind := .raw }) hr (fun _ _ h => h))
+        | shuffle inp seedExpr =>
+          dsimp only at hev1 hev2
+          simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
+          simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
+          unfold planSuppressSafe at hpsup
+          simp only [Bool.and_eq_true] at hpsup
+          rcases hpsup with ⟨⟨hpsupInp, hpsupSeed⟩, hordMatch⟩
+          rcases hpr1 with ⟨hprI1, hprS1⟩; rcases hpr2 with ⟨hprI2, hprS2⟩
+          unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+          cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+          rename_i inP; dsimp only at hchk
+          cases hs : checkExpr prog (envToTyEnv env1) [] pc inSpec seedExpr <;> rw [hs] at hchk <;> try contradiction
+          rename_i seedLTy; dsimp only at hchk
+          cases inP <;> try contradiction
+          rename_i tt
+          cases seedLTy with | mk sty sTs =>
+          cases sty <;> dsimp only [LTy.ty] at hchk <;> try contradiction
+          injection hchk with ep; subst ep
+          have hordInLow : tt.orderTags.subset L = true := by
+            cases hiF : checkPlan prog (envToTyEnv env1) pc false inp with
+            | error _ => rw [hiF] at hordMatch; nomatch hordMatch
+            | ok pF =>
+              rw [hiF] at hordMatch
+              cases pF with
+              | dynamic _ => nomatch hordMatch
+              | table ttF =>
+                have h1 := checkPlan_inSpec_true hiF
+                rw [checkPlan_inSpec_true hi] at h1
+                injection h1 with ep; injection ep with ett; subst ett
+                exact hordMatch
+          rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+          rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+          rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) wi1 wi2
+            henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe.1 hpns.1 hpsupInp hprI1 hprI2 hi hoI1 hoI2 with ⟨hivEq, hwi⟩
+          have hiDb1 := hdb'.2.2 hprog hsafeProg env1 pc inSpec w1 inp (.table tt) henv.wf_left hw.wf1 hi hpDB1 henvCl1 hpsafe.1 hpns.1 hpsupInp hprI1
+          have hiDb2 := hdb'.2.2 hprog hsafeProg env2 pc inSpec w2 inp (.table tt) henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hi) hpDB2 henvCl2 hpsafe.1 hpns.1 (henv.envToTyEnv_eq ▸ hpsupInp) hprI2
+          rw [hoI1] at hiDb1; rw [hoI2] at hiDb2
+          rcases match_int_eq_ok hev1 with ⟨seedVal1, ws1, hoS1, hev1⟩
+          rcases match_int_eq_ok hev2 with ⟨seedVal2, ws2, hoS2, hev2⟩
+          have hsEq := ihE hprog hsafeProg env1 env2 [] pc inSpec wi1 wi2 seedExpr _
+            henv rfl (fun _ hm => nomatch hm) hwi
+            (progRespectsDB_congr hiDb1.2 hpDB1) (progRespectsDB_congr hiDb2.2 hpDB2)
+            (envClosureSafe_congr hiDb1.2 henvCl1) (envClosureSafe_congr hiDb2.2 henvCl2)
+            hpsafe.2 hpns.2 hpsupSeed (exprRespectsDB_congr hiDb1.2 hprS1) (exprRespectsDB_congr hiDb2.2 hprS2)
+            hs (by rw [hoS1]; trivial) (by rw [hoS2]; trivial)
+          rw [hoS1, hoS2] at hsEq; rcases hsEq with ⟨hws, hseedEq⟩
+          injection hev1 with e1 ew1; injection hev2 with e2 ew2
+          subst e1; subst e2; subst ew1; subst ew2
+          have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+          rcases ht.cols_eq with ⟨hc1, hc2⟩
+          have hw1Raw := hvWf1.table_change_tags tt.rowTags (sTs.union pc)
+          have hw2Raw := hvWf2.table_change_tags tt.rowTags (sTs.union pc)
+          have hsch := hw1Raw.table_schemaWf
+          refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hws⟩
+          intro hrLow; dsimp only
+          simp only [LTy.tags] at *
+          have hlr := ht.lowRows hrLow
+          simp only [hordInLow, ↓reduceIte] at hlr
+          let resetGM : TableRow → TableRow := fun r => { r with groupMeta := none }
+          have hclean : RelList (RowEquiv L (tt.cols.map (fun c => { c with aggKind := .raw })))
+              (tv1.rows.map resetGM) (tv2.rows.map resetGM) :=
+            hlr.map resetGM resetGM (fun _ _ hr => cellsEquiv_map_tags (fun c => { c with aggKind := .raw }) hr (fun _ _ h => h))
+          by_cases hordOut : (sTs.union pc).subset L = true
+          · simp only [hordOut, ↓reduceIte]
+            have hordSub : (sTs.union pc).subset L = true := hordOut
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hordSub
+            cases hseedEq.payload hordSub.1
+            exact relList_shuffleTableRows rfl hclean
+          · simp only [hordOut]
+            have hp1 := shuffleTableRows_perm seedVal1 tv1.rows
+            have hp2 := shuffleTableRows_perm seedVal2 tv2.rows
+            rcases relList_perm_right hclean hp2 with ⟨rows1'', hpMid, hrelOut⟩
+            exact ⟨rows1'', hp1.symm.trans hpMid, hrelOut⟩
         | limit inp n =>
           dsimp only at hev1 hev2
           unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -14654,8 +21934,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           rcases match_table_eq_ok hev2 with ⟨lTV2, wl2, hoL2, hev2⟩
           rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 leftP (.table lTT) (.table lTV1) (.table lTV2) wl1 wl2
             henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe.1 hpns.1 hpsup.1 hprL1 hprL2 hl hoL1 hoL2 with ⟨hlvEq, hwl⟩
-          have hlDb1 := hdb'.2.2 hprog hsafeProg env1 pc w1 leftP hpDB1 henvCl1 hpsafe.1 hpns.1 hpsup.1 hprL1
-          have hlDb2 := hdb'.2.2 hprog hsafeProg env2 pc w2 leftP hpDB2 henvCl2 hpsafe.1 hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprL2
+          have hlDb1 := hdb'.2.2 hprog hsafeProg env1 pc inSpec w1 leftP (.table lTT) henv.wf_left hw.wf1 hl hpDB1 henvCl1 hpsafe.1 hpns.1 hpsup.1 hprL1
+          have hlDb2 := hdb'.2.2 hprog hsafeProg env2 pc inSpec w2 leftP (.table lTT) henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hl) hpDB2 henvCl2 hpsafe.1 hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprL2
           rw [hoL1] at hlDb1; rw [hoL2] at hlDb2
           rcases match_table_eq_ok hev1 with ⟨rTV1, wr1, hoR1, hev1⟩
           rcases match_table_eq_ok hev2 with ⟨rTV2, wr2, hoR2, hev2⟩
@@ -14683,7 +21963,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           cases hj2 : joinTableRows kind lTT.cols rTT.cols _ _ _ _ _ rTV2.rows lTV2.rows <;> rw [hj2] at hev2 <;> try contradiction
           injection hev1 with e1 ew1; injection hev2 with e2 ew2
           subst e1; subst e2; subst ew1; subst ew2
-          let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => lc.tags.union rc.tags))
+          let onTags := TagSet.unionList (keyPairs.map (fun (lc, rc) => (prog.colFullTags lc).union (prog.colFullTags rc)))
           let newRowTags := (lTT.rowTags.union rTT.rowTags).union onTags
           let newOrderTags := match kind with | .semi | .anti => lTT.orderTags | _ => lTT.orderTags.union rTT.orderTags
           have hw1Raw := hvWf1.table_change_tags newRowTags newOrderTags
@@ -14719,14 +21999,16 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             intro k hk c hfc; rw [List.mem_map] at hk; rcases hk with ⟨⟨lc, rc⟩, hkp, rfl⟩
             have hfEq := find_unique_of_mem hlUniq (hkpMem (lc, rc) hkp).1
             rw [hfc] at hfEq; injection hfEq with ec; subst ec
-            have hsub := honLow (c.tags.union rc.tags) (List.mem_map_of_mem hkp)
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hsub; exact hsub.1
+            have hsub := honLow ((prog.colFullTags c).union (prog.colFullTags rc)) (List.mem_map_of_mem hkp)
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
+            exact TagSet.subset_trans (prog.colTags_subset_colFullTags c) hsub.1
           have hrLowKeys : ∀ k ∈ keyPairs.map (fun (_, rc) => rc.name), ∀ c, rTT.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true := by
             intro k hk c hfc; rw [List.mem_map] at hk; rcases hk with ⟨⟨lc, rc⟩, hkp, rfl⟩
             have hfEq := find_unique_of_mem hrUniq (hkpMem (lc, rc) hkp).2
             rw [hfc] at hfEq; injection hfEq with ec; subst ec
-            have hsub := honLow (lc.tags.union c.tags) (List.mem_map_of_mem hkp)
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hsub; exact hsub.2
+            have hsub := honLow ((prog.colFullTags lc).union (prog.colFullTags c)) (List.mem_map_of_mem hkp)
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
+            exact TagSet.subset_trans (prog.colTags_subset_colFullTags c) hsub.2
           let sks := match on with | .sameKeys ks => ks | .pairs _ => []
           rcases zipIdx_filter_props (fun rc => !sks.contains rc.name) rTT.cols with ⟨hrKeepFst, hrKeepGet⟩
           change if newOrderTags.subset L = true then _ else _
@@ -14853,8 +22135,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           rcases match_table_eq_ok hev2 with ⟨lTV2, wl2, hoL2, hev2⟩
           rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 leftP (.table lTT) (.table lTV1) (.table lTV2) wl1 wl2
             henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe.1 hpns.1 hpsup.1 hprL1 hprL2 hl hoL1 hoL2 with ⟨hlvEq, hwl⟩
-          have hlDb1 := hdb'.2.2 hprog hsafeProg env1 pc w1 leftP hpDB1 henvCl1 hpsafe.1 hpns.1 hpsup.1 hprL1
-          have hlDb2 := hdb'.2.2 hprog hsafeProg env2 pc w2 leftP hpDB2 henvCl2 hpsafe.1 hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprL2
+          have hlDb1 := hdb'.2.2 hprog hsafeProg env1 pc inSpec w1 leftP (.table lTT) henv.wf_left hw.wf1 hl hpDB1 henvCl1 hpsafe.1 hpns.1 hpsup.1 hprL1
+          have hlDb2 := hdb'.2.2 hprog hsafeProg env2 pc inSpec w2 leftP (.table lTT) henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hl) hpDB2 henvCl2 hpsafe.1 hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprL2
           rw [hoL1] at hlDb1; rw [hoL2] at hlDb2
           rcases match_table_eq_ok hev1 with ⟨rTV1, wr1, hoR1, hev1⟩
           rcases match_table_eq_ok hev2 with ⟨rTV2, wr2, hoR2, hev2⟩
@@ -14924,7 +22206,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
             henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
           have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
-          let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+          let keyTags := TagSet.unionList (keys.filterMap (fun k => (tt.findCol? k).map prog.colFullTags))
           have hw1Raw := hvWf1.table_change_tags (tt.rowTags.union keyTags) tt.orderTags
           have hw2Raw := hvWf2.table_change_tags (tt.rowTags.union keyTags) tt.orderTags
           cases ht.wf1 with | table _ hschIn _ =>
@@ -14932,13 +22214,14 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, ?_, ?_, fun h _ => by nomatch h⟩, hw'⟩
           · intro hrLow c hc hgk
             dsimp only [keyTags] at hrLow
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hrLow
+            simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+            have hkTagsLow := (TagSet.unionList_subset_iff _ _).mp (chartMake_colTags_low hrLow.2)
             rw [List.mem_map] at hc; rcases hc with ⟨orig, horig, rfl⟩
             cases hcont : keys.contains orig.name
             · rw [hcont] at hgk; nomatch hgk
             · rw [hcont] at hgk; dsimp only at *
               have hfEq := find_unique_of_mem huniqIn horig
-              exact hrLow.2 orig.tags (List.mem_filterMap.mpr ⟨orig.name, List.contains_iff_mem.mp hcont, by unfold TableTy.findCol?; simp [hfEq]⟩)
+              exact hkTagsLow orig.tags (List.mem_filterMap.mpr ⟨orig.name, List.contains_iff_mem.mp hcont, by unfold TableTy.findCol?; simp [hfEq]⟩)
           · intro hrLow; dsimp only
             simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
             exact ht.map_lowRows hrLow.1 (fun r => { r with groupMeta := none }) (fun r => { r with groupMeta := none }) (fun _ _ hr =>
@@ -14959,7 +22242,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             rename_i tt; dsimp only at hchk
             split at hchk <;> try contradiction
             have hdkStep : ∃ dkTags : TagSet,
-                (∀ dk, distinctKey = some dk → ∃ dkCol, tt.findCol? dk = some dkCol ∧ dkCol.tags = dkTags) ∧
+                (∀ dk, distinctKey = some dk → ∃ dkCol, tt.findCol? dk = some dkCol ∧ prog.colFullTags dkCol = dkTags) ∧
                 (do
                   let aggCols ← checkAggItemList prog (envToTyEnv env1) tt aggs
                   let outCols := (tt.cols.filter (fun (c : ColSpec) => (tt.groupedBy.getD []).contains c.name)).map (fun (c : ColSpec) => { c with aggKind := .groupKey }) ++ aggCols
@@ -14972,7 +22255,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 cases hfc : tt.findCol? dk <;> rw [hfc] at hchk <;> try contradiction
                 rename_i dkCol; dsimp only at hchk
                 split at hchk <;> try contradiction
-                exact ⟨dkCol.tags, (fun _ he => by injection he with e; subst e; exact ⟨dkCol, hfc, rfl⟩), hchk⟩
+                exact ⟨prog.colFullTags dkCol, (fun _ he => by injection he with e; subst e; exact ⟨dkCol, hfc, rfl⟩), hchk⟩
             rcases hdkStep with ⟨dkTags, hdkFind, hchk⟩
             simp only [bind, Except.bind] at hchk
             cases hagg : checkAggItemList prog (envToTyEnv env1) tt aggs <;> rw [hagg] at hchk <;> try contradiction
@@ -15066,7 +22349,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                   rw [hcond.1]; simp only [List.contains_nil, List.length_nil, List.length_map, hfil]
               have hdkAux : ∀ (dk? : Option Ident) (cols1 cols2 : List ColSpec),
                   cols1 = tt.cols → cols2 = tt.cols →
-                  (∀ dk, dk? = some dk → ∃ dkCol, tt.findCol? dk = some dkCol ∧ dkCol.tags = dkTags) →
+                  (∀ dk, dk? = some dk → ∃ dkCol, tt.findCol? dk = some dkCol ∧ prog.colFullTags dkCol = dkTags) →
                   match dk?, dk?.bind (lookupColIdx? cols1), dk?.bind (lookupColIdx? cols2) with
                   | none, _, _ => True
                   | some _, some (i1, c1), some (i2, _) => i1 = i2 ∧ tt.cols[i1]? = some c1 ∧ c1.tags.subset L = true
@@ -15079,7 +22362,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                   rcases hfind dk rfl with ⟨dkCol, hfc, htagsEq⟩
                   rcases lookupColIdx?_of_find? hfc with ⟨dIdx, hdLk, hdGet⟩
                   subst h1; subst h2; rw [Option.bind_some, hdLk]
-                  exact ⟨rfl, hdGet, htagsEq.symm ▸ hrLow.2⟩
+                  exact ⟨rfl, hdGet, TagSet.subset_trans (prog.colTags_subset_colFullTags dkCol) (htagsEq.symm ▸ hrLow.2)⟩
               have hdkCond := hdkAux distinctKey tv1.cols tv2.cols hc1 hc2 hdkFind
               exact evalSummarizeGroups_ni hprog hsafeProg henv ht hrLow.1 hlowGK hdkCond hagg rfl hgksLen hev1 hev2
             refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, ?_, ?_, ?_⟩, hwi⟩
@@ -15101,6 +22384,82 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             · intro _ hrLow; dsimp only
               simp only [TagSet.empty_subset, ↓reduceIte]
               exact hsumFull hrLow
+        | summaryPost inp derives drops =>
+          dsimp only at hev1 hev2
+          simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
+          rw [checkPlan_inSpec_true hchk] at hev1
+          rw [checkPlan_inSpec_true hchk2] at hev2
+          cases pTy with
+          | dynamic _ => dsimp only at hev1; nomatch hev1
+          | table outTT =>
+            dsimp only at hev1 hev2
+            unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+            cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+            rename_i inP; cases inP <;> try contradiction
+            rename_i tt; dsimp only at hchk
+            split at hchk <;> try contradiction
+            rename_i hsumTrue; simp only [Bool.not_eq_true', Bool.not_eq_false] at hsumTrue
+            cases happ : applySummaryDerives prog (envToTyEnv env1) tt.cols derives <;> rw [happ] at hchk <;> try contradiction
+            rename_i outCols0; dsimp only at hchk
+            split at hchk <;> try contradiction
+            split at hchk <;> try contradiction
+            injection hchk with ep; injection ep with ep; subst ep
+            rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+            rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+            rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+              henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe.1 hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+            have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+            rcases ht.cols_eq with ⟨hc1, hc2⟩
+            rw [hc1] at hev1; rw [hc2] at hev2
+            cases hsp1 : evalSummaryPost prog (envToTyEnv env1) (evalRowExpr fuel' prog env1) tt.cols tv1.rows derives drops <;>
+              rw [hsp1] at hev1 <;> try contradiction
+            cases hsp2 : evalSummaryPost prog (envToTyEnv env2) (evalRowExpr fuel' prog env2) tt.cols tv2.rows derives drops <;>
+              rw [hsp2] at hev2 <;> try contradiction
+            rename_i rv1 _ rv2 _
+            cases rv1 with
+            | table resTV1 =>
+              cases rv2 with
+              | table resTV2 =>
+                dsimp only at hev1 hev2
+                injection hev1 with e1 ew1; injection hev2 with e2 ew2
+                subst e1; subst e2; subst ew1; subst ew2
+                have hw1Raw := hvWf1.table_change_tags tt.rowTags tt.orderTags
+                have hw2Raw := hvWf2.table_change_tags tt.rowTags tt.orderTags
+                cases hvWf1 with | @table _ _ _ hschOut hvRows1 =>
+                cases hvWf2 with | @table _ _ _ _ hvRows2 =>
+                cases ht.wf1 with | table _ hschIn hrWfIn1 =>
+                cases ht.wf2 with | table _ _ hrWfIn2 =>
+                rcases tableSchemaWf_cols_props hschIn with ⟨huniqIn, hcolsIn⟩
+                have hcolsValIn := fun c hc => (hcolsIn c hc).1
+                have hsumMeta : tt.rowTags.subset L = true →
+                    if tt.orderTags.subset L = true then
+                      RelList (fun r1 r2 => RowEquiv L (outCols0.filter (fun c => !drops.contains c.name)) r1 r2 ∧ r1.groupMeta = r2.groupMeta)
+                        resTV1.rows resTV2.rows
+                    else
+                      ∃ rows1', List.Perm resTV1.rows rows1' ∧
+                        RelList (fun r1 r2 => RowEquiv L (outCols0.filter (fun c => !drops.contains c.name)) r1 r2 ∧ r1.groupMeta = r2.groupMeta)
+                          rows1' resTV2.rows := by
+                  intro hrLow
+                  have hmeta := ht.sumMetaEq hsumTrue hrLow
+                  cases hord : tt.orderTags.subset L <;> simp only [hord, Bool.false_eq_true, ↓reduceIte] at hmeta ⊢
+                  · rcases hmeta with ⟨rows1', hpIn, hrelIn⟩
+                    rcases evalSummaryPost_perm derives drops hpIn hsp1 with ⟨resTV1', w1'', hsp1', _, hpOut⟩
+                    have hrWf1' : ∀ r ∈ rows1', CellsWf prog r.cells tt.cols := fun r h => hrWfIn1.to_forall r (hpIn.symm.subset h)
+                    exact ⟨resTV1'.rows, hpOut, evalSummaryPost_ni hprog hsafeProg henv huniqIn hcolsValIn hrWf1' hrWfIn2.to_forall hrelIn happ hsp1' hsp2⟩
+                  · exact evalSummaryPost_ni hprog hsafeProg henv huniqIn hcolsValIn hrWfIn1.to_forall hrWfIn2.to_forall hmeta happ hsp1 hsp2
+                refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, ?_, ?_, ?_⟩, hw'⟩
+                · intro hrLow c hc hgk
+                  have hc0 := (List.mem_filter.mp hc).1
+                  exact ht.groupingLow hrLow c (applySummaryDerives_preserves_groupKeys happ c hc0 hgk) hgk
+                · intro hrLow; dsimp only
+                  have h := hsumMeta hrLow
+                  cases hord : tt.orderTags.subset L <;> simp only [hord, Bool.false_eq_true, ↓reduceIte] at h ⊢
+                  · rcases h with ⟨r1', hp', hr'⟩
+                    exact ⟨r1', hp', hr'.imp (fun _ _ x => x.1)⟩
+                  · exact h.imp (fun _ _ x => x.1)
+                · intro _ hrLow; exact hsumMeta hrLow
+              | _ => dsimp only at hev2; contradiction
+            | _ => dsimp only at hev1; contradiction
         | window inp items =>
           dsimp only at hev1 hev2
           rw [checkPlan_inSpec_true hchk] at hev1
@@ -15114,7 +22473,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             rename_i inP; cases inP <;> try contradiction
             rename_i tt; dsimp only at hchk
             split at hchk <;> try contradiction
-            cases hwApp : applyWindowItems tt.orderTags (tt.cols.map (fun c => { c with aggKind := .raw })) items <;>
+            cases hwApp : applyWindowItems (tt.rowTags.union tt.orderTags) (tt.cols.map (fun c => { c with aggKind := .raw })) items <;>
               rw [hwApp] at hchk <;> try contradiction
             rename_i outCols; dsimp only at hchk
             split at hchk <;> try contradiction
@@ -15139,17 +22498,22 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             rcases tableSchemaWf_cols_props hschIn with ⟨huniqIn, hcolsIn⟩
             let rawCols := tt.cols.map (fun c => { c with aggKind := .raw })
             have hnamesRaw : rawCols.map ColSpec.name = tt.cols.map ColSpec.name := by dsimp only [rawCols]; induction tt.cols <;> simp [*]
-            have hrawProps : ∀ c ∈ rawCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → c.ty = .text) ∧ c.aggKind = .raw := by
+            have hrawProps : ∀ c ∈ rawCols, validScalarTy prog c.ty = true ∧ (c.bucketed = true → validBucketedTy c.ty = true) ∧ c.aggKind = .raw := by
               intro c hc; dsimp only [rawCols] at hc; rw [List.mem_map] at hc; rcases hc with ⟨o, ho, rfl⟩
               exact ⟨(hcolsIn o ho).1, (hcolsIn o ho).2, rfl⟩
             have hinitWf1 : RowsWf prog (tv1.rows.map (fun r => { r with groupMeta := none })) rawCols false false :=
               RowsWf.of_forall_raw (fun r hr => by rw [List.mem_map] at hr; rcases hr with ⟨o, ho, rfl⟩; exact (hrWfIn1.to_forall o ho).congr_ty (map_ty_with_aggKind tt.cols .raw).symm)
             have hinitWf2 : RowsWf prog (tv2.rows.map (fun r => { r with groupMeta := none })) rawCols false false :=
               RowsWf.of_forall_raw (fun r hr => by rw [List.mem_map] at hr; rcases hr with ⟨o, ho, rfl⟩; exact (hrWfIn2.to_forall o ho).congr_ty (map_ty_with_aggKind tt.cols .raw).symm)
+            have hotEq : (tt.rowTags.union tt.orderTags).subset L = tt.orderTags.subset L := by
+              simp [TagSet.union_subset_iff, hrLow]
             have hinitRel := ht.map_lowRows hrLow (fun r => { r with groupMeta := none }) (fun r => { r with groupMeta := none })
               (fun _ _ hr => cellsEquiv_map_tags (fun c => { c with aggKind := .raw }) hr (fun _ _ h => h))
-            exact evalWindowItems_ni items (hnamesRaw ▸ huniqIn) hrawProps hrawProps
-              (by simp [hc1, rawCols]) (by simp [hc2, rawCols]) rfl rfl hinitWf1 hinitWf2 hwApp hw1 hw2 hinitRel
+            have hwinRes := evalWindowItems_ni items (hnamesRaw ▸ huniqIn) hrawProps hrawProps
+              (by simp [hc1, rawCols]) (by simp [hc2, rawCols]) rfl rfl hinitWf1 hinitWf2 hwApp hw1 hw2
+              (by rw [hotEq]; exact hinitRel)
+            rw [hotEq] at hwinRes
+            exact hwinRes
         | fillGaps inp col stepMicros over fill =>
           dsimp only at hev1 hev2
           rw [checkPlan_inSpec_true hchk] at hev1
@@ -15172,33 +22536,36 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
             injection hchk with ep; injection ep with ep; subst ep
             rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
             rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
-            injection hev1 with e1 ew1; injection hev2 with e2 ew2
-            subst e1; subst e2; subst ew1; subst ew2
-            rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
-              henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
-            have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
-            let overTags := TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
-            let newRowTags := (tt.rowTags.union tCol.tags).union overTags
-            have hw1Raw := hvWf1.table_change_tags newRowTags TagSet.empty
-            have hw2Raw := hvWf2.table_change_tags newRowTags TagSet.empty
-            have hsch := hw1Raw.table_schemaWf
-            refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
-            intro hrLow; dsimp only
-            simp only [TagSet.empty_subset, ↓reduceIte]
-            dsimp only [newRowTags, overTags] at hrLow
-            simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hrLow
-            rcases hrLow with ⟨⟨hrInLow, htColLow⟩, hoverLow⟩
-            have hkeysExist : ∀ k ∈ over ++ [col], (tt.cols.find? (fun c => c.name == k)).isSome = true := by
-              intro k hk; rw [List.mem_append, List.mem_singleton] at hk
-              rcases hk with ho | rfl
-              · exact (hoverEx k ho).2
-              · unfold TableTy.findCol? at htc; simp [htc]
-            have hkeysLow : ∀ k ∈ over ++ [col], ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true := by
-              intro k hk c hfc; rw [List.mem_append, List.mem_singleton] at hk
-              rcases hk with ho | rfl
-              · exact hoverLow c.tags (List.mem_filterMap.mpr ⟨k, ho, by unfold TableTy.findCol?; simp [hfc]⟩)
-              · unfold TableTy.findCol? at htc; rw [htc] at hfc; injection hfc with ec; subst ec; exact htColLow
-            exact fillGaps_lowRows hd ht hrInLow hkeysExist hkeysLow
+            cases hf1 : evalFillGapsRows _ tv1 col stepMicros over fill with
+            | error b1 => cases b1 <;> rw [hf1] at hev1 <;> contradiction
+            | ok outRows1 =>
+              rw [hf1] at hev1
+              cases hf2 : evalFillGapsRows _ tv2 col stepMicros over fill with
+              | error b2 => cases b2 <;> rw [hf2] at hev2 <;> contradiction
+              | ok outRows2 =>
+                rw [hf2] at hev2
+                injection hev1 with e1 ew1; injection hev2 with e2 ew2
+                subst e1; subst e2; subst ew1; subst ew2
+                rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+                  henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+                have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+                let overTags := TagSet.unionList (over.filterMap (fun k => (tt.findCol? k).map ColSpec.tags))
+                let newRowTags := (tt.rowTags.union tCol.tags).union overTags
+                have hw1Raw := hvWf1.table_change_tags newRowTags TagSet.empty
+                have hw2Raw := hvWf2.table_change_tags newRowTags TagSet.empty
+                have hsch := hw1Raw.table_schemaWf
+                refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
+                intro hrLow; dsimp only
+                simp only [TagSet.empty_subset, ↓reduceIte]
+                dsimp only [newRowTags, overTags] at hrLow
+                simp only [TagSet.union_subset_iff, Bool.and_eq_true, TagSet.unionList_subset_iff] at hrLow
+                rcases hrLow with ⟨⟨hrInLow, htColLow⟩, hoverLow⟩
+                unfold TableTy.findCol? at htc
+                rcases lookupColIdx?_of_find? htc with ⟨tIdx, hlookT, _⟩
+                have hoverLow' : ∀ k ∈ over, ∀ c, tt.cols.find? (fun x => x.name == k) = some c → c.tags.subset L = true := by
+                  intro k hk c hfc
+                  exact hoverLow c.tags (List.mem_filterMap.mpr ⟨k, hk, by unfold TableTy.findCol?; simp [hfc]⟩)
+                exact fillGaps_lowRows hd ht hrInLow hlookT htColLow hoverLow' hf1 hf2
         | pivotWider inp namesFrom valuesFrom staticCols fill =>
           dsimp only at hev1 hev2
           rw [checkPlan_inSpec_true hchk] at hev1
@@ -15260,6 +22627,70 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               (staticCols := staticCols) (fillVal := evalLiteral fill)
             simp only [List.map_map, Function.comp_def, hc1, hc2] at hpiv ⊢
             exact hpiv
+        | pivotLonger inp cols namesTo valuesTo valueTy valueTags =>
+          dsimp only at hev1 hev2
+          unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
+          cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
+          rename_i inP; cases inP <;> try contradiction
+          rename_i tt; dsimp only at hchk
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          split at hchk <;> try contradiction
+          rename_i hmeltChk
+          split at hchk <;> try contradiction
+          injection hchk with ep; subst ep
+          rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+          rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+          rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+            henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+          have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+          rcases ht.cols_eq with ⟨hc1, hc2⟩
+          cases tv1 with | mk _ rows1 =>
+          cases tv2 with | mk _ rows2 =>
+          dsimp only at hc1 hc2 ht hev1 hev2 ⊢; subst hc1; subst hc2
+          cases hp1 : evalPivotLongerRows { cols := tt.cols, rows := rows1 } cols valueTy <;>
+            rw [hp1] at hev1 <;> try contradiction
+          cases hp2 : evalPivotLongerRows { cols := tt.cols, rows := rows2 } cols valueTy <;>
+            rw [hp2] at hev2 <;> try contradiction
+          rename_i outRows1 outRows2
+          injection hev1 with e1 ew1; injection hev2 with e2 ew2
+          subst e1; subst e2; subst ew1; subst ew2
+          have hw1Raw := hvWf1.table_change_tags tt.rowTags tt.orderTags
+          have hw2Raw := hvWf2.table_change_tags tt.rowTags tt.orderTags
+          have hsch := hw1Raw.table_schemaWf
+          simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at hmeltChk
+          have hmelt : ∀ cn ∈ cols, ∃ c, tt.cols.find? (fun x => x.name == cn) = some c ∧
+              canCoerceScalarTy c.ty valueTy = true ∧ c.tags.subset valueTags = true := by
+            intro cn hcn
+            have h1 := hmeltChk cn hcn
+            cases hf : tt.findCol? cn <;> rw [hf] at h1 <;> try contradiction
+            simp only [Bool.and_eq_true] at h1
+            exact ⟨_, hf, h1.1, h1.2⟩
+          refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hw'⟩
+          intro hrLow; dsimp only
+          have hlr := ht.lowRows hrLow
+          cases hord : tt.orderTags.subset L <;> simp only [hord, Bool.false_eq_true, ↓reduceIte] at hlr ⊢
+          · rcases hlr with ⟨rows1', hpIn, hrelIn⟩
+            cases ht.wf1 with | table _ _ hrWf1 =>
+            have hrWf1' : ∀ r ∈ rows1', CellsWf prog r.cells tt.cols := fun r h => hrWf1.to_forall r (hpIn.symm.subset h)
+            have hmeltCan : ∀ cn ∈ cols, ∃ c, tt.cols.find? (fun x => x.name == cn) = some c ∧ canCoerceScalarTy c.ty valueTy = true :=
+              fun cn h => let ⟨c, hf, hcan, _⟩ := hmelt cn h; ⟨c, hf, hcan⟩
+            rcases evalPivotLongerRows_sound (namesTo := namesTo) (valuesTo := valuesTo) (ntTags := TagSet.empty) (vtTags := valueTags) hmeltCan hrWf1' with ⟨out1', hp1', _⟩
+            have hpermOut : List.Perm outRows1 out1' := by
+              unfold evalPivotLongerRows at hp1 hp1'
+              simp only [bind, Option.bind] at hp1 hp1'
+              cases hmp : cols.mapM (fun cn => (lookupColIdx? tt.cols cn).map (fun (i, _) => (cn, i))) <;>
+                rw [hmp] at hp1 hp1' <;> try contradiction
+              rename_i mpVal; dsimp only at hp1 hp1'
+              cases hn1 : rows1.mapM (evalPivotLongerRow (List.map Prod.snd (List.filter (fun x => !cols.contains x.fst.name) tt.cols.zipIdx)) mpVal valueTy) <;>
+                rw [hn1] at hp1 <;> try contradiction
+              cases hn1' : rows1'.mapM (evalPivotLongerRow (List.map Prod.snd (List.filter (fun x => !cols.contains x.fst.name) tt.cols.zipIdx)) mpVal valueTy) <;>
+                rw [hn1'] at hp1' <;> try contradiction
+              injection hp1 with e1; injection hp1' with e1'; subst e1; subst e1'
+              rw [list_mapM_eq_filterMap _ hn1, list_mapM_eq_filterMap _ hn1']
+              exact perm_flatten (perm_filterMap _ hpIn)
+            exact ⟨out1', hpermOut, evalPivotLongerRows_relList hmelt hrelIn hp1' hp2⟩
+          · exact evalPivotLongerRows_relList hmelt hlr hp1 hp2
         | crosstab inp rowsCol colsCol valuesCol fill =>
           dsimp only at hev1 hev2
           unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -15327,12 +22758,12 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               cases hb : (c.name == col); rfl
               exact absurd (distinctIdents_idx_unique huniqIn hi hcGet ((beq_iff_eq.mp hb).trans hcnEq.symm)) hne
             rw [hneName] at hsub; exact hsub)
-        | pseudonymize inp col secretExpr =>
+        | pseudonymize inp col secretExpr ver clears =>
           dsimp only at hev1 hev2
           simp only [planSafeForNI, Bool.and_eq_true] at hpsafe
           simp only [planNoSpecCalls, Bool.and_eq_true] at hpns
           simp only [planSuppressSafe, Bool.and_eq_true] at hpsup
-          rcases hpsafe with ⟨⟨⟨hpiiL, hsecL⟩, hpsInp⟩, hesSec⟩
+          rcases hpsafe with ⟨⟨⟨hclrL, hsecL⟩, hpsInp⟩, hesSec⟩
           rcases hpr1 with ⟨hprI1, hprS1⟩; rcases hpr2 with ⟨hprI2, hprS2⟩
           unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
           cases hi : checkPlan prog (envToTyEnv env1) pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -15343,6 +22774,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           rename_i tt
           cases secLTy with | mk sty sTs =>
           cases sty <;> dsimp only [LTy.ty] at hchk <;> try contradiction
+          split at hchk <;> try contradiction
           cases htc : tt.findCol? col <;> rw [htc] at hchk <;> try contradiction
           rename_i targetCol; dsimp only at hchk
           split at hchk <;> try contradiction
@@ -15352,8 +22784,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
           rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) wi1 wi2
             henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsInp hpns.1 hpsup.1 hprI1 hprI2 hi hoI1 hoI2 with ⟨hivEq, hwi⟩
-          have hiDb1 := hdb'.2.2 hprog hsafeProg env1 pc w1 inp hpDB1 henvCl1 hpsInp hpns.1 hpsup.1 hprI1
-          have hiDb2 := hdb'.2.2 hprog hsafeProg env2 pc w2 inp hpDB2 henvCl2 hpsInp hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprI2
+          have hiDb1 := hdb'.2.2 hprog hsafeProg env1 pc inSpec w1 inp (.table tt) henv.wf_left hw.wf1 hi hpDB1 henvCl1 hpsInp hpns.1 hpsup.1 hprI1
+          have hiDb2 := hdb'.2.2 hprog hsafeProg env2 pc inSpec w2 inp (.table tt) henv.wf_right hw.wf2 (henv.envToTyEnv_eq ▸ hi) hpDB2 henvCl2 hpsInp hpns.1 (henv.envToTyEnv_eq ▸ hpsup.1) hprI2
           rw [hoI1] at hiDb1; rw [hoI2] at hiDb2
           rcases match_capSecret_eq_ok hev1 with ⟨h1, sName1, ws1, hoS1, hev1⟩
           rcases match_capSecret_eq_ok hev2 with ⟨h2, sName2, ws2, hoS2, hev2⟩
@@ -15392,10 +22824,14 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           have hcnEq := (lookupColIdx?_props hcLk).2
           refine ⟨TableEquiv.to_valEquiv_planTy ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hsch, ?_, fun h _ => by nomatch h⟩, hws⟩
           intro hrLow; dsimp only
-          let keyMat := match h1 with
+          let clearSet := TagSet.ofList clears
+          let baseKeyMat := match h1 with
             | .real => (match ws2.realSecrets.find? (fun (x : String × String) => x.fst == sName1) with | some (_, sv) => sv | none => sName1)
             | .fake id => ws2.fakeSecrets[id]?.getD sName1
-          let pColFn := fun (c : ColSpec) => if c.name == col then { c with ty := .text, tags := (c.tags.remove "pii").union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }
+          let keyMat := match ver with
+            | none => baseKeyMat
+            | some vStr => vStr ++ ":" ++ baseKeyMat
+          let pColFn := fun (c : ColSpec) => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }
           have hpRel : ∀ {rs1 rs2 o1 o2 : List TableRow},
               RelList (RowEquiv L tt.cols) rs1 rs2 →
               mapPseudonymizeRows keyMat cIdx rs1 = some o1 →
@@ -15418,18 +22854,16 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               refine ⟨fun heq hsub => ?_, fun hne hsub => ?_⟩
               · subst heq; rw [hcGet] at hi; injection hi with ec; subst ec
                 dsimp only [pColFn] at hsub; simp only [hcnEq, beq_self_eq_true, ↓reduceIte, TagSet.union_subset_iff, Bool.and_eq_true] at hsub
-                have hcOrigLow : targetCol.tags.subset L = true := by
-                  rw [TagSet.subset_iff]; intro t htMem
-                  by_cases htPii : t = "pii"
-                  · subst htPii; exact hpiiL
-                  · exact (TagSet.subset_iff _ _).mp hsub.1 t (by simp [htMem, htPii])
+                have hcOrigLow : targetCol.tags.subset L = true :=
+                  TagSet.subset_trans (prog.colTags_subset_colFullTags targetCol)
+                    (diff_subset_of_subset_L hclrL hsub.1)
                 have hcellEq := hr.getElem?_eq hcGet hcOrigLow
                 rw [hg1, hg2] at hcellEq; injection hcellEq with ev; subst ev; rfl
               · have hneName : (c.name == col) = false := by
                   cases hb : (c.name == col); rfl
                   exact absurd (distinctIdents_idx_unique huniqIn hi hcGet ((beq_iff_eq.mp hb).trans hcnEq.symm)) hne
                 dsimp only [pColFn] at hsub; rw [hneName] at hsub; exact hsub
-          have hcolsMapEq : (tt.cols.map (fun c => if c.name == col then { c with ty := .text, tags := (targetCol.tags.remove "pii").union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw })) =
+          have hcolsMapEq : (tt.cols.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw })) =
               tt.cols.map pColFn := by
             apply List.map_congr_left; intro c hc
             cases hb : (c.name == col)
@@ -15497,8 +22931,11 @@ theorem mkEntryEnv_equiv (prog : Program) (L : TagSet) :
       · exact ⟨_, rfl, .capWriteTable .real _ _ _ _ _, rfl, .capWriteTable .real _ _ _ _ _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capRawReadDB _, rfl, .capRawReadDB _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capHttpsAllow .real _ _, rfl, .capHttpsAllow .real _ _, fun _ => trivial⟩
+      · exact ⟨_, rfl, .capLocalHttpAllow .real _ _, rfl, .capLocalHttpAllow .real _ _, fun _ => trivial⟩
+      · exact ⟨_, rfl, .capLocalSocketAllow .real _ _, rfl, .capLocalSocketAllow .real _ _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capSecret .real _, rfl, .capSecret .real _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capDeclassify _, rfl, .capDeclassify _, fun _ => trivial⟩
+      · exact ⟨_, rfl, .capS3Allow .real _ _, rfl, .capS3Allow .real _ _, fun _ => trivial⟩
     rcases hbuild with ⟨cv, hcvEq, hcvWf, hcvSafe, hcvPay, hcvCl⟩
     rcases mkEntryEnv_equiv prog L rest (fun q hq => hall q (.tail _ hq)) with
       ⟨tlEnv, htlEq, htlEquiv, htlTy, htlCl⟩
@@ -15772,8 +23209,8 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
   have hdTrue2 : checkExpr prog (envToTyEnv env2) [] pc true dExpr = .ok dLTy :=
     checkExpr_inSpec_true hdChk2
   have hboth : WorldEquiv prog TagSet.empty w1' w2' ∧
-      formatDiagDetail (dLTy.effectiveTags.union pc) dVal1 =
-        formatDiagDetail (dLTy.effectiveTags.union pc) dVal2 := by
+      formatDiagDetail ((prog.ltyFullTags dLTy).union pc) dVal1 =
+        formatDiagDetail ((prog.ltyFullTags dLTy).union pc) dVal2 := by
     cases hpc : pc.subset TagSet.empty
     · rcases (eval_safe_and_confined_all prog TagSet.empty fuel).1 hprog hsafeProg env1 [] pc inSpec w1 dExpr dLTy
         henv.wf_left henv.safe_left (envClosureSafe_imp_noSpecCalls henvCl1) rfl hw.wf1 hdSafe hdNs hdChk1 with ⟨_, _, hc1⟩
@@ -15782,9 +23219,9 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
       have hw1Eq : w1' = w1 := by have h := hc1 hpc; rw [hevD1] at h; exact h
       have hw2Eq : w2' = w2 := by have h := hc2 hpc; rw [hevD2] at h; exact h
       subst hw1Eq; subst hw2Eq
-      have hne : (dLTy.effectiveTags.union pc).isEmpty = false := by
-        cases he : (dLTy.effectiveTags.union pc).isEmpty; rfl
-        have hsub : (dLTy.effectiveTags.union pc).subset TagSet.empty = true := by
+      have hne : ((prog.ltyFullTags dLTy).union pc).isEmpty = false := by
+        cases he : ((prog.ltyFullTags dLTy).union pc).isEmpty; rfl
+        have hsub : ((prog.ltyFullTags dLTy).union pc).subset TagSet.empty = true := by
           rw [tagSet_eq_empty_of_isEmpty he]; exact TagSet.empty_subset _
         rw [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
         rw [hsub.2] at hpc; nomatch hpc
@@ -15792,17 +23229,17 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
     · rcases theorem2_expr_noninterference_ok fuel hprog hsafeProg henv hw hpDB1 hpDB2
         henvCl1 henvCl2 hdSafe hdNs hdSup her1 her2 hdChk1 hevD1 hevD2 with ⟨hdValEq, hw', _⟩
       refine ⟨hw', ?_⟩
-      cases hemp : (dLTy.effectiveTags.union pc).isEmpty
+      cases hemp : ((prog.ltyFullTags dLTy).union pc).isEmpty
       · exact formatDiagDetail_redacted hemp dVal1 dVal2
-      · have hsub : (dLTy.effectiveTags.union pc).subset TagSet.empty = true := by
+      · have hsub : ((prog.ltyFullTags dLTy).union pc).subset TagSet.empty = true := by
           rw [tagSet_eq_empty_of_isEmpty hemp]; exact TagSet.empty_subset _
         rw [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
         simp only [formatDiagDetail, hemp, ↓reduceIte]
-        exact hdValEq.effectiveTags_renderPublicVal hd hdEquat hsub.1
+        exact hdValEq.fullTags_renderPublicVal hd hdEquat hsub.1
   rcases hboth with ⟨hw', hfmt⟩
   let b : Bug := {
     kind := kind
-    message := reprStr kind ++ ": " ++ formatDiagDetail (dLTy.effectiveTags.union pc) dVal2
+    message := reprStr kind ++ ": " ++ formatDiagDetail ((prog.ltyFullTags dLTy).union pc) dVal2
   }
   have hs1 : eval (fuel + 1) prog env1 pc w1 (.stop kind (some dExpr)) = .stopped b w1' := by
     unfold eval; dsimp only; rw [hdTrue1]; dsimp only; rw [hevD1]; dsimp only; rw [hfmt]

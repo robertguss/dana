@@ -85,24 +85,24 @@ fn build_sales_1m_table(n_rows: usize) -> VmTable {
                 Column {
                     spec: specs[0].clone(),
                     data: ColumnData::Text {
-                        offsets: r_offsets,
-                        data: r_data,
+                        offsets: r_offsets.into(),
+                        data: r_data.into(),
                     },
                     validity: None,
                 },
                 Column {
                     spec: specs[1].clone(),
-                    data: ColumnData::Decimal(amounts),
+                    data: ColumnData::Decimal(amounts.into()),
                     validity: None,
                 },
                 Column {
                     spec: specs[2].clone(),
-                    data: ColumnData::Decimal(rates),
+                    data: ColumnData::Decimal(rates.into()),
                     validity: None,
                 },
                 Column {
                     spec: specs[3].clone(),
-                    data: ColumnData::Int(qtys),
+                    data: ColumnData::Int(qtys.into()),
                     validity: None,
                 },
             ],
@@ -303,17 +303,17 @@ fn build_fact_100k_and_dim(n_rows: usize) -> (VmTable, VmTable) {
             cols: vec![
                 Column {
                     spec: f_specs[0].clone(),
-                    data: ColumnData::Int(ids),
+                    data: ColumnData::Int(ids.into()),
                     validity: None,
                 },
                 Column {
                     spec: f_specs[1].clone(),
-                    data: ColumnData::Int(depts),
+                    data: ColumnData::Int(depts.into()),
                     validity: None,
                 },
                 Column {
                     spec: f_specs[2].clone(),
-                    data: ColumnData::Decimal(amts),
+                    data: ColumnData::Decimal(amts.into()),
                     validity: None,
                 },
             ],
@@ -349,14 +349,14 @@ fn build_fact_100k_and_dim(n_rows: usize) -> (VmTable, VmTable) {
             cols: vec![
                 Column {
                     spec: d_specs[0].clone(),
-                    data: ColumnData::Int(d_ids),
+                    data: ColumnData::Int(d_ids.into()),
                     validity: None,
                 },
                 Column {
                     spec: d_specs[1].clone(),
                     data: ColumnData::Text {
-                        offsets: r_offsets,
-                        data: r_data,
+                        offsets: r_offsets.into(),
+                        data: r_data.into(),
                     },
                     validity: None,
                 },

@@ -272,6 +272,15 @@ pub(crate) fn eval_instant(
     sources: &[InstantSource<'_>],
     run_cfg: &RunConfig,
 ) -> EvalProgramResult {
+    eval_instant_with_threads(lowered, sources, run_cfg, None)
+}
+
+pub(crate) fn eval_instant_with_threads(
+    lowered: &LoweredProgram,
+    sources: &[InstantSource<'_>],
+    run_cfg: &RunConfig,
+    max_threads: Option<usize>,
+) -> EvalProgramResult {
     let prebound: Vec<(String, Val)> = sources
         .iter()
         .map(|s| (s.name.to_string(), Val::Columnar(Arc::clone(&s.table))))
@@ -281,6 +290,315 @@ pub(crate) fn eval_instant(
         INSTANT_ENTRY,
         &prebound,
         run_cfg,
-        &VmConfig::default(),
+        &VmConfig {
+            max_threads,
+            ..VmConfig::default()
+        },
     )
+}
+
+pub(crate) struct StreamedQuery {
+    pub(crate) value: Val,
+    pub(crate) ty: crate::core::syntax::LTy,
+    pub(crate) source: TableTy,
+    pub(crate) stage_rows: Vec<usize>,
+}
+
+pub(crate) fn stream_csv_counts(
+    spec: &str,
+    pipeline: &str,
+    opts: &InstantLoadOpts,
+    base_dir: &Path,
+    policy: Option<&Policy>,
+) -> Option<Result<StreamedQuery, String>> {
+    use crate::formats::compress::open_auto_decoded_file;
+    use crate::formats::csv::CsvScanOptions;
+    use crate::formats::glob::instant_csv_file;
+    use crate::formats::infer::{
+        INSTANT_SAMPLE_ROWS, TAG_SCAN_VALUES, default_schema_name_from_path, infer_csv_sample,
+    };
+    use crate::vm::morsel::{
+        CountOutput, CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts,
+    };
+
+    let (path, delimiter) = instant_csv_file(spec, base_dir, opts)?;
+    let open = || open_auto_decoded_file(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut inferred = infer_csv_sample(
+        open().ok()?,
+        &default_schema_name_from_path(&path),
+        delimiter,
+        INSTANT_SAMPLE_ROWS,
+        TAG_SCAN_VALUES,
+    )
+    .ok()??;
+    let mut pool = None;
+    for _ in 0..2 {
+        let schema = inferred.to_tagged_table_ty();
+        let source = InstantSource {
+            name: ROWS,
+            schema_name: &inferred.name,
+            ty: schema.clone(),
+            table: Arc::new(VmTable::empty()),
+        };
+        let lowered = compile_instant(
+            &[source],
+            pipeline,
+            0..pipeline.len(),
+            base_dir,
+            policy,
+            None,
+        )
+        .ok()?;
+        let fun = lowered.exec.find_fun(INSTANT_ENTRY)?;
+        let raw_source;
+        let (count, leaf, scalar) = match &fun.body {
+            ExecExpr::Rel(plan) => {
+                let (count, leaf) = CountPlan::from_plan(plan, ROWS)?;
+                (count, leaf, false)
+            }
+            ExecExpr::Prim {
+                op: crate::runtime::ir::ExecPrimOp::Core(crate::core::syntax::PrimOp::TableCount),
+                args,
+            } => {
+                let [source] = args.as_slice() else {
+                    return None;
+                };
+                let leaf = match source {
+                    ExecExpr::Rel(plan) => plan.as_ref(),
+                    ExecExpr::Var(name) if name == ROWS => {
+                        raw_source = ExecPlan::SourceExpr(Box::new(ExecExpr::Var(name.clone())));
+                        &raw_source
+                    }
+                    _ => return None,
+                };
+                if !CountPlan::reads_from(leaf, ROWS) {
+                    return None;
+                }
+                (CountPlan::scalar(), leaf, true)
+            }
+            _ => return None,
+        };
+        let steps = Arc::new(super::exec::MorselPipeline::compile(
+            leaf,
+            &count.keys,
+            &schema,
+            &lowered.exec,
+        )?);
+        let pool = match &mut pool {
+            Some(pool) => pool,
+            slot => match MorselPool::new(opts.max_threads) {
+                Ok(pool) => slot.insert(pool),
+                Err(e) => return Some(Err(e.to_string())),
+            },
+        };
+        let types: Vec<_> = inferred.cols.iter().map(|c| (c.ty, c.nullable)).collect();
+        let scan = CountScan {
+            schema: &schema,
+            projection: &steps.projection,
+            options: CsvScanOptions {
+                delimiter,
+                batch_size: super::BATCH_SIZE,
+                read: Default::default(),
+                collect_bad: false,
+            },
+            pool,
+            inferred: Some(types.clone()),
+            memory_limit: opts.memory_limit,
+            output_schema: &steps.schema,
+        };
+        let worker = Arc::clone(&steps);
+        let scan_result = (|| {
+            if matches!(leaf, ExecPlan::SourceExpr(_))
+                && let Some(out) = scan_plain_counts(&path, &scan, &count)?
+            {
+                return Ok(out);
+            }
+            let reader = open()?;
+            scan_counts(reader, scan, &count, move |table, rows| {
+                worker.apply(table, rows).map_err(|e| format!("{e:?}"))
+            })
+        })();
+        match scan_result {
+            Ok(CountOutput {
+                table,
+                inferred: Some(new_types),
+                stage_rows,
+            }) if new_types == types => {
+                return Some(Ok(StreamedQuery {
+                    value: if scalar {
+                        table.first_row_cells()?.into_iter().next()?
+                    } else {
+                        Val::Columnar(Arc::new(table))
+                    },
+                    ty: fun.ret.clone(),
+                    source: schema,
+                    stage_rows,
+                }));
+            }
+            Ok(CountOutput {
+                inferred: Some(new_types),
+                ..
+            }) => {
+                for (col, (ty, nullable)) in inferred.cols.iter_mut().zip(new_types) {
+                    col.ty = ty;
+                    col.nullable = nullable;
+                }
+            }
+            Err(e) if opts.memory_limit.is_some() => return Some(Err(e)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn stream_csv_sort(
+    spec: &str,
+    pipeline: &str,
+    opts: &InstantLoadOpts,
+    base_dir: &Path,
+    policy: Option<&Policy>,
+) -> Option<Result<StreamedQuery, String>> {
+    use crate::core::syntax::Ty;
+    use crate::formats::compress::open_auto_decoded_file;
+    use crate::formats::csv::{CsvScanOptions, scan_csv_chunks};
+    use crate::formats::glob::instant_csv_file;
+    use crate::formats::infer::{
+        INSTANT_SAMPLE_ROWS, TAG_SCAN_VALUES, default_schema_name_from_path, infer_csv_sample,
+    };
+    use crate::vm::morsel::{CountPlan, MorselPool};
+    use crate::vm::ops::{OpExecConfig, VmMode};
+    use crate::vm::spill::ExternalSorter;
+
+    let budget = opts.memory_limit?;
+    let (path, delimiter) = instant_csv_file(spec, base_dir, opts)?;
+    let open = || open_auto_decoded_file(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut inferred = infer_csv_sample(
+        open().ok()?,
+        &default_schema_name_from_path(&path),
+        delimiter,
+        INSTANT_SAMPLE_ROWS,
+        TAG_SCAN_VALUES,
+    )
+    .ok()??;
+    let mut pool = None;
+    for _ in 0..2 {
+        let schema = inferred.to_tagged_table_ty();
+        let source = InstantSource {
+            name: ROWS,
+            schema_name: &inferred.name,
+            ty: schema.clone(),
+            table: Arc::new(VmTable::empty()),
+        };
+        let lowered = compile_instant(
+            &[source],
+            pipeline,
+            0..pipeline.len(),
+            base_dir,
+            policy,
+            None,
+        )
+        .ok()?;
+        let fun = lowered.exec.find_fun(INSTANT_ENTRY)?;
+        let (ExecExpr::Rel(plan), Ty::Table(output)) = (&fun.body, &fun.ret.ty) else {
+            return None;
+        };
+        let (sort, limit) = match plan.as_ref() {
+            ExecPlan::Limit { input, n } => (input.as_ref(), n.to_usize()),
+            other => (other, None),
+        };
+        let ExecPlan::Sort { input, keys } = sort else {
+            return None;
+        };
+        if !CountPlan::reads_from(input, ROWS) {
+            return None;
+        }
+        let used: Vec<_> = output.cols.iter().map(|col| col.name.clone()).collect();
+        let steps = Arc::new(super::exec::MorselPipeline::compile(
+            input,
+            &used,
+            &schema,
+            &lowered.exec,
+        )?);
+        let pool = match &mut pool {
+            Some(pool) => pool,
+            slot => match MorselPool::new(opts.max_threads) {
+                Ok(pool) => slot.insert(pool),
+                Err(e) => return Some(Err(e.to_string())),
+            },
+        };
+
+        let cfg = OpExecConfig {
+            batch_size: super::BATCH_SIZE,
+            parallel_threshold_rows: usize::MAX,
+            max_threads: Some(1),
+            mode: VmMode::ExecSurface,
+            pseudonymize_mode: VmConfig::default().pseudonymize_mode,
+        };
+        let mut sort = ExternalSorter::new(steps.schema.cols.clone(), keys, limit, cfg, budget);
+        let types: Vec<_> = inferred
+            .cols
+            .iter()
+            .map(|col| (col.ty, col.nullable))
+            .collect();
+        let mut widened = types.clone();
+        let worker = Arc::clone(&steps);
+        let mut op_failed = false;
+        let reader = open().ok()?;
+        let scanned = scan_csv_chunks(
+            reader,
+            &schema,
+            &steps.projection,
+            CsvScanOptions {
+                delimiter,
+                batch_size: super::BATCH_SIZE,
+                read: Default::default(),
+                collect_bad: false,
+            },
+            pool,
+            Some(types.clone()),
+            move |table, _, inferred| (worker.apply(table, &mut Vec::new()), inferred),
+            |(result, change)| {
+                if let Some(change) = change {
+                    for ((ty, nullable), (worker_ty, worker_nullable)) in
+                        widened.iter_mut().zip(change)
+                    {
+                        *ty = ty.join(worker_ty);
+                        *nullable |= worker_nullable;
+                    }
+                }
+                match result {
+                    Ok(table) if widened == types && !op_failed => {
+                        sort.push(table.batches)
+                            .map_err(|e| format!("sort spill: {e}"))?;
+                    }
+                    Ok(_) => {}
+                    Err(_) => op_failed = true,
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = scanned {
+            return Some(Err(e));
+        }
+        if widened == types {
+            if op_failed {
+                return None;
+            }
+            return Some(
+                sort.finish()
+                    .map(|table| StreamedQuery {
+                        value: Val::Columnar(Arc::new(table)),
+                        ty: fun.ret.clone(),
+                        source: schema,
+                        stage_rows: Vec::new(),
+                    })
+                    .map_err(|e| format!("sort spill: {e}")),
+            );
+        }
+        for (col, (ty, nullable)) in inferred.cols.iter_mut().zip(widened) {
+            col.ty = ty;
+            col.nullable = nullable;
+        }
+    }
+    None
 }

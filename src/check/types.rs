@@ -31,8 +31,6 @@ pub struct CheckedProgram {
     pub spans: Vec<(Ident, String, Span)>,
     /// Non-fatal compiler warnings (e.g. unused CSV/JSONL/XLSX quarantine tables).
     pub warnings: Vec<Diagnostic>,
-    pub tagged_payload_branch_fns: Vec<Ident>,
-    pub tagged_ctor_fns: Vec<Ident>,
 }
 
 /// Check an already-resolved multi-module program.
@@ -228,8 +226,6 @@ struct FlowState {
     break_pc: TagSet,
     /// PC sensitivity raised by `continue` statements inside the innermost active loop.
     continue_pc: TagSet,
-    tagged_payload_branch: bool,
-    tagged_ctor: bool,
 }
 
 impl FlowState {
@@ -317,8 +313,6 @@ struct Checker<'a> {
     current_fn_declared_ret: Option<LTy>,
     current_mod_idx: usize,
     warnings: Vec<Diagnostic>,
-    tagged_payload_branch_fns: Vec<Ident>,
-    tagged_ctor_fns: Vec<Ident>,
 }
 
 impl<'a> Checker<'a> {
@@ -371,8 +365,6 @@ impl<'a> Checker<'a> {
             current_fn_declared_ret: None,
             current_mod_idx: 0,
             warnings: Vec::new(),
-            tagged_payload_branch_fns: Vec::new(),
-            tagged_ctor_fns: Vec::new(),
         }
     }
 
@@ -579,22 +571,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn record_tagged_payload_branch(&mut self, scrut: &LTy) {
-        if !scrut.effective_tags().is_subset(&scrut.tags)
-            && let Some(f) = self.flow_stack.first_mut()
-        {
-            f.tagged_payload_branch = true;
-        }
-    }
-
-    fn record_tagged_ctor(&mut self, arg: &LTy) {
-        if !arg.effective_tags().is_empty()
-            && let Some(f) = self.flow_stack.first_mut()
-        {
-            f.tagged_ctor = true;
-        }
-    }
-
     fn record_flow_break(&mut self, jmp_pc: &TagSet) {
         if let Some(f) = self.flow_stack.last_mut() {
             f.break_pc = f.break_pc.union(jmp_pc);
@@ -703,7 +679,7 @@ impl<'a> Checker<'a> {
         let mut struct_layouts = self.display_layouts();
         let mut datas: Vec<DataDecl> = self.enums.into_values().collect();
         for (name, layout) in &self.structs {
-            if !name.starts_with("__") {
+            if !name.starts_with("__") || name == TY_UPSERT_STATS {
                 datas.push(DataDecl {
                     name: name.clone(),
                     ctors: vec![CtorDecl {
@@ -712,6 +688,26 @@ impl<'a> Checker<'a> {
                     }],
                 });
             }
+        }
+        datas.push(DataDecl {
+            name: TY_JSON_RESPONSE.to_string(),
+            ctors: vec![CtorDecl {
+                name: TY_JSON_RESPONSE.to_string(),
+                fields: vec![LTy::public(Ty::Text)],
+            }],
+        });
+        for (row_name, tt) in &self.table_row_schemas {
+            datas.push(DataDecl {
+                name: row_name.clone(),
+                ctors: vec![CtorDecl {
+                    name: "__TableRow".to_string(),
+                    fields: tt
+                        .cols
+                        .iter()
+                        .map(|c| LTy::new(c.ty.to_ty(), c.tags.clone()))
+                        .collect(),
+                }],
+            });
         }
         datas.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -760,7 +756,7 @@ impl<'a> Checker<'a> {
         CheckedProgram {
             root_name: self.resolved.root_name.clone(),
             exec: ExecProgram {
-                version: CoreVersion::default(),
+                version: CoreVersion::V1_0,
                 tags,
                 policy: self.resolved.policy.clone(),
                 datas,
@@ -773,8 +769,6 @@ impl<'a> Checker<'a> {
             },
             spans: self.spans,
             warnings: self.warnings,
-            tagged_payload_branch_fns: self.tagged_payload_branch_fns,
-            tagged_ctor_fns: self.tagged_ctor_fns,
         }
     }
 
@@ -1068,6 +1062,15 @@ impl<'a> Checker<'a> {
                 let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
                 Ty::LocalHttpAllow { target, allows }
             }
+            "S3Allow" => {
+                let literal = match args.first() {
+                    Some(ast::TypeArg::Text { value, .. }) => Some(value.as_str()),
+                    _ => None,
+                };
+                let target = self.s3_target(literal, span);
+                let allows = self.extract_allows_arg(&args[1.min(args.len())..], span);
+                Ty::S3Allow { target, allows }
+            }
             "LocalSocketAllow" => {
                 let target = match args.first() {
                     Some(ast::TypeArg::Text {
@@ -1246,6 +1249,18 @@ impl<'a> Checker<'a> {
             summarized: false,
             distinct_by: None,
         })
+    }
+
+    fn s3_target(&mut self, literal: Option<&str>, span: Span) -> String {
+        match literal {
+            Some(target) if crate::net::s3::Scope::parse(target).is_ok() => target.to_owned(),
+            _ => {
+                self.diags.push(Diagnostic::error(DiagCode::CapabilityError,
+                    "S3Allow requires a literal DNS bucket and clean slash-terminated prefix (bucket/prefix/)")
+                    .with_span(span));
+                String::new()
+            }
+        }
     }
 
     fn extract_allows_arg(&mut self, args: &[ast::TypeArg], span: Span) -> TagSet {
@@ -1527,6 +1542,7 @@ impl<'a> Checker<'a> {
         cap_label: &str,
         target_word: &str,
         rex: ExecExpr,
+        cap_tags: &TagSet,
         allows: &TagSet,
         method: &str,
         op: ExecHostOp,
@@ -1563,8 +1579,8 @@ impl<'a> Checker<'a> {
             );
         }
 
-        let body_ex = if matches!(method, "get_json" | "delete_json") {
-            None
+        let (body_ex, body_eff) = if matches!(method, "get_json" | "delete_json") {
+            (None, TagSet::empty())
         } else {
             let body_e = match (args.get(1), named_expr_arg(args, "body")) {
                 (Some(CallArg::Positional(e)), None) => Some(e),
@@ -1594,6 +1610,7 @@ impl<'a> Checker<'a> {
                 return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
             };
             let (bex, blty) = self.check_expr(be, env, None, pc, scope, ret_ctx);
+            let b_outer = blty.effective_tags();
             let (body_tags, encoded_body) = match &blty.ty {
                 Ty::Text => (blty.effective_tags().union(pc), bex),
                 Ty::Table(tt) => {
@@ -1631,10 +1648,10 @@ impl<'a> Checker<'a> {
                     .with_span(be.span),
                 );
             }
-            Some(encoded_body)
+            (Some(encoded_body), b_outer)
         };
 
-        let hdr_ex = if let Some(he) = named_expr_arg(args, "headers") {
+        let (hdr_ex, hdr_non_secret) = if let Some(he) = named_expr_arg(args, "headers") {
             let (hex, hlty) = self.check_expr(he, env, None, pc, scope, ret_ctx);
             let non_secret = self.whole_value_tags(&hlty).remove("secret");
             if !non_secret.is_subset(allows) {
@@ -1650,11 +1667,16 @@ impl<'a> Checker<'a> {
                     .with_span(he.span),
                 );
             }
-            hex
+            (hex, non_secret)
         } else {
-            ExecExpr::Lit(Literal::Unit)
+            (ExecExpr::Lit(Literal::Unit), TagSet::empty())
         };
 
+        let eff = url_tags
+            .union(&hdr_non_secret)
+            .union(cap_tags)
+            .union(pc)
+            .union(&body_eff);
         let res_ty = Ty::Result {
             ok_ty: Box::new(Ty::Data(TY_JSON_RESPONSE.to_string())),
             err_ty: Box::new(Ty::Text),
@@ -1664,7 +1686,7 @@ impl<'a> Checker<'a> {
         } else {
             vec![rex, uex, hdr_ex]
         };
-        (ExecExpr::Host { op, args: op_args }, LTy::public(res_ty))
+        (ExecExpr::Host { op, args: op_args }, LTy::new(res_ty, eff))
     }
 
     // -----------------------------------------------------------------------
@@ -2061,12 +2083,6 @@ impl<'a> Checker<'a> {
         );
         let fn_flow = self.flow_stack.pop().unwrap_or_default();
         inferred_ret.tags = inferred_ret.tags.union(&fn_flow.ret_tags);
-        if fn_flow.tagged_payload_branch {
-            self.tagged_payload_branch_fns.push(sig.name.clone());
-        }
-        if fn_flow.tagged_ctor {
-            self.tagged_ctor_fns.push(sig.name.clone());
-        }
 
         let final_ret = if let Some(declared) = &sig.ret {
             body_expr = self.coerce_expr(
@@ -2352,14 +2368,7 @@ impl<'a> Checker<'a> {
             assert_bare_bool_exprs,
             name,
         );
-        if let Some(f) = self.flow_stack.pop() {
-            if f.tagged_payload_branch {
-                self.tagged_payload_branch_fns.push(name.to_string());
-            }
-            if f.tagged_ctor {
-                self.tagged_ctor_fns.push(name.to_string());
-            }
-        }
+        self.flow_stack.pop();
 
         self.flow_stack = outer_flow;
         self.loop_state_stack = outer_loops;
@@ -3271,11 +3280,11 @@ impl<'a> Checker<'a> {
             Ty::List(el) => (iter_ex, el.as_ref().clone(), loop_pc),
             Ty::Table(tt) => {
                 let row_ty_name = self.register_table_row_type(tt);
-                let row_lty = LTy::new(Ty::Data(row_ty_name), tt.row_tags.clone());
+                let row_lty = LTy::new(Ty::Data(row_ty_name.clone()), tt.row_tags.clone());
                 let extra = loop_pc.union(&tt.row_tags);
                 (
                     ExecExpr::Prim {
-                        op: ExecPrimOp::TableRowsToList,
+                        op: ExecPrimOp::TableRowsToList(row_ty_name),
                         args: vec![iter_ex],
                     },
                     row_lty,
@@ -4300,7 +4309,6 @@ impl<'a> Checker<'a> {
             }
             UnaryOp::Try => {
                 let (e, lty) = self.check_expr(inner, env, None, pc, scope, ret_ctx);
-                self.record_tagged_payload_branch(&lty);
                 let (ok_ty, err_ty) = match &lty.ty {
                     Ty::Result { ok_ty, err_ty } => {
                         (ok_ty.as_ref().clone(), err_ty.as_ref().clone())
@@ -4716,7 +4724,10 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let tags = if matches!(op, BinOp::Eq | BinOp::Ne) && !matches!(rhs.kind, ExprKind::None) {
+        let tags = if matches!(op, BinOp::Eq | BinOp::Ne)
+            && !matches!(rhs.kind, ExprKind::None)
+            && !matches!(lhs_lit_expr.map(|e| &e.kind), Some(ExprKind::None))
+        {
             self.whole_value_tags(&llty)
                 .union(&self.whole_value_tags(&rlty))
         } else {
@@ -4819,6 +4830,32 @@ impl<'a> Checker<'a> {
                             };
                         }
                     }
+                    let eq_ex = ExecExpr::Prim {
+                        op: ExecPrimOp::TableEq,
+                        args: vec![lex, rex],
+                    };
+                    let out = if op == BinOp::Ne {
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::Core(PrimOp::NotBool),
+                            args: vec![eq_ex],
+                        }
+                    } else {
+                        eq_ex
+                    };
+                    return (
+                        out,
+                        LTy::new(
+                            Ty::Bool,
+                            llty.effective_tags().union(&rlty.effective_tags()),
+                        ),
+                    );
+                }
+                if matches!(
+                    (&llty.ty, &rlty.ty),
+                    (Ty::DynamicTable(_), Ty::Table(_))
+                        | (Ty::Table(_), Ty::DynamicTable(_))
+                        | (Ty::DynamicTable(_), Ty::DynamicTable(_))
+                ) {
                     let eq_ex = ExecExpr::Prim {
                         op: ExecPrimOp::TableEq,
                         args: vec![lex, rex],
@@ -6151,11 +6188,14 @@ impl<'a> Checker<'a> {
                         );
                         ScalarTy::Unit
                     });
+                    let is_bucketed =
+                        crate::runtime::ir::is_exec_row_expr_coarsened(&re, &out_tt.cols)
+                            && crate::core::check::valid_bucketed_ty(&scalar_ty);
                     let spec = ColSpec {
                         name: name.name.clone(),
                         ty: scalar_ty,
                         tags: re_tags,
-                        bucketed: crate::runtime::ir::is_exec_row_expr_coarsened(&re, &out_tt.cols),
+                        bucketed: is_bucketed,
                         agg_kind: AggKind::Raw,
                     };
                     upsert_col(&mut out_tt.cols, spec.clone());
@@ -8928,7 +8968,7 @@ impl<'a> Checker<'a> {
         let mut out_tt = in_tt;
         clear_table_grouping(&mut out_tt);
         out_tt.row_tags = new_row_tags.clone();
-        out_tt.order_tags = prev_order_tags.union(&over_tags);
+        out_tt.order_tags = TagSet::empty();
         out_tt.cols = fill_gaps_output_cols(&out_tt.cols, &col, &over, &fill);
         for c in &mut out_tt.cols {
             if c.name != col && !over.contains(&c.name) {
@@ -9046,7 +9086,7 @@ impl<'a> Checker<'a> {
         let out_tt = TableTy {
             cols: out_cols,
             row_tags: new_row_tags,
-            order_tags: in_tt.order_tags,
+            order_tags: TagSet::empty(),
             grouped_by: None,
             summarized: false,
             distinct_by: None,
@@ -9947,7 +9987,7 @@ impl<'a> Checker<'a> {
                 let row_ty_name = self.register_table_row_type(tt);
                 return (
                     ExecExpr::Prim {
-                        op: ExecPrimOp::TableFirstBang,
+                        op: ExecPrimOp::TableFirstBang(row_ty_name.clone()),
                         args: vec![rex],
                     },
                     LTy::new(
@@ -10001,8 +10041,8 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::FakeConsoleTables,
                         args: vec![rex],
                     },
-                    LTy::public(Ty::List(Box::new(LTy::public(Ty::Table(
-                        TableTy::default(),
+                    LTy::public(Ty::List(Box::new(LTy::public(Ty::DynamicTable(
+                        TagSet::empty(),
                     ))))),
                 );
             }
@@ -10811,7 +10851,10 @@ impl<'a> Checker<'a> {
                 let (resp_ex, allows) = self.extract_fake_net_args(args, env, pc, scope, ret_ctx);
                 (
                     ExecExpr::Host {
-                        op: ExecHostOp::FakeHttps { host: host.clone() },
+                        op: ExecHostOp::FakeHttps {
+                            host: host.clone(),
+                            allows: allows.clone(),
+                        },
                         args: vec![resp_ex],
                     },
                     LTy::public(Ty::HttpsAllow { host, allows }),
@@ -10853,10 +10896,42 @@ impl<'a> Checker<'a> {
                     ExecExpr::Host {
                         op: ExecHostOp::FakeLocalHttp {
                             target: target.clone(),
+                            allows: allows.clone(),
                         },
                         args: vec![resp_ex],
                     },
                     LTy::public(Ty::LocalHttpAllow { target, allows }),
+                )
+            }
+            ("S3", "fake") => {
+                self.require_spec_scope(scope, span, "S3.fake");
+                let literal = match args.first() {
+                    Some(CallArg::Positional(Expr {
+                        kind: ExprKind::Text { value, .. },
+                        ..
+                    })) => Some(value.as_str()),
+                    _ => None,
+                };
+                let target = self.s3_target(literal, span);
+                let allows = self.extract_fake_allows_list(args);
+                let map_ty = Ty::Map {
+                    key: Box::new(LTy::public(Ty::Text)),
+                    val: Box::new(LTy::public(Ty::Text)),
+                };
+                let (objects, object_ty) = named_expr_arg(args, "objects").map_or_else(
+                    || (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit)),
+                    |e| self.check_expr(e, env, Some(&map_ty), pc, scope, ret_ctx),
+                );
+                let tags = self.whole_value_tags(&object_ty).union(pc);
+                (
+                    ExecExpr::Host {
+                        op: ExecHostOp::FakeS3 {
+                            target: target.clone(),
+                            allows: allows.clone(),
+                        },
+                        args: vec![objects],
+                    },
+                    LTy::new(Ty::S3Allow { target, allows }, tags),
                 )
             }
             ("LocalSocket", "fake") => {
@@ -10895,6 +10970,7 @@ impl<'a> Checker<'a> {
                     ExecExpr::Host {
                         op: ExecHostOp::FakeLocalSocket {
                             target: target.clone(),
+                            allows: allows.clone(),
                         },
                         args: vec![resp_ex],
                     },
@@ -11015,6 +11091,9 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::FakeWriteTable {
                             db: db.clone(),
                             table: resolved_table.clone(),
+                            dest_cols: dest_cols.clone(),
+                            dest_row_tags: TagSet::empty(),
+                            allows: allows.clone(),
                         },
                         args: op_args,
                     },
@@ -12082,7 +12161,7 @@ impl<'a> Checker<'a> {
                     LTy::new(res_ty, out_tags),
                 );
             }
-            (Ty::ReadFiles, "read_parquet") => {
+            (Ty::ReadFiles, "read_parquet" | "read_arrow") => {
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
@@ -12091,7 +12170,7 @@ impl<'a> Checker<'a> {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::SchemaError,
-                            "`read_parquet` requires `as: SchemaName`",
+                            format!("`{}` requires `as: SchemaName`", member.name),
                         )
                         .with_span(span),
                     );
@@ -12129,7 +12208,21 @@ impl<'a> Checker<'a> {
                     ok_ty: Box::new(Ty::Table(cs.decl.schema.clone())),
                     err_ty: Box::new(Ty::Text),
                 };
-                let hop = if require_verified {
+                let hop = if member.name == "read_arrow" {
+                    if require_verified {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`read_arrow` does not accept `require_verified: true`",
+                            )
+                            .with_span(span),
+                        );
+                    }
+                    ExecHostOp::ReadArrow {
+                        schema: schema_name,
+                        table: cs.decl.schema,
+                    }
+                } else if require_verified {
                     ExecHostOp::ReadParquetVerified(schema_name)
                 } else {
                     ExecHostOp::Core(HostOp::ReadParquet(cs.decl.schema))
@@ -12144,8 +12237,9 @@ impl<'a> Checker<'a> {
             }
             (
                 Ty::WriteFiles { root, allows },
-                "write_html" | "write_markdown" | "write_svg" | "write_parquet" | "write_xlsx"
-                | "write_csv" | "write_jsonl" | "write_text" | "write_file",
+                "write_html" | "write_markdown" | "write_svg" | "write_parquet" | "write_arrow"
+                | "write_private" | "write_xlsx" | "write_csv" | "write_jsonl" | "write_text"
+                | "write_file",
             ) => {
                 let Some(CallArg::Positional(path_e)) = args.first() else {
                     self.diags.push(
@@ -12172,6 +12266,7 @@ impl<'a> Checker<'a> {
 
                 let mut payload_expr: Option<&Expr> = None;
                 let mut is_xlsx_sheets_arg = false;
+                let mut arrow_format = false;
                 let mut private_expr: Option<&Expr> = None;
                 let mut sanitize_expr: Option<&Expr> = None;
                 for extra in args.iter().skip(1) {
@@ -12193,6 +12288,27 @@ impl<'a> Checker<'a> {
                             }
                         }
                         CallArg::Named { name, value, .. } => match name.name.as_str() {
+                            "format" if member.name == "write_private" => {
+                                if !arrow_format
+                                    && matches!(&value.kind, ExprKind::Atom(name) if name == "arrow")
+                                {
+                                    arrow_format = true;
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`out.write_private` requires one `format: :arrow` argument",
+                                    ).with_span(value.span));
+                                }
+                            }
+                            "private" if member.name == "write_private" => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "`out.write_private` always writes a private file",
+                                    )
+                                    .with_span(value.span),
+                                );
+                            }
                             "sheets" if member.name == "write_xlsx" => {
                                 if payload_expr.is_some() {
                                     self.diags.push(
@@ -12261,6 +12377,16 @@ impl<'a> Checker<'a> {
                     }
                 }
 
+                let is_arrow = matches!(member.name.as_str(), "write_arrow" | "write_private");
+                if member.name == "write_private" && !arrow_format {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`out.write_private` requires `format: :arrow`",
+                        )
+                        .with_span(span),
+                    );
+                }
                 let (pay_ex, pay_tags) = if let Some(pe) = payload_expr {
                     if is_xlsx_sheets_arg && let ExprKind::Map(entries) = &pe.kind {
                         if entries.is_empty() {
@@ -12371,14 +12497,37 @@ impl<'a> Checker<'a> {
                                 .with_span(pe.span),
                             );
                         }
+                        if is_arrow && !matches!(lty.ty, Ty::Table(_)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    format!("`out.{}` requires a Table payload", member.name),
+                                )
+                                .with_span(pe.span),
+                            );
+                        }
                         let tags = self.whole_value_tags(&lty);
-                        let coerced = if member.name == "write_parquet"
+                        let coerced = if (member.name == "write_parquet" || is_arrow)
                             && let Ty::Table(ref tt) = lty.ty
                         {
-                            // Materialize exact static column types (including derived/summarized
-                            // columns) even when the table has 0 rows at runtime.
+                            let raw_tt = TableTy {
+                                cols: tt
+                                    .cols
+                                    .iter()
+                                    .map(|c| ColSpec {
+                                        bucketed: false,
+                                        agg_kind: AggKind::Raw,
+                                        ..c.clone()
+                                    })
+                                    .collect(),
+                                row_tags: tt.row_tags.clone(),
+                                order_tags: tt.order_tags.clone(),
+                                grouped_by: None,
+                                summarized: false,
+                                distinct_by: None,
+                            };
                             ExecExpr::Prim {
-                                op: ExecPrimOp::TableCoerce(tt.clone()),
+                                op: ExecPrimOp::TableCoerce(raw_tt),
                                 args: vec![ex],
                             }
                         } else {
@@ -12397,7 +12546,8 @@ impl<'a> Checker<'a> {
                     (ExecExpr::Lit(Literal::Unit), TagSet::empty())
                 };
 
-                let mut total_tags = pay_tags.union(&self.whole_value_tags(&plty)).union(pc);
+                let mut ctx_tags = self.whole_value_tags(&plty).union(&rlty.tags).union(pc);
+                let mut total_tags = pay_tags.union(&ctx_tags);
                 let has_explicit_private = private_expr.is_some();
                 let priv_ex = if let Some(pe) = private_expr {
                     let (ex, lty) = self.check_expr(pe, env, Some(&Ty::Bool), pc, scope, ret_ctx);
@@ -12413,7 +12563,9 @@ impl<'a> Checker<'a> {
                             .with_span(pe.span),
                         );
                     }
-                    total_tags = total_tags.union(&lty.effective_tags());
+                    let pt = lty.effective_tags();
+                    ctx_tags = ctx_tags.union(&pt);
+                    total_tags = total_tags.union(&pt);
                     ex
                 } else {
                     ExecExpr::Lit(Literal::Bool(false))
@@ -12432,7 +12584,9 @@ impl<'a> Checker<'a> {
                             .with_span(se.span),
                         );
                     }
-                    total_tags = total_tags.union(&lty.effective_tags());
+                    let st = lty.effective_tags();
+                    ctx_tags = ctx_tags.union(&st);
+                    total_tags = total_tags.union(&st);
                     ex
                 } else {
                     ExecExpr::Lit(Literal::Bool(false))
@@ -12466,10 +12620,16 @@ impl<'a> Checker<'a> {
                         let core_op = match other {
                             "write_html" => HostOp::WriteReportHtml,
                             "write_parquet" => HostOp::WriteParquet,
+                            "write_arrow" | "write_private" => HostOp::WriteArrow,
                             "write_xlsx" => HostOp::WriteXlsx,
                             _ => HostOp::WriteFile,
                         };
-                        if has_explicit_private || is_xlsx_sheets_arg {
+                        if member.name == "write_private" {
+                            (
+                                ExecHostOp::WritePrivate { inner: core_op },
+                                vec![rex, pex, pay_ex, ExecExpr::Lit(Literal::Bool(true))],
+                            )
+                        } else if has_explicit_private || is_xlsx_sheets_arg {
                             (
                                 ExecHostOp::WritePrivate { inner: core_op },
                                 vec![rex, pex, pay_ex, priv_ex],
@@ -12488,7 +12648,7 @@ impl<'a> Checker<'a> {
                         op: hop,
                         args: op_args,
                     },
-                    LTy::public(res_ty),
+                    LTy::new(res_ty, ctx_tags),
                 );
             }
             (Ty::ReadDB(db), "table") => {
@@ -12825,7 +12985,7 @@ impl<'a> Checker<'a> {
                         },
                         args: vec![rex, tex],
                     },
-                    LTy::public(res_ty),
+                    LTy::new(res_ty, rlty.tags.union(&tlty.tags).union(pc)),
                 );
             }
             (Ty::RawReadDB(db), "raw_sql") => {
@@ -12973,6 +13133,138 @@ impl<'a> Checker<'a> {
                     LTy::new(res_ty, taint),
                 );
             }
+            (Ty::S3Allow { target, allows }, method @ ("list" | "read_parquet")) => {
+                let invalid = (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                let mut args = args.iter();
+                let path = match args.next() {
+                    Some(CallArg::Positional(path)) => Some(path),
+                    None if method == "list" => None,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "S3.read_parquet requires an object path and as: SchemaName",
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    }
+                };
+                let (op, mut ok_ty) = if method == "list" && args.len() == 0 {
+                    (
+                        ExecHostOp::S3List,
+                        Ty::List(Box::new(LTy::public(Ty::Text))),
+                    )
+                } else if method == "read_parquet" && args.len() == 1 {
+                    let Some(schema_name) = named_cap_arg(args.as_slice(), "as") else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::SchemaError,
+                                "S3.read_parquet requires as: SchemaName",
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    };
+                    let Some(schema) = self.schemas.get(&schema_name) else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::SchemaError,
+                                format!("unknown schema `{schema_name}`"),
+                            )
+                            .with_span(span),
+                        );
+                        return invalid;
+                    };
+                    let table = schema.decl.schema.clone();
+                    (
+                        ExecHostOp::S3ReadParquet {
+                            schema: schema_name,
+                            table: table.clone(),
+                        },
+                        Ty::Table(table),
+                    )
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::TypeError, "invalid S3 argument list")
+                            .with_span(span),
+                    );
+                    return invalid;
+                };
+                let operation = if method == "list" {
+                    crate::core::check::S3Operation::List
+                } else {
+                    crate::core::check::S3Operation::ReadParquet
+                };
+                if matches!(scope, LocalScopeKind::Normal)
+                    && !crate::core::check::s3_policy_allows(
+                        self.resolved.policy.as_ref(),
+                        target,
+                        allows,
+                        operation,
+                    )
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "S3 operation exceeds dana.policy",
+                        )
+                        .with_span(span),
+                    );
+                }
+                if let Some(Expr {
+                    kind: ExprKind::Text { value, .. },
+                    ..
+                }) = path
+                    && crate::net::s3::Scope::parse(target)
+                        .and_then(|s| s.key(value))
+                        .is_err()
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::CapabilityError,
+                            "S3 path is invalid or outside the capability prefix",
+                        )
+                        .with_span(span),
+                    );
+                }
+                let (path, path_ty) = path.map_or_else(
+                    || {
+                        (
+                            ExecExpr::Lit(Literal::Text(String::new())),
+                            LTy::public(Ty::Text),
+                        )
+                    },
+                    |e| self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx),
+                );
+                let tags = pc.union(&rlty.tags).union(&path_ty.tags);
+                if !tags.is_subset(allows) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::PrivacyError,
+                            "S3Allow unauthorized for request sensitivity tags",
+                        )
+                        .with_span(span),
+                    );
+                }
+                if let Ty::Table(table) = &mut ok_ty {
+                    table.row_tags = table.row_tags.union(&tags);
+                    table.order_tags = table.order_tags.union(&tags);
+                }
+                return (
+                    ExecExpr::Host {
+                        op,
+                        args: vec![rex, path],
+                    },
+                    LTy::new(
+                        Ty::Result {
+                            ok_ty: Box::new(ok_ty),
+                            err_ty: Box::new(Ty::Text),
+                        },
+                        tags,
+                    ),
+                );
+            }
             (Ty::HttpsAllow { host, allows }, method @ ("get_json" | "post_json" | "put_json")) => {
                 let op = match method {
                     "get_json" => ExecHostOp::Core(HostOp::HttpsGetJson),
@@ -12981,7 +13273,8 @@ impl<'a> Checker<'a> {
                 };
                 let label = format!("HttpsAllow(\"{host}\")");
                 return self.check_http_json_call(
-                    &label, "URL", rex, allows, method, op, args, env, pc, scope, ret_ctx, span,
+                    &label, "URL", rex, &rlty.tags, allows, method, op, args, env, pc, scope,
+                    ret_ctx, span,
                 );
             }
             (
@@ -12996,7 +13289,8 @@ impl<'a> Checker<'a> {
                 };
                 let label = format!("LocalHttpAllow({})", target.display_label());
                 return self.check_http_json_call(
-                    &label, "URL", rex, allows, method, op, args, env, pc, scope, ret_ctx, span,
+                    &label, "URL", rex, &rlty.tags, allows, method, op, args, env, pc, scope,
+                    ret_ctx, span,
                 );
             }
             (
@@ -13011,11 +13305,12 @@ impl<'a> Checker<'a> {
                 };
                 let label = format!("LocalSocketAllow({})", target.display_label());
                 return self.check_http_json_call(
-                    &label, "path", rex, allows, method, op, args, env, pc, scope, ret_ctx, span,
+                    &label, "path", rex, &rlty.tags, allows, method, op, args, env, pc, scope,
+                    ret_ctx, span,
                 );
             }
             (Ty::Data(dname), "parse_table") if dname == TY_JSON_RESPONSE => {
-                let (fex, _) = match args.first() {
+                let (fex, flty) = match args.first() {
                     Some(CallArg::Positional(e)) => {
                         self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx)
                     }
@@ -13037,10 +13332,10 @@ impl<'a> Checker<'a> {
                 let Some(cs) = self.schemas.get(&sname).cloned() else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let fields_ex = if let Some(fe) = named_expr_arg(args, "fields") {
-                    let (fex_map, flty) = self.check_expr(fe, env, None, pc, scope, ret_ctx);
+                let (fields_ex, fields_tags) = if let Some(fe) = named_expr_arg(args, "fields") {
+                    let (fex_map, flty_map) = self.check_expr(fe, env, None, pc, scope, ret_ctx);
                     let valid_map = matches!(
-                        &flty.ty,
+                        &flty_map.ty,
                         Ty::Map { key, val }
                             if key.ty == Ty::Text
                                 && (val.ty == Ty::Text
@@ -13077,13 +13372,19 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    fex_map
+                    (fex_map, self.whole_value_tags(&flty_map))
                 } else {
-                    ExecExpr::Lit(Literal::Unit)
+                    (ExecExpr::Lit(Literal::Unit), TagSet::empty())
                 };
-                let bad_tt = quarantine_bad_row_table_ty(&cs.decl.schema);
+                let ctx_ts = pc.union(&rlty.tags).union(&flty.tags).union(&fields_tags);
+                let mut good_tt = cs.decl.schema.clone();
+                good_tt.row_tags = good_tt.row_tags.union(&ctx_ts);
+                good_tt.order_tags = good_tt.order_tags.union(&ctx_ts);
+                let mut bad_tt = quarantine_bad_row_table_ty(&cs.decl.schema);
+                bad_tt.row_tags = bad_tt.row_tags.union(&ctx_ts);
+                bad_tt.order_tags = bad_tt.order_tags.union(&ctx_ts);
                 let out_ty = Ty::Tuple(vec![
-                    LTy::public(Ty::Table(cs.decl.schema)),
+                    LTy::public(Ty::Table(good_tt)),
                     LTy::public(Ty::Table(bad_tt)),
                 ]);
                 return (
@@ -13091,11 +13392,11 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::JsonParseTable(sname),
                         args: vec![rex, fex, fields_ex],
                     },
-                    LTy::public(out_ty),
+                    LTy::new(out_ty, ctx_ts),
                 );
             }
             (Ty::Data(dname), "bool_at") if dname == TY_JSON_RESPONSE => {
-                let (fex, _) = match args.first() {
+                let (fex, flty) = match args.first() {
                     Some(CallArg::Positional(e)) => {
                         self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx)
                     }
@@ -13109,11 +13410,11 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::JsonBoolAt,
                         args: vec![rex, fex],
                     },
-                    LTy::public(Ty::Bool),
+                    LTy::new(Ty::Bool, rlty.tags.union(&flty.tags).union(pc)),
                 );
             }
             (Ty::Data(dname), "text_at") if dname == TY_JSON_RESPONSE => {
-                let (fex, _) = match args.first() {
+                let (fex, flty) = match args.first() {
                     Some(CallArg::Positional(e)) => {
                         self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx)
                     }
@@ -13127,11 +13428,11 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::JsonTextAt,
                         args: vec![rex, fex],
                     },
-                    LTy::public(Ty::Text),
+                    LTy::new(Ty::Text, rlty.tags.union(&flty.tags).union(pc)),
                 );
             }
             (Ty::Data(dname), "int_at") if dname == TY_JSON_RESPONSE => {
-                let (fex, _) = match args.first() {
+                let (fex, flty) = match args.first() {
                     Some(CallArg::Positional(e)) => {
                         self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx)
                     }
@@ -13145,7 +13446,7 @@ impl<'a> Checker<'a> {
                         op: ExecHostOp::JsonIntAt,
                         args: vec![rex, fex],
                     },
-                    LTy::public(Ty::Int),
+                    LTy::new(Ty::Int, rlty.tags.union(&flty.tags).union(pc)),
                 );
             }
             (Ty::Data(dname), "read_write") if dname == TY_IN_MEMORY_FILES => {
@@ -14024,7 +14325,6 @@ impl<'a> Checker<'a> {
                         if let Some(flty) = layout.field_ltys.get(fidx) {
                             let (mut aex, alty) =
                                 self.check_expr(expr_arg, env, Some(&flty.ty), pc, scope, ret_ctx);
-                            self.record_tagged_ctor(&alty);
                             extra_arg_tags = extra_arg_tags
                                 .union(&alty.effective_tags().diff(&flty.effective_tags()));
                             aex = self.coerce_expr(
@@ -14105,7 +14405,6 @@ impl<'a> Checker<'a> {
             };
             let flty = ctor.fields.get(i);
             let (mut ae, alty) = self.check_expr(e, env, flty.map(|l| &l.ty), pc, scope, ret_ctx);
-            self.record_tagged_ctor(&alty);
             let declared_field_tags = flty.map_or_else(TagSet::empty, LTy::effective_tags);
             extra_arg_tags =
                 extra_arg_tags.union(&alty.effective_tags().diff(&declared_field_tags));
@@ -14775,7 +15074,6 @@ impl<'a> Checker<'a> {
         arm_envs: &mut Vec<HashMap<Ident, VarBinding>>,
     ) -> (ExecExpr, LTy) {
         let (sex, slty) = self.check_expr(scrut, env, None, pc, scope, ret_ctx);
-        self.record_tagged_payload_branch(&slty);
         let tail = if state_vars.is_empty() {
             BlockTail::Value
         } else {
@@ -17295,6 +17593,110 @@ impl<'a> Checker<'a> {
             };
         }
 
+        // Spec-only `Https.fake(...)` / `LocalHttp.fake(...)` / `LocalSocket.fake(...)` coercions.
+        if let (
+            Ty::HttpsAllow {
+                host: src_host,
+                allows: src_allows,
+            },
+            Ty::HttpsAllow {
+                host: dst_host,
+                allows: dst_allows,
+            },
+        ) = (&actual.ty, &expected.ty)
+            && src_host == dst_host
+            && src_allows.contains(TAG_FAKE_NET_DEFAULT)
+        {
+            if let ExecExpr::Host {
+                op: ExecHostOp::FakeHttps { ref host, .. },
+                ref args,
+            } = expr
+            {
+                return ExecExpr::Host {
+                    op: ExecHostOp::FakeHttps {
+                        host: host.clone(),
+                        allows: dst_allows.clone(),
+                    },
+                    args: args.clone(),
+                };
+            }
+            return ExecExpr::Host {
+                op: ExecHostOp::RebindFakeHttps {
+                    host: src_host.clone(),
+                    allows: dst_allows.clone(),
+                },
+                args: vec![expr],
+            };
+        }
+        if let (
+            Ty::LocalHttpAllow {
+                target: src_tgt,
+                allows: src_allows,
+            },
+            Ty::LocalHttpAllow {
+                target: dst_tgt,
+                allows: dst_allows,
+            },
+        ) = (&actual.ty, &expected.ty)
+            && src_tgt == dst_tgt
+            && src_allows.contains(TAG_FAKE_NET_DEFAULT)
+        {
+            if let ExecExpr::Host {
+                op: ExecHostOp::FakeLocalHttp { ref target, .. },
+                ref args,
+            } = expr
+            {
+                return ExecExpr::Host {
+                    op: ExecHostOp::FakeLocalHttp {
+                        target: target.clone(),
+                        allows: dst_allows.clone(),
+                    },
+                    args: args.clone(),
+                };
+            }
+            return ExecExpr::Host {
+                op: ExecHostOp::RebindFakeLocalHttp {
+                    target: src_tgt.clone(),
+                    allows: dst_allows.clone(),
+                },
+                args: vec![expr],
+            };
+        }
+        if let (
+            Ty::LocalSocketAllow {
+                target: src_tgt,
+                allows: src_allows,
+            },
+            Ty::LocalSocketAllow {
+                target: dst_tgt,
+                allows: dst_allows,
+            },
+        ) = (&actual.ty, &expected.ty)
+            && src_tgt == dst_tgt
+            && src_allows.contains(TAG_FAKE_NET_DEFAULT)
+        {
+            if let ExecExpr::Host {
+                op: ExecHostOp::FakeLocalSocket { ref target, .. },
+                ref args,
+            } = expr
+            {
+                return ExecExpr::Host {
+                    op: ExecHostOp::FakeLocalSocket {
+                        target: target.clone(),
+                        allows: dst_allows.clone(),
+                    },
+                    args: args.clone(),
+                };
+            }
+            return ExecExpr::Host {
+                op: ExecHostOp::RebindFakeLocalSocket {
+                    target: src_tgt.clone(),
+                    allows: dst_allows.clone(),
+                },
+                args: vec![expr],
+            };
+        }
+
         // Polymorphic empty literal coercions (`[]`, `{}`, `none`) and `T <: Option(T)` promotion.
         if let Ty::List(d_el) = &expected.ty
             && matches!(
@@ -18694,6 +19096,7 @@ fn is_capability_ty(ty: &Ty) -> bool {
             | Ty::RawReadDB(_)
             | Ty::HttpsAllow { .. }
             | Ty::LocalHttpAllow { .. }
+            | Ty::S3Allow { .. }
             | Ty::LocalSocketAllow { .. }
             | Ty::Secret(_)
             | Ty::FakeSecret

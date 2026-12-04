@@ -4,10 +4,11 @@ use dana::base::{DiagCode, Diagnostic, SourceMap};
 use dana::check::{CheckedProgram, check_resolved, resolve_module_in_dir};
 use dana::core::syntax::Literal;
 use dana::lower::{LoweredProgram, lower_program};
+use dana::oracle::{ExitStatus, World, run_program};
 use dana::runtime::ir::ExecExpr;
 use dana::runtime::{RunConfig, RunResult, run_exec_program};
 use dana::syntax::parse_module;
-use dana::vm::{VmConfig, run_exec_program_vm};
+use dana::vm::{VmConfig, run_core_program_vm, run_exec_program_vm};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -343,6 +344,36 @@ fn assert_exit_both_engines(exec: &dana::runtime::ir::ExecProgram, expected: i64
     }
 }
 
+fn assert_all_engines_stdout(lowered: &LoweredProgram, expected_stdout: &str) -> TestResult {
+    let core = lowered
+        .verified_core
+        .as_ref()
+        .ok_or("expected verified_core for Core IR v1.0")?;
+    let ora_core = run_program(4096, core, World::default()).map_err(|e| format!("{e:?}"))?;
+    let vm_core = run_core_program_vm(4096, core, World::default(), &VmConfig::default())
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(ora_core.status, ExitStatus::Ok, "{ora_core:?}");
+    assert_eq!(vm_core, ora_core);
+    assert_eq!(ora_core.stdout, vec![expected_stdout.to_string()]);
+
+    let cfg = RunConfig::default();
+    for run in [
+        run_exec_program(&lowered.exec, &cfg),
+        run_exec_program_vm(&lowered.exec, &cfg, &VmConfig::default()),
+    ] {
+        match run {
+            RunResult::Ok {
+                exit_code, stdout, ..
+            } => {
+                assert_eq!(exit_code, 0);
+                assert_eq!(stdout, vec![expected_stdout.to_string()]);
+            }
+            other => return Err(format!("expected RunResult::Ok, got {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn group_metadata_survives_self_assignment() -> TestResult {
     let src = r#"module M
@@ -363,7 +394,7 @@ end
 }
 
 #[test]
-fn non_equivalent_relational_operators_stay_outside_core() -> TestResult {
+fn aligned_relational_operators_enter_core_with_engine_parity() -> TestResult {
     let cases = [
         (
             "fill_gaps",
@@ -371,7 +402,7 @@ fn non_equivalent_relational_operators_stay_outside_core() -> TestResult {
             3,
         ),
         (
-            "fill_gaps",
+            "fill_gaps_unfilled",
             "t |> fill_gaps(.day) |> where((.amt ?? 0) == 8)",
             1,
         ),
@@ -382,33 +413,35 @@ fn non_equivalent_relational_operators_stay_outside_core() -> TestResult {
         ),
         ("window", "t |> window(rn: row_number(), order: .day)", 2),
     ];
-    for (verb, pipeline, expected) in cases {
+    for (label, pipeline, expected) in cases {
         let src = format!(
-            r#"module M
-fn main() : Int
+            r##"module M
+fn main(console: Console) : Int
   t = table
     | day        | grp | metric | amt |
     | 2026-01-01 | "B" | "x"    | 4   |
     | 2026-01-03 | "A" | "x"    | 8   |
   end
   r = {pipeline}
-  r.count()
+  console.print("#{{r.count()}}")
+  0
 end
-"#
+"##
         );
         let lowered = lower_checked_source(&src)?;
-        assert!(lowered.verified_core.is_none());
-        assert_eq!(
-            lowered.outside_core_reason.as_deref(),
-            Some(format!("`{verb}`").as_str())
+        assert!(
+            lowered.verified_core.is_some(),
+            "{label}: expected verified_core, got {:?}",
+            lowered.outside_core_reason
         );
-        assert_exit_both_engines(&lowered.exec, expected);
+        assert!(lowered.outside_core_reason.is_none());
+        assert_all_engines_stdout(&lowered, &expected.to_string())?;
     }
     Ok(())
 }
 
 #[test]
-fn constructor_label_fallback_does_not_swallow_other_core_errors() -> TestResult {
+fn constructor_labels_verify_in_core_and_corrupted_ir_fails_core_verify() -> TestResult {
     let src = r#"module M
 struct Holder
   value: Text [pii]
@@ -419,12 +452,12 @@ end
 "#;
     let mut checked = try_check_and_lower(src).map_err(|ds| format!("{ds:?}"))?;
     let lowered = lower_program(checked.clone()).map_err(|d| format!("{d:?}"))?;
-    assert!(lowered.verified_core.is_none());
     assert!(
-        lowered
-            .outside_core_reason
-            .is_some_and(|s| s.contains("constructor"))
+        lowered.verified_core.is_some(),
+        "expected verified_core, got {:?}",
+        lowered.outside_core_reason
     );
+    assert!(lowered.outside_core_reason.is_none());
 
     let fun = checked
         .exec
@@ -539,25 +572,26 @@ end
 }
 
 #[test]
-fn nested_list_label_widening_stays_outside_core() -> TestResult {
+fn nested_list_label_widening_verifies_in_core() -> TestResult {
     let src = r#"module M
 fn widen() : List(Int) [pii]
   xs = [1]
   xs
 end
-fn main() : Int
+fn main(console: Console) : Int
   _ = widen()
+  console.print("0")
   0
 end
 "#;
     let lowered = lower_checked_source(src)?;
-    assert!(lowered.verified_core.is_none());
-    assert_eq!(
-        lowered.outside_core_reason.as_deref(),
-        Some("a surface-only type coercion")
+    assert!(
+        lowered.verified_core.is_some(),
+        "expected verified_core, got {:?}",
+        lowered.outside_core_reason
     );
-    assert_exit_both_engines(&lowered.exec, 0);
-    Ok(())
+    assert!(lowered.outside_core_reason.is_none());
+    assert_all_engines_stdout(&lowered, "0")
 }
 
 #[test]

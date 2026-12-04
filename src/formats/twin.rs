@@ -80,7 +80,13 @@ pub enum TemplateChar {
 }
 
 #[derive(Clone)]
-pub struct SourceHashes(Vec<u64>);
+pub struct SourceHashes(CollisionIndex);
+
+#[derive(Clone)]
+enum CollisionIndex {
+    Exact(Vec<u64>),
+    Filter(Vec<u64>),
+}
 
 impl std::fmt::Debug for SourceHashes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,7 +96,17 @@ impl std::fmt::Debug for SourceHashes {
 
 impl SourceHashes {
     fn holds(&self, v: &Val) -> bool {
-        self.0.binary_search(&(value_hash(v) as u64)).is_ok()
+        match &self.0 {
+            CollisionIndex::Exact(hashes) => hashes.binary_search(&(value_hash(v) as u64)).is_ok(),
+            CollisionIndex::Filter(bits) => match v {
+                Val::Text(text) => collision_bits(text, bits.len())
+                    .into_iter()
+                    .all(|i| bits[i / 64] & (1 << (i % 64)) != 0),
+                other => collision_bits(&render_public_val(other), bits.len())
+                    .into_iter()
+                    .all(|i| bits[i / 64] & (1 << (i % 64)) != 0),
+            },
+        }
     }
 }
 
@@ -169,6 +185,7 @@ pub struct TwinProfile {
     pub epsilon: Option<f64>,
     pub tables: Vec<TableTwinProfile>,
     pub foreign_keys: Vec<FkProfile>,
+    profile_sample_rows: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -296,6 +313,7 @@ pub fn extract_multi_table_profile(
         epsilon: opts.epsilon,
         tables,
         foreign_keys,
+        profile_sample_rows: None,
     })
 }
 
@@ -383,7 +401,7 @@ fn extract_table_profile(
             ColMarginal::SyntheticSensitive {
                 kind: infer_sensitive_synth_kind(&col.name, &tags),
                 avg_len: total_len.checked_div(cnt).unwrap_or(12).clamp(4, 40),
-                source_hashes: SourceHashes(hashes),
+                source_hashes: SourceHashes(CollisionIndex::Exact(hashes)),
             }
         } else {
             match base_ty {
@@ -1405,9 +1423,9 @@ fn synthesize_single_table(
     let regeneration_step = n_rows.max(tprof.row_count);
     let k = tprof.numeric_col_indices.len();
     let chol = cholesky_lower(&tprof.corr_matrix);
-    let mut num_pos_map: HashMap<usize, usize> = HashMap::new();
+    let mut num_pos_map = vec![None; tprof.cols.len()];
     for (pos, &ci) in tprof.numeric_col_indices.iter().enumerate() {
-        num_pos_map.insert(ci, pos);
+        num_pos_map[ci] = Some(pos);
     }
 
     let cum_weights: Vec<Vec<f64>> = tprof
@@ -1442,12 +1460,12 @@ fn synthesize_single_table(
     let mut parent_rows: Vec<(&ParentLink<'_>, usize)> = Vec::new();
 
     let mut rows = Vec::with_capacity(n_rows.min(BATCH_SIZE));
+    let mut indep = vec![0.0_f64; k];
+    let mut corr_u = vec![0.5_f64; k];
     for row_idx in 0..n_rows {
-        let mut indep = Vec::with_capacity(k);
-        for _ in 0..k {
-            indep.push(sample_std_normal(rng));
+        for value in &mut indep {
+            *value = sample_std_normal(rng);
         }
-        let mut corr_u = vec![0.5_f64; k];
         for i in 0..k {
             let mut z = 0.0;
             for j in 0..=i {
@@ -1486,9 +1504,7 @@ fn synthesize_single_table(
 
             let base_v = match &col.marginal {
                 ColMarginal::Numeric { quantiles, .. } => {
-                    let u = num_pos_map
-                        .get(&ci)
-                        .map_or_else(|| next_unit_f64(rng), |&pos| corr_u[pos]);
+                    let u = num_pos_map[ci].map_or_else(|| next_unit_f64(rng), |pos| corr_u[pos]);
                     let val_f = interp_quantiles(quantiles, u);
                     float_to_typed_val(val_f, unwrap_opt_ty(&col.ty))
                 }
@@ -1552,6 +1568,9 @@ fn synthesize_single_table(
             let mut attempt = 0;
             while present(cell).is_some_and(|v| source_hashes.holds(v)) {
                 if attempt == REGENERATION_ATTEMPTS {
+                    if matches!(source_hashes.0, CollisionIndex::Filter(_)) {
+                        return Err("could not generate a value outside the sensitive source membership filter".to_string());
+                    }
                     zero_real_sensitive_records = false;
                     break;
                 }
@@ -1834,8 +1853,10 @@ fn write_twin_sqlite(
     let path = partial.to_str().ok_or("SQLite twin path is not UTF-8")?;
     let conn =
         SqliteConn::open_path(path, SqliteOpenMode::ReadWriteCreate).map_err(|e| e.to_string())?;
-    conn.execute_batch("BEGIN TRANSACTION;")
-        .map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096; BEGIN TRANSACTION;",
+    )
+    .map_err(|e| e.to_string())?;
     let mut row_counts = Vec::with_capacity(tables.len());
     for tprof in tables {
         let col_defs: Vec<String> = tprof
@@ -1867,8 +1888,8 @@ fn write_twin_sqlite(
             "INSERT INTO {} VALUES ({placeholders})",
             quote_sql_ident(&tprof.name)
         );
+        let mut stmt = conn.prepare(&insert).map_err(|e| e.to_string())?;
         row_counts.push(generator.table(tprof, |rows| {
-            let mut stmt = conn.prepare(&insert).map_err(|e| e.to_string())?;
             for row in rows {
                 for (ci, cell) in row.cells.iter().enumerate() {
                     bind_sqlite_val(&mut stmt, (ci + 1) as i32, cell)?;
@@ -1880,6 +1901,9 @@ fn write_twin_sqlite(
         })?);
     }
     conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+    File::open(partial)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(row_counts)
 }
 
@@ -2069,6 +2093,12 @@ fn build_twin_manifest_json(
         ("tables".to_string(), JsonValue::Array(tables_json)),
         ("artifacts".to_string(), JsonValue::Array(artifacts_json)),
     ];
+    if let Some(sample) = profile.profile_sample_rows {
+        fields.push((
+            "profile_sample_rows".to_string(),
+            JsonValue::Number(sample.to_string()),
+        ));
+    }
     if let Some(eps) = profile.epsilon {
         fields.push((
             "noise_source".to_string(),
@@ -2112,4 +2142,271 @@ pub fn load_twin_sources(
         return Err("no source tables provided (pass `--db URI` or `--from PATH`)".to_string());
     }
     Ok(out)
+}
+
+fn collision_bits(text: &str, words: usize) -> [usize; 4] {
+    use crate::vm::key::FastHasher;
+    use std::hash::Hasher;
+
+    let mut hash = FastHasher::new();
+    hash.write(text.as_bytes());
+    let h = hash.finish_u64();
+    let step = h.rotate_left(31) | 1;
+    std::array::from_fn(|i| (h.wrapping_add(step.wrapping_mul(i as u64)) as usize) % (words * 64))
+}
+
+enum DigitWidth {
+    Unknown,
+    Fixed(usize),
+    Mixed,
+}
+
+struct SourceColumnStats {
+    nulls: usize,
+    last_int: Option<i64>,
+    ascending: bool,
+    descending: bool,
+    collision_filter: Option<Vec<u64>>,
+    digits: DigitWidth,
+}
+
+impl SourceColumnStats {
+    fn visit(&mut self, column: &Column) {
+        use crate::vm::batch::ColumnData;
+        let valid = |row| {
+            column
+                .validity
+                .as_ref()
+                .is_none_or(|bitmap| bitmap.is_valid(row))
+        };
+        self.nulls += column
+            .validity
+            .as_ref()
+            .map_or(0, |bm| column.data.len() - bm.count_valid());
+        if let ColumnData::Int(values) = &column.data
+            && (self.ascending || self.descending)
+        {
+            for &value in values.iter() {
+                if let Some(last) = self.last_int {
+                    self.ascending &= last < value;
+                    self.descending &= last > value;
+                }
+                self.last_int = Some(value);
+            }
+        }
+        if !matches!(self.digits, DigitWidth::Mixed) {
+            for row in (0..column.data.len()).filter(|&r| valid(r)) {
+                let Some(text) = column.data.text_at(row) else {
+                    self.digits = DigitWidth::Mixed;
+                    break;
+                };
+                let width = text.len();
+                if width == 0
+                    || !text.as_bytes().iter().all(u8::is_ascii_digit)
+                    || matches!(self.digits, DigitWidth::Fixed(n) if n != width)
+                {
+                    self.digits = DigitWidth::Mixed;
+                    break;
+                }
+                self.digits = DigitWidth::Fixed(width);
+            }
+        }
+        if let Some(filter) = self.collision_filter.as_mut() {
+            for row in (0..column.data.len()).filter(|&r| valid(r)) {
+                let indexes = if let Some(text) = column.data.text_at(row) {
+                    collision_bits(text, filter.len())
+                } else {
+                    let value = column.data.get_raw_val(row);
+                    let text = render_public_val(&value);
+                    collision_bits(&text, filter.len())
+                };
+                for i in indexes {
+                    filter[i / 64] |= 1 << (i % 64);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_streamed_csv_twin(
+    spec: &str,
+    base: &Path,
+    opts: &TwinExtractOpts,
+    sample_seed: u64,
+) -> Option<Result<TwinProfile, String>> {
+    use crate::formats::glob::{large_csv_source, load_csv_preview, visit_inferred_csv};
+
+    if opts.epsilon.is_some() || !opts.explicit_fks.is_empty() || !large_csv_source(spec, base) {
+        return None;
+    }
+    Some((|| {
+        let (source, total) = load_csv_preview(spec, base, &InstantLoadOpts::default(), 0)
+            .ok_or_else(|| "could not infer the CSV source".to_string())??;
+        let cols = &source.table.cols;
+        let tagged = cols.iter().filter(|c| !c.tags.is_empty()).count().max(1);
+        let words = (1048576 / tagged).max(1);
+        let mut stats: Vec<_> = cols
+            .iter()
+            .map(|c| SourceColumnStats {
+                nulls: 0,
+                last_int: None,
+                ascending: true,
+                descending: true,
+                collision_filter: (!c.tags.is_empty()).then(|| vec![0; words]),
+                digits: if c.tags.is_empty() && *unwrap_opt_ty(&c.ty) == ScalarTy::Text {
+                    DigitWidth::Unknown
+                } else {
+                    DigitWidth::Mixed
+                },
+            })
+            .collect();
+        let file_size = match &source.kind {
+            crate::formats::glob::SourceKind::SingleFile(path) => {
+                fs::metadata(path).map_err(|e| e.to_string())?.len() as usize
+            }
+            _ => 0,
+        };
+        let average_bytes = file_size.div_ceil(total.max(1)).max(1);
+        let sample_limit = (131072 / cols.len().max(1))
+            .clamp(1, 16384)
+            .min((4 * 1024 * 1024 / average_bytes).max(1));
+        let stride = total.div_ceil(sample_limit).max(1);
+        let mut rng = DeterministicRng::seed_from_u64(sample_seed ^ 0x91c9_642b_3ea8_5e7d);
+        let mut stratum = 0;
+        let mut next = (rng.next_u64() as usize) % stride.min(total.max(1));
+        let mut seen = 0;
+        let mut sample = Vec::new();
+
+        visit_inferred_csv(&source, Some(4), |table| {
+            for mut batch in table.batches {
+                for (state, column) in stats.iter_mut().zip(&batch.cols) {
+                    state.visit(column);
+                }
+                let end = seen + batch.len;
+                let mut selection = Vec::new();
+                while next < end {
+                    selection.push((next - seen) as u16);
+                    stratum += stride;
+                    next = if stratum < total {
+                        stratum + (rng.next_u64() as usize) % stride.min(total - stratum)
+                    } else {
+                        usize::MAX
+                    };
+                }
+                seen = end;
+                if !selection.is_empty() {
+                    batch.selection = Some(selection);
+                    sample.push(batch.compact());
+                }
+            }
+            Ok(())
+        })?;
+        if seen != total {
+            return Err("CSV row count changed while building the twin profile".to_string());
+        }
+        let sampled = VmTable {
+            cols: cols.clone(),
+            batches: sample,
+        };
+        let mut profile = extract_multi_table_profile(
+            &[(source.schema_name.to_ascii_lowercase(), Arc::new(sampled))],
+            opts,
+        )?;
+        let table = profile
+            .tables
+            .first_mut()
+            .ok_or_else(|| "missing twin table".to_string())?;
+        profile.profile_sample_rows = Some(table.row_count);
+        table.row_count = total;
+        for (col, stat) in table.cols.iter_mut().zip(stats) {
+            col.null_rate = stat.nulls as f64 / total.max(1) as f64;
+            let candidate = col.unique && stat.last_int.is_some();
+            col.unique = total >= 2
+                && stat.nulls == 0
+                && stat.last_int.is_some()
+                && (stat.ascending
+                    || stat.descending
+                    || candidate && unique_csv_integer(&source, &col.name)?);
+            if let DigitWidth::Fixed(width) = stat.digits
+                && total - stat.nulls >= opts.min_group_size.max(2)
+            {
+                col.marginal = ColMarginal::TextFormat {
+                    templates: vec![vec![TemplateChar::Digit; width]],
+                    cumulative_shares: vec![1.0],
+                };
+            }
+            match &mut col.marginal {
+                ColMarginal::SyntheticSensitive { source_hashes, .. } => {
+                    if let Some(filter) = stat.collision_filter {
+                        *source_hashes = SourceHashes(CollisionIndex::Filter(filter));
+                    }
+                }
+                ColMarginal::TextFormat { templates, .. } => {
+                    for template in templates {
+                        for slot in template {
+                            if let TemplateChar::Literal(ch) = *slot {
+                                *slot = char_class(ch);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(profile)
+    })())
+}
+
+fn unique_csv_integer(
+    source: &crate::formats::glob::LoadedSource,
+    key: &str,
+) -> Result<bool, String> {
+    use crate::core::syntax::SortDir;
+    use crate::vm::batch::ColumnData;
+    use crate::vm::ops::{OpExecConfig, VmMode};
+    use crate::vm::spill::ExternalSorter;
+
+    let idx = source
+        .table
+        .find_col_idx(key)
+        .ok_or_else(|| "missing twin key column".to_string())?;
+    let key = [key.to_string()];
+    let cfg = OpExecConfig {
+        batch_size: BATCH_SIZE,
+        parallel_threshold_rows: usize::MAX,
+        max_threads: Some(1),
+        mode: VmMode::ExecSurface,
+        pseudonymize_mode: Default::default(),
+    };
+    let mut sorter = ExternalSorter::new(
+        vec![source.table.cols[idx].clone()],
+        &[(key[0].clone(), SortDir::Asc)],
+        None,
+        cfg,
+        2 * 1024 * 1024,
+    );
+    crate::formats::glob::visit_projected_csv(source, &key, Some(4), |table| {
+        sorter.push(table.batches).map_err(|e| e.to_string())
+    })?;
+    let mut last = None;
+    let mut unique = true;
+    sorter
+        .finish_into(|batch| {
+            let column = &batch.cols[0];
+            if column
+                .validity
+                .as_ref()
+                .is_some_and(|b| b.count_valid() != batch.len)
+            {
+                unique = false;
+            }
+            if let ColumnData::Int(values) = &column.data {
+                unique &=
+                    last != values.first().copied() && values.windows(2).all(|v| v[0] != v[1]);
+                last = values.last().copied();
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(unique)
 }
