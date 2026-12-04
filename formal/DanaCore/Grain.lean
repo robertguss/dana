@@ -32,8 +32,8 @@ private def grainPrimitive (op : PrimOp) (args : List GrainMark) : GrainMark :=
     let div := match op with
       | .divInt | .divDec | .ext .divFloat => true
       | _ => false
-    if a.row && b.row && ((!a.fanned && b.fanned && (mul || div)) ||
-      (a.fanned && !b.fanned && mul)) then { g with fanned := false } else g
+    if a.row && b.row && ((!a.fanned && !a.mean && b.fanned && (mul || div)) ||
+      (a.fanned && !b.fanned && !b.mean && mul)) then { g with fanned := false } else g
   | _ => g
 
 structure GrainAggregate where

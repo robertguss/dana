@@ -32,6 +32,7 @@ fn aggregation_respects_join_grain() {
         "orders |> full_join(lines, on: .id) |> summarize(total: sum(.total))",
         "orders |> cross_join(lines |> select(.tax)) |> summarize(total: sum(.tax))",
         "orders |> group_by(.id) |> summarize(avg: mean(.total)) |> summarize(avg: mean(.avg))",
+        "orders |> join_many(lines |> group_by(.id) |> summarize(avg: mean(.tax)), on: .id) |> summarize(total: sum(Decimal.from(.total) * .avg))",
     ] {
         let errors = check(invalid).expect_err(invalid);
         assert_eq!(errors[0].code().as_str(), "E0205", "{errors:?}");

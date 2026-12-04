@@ -198,8 +198,8 @@ fn primitive(op: &PrimOp, args: &[Grain]) -> Grain {
             || matches!(op, PrimOp::Ext(ext) if **ext == ExtPrimOp::DivFloat);
         if a.row
             && b.row
-            && ((!a.fanned && b.fanned && (multiply || divide))
-                || (a.fanned && !b.fanned && multiply))
+            && ((a.classification() == ColGrain::Current && b.fanned && (multiply || divide))
+                || (a.fanned && b.classification() == ColGrain::Current && multiply))
         {
             output.fanned = false;
         }
