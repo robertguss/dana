@@ -19,6 +19,7 @@ use crate::core::check::{
     merge_union_cols, quarantine_bad_row_table_ty, resolve_join_pairs,
 };
 use crate::core::stack::with_large_stack;
+use crate::core::syntax::ScalarStdlibOp;
 use crate::core::syntax::{
     AggItem, AggKind, AggOp, BugKind, CaseArm, ColSpec, DeriveItem, Expr, Float64, HostOp, Ident,
     JoinKind, JoinOn, LTy, Literal, Plan, PrimOp, Program, RowExpr, ScalarTy, SortDir,
@@ -1213,6 +1214,200 @@ fn parse_chart_ex_args(
     }
 }
 
+fn json_scaled_integer(raw: &str, scale: i64) -> Option<BigInt> {
+    let (mantissa, exponent) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let (sign, magnitude) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |rest| ("-", rest));
+    let (whole, frac) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let digits = [whole, frac].concat();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(BigInt::ZERO);
+    }
+    let exponent = exponent.parse::<i64>().ok()?;
+    let places = exponent
+        .checked_add(scale)?
+        .checked_sub(i64::try_from(frac.len()).ok()?)?;
+    let mut output = String::from(sign);
+    if places < 0 {
+        let kept = digits
+            .len()
+            .checked_sub(usize::try_from(places.unsigned_abs()).ok()?)?;
+        if kept == 0 || !digits[kept..].bytes().all(|b| b == b'0') || kept > 39 {
+            return None;
+        }
+        output.push_str(&digits[..kept]);
+    } else {
+        let places = usize::try_from(places).ok()?;
+        if digits.len().checked_add(places)? > 39 {
+            return None;
+        }
+        output.push_str(digits);
+        output.extend(std::iter::repeat_n('0', places));
+    }
+    output.parse().ok()
+}
+
+fn eval_typed_json(op: ScalarStdlibOp, json: &str, path: &str) -> Option<Val> {
+    use crate::formats::json::{JsonValue, parse_json};
+    use ScalarStdlibOp::{JsonBool, JsonDecimal, JsonFloat, JsonInt};
+
+    let root = parse_json(json).ok()?;
+    let value = crate::formats::regex::json_path_value(&root, path)?;
+    match (op, value) {
+        (JsonInt, JsonValue::Number(raw)) => json_scaled_integer(raw, 0)
+            .filter(BigInt::in_int64_range)
+            .map(Val::Int),
+        (JsonDecimal, JsonValue::Number(raw)) => json_scaled_integer(raw, 18)
+            .filter(BigInt::in_decimal_range)
+            .map(Val::Decimal),
+        (JsonFloat, JsonValue::Number(raw)) => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| Val::Float(Float64::from_f64(f))),
+        (JsonBool, JsonValue::Bool(b)) => Some(Val::Bool(*b)),
+        _ => None,
+    }
+}
+
+fn scalar_domain_error(message: &str) -> PrimResult {
+    PrimResult::Stopped(Bug {
+        kind: BugKind::OutsideBoundary,
+        message: format!("DomainError: {message}"),
+    })
+}
+
+fn eval_scalar_stdlib(op: ScalarStdlibOp, args: &[Val]) -> PrimResult {
+    use crate::formats::time::{
+        MICROS_PER_DAY, MICROS_PER_SECOND, format_calendar, parse_calendar,
+    };
+    use ScalarStdlibOp::*;
+
+    let option = |value: Option<Val>| value.map_or(Val::OptNone, |v| Val::OptSome(Box::new(v)));
+    let value = match (op, args) {
+        (TextSplit, [Val::Text(s), Val::Text(sep)]) => Val::List(
+            s.split(sep.as_str())
+                .map(|part| Val::Text(part.to_owned()))
+                .collect(),
+        ),
+        (TextLines, [Val::Text(s)]) => {
+            Val::List(s.lines().map(|line| Val::Text(line.to_owned())).collect())
+        }
+        (TextReplace, [Val::Text(s), Val::Text(from), Val::Text(to)]) => {
+            Val::Text(s.replace(from.as_str(), to))
+        }
+        (TextIndexOf, [Val::Text(s), Val::Text(needle)]) => option(
+            s.find(needle.as_str())
+                .map(|offset| Val::Int(BigInt::from(s[..offset].chars().count()))),
+        ),
+        (TextPadLeft | TextPadRight, [Val::Text(s), Val::Int(width), Val::Text(fill)]) => {
+            let width = width
+                .to_i64()
+                .and_then(|width| usize::try_from(width.max(0)).ok());
+            let Some(width) = width else {
+                return scalar_domain_error("invalid padding width");
+            };
+            let count = width.saturating_sub(s.chars().count());
+            if count == 0 || fill.is_empty() {
+                Val::Text(s.clone())
+            } else {
+                let mut pad = String::new();
+                let fill_chars = fill.chars().count();
+                let repeats = count / fill_chars;
+                let tail_end = fill
+                    .char_indices()
+                    .nth(count % fill_chars)
+                    .map_or(fill.len(), |(offset, _)| offset);
+                let Some(bytes) = repeats
+                    .checked_mul(fill.len())
+                    .and_then(|bytes| bytes.checked_add(tail_end))
+                    .and_then(|bytes| bytes.checked_add(s.len()))
+                else {
+                    return scalar_domain_error("text padding exceeds output capacity");
+                };
+                if pad.try_reserve(bytes).is_err() {
+                    return scalar_domain_error("text padding exceeds output capacity");
+                }
+                if op == TextPadRight {
+                    pad.push_str(s);
+                }
+                pad.extend(std::iter::repeat_n(fill.as_str(), repeats));
+                pad.push_str(&fill[..tail_end]);
+                if op == TextPadLeft {
+                    pad.push_str(s);
+                }
+                Val::Text(pad)
+            }
+        }
+        (JsonInt | JsonDecimal | JsonFloat | JsonBool, [Val::Text(json), Val::Text(path)]) => {
+            option(eval_typed_json(op, json, path))
+        }
+        (DateParse | TimestampParse, [Val::Text(input), Val::Text(fmt)]) => {
+            let timestamp = op == TimestampParse;
+            option(parse_calendar(input, fmt, timestamp).map(|n| {
+                if timestamp {
+                    Val::Timestamp(BigInt::from(n))
+                } else {
+                    Val::Date(BigInt::from(n))
+                }
+            }))
+        }
+        (DateFormat, [Val::Date(d), Val::Text(fmt)]) => {
+            let Some(text) = format_calendar(civil_from_days_bigint(d), None, fmt) else {
+                return scalar_domain_error("invalid Date format");
+            };
+            Val::Text(text)
+        }
+        (TimestampFormat, [Val::Timestamp(ts), Val::Text(fmt)]) => {
+            let Some((day, rest)) = ts.div_rem_euclid(&BigInt::from(MICROS_PER_DAY)) else {
+                return PrimResult::Wrong;
+            };
+            let Some(text) = format_calendar(civil_from_days_bigint(&day), rest.to_i64(), fmt)
+            else {
+                return scalar_domain_error("invalid Timestamp format");
+            };
+            Val::Text(text)
+        }
+        (DateMonth | DateDay, [Val::Date(d)]) => {
+            let (_, month, day) = civil_from_days_bigint(d);
+            Val::Int(BigInt::from(i64::from(if op == DateMonth {
+                month
+            } else {
+                day
+            })))
+        }
+        (TimestampEpochSeconds, [Val::Timestamp(ts)]) => {
+            return ts
+                .div_euclid(&BigInt::from(MICROS_PER_SECOND))
+                .map_or(PrimResult::Wrong, checked_int);
+        }
+        (DateAddDuration, [Val::Date(d), Val::Duration(dur)]) => {
+            let Some((days, rest)) = dur.div_rem_euclid(&BigInt::from(MICROS_PER_DAY)) else {
+                return PrimResult::Wrong;
+            };
+            if !rest.is_zero() {
+                return scalar_domain_error("Date addition requires a whole number of days");
+            }
+            let date = d + &days;
+            if !date.in_int64_range() {
+                return scalar_domain_error("Date addition overflow");
+            }
+            Val::Date(date)
+        }
+        (DateDiff, [Val::Date(a), Val::Date(b)]) => {
+            let duration = &(a - b) * &BigInt::from(MICROS_PER_DAY);
+            if !duration.in_int64_range() {
+                return scalar_domain_error("Date difference overflow");
+            }
+            Val::Duration(duration)
+        }
+        _ => return PrimResult::Wrong,
+    };
+    PrimResult::Ok(value)
+}
+
 fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimResult {
     use crate::core::syntax::ExtPrimOp;
     match (op, args) {
@@ -1231,6 +1426,58 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::MathLog10, [Val::Float(a)]) => {
             PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().log10())))
         }
+        (ExtPrimOp::MapSize, [Val::Map(pairs)]) => checked_int(BigInt::from(pairs.len())),
+        (ExtPrimOp::MapHas, [Val::Map(pairs), key]) => {
+            PrimResult::Ok(Val::Bool(pairs.iter().any(|(k, _)| val_eq(k, key))))
+        }
+        (ExtPrimOp::MapKeys, [Val::Map(pairs)]) => {
+            PrimResult::Ok(Val::List(pairs.iter().map(|(k, _)| k.clone()).collect()))
+        }
+        (ExtPrimOp::MapValues, [Val::Map(pairs)]) => {
+            PrimResult::Ok(Val::List(pairs.iter().map(|(_, v)| v.clone()).collect()))
+        }
+        (ExtPrimOp::MapInsert, [Val::Map(pairs), key, value]) => PrimResult::Ok(Val::Map(
+            pairs
+                .iter()
+                .filter(|(k, _)| !val_eq(k, key))
+                .cloned()
+                .chain(std::iter::once((key.clone(), value.clone())))
+                .collect(),
+        )),
+        (ExtPrimOp::MapRemove, [Val::Map(pairs), key]) => PrimResult::Ok(Val::Map(
+            pairs
+                .iter()
+                .filter(|(k, _)| !val_eq(k, key))
+                .cloned()
+                .collect(),
+        )),
+        (ExtPrimOp::MapMerge, [Val::Map(left), Val::Map(right)]) => PrimResult::Ok(Val::Map(
+            left.iter()
+                .filter(|(k, _)| !right.iter().any(|(rk, _)| val_eq(k, rk)))
+                .chain(right)
+                .cloned()
+                .collect(),
+        )),
+        (ExtPrimOp::MapEntries, [Val::Map(pairs)]) => PrimResult::Ok(Val::List(
+            pairs
+                .iter()
+                .map(|(k, v)| Val::Tuple(vec![k.clone(), v.clone()]))
+                .collect(),
+        )),
+        (ExtPrimOp::ListReverse, [Val::List(items)]) => {
+            PrimResult::Ok(Val::List(items.iter().rev().cloned().collect()))
+        }
+        (ExtPrimOp::ListSlice, [Val::List(items), Val::Int(start), Val::Int(len)]) => {
+            let start = start.to_usize_saturating().min(items.len());
+            let len = len.to_usize_saturating().min(items.len() - start);
+            PrimResult::Ok(Val::List(items[start..start + len].to_vec()))
+        }
+        (ExtPrimOp::ListSort, [Val::List(items)]) => {
+            let mut sorted = items.clone();
+            sorted.sort_by(crate::oracle::value::val_cmp);
+            PrimResult::Ok(Val::List(sorted))
+        }
+        (ExtPrimOp::ScalarStdlib(op), _) => eval_scalar_stdlib(*op, args),
         (ExtPrimOp::AddFloat, [Val::Float(a), Val::Float(b)]) => {
             PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() + b.to_f64())))
         }
@@ -1383,12 +1630,16 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         }
         (ExtPrimOp::RegexMatch, [Val::Text(_), Val::Text(_)])
         | (ExtPrimOp::RegexExtract, [Val::Text(_), Val::Text(_), Val::Int(_)])
-        | (ExtPrimOp::RegexReplace, [Val::Text(_), Val::Text(_), Val::Text(_)])
-        | (ExtPrimOp::JsonGet, [Val::Text(_), Val::Text(_)]) => PrimResult::Stopped(Bug {
-            kind: BugKind::OutsideBoundary,
-            message: "outside boundary: regex/json text parsing is outside the Lean Core oracle"
-                .to_string(),
-        }),
+        | (ExtPrimOp::RegexReplace, [Val::Text(_), Val::Text(_), Val::Text(_)]) => {
+            PrimResult::Stopped(Bug {
+                kind: BugKind::OutsideBoundary,
+                message: "outside boundary: regex is outside the Lean Core oracle".to_string(),
+            })
+        }
+        (ExtPrimOp::JsonGet, [Val::Text(json), Val::Text(path)]) => {
+            let value = crate::formats::regex::json_get_path(json, path);
+            PrimResult::Ok(value.map_or(Val::OptNone, |s| Val::OptSome(Box::new(Val::Text(s)))))
+        }
         (ExtPrimOp::TryParseDate, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_date_text(s)),
         (ExtPrimOp::TryParseInt, [Val::Text(s)]) => PrimResult::Ok(oracle_try_parse_int_text(s)),
         (ExtPrimOp::TryParseDecimal, [Val::Text(s)]) => {

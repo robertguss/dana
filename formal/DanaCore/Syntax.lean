@@ -1083,7 +1083,40 @@ inductive OutlierMethod where
   | iqr
   deriving DecidableEq, Repr, Inhabited
 
+inductive ScalarStdlibOp where
+  | textSplit
+  | textLines
+  | textReplace
+  | textIndexOf
+  | textPadLeft
+  | textPadRight
+  | jsonInt
+  | jsonDecimal
+  | jsonFloat
+  | jsonBool
+  | dateParse
+  | dateFormat
+  | dateMonth
+  | dateDay
+  | dateAddDuration
+  | dateDiff
+  | timestampParse
+  | timestampFormat
+  | timestampEpochSeconds
+  deriving DecidableEq, Repr, Inhabited
+
 inductive ExtPrimOp where
+  | mapSize
+  | mapHas
+  | mapKeys
+  | mapValues
+  | mapInsert
+  | mapRemove
+  | mapMerge
+  | mapEntries
+  | listReverse
+  | listSlice
+  | listSort
   -- Float scalar arithmetic & math
   | mathSqrt
   | mathPow
@@ -1123,6 +1156,7 @@ inductive ExtPrimOp where
   | regexExtract
   | regexReplace
   | jsonGet
+  | scalarStdlib (op : ScalarStdlibOp)
   -- Safe text parsing (Text -> T?)
   | tryParseDate
   | tryParseInt

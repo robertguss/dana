@@ -2883,6 +2883,148 @@ fn check_ext_prim_op_stats_and_misc(
     }
 }
 
+pub(crate) fn check_ext_prim_op_map_list(
+    pc: &TagSet,
+    op: &ExtPrimOp,
+    args: &[LTy],
+    full_tags: impl Fn(&LTy) -> TagSet,
+) -> Result<LTy, CheckError> {
+    use ExtPrimOp::*;
+    match (op, args) {
+        (
+            MapSize,
+            [
+                LTy {
+                    ty: Ty::Map { .. },
+                    tags,
+                },
+            ],
+        ) => Ok(LTy::new(Ty::Int, tags.union(pc))),
+        (
+            MapHas | MapRemove,
+            [
+                map @ LTy {
+                    ty: Ty::Map { key, .. },
+                    tags,
+                },
+                query,
+            ],
+        ) if query.ty == key.ty && is_equatable_ty(&key.ty) => {
+            let ty = if *op == MapHas {
+                Ty::Bool
+            } else {
+                map.ty.clone()
+            };
+            Ok(LTy::new(
+                ty,
+                tags.union(&full_tags(key)).union(&query.tags).union(pc),
+            ))
+        }
+        (
+            MapKeys | MapValues | MapEntries,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+            ],
+        ) => {
+            let elem = match op {
+                MapKeys => key.clone(),
+                MapValues => val.clone(),
+                _ => Box::new(LTy::public(Ty::Tuple(vec![*key.clone(), *val.clone()]))),
+            };
+            Ok(LTy::new(Ty::List(elem), tags.union(pc)))
+        }
+        (
+            MapInsert,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+                query,
+                value,
+            ],
+        ) if query.ty == key.ty && value.ty == val.ty && is_equatable_ty(&key.ty) => Ok(LTy::new(
+            Ty::Map {
+                key: Box::new(key.add_tags(&query.tags)),
+                val: Box::new(val.add_tags(&value.tags)),
+            },
+            tags.union(&full_tags(key)).union(&query.tags).union(pc),
+        )),
+        (
+            MapMerge,
+            [
+                LTy {
+                    ty: Ty::Map { key, val },
+                    tags,
+                },
+                LTy {
+                    ty:
+                        Ty::Map {
+                            key: rhs_key,
+                            val: rhs_val,
+                        },
+                    tags: rhs_tags,
+                },
+            ],
+        ) if rhs_key.ty == key.ty && rhs_val.ty == val.ty && is_equatable_ty(&key.ty) => {
+            Ok(LTy::new(
+                Ty::Map {
+                    key: Box::new(key.add_tags(&rhs_key.tags)),
+                    val: Box::new(val.add_tags(&rhs_val.tags)),
+                },
+                tags.union(rhs_tags)
+                    .union(&full_tags(key))
+                    .union(&full_tags(rhs_key))
+                    .union(pc),
+            ))
+        }
+        (
+            ListReverse,
+            [
+                list @ LTy {
+                    ty: Ty::List(_),
+                    tags,
+                },
+            ],
+        ) => Ok(LTy::new(list.ty.clone(), tags.union(pc))),
+        (
+            ListSlice,
+            [
+                list @ LTy {
+                    ty: Ty::List(_),
+                    tags,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: start,
+                },
+                LTy {
+                    ty: Ty::Int,
+                    tags: len,
+                },
+            ],
+        ) => Ok(LTy::new(
+            list.ty.clone(),
+            tags.union(start).union(len).union(pc),
+        )),
+        (
+            ListSort,
+            [
+                list @ LTy {
+                    ty: Ty::List(elem),
+                    tags,
+                },
+            ],
+        ) if is_ordered_scalar_ty(&elem.ty) => {
+            Ok(LTy::new(list.ty.clone(), tags.union(&elem.tags).union(pc)))
+        }
+        _ => err("ill-typed Map/List primitive"),
+    }
+}
+
 fn check_ext_prim_op(
     prog: &Program,
     pc: &TagSet,
@@ -2890,6 +3032,29 @@ fn check_ext_prim_op(
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
     match op {
+        ExtPrimOp::ScalarStdlib(op) => {
+            let (inputs, output) = op.signature();
+            if !args.iter().map(|arg| &arg.ty).eq(inputs) {
+                return err("ill-typed scalar standard library primitive");
+            }
+            let tags = args
+                .iter()
+                .fold(pc.clone(), |tags, arg| tags.union(&arg.tags));
+            Ok(LTy::new(output, tags))
+        }
+        ExtPrimOp::MapSize
+        | ExtPrimOp::MapHas
+        | ExtPrimOp::MapKeys
+        | ExtPrimOp::MapValues
+        | ExtPrimOp::MapInsert
+        | ExtPrimOp::MapRemove
+        | ExtPrimOp::MapMerge
+        | ExtPrimOp::MapEntries
+        | ExtPrimOp::ListReverse
+        | ExtPrimOp::ListSlice
+        | ExtPrimOp::ListSort => {
+            check_ext_prim_op_map_list(pc, op, args, |lty| prog.lty_full_tags(lty))
+        }
         ExtPrimOp::MathSqrt
         | ExtPrimOp::MathPow
         | ExtPrimOp::MathExp

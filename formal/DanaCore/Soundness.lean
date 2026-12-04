@@ -2170,6 +2170,67 @@ private theorem evalExtPrimOpArith2_sound {prog : Program} {pc : TagSet} {op : E
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩
     cases h1; cases h2 with | optNone => exact .ok (.optNone _) | optSome hin => cases hin; exact .ok (.optSome (.float _))
 
+private theorem scalarOption_wf {prog : Program} {ty : Ty} (f : α → Val) (value : Option α)
+    (hf : ∀ x, ValWf prog (f x) ty) :
+    ValWf prog (scalarOption f value) (.option ty) := by
+  cases value with
+  | none => exact .optNone _
+  | some x => exact .optSome (hf x)
+
+private theorem scalarOptionInt_wf (prog : Program) (value : Option Int) :
+    ValWf prog (scalarOptionInt value) (.option .int) := by
+  cases value with
+  | none => exact .optNone _
+  | some n =>
+    change ValWf prog (scalarOption Val.int (if inInt64Range n then some n else none)) _
+    split
+    · exact .optSome (.int ‹_›)
+    · exact .optNone _
+
+private theorem scalarOptionDecimal_wf (prog : Program) (value : Option Int) :
+    ValWf prog (scalarOptionDecimal value) (.option .decimal) := by
+  cases value with
+  | none => exact .optNone _
+  | some n =>
+    change ValWf prog (scalarOption Val.decimal (if inDecimalRange n then some n else none)) _
+    split
+    · exact .optSome (.decimal ‹_›)
+    · exact .optNone _
+
+private theorem evalScalarStdlib_sound {prog : Program} {pc : TagSet} {op : ScalarStdlibOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkScalarStdlib pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalScalarStdlib op argVals) := by
+  unfold checkScalarStdlib at hchk
+  split at hchk <;> try contradiction
+  all_goals (
+    injection hchk with h; subst h
+    first
+    | rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
+    | rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2
+    | rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3
+    dsimp only [evalScalarStdlib, LTy.ty]
+    first
+    | exact checkedInt_sound _
+    | exact .ok (.text _)
+    | exact .ok (scalarOptionInt_wf prog _)
+    | exact .ok (scalarOptionDecimal_wf prog _)
+    | exact .ok (scalarOption_wf _ _ (fun _ => .bool _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .float _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .date _))
+    | exact .ok (scalarOption_wf _ _ (fun _ => .timestamp _))
+    | apply PrimResultWf.ok; apply ValWf.list; apply ValAllWf.of_forall
+      intro v hv
+      obtain ⟨s, _, rfl⟩ := List.mem_map.mp hv
+      exact .text s
+    | unfold formatCalendarValue
+      split
+      · exact .ok (.text _)
+      · exact .stopped _
+    | repeat (first | exact .stopped _ | exact .ok (.date _) | exact .ok (.duration _) | split)
+  )
+
 private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
     (hchk : checkExtPrimOpText1 prog pc op argLTys = .ok retLTy)
@@ -2190,7 +2251,7 @@ private theorem evalExtPrimOpText1_sound {prog : Program} {pc : TagSet} {op : Ex
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
   · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
   · injection hchk with h; subst h; rcases valListWf_three hargs with ⟨_, _, _, rfl, h1, h2, h3⟩; cases h1; cases h2; cases h3; exact .stopped _
-  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .stopped _
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (scalarOption_wf _ _ (fun _ => .text _))
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
     exact .ok (tryParseDateText_wf prog _)
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
@@ -2626,12 +2687,102 @@ private theorem evalExtPrimOpReportMisc_sound {prog : Program} {pc : TagSet} {op
     rcases evalReportTabsItems_some (heqTabs ▸ hxs) with ⟨acc, haEq⟩
     simp only [evalExtPrimOpReportMisc, haEq]; exact .ok (.report _ _)
 
+private theorem mapList_pairs_wf_iff {prog : Program} {ps : List (Val × Val)} {kt vt : Ty} :
+    ValPairsWf prog ps kt vt ↔ ∀ p ∈ ps, ValWf prog p.1 kt ∧ ValWf prog p.2 vt := by
+  induction ps with
+  | nil => simp; exact .nil _ _
+  | cons p ps ih =>
+    rcases p with ⟨k, v⟩
+    simp only [List.forall_mem_cons, ih.symm]
+    exact ⟨fun h => by cases h; exact ⟨⟨‹_›, ‹_›⟩, ‹_›⟩,
+      fun ⟨⟨hk, hv⟩, ht⟩ => .cons hk hv ht⟩
+
+private theorem evalExtPrimOpMapList_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkExtPrimOpMapList prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalExtPrimOpMapList op argVals) := by
+  have hadd (l : LTy) (ts : TagSet) : (l.addTags ts).ty = l.ty := by cases l; rfl
+  unfold checkExtPrimOpMapList at hchk
+  split at hchk <;> try contradiction
+  all_goals try (split at hchk <;> try contradiction)
+  all_goals
+    injection hchk with hr
+    subst hr
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm
+    exact checkedInt_sound _
+  · rcases valListWf_two hargs with ⟨_, _, rfl, hm, _⟩
+    cases hm
+    exact .ok (.bool _)
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    exact (mapList_pairs_wf_iff.mp hp p hp').1
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    exact (mapList_pairs_wf_iff.mp hp p hp').2
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListWf_three hargs with ⟨_, _, _, rfl, hm, hk, hv⟩
+    cases hm with | map hp =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    simp only [hadd]
+    simp only [List.mem_append, List.mem_filter, List.mem_singleton] at hp'
+    rcases hp' with ⟨hp', _⟩ | rfl
+    · exact mapList_pairs_wf_iff.mp hp p hp'
+    · exact ⟨htypes.1.1 ▸ hk, htypes.1.2 ▸ hv⟩
+  · rcases valListWf_two hargs with ⟨_, _, rfl, hm, _⟩
+    cases hm with | map hp =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    exact mapList_pairs_wf_iff.mp hp p (List.mem_filter.mp hp').1
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListWf_two hargs with ⟨_, _, rfl, hm, hn⟩
+    cases hm with | map hp =>
+    cases hn with | map hq =>
+    refine .ok (.map (mapList_pairs_wf_iff.mpr ?_))
+    intro p hp'
+    simp only [hadd]
+    rcases List.mem_append.mp hp' with hp' | hq'
+    · exact mapList_pairs_wf_iff.mp hp p (List.mem_filter.mp hp').1
+    · exact ⟨htypes.1.1 ▸ (mapList_pairs_wf_iff.mp hq p hq').1,
+        htypes.1.2 ▸ (mapList_pairs_wf_iff.mp hq p hq').2⟩
+  · rcases valListWf_one hargs with ⟨_, rfl, hm⟩
+    cases hm with | map hp =>
+    refine .ok (.list (ValAllWf.of_forall ?_))
+    intro v hv
+    obtain ⟨p, hp', rfl⟩ := List.mem_map.mp hv
+    obtain ⟨hk, hv⟩ := mapList_pairs_wf_iff.mp hp p hp'
+    exact .tuple (.cons hk (.cons hv .nil))
+  · rcases valListWf_one hargs with ⟨_, rfl, hl⟩
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ (List.mem_reverse.mp h)))
+  · rcases valListWf_three hargs with ⟨_, _, _, rfl, hl, hi, hn⟩
+    cases hi
+    cases hn
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ (List.mem_of_mem_drop (List.mem_of_mem_take h))))
+  · rcases valListWf_one hargs with ⟨_, rfl, hl⟩
+    cases hl with | list hx =>
+    exact .ok (.list (ValAllWf.of_forall fun _ h => hx.to_forall _ ((List.mergeSort_perm _ _).mem_iff.mp h)))
+
 theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
     (hchk : checkExtPrimOp prog pc op argLTys = .ok retLTy)
     (hargs : ValListWf prog argVals argLTys) :
     PrimResultWf prog retLTy.ty (evalExtPrimOp op argVals) := by
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_sound hchk hargs
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -2644,6 +2795,7 @@ theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_sound hchk hargs
+  | scalarStdlib _ => exact evalScalarStdlib_sound hchk hargs
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty

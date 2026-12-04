@@ -196,9 +196,41 @@ immediately before a closing delimiter, `.`, `|>`, or any binary operator other 
      (or `at_midnight_in_tz(d, tz)`), `.ts.in_tz("America/Chicago") : Text`,
      `.ts.date_in_tz("America/Chicago") : Date`, `ts + dur : Timestamp`, `ts1 - ts2 : Duration`.
 
-With `use Math`, call `Math.sqrt(x)`, `Math.pow(x, y)`, `Math.exp(x)`, `Math.ln(x)`, and
-`Math.log10(x)` on `Float` values. `Math.min(x, y)` and `Math.max(x, y)` accept two values
-of the same numeric type.
+   - **Math:** With `use Math`, call `Math.sqrt(x)`, `Math.pow(x, y)`, `Math.exp(x)`,
+     `Math.ln(x)`, and `Math.log10(x)` on `Float` values. `Math.min(x, y)` and
+     `Math.max(x, y)` accept two values of the same numeric type.
+   - **Text transformations:** Call `Text.split(text, separator)`, `Text.lines(text)`,
+     `Text.replace(text, needle, replacement)`, `Text.index_of(text, needle)`,
+     `Text.pad_left(text, width, fill)`, and `Text.pad_right(text, width, fill)`. Each also
+     works as a method on `text`. Split and lines return `List(Text)`. Split preserves empty
+     fields, including at either end. Lines recognizes LF and CRLF and omits the empty
+     field after a final newline. Replace changes every non-overlapping match. Index lookup
+     returns a zero-based Unicode character offset or `none`. Padding counts Unicode
+     characters, repeats the fill to reach width, and defaults to spaces.
+   - **JSON extraction on Text:** `payload.json_text(path)` is an alias for
+     `payload.json_get(path)`. It returns selected strings directly and renders other
+     JSON values as compact text. `.json_int(path)`, `.json_decimal(path)`,
+     `.json_float(path)`, and `.json_bool(path)` return the corresponding optional type.
+     A typed method returns `none` for malformed JSON, a missing path, a mismatched JSON
+     type, or a number outside the target type's range or precision. Paths accept keys
+     and zero-based array indexes, as in `$.items[0].amount`.
+   - **Calendar formats:** `Date.parse(text, fmt)` and `Timestamp.parse(text, fmt)` return
+     optional values. The format must match the entire input. Both accept `%Y`, `%m`,
+     `%d`, `%F` (ISO date), and `%%` (literal percent). Timestamp also accepts
+     `%H`, `%M`, `%S`, `%T` (24-hour time), `%f` (one to six fractional-second
+     digits), `%z`, and `%:z` (UTC offsets). The timestamp defaults to UTC and formats
+     in UTC. Use `value.format(fmt)` to render either type. `Date.month` is 1–12 and
+     `Date.day` is 1–31. `Timestamp.epoch_seconds` rounds down to the whole Unix
+     second. Subtracting two dates produces a `Duration`. Adding a duration to a date
+     requires a whole number of days.
+
+<!-- dana-example: fragment -->
+```dana
+parts = Text.split("north,west", ",")
+amount = payload.json_decimal("$.items[0].amount")
+day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
+following_day = (day + 1.days).format("%F")
+```
 
 <!-- dana-example: fragment -->
 ```dana
@@ -233,8 +265,16 @@ Dana unifies SQL `NULL`, empty CSV cells, JSON `null`, Parquet nulls, and Excel 
   `.any?(fn)` is false for an empty list and `.all?(fn)` is true. With `use List`, the same
   operations accept the list as their first argument. `List(Text)` also supports `.join(sep)` (or
   `.join(sep: ",")`), concatenating elements with separator `sep` while propagating sensitivity tags.
+  Use `.reverse`, `.slice(start, len)`, and `.sort` to produce new lists. Slices use zero-based
+  offsets, treat negative arguments as zero, and end at the list boundary. Sort orders scalar
+  elements in ascending order. The same operations are available as `List.reverse(xs)`,
+  `List.slice(xs, start, len)`, and `List.sort(xs)`.
 - **Maps:** `{"Authorization": "Bearer #{token}"}` or `{requests: 0}` (`Map(K, V)`), indexed
-  via `m[key] : V?`.
+  via `m[key] : V?`. Use `.size`, `.has(key)`, `.keys`, and `.values` to inspect entries, and
+  `.insert(key, value)`, `.remove(key)`, or `.merge(other)` to produce a new map. Insertion
+  removes matching entries and appends the new pair. Merge keeps the unmatched left entries,
+  followed by the right entries. Keys, values, and loops follow entry order.
+  Each operation also has a namespace form, such as `Map.insert(m, "requests", 1)`.
 - **Named records (`struct`) & tagged unions (`enum`):**
 
 <!-- dana-example: file -->
@@ -351,7 +391,7 @@ the operator, never a silently wrong result:
   `x is Variant` tests the constructor of an `Option`, `Result`, or enum value. `x is TypeName`
   performs a static type test for built-in scalar/collection types and declared types.
 - **Loops:** `for x in items ... end` (iterates lists or table rows), `while cond ... end`,
-  with `break`, `continue`, and `return` supporting optional trailing guards
+  with `for (key, value) in map ... end` for map entries. `break`, `continue`, and `return` support optional trailing guards
   (`break if not more`, `return 2 if bad`).
 - **Constants and lambdas:** `const MAX_ROWS = 1000`, `fn(x: Int) x + 1 end`.
   Use `Fn(Int) -> Int` for a function type and `(Fn(Int) -> Int)?` for an optional function.

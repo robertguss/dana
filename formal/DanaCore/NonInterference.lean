@@ -1520,6 +1520,13 @@ private theorem checkExtPrimOpArith2_sinksAllowed {L pc : TagSet} {op : ExtPrimO
   unfold checkExtPrimOpArith2 at hchk
   split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
 
+private theorem checkScalarStdlib_sinksAllowed {L pc : TagSet} {op : ScalarStdlibOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkScalarStdlib pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkScalarStdlib at hchk
+  split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
+
 private theorem checkExtPrimOpText1_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
     {args : List LTy} {lty : LTy}
     (hchk : checkExtPrimOpText1 prog pc op args = .ok lty) :
@@ -1652,6 +1659,30 @@ private theorem checkExtPrimOpReportMisc_sinksAllowed {prog : Program} {L pc : T
   )
   all_goals rfl
 
+private theorem checkExtPrimOpMapList_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hargs : ltyListSinksAllowed L args = true)
+    (hchk : checkExtPrimOpMapList prog pc op args = .ok lty) :
+    ltySinksAllowed L lty = true := by
+  unfold checkExtPrimOpMapList at hchk
+  split at hchk <;> try contradiction
+  all_goals try (split at hchk <;> try contradiction)
+  all_goals
+    injection hchk with h
+    subst h
+    simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, ltySinksAllowed_addTags,
+      Bool.and_true, Bool.and_eq_true] at hargs ⊢
+  all_goals
+    first
+    | rfl
+    | exact hargs
+    | exact hargs.1
+    | exact hargs.2
+    | exact hargs.1.1
+    | exact hargs.1.2
+    | exact ⟨hargs.1.1, hargs.1.2⟩
+    | exact ⟨hargs.1, hargs.2.1⟩
+
 private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
     {args : List LTy} {lty : LTy}
     (hprog : progSafeForNI prog L = true)
@@ -1660,6 +1691,9 @@ private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op
     ltySinksAllowed L lty = true := by
   unfold checkExtPrimOp at hchk
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact checkExtPrimOpMapList_sinksAllowed hargs hchk
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -1672,6 +1706,7 @@ private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact checkExtPrimOpText1_sinksAllowed hchk
+  | scalarStdlib _ => exact checkScalarStdlib_sinksAllowed hchk
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -2714,12 +2749,17 @@ private def isSimpleScalarVal : Val → Bool
   | .optSome (.int _) | .optSome (.decimal _) | .optSome (.float _) => true
   | _ => false
 
+private def isTextVal : Val → Bool
+  | .text _ => true
+  | _ => false
+
 private def isSimplePrimVal : Val → Bool
   | .unit | .bool _ | .int _ | .decimal _ | .float _ | .text _
   | .date _ | .timestamp _ | .duration _ | .optNone
   | .profile _ | .chart _ | .report _ | .table _ | .capReadDB _ _ => true
   | .optSome (.int _) | .optSome (.decimal _) | .optSome (.float _)
-  | .optSome (.date _) | .optSome (.text _) => true
+  | .optSome (.date _) | .optSome (.timestamp _) | .optSome (.text _) | .optSome (.bool _) => true
+  | .list vs => vs.all isTextVal
   | _ => false
 
 private theorem valListWf_singleton {prog : Program} {x : Val} {ts : List LTy}
@@ -2835,8 +2875,17 @@ private theorem isSimplePrimVal_valSafe (L : TagSet) {v : Val}
   | profile _ | chart _ | report _ | table _ | capReadDB _ _ => rfl
   | optSome u =>
     cases u with
-    | int _ | decimal _ | float _ | date _ | text _ => rfl
+    | int _ | decimal _ | float _ | date _ | timestamp _ | text _ | bool _ => rfl
     | _ => simp [isSimplePrimVal] at hs
+  | list vs =>
+    change vs.all isTextVal = true at hs
+    change valListSafeForNI L vs = true
+    induction vs with
+    | nil => rfl
+    | cons v vs ih =>
+      simp only [List.all_cons, Bool.and_eq_true] at hs
+      cases v <;> simp [isTextVal, -List.all_eq_true] at hs
+      simp [valListSafeForNI, valSafeForNI, ih hs]
   | _ => simp [isSimplePrimVal] at hs
 
 private theorem isSimplePrimVal_of_scalar {v : Val}
@@ -2952,6 +3001,37 @@ private theorem evalExtPrimOpArith2_simple {op : ExtPrimOp} {vs : List Val} {v :
 private theorem primOk_inj {a b : Val} (h : PrimResult.ok a = PrimResult.ok b) : a = b := by
   cases h; rfl
 
+private theorem scalarOption_simple (f : α → Val) (value : Option α)
+    (hf : ∀ x, isSimplePrimVal (.optSome (f x)) = true) :
+    isSimplePrimVal (scalarOption f value) = true := by
+  cases value with
+  | none => rfl
+  | some x => exact hf x
+
+private theorem evalScalarStdlib_simple {op : ScalarStdlibOp} {vs : List Val} {v : Val}
+    (hev : evalScalarStdlib op vs = .ok v) : isSimplePrimVal v = true := by
+  unfold evalScalarStdlib at hev
+  split at hev <;> try contradiction
+  all_goals (
+    first
+    | exact checkedInt_simple hev
+    | injection hev with h; subst h
+      first
+      | rfl
+      | simp [isSimplePrimVal, isTextVal, List.all_map, Function.comp_def]; done
+      | apply scalarOption_simple; intro; rfl
+      | unfold scalarOptionInt; apply scalarOption_simple; intro; rfl
+      | unfold scalarOptionDecimal; apply scalarOption_simple; intro; rfl
+    | unfold formatCalendarValue at hev
+      split at hev
+      · injection hev with h; subst h; rfl
+      · contradiction
+    | repeat (first
+      | contradiction
+      | injection hev with h; subst h; rfl
+      | (try dsimp only at hev); split at hev)
+  )
+
 private theorem evalExtPrimOpText1_simple {op : ExtPrimOp} {vs : List Val} {v : Val}
     (hev : evalExtPrimOpText1 op vs = .ok v) : isSimplePrimVal v = true := by
   unfold evalExtPrimOpText1 at hev
@@ -2966,7 +3046,7 @@ private theorem evalExtPrimOpText1_simple {op : ExtPrimOp} {vs : List Val} {v : 
   · contradiction
   · contradiction
   · contradiction
-  · contradiction
+  · rw [← primOk_inj hev]; apply scalarOption_simple; intro; rfl
   · rw [← primOk_inj hev]; exact tryParseDateText_simple _
   · rw [← primOk_inj hev]; exact tryParseIntText_simple _
   · rw [← primOk_inj hev]; exact tryParseDecimalText_simple _
@@ -3252,6 +3332,76 @@ private theorem evalExtPrimOpReportMisc_safeForNI {L : TagSet} {op : ExtPrimOp} 
     valSafeForNI L v = true :=
   isSimplePrimVal_valSafe L (evalExtPrimOpReportMisc_simple hev)
 
+private theorem evalExtPrimOpMapList_preserves {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (P : Val → Prop)
+    (hlist : ∀ xs, P (.list xs) ↔ ∀ x ∈ xs, P x)
+    (hmap : ∀ ps, P (.map ps) ↔ ∀ p ∈ ps, P p.1 ∧ P p.2)
+    (htuple : ∀ a b, P (.tuple [a, b]) ↔ P a ∧ P b)
+    (hint : ∀ i, P (.int i))
+    (hbool : ∀ b, P (.bool b))
+    (hargs : ∀ a ∈ vs, P a)
+    (hev : evalExtPrimOpMapList op vs = .ok v) : P v := by
+  unfold evalExtPrimOpMapList at hev
+  split at hev <;> try contradiction
+  · unfold checkedInt at hev
+    split at hev <;> try contradiction
+    injection hev with h
+    subst v
+    exact hint _
+  all_goals
+    injection hev with h
+    subst v
+    simp only [List.forall_mem_cons] at hargs
+  · exact hbool _
+  · apply (hlist _).mpr
+    intro x hx
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hx
+    exact ((hmap _).mp hargs.1 p hp).1
+  · apply (hlist _).mpr
+    intro x hx
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hx
+    exact ((hmap _).mp hargs.1 p hp).2
+  · apply (hmap _).mpr
+    intro p hp
+    simp only [List.mem_append, List.mem_filter, List.mem_singleton] at hp
+    rcases hp with ⟨hp, _⟩ | rfl
+    · exact (hmap _).mp hargs.1 p hp
+    · exact ⟨hargs.2.1, hargs.2.2.1⟩
+  · exact (hmap _).mpr fun p hp => (hmap _).mp hargs.1 p (List.mem_filter.mp hp).1
+  · apply (hmap _).mpr
+    intro p hp
+    rcases List.mem_append.mp hp with hp | hp
+    · exact (hmap _).mp hargs.1 p (List.mem_filter.mp hp).1
+    · exact (hmap _).mp hargs.2.1 p hp
+  · apply (hlist _).mpr
+    intro x hx
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hx
+    exact (htuple _ _).mpr ((hmap _).mp hargs.1 p hp)
+  · exact (hlist _).mpr fun x hx => (hlist _).mp hargs.1 x (List.mem_reverse.mp hx)
+  · exact (hlist _).mpr fun x hx => (hlist _).mp hargs.1 x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  · exact (hlist _).mpr fun x hx => (hlist _).mp hargs.1 x ((List.mergeSort_perm _ _).mem_iff.mp hx)
+
+private theorem evalExtPrimOpMapList_safeForNI {L : TagSet}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hargs : valListSafeForNI L vs = true)
+    (hev : evalExtPrimOpMapList op vs = .ok v) :
+    valSafeForNI L v = true := by
+  apply evalExtPrimOpMapList_preserves (fun v => valSafeForNI L v = true) _ _ _ _ _ (valListSafeForNI_iff.mp hargs) hev
+  · intro xs
+    exact valListSafeForNI_iff
+  · intro ps
+    induction ps with
+    | nil => simp [valSafeForNI, valPairsSafeForNI]
+    | cons p ps ih =>
+      rcases p with ⟨k, v⟩
+      simp only [valSafeForNI, valPairsSafeForNI, Bool.and_eq_true, List.forall_mem_cons] at ih ⊢
+      rw [← ih]
+      try rw [and_assoc]
+  · intro a b
+    simp [valSafeForNI, valListSafeForNI, Bool.and_eq_true]
+  · intro i; rfl
+  · intro b; rfl
+
 private theorem evalExtPrimOp_safeForNI {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
@@ -3261,6 +3411,9 @@ private theorem evalExtPrimOp_safeForNI {prog : Program} {L : TagSet}
     valSafeForNI L v = true := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_safeForNI hargs hev
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -3273,6 +3426,7 @@ private theorem evalExtPrimOp_safeForNI {prog : Program} {L : TagSet}
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_safeForNI hev
+  | scalarStdlib _ => exact isSimplePrimVal_valSafe L (evalScalarStdlib_simple hev)
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -3860,8 +4014,17 @@ private theorem isSimplePrimVal_noSpecCalls (prog : Program) {v : Val}
   | profile _ | chart _ | report _ | table _ | capReadDB _ _ => rfl
   | optSome u =>
     cases u with
-    | int _ | decimal _ | float _ | date _ | text _ => rfl
+    | int _ | decimal _ | float _ | date _ | timestamp _ | text _ | bool _ => rfl
     | _ => simp [isSimplePrimVal] at hs
+  | list vs =>
+    change vs.all isTextVal = true at hs
+    change valListNoSpecCalls prog vs = true
+    induction vs with
+    | nil => rfl
+    | cons v vs ih =>
+      simp only [List.all_cons, Bool.and_eq_true] at hs
+      cases v <;> simp [isTextVal, -List.all_eq_true] at hs
+      simp [valListNoSpecCalls, valNoSpecCalls, ih hs]
   | _ => simp [isSimplePrimVal] at hs
 
 private theorem isSimpleScalarVal_noSpecCalls (prog : Program) {v : Val}
@@ -4053,6 +4216,27 @@ private theorem evalExtPrimOpReportMisc_noSpecCalls {prog : Program} {op : ExtPr
     valNoSpecCalls prog v = true :=
   isSimplePrimVal_noSpecCalls prog (evalExtPrimOpReportMisc_simple hev)
 
+private theorem evalExtPrimOpMapList_noSpecCalls {prog : Program}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hns : valListNoSpecCalls prog vs = true)
+    (hev : evalExtPrimOpMapList op vs = .ok v) :
+    valNoSpecCalls prog v = true := by
+  apply evalExtPrimOpMapList_preserves (fun v => valNoSpecCalls prog v = true) _ _ _ _ _ (valListNoSpecCalls_iff.mp hns) hev
+  · intro xs
+    exact valListNoSpecCalls_iff
+  · intro ps
+    induction ps with
+    | nil => simp [valNoSpecCalls, valPairsNoSpecCalls]
+    | cons p ps ih =>
+      rcases p with ⟨k, v⟩
+      simp only [valNoSpecCalls, valPairsNoSpecCalls, Bool.and_eq_true, List.forall_mem_cons] at ih ⊢
+      rw [← ih]
+      try rw [and_assoc]
+  · intro a b
+    simp [valNoSpecCalls, valListNoSpecCalls, Bool.and_eq_true]
+  · intro i; rfl
+  · intro b; rfl
+
 private theorem evalExtPrimOp_noSpecCalls {prog : Program} {L : TagSet}
     (hd : progDatasSortableForNI prog L = true)
     {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
@@ -4062,6 +4246,9 @@ private theorem evalExtPrimOp_noSpecCalls {prog : Program} {L : TagSet}
     valNoSpecCalls prog v = true := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_noSpecCalls hns hev
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -4074,6 +4261,7 @@ private theorem evalExtPrimOp_noSpecCalls {prog : Program} {L : TagSet}
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_noSpecCalls hev
+  | scalarStdlib _ => exact isSimplePrimVal_noSpecCalls prog (evalScalarStdlib_simple hev)
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -7038,6 +7226,14 @@ private theorem checkExtPrimOpArith2_pc_subset_tags {pc : TagSet} {op : ExtPrimO
   unfold checkExtPrimOpArith2 at hchk
   split at hchk <;> first | contradiction | (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
 
+private theorem checkScalarStdlib_pc_subset_tags {pc : TagSet} {op : ScalarStdlibOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkScalarStdlib pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkScalarStdlib at hchk
+  split at hchk <;> first | contradiction |
+    (injection hchk with h; subst h; rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, ht])
+
 private theorem checkExtPrimOpText1_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {args : List LTy} {lty : LTy}
     (hchk : checkExtPrimOpText1 prog pc op args = .ok lty) :
@@ -7114,12 +7310,27 @@ private theorem checkExtPrimOpReportMisc_pc_subset_tags {prog : Program} {pc : T
     simp [LTy.tags, TagSet.mem_union, ht]
   )
 
+private theorem checkExtPrimOpMapList_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkExtPrimOpMapList prog pc op args = .ok lty) :
+    pc.subset lty.tags = true := by
+  unfold checkExtPrimOpMapList at hchk
+  split at hchk <;> try contradiction
+  all_goals try (split at hchk <;> try contradiction)
+  all_goals
+    injection hchk with h
+    subst h
+    exact TagSet.subset_union_right _ _
+
 private theorem checkExtPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     {args : List LTy} {lty : LTy}
     (hchk : checkExtPrimOp prog pc op args = .ok lty) :
     pc.subset lty.tags = true := by
   unfold checkExtPrimOp at hchk
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact checkExtPrimOpMapList_pc_subset_tags hchk
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -7132,6 +7343,7 @@ private theorem checkExtPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact checkExtPrimOpText1_pc_subset_tags hchk
+  | scalarStdlib _ => exact checkScalarStdlib_pc_subset_tags hchk
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -9037,6 +9249,26 @@ private theorem evalExtPrimOpArith2_ni {prog : Program} {L pc : TagSet} {op : Ex
     | exact ext_ternary_prim (evalExtPrimOpArith2 _) hd hargs rfl rfl rfl rfl rfl rfl hlow.1.1.1 hlow.1.1.2 hlow.1.2 hwf1 rfl hev1 hev2
   )
 
+private theorem evalScalarStdlib_ni {prog : Program} {L pc : TagSet} {op : ScalarStdlibOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkScalarStdlib pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty) (hlow : lty.tags.subset L = true)
+    (hev1 : evalScalarStdlib op vs1 = .ok v1)
+    (hev2 : evalScalarStdlib op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkScalarStdlib at hchk
+  split at hchk <;> try contradiction
+  all_goals (
+    injection hchk with hret; subst hret
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+    first
+    | exact ext_unary_prim (evalScalarStdlib _) hd hargs rfl rfl hlow.1 hwf1 rfl hev1 hev2
+    | exact ext_binary_prim (evalScalarStdlib _) hd hargs rfl rfl rfl rfl hlow.1.1 hlow.1.2 hwf1 rfl hev1 hev2
+    | exact ext_ternary_prim (evalScalarStdlib _) hd hargs rfl rfl rfl rfl rfl rfl hlow.1.1.1 hlow.1.1.2 hlow.1.2 hwf1 rfl hev1 hev2
+  )
+
 private theorem evalExtPrimOpText1_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
     (hd : progDatasSortableForNI prog L = true)
@@ -10058,6 +10290,252 @@ private theorem evalExtPrimOpReportMisc_ni {prog : Program} {L pc : TagSet} {op 
   -- 14. catch-all
   · contradiction
 
+private theorem mapList_pairs_any {prog : Program} {L : TagSet} {k v : LTy}
+    {ps qs : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v)
+    {f g : Val → Bool}
+    (hf : ∀ {a b}, ValEquiv prog L a b k → f a = g b) :
+    (ps.any fun p => f p.1) = (qs.any fun p => g p.1) := by
+  induction ps generalizing qs with
+  | nil => cases h; rfl
+  | cons p ps ih =>
+    cases h with | cons hk _ ht =>
+    simp only [List.any_cons, hf hk, ih ht]
+
+private theorem mapList_pairs_filter {prog : Program} {L : TagSet} {k v : LTy}
+    {ps qs : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v)
+    {f g : Val → Bool}
+    (hf : ∀ {a b}, ValEquiv prog L a b k → f a = g b) :
+    ValPairsEquiv prog L (ps.filter fun p => f p.1) (qs.filter fun p => g p.1) k v := by
+  induction ps generalizing qs with
+  | nil => cases h; exact .nil _ _
+  | cons p ps ih =>
+    cases h with | cons hk hv ht =>
+    simp only [List.filter_cons, hf hk]
+    split
+    · exact .cons hk hv (ih ht)
+    · exact ih ht
+
+private theorem mapList_pairs_mono {prog : Program} {L : TagSet} {k v k' v' : LTy}
+    {ps qs : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v)
+    (hk : ltySubtype k k' = true) (hv : ltySubtype v v' = true) :
+    ValPairsEquiv prog L ps qs k' v' := by
+  induction ps generalizing qs with
+  | nil => cases h; exact .nil _ _
+  | cons p ps ih =>
+    cases h with | cons h1 h2 ht =>
+    exact .cons (h1.subtype hk) (h2.subtype hv) (ih ht)
+
+private theorem mapList_pairs_append {prog : Program} {L : TagSet} {k v : LTy}
+    {ps qs rs ss : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v)
+    (ht : ValPairsEquiv prog L rs ss k v) :
+    ValPairsEquiv prog L (ps ++ rs) (qs ++ ss) k v := by
+  induction ps generalizing qs with
+  | nil => cases h; exact ht
+  | cons p ps ih =>
+    cases h with | cons hk hv htail =>
+    exact .cons hk hv (ih htail)
+
+private theorem mapList_pairs_project {prog : Program} {L : TagSet} {k v l : LTy}
+    {ps qs : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v)
+    (f : (Val × Val) → Val)
+    (hf : ∀ {a b c d}, ValEquiv prog L a b k → ValEquiv prog L c d v →
+      ValEquiv prog L (f (a, c)) (f (b, d)) l) :
+    ValAllEquiv prog L (ps.map f) (qs.map f) l := by
+  induction ps generalizing qs with
+  | nil => cases h; exact .nil _
+  | cons p ps ih =>
+    cases h with | cons hk hv ht =>
+    exact .cons (hf hk hv) (ih ht)
+
+private theorem mapList_pairs_length {prog : Program} {L : TagSet} {k v : LTy}
+    {ps qs : List (Val × Val)} (h : ValPairsEquiv prog L ps qs k v) :
+    ps.length = qs.length := by
+  induction ps generalizing qs with
+  | nil => cases h; rfl
+  | cons p ps ih =>
+    cases h with | cons _ _ ht =>
+    simp only [List.length_cons, ih ht]
+
+private theorem mapList_list_take {prog : Program} {L : TagSet} {el : LTy}
+    {xs ys : List Val} (h : ValAllEquiv prog L xs ys el) (len : Nat) :
+    ValAllEquiv prog L (xs.take len) (ys.take len) el := by
+  induction xs generalizing ys len with
+  | nil => cases h; simp; exact .nil _
+  | cons x xs ih =>
+    cases h with | cons hx ht =>
+    cases len with
+    | zero => exact .nil _
+    | succ len => exact .cons hx (ih ht len)
+
+private theorem mapList_list_drop {prog : Program} {L : TagSet} {el : LTy}
+    {xs ys : List Val} (h : ValAllEquiv prog L xs ys el) (start : Nat) :
+    ValAllEquiv prog L (xs.drop start) (ys.drop start) el := by
+  induction xs generalizing ys start with
+  | nil => cases h; simp; exact .nil _
+  | cons x xs ih =>
+    cases h with | cons hx ht =>
+    cases start with
+    | zero => exact .cons hx ht
+    | succ start => exact ih ht start
+
+private theorem mapList_query_full {prog : Program} {L : TagSet} {k q : LTy}
+    (h : q.ty = k.ty) (hk : (prog.ltyFullTags k).subset L = true)
+    (hq : q.tags.subset L = true) : (prog.ltyFullTags q).subset L = true := by
+  cases k; cases q
+  simp only [Program.ltyFullTags, LTy.fullTags, LTy.ty, TagSet.union_subset_iff, Bool.and_eq_true] at *
+  exact ⟨h.symm ▸ hk.1, hq⟩
+
+private theorem mapList_ordered_eq {prog : Program} {L : TagSet} {el : LTy}
+    {a b : Val} (h : ValPayloadEquiv prog L a b el.ty)
+    (ho : isOrderedScalarTy el.ty = true) : a = b := by
+  cases el with | mk t ts =>
+  cases t <;> simp [LTy.ty, isOrderedScalarTy] at ho <;> cases h <;> rfl
+
+private theorem mapList_list_reverse {prog : Program} {L : TagSet} {el : LTy}
+    {xs ys : List Val} (h : ValAllEquiv prog L xs ys el) :
+    ValAllEquiv prog L xs.reverse ys.reverse el := by
+  induction xs generalizing ys with
+  | nil => cases h; exact .nil _
+  | cons x xs ih =>
+    cases h with | cons hx ht =>
+    simpa only [List.reverse_cons] using (ih ht).append (.cons hx (.nil _))
+
+private theorem mapList_ordered_lists_eq {prog : Program} {L : TagSet} {el : LTy}
+    {xs ys : List Val} (h : ValAllEquiv prog L xs ys el)
+    (hlow : el.tags.subset L = true) (ho : isOrderedScalarTy el.ty = true) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => cases h; rfl
+  | cons x xs ih =>
+    cases h with | cons hx ht =>
+    rw [mapList_ordered_eq (hx.payload hlow) ho, ih ht]
+
+private theorem mapList_ordered_list_sortable {el : LTy} (ho : isOrderedScalarTy el.ty = true) :
+    isSortableTy (.list el) = true := by
+  cases el with | mk ty ts =>
+  cases ty <;> simp [LTy.ty, isOrderedScalarTy] at ho <;> rfl
+
+private theorem evalExtPrimOpMapList_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hd : progDatasSortableForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkExtPrimOpMapList prog pc op argLTys = .ok lty)
+    (hwf1 : ValWf prog v1 lty.ty)
+    (hlow : lty.tags.subset L = true)
+    (hev1 : evalExtPrimOpMapList op vs1 = .ok v1)
+    (hev2 : evalExtPrimOpMapList op vs2 = .ok v2) :
+    ValPayloadEquiv prog L v1 v2 lty.ty := by
+  unfold checkExtPrimOpMapList at hchk
+  split at hchk <;> try contradiction
+  all_goals try (split at hchk <;> try contradiction)
+  all_goals
+    injection hchk with hr
+    subst hr
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlow
+  · rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hm⟩
+    cases hm.payload hlow.1 with | map hp =>
+    have hlen := mapList_pairs_length hp
+    simp only [evalExtPrimOpMapList] at hev1 hev2
+    rw [hlen, hev2] at hev1
+    injection hev1 with he
+    subst v2
+    exact ValPayloadEquiv.refl_of_sortable hd hwf1 rfl
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListEquiv_two hargs with ⟨_, _, _, _, rfl, rfl, hm, hq⟩
+    cases hm.payload hlow.1.1.1 with | map hp =>
+    have hqt := mapList_query_full htypes.1 hlow.1.1.2 hlow.1.2
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    rw [mapList_pairs_any hp (fun hk => hk.fullTags_valEq hd htypes.2 (htypes.1.symm ▸ htypes.2) hlow.1.1.2 hqt hq)]
+    exact .bool _
+  · rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hm⟩
+    cases hm.payload hlow.1 with | map hp =>
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .list (mapList_pairs_project hp Prod.fst fun hk _ => hk)
+  · rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hm⟩
+    cases hm.payload hlow.1 with | map hp =>
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .list (mapList_pairs_project hp Prod.snd fun _ hv => hv)
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListEquiv_three hargs with ⟨_, _, _, _, _, _, rfl, rfl, hm, hq, hv⟩
+    cases hm.payload hlow.1.1.1 with | map hp =>
+    have hqt := mapList_query_full htypes.1.1 hlow.1.1.2 hlow.1.2
+    have hf := mapList_pairs_filter hp (fun hk => congrArg Bool.not
+      (hk.fullTags_valEq hd htypes.2 (htypes.1.1.symm ▸ htypes.2) hlow.1.1.2 hqt hq))
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    apply ValPayloadEquiv.map
+    apply mapList_pairs_append
+    · exact mapList_pairs_mono hf
+        (by simp [ltySubtype, LTy.tags_addTags, TagSet.subset_union_left])
+        (by simp [ltySubtype, LTy.tags_addTags, TagSet.subset_union_left])
+    · exact .cons
+        (hq.subtype (by simp [ltySubtype, LTy.tags_addTags, htypes.1.1, TagSet.subset_union_right]))
+        (hv.subtype (by simp [ltySubtype, LTy.tags_addTags, htypes.1.2, TagSet.subset_union_right]))
+        (.nil _ _)
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListEquiv_two hargs with ⟨_, _, _, _, rfl, rfl, hm, hq⟩
+    cases hm.payload hlow.1.1.1 with | map hp =>
+    have hqt := mapList_query_full htypes.1 hlow.1.1.2 hlow.1.2
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .map (mapList_pairs_filter hp (fun hk => congrArg Bool.not
+      (hk.fullTags_valEq hd htypes.2 (htypes.1.symm ▸ htypes.2) hlow.1.1.2 hqt hq)))
+  · rename_i htypes
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at htypes
+    rcases valListEquiv_two hargs with ⟨_, _, _, _, rfl, rfl, hm, hn⟩
+    cases hm.payload hlow.1.1.1.1 with | map hp =>
+    cases hn.payload hlow.1.1.1.2 with | map hq =>
+    have hf := mapList_pairs_filter hp (fun hk => congrArg Bool.not
+      (mapList_pairs_any hq (fun hqk => hk.fullTags_valEq hd htypes.2
+        (htypes.1.1.symm ▸ htypes.2) hlow.1.1.2 hlow.1.2 hqk)))
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .map (mapList_pairs_append
+      (mapList_pairs_mono hf
+        (by simp [ltySubtype, LTy.tags_addTags, TagSet.subset_union_left])
+        (by simp [ltySubtype, LTy.tags_addTags, TagSet.subset_union_left]))
+      (mapList_pairs_mono hq
+        (by simp [ltySubtype, LTy.tags_addTags, htypes.1.1, TagSet.subset_union_right])
+        (by simp [ltySubtype, LTy.tags_addTags, htypes.1.2, TagSet.subset_union_right])))
+  · rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hm⟩
+    cases hm.payload hlow.1 with | map hp =>
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    refine .list (mapList_pairs_project hp (fun p => .tuple [p.1, p.2]) ?_)
+    intro a b c d hk hv
+    exact ValEquiv.mk_smart
+      (.tuple (.cons hk.wf_left (.cons hv.wf_left .nil)))
+      (.tuple (.cons hk.wf_right (.cons hv.wf_right .nil)))
+      (by simp [valSafeForNI, valListSafeForNI, hk.safe_left, hv.safe_left])
+      (by simp [valSafeForNI, valListSafeForNI, hk.safe_right, hv.safe_right])
+      (fun _ => .tuple (.cons hk (.cons hv .nil)))
+  · rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hl⟩
+    cases hl.payload hlow.1 with | list hx =>
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .list (mapList_list_reverse hx)
+  · rcases valListEquiv_three hargs with ⟨_, _, _, _, _, _, rfl, rfl, hl, hs, hn⟩
+    cases hs.payload hlow.1.1.2
+    cases hn.payload hlow.1.2
+    cases hl.payload hlow.1.1.1 with | list hx =>
+    simp only [evalExtPrimOpMapList, PrimResult.ok.injEq] at hev1 hev2
+    subst v1; subst v2
+    exact .list (mapList_list_take (mapList_list_drop hx _) _)
+  · rename_i horder
+    rcases valListEquiv_one hargs with ⟨_, _, rfl, rfl, hl⟩
+    cases hl.payload hlow.1.1 with | list hx =>
+    have he := mapList_ordered_lists_eq hx hlow.1.2 horder
+    simp only [evalExtPrimOpMapList] at hev1 hev2
+    rw [he, hev2] at hev1
+    injection hev1 with hh
+    subst v2
+    exact ValPayloadEquiv.refl_of_sortable hd hwf1 (mapList_ordered_list_sortable horder)
+
 private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimOp}
     {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
     (hd : progDatasSortableForNI prog L = true)
@@ -10071,6 +10549,9 @@ private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimO
   unfold checkExtPrimOp at hchk
   unfold evalExtPrimOp at hev1 hev2
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_ni hd hargs hchk hwf1 hlow hev1 hev2
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -10083,6 +10564,7 @@ private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimO
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_ni hd hargs hchk hwf1 hlow hev1 hev2
+  | scalarStdlib _ => exact evalScalarStdlib_ni hd hargs hchk hwf1 hlow hev1 hev2
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty
@@ -12905,8 +13387,17 @@ private theorem isSimplePrimVal_closureSafe (prog : Program) (L : TagSet) (w : W
   | profile _ | chart _ | report _ | table _ | capReadDB _ _ => trivial
   | optSome u =>
     cases u with
-    | int _ | decimal _ | float _ | date _ | text _ => trivial
+    | int _ | decimal _ | float _ | date _ | timestamp _ | text _ | bool _ => trivial
     | _ => simp [isSimplePrimVal] at hs
+  | list vs =>
+    change vs.all isTextVal = true at hs
+    change valListClosureSafe prog L w vs
+    induction vs with
+    | nil => trivial
+    | cons v vs ih =>
+      simp only [List.all_cons, Bool.and_eq_true] at hs
+      cases v <;> simp [isTextVal, -List.all_eq_true] at hs
+      simp [valListClosureSafe, valClosureSafe, ih hs]
   | _ => simp [isSimplePrimVal] at hs
 
 private theorem isSimpleScalarVal_closureSafe (prog : Program) (L : TagSet) (w : World) {v : Val}
@@ -13110,6 +13601,27 @@ private theorem evalExtPrimOpReportMisc_closureSafe {prog : Program} {L : TagSet
     valClosureSafe prog L w v :=
   isSimplePrimVal_closureSafe prog L w (evalExtPrimOpReportMisc_simple hev)
 
+private theorem evalExtPrimOpMapList_closureSafe {prog : Program} {L : TagSet} {w : World}
+    {op : ExtPrimOp} {vs : List Val} {v : Val}
+    (hvs : valListClosureSafe prog L w vs)
+    (hev : evalExtPrimOpMapList op vs = .ok v) :
+    valClosureSafe prog L w v := by
+  apply evalExtPrimOpMapList_preserves (valClosureSafe prog L w) _ _ _ _ _ (valListClosureSafe_iff.mp hvs) hev
+  · intro xs
+    exact valListClosureSafe_iff
+  · intro ps
+    induction ps with
+    | nil => simp [valClosureSafe, valPairsClosureSafe]
+    | cons p ps ih =>
+      rcases p with ⟨k, v⟩
+      simp only [valClosureSafe, valPairsClosureSafe, List.forall_mem_cons] at ih ⊢
+      rw [← ih]
+      try rw [and_assoc]
+  · intro a b
+    simp [valClosureSafe, valListClosureSafe]
+  · intro i; trivial
+  · intro b; trivial
+
 private theorem evalExtPrimOp_closureSafe {prog : Program} {L : TagSet} {w : World}
     (hd : progDatasSortableForNI prog L = true)
     {argLTys : List LTy} {op : ExtPrimOp} {vs : List Val} {v : Val}
@@ -13119,6 +13631,9 @@ private theorem evalExtPrimOp_closureSafe {prog : Program} {L : TagSet} {w : Wor
     valClosureSafe prog L w v := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mapSize | mapHas | mapKeys | mapValues | mapInsert | mapRemove | mapMerge
+  | mapEntries | listReverse | listSlice | listSort =>
+    exact evalExtPrimOpMapList_closureSafe hvs hev
   | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
@@ -13131,6 +13646,7 @@ private theorem evalExtPrimOp_closureSafe {prog : Program} {L : TagSet} {w : Wor
   | regexMatch | regexExtract | regexReplace | jsonGet
   | tryParseDate | tryParseInt | tryParseDecimal | tryParseFloat =>
     exact evalExtPrimOpText1_closureSafe hev
+  | scalarStdlib _ => exact isSimplePrimVal_closureSafe prog L w (evalScalarStdlib_simple hev)
   | dateTruncUnit _ | dateTruncDuration | monthsBetween | inTz | dateInTz
   | addDays | daysBetween | dateYear | atMidnightInTz | makeDuration
   | inList | isVariant _ | listFirst | listFirstBang | tableEmpty

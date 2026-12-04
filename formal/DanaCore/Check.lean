@@ -671,9 +671,88 @@ def checkExtPrimOpReportMisc (prog : Program) (pc : TagSet) (op : ExtPrimOp) (ar
     | _ => .error "reportAddTabs requires List((Text, Report))"
   | _, _ => .error "ill-typed ExtPrimOp"
 
+def checkExtPrimOpMapList (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .mapSize, [.mk (.map _ _) ts] => .ok (.mk .int (ts.union pc))
+  | .mapHas, [.mk (.map k _) ts, q] =>
+    if decide (q.ty = k.ty) && isEquatableTy k.ty then
+      .ok (.mk .bool (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapHas key type mismatch"
+  | .mapKeys, [.mk (.map k _) ts] => .ok (.mk (.list k) (ts.union pc))
+  | .mapValues, [.mk (.map _ v) ts] => .ok (.mk (.list v) (ts.union pc))
+  | .mapInsert, [.mk (.map k v) ts, q, value] =>
+    if decide (q.ty = k.ty) && decide (value.ty = v.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map (k.addTags q.tags) (v.addTags value.tags))
+        (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapInsert key/value type mismatch"
+  | .mapRemove, [.mk (.map k v) ts, q] =>
+    if decide (q.ty = k.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map k v) (((ts.union (prog.ltyFullTags k)).union q.tags).union pc))
+    else .error "mapRemove key type mismatch"
+  | .mapMerge, [.mk (.map k v) ts, .mk (.map k' v') ts'] =>
+    if decide (k'.ty = k.ty) && decide (v'.ty = v.ty) && isEquatableTy k.ty then
+      .ok (.mk (.map (k.addTags k'.tags) (v.addTags v'.tags))
+        ((((ts.union ts').union (prog.ltyFullTags k)).union (prog.ltyFullTags k')).union pc))
+    else .error "mapMerge key/value type mismatch"
+  | .mapEntries, [.mk (.map k v) ts] =>
+    .ok (.mk (.list (.mk (.tuple [k, v]) TagSet.empty)) (ts.union pc))
+  | .listReverse, [.mk (.list el) ts] => .ok (.mk (.list el) (ts.union pc))
+  | .listSlice, [.mk (.list el) ts, .mk .int startTs, .mk .int lenTs] =>
+    .ok (.mk (.list el) (((ts.union startTs).union lenTs).union pc))
+  | .listSort, [.mk (.list el) ts] =>
+    if isOrderedScalarTy el.ty then .ok (.mk (.list el) ((ts.union el.tags).union pc))
+    else .error "listSort requires ordered elements"
+  | _, _ => .error "ill-typed Map/List primitive"
+def checkScalarStdlib (pc : TagSet) (op : ScalarStdlibOp) (args : List LTy) :
+    Except String LTy :=
+  match op, args with
+  | .textSplit, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.list (.mk .text TagSet.empty)) ((t1.union t2).union pc))
+  | .textLines, [.mk .text t1] =>
+    .ok (.mk (.list (.mk .text TagSet.empty)) (t1.union pc))
+  | .textReplace, [.mk .text t1, .mk .text t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .textIndexOf, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .int) ((t1.union t2).union pc))
+  | .textPadLeft, [.mk .text t1, .mk .int t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .textPadRight, [.mk .text t1, .mk .int t2, .mk .text t3] =>
+    .ok (.mk .text (((t1.union t2).union t3).union pc))
+  | .jsonInt, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .int) ((t1.union t2).union pc))
+  | .jsonDecimal, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .decimal) ((t1.union t2).union pc))
+  | .jsonFloat, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .float) ((t1.union t2).union pc))
+  | .jsonBool, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .bool) ((t1.union t2).union pc))
+  | .dateParse, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .date) ((t1.union t2).union pc))
+  | .dateFormat, [.mk .date t1, .mk .text t2] =>
+    .ok (.mk .text ((t1.union t2).union pc))
+  | .dateMonth, [.mk .date t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .dateDay, [.mk .date t1] =>
+    .ok (.mk .int (t1.union pc))
+  | .dateAddDuration, [.mk .date t1, .mk .duration t2] =>
+    .ok (.mk .date ((t1.union t2).union pc))
+  | .dateDiff, [.mk .date t1, .mk .date t2] =>
+    .ok (.mk .duration ((t1.union t2).union pc))
+  | .timestampParse, [.mk .text t1, .mk .text t2] =>
+    .ok (.mk (.option .timestamp) ((t1.union t2).union pc))
+  | .timestampFormat, [.mk .timestamp t1, .mk .text t2] =>
+    .ok (.mk .text ((t1.union t2).union pc))
+  | .timestampEpochSeconds, [.mk .timestamp t1] =>
+    .ok (.mk .int (t1.union pc))
+  | _, _ => .error "ill-typed scalar standard library primitive"
+
 def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
     Except String LTy :=
   match op with
+  | .mapSize | .mapHas | .mapKeys | .mapValues | .mapInsert | .mapRemove | .mapMerge
+  | .mapEntries | .listReverse | .listSlice | .listSort =>
+    checkExtPrimOpMapList prog pc op args
   | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
@@ -686,6 +765,7 @@ def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List 
   | .regexMatch | .regexExtract | .regexReplace | .jsonGet
   | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
     checkExtPrimOpText1 prog pc op args
+  | .scalarStdlib op => checkScalarStdlib pc op args
   | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
   | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
   | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty

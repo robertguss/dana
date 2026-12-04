@@ -259,6 +259,167 @@ pub fn format_iso_timestamp(micros: i64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalendarToken {
+    Literal(char),
+    Field(char),
+}
+
+fn calendar_tokens(fmt: &str, timestamp: bool) -> Option<Vec<CalendarToken>> {
+    let mut chars = fmt.chars();
+    let mut tokens = Vec::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => match chars.next()? {
+                '%' => tokens.push(CalendarToken::Literal('%')),
+                c @ ('Y' | 'm' | 'd') => tokens.push(CalendarToken::Field(c)),
+                c @ ('H' | 'M' | 'S' | 'f' | 'z') if timestamp => {
+                    tokens.push(CalendarToken::Field(c));
+                }
+                ':' if timestamp && chars.next()? == 'z' => {
+                    tokens.push(CalendarToken::Field(':'));
+                }
+                'F' => tokens.extend([
+                    CalendarToken::Field('Y'),
+                    CalendarToken::Literal('-'),
+                    CalendarToken::Field('m'),
+                    CalendarToken::Literal('-'),
+                    CalendarToken::Field('d'),
+                ]),
+                'T' if timestamp => tokens.extend([
+                    CalendarToken::Field('H'),
+                    CalendarToken::Literal(':'),
+                    CalendarToken::Field('M'),
+                    CalendarToken::Literal(':'),
+                    CalendarToken::Field('S'),
+                ]),
+                _ => return None,
+            },
+            c => tokens.push(CalendarToken::Literal(c)),
+        }
+    }
+    Some(tokens)
+}
+
+fn calendar_digits(input: &mut &str, len: usize) -> Option<i64> {
+    let digits = input.get(..len)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    *input = &input[len..];
+    digits.parse().ok()
+}
+
+fn calendar_offset(input: &mut &str, colon: bool) -> Option<i64> {
+    if let Some(rest) = input.strip_prefix(['Z', 'z']) {
+        *input = rest;
+        return Some(0);
+    }
+    let sign = if let Some(rest) = input.strip_prefix('+') {
+        *input = rest;
+        1
+    } else {
+        *input = input.strip_prefix('-')?;
+        -1
+    };
+    let hour = calendar_digits(input, 2)?;
+    if colon {
+        *input = input.strip_prefix(':')?;
+    } else if let Some(rest) = input.strip_prefix(':') {
+        *input = rest;
+    }
+    let minute = calendar_digits(input, 2)?;
+    (hour <= 23 && minute <= 59).then_some(sign * (hour * 3600 + minute * 60))
+}
+
+pub(crate) fn parse_calendar(mut input: &str, fmt: &str, timestamp: bool) -> Option<i64> {
+    let tokens = calendar_tokens(fmt, timestamp)?;
+    let mut fields = [None; 8];
+    for token in tokens {
+        let (index, val) = match token {
+            CalendarToken::Literal(c) => {
+                input = input.strip_prefix(c)?;
+                continue;
+            }
+            CalendarToken::Field(c) => match c {
+                'Y' => (0, calendar_digits(&mut input, 4)?),
+                'm' => (1, calendar_digits(&mut input, 2)?),
+                'd' => (2, calendar_digits(&mut input, 2)?),
+                'H' => (3, calendar_digits(&mut input, 2)?),
+                'M' => (4, calendar_digits(&mut input, 2)?),
+                'S' => (5, calendar_digits(&mut input, 2)?),
+                'f' => {
+                    let len = input.bytes().take(6).take_while(u8::is_ascii_digit).count();
+                    let frac = calendar_digits(&mut input, len)?;
+                    (6, frac * 10_i64.pow(u32::try_from(6 - len).ok()?))
+                }
+                'z' | ':' => (7, calendar_offset(&mut input, c == ':')?),
+                _ => return None,
+            },
+        };
+        if fields[index].replace(val).is_some_and(|old| old != val) {
+            return None;
+        }
+    }
+    let [Some(y), Some(m), Some(d), h, min, s, frac, tz] = fields else {
+        return None;
+    };
+    let (m, d) = (u32::try_from(m).ok()?, u32::try_from(d).ok()?);
+    let (h, min, s) = (h.unwrap_or(0), min.unwrap_or(0), s.unwrap_or(0));
+    if !input.is_empty() || d == 0 || d > days_in_month(y, m) || h > 23 || min > 59 || s > 59 {
+        return None;
+    }
+    let day = days_from_civil(y, m, d);
+    if timestamp {
+        Some(
+            day * MICROS_PER_DAY
+                + (h * 3600 + min * 60 + s - tz.unwrap_or(0)) * MICROS_PER_SECOND
+                + frac.unwrap_or(0),
+        )
+    } else {
+        Some(day)
+    }
+}
+
+pub(crate) fn format_calendar(
+    date: (BigInt, u32, u32),
+    micros_of_day: Option<i64>,
+    fmt: &str,
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let tokens = calendar_tokens(fmt, micros_of_day.is_some())?;
+    let (y, m, d) = date;
+    let year = y.abs().to_string();
+    let micros = micros_of_day.unwrap_or(0);
+    let secs = micros / MICROS_PER_SECOND;
+    let mut output = String::new();
+    for token in tokens {
+        match token {
+            CalendarToken::Literal(c) => output.push(c),
+            CalendarToken::Field(c) => match c {
+                'Y' => {
+                    if y.is_negative() {
+                        output.push('-');
+                    }
+                    output.extend(std::iter::repeat_n('0', 4_usize.saturating_sub(year.len())));
+                    output.push_str(&year);
+                }
+                'm' => write!(output, "{m:02}").ok()?,
+                'd' => write!(output, "{d:02}").ok()?,
+                'H' => write!(output, "{:02}", secs / 3600).ok()?,
+                'M' => write!(output, "{:02}", secs / 60 % 60).ok()?,
+                'S' => write!(output, "{:02}", secs % 60).ok()?,
+                'f' => write!(output, "{:06}", micros % MICROS_PER_SECOND).ok()?,
+                'z' => output.push_str("+0000"),
+                ':' => output.push_str("+00:00"),
+                _ => return None,
+            },
+        }
+    }
+    Some(output)
+}
+
 /// Truncate a `Date` (days since 1970-01-01) to a calendar unit (`year`, `quarter`, `month`, `week`, `day`).
 ///
 /// # Errors

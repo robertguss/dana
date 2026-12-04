@@ -10,7 +10,8 @@ use crate::base::{DiagCode, Diagnostic, FileId, SourceMap, Span};
 use crate::check::resolve::{ModuleOrigin, ResolvedProgram, check_tag_declared};
 use crate::core::bigint::BigInt;
 use crate::core::check::{
-    ensure_option_scalar, numeric_core_of_scalar, quarantine_bad_row_table_ty,
+    check_ext_prim_op_map_list, ensure_option_scalar, numeric_core_of_scalar,
+    quarantine_bad_row_table_ty,
 };
 use crate::core::syntax::*;
 use crate::db::schema_lock::{LockedCol, SchemaLockFile};
@@ -3582,6 +3583,16 @@ impl<'a> Checker<'a> {
         let loop_pc = cur_pc.union(&iter_lty.tags);
         let (list_ex, elem_lty, base_loop_pc) = match &iter_lty.ty {
             Ty::List(el) => (iter_ex, el.as_ref().clone(), loop_pc),
+            Ty::Map { key, val } if matches!(target, ast::ForTarget::Tuple(parts, _) if parts.len() == 2) => {
+                (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::Ext(Box::new(ExtPrimOp::MapEntries))),
+                        args: vec![iter_ex],
+                    },
+                    LTy::public(Ty::Tuple(vec![key.as_ref().clone(), val.as_ref().clone()])),
+                    loop_pc,
+                )
+            }
             Ty::Table(tt) => {
                 let row_ty_name = self.register_table_row_type(tt);
                 let row_lty = LTy::new(Ty::Data(row_ty_name.clone()), tt.row_tags.clone());
@@ -3599,7 +3610,7 @@ impl<'a> Checker<'a> {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::TypeError,
-                        "`for ... in ...` requires a `List` or `Table`",
+                        "`for ... in ...` requires a `List`, a `Table`, or a two-part tuple target and a `Map`",
                     )
                     .with_span(iter.span),
                 );
@@ -5293,6 +5304,10 @@ impl<'a> Checker<'a> {
                     (Ty::Decimal, Ty::Decimal) => (ExecPrimOp::Core(PrimOp::AddDec), Ty::Decimal),
                     (Ty::Float, Ty::Float) => (ExecPrimOp::AddFloat, Ty::Float),
                     (Ty::Text, Ty::Text) => (ExecPrimOp::Core(PrimOp::ConcatText), Ty::Text),
+                    (Ty::Date, Ty::Duration) => (
+                        scalar_stdlib_prim(ScalarStdlibOp::DateAddDuration),
+                        Ty::Date,
+                    ),
                     (Ty::Timestamp, Ty::Duration) => {
                         (ExecPrimOp::Core(PrimOp::AddDuration), Ty::Timestamp)
                     }
@@ -5320,6 +5335,9 @@ impl<'a> Checker<'a> {
                     (Ty::Int, Ty::Int) => (ExecPrimOp::Core(PrimOp::SubInt), Ty::Int),
                     (Ty::Decimal, Ty::Decimal) => (ExecPrimOp::Core(PrimOp::SubDec), Ty::Decimal),
                     (Ty::Float, Ty::Float) => (ExecPrimOp::SubFloat, Ty::Float),
+                    (Ty::Date, Ty::Date) => {
+                        (scalar_stdlib_prim(ScalarStdlibOp::DateDiff), Ty::Duration)
+                    }
                     (Ty::Timestamp, Ty::Timestamp) => {
                         (ExecPrimOp::Core(PrimOp::DiffTimestamp), Ty::Duration)
                     }
@@ -10500,6 +10518,9 @@ impl<'a> Checker<'a> {
         span: Span,
         scope: LocalScopeKind,
     ) -> (ExecExpr, LTy) {
+        if let Some((op, 0)) = collection_method(&rlty.ty, &member.name) {
+            return self.collection_prim(op, vec![rex], &[rlty], &TagSet::empty(), span);
+        }
         // Duration suffixes on Int (`5.minutes`, `30.days`, `10.seconds`, `2.hours`).
         if rlty.ty == Ty::Int {
             let mult = match member.name.as_str() {
@@ -10550,8 +10571,8 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            (Ty::Date, prop) if date_prop_op(prop).is_some() => {
-                if let Some((op, out_ty)) = date_prop_op(prop) {
+            (Ty::Date | Ty::Timestamp, prop) if temporal_prop_op(&rlty.ty, prop).is_some() => {
+                if let Some((op, out_ty)) = temporal_prop_op(&rlty.ty, prop) {
                     return (
                         ExecExpr::Prim {
                             op,
@@ -11201,6 +11222,151 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn check_scalar_stdlib_arg_type(&mut self, actual: &Ty, expected: &Ty, span: Span) {
+        if actual != expected {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("expected {expected:?}, found {actual:?}"),
+                )
+                .with_span(span),
+            );
+        }
+    }
+
+    fn scalar_stdlib_args<'arg>(
+        &mut self,
+        op: ScalarStdlibOp,
+        method: &str,
+        args: &'arg [CallArg],
+        inputs: &[Ty],
+        span: Span,
+    ) -> Option<Vec<Option<&'arg Expr>>> {
+        use ScalarStdlibOp::*;
+
+        let named = match op {
+            JsonInt | JsonBool | JsonDecimal | JsonFloat => "path",
+            DateFormat | TimestampFormat => "fmt",
+            _ => "",
+        };
+        let padded = matches!(op, TextPadLeft | TextPadRight) && args.len() + 1 == inputs.len();
+        let parsed = if args.len() == inputs.len() || padded {
+            args.iter()
+                .map(|arg| match arg {
+                    CallArg::Positional(expr) => Some(Some(expr)),
+                    CallArg::Named { name, value, .. } if args.len() == 1 && name.name == named => {
+                        Some(Some(value))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        if let Some(mut parsed) = parsed {
+            if padded {
+                parsed.push(None);
+            }
+            return Some(parsed);
+        }
+        self.diags.push(
+            Diagnostic::error(
+                DiagCode::TypeError,
+                format!("`{method}` expects arguments of types {inputs:?}"),
+            )
+            .with_span(span),
+        );
+        None
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "threads scalar checking context")]
+    fn check_scalar_stdlib_call(
+        &mut self,
+        op: ScalarStdlibOp,
+        receiver: Option<(ExecExpr, LTy)>,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let (inputs, output) = op.signature();
+        let inputs = &inputs[usize::from(receiver.is_some())..];
+        let Some(parsed) = self.scalar_stdlib_args(op, method, args, inputs, span) else {
+            return (ExecExpr::Lit(Literal::Unit), LTy::public(output));
+        };
+        let mut tags = pc.clone();
+        let mut args = Vec::new();
+        if let Some((receiver, lty)) = receiver {
+            tags = tags.union(&lty.tags);
+            args.push(receiver);
+        }
+        for (arg, expected) in parsed.into_iter().zip(inputs) {
+            if let Some(expr) = arg {
+                let (expr_out, lty) =
+                    self.check_expr(expr, env, Some(expected), pc, scope, ret_ctx);
+                self.check_scalar_stdlib_arg_type(&lty.ty, expected, expr.span);
+                tags = tags.union(&lty.tags);
+                args.push(expr_out);
+            } else {
+                args.push(ExecExpr::Lit(Literal::Text(" ".to_string())));
+            }
+        }
+        (
+            ExecExpr::Prim {
+                op: scalar_stdlib_prim(op),
+                args,
+            },
+            LTy::new(output, tags),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "threads row checking context")]
+    fn check_row_scalar_stdlib_call(
+        &mut self,
+        op: ScalarStdlibOp,
+        receiver: Option<(ExecRowExpr, TagSet)>,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        cols: &[ColSpec],
+        outer_env: &HashMap<Ident, VarBinding>,
+        allow_dot_self: bool,
+    ) -> (ExecRowExpr, Ty, TagSet) {
+        let (inputs, output) = op.signature();
+        let inputs = &inputs[usize::from(receiver.is_some())..];
+        let Some(parsed) = self.scalar_stdlib_args(op, method, args, inputs, span) else {
+            return (ExecRowExpr::Lit(Literal::Unit), output, TagSet::empty());
+        };
+        let mut tags = TagSet::empty();
+        let mut args = Vec::new();
+        if let Some((receiver, receiver_tags)) = receiver {
+            tags = receiver_tags;
+            args.push(receiver);
+        }
+        for (arg, expected) in parsed.into_iter().zip(inputs) {
+            if let Some(expr) = arg {
+                let (expr_out, ty, expr_tags) =
+                    self.check_row_expr(expr, cols, outer_env, Some(expected), allow_dot_self);
+                self.check_scalar_stdlib_arg_type(&ty, expected, expr.span);
+                tags = tags.union(&expr_tags);
+                args.push(expr_out);
+            } else {
+                args.push(ExecRowExpr::Lit(Literal::Text(" ".to_string())));
+            }
+        }
+        (
+            ExecRowExpr::Prim {
+                op: scalar_stdlib_prim(op),
+                args,
+            },
+            output,
+            tags,
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "namespace call handles stdlib modules and spec-only fake constructors"
@@ -11216,6 +11382,27 @@ impl<'a> Checker<'a> {
         scope: LocalScopeKind,
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
+        if let Some((op, arity)) = collection_op(ns, method)
+            && let Some(CallArg::Positional(receiver)) = args.first()
+        {
+            let (rex, rlty) = self.check_expr(receiver, env, None, pc, scope, ret_ctx);
+            return self.check_collection_method(
+                op,
+                arity,
+                rex,
+                rlty,
+                &args[1..],
+                span,
+                env,
+                pc,
+                scope,
+                ret_ctx,
+            );
+        }
+        if let Some(op) = scalar_stdlib_namespace(ns, method) {
+            return self
+                .check_scalar_stdlib_call(op, None, method, args, span, env, pc, scope, ret_ctx);
+        }
         match (ns, method) {
             ("List", "first" | "last" | "concat" | "map" | "filter" | "fold" | "any?" | "all?") => {
                 let [CallArg::Positional(list), rest @ ..] = args else {
@@ -12297,6 +12484,120 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn collection_prim(
+        &mut self,
+        op: ExtPrimOp,
+        args: Vec<ExecExpr>,
+        ltys: &[LTy],
+        pc: &TagSet,
+        span: Span,
+    ) -> (ExecExpr, LTy) {
+        match check_ext_prim_op_map_list(pc, &op, ltys, |lty| self.whole_value_tags(lty)) {
+            Ok(out) => (
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::Ext(Box::new(op))),
+                    args,
+                },
+                out,
+            ),
+            Err(_) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("invalid argument types for {op:?}"),
+                    )
+                    .with_span(span),
+                );
+                (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collection methods share the expression checker context"
+    )]
+    fn check_collection_method(
+        &mut self,
+        op: ExtPrimOp,
+        arity: usize,
+        mut rex: ExecExpr,
+        mut rlty: LTy,
+        args: &[CallArg],
+        span: Span,
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        if args.len() != arity || args.iter().any(|a| !matches!(a, CallArg::Positional(_))) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("{op:?} expects {arity} positional arguments after the receiver"),
+                )
+                .with_span(span),
+            );
+            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+        }
+        let mut lowered = Vec::with_capacity(arity + 1);
+        let mut ltys = Vec::with_capacity(arity + 1);
+        let empty_map = matches!(&rlty.ty, Ty::Map { val, .. } if is_unresolved_empty(&val.ty));
+        for (idx, arg) in args.iter().enumerate() {
+            let CallArg::Positional(expr) = arg else {
+                unreachable!("checked positional arguments")
+            };
+            let hint = match (&op, &rlty.ty, idx) {
+                (ExtPrimOp::ListSlice, _, _) => Some(&Ty::Int),
+                (
+                    ExtPrimOp::MapHas | ExtPrimOp::MapInsert | ExtPrimOp::MapRemove,
+                    Ty::Map { key, .. },
+                    0,
+                ) if !empty_map || op != ExtPrimOp::MapInsert => Some(&key.ty),
+                (ExtPrimOp::MapInsert, Ty::Map { val, .. }, 1) if !empty_map => Some(&val.ty),
+                (ExtPrimOp::MapMerge, Ty::Map { .. }, 0) if !empty_map => Some(&rlty.ty),
+                _ => None,
+            };
+            let (arg_ex, arg_lty) = self.check_expr(expr, env, hint, pc, scope, ret_ctx);
+            lowered.push(arg_ex);
+            ltys.push(arg_lty);
+        }
+        if empty_map
+            && let ExecExpr::Prim {
+                op: ExecPrimOp::Core(PrimOp::MapLit { key_lty, val_lty }),
+                args,
+            } = &mut rex
+            && args.is_empty()
+        {
+            match (op.clone(), ltys.as_slice()) {
+                (ExtPrimOp::MapInsert, [key, val]) => {
+                    *key_lty = key.clone();
+                    *val_lty = val.clone();
+                }
+                (
+                    ExtPrimOp::MapMerge,
+                    [
+                        LTy {
+                            ty: Ty::Map { key, val },
+                            ..
+                        },
+                    ],
+                ) if !is_unresolved_empty(&val.ty) => {
+                    *key_lty = key.as_ref().clone();
+                    *val_lty = val.as_ref().clone();
+                }
+                _ => {}
+            }
+            rlty.ty = Ty::Map {
+                key: Box::new(key_lty.clone()),
+                val: Box::new(val_lty.clone()),
+            };
+        }
+        lowered.insert(0, rex);
+        ltys.insert(0, rlty);
+        self.collection_prim(op, lowered, &ltys, pc, span)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "method call handles capabilities, tables, scalars, lists, and privacy sink checks"
@@ -12369,6 +12670,24 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 }
             }
+        }
+        if let Some((op, arity)) = collection_method(&rlty.ty, &member.name) {
+            return self.check_collection_method(
+                op, arity, rex, rlty, args, span, env, pc, scope, ret_ctx,
+            );
+        }
+        if let Some(op) = scalar_stdlib_method(&rlty.ty, &member.name) {
+            return self.check_scalar_stdlib_call(
+                op,
+                Some((rex, rlty)),
+                &member.name,
+                args,
+                span,
+                env,
+                pc,
+                scope,
+                ret_ctx,
+            );
         }
         // Capability methods: Console, ReadFiles, WriteFiles, ReadDB, WriteTable, HttpsAllow.
         match (&rlty.ty, member.name.as_str()) {
@@ -14313,10 +14632,11 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            (Ty::Text, "json_get") => {
+            (Ty::Text, "json_get" | "json_text") => {
                 if let Some(arg_e) = extract_one_arg(args, "path") {
                     let (aex, alty) =
                         self.check_expr(arg_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                    self.check_scalar_stdlib_arg_type(&alty.ty, &Ty::Text, arg_e.span);
                     return (
                         ExecExpr::Prim {
                             op: ExecPrimOp::JsonGet,
@@ -16653,17 +16973,40 @@ impl<'a> Checker<'a> {
         {
             return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty, rtags));
         }
+        if let Some(op) = scalar_stdlib_method(&rty, member) {
+            return Some(self.check_row_scalar_stdlib_call(
+                op,
+                Some((re, rtags)),
+                member,
+                args,
+                call_span,
+                cols,
+                outer_env,
+                allow_dot_self,
+            ));
+        }
         match member {
-            "json_get" => {
+            "json_get" | "json_text" => {
+                if rty != Ty::Text {
+                    self.check_scalar_stdlib_arg_type(&rty, &Ty::Text, recv_span);
+                }
                 let Some(arg_e) = extract_one_arg(args, "path") else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`.{member}` needs one Text path"),
+                        )
+                        .with_span(call_span),
+                    );
                     return Some((
                         ExecRowExpr::Lit(Literal::Unit),
                         Ty::Option(Box::new(Ty::Text)),
                         rtags,
                     ));
                 };
-                let (are, _, atags) =
+                let (are, aty, atags) =
                     self.check_row_expr(arg_e, cols, outer_env, Some(&Ty::Text), allow_dot_self);
+                self.check_scalar_stdlib_arg_type(&aty, &Ty::Text, arg_e.span);
                 Some((
                     ExecRowExpr::Prim {
                         op: ExecPrimOp::JsonGet,
@@ -17650,6 +17993,7 @@ impl<'a> Checker<'a> {
                                 | (Ty::Text, Ty::Text)
                                 | (Ty::Option(_), Ty::Text)
                                 | (Ty::Text, Ty::Option(_))
+                                | (Ty::Date, Ty::Duration)
                                 | (Ty::Timestamp, Ty::Duration)
                         ),
                         BinOp::Sub => matches!(
@@ -17657,6 +18001,7 @@ impl<'a> Checker<'a> {
                             (Ty::Int, Ty::Int)
                                 | (Ty::Decimal, Ty::Decimal)
                                 | (Ty::Float, Ty::Float)
+                                | (Ty::Date, Ty::Date)
                                 | (Ty::Timestamp, Ty::Timestamp)
                         ),
                         BinOp::Mul | BinOp::Div => matches!(
@@ -17703,6 +18048,10 @@ impl<'a> Checker<'a> {
                             (Ty::Text, Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Text) => {
                                 (ExecPrimOp::Core(PrimOp::ConcatText), Ty::Text)
                             }
+                            (Ty::Date, Ty::Duration) => (
+                                scalar_stdlib_prim(ScalarStdlibOp::DateAddDuration),
+                                Ty::Date,
+                            ),
                             (Ty::Timestamp, Ty::Duration) => {
                                 (ExecPrimOp::Core(PrimOp::AddDuration), Ty::Timestamp)
                             }
@@ -17713,6 +18062,9 @@ impl<'a> Checker<'a> {
                                 (ExecPrimOp::Core(PrimOp::SubDec), Ty::Decimal)
                             }
                             (Ty::Float, Ty::Float) => (ExecPrimOp::SubFloat, Ty::Float),
+                            (Ty::Date, Ty::Date) => {
+                                (scalar_stdlib_prim(ScalarStdlibOp::DateDiff), Ty::Duration)
+                            }
                             (Ty::Timestamp, Ty::Timestamp) => {
                                 (ExecPrimOp::Core(PrimOp::DiffTimestamp), Ty::Duration)
                             }
@@ -17791,6 +18143,20 @@ impl<'a> Checker<'a> {
                 }
                 // Method calls inside row expressions (`.lower`, `.slice`, `.starts_with?`, `.in?`, `.clamp`, etc.).
                 if let ExprKind::Field { receiver, member } = &callee.kind {
+                    if let Some(ns) = extract_cap_path(receiver)
+                        && let Some(op) = scalar_stdlib_namespace(&ns, &member.name)
+                    {
+                        return self.check_row_scalar_stdlib_call(
+                            op,
+                            None,
+                            &member.name,
+                            args,
+                            expr.span,
+                            cols,
+                            outer_env,
+                            allow_dot_self,
+                        );
+                    }
                     let (re, rty, rtags) =
                         self.check_row_expr(receiver, cols, outer_env, None, allow_dot_self);
                     if let Some(out) = self.check_row_method_call(
@@ -19697,6 +20063,32 @@ fn strip_tags_from_ty(ty: &Ty, allows: &TagSet) -> Ty {
     }
 }
 
+fn collection_op(namespace: &str, method: &str) -> Option<(ExtPrimOp, usize)> {
+    use ExtPrimOp::*;
+    Some(match (namespace, method) {
+        ("Map", "size") => (MapSize, 0),
+        ("Map", "has") => (MapHas, 1),
+        ("Map", "keys") => (MapKeys, 0),
+        ("Map", "values") => (MapValues, 0),
+        ("Map", "insert") => (MapInsert, 2),
+        ("Map", "remove") => (MapRemove, 1),
+        ("Map", "merge") => (MapMerge, 1),
+        ("List", "reverse") => (ListReverse, 0),
+        ("List", "slice") => (ListSlice, 2),
+        ("List", "sort") => (ListSort, 0),
+        _ => return None,
+    })
+}
+
+fn collection_method(ty: &Ty, method: &str) -> Option<(ExtPrimOp, usize)> {
+    let namespace = match ty {
+        Ty::Map { .. } => "Map",
+        Ty::List(_) => "List",
+        _ => return None,
+    };
+    collection_op(namespace, method)
+}
+
 fn union_ty_tags(a: &Ty, b: &Ty) -> Ty {
     if a == b {
         return a.clone();
@@ -20154,7 +20546,7 @@ fn row_property(re: ExecRowExpr, ty: &Ty, prop: &str) -> Option<(ExecRowExpr, Ty
     if let (Ty::Text, Some((op, out_ty))) = (ty, text_prop_op(prop)) {
         return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty));
     }
-    if let (Ty::Date, Some((op, out_ty))) = (ty, date_prop_op(prop)) {
+    if let Some((op, out_ty)) = temporal_prop_op(ty, prop) {
         return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty));
     }
     if let Some((op, out_ty)) = numeric_prop_op(ty, prop) {
@@ -20864,17 +21256,62 @@ impl Checker<'_> {
     }
 }
 
-fn date_prop_op(prop: &str) -> Option<(ExecPrimOp, Ty)> {
-    match prop {
-        "year" => Some((ExecPrimOp::DateYear, Ty::Int)),
+fn scalar_stdlib_prim(op: ScalarStdlibOp) -> ExecPrimOp {
+    ExecPrimOp::Core(PrimOp::Ext(Box::new(ExtPrimOp::ScalarStdlib(op))))
+}
+
+fn scalar_stdlib_namespace(namespace: &str, member: &str) -> Option<ScalarStdlibOp> {
+    use ScalarStdlibOp::*;
+
+    match (namespace, member) {
+        ("Text", "split") => Some(TextSplit),
+        ("Text", "lines") => Some(TextLines),
+        ("Text", "replace") => Some(TextReplace),
+        ("Text", "index_of") => Some(TextIndexOf),
+        ("Text", "pad_left") => Some(TextPadLeft),
+        ("Text", "pad_right") => Some(TextPadRight),
+        ("Date", "parse") => Some(DateParse),
+        ("Timestamp", "parse") => Some(TimestampParse),
         _ => None,
     }
+}
+
+fn scalar_stdlib_method(ty: &Ty, member: &str) -> Option<ScalarStdlibOp> {
+    use ScalarStdlibOp::*;
+
+    match (ty, member) {
+        (Ty::Text, "json_int") => Some(JsonInt),
+        (Ty::Text, "json_decimal") => Some(JsonDecimal),
+        (Ty::Text, "json_float") => Some(JsonFloat),
+        (Ty::Text, "json_bool") => Some(JsonBool),
+        (Ty::Text, _) => scalar_stdlib_namespace("Text", member),
+        (Ty::Date, "format") => Some(DateFormat),
+        (Ty::Timestamp, "format") => Some(TimestampFormat),
+        _ => None,
+    }
+}
+
+fn temporal_prop_op(ty: &Ty, prop: &str) -> Option<(ExecPrimOp, Ty)> {
+    let op = match (ty, prop) {
+        (Ty::Date, "year") => ExecPrimOp::DateYear,
+        (Ty::Date, "month") => scalar_stdlib_prim(ScalarStdlibOp::DateMonth),
+        (Ty::Date, "day") => scalar_stdlib_prim(ScalarStdlibOp::DateDay),
+        (Ty::Timestamp, "epoch_seconds") => {
+            scalar_stdlib_prim(ScalarStdlibOp::TimestampEpochSeconds)
+        }
+        _ => return None,
+    };
+    Some((op, Ty::Int))
 }
 
 fn text_prop_op(prop: &str) -> Option<(ExecPrimOp, Ty)> {
     match prop {
         "empty?" => Some((ExecPrimOp::Core(PrimOp::EmptyText), Ty::Bool)),
         "len" => Some((ExecPrimOp::TextLen, Ty::Int)),
+        "lines" => {
+            let op = ScalarStdlibOp::TextLines;
+            Some((scalar_stdlib_prim(op), op.signature().1))
+        }
         "trim" => Some((ExecPrimOp::Core(PrimOp::TrimText), Ty::Text)),
         "ascii_lowercase" => Some((ExecPrimOp::Core(PrimOp::LowerAsciiText), Ty::Text)),
         "lower" => Some((ExecPrimOp::LowerText, Ty::Text)),

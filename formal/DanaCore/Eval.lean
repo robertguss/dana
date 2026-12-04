@@ -6,6 +6,7 @@
 -/
 import DanaCore.Syntax
 import DanaCore.Check
+import DanaCore.ScalarStdlib
 
 namespace DanaCore
 
@@ -1402,6 +1403,76 @@ def evalExtPrimOpArith2 (op : ExtPrimOp) (args : List Val) : PrimResult :=
     .ok (.optSome (.float (floatToF64 (f64ToFloat a - f64ToFloat b))))
   | _, _ => .wrong
 
+def scalarStdlibError (message : String) : PrimResult :=
+  .stopped { kind := .outsideBoundary, message := "DomainError: " ++ message }
+
+def scalarOption (f : α → Val) : Option α → Val
+  | some value => .optSome (f value)
+  | none => .optNone
+
+def scalarOptionInt (value : Option Int) : Val :=
+  scalarOption Val.int (value.filter inInt64Range)
+
+def scalarOptionDecimal (value : Option Int) : Val :=
+  scalarOption Val.decimal (value.filter inDecimalRange)
+
+private def parseCalendarValue (input fmt : String) (timestamp : Bool) : Option Int := do
+  let (year, month, day, tod) ← parseCalendarFields input fmt timestamp
+  if day == 0 || day > daysInMonth year month then none
+  else
+    let days := daysFromCivil year month day
+    some (if timestamp then days * 86400000000 + tod else days)
+
+def formatCalendarValue (days : Int) (micros : Option Int) (fmt : String) : PrimResult :=
+  match formatCalendarFields (civilFromDays days) micros fmt with
+  | some text => .ok (.text text)
+  | none => scalarStdlibError (if micros.isSome then "invalid Timestamp format" else "invalid Date format")
+
+def evalScalarStdlib (op : ScalarStdlibOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .textSplit, [.text s, .text sep] => .ok (.list ((textSplit s sep).map Val.text))
+  | .textLines, [.text s] => .ok (.list ((textLines s).map Val.text))
+  | .textReplace, [.text s, .text needle, .text replacement] =>
+    .ok (.text (String.intercalate replacement (textSplit s needle)))
+  | .textIndexOf, [.text s, .text needle] =>
+    .ok (scalarOptionInt ((textIndexOf s needle).map Int.ofNat))
+  | .textPadLeft, [.text s, .int width, .text fill] => .ok (.text (textPad s fill width true))
+  | .textPadRight, [.text s, .int width, .text fill] => .ok (.text (textPad s fill width false))
+  | .jsonInt, [.text json, .text path] =>
+    .ok (scalarOptionInt (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberInteger 0 raw))
+  | .jsonDecimal, [.text json, .text path] =>
+    .ok (scalarOptionDecimal (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberInteger 18 raw))
+  | .jsonFloat, [.text json, .text path] =>
+    .ok (scalarOption (fun f => Val.float (floatToF64 f)) (do
+      let .number raw ← scalarJsonPath json path | none
+      jsonNumberFloat raw))
+  | .jsonBool, [.text json, .text path] =>
+    .ok (scalarOption Val.bool (do
+      let .bool b ← scalarJsonPath json path | none
+      some b))
+  | .dateParse, [.text s, .text fmt] => .ok (scalarOption Val.date (parseCalendarValue s fmt false))
+  | .timestampParse, [.text s, .text fmt] =>
+    .ok (scalarOption Val.timestamp (parseCalendarValue s fmt true))
+  | .dateFormat, [.date d, .text fmt] => formatCalendarValue d none fmt
+  | .timestampFormat, [.timestamp ts, .text fmt] =>
+    formatCalendarValue (ts / 86400000000) (some (ts % 86400000000)) fmt
+  | .dateMonth, [.date d] => checkedInt (civilFromDays d).2.1
+  | .dateDay, [.date d] => checkedInt (civilFromDays d).2.2
+  | .dateAddDuration, [.date d, .duration dur] =>
+    if dur % 86400000000 != 0 then scalarStdlibError "Date addition requires a whole number of days"
+    else
+      let result := d + dur / 86400000000
+      if inInt64Range result then .ok (.date result) else scalarStdlibError "Date addition overflow"
+  | .dateDiff, [.date a, .date b] =>
+    let result := (a - b) * 86400000000
+    if inInt64Range result then .ok (.duration result) else scalarStdlibError "Date difference overflow"
+  | .timestampEpochSeconds, [.timestamp ts] => checkedInt (ts / 1000000)
+  | _, _ => .wrong
+
 def evalExtPrimOpText1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op, args with
   | .valToText, [v] => .ok (.text (renderPublicVal v))
@@ -1413,9 +1484,10 @@ def evalExtPrimOpText1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   | .endsWithText, [.text s, .text p] => .ok (.bool (s.endsWith p))
   | .regexMatch, [.text _, .text _]
   | .regexExtract, [.text _, .text _, .int _]
-  | .regexReplace, [.text _, .text _, .text _]
-  | .jsonGet, [.text _, .text _] =>
-    .stopped { kind := .outsideBoundary, message := "outside boundary: regex/json text parsing is outside the Lean Core oracle" }
+  | .regexReplace, [.text _, .text _, .text _] =>
+    .stopped { kind := .outsideBoundary, message := "outside boundary: regex is outside the Lean Core oracle" }
+  | .jsonGet, [.text json, .text path] =>
+    .ok (scalarOption (Val.text ∘ scalarJsonText) (scalarJsonPath json path))
   | .tryParseDate, [.text s] => .ok (tryParseDateText s)
   | .tryParseInt, [.text s] => .ok (tryParseIntText s)
   | .tryParseDecimal, [.text s] => .ok (tryParseDecimalText s)
@@ -1597,8 +1669,28 @@ def evalExtPrimOpReportMisc (op : ExtPrimOp) (args : List Val) : PrimResult :=
     | none => .wrong
   | _, _ => .wrong
 
+def evalExtPrimOpMapList (op : ExtPrimOp) (args : List Val) : PrimResult :=
+  match op, args with
+  | .mapSize, [.map ps] => checkedInt (Int.ofNat ps.length)
+  | .mapHas, [.map ps, q] => .ok (.bool (ps.any fun p => valEq p.1 q))
+  | .mapKeys, [.map ps] => .ok (.list (ps.map Prod.fst))
+  | .mapValues, [.map ps] => .ok (.list (ps.map Prod.snd))
+  | .mapInsert, [.map ps, q, value] =>
+    .ok (.map (ps.filter (fun p => !valEq p.1 q) ++ [(q, value)]))
+  | .mapRemove, [.map ps, q] => .ok (.map (ps.filter (fun p => !valEq p.1 q)))
+  | .mapMerge, [.map ps, .map qs] =>
+    .ok (.map (ps.filter (fun p => !(qs.any fun q => valEq p.1 q.1)) ++ qs))
+  | .mapEntries, [.map ps] => .ok (.list (ps.map fun p => .tuple [p.1, p.2]))
+  | .listReverse, [.list xs] => .ok (.list xs.reverse)
+  | .listSlice, [.list xs, .int start, .int len] => .ok (.list ((xs.drop start.toNat).take len.toNat))
+  | .listSort, [.list xs] => .ok (.list (xs.mergeSort fun a b => !valLt b a))
+  | _, _ => .wrong
+
 def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op with
+  | .mapSize | .mapHas | .mapKeys | .mapValues | .mapInsert | .mapRemove | .mapMerge
+  | .mapEntries | .listReverse | .listSlice | .listSort =>
+    evalExtPrimOpMapList op args
   | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
@@ -1611,6 +1703,7 @@ def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
   | .regexMatch | .regexExtract | .regexReplace | .jsonGet
   | .tryParseDate | .tryParseInt | .tryParseDecimal | .tryParseFloat =>
     evalExtPrimOpText1 op args
+  | .scalarStdlib op => evalScalarStdlib op args
   | .dateTruncUnit _ | .dateTruncDuration | .monthsBetween | .inTz | .dateInTz
   | .addDays | .daysBetween | .dateYear | .atMidnightInTz | .makeDuration
   | .inList | .isVariant _ | .listFirst | .listFirstBang | .tableEmpty

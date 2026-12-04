@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-use dana::base::{Diagnostic, SourceMap};
+use dana::base::{DiagCode, Diagnostic, SourceMap};
 use dana::check::{check_resolved, resolve_module_in_dir};
+use dana::core::text::{parse_program, print_program};
 use dana::lower::{LoweredProgram, lower_program};
+use dana::oracle::{ExitStatus, World, run_program};
 use dana::runtime::{RunConfig, run_program_tests};
 use dana::syntax::parse_module;
 use dana::vm::{VmConfig, run_program_tests_vm};
@@ -206,4 +208,243 @@ end
         assert!(message.contains("unknown IANA timezone"));
         assert!(!message.contains("Private/TimezoneFixture"));
     }
+}
+
+#[test]
+fn map_operations_and_iteration() {
+    assert_both_engines(
+        r#"
+module MapOperations
+
+use Map
+
+test "read, update and iterate"
+  base = {b: 2, a: 1}
+  assert base.size == 2
+  assert Map.size(base) == 2
+  assert base.has("b")
+  assert not Map.has(base, "missing")
+  assert base.keys == ["b", "a"]
+  assert Map.values(base) == [2, 1]
+  changed = Map.insert(base, "b", 30)
+  assert changed["b"] == 30
+  assert base["b"] == 2
+  removed = changed.remove("a")
+  assert removed.keys() == ["b"]
+  merged = Map.merge(removed, {c: 7, b: 40})
+  assert merged["b"] == 40
+  assert merged.values() == [7, 40]
+  var total = 0
+  for (key, value) in merged
+    if key == "b"
+      total = total + value
+    end
+  end
+  assert total == 40
+  assert {}.insert(1, "one")[1] == "one"
+  assert Map.merge({}, merged) == merged
+  assert merged.merge({}) == merged
+  assert {}.values.empty?
+end
+"#,
+    );
+}
+
+#[test]
+fn list_reverse_slice_and_sort() {
+    assert_both_engines(
+        r#"
+module ListOperations
+
+use List
+
+test "reorder and slice"
+  xs = [3, 1, 2, 1]
+  assert xs.reverse == [1, 2, 1, 3]
+  assert List.reverse(xs) == xs.reverse()
+  assert xs.slice(1, 2) == [1, 2]
+  assert List.slice(xs, 2, 99) == [2, 1]
+  assert xs.slice(99, 2).empty?
+  assert xs.slice(0, -1).empty?
+  assert xs.slice(-1, 2) == [3, 1]
+  assert xs.sort == [1, 1, 2, 3]
+  assert List.sort(["b", "a"]) == ["a", "b"]
+  var empty: List(Int) = []
+  assert empty.sort().empty?
+  assert empty.reverse().empty?
+end
+"#,
+    );
+}
+
+#[test]
+fn collection_order_and_membership_keep_sensitive_tags() {
+    for body in [
+        "m = {(rows.first!.key): 1}\n  m.has(1)",
+        "xs = [rows.first!.key, 1]\n  xs.sort.size == 2",
+        "xs = [1, 2]\n  xs.slice(rows.first!.key, 1).empty?",
+    ] {
+        let source = format!(
+            "module Privacy\nschema Input\n  key: Int [pii]\nend\nfn leaks(rows: Table(Input)) : Bool\n  {body}\nend\n"
+        );
+        let diagnostics = compile(&source).expect_err("sensitive output must be rejected");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code() == DiagCode::PrivacyError),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn text_and_typed_json_work_in_scalar_and_row_expressions() {
+    assert_both_engines(
+        r#"
+module TextAndJson
+
+test "text and JSON"
+  assert Text.split("a::b::", "::") == ["a", "b", ""]
+  assert "a\r\nb\n".lines() == ["a", "b"]
+  assert Text.lines("a\r") == ["a\r"]
+  assert "é".split("") == ["", "é", ""]
+  assert Text.replace("ababa", "ab", "x") == "xxa"
+  assert "éaβ".index_of("β") == 2
+  assert Text.index_of("é", "z").none?
+  assert "é".pad_left(4, "ab") == "abaé"
+  assert "é".pad_right(3) == "é  "
+  assert Text.pad_right("é", 4, "ab") == "éaba"
+  payload = "{\"a\":[{\"n\":-12,\"amount\":1.25,\"flux\":1e2,\"active\":true,\"s\":\"12\"}]}"
+  assert payload.json_int("$.a[0].n") == -12
+  assert payload.json_decimal("a[0].amount") == 1.25
+  assert payload.json_float("a[0].flux") == 1e2
+  assert payload.json_bool("a[0].active") == true
+  assert payload.json_text("a[0].s") == payload.json_get("a[0].s")
+  assert payload.json_int("a[0].s").none?
+  assert payload.json_bool("a[1].active").none?
+  assert "{".json_float("$").none?
+  assert "9223372036854775808".json_int("$").none?
+  assert "1.5".json_int("$").none?
+  assert "100e-2".json_int("$") == 1
+  assert "1e-19".json_decimal("$").none?
+  assert "1e309".json_float("$").none?
+  rows = table
+    | json    | label |
+    | payload | "é"   |
+  end
+  out = rows |> where(.json.json_bool("a[0].active") ?? false) |> derive(n: .json.json_int("a[0].n"), label: Text.pad_right(.label, 3, "."))
+  assert out.first!.n == -12
+  assert out.first!.label == "é.."
+end
+"#,
+    );
+}
+
+#[test]
+fn calendar_formats_and_arithmetic_work_in_scalar_and_row_expressions() {
+    assert_both_engines(
+        r#"
+module Calendar
+
+test "dates and timestamps"
+  day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
+  assert day == 2024-02-29
+  assert day.month == 2
+  assert day.day == 29
+  assert day.format("%Y.%m.%d") == "2024.02.29"
+  assert Date.parse("29/02/2023", "%d/%m/%Y").none?
+  assert Date.parse("2024", "%Y").none?
+  assert day + 1.days == 2024-03-01
+  assert day - 2024-03-01 == (-1).days
+  instant = Timestamp.parse("1969-12-31 23:59:59.500000+0000", "%Y-%m-%d %H:%M:%S.%f%z") ?? 1970-01-01T00:00:00Z
+  assert instant.epoch_seconds == -1
+  assert instant.format("%Y-%m-%d %% %H:%M:%S.%f %z") == "1969-12-31 % 23:59:59.500000 +0000"
+  assert Timestamp.parse("2024-02-29 99:00:00", "%Y-%m-%d %H:%M:%S").none?
+  assert Timestamp.parse("1970-01-01T01:00:00+01:00", "%FT%T%:z") == 1970-01-01T00:00:00Z
+  assert Date.parse("2024-02-29 trailing", "%F").none?
+  assert Date.parse("2024-02-29", "%F %").none?
+  rows = table
+    | raw          |
+    | "2024.02.29" |
+  end
+  out = rows |> derive(day: (Date.parse(.raw, "%Y.%m.%d") ?? 1970-01-01) + 1.days)
+  assert out.first!.day == 2024-03-01
+end
+"#,
+    );
+}
+
+#[test]
+fn new_calls_enforce_arity_and_argument_types() {
+    for body in [
+        r#"Text.split("one")"#,
+        r#""one".pad_left("wide", ".")"#,
+        r#"Date.parse(1, "%Y")"#,
+        r#"1.json_int("$.n")"#,
+    ] {
+        let result = compile(&format!("module Invalid\nfn value()\n  {body}\nend\n"));
+        assert!(result.is_err(), "{body}");
+    }
+    let err = compile("module Invalid\nfn value()\n  Date.parse(1, \"%Y\")\nend\n")
+        .expect_err("argument should fail surface checking");
+    assert!(err.iter().any(|diag| diag.code() == DiagCode::TypeError));
+}
+
+#[test]
+fn typed_json_preserves_tags_on_payloads_and_paths() {
+    for source in [
+        r#"
+module PrivateJson
+
+fn disclose(text: Text [pii]) : Int?
+  text.json_int("$")
+end
+"#,
+        r#"
+module PrivatePath
+
+schema Record
+  payload: Text
+  path: Text [pii]
+end
+
+fn disclose(rows: Table(Record)) : Int?
+  (rows |> derive(n: .payload.json_int(.path))).first!.n
+end
+"#,
+    ] {
+        let errors = compile(source).expect_err("tagged extractor result cannot escape");
+        assert!(
+            errors
+                .iter()
+                .any(|diag| diag.code() == DiagCode::PrivacyError),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn new_operations_execute_after_core_wire_round_trip() {
+    let program = compile(
+        r##"
+module CoreScalarStdlib
+
+fn main(console: Console) : Int
+  pieces = Text.split("α|β|", "|")
+  payload = "{\"value\":2.5,\"ok\":true}"
+  n = payload.json_decimal("$.value") ?? 0.0
+  d = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
+  ts = Timestamp.parse("1969-12-31 23:59:59.5", "%F %T.%f") ?? 1970-01-01T00:00:00Z
+  got = payload.json_text("$.ok") ?? "missing"
+  console.print("#{pieces.first!} #{n == 2.5} #{(d + 1.days).format("%F")} #{ts.epoch_seconds} #{got}")
+  0
+end
+"##,
+    )
+    .expect("module checks and lowers to Core");
+    let core = program.verified_core.expect("verified Core");
+    let decoded = parse_program(&print_program(&core)).expect("wire decodes");
+    let report = run_program(10_000, &decoded, World::default()).expect("Core evaluates");
+    assert_eq!(report.status, ExitStatus::Ok);
+    assert_eq!(report.stdout, ["α true 2024-03-01 -1 true"]);
 }

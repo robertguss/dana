@@ -1590,6 +1590,61 @@ pub enum OutlierMethod {
     Iqr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarStdlibOp {
+    TextSplit,
+    TextLines,
+    TextReplace,
+    TextIndexOf,
+    TextPadLeft,
+    TextPadRight,
+    JsonInt,
+    JsonDecimal,
+    JsonFloat,
+    JsonBool,
+    DateParse,
+    DateFormat,
+    DateMonth,
+    DateDay,
+    DateAddDuration,
+    DateDiff,
+    TimestampParse,
+    TimestampFormat,
+    TimestampEpochSeconds,
+}
+impl ScalarStdlibOp {
+    pub(crate) fn signature(self) -> (&'static [Ty], Ty) {
+        const TEXT_TEXT: &[Ty] = &[Ty::Text, Ty::Text];
+        const TEXT: &[Ty] = &[Ty::Text];
+        const TEXT_TEXT_TEXT: &[Ty] = &[Ty::Text, Ty::Text, Ty::Text];
+        const TEXT_INT_TEXT: &[Ty] = &[Ty::Text, Ty::Int, Ty::Text];
+        const DATE_TEXT: &[Ty] = &[Ty::Date, Ty::Text];
+        const DATE: &[Ty] = &[Ty::Date];
+        const DATE_DURATION: &[Ty] = &[Ty::Date, Ty::Duration];
+        const DATE_DATE: &[Ty] = &[Ty::Date, Ty::Date];
+        const TIMESTAMP_TEXT: &[Ty] = &[Ty::Timestamp, Ty::Text];
+        const TIMESTAMP: &[Ty] = &[Ty::Timestamp];
+        match self {
+            Self::TextSplit => (TEXT_TEXT, Ty::List(Box::new(LTy::public(Ty::Text)))),
+            Self::TextLines => (TEXT, Ty::List(Box::new(LTy::public(Ty::Text)))),
+            Self::TextReplace => (TEXT_TEXT_TEXT, Ty::Text),
+            Self::TextIndexOf | Self::JsonInt => (TEXT_TEXT, Ty::Option(Box::new(Ty::Int))),
+            Self::TextPadLeft | Self::TextPadRight => (TEXT_INT_TEXT, Ty::Text),
+            Self::JsonDecimal => (TEXT_TEXT, Ty::Option(Box::new(Ty::Decimal))),
+            Self::JsonFloat => (TEXT_TEXT, Ty::Option(Box::new(Ty::Float))),
+            Self::JsonBool => (TEXT_TEXT, Ty::Option(Box::new(Ty::Bool))),
+            Self::DateParse => (TEXT_TEXT, Ty::Option(Box::new(Ty::Date))),
+            Self::DateFormat => (DATE_TEXT, Ty::Text),
+            Self::DateMonth | Self::DateDay => (DATE, Ty::Int),
+            Self::DateAddDuration => (DATE_DURATION, Ty::Date),
+            Self::DateDiff => (DATE_DATE, Ty::Duration),
+            Self::TimestampParse => (TEXT_TEXT, Ty::Option(Box::new(Ty::Timestamp))),
+            Self::TimestampFormat => (TIMESTAMP_TEXT, Ty::Text),
+            Self::TimestampEpochSeconds => (TIMESTAMP, Ty::Int),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtPrimOp {
     MathSqrt,
@@ -1597,6 +1652,17 @@ pub enum ExtPrimOp {
     MathExp,
     MathLn,
     MathLog10,
+    MapSize,
+    MapHas,
+    MapKeys,
+    MapValues,
+    MapInsert,
+    MapRemove,
+    MapMerge,
+    MapEntries,
+    ListReverse,
+    ListSlice,
+    ListSort,
     AddFloat,
     SubFloat,
     MulFloat,
@@ -1628,6 +1694,7 @@ pub enum ExtPrimOp {
     RegexExtract,
     RegexReplace,
     JsonGet,
+    ScalarStdlib(ScalarStdlibOp),
     TryParseDate,
     TryParseInt,
     TryParseDecimal,
