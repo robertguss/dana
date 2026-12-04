@@ -3,6 +3,7 @@
   Decidable static schema, type, sensitivity-taint, declassification, capability,
   policy, and spec-code checker for Dana Core IR v1.0.
 -/
+import DanaCore.Grain
 import DanaCore.Syntax
 
 namespace DanaCore
@@ -3588,9 +3589,7 @@ def checkPolicyWf (prog : Program) : Except String Unit :=
       .ok ()
     else .error "invalid tags or min_group_size in Policy"
 
-/-- Complete decidable static checker for Dana Core IR v0.1 / v1.0 programs.
-    Note: `prog.metadata` is intentionally never inspected. -/
-def checkProgram (prog : Program) : Except String Unit := do
+def checkProgramTypes (prog : Program) : Except String Unit := do
   if prog.version != { major := 1, minor := 0 } && prog.version != { major := 0, minor := 1 } then
     .error s!"unsupported Dana Core version {prog.version.major}.{prog.version.minor}"
   else if !distinctIdents prog.tags || prog.tags.any (fun t => builtInTags.contains t) then
@@ -3620,6 +3619,14 @@ def checkProgram (prog : Program) : Except String Unit := do
             .error "program entry parameters must be top-level capabilities"
           else .ok ()
         | none => .error s!"declared entry '{mainName}' not found"
+
+def checkProgram (prog : Program) : Except String Unit := do
+  checkProgramTypes prog
+  checkProgramGrain prog
+
+theorem checkProgram_types {prog : Program} (h : checkProgram prog = .ok ()) :
+    checkProgramTypes prog = .ok () := by
+  cases ht : checkProgramTypes prog <;> simp_all [checkProgram, bind, Except.bind]
 
 def isWellTypedProgram (prog : Program) : Bool :=
   (checkProgram prog).isOk

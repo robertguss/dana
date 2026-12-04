@@ -2962,6 +2962,7 @@ fn build_curated_corpus() -> Vec<CorpusCase> {
         "71_args_clock_stderr_readcsv",
         Program {
             schemas: vec![SchemaDecl {
+                keys: Vec::new(),
                 name: "Row".into(),
                 schema: TableTy {
                     cols: vec![col("x", ScalarTy::Int, TagSet::empty())],
@@ -6100,6 +6101,7 @@ fn test_core_v10_lean_differential_parity() -> Result<(), String> {
             }],
         }],
         schemas: vec![SchemaDecl {
+            keys: Vec::new(),
             name: "S".into(),
             schema: wrap_tt.clone(),
         }],

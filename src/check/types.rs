@@ -62,6 +62,30 @@ pub fn check_resolved_with_lock(
     Ok(checker.finish())
 }
 
+pub(crate) fn grain_diagnostic(
+    error: &crate::core::check::CheckError,
+    spans: &[(Ident, String, Span)],
+) -> Option<Diagnostic> {
+    use crate::core::check::CheckErrorKind;
+    let hint = match error.kind {
+        CheckErrorKind::GrainFanout => {
+            "pre-aggregate before joining, use `count_distinct`, or deduplicate back to the origin key with `dedupe_by`"
+        }
+        CheckErrorKind::GrainMean => {
+            "compute `sum(.numerator) / sum(.denominator)` or aggregate raw rows"
+        }
+        CheckErrorKind::Flow | CheckErrorKind::Other => return None,
+    };
+    let mut diagnostic = Diagnostic::error(DiagCode::GrainError, &error.message).with_hint(hint);
+    if let Some((_, _, span)) = spans
+        .iter()
+        .find(|(id, _, _)| Some(id) == error.function.as_ref())
+    {
+        diagnostic = diagnostic.with_span(*span);
+    }
+    Some(diagnostic)
+}
+
 /// Editor-only semantic facts. Ordinary checks do not collect these snapshots.
 #[derive(Debug)]
 pub(crate) struct ToolingObservations {
@@ -1937,6 +1961,11 @@ impl<'a> Checker<'a> {
         let key = self.type_key(self.current_mod_idx, &s.name.name);
         let decl = SchemaDecl {
             name: key.clone(),
+            keys: s
+                .keys
+                .iter()
+                .map(|key| key.cols.iter().map(|c| c.name.clone()).collect())
+                .collect(),
             schema: TableTy {
                 cols,
                 row_tags,
@@ -1965,7 +1994,14 @@ impl<'a> Checker<'a> {
         };
         let mut seen_key_cols = std::collections::HashSet::new();
         for key in &s.keys {
+            let mut names = HashSet::new();
             for col in &key.cols {
+                if !names.insert(&col.name) {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::SchemaError, "duplicate column in schema key")
+                            .with_span(col.span),
+                    );
+                }
                 if !existing.decl.schema.cols.iter().any(|c| c.name == col.name) {
                     self.diags.push(
                         Diagnostic::error(
@@ -2419,6 +2455,47 @@ impl<'a> Checker<'a> {
         self.lower_named_call(sig, checked, span, pc)
     }
 
+    fn require_keys(
+        &mut self,
+        var: &Ident,
+        ty: &LTy,
+        keys: Vec<Vec<Ident>>,
+        mut body: ExecExpr,
+    ) -> ExecExpr {
+        for key in keys {
+            body = ExecExpr::LetE {
+                name: self.fresh("schema_key"),
+                lty: LTy::new(Ty::Unit, ty.tags.clone()),
+                bound: Box::new(ExecExpr::CheckPromise {
+                    ret_var: var.clone(),
+                    promise: ExecPromise::UniqueCols(key),
+                }),
+                body: Box::new(body),
+            };
+        }
+        body
+    }
+
+    fn param_keys(&mut self, ty: &ast::TypeExpr) -> Vec<Vec<Ident>> {
+        let ast::TypeKind::Named { name, args } = &ty.kind else {
+            return Vec::new();
+        };
+        let [ast::TypeArg::Type(schema)] = args.as_slice() else {
+            return Vec::new();
+        };
+        if name.name != "Table" || ty.optional {
+            return Vec::new();
+        }
+        let ast::TypeKind::Named { name, args } = &schema.kind else {
+            return Vec::new();
+        };
+        if !args.is_empty() || schema.optional {
+            return Vec::new();
+        }
+        self.visible_schema(&name.name, name.span)
+            .map_or_else(Vec::new, |schema| schema.decl.keys)
+    }
+
     fn ensure_fn_checked(&mut self, name: &str) -> Option<LTy> {
         if let Some(done) = self.checked_funs.get(name) {
             return Some(done.ret.clone());
@@ -2586,6 +2663,10 @@ impl<'a> Checker<'a> {
         } else {
             TagSet::empty()
         };
+        for (param, (name, ty)) in sig.ast_decl.params.iter().zip(&sig.params).rev() {
+            let keys = self.param_keys(&param.ty);
+            wrapped_body = self.require_keys(name, ty, keys, wrapped_body);
+        }
         let exec_fn = ExecFun {
             name: sig.name.clone(),
             kind: FunKind::Function,
@@ -14443,10 +14524,17 @@ impl<'a> Checker<'a> {
                 let declared_name = sname.rsplit('.').next().unwrap_or(&sname);
                 let lookup_name = from_table.as_deref().unwrap_or(declared_name);
                 let mut resolved_table_name = lookup_name.to_string();
+                let mut keys = cs.decl.keys;
                 if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
                     match locked_db.resolve_table(lookup_name) {
                         Ok(locked_tbl) => {
                             resolved_table_name = locked_tbl.name.clone();
+                            if let Some(key) = locked_tbl.primary_key()
+                                && key.iter().all(|col| cs.decl.schema.find_col(col).is_some())
+                                && !keys.contains(&key)
+                            {
+                                keys.push(key);
+                            }
                             for col in &cs.decl.schema.cols {
                                 let Some(locked_col) = locked_tbl.find_col(&col.name) else {
                                     self.diags.push(
@@ -14502,13 +14590,25 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                let ty = LTy::public(Ty::Table(cs.decl.schema.clone()));
+                let table = ExecExpr::Rel(Box::new(ExecPlan::SourceDB {
+                    cap: Box::new(rex),
+                    table_name: resolved_table_name,
+                    schema: cs.decl.schema,
+                }));
+                if keys.is_empty() {
+                    return (table, ty);
+                }
+                let var = self.fresh("keyed_table");
+                let body = self.require_keys(&var, &ty, keys, ExecExpr::Var(var.clone()));
                 return (
-                    ExecExpr::Rel(Box::new(ExecPlan::SourceDB {
-                        cap: Box::new(rex),
-                        table_name: resolved_table_name,
-                        schema: cs.decl.schema.clone(),
-                    })),
-                    LTy::public(Ty::Table(cs.decl.schema)),
+                    ExecExpr::LetE {
+                        name: var,
+                        lty: ty.clone(),
+                        bound: Box::new(table),
+                        body: Box::new(body),
+                    },
+                    ty,
                 );
             }
             (

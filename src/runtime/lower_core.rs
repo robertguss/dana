@@ -5359,6 +5359,7 @@ fn exec_program_to_core_inner(exec: &ExecProgram) -> Result<Program, String> {
         .map(|s| crate::core::syntax::SchemaDecl {
             name: s.decl.name.clone(),
             schema: lower_table_ty(&s.decl.schema),
+            keys: s.decl.keys.clone(),
         })
         .collect();
 

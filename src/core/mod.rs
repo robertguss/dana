@@ -3,6 +3,7 @@
 
 pub mod bigint;
 pub mod check;
+pub mod grain;
 pub mod stack;
 pub mod syntax;
 pub mod text;

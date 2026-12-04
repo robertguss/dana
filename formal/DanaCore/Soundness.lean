@@ -930,7 +930,8 @@ theorem checkConst_sound {prog : Program} {name : Ident} {cDecl : ConstDecl}
     (hfind : prog.findConst? name = some cDecl) :
     ValWf prog (evalLiteral cDecl.value) cDecl.lty.ty := by
   have hmem := List.mem_of_find?_eq_some hfind
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try simp at hprog
   split at hprog <;> try simp at hprog
   cases hp : checkPolicyWf prog <;> simp [hp] at hprog
@@ -3172,7 +3173,8 @@ theorem checkSchema_valid {prog : Program} {sName : Ident} {sDecl : SchemaDecl}
     (hfind : prog.findSchema? sName = some sDecl) :
     TableSchemaWf prog sDecl.schema = true ∧ sDecl.schema.summarized = false ∧ sDecl.schema.distinctBy = none := by
   have hmem := List.mem_of_find?_eq_some hfind
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try simp at hprog
   split at hprog <;> try simp at hprog
   cases hp : checkPolicyWf prog <;> simp [hp] at hprog
@@ -3960,7 +3962,8 @@ theorem checkProgram_parts {prog : Program} (hprog : checkProgram prog = .ok ())
     checkSchemaDecls prog = .ok () ∧
     checkConstDecls prog = .ok () ∧
     checkFunDecls prog prog.funs = .ok () := by
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try contradiction
   split at hprog <;> try contradiction
   cases hp : checkPolicyWf prog <;> simp only [hp] at hprog <;> try contradiction
@@ -10871,7 +10874,8 @@ theorem theorem1_program_soundness {prog : Program} {initWorld : World} (fuel : 
       eval fuel prog initEnv TagSet.empty initWorld mainFn.body = .outOfFuel) ∨
     (∃ rep, runProgram fuel prog initWorld = .ok rep) := by
   have hprogSave := hprog
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try contradiction
   split at hprog <;> try contradiction
   cases hp : checkPolicyWf prog <;> simp only [hp] at hprog <;> try contradiction

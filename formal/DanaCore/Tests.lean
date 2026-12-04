@@ -1400,4 +1400,6 @@ private def forbidLocalHttpPolicyProg : Program := {
 #print axioms theorem2_public_noninterference
 #print axioms theorem2_redacted_stop_noninterference
 
+#print axioms checkProgramGrain_safe
+
 end DanaCore.Tests

@@ -4479,23 +4479,38 @@ fn decode_data_decl(s: &SExp) -> Result<DataDecl, WireError> {
 }
 
 fn encode_schema_decl(s: &SchemaDecl) -> SExp {
-    SExp::List(vec![
+    let mut items = vec![
         atom("schema-decl"),
         encode_ident(&s.name),
         encode_table_ty(&s.schema),
-    ])
+    ];
+    if !s.keys.is_empty() {
+        items.push(SExp::List(
+            s.keys
+                .iter()
+                .map(|key| SExp::List(key.iter().map(|col| encode_ident(col)).collect()))
+                .collect(),
+        ));
+    }
+    SExp::List(items)
 }
 
 fn decode_schema_decl(s: &SExp) -> Result<SchemaDecl, WireError> {
-    let [SExp::Atom(t), n, tt] = as_list(s)? else {
-        return err("expected schema-decl");
+    let (n, tt, keys) = match as_list(s)? {
+        [SExp::Atom(tag), n, tt] if tag == "schema-decl" => (n, tt, Vec::new()),
+        [SExp::Atom(tag), n, tt, keys] if tag == "schema-decl" => (
+            n,
+            tt,
+            map_decode(as_list(keys)?, |key| {
+                map_decode(as_list(key)?, decode_ident)
+            })?,
+        ),
+        _ => return err("expected schema-decl"),
     };
-    if t != "schema-decl" {
-        return err("expected schema-decl");
-    }
     Ok(SchemaDecl {
         name: decode_ident(n)?,
         schema: decode_table_ty(tt)?,
+        keys,
     })
 }
 

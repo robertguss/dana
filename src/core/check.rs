@@ -19,6 +19,8 @@ use crate::core::syntax::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckErrorKind {
     Flow,
+    GrainFanout,
+    GrainMean,
     Other,
 }
 
@@ -11205,7 +11207,7 @@ fn check_program_inner(prog: &Program) -> Result<(), CheckError> {
             return err("program entry parameters must be top-level capabilities");
         }
     }
-    Ok(())
+    crate::core::grain::check_program_grain(prog)
 }
 
 #[must_use]

@@ -1731,6 +1731,7 @@ end
 structure SchemaDecl where
   name   : Ident
   schema : TableTy
+  keys   : List (List Ident) := []
   deriving DecidableEq, Repr, Inhabited
 
 structure ConstDecl where

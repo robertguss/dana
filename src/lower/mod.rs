@@ -48,7 +48,10 @@ pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnost
         .exec
         .try_to_core_program()
         .map_err(|reason| core_lowering_defect(&reason, &checked.spans))?;
-    check_program(&core_prog).map_err(|err| core_defect(&err, &checked.spans))?;
+    check_program(&core_prog).map_err(|err| {
+        crate::check::types::grain_diagnostic(&err, &checked.spans)
+            .unwrap_or_else(|| core_defect(&err, &checked.spans))
+    })?;
 
     Ok(LoweredProgram {
         root_name: checked.root_name,

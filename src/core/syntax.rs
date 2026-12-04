@@ -2600,6 +2600,7 @@ pub fn is_datas_tag_closed(datas: &[DataDecl]) -> bool {
 pub struct SchemaDecl {
     pub name: Ident,
     pub schema: TableTy,
+    pub keys: Vec<Vec<Ident>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

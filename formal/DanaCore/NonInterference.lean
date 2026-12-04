@@ -23685,7 +23685,8 @@ theorem theorem2_program_noninterference_ok {prog : Program} {L : TagSet}
     injection hrun1 with e1; injection hrun2 with e2; exact e1.symm.trans e2
   | some mainName =>
     rw [hent] at hrun1 hrun2; dsimp only at hrun1 hrun2
-    simp only [checkProgram, bind, Except.bind] at hprog
+    replace hprog := checkProgram_types hprog
+    simp only [checkProgramTypes, bind, Except.bind] at hprog
     split at hprog <;> try contradiction
     split at hprog <;> try contradiction
     cases hp : checkPolicyWf prog <;> simp only [hp] at hprog <;> try contradiction
