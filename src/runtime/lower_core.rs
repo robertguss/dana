@@ -4421,8 +4421,20 @@ fn lower_expr_inner(
                     altys.push(LTy::new(Ty::Tuple(tltys), pc.clone()));
                 } else {
                     let (ca, al) = lower_expr(ctx, env, jenv, pc, in_spec, a, loop_target)?;
-                    cargs.push(ca);
-                    altys.push(al);
+                    if matches!(
+                        op,
+                        ExecHostOp::WritePrivate {
+                            inner: HostOp::WriteXlsx
+                        }
+                    ) && idx == 2
+                        && matches!(al.ty, Ty::Map { .. })
+                    {
+                        cargs.push(Expr::Tuple(vec![ca]));
+                        altys.push(LTy::new(Ty::Tuple(vec![al]), pc.clone()));
+                    } else {
+                        cargs.push(ca);
+                        altys.push(al);
+                    }
                 }
             }
             if matches!(
