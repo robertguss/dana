@@ -74,7 +74,7 @@ pub(crate) fn grain_diagnostic(
         CheckErrorKind::GrainMean => {
             "compute `sum(.numerator) / sum(.denominator)` or aggregate raw rows"
         }
-        CheckErrorKind::Flow | CheckErrorKind::Other => return None,
+        CheckErrorKind::Flow | CheckErrorKind::Untrusted | CheckErrorKind::Other => return None,
     };
     let mut diagnostic = Diagnostic::error(DiagCode::GrainError, &error.message).with_hint(hint);
     if let Some((_, _, span)) = spans
@@ -1692,6 +1692,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn reject_untrusted_input(&mut self, tags: &TagSet, position: &str, span: Span) {
+        if tags.contains("untrusted") {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    format!("[untrusted] values cannot be used as {position}"),
+                )
+                .with_span(span),
+            );
+        }
+    }
+
+    fn reject_untrusted_csv(
+        &mut self,
+        table: &TableTy,
+        tags: &TagSet,
+        sanitized: bool,
+        span: Span,
+    ) {
+        if !sanitized && crate::core::syntax::untrusted_text_columns(table, tags) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    "CSV output contains [untrusted] text",
+                )
+                .with_span(span)
+                .with_hint("pass sanitize_formulas: true"),
+            );
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "shared privacy/type check across HttpsAllow, LocalHttpAllow, and LocalSocketAllow"
@@ -1724,6 +1755,7 @@ impl<'a> Checker<'a> {
         };
         let (uex, ulty) = self.check_expr(url_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
         let url_tags = self.whole_value_tags(&ulty).union(pc);
+        self.reject_untrusted_input(&url_tags, target_word, url_e.span);
         if !url_tags.is_subset(allows) {
             self.diags.push(
                 Diagnostic::error(
@@ -1813,6 +1845,7 @@ impl<'a> Checker<'a> {
         let (hdr_ex, hdr_non_secret) = if let Some(he) = named_expr_arg(args, "headers") {
             let (hex, hlty) = self.check_expr(he, env, None, pc, scope, ret_ctx);
             let non_secret = self.whole_value_tags(&hlty).remove("secret");
+            self.reject_untrusted_input(&non_secret, "HTTP headers", he.span);
             if !non_secret.is_subset(allows) {
                 self.diags.push(
                     Diagnostic::error(
@@ -7337,7 +7370,7 @@ impl<'a> Checker<'a> {
                         );
                     }
                     c.ty = ScalarTy::Text;
-                    c.tags = pc.clone();
+                    c.tags = c.tags.structurally_cleared(&c.tags).union(pc);
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -7546,10 +7579,10 @@ impl<'a> Checker<'a> {
                         );
                     }
                     c.ty = ScalarTy::Text;
-                    for tag in &clears {
-                        c.tags = c.tags.remove(tag);
-                    }
-                    c.tags = c.tags.union(pc);
+                    c.tags = c
+                        .tags
+                        .structurally_cleared(&TagSet::of_list(clears.clone()))
+                        .union(pc);
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -7794,8 +7827,7 @@ impl<'a> Checker<'a> {
         let spec = ColSpec {
             name: out_col.to_string(),
             ty: ScalarTy::Text,
-            // Stays tagged on individual rows; clears under `suppress_small_groups` because `bucketed = true`!
-            tags: src_col.tags.clone(),
+            tags: src_col.tags.remove("untrusted"),
             bucketed: true,
             agg_kind: AggKind::Raw,
         };
@@ -7998,8 +8030,7 @@ impl<'a> Checker<'a> {
         let spec = ColSpec {
             name: out_col.to_string(),
             ty: ScalarTy::Text,
-            // Always produces non-null `Text`; clears under `suppress_small_groups` & `suppress_small_cells`.
-            tags: src_col.tags.clone(),
+            tags: src_col.tags.remove("untrusted"),
             bucketed: true,
             agg_kind: AggKind::Raw,
         };
@@ -8490,7 +8521,7 @@ impl<'a> Checker<'a> {
                 ColSpec {
                     name: out_name.to_string(),
                     ty: ScalarTy::Int,
-                    tags: base_ctx.clone(),
+                    tags: base_ctx.remove("untrusted"),
                     bucketed: false,
                     agg_kind: AggKind::Blending,
                 },
@@ -8698,6 +8729,10 @@ impl<'a> Checker<'a> {
             &TagSet::empty()
         };
         let col_tags = re_tags.union(base_ctx).union(extra_order).union(&by_tags);
+        let col_tags = match &op {
+            ExecAggOp::Core(op) if op.validates_untrusted(&out_ty) => col_tags.remove("untrusted"),
+            _ => col_tags,
+        };
         Some((
             ExecAggItem {
                 name: out_name.to_string(),
@@ -9375,9 +9410,14 @@ impl<'a> Checker<'a> {
             out_tags = out_tags.union(&lty.effective_tags());
             ex
         } else {
-            let _ = span;
             ExecExpr::Lit(Literal::Bool(false))
         };
+        self.reject_untrusted_csv(
+            tbl_tt,
+            tbl_tags,
+            matches!(san_ex, ExecExpr::Lit(Literal::Bool(true))),
+            span,
+        );
         (
             ExecExpr::Prim {
                 op: ExecPrimOp::FormatCsv,
@@ -11259,7 +11299,7 @@ impl<'a> Checker<'a> {
                             op,
                             args: vec![rex],
                         },
-                        LTy::new(out_ty, rlty.tags),
+                        LTy::new(out_ty, text_prop_tags(prop, rlty.tags)),
                     );
                 }
             }
@@ -11298,7 +11338,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::ListLen),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Int, rlty.tags),
+                    LTy::new(Ty::Int, rlty.tags.remove("untrusted")),
                 );
             }
             (Ty::List(_), "empty?") => {
@@ -11307,7 +11347,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::ListEmpty),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Bool, rlty.tags),
+                    LTy::new(Ty::Bool, rlty.tags.remove("untrusted")),
                 );
             }
             (Ty::List(elem), "first" | "last") => {
@@ -11331,7 +11371,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::TableEmpty,
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Bool, tt.row_tags.union(&rlty.tags)),
+                    LTy::new(Ty::Bool, tt.row_tags.union(&rlty.tags).remove("untrusted")),
                 );
             }
             (Ty::Table(tt), "first!") => {
@@ -12006,6 +12046,9 @@ impl<'a> Checker<'a> {
                 args.push(ExecExpr::Lit(Literal::Text(" ".to_string())));
             }
         }
+        if op.validates_untrusted() {
+            tags = tags.remove("untrusted").union(pc);
+        }
         (
             ExecExpr::Prim {
                 op: scalar_stdlib_prim(op),
@@ -12128,6 +12171,9 @@ impl<'a> Checker<'a> {
             } else {
                 args.push(ExecRowExpr::Lit(Literal::Text(" ".to_string())));
             }
+        }
+        if op.validates_untrusted() {
+            tags = tags.remove("untrusted");
         }
         (
             ExecRowExpr::Prim {
@@ -13662,6 +13708,7 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(&plty.effective_tags(), "file paths", path_e.span);
                 if plty.ty != Ty::Text {
                     self.diags.push(
                         Diagnostic::error(
@@ -13723,6 +13770,7 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(&plty.effective_tags(), "file paths", path_e.span);
                 let Some(schema_name) = named_cap_arg(args, "as") else {
                     self.diags.push(
                         Diagnostic::error(
@@ -13939,6 +13987,11 @@ impl<'a> Checker<'a> {
                                     scope,
                                     ret_ctx,
                                 );
+                                self.reject_untrusted_input(
+                                    &slty.effective_tags(),
+                                    "sheet names",
+                                    sheet_e.span,
+                                );
                                 out_tags = out_tags.union(&slty.tags);
                                 call_args.push(sex);
                                 None
@@ -13964,6 +14017,7 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(&plty.effective_tags(), "file paths", path_e.span);
                 let Some(schema_name) = named_cap_arg(args, "as") else {
                     self.diags.push(
                         Diagnostic::error(
@@ -14058,6 +14112,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(&plty.effective_tags(), "file paths", path_e.span);
 
                 let mut payload_expr: Option<&Expr> = None;
                 let mut is_xlsx_sheets_arg = false;
@@ -14215,6 +14270,11 @@ impl<'a> Checker<'a> {
                                     .with_span(k.span),
                                 );
                             }
+                            self.reject_untrusted_input(
+                                &klty.effective_tags(),
+                                "sheet names",
+                                k.span,
+                            );
                             sheet_tags = sheet_tags.union(&self.whole_value_tags(&klty));
                             let (mut vex, vlty) = self.check_expr(v, env, None, pc, scope, ret_ctx);
                             if let Ty::Table(ref tt) = vlty.ty {
@@ -14299,6 +14359,26 @@ impl<'a> Checker<'a> {
                                     format!("`out.{}` requires a Table payload", member.name),
                                 )
                                 .with_span(pe.span),
+                            );
+                        }
+                        if member.name == "write_csv"
+                            && let Ty::Table(table) = &lty.ty
+                        {
+                            self.reject_untrusted_csv(
+                                table,
+                                &lty.tags,
+                                sanitize_expr
+                                    .is_some_and(|expr| matches!(expr.kind, ExprKind::Bool(true))),
+                                pe.span,
+                            );
+                        }
+                        if member.name == "write_xlsx"
+                            && let Ty::Map { key, .. } = &lty.ty
+                        {
+                            self.reject_untrusted_input(
+                                &key.effective_tags(),
+                                "sheet names",
+                                pe.span,
                             );
                         }
                         let tags = self.whole_value_tags(&lty);
@@ -15023,6 +15103,7 @@ impl<'a> Checker<'a> {
                     },
                     |e| self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx),
                 );
+                self.reject_untrusted_input(&path_ty.effective_tags(), "S3 object paths", span);
                 let tags = pc.union(&rlty.tags).union(&path_ty.tags);
                 if !tags.is_subset(allows) {
                     self.diags.push(
@@ -15357,7 +15438,7 @@ impl<'a> Checker<'a> {
                             op,
                             args: vec![rex],
                         },
-                        LTy::new(out_ty, rlty.tags),
+                        LTy::new(out_ty, text_prop_tags(prop, rlty.tags)),
                     );
                 }
             }
@@ -15905,7 +15986,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::TableCount),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Int, tt.row_tags.union(&rlty.tags)),
+                    LTy::new(Ty::Int, tt.row_tags.union(&rlty.tags).remove("untrusted")),
                 );
             }
             (Ty::Table(tt), "profile") => {
@@ -15951,7 +16032,11 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let tags = tt.row_tags.union(&cs.tags).union(&rlty.tags);
+                let tags = tt
+                    .row_tags
+                    .union(&cs.tags)
+                    .union(&rlty.tags)
+                    .remove("untrusted");
                 let (pop, out_ty) = match member.name.as_str() {
                     "sum" => (
                         ExecPrimOp::TableColSum(col),
@@ -17707,7 +17792,11 @@ impl<'a> Checker<'a> {
             && rty == Ty::Text
             && let Some((op, out_ty)) = text_prop_op(member)
         {
-            return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty, rtags));
+            return Some((
+                ExecRowExpr::Prim { op, args: vec![re] },
+                out_ty,
+                text_prop_tags(member, rtags),
+            ));
         }
         if args.is_empty()
             && matches!(member, "ceil" | "floor" | "trunc" | "to_int")
@@ -22099,6 +22188,22 @@ fn temporal_prop_op(ty: &Ty, prop: &str) -> Option<(ExecPrimOp, Ty)> {
         _ => return None,
     };
     Some((op, Ty::Int))
+}
+
+fn text_prop_tags(prop: &str, tags: TagSet) -> TagSet {
+    if matches!(
+        prop,
+        "empty?"
+            | "len"
+            | "try_parse_date"
+            | "try_parse_int"
+            | "try_parse_decimal"
+            | "try_parse_float"
+    ) {
+        tags.remove("untrusted")
+    } else {
+        tags
+    }
 }
 
 fn text_prop_op(prop: &str) -> Option<(ExecPrimOp, Ty)> {

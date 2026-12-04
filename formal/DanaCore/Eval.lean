@@ -3992,7 +3992,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
         | some (cIdx, _) =>
           let outCols := tv.cols.map (fun c =>
             if c.name == col then
-              { c with ty := .text, tags := pc, bucketed := false, aggKind := .raw }
+              { c with ty := .text, tags := (c.tags.structurallyCleared c.tags).union pc, bucketed := false, aggKind := .raw }
             else { c with aggKind := .raw })
           let outRows := tv.rows.map (fun r =>
             { cells := r.cells.set cIdx (.text replacement), groupMeta := none })
@@ -4020,7 +4020,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
             let clearSet := TagSet.ofList clears
             let outCols := tv.cols.map (fun c =>
               if c.name == col then
-                { c with ty := .text, tags := ((prog.colFullTags c).diff clearSet).union pc, bucketed := false, aggKind := .raw }
+                { c with ty := .text, tags := ((prog.colFullTags c).structurallyCleared clearSet).union pc, bucketed := false, aggKind := .raw }
               else { c with aggKind := .raw })
             match mapPseudonymizeRows keyMat cIdx tv.rows with
             | some outRows => .ok (.table { cols := outCols, rows := outRows }) w2

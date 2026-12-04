@@ -32,6 +32,26 @@ use crate::vm::instant::{
 };
 use crate::vm::{VmConfig, run_exec_program_vm};
 
+fn untrusted_text_handle(text: &str) -> String {
+    use crate::formats::crypto::{sha256, to_hex_lower};
+    let digest = to_hex_lower(&sha256(text.as_bytes()));
+    format!(
+        "[UNTRUSTED_TEXT:sha256:{}:len={}]",
+        &digest[..12],
+        text.len()
+    )
+}
+
+fn mask_untrusted_text(value: &mut Val) {
+    let cell = match value {
+        Val::OptSome(inner) => inner.as_mut(),
+        other => other,
+    };
+    if let Val::Text(text) = cell {
+        *text = untrusted_text_handle(text);
+    }
+}
+
 const MAX_PAGE_LIMIT: usize = 100;
 
 fn schema_column_fields(
@@ -527,21 +547,21 @@ impl McpServer {
         )?;
         let (val, ret_lty, layouts) = self.eval_checked_pipeline(&loaded, pipeline)?;
 
-        // IRON-CLAD PRIVACY FIREWALL: block implicit filter/order/group side channels.
+        let untrusted = TagSet::singleton("untrusted");
         if let Ty::Table(ref tt) = ret_lty.ty {
-            if !tt.row_tags.is_empty() {
+            if !tt.row_tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query with row-level sensitive taint [{}] (filter/group on sensitive data requires `suppress_small_groups` or removing sensitive predicates)",
                     tt.row_tags.elems().join(", ")
                 ));
             }
-            if !tt.order_tags.is_empty() {
+            if !tt.order_tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query with sensitive sort ordering [{}] (sorting by sensitive columns leaks ordering)",
                     tt.order_tags.elems().join(", ")
                 ));
             }
-            if !ret_lty.tags.is_empty() {
+            if !ret_lty.tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query carrying outer sensitive taint [{}]",
                     ret_lty.tags.elems().join(", ")
@@ -560,14 +580,25 @@ impl McpServer {
                     (tv.rows.len(), tv)
                 }
             };
-            let safe_tv = redact_table_for_output(&tv, tt, &ret_lty.tags, &TagSet::empty());
             let page = TableVal {
-                cols: safe_tv.cols,
-                rows: safe_tv.rows.into_iter().skip(offset).take(limit).collect(),
+                cols: tv.cols,
+                rows: tv.rows.into_iter().skip(offset).take(limit).collect(),
             };
-            let page_len = page.rows.len();
+            let mut safe_page = redact_table_for_output(&page, tt, &ret_lty.tags, &untrusted);
+            let outer = tt.row_tags.union(&tt.order_tags).union(&ret_lty.tags);
+            for (index, (static_col, runtime_col)) in tt.cols.iter().zip(&page.cols).enumerate() {
+                let tags = static_col.tags.union(&runtime_col.tags).union(&outer);
+                if tags == untrusted {
+                    for row in &mut safe_page.rows {
+                        if let Some(cell) = row.cells.get_mut(index) {
+                            mask_untrusted_text(cell);
+                        }
+                    }
+                }
+            }
+            let page_len = safe_page.rows.len();
             let page_rows =
-                parse_json(&format_json_array_table(&page)).map_err(|e| e.to_string())?;
+                parse_json(&format_json_array_table(&safe_page)).map_err(|e| e.to_string())?;
             let cols: Vec<JsonValue> = tt
                 .cols
                 .iter()
@@ -606,7 +637,17 @@ impl McpServer {
         }
 
         if !ret_lty.tags.is_empty() {
-            let marker = redact_tags(&ret_lty.tags);
+            let marker = match &val {
+                Val::Text(text) if ret_lty.tags == untrusted => {
+                    JsonValue::Str(untrusted_text_handle(text))
+                }
+                Val::OptSome(cell) if ret_lty.tags == untrusted => match cell.as_ref() {
+                    Val::Text(text) => JsonValue::Str(untrusted_text_handle(text)),
+                    _ => JsonValue::Str(redact_tags(&ret_lty.tags)),
+                },
+                Val::OptNone if ret_lty.tags == untrusted => JsonValue::Null,
+                _ => JsonValue::Str(redact_tags(&ret_lty.tags)),
+            };
             return Ok(JsonValue::Object(vec![
                 ("kind".to_string(), JsonValue::Str("scalar".to_string())),
                 (
@@ -614,7 +655,7 @@ impl McpServer {
                     JsonValue::Str(format_lty_human(&ret_lty)),
                 ),
                 ("redacted".to_string(), JsonValue::Bool(true)),
-                ("value".to_string(), JsonValue::Str(marker)),
+                ("value".to_string(), marker),
             ]));
         }
 

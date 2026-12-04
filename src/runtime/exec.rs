@@ -7474,7 +7474,7 @@ impl<'a> Evaluator<'a> {
                 let mut tv = tv;
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    tv.cols[idx].tags = TagSet::empty();
+                    tv.cols[idx].tags = tv.cols[idx].tags.structurally_cleared(&tv.cols[idx].tags);
                     for r in &mut tv.rows {
                         r.cells[idx] = Val::Text(replacement.clone());
                     }
@@ -7522,9 +7522,8 @@ impl<'a> Evaluator<'a> {
                 }
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    for tag in clears {
-                        tv.cols[idx].tags = tv.cols[idx].tags.remove(tag);
-                    }
+                    let clears = TagSet::of_list(clears.clone());
+                    tv.cols[idx].tags = tv.cols[idx].tags.structurally_cleared(&clears);
                     let mode = self.ew.pseudonymize_mode;
                     for r in &mut tv.rows {
                         let tok = match mode {

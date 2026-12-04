@@ -781,7 +781,7 @@ def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List 
   | .reportAddCallout _ | .reportAddProfile | .reportAddTabs =>
     checkExtPrimOpReportMisc prog pc op args 
 
-def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
+def checkPrimOpTypes (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
     Except String LTy :=
   match op, args with
   | .someVal inner, [a] =>
@@ -959,6 +959,39 @@ def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
   | _, _ => .error "ill-typed primitive operation"
 
 /-! ## `RowExpr` Static Checker -/
+
+def validatesUntrustedPrim : PrimOp → Bool
+  | .emptyText | .listLen | .listEmpty | .tableCount | .ext .textLen
+  | .ext .tryParseDate | .ext .tryParseInt | .ext .tryParseDecimal | .ext .tryParseFloat
+  | .ext .tableEmpty | .ext (.tableColSum _) | .ext (.tableColMean _)
+  | .ext (.tableColStddev _) => true
+  | .ext (.scalarStdlib op) =>
+    match op with
+    | .jsonInt | .jsonDecimal | .jsonFloat | .jsonBool | .dateParse | .timestampParse => true
+    | _ => false
+  | _ => false
+
+def validatedPrimType (pc : TagSet) (op : PrimOp) (raw : LTy) : LTy :=
+  if validatesUntrustedPrim op then .mk raw.ty ((raw.tags.remove "untrusted").union pc) else raw
+
+theorem validatedPrimType_ty (pc : TagSet) (op : PrimOp) (raw : LTy) :
+    (validatedPrimType pc op raw).ty = raw.ty := by
+  unfold validatedPrimType
+  split <;> rfl
+
+def checkPrimOp (prog : Program) (pc : TagSet) (op : PrimOp) (args : List LTy) :
+    Except String LTy := do
+  let raw ← checkPrimOpTypes prog pc op args
+  pure (validatedPrimType pc op raw)
+
+theorem checkPrimOp_result {prog : Program} {pc : TagSet} {op : PrimOp}
+    {args : List LTy} {lty : LTy} (h : checkPrimOp prog pc op args = .ok lty) :
+    ∃ raw, checkPrimOpTypes prog pc op args = .ok raw ∧ validatedPrimType pc op raw = lty := by
+  unfold checkPrimOp at h
+  cases hc : checkPrimOpTypes prog pc op args <;>
+    simp_all [bind, Except.bind, pure, Except.pure]
+
+
 
 mutual
 def checkRowExpr (prog : Program) (env : TyEnv) (cols : List ColSpec) (re : RowExpr) :
@@ -1592,7 +1625,7 @@ def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostO
   | .localSocketDeleteJson | .jsonParseTable _ | .jsonHas | .jsonBoolAt | .jsonTextAt | .jsonIntAt =>
     checkExtHostOpNetJson prog pc op args 
 
-def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (args : List LTy) :
+def checkHostOpTypes (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (args : List LTy) :
     Except String LTy :=
   match op, args with
   | .argsGet, [.mk .args capTs] =>
@@ -1722,6 +1755,122 @@ def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp) (ar
   | .ext extOp, _ => checkExtHostOp prog pc inSpec extOp args
   | _, _ => .error "ill-typed HostOp"
 
+private def interpretingArgs : HostOp → List Nat
+  | .readCsv _ | .readParquet _ | .readArrow _ | .writeFile | .writeReportHtml
+  | .writeParquet | .writeArrow | .writeXlsx | .httpsGetJson => [1]
+  | .ext (.readXlsx _ _) | .ext .httpsGetJsonEx
+  | .ext .localHttpGetJson | .ext .localHttpDeleteJson
+  | .ext .localSocketGetJson | .ext .localSocketDeleteJson => [1, 2]
+  | .ext .httpsPostJson | .ext .httpsPutJson | .ext .localHttpPostJson | .ext .localHttpPutJson
+  | .ext .localSocketPostJson | .ext .localSocketPutJson => [1, 3]
+  | .ext (.writePrivate _) | .ext .openSqlite | .ext (.readJsonl _)
+  | .ext (.readCsvEx _ _ _ _) | .ext (.readParquetVerified _)
+  | .ext .writeCsv | .ext .writeJsonl | .ext .writeReportMarkdown | .ext .writeChartSvg
+  | .ext .s3List | .ext (.s3ReadParquet _) => [1]
+  | _ => []
+
+private def untrustedHostArg (prog : Program) (op : HostOp) (args : List LTy) : Bool :=
+  (interpretingArgs op).any (fun index =>
+    args[index]?.any (fun arg => (prog.ltyFullTags arg).mem "untrusted")) ||
+  match op, (args[2]? : Option LTy) with
+  | .ext (.writePrivate .writeXlsx), some (.mk (.map key _) _) =>
+    (prog.ltyFullTags key).mem "untrusted"
+  | _, _ => false
+
+def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp)
+    (args : List LTy) : Except String LTy :=
+  if untrustedHostArg prog op args then
+    .error "[untrusted] values cannot be used as paths, sheet names, URLs, or headers"
+  else checkHostOpTypes prog pc inSpec op args
+
+theorem checkHostOp_types {prog : Program} {pc : TagSet} {inSpec : Bool}
+    {op : HostOp} {args : List LTy} {lty : LTy}
+    (h : checkHostOp prog pc inSpec op args = .ok lty) :
+    checkHostOpTypes prog pc inSpec op args = .ok lty := by
+  unfold checkHostOp at h
+  split at h <;> first | contradiction | assumption
+
+theorem checkHostOp_mono {prog : Program} {pc : TagSet} {op : HostOp} {args : List LTy}
+    {lty : LTy} (h : checkHostOp prog pc false op args = .ok lty)
+    (ht : checkHostOpTypes prog pc true op args = .ok lty) :
+    checkHostOp prog pc true op args = .ok lty := by
+  unfold checkHostOp at h ⊢
+  split at h <;> simp_all
+
+private def untrustedCsvText : Option LTy → Bool
+  | some (.mk (.table t) outer) =>
+    t.cols.any (fun col =>
+      (col.ty == .text || col.ty == .option .text) &&
+      (outer.mem "untrusted" || col.tags.mem "untrusted"))
+  | _ => false
+
+private def literalTrue : Option Expr → Bool
+  | some (.lit (.bool true)) => true
+  | _ => false
+
+def checkCsvGuard (table : Option LTy) (sanitize : Option Expr) (result : Except String LTy)
+    : Except String LTy :=
+  if untrustedCsvText table && !literalTrue sanitize then
+    .error "CSV output contains [untrusted] text; pass sanitize_formulas: true"
+  else result
+
+theorem checkCsvGuard_ok {table : Option LTy} {sanitize : Option Expr}
+    {result : Except String LTy} {lty : LTy}
+    (h : checkCsvGuard table sanitize result = .ok lty) : result = .ok lty := by
+  unfold checkCsvGuard at h
+  split at h <;> first | contradiction | assumption
+
+theorem checkCsvGuard_congr {table : Option LTy} {sanitize : Option Expr}
+    {a b : Except String LTy} {lty : LTy}
+    (h : checkCsvGuard table sanitize a = .ok lty) (hb : b = .ok lty) :
+    checkCsvGuard table sanitize b = .ok lty := by
+  unfold checkCsvGuard at h ⊢
+  split at h <;> simp_all
+
+def checkPrimExpression (prog : Program) (pc : TagSet) (op : PrimOp)
+    (args : List Expr) (ltys : List LTy) : Except String LTy :=
+  if op == .ext .formatCsv then
+    checkCsvGuard ltys.head? args[1]? (checkPrimOp prog pc op ltys)
+  else checkPrimOp prog pc op ltys
+
+def checkHostExpression (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp)
+    (args : List Expr) (ltys : List LTy) : Except String LTy :=
+  if op == .ext .writeCsv then
+    checkCsvGuard ltys[2]? args[4]? (checkHostOp prog pc inSpec op ltys)
+  else checkHostOp prog pc inSpec op ltys
+
+theorem checkPrimExpression_ok {prog : Program} {pc : TagSet} {op : PrimOp}
+    {args : List Expr} {ltys : List LTy} {lty : LTy}
+    (h : checkPrimExpression prog pc op args ltys = .ok lty) :
+    checkPrimOp prog pc op ltys = .ok lty := by
+  unfold checkPrimExpression at h
+  split at h
+  · exact checkCsvGuard_ok h
+  · exact h
+
+theorem checkHostExpression_ok {prog : Program} {pc : TagSet} {inSpec : Bool} {op : HostOp}
+    {args : List Expr} {ltys : List LTy} {lty : LTy}
+    (h : checkHostExpression prog pc inSpec op args ltys = .ok lty) :
+    checkHostOp prog pc inSpec op ltys = .ok lty := by
+  unfold checkHostExpression at h
+  split at h
+  · exact checkCsvGuard_ok h
+  · exact h
+
+theorem checkHostExpression_congr {prog : Program} {pc : TagSet} {inSpec : Bool} {op : HostOp}
+    {args : List Expr} {ltys : List LTy} {lty : LTy}
+    (h : checkHostExpression prog pc inSpec op args ltys = .ok lty)
+    (ht : checkHostOp prog pc true op ltys = .ok lty) :
+    checkHostExpression prog pc true op args ltys = .ok lty := by
+  unfold checkHostExpression at h ⊢
+  split at h
+  · rename_i he
+    simp only [he, ↓reduceIte]
+    exact checkCsvGuard_congr h (he ▸ ht)
+  · rename_i he
+    simpa only [he, Bool.false_eq_true, ↓reduceIte] using ht
+
+
 /-! ## Relational Plan Helper Functions -/
 
 def resolveJoinPairs (lTT rTT : TableTy) (on : JoinOn) : Except String (List (ColSpec × ColSpec)) :=
@@ -1805,37 +1954,37 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
   let baseCtx := inTT.rowTags.union ordTags
   match item.op, item.arg with
   | .count, none =>
-    .ok { name := item.name, ty := .int, tags := baseCtx, bucketed := false, aggKind := kind }
+    .ok { name := item.name, ty := .int, tags := baseCtx.remove "untrusted", bucketed := false, aggKind := kind }
   | .countIf, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     if decide (sTy = .bool) then
-      .ok { name := item.name, ty := .int, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .int, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     else .error "countIf requires Bool predicate argument"
   | .countDistinct, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     if isEquatableTy sTy.toTy then
-      .ok { name := item.name, ty := .int, tags := (rTags.union (sTy.fullTags prog.datas)).union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .int, tags := ((rTags.union (sTy.fullTags prog.datas)).union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     else .error "countDistinct requires equatable argument"
   | .sum, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     match numericCoreOfScalar? sTy with
     | some numTy =>
-      .ok { name := item.name, ty := numTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := numTy, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     | none => .error "sum requires numeric argument"
   | .mean, some re
   | .median, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     match numericCoreOfScalar? sTy with
     | some .int =>
-      .ok { name := item.name, ty := .option .float, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .option .float, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     | some numTy =>
-      .ok { name := item.name, ty := .option numTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .option numTy, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     | none => .error "mean/median requires numeric argument"
   | .stddev, some re
   | .variance, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     if (numericCoreOfScalar? sTy).isSome then
-      .ok { name := item.name, ty := .option .float, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .option .float, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     else .error "stddev/variance requires numeric argument"
   | .percentile p, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
@@ -1843,14 +1992,15 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
     if pf.isNaN || pf < 0.0 || pf > 1.0 then
       .error "percentile parameter p must be finite in [0.0, 1.0]"
     else if (numericCoreOfScalar? sTy).isSome then
-      .ok { name := item.name, ty := .option .float, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .option .float, tags := (rTags.union baseCtx).remove "untrusted", bucketed := false, aggKind := kind }
     else .error "percentile requires numeric argument"
   | .min, some re
   | .max, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     let bTy := baseOfScalar sTy
     if isOrderedScalarTy bTy.toTy then
-      .ok { name := item.name, ty := .option bTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+      .ok { name := item.name, ty := .option bTy, tags := (if bTy = .text then rTags.union baseCtx else
+        (rTags.union baseCtx).remove "untrusted"), bucketed := false, aggKind := kind }
     else .error "min/max requires ordered scalar argument"
   | .first, some re
   | .last, some re => do
@@ -1916,7 +2066,7 @@ def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item :
         let newCol : ColSpec := {
           name := name
           ty := .text
-          tags := srcCol.tags
+          tags := srcCol.tags.remove "untrusted"
           bucketed := true
           aggKind := .raw
         }
@@ -1933,7 +2083,7 @@ def applyDeriveItem (prog : Program) (env : TyEnv) (cols : List ColSpec) (item :
         let newCol : ColSpec := {
           name := name
           ty := .text
-          tags := srcCol.tags
+          tags := srcCol.tags.remove "untrusted"
           bucketed := true
           aggKind := .raw
         }
@@ -2459,7 +2609,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
     match inferQuickPlanLTy prog env curPc skipLabels p with
     | some (.mk (.table tt) _) =>
       let outCols := tt.cols.map (fun c =>
-        if c.name == col then { c with ty := .text, tags := curPc, bucketed := false, aggKind := .raw }
+        if c.name == col then { c with ty := .text, tags := (c.tags.structurallyCleared c.tags).union curPc, bucketed := false, aggKind := .raw }
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
     | _ => none
@@ -2469,7 +2619,7 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
       let clearSet := TagSet.ofList clears
       let outCols := tt.cols.map (fun c =>
         if c.name == col then
-          { c with ty := .text, tags := (c.tags.diff clearSet).union curPc, bucketed := false, aggKind := .raw }
+          { c with ty := .text, tags := (c.tags.structurallyCleared clearSet).union curPc, bucketed := false, aggKind := .raw }
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
     | _ => none
@@ -2725,7 +2875,7 @@ def checkExpr (prog : Program) (env : TyEnv) (jenv : JoinEnv) (pc : TagSet) (inS
       .error "non-tail jump inside primitive arguments"
     else do
       let argLTys ← checkExprList prog env pc inSpec args
-      checkPrimOp prog pc op argLTys
+      checkPrimExpression prog pc op args argLTys
   | .rel plan => do
     if !noFreeJumpsPlan plan then
       .error "non-tail jump inside relational plan"
@@ -2737,7 +2887,7 @@ def checkExpr (prog : Program) (env : TyEnv) (jenv : JoinEnv) (pc : TagSet) (inS
       .error "non-tail jump inside host arguments"
     else do
       let argLTys ← checkExprList prog env pc inSpec args
-      checkHostOp prog pc inSpec op argLTys
+      checkHostExpression prog pc inSpec op args argLTys
   | .stop _ detail => do
     match detail with
     | none => .ok (.mk .unit pc)
@@ -3408,7 +3558,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
         if decide (targetCol.ty = .text) || decide (targetCol.ty = .option .text) then
           let outCols := tt.cols.map (fun c =>
             if c.name == col then
-              { c with ty := .text, tags := pc, bucketed := false, aggKind := .raw }
+              { c with ty := .text, tags := (c.tags.structurallyCleared c.tags).union pc, bucketed := false, aggKind := .raw }
             else { c with aggKind := .raw })
           .ok (.table {
             cols := outCols
@@ -3433,7 +3583,7 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
         | some targetCol =>
           if isEquatableTy targetCol.ty.toTy &&
              secLTy.tags.subset ((TagSet.singleton "secret").union pc) then
-            let clearedTags := ((prog.colFullTags targetCol).diff clearSet).union pc
+            let clearedTags := ((prog.colFullTags targetCol).structurallyCleared clearSet).union pc
             let outCols := tt.cols.map (fun c =>
               if c.name == col then
                 { c with ty := .text, tags := clearedTags, bucketed := false, aggKind := .raw }

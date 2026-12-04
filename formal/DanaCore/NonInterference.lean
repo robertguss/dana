@@ -1176,8 +1176,13 @@ def planSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
     planSuppressSafe prog L env pc p && exprSuppressSafe prog L env pc sec
 end
 
+private def confidentialityObserver (prog : Program) (L : TagSet) : Bool :=
+  progDatasSortableForNI prog L && L.mem "untrusted"
+
+def publicObserver : TagSet := TagSet.singleton "untrusted"
+
 def progSafeForNI (prog : Program) (L : TagSet) : Bool :=
-  progDatasSortableForNI prog L &&
+  confidentialityObserver prog L &&
   prog.datas.all (fun d => d.ctors.all (fun c => ltyListSinksAllowed L c.fields)) &&
   prog.consts.all (fun c => ltySinksAllowed L c.lty && litSafeForNI L c.value) &&
   prog.funs.all (fun f =>
@@ -1186,6 +1191,37 @@ def progSafeForNI (prog : Program) (L : TagSet) : Bool :=
      ltySinksAllowed L f.ret &&
      exprSafeForNI L f.body &&
      exprSuppressSafe prog L f.params.reverse f.pc f.body))
+
+private theorem dataSortable_of_safe {prog : Program} {L : TagSet}
+    (h : progSafeForNI prog L = true) : progDatasSortableForNI prog L = true := by
+  simp only [progSafeForNI, confidentialityObserver, Bool.and_eq_true] at h
+  exact h.1.1.1.1
+
+private theorem untrustedObservable_of_safe {prog : Program} {L : TagSet}
+    (h : progSafeForNI prog L = true) : L.mem "untrusted" = true := by
+  simp only [progSafeForNI, confidentialityObserver, Bool.and_eq_true] at h
+  exact h.1.1.1.2
+
+private theorem remove_untrusted_subset_iff {a L : TagSet}
+    (h : L.mem "untrusted" = true) : (a.remove "untrusted").subset L = true ↔ a.subset L = true := by
+  rw [TagSet.subset_iff, TagSet.subset_iff]
+  constructor
+  · intro hsub t ht
+    by_cases he : t = "untrusted"
+    · simpa [he] using h
+    · exact hsub t (by simp [ht, he])
+  · intro hsub t ht
+    rw [TagSet.mem_remove, Bool.and_eq_true] at ht
+    exact hsub t ht.1
+
+
+private theorem remove_untrusted_nontext_subset_iff {a L : TagSet} {ty : ScalarTy}
+    (h : L.mem "untrusted" = true) :
+    (if ty = .text then a else a.remove "untrusted").subset L = true ↔ a.subset L = true := by
+  split
+  · rfl
+  · exact remove_untrusted_subset_iff h
+
 
 mutual
 theorem checkExpr_noSpecCalls {prog : Program} :
@@ -1721,15 +1757,15 @@ private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op
   | reportAddCallout _ | reportAddProfile | reportAddTabs =>
     exact checkExtPrimOpReportMisc_sinksAllowed hchk
 
-theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
+theorem checkPrimOpTypes_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
     {args : List LTy} {lty : LTy}
     (hprog : progSafeForNI prog L = true)
     (hsafe : primOpSafeForNI L op = true)
     (hargs : ltyListSinksAllowed L args = true)
-    (hchk : checkPrimOp prog pc op args = .ok lty) :
+    (hchk : checkPrimOpTypes prog pc op args = .ok lty) :
     ltySinksAllowed L lty = true := by
   have hargs0 := hargs
-  unfold checkPrimOp at hchk
+  unfold checkPrimOpTypes at hchk
   split at hchk
   all_goals (
     repeat (
@@ -1758,6 +1794,19 @@ theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
     | exact (by rw [← tySinksAllowed_ty]; simp only [Bool.and_eq_true] at *; rcases ‹((_ ∧ _) ∧ _) ∧ _› with ⟨⟨⟨_, _⟩, hsub⟩, _⟩; exact tyTagSubtype_imp_tySinksAllowed L hsub)
     | exact checkExtPrimOp_sinksAllowed hprog hargs0 ‹checkExtPrimOp _ _ _ _ = .ok _›
   )
+
+theorem checkPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op : PrimOp}
+    {args : List LTy} {lty : LTy}
+    (hprog : progSafeForNI prog L = true) (hsafe : primOpSafeForNI L op = true)
+    (hargs : ltyListSinksAllowed L args = true)
+    (hchk : checkPrimOp prog pc op args = .ok lty) : ltySinksAllowed L lty = true := by
+  rcases checkPrimOp_result hchk with ⟨raw, hraw, rfl⟩
+  cases raw with
+  | mk ty tags =>
+    have hb := checkPrimOpTypes_sinksAllowed hprog hsafe hargs hraw
+    unfold validatedPrimType
+    split <;> exact hb
+
 
 private theorem checkExtHostOpWritePrivate_sinksAllowed {prog : Program} {L pc : TagSet}
     {tg : WritePrivateTarget} {args : List LTy} {lty : LTy}
@@ -1878,21 +1927,22 @@ theorem checkHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {inSpec : Bool
     (hargs : ltyListSinksAllowed L args = true)
     (hchk : checkHostOp prog pc inSpec op args = .ok lty) :
     ltySinksAllowed L lty = true := by
+  replace hchk := checkHostOp_types hchk
   cases op with
   | ext eop =>
     dsimp only [hostOpSafeForNI] at hsafe
-    unfold checkHostOp at hchk
+    unfold checkHostOpTypes at hchk
     exact checkExtHostOp_sinksAllowed hsafe hchk
   | declassifyApprove clearTags =>
     cases args with
     | cons a1 tl1 => cases tl1 with
       | cons a2 tl2 => cases tl2 with
         | cons a3 tl3 => cases tl3 with
-          | cons _ _ => simp [checkHostOp] at hchk
+          | cons _ _ => simp [checkHostOpTypes] at hchk
           | nil =>
             cases a1 with | mk ty1 _ =>
             cases a3 with | mk ty3 _ =>
-            cases ty1 <;> cases ty3 <;> simp only [checkHostOp] at hchk <;> try contradiction
+            cases ty1 <;> cases ty3 <;> simp only [checkHostOpTypes] at hchk <;> try contradiction
             simp only [bind, Except.bind] at hchk
             repeat ((try dsimp only at hchk); split at hchk <;> try contradiction)
             injection hchk with h; subst h
@@ -1900,11 +1950,11 @@ theorem checkHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {inSpec : Bool
             rw [ltyListSinksAllowed, ltyListSinksAllowed, ltySinksAllowed, ltySinksAllowed,
               Bool.and_eq_true, Bool.and_eq_true] at hargs
             exact stripTagsFromTy_sinksAllowed L clearTags ty2 hargs.2.1
-        | nil => simp [checkHostOp] at hchk
-      | nil => simp [checkHostOp] at hchk
-    | nil => simp [checkHostOp] at hchk
+        | nil => simp [checkHostOpTypes] at hchk
+      | nil => simp [checkHostOpTypes] at hchk
+    | nil => simp [checkHostOpTypes] at hchk
   | _ =>
-    unfold checkHostOp at hchk
+    unfold checkHostOpTypes at hchk
     split at hchk
     all_goals (try (simp [hostOpSafeForNI] at hsafe))
     all_goals (
@@ -2456,7 +2506,7 @@ theorem checkExpr_sinksAllowed {prog : Program} {L : TagSet}
     | error _ => simp [ha] at hchk
     | ok argLTys =>
       simp only [ha] at hchk
-      exact checkPrimOp_sinksAllowed hprog hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) hchk
+      exact checkPrimOp_sinksAllowed hprog hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) (checkPrimExpression_ok hchk)
   | env, _, pc, inSpec, .rel plan, _, _, _, _, _, hchk => by
     unfold checkExpr at hchk
     split at hchk <;> try contradiction
@@ -2475,7 +2525,7 @@ theorem checkExpr_sinksAllowed {prog : Program} {L : TagSet}
     | error _ => simp [ha] at hchk
     | ok argLTys =>
       simp only [ha] at hchk
-      exact checkHostOp_sinksAllowed hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) hchk
+      exact checkHostOp_sinksAllowed hs.1 (checkExprList_sinksAllowed hprog henv hs.2 hns ha) (checkHostExpression_ok hchk)
   | env, _, pc, inSpec, .stop _ detail, _, _, _, _, _, hchk => by
     unfold checkExpr at hchk
     cases detail with
@@ -3732,6 +3782,7 @@ theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : 
     (hchk : checkHostOp prog pc inSpec op argLTys = .ok lty) :
     outcomeValSafe L (evalHostOp prog op args w) ∧
     (pc.subset L = false → outcomeWorldEq w (evalHostOp prog op args w)) := by
+  replace hchk := checkHostOp_types hchk
   refine ⟨evalHostOp_valSafe hsafeOp hargSafe, ?_⟩
   intro hpcF
   unfold evalHostOp
@@ -3741,9 +3792,9 @@ theorem evalHostOp_safe_and_confined {prog : Program} {L pc : TagSet} {inSpec : 
     first
     | rfl
     | trivial
-    | exact evalExtHostOp_confined hsafeOp hargSinks (by unfold checkHostOp at hchk; exact hchk) hpcF
+    | exact evalExtHostOp_confined hsafeOp hargSinks (by unfold checkHostOpTypes at hchk; exact hchk) hpcF
     | (exfalso
-       unfold checkHostOp at hchk
+       unfold checkHostOpTypes at hchk
        split at hchk <;> try contradiction
        simp only [ltyListSinksAllowed, ltySinksAllowed, tySinksAllowed, Bool.and_eq_true] at hargSinks
        simp only [bind, Except.bind] at hchk
@@ -5388,7 +5439,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
           have haWf := evalSeq_sound (eval fuel' prog env pc)
             (fun w' e' eLTy hw' he' => hsound.2.2.1 hprog env [] pc inSpec w' e' eLTy henvWf hw' he') hwWf ha
           have hdSortable : progDatasSortableForNI prog L = true := by
-            simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+            exact dataSortable_of_safe hsafeProg
           cases hseqOut : evalSeq (eval fuel' prog env pc) w args with
           | aborted out => dsimp only; rw [hseqOut] at hseq; exact hseq
           | ok vs w1 =>
@@ -5425,7 +5476,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
           | aborted out => dsimp only; rw [hseqOut] at hseq; exact hseq
           | ok vs w1 =>
             rw [hseqOut] at hseq; dsimp only
-            rcases evalHostOp_safe_and_confined hesafe.1 hargSinks hseq.1 hchk (w := w1) with ⟨hhSafe, hhConf⟩
+            rcases evalHostOp_safe_and_confined hesafe.1 hargSinks hseq.1 (checkHostExpression_ok hchk) (w := w1) with ⟨hhSafe, hhConf⟩
             refine ⟨hhSafe, evalHostOp_noSpecCalls hesafe.1 hseq.2.1, fun hpcF => ?_⟩
             have hw1Eq : w1 = w := hseq.2.2.2 hpcF; subst hw1Eq
             exact hhConf hpcF
@@ -7358,11 +7409,11 @@ private theorem checkExtPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op
   | reportAddCallout _ | reportAddProfile | reportAddTabs =>
     exact checkExtPrimOpReportMisc_pc_subset_tags hchk
 
-theorem checkPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : PrimOp}
+theorem checkPrimOpTypes_pc_subset_tags {prog : Program} {pc : TagSet} {op : PrimOp}
     {args : List LTy} {lty : LTy}
-    (hchk : checkPrimOp prog pc op args = .ok lty) :
+    (hchk : checkPrimOpTypes prog pc op args = .ok lty) :
     pc.subset lty.tags = true := by
-  unfold checkPrimOp at hchk
+  unfold checkPrimOpTypes at hchk
   split at hchk
   all_goals try contradiction
   all_goals try ((try dsimp only at hchk); split at hchk; all_goals try contradiction)
@@ -7373,6 +7424,18 @@ theorem checkPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : PrimOp}
     | exact checkExtPrimOp_pc_subset_tags ‹checkExtPrimOp _ _ _ _ = .ok _›
     | (injection hchk with h; subst h; (try repeat rw [LTy.tags_addTags]); rw [TagSet.subset_iff]; intro t ht; simp [LTy.tags, TagSet.mem_union, ht])
   )
+
+theorem checkPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op : PrimOp}
+    {args : List LTy} {lty : LTy}
+    (hchk : checkPrimOp prog pc op args = .ok lty) : pc.subset lty.tags = true := by
+  rcases checkPrimOp_result hchk with ⟨raw, hraw, rfl⟩
+  unfold validatedPrimType
+  split
+  · rw [TagSet.subset_iff]
+    intro tag h
+    simp [LTy.tags, TagSet.mem_union, h]
+  · exact checkPrimOpTypes_pc_subset_tags hraw
+
 
 private theorem checkExtHostOpWritePrivate_pc_subset_tags {prog : Program} {pc : TagSet}
     {tg : WritePrivateTarget} {args : List LTy} {lty : LTy}
@@ -7486,7 +7549,8 @@ theorem checkHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {inSpec : Bool
     {op : HostOp} {args : List LTy} {lty : LTy}
     (hchk : checkHostOp prog pc inSpec op args = .ok lty) :
     pc.subset lty.tags = true := by
-  unfold checkHostOp at hchk
+  replace hchk := checkHostOp_types hchk
+  unfold checkHostOpTypes at hchk
   split at hchk
   all_goals (
     repeat (
@@ -7694,7 +7758,7 @@ theorem checkExpr_pc_subset_tags {prog : Program} :
     split at hchk <;> try contradiction
     simp only [bind, Except.bind] at hchk
     cases ha : checkExprList prog env pc inSpec args <;> rw [ha] at hchk <;> try contradiction
-    exact checkPrimOp_pc_subset_tags hchk
+    exact checkPrimOp_pc_subset_tags (checkPrimExpression_ok hchk)
   | env, _, pc, inSpec, .rel plan, _, _, hchk => by
     unfold checkExpr at hchk
     split at hchk <;> try contradiction
@@ -7707,7 +7771,7 @@ theorem checkExpr_pc_subset_tags {prog : Program} :
     split at hchk <;> try contradiction
     simp only [bind, Except.bind] at hchk
     cases ha : checkExprList prog env pc inSpec args <;> rw [ha] at hchk <;> try contradiction
-    exact checkHostOp_pc_subset_tags hchk
+    exact checkHostOp_pc_subset_tags (checkHostExpression_ok hchk)
   | env, _, pc, inSpec, .stop _ detail, _, _, hchk => by
     unfold checkExpr at hchk
     cases detail with
@@ -8181,7 +8245,7 @@ private theorem flattenValLists_equiv {prog : Program} {L : TagSet} {elemLTy : L
 private theorem buildPairs_equiv {prog : Program} {L : TagSet} {kLTy vLTy : LTy} :
     ∀ {vs1 vs2 : List Val} {ltys : List LTy} {ps1 ps2 : List (Val × Val)},
       ValListEquiv prog L vs1 vs2 ltys →
-      checkPrimOp.checkPairs kLTy vLTy ltys = true →
+      checkPrimOpTypes.checkPairs kLTy vLTy ltys = true →
       buildPairs vs1 = some ps1 →
       buildPairs vs2 = some ps2 →
       ValPairsEquiv prog L ps1 ps2 kLTy vLTy
@@ -8189,9 +8253,9 @@ private theorem buildPairs_equiv {prog : Program} {L : TagSet} {kLTy vLTy : LTy}
     injection hb1 with h1; injection hb2 with h2; subst h1; subst h2
     exact .nil kLTy vLTy
   | [_], [_], [_], _, _, _, hcp, _, _ => by
-    simp [checkPrimOp.checkPairs] at hcp
+    simp [checkPrimOpTypes.checkPairs] at hcp
   | _ :: _ :: _, _ :: _ :: _, _ :: _ :: _, _, _, .cons hk (.cons hv htl), hcp, hb1, hb2 => by
-    simp only [checkPrimOp.checkPairs, Bool.and_eq_true] at hcp
+    simp only [checkPrimOpTypes.checkPairs, Bool.and_eq_true] at hcp
     simp only [buildPairs, Option.map_eq_some_iff] at hb1 hb2
     rcases hb1 with ⟨tl1, htl1, rfl⟩
     rcases hb2 with ⟨tl2, htl2, rfl⟩
@@ -10606,22 +10670,21 @@ private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimO
     exact evalExtPrimOpReportMisc_ni hd hargs hchk hwf1 hlow hev1 hev2
 
 set_option maxHeartbeats 400000 in
-theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
+theorem evalPrimOpTypes_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
     (hsafeProg : progSafeForNI prog L = true)
     (hargs : ValListEquiv prog L vs1 vs2 argLTys)
-    (hchk : checkPrimOp prog pc op argLTys = .ok lty)
+    (hchk : checkPrimOpTypes prog pc op argLTys = .ok lty)
     (hev1 : evalPrimOp op vs1 = .ok v1)
     (hev2 : evalPrimOp op vs2 = .ok v2) :
     ValEquiv prog L v1 v2 lty := by
   have hd : progDatasSortableForNI prog L = true := by
-    simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg
-    exact hsafeProg.1.1.1
+    exact dataSortable_of_safe hsafeProg
   have hwf1 : ValWf prog v1 lty.ty := by
-    have hs := evalPrimOp_sound hchk hargs.wf_left
+    have hs := evalPrimOpTypes_sound hchk hargs.wf_left
     rw [hev1] at hs; cases hs; assumption
   have hwf2 : ValWf prog v2 lty.ty := by
-    have hs := evalPrimOp_sound hchk hargs.wf_right
+    have hs := evalPrimOpTypes_sound hchk hargs.wf_right
     rw [hev2] at hs; cases hs; assumption
   have hsafe1 : valSafeForNI L v1 = true := evalPrimOp_safeForNI hd hargs.safe_left hargs.wf_left hev1
   have hsafe2 : valSafeForNI L v2 = true := evalPrimOp_safeForNI hd hargs.safe_right hargs.wf_right hev2
@@ -10685,7 +10748,7 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
     subst haEq; subst hbEq
     rw [hev1] at hev2; injection hev2 with hvEq; subst hvEq
     exact ValPayloadEquiv.refl_of_sortable hd hwf1 hsRet
-  unfold checkPrimOp at hchk
+  unfold checkPrimOpTypes at hchk
   split at hchk
   -- 1. someVal
   · split at hchk <;> try contradiction
@@ -11191,6 +11254,24 @@ theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
   -- 63. error catch-all
   · contradiction
 
+theorem evalPrimOp_ni {prog : Program} {L pc : TagSet} {op : PrimOp}
+    {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy} {v1 v2 : Val}
+    (hsafeProg : progSafeForNI prog L = true)
+    (hargs : ValListEquiv prog L vs1 vs2 argLTys)
+    (hchk : checkPrimOp prog pc op argLTys = .ok lty)
+    (hev1 : evalPrimOp op vs1 = .ok v1)
+    (hev2 : evalPrimOp op vs2 = .ok v2) : ValEquiv prog L v1 v2 lty := by
+  rcases checkPrimOp_result hchk with ⟨raw, hraw, rfl⟩
+  have hv := evalPrimOpTypes_ni hsafeProg hargs hraw hev1 hev2
+  unfold validatedPrimType
+  split
+  · refine ValEquiv.mk_smart (lty := .mk raw.ty ((raw.tags.remove "untrusted").union pc))
+      hv.wf_left hv.wf_right hv.safe_left hv.safe_right ?_
+    intro ht
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at ht
+    exact hv.payload ((remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp ht.1)
+  · exact hv
+
 /-! ### Standalone `RowExpr` Non-Interference (`evalRowExpr_ni` & `evalRowExprList_ni`) -/
 
 def RowExprNIAt (fuel : Nat) (prog : Program) (L : TagSet) : Prop :=
@@ -11248,7 +11329,7 @@ theorem evalRowExpr_ni_all (fuel : Nat) (prog : Program) (L : TagSet) :
     · unfold RowExprNIAt
       intro hprog hsafeProg env1 env2 cols r1 r2 re sTy rTags v1 v2 henv hcols hr1Wf hr2Wf hrowEq hchk hev1 hev2
       have hd : progDatasSortableForNI prog L = true := by
-        simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+        exact dataSortable_of_safe hsafeProg
       have hchk2 : checkRowExpr prog (envToTyEnv env2) cols re = .ok (sTy, rTags) := by
         rwa [← henv.envToTyEnv_eq]
       have hwf1 : ValWf prog v1 sTy.toTy := by
@@ -12316,6 +12397,7 @@ private theorem evalExtHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool
     all_goals exact absurd hev1 evalExtHostOpNetJson_not_ok
   | fakeS3 _ _ | s3List | s3ReadParquet _ => contradiction
 
+
 set_option maxHeartbeats 400000 in
 theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
     {op : HostOp} {argLTys : List LTy} {vs1 vs2 : List Val} {lty : LTy}
@@ -12370,7 +12452,8 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
       fakeDBsEquiv := hf1 ▸ hf2 ▸ hw.fakeDBsEquiv,
       secretsLowEq := fun hl => by rw [hs1', hs2', hfs1, hfs2]; exact hw.secretsLowEq hl
     }
-  unfold checkHostOp at hchk
+  replace hchk := checkHostOp_types hchk
+  unfold checkHostOpTypes at hchk
   split at hchk
   -- 1. argsGet
   · injection hchk with hret; subst hret
@@ -14222,7 +14305,7 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
     rcases eval_preserves_db_all prog L fuel' with ⟨ihE, ihJL, ihP⟩
     have hsound := eval_fuel_sound prog fuel'
     have hdSortable : progSafeForNI prog L = true → progDatasSortableForNI prog L = true := by
-      intro hs; simp only [progSafeForNI, Bool.and_eq_true] at hs; exact hs.1.1.1
+      exact dataSortable_of_safe
     refine ⟨?_, ?_, ?_⟩
     -- 1. Expr
     · intro hprog hsafeProg env jenv pc inSpec w e lty henvWf hwWf hchk hprogDB henv hes hns hsup her
@@ -16136,14 +16219,14 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
     | some srcCol =>
       simp only [hs] at happly
       split at happly <;> try contradiction
-      let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+      let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }
       have hnextEq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c) else cols ++ [nc]) := by
         dsimp only [nc]; split at happly <;> simp_all
       rw [hnextEq]
       apply cellsEquiv_replace_or_append (newCol := nc) huniq hrow
       intro hlow
-      have hlowSrc : srcCol.tags.subset L = true := by simpa [nc] using hlow
+      have hlowSrc := (remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp hlow
       dsimp only [evalDeriveCell] at hc1 hc2
       rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlkSrc, hgetSrc⟩
       rw [hlkSrc] at hc1 hc2; dsimp only at hc1 hc2
@@ -16158,7 +16241,7 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
     | some srcCol =>
       rw [hs] at happly; dsimp only at happly
       split at happly <;> try contradiction
-      let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+      let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }
       have hnextEq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
           cols.map (fun c => if c.name == nc.name then nc else c) else cols ++ [nc]) := by
         dsimp only [nc]; split at happly <;> simp_all
@@ -16168,7 +16251,7 @@ theorem deriveRowOpt_rel {fuel' : Nat} {prog : Program} {L : TagSet}
       dsimp only [evalDeriveCell] at hc1 hc2
       rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlkSrc, hgetSrc⟩
       rw [hlkSrc] at hc1 hc2; dsimp only at hc1 hc2
-      have hcellEq := hrow.getElem?_eq hgetSrc hlow
+      have hcellEq := hrow.getElem?_eq hgetSrc ((remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp hlow)
       rw [hcellEq] at hc1
       cases hg2 : r2.cells[sIdx]? <;> rw [hg2] at hc1 hc2 <;> try contradiction
       dsimp only at hc1 hc2
@@ -17131,7 +17214,7 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     rw [List.zip_cons_cons] at hev1 hev2
     unfold evalGroupAggItems at hev1 hev2; dsimp only at hev1 hev2
     have hd : progDatasSortableForNI prog L = true := by
-      simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+      exact dataSortable_of_safe hsafeProg
     have hgPerm : ∃ gRows1', List.Perm gRows1 gRows1' ∧ RelList (RowEquiv L inTT.cols) gRows1' gRows2 := by
       cases hord : inTT.orderTags.subset L <;> simp only [hord, Bool.false_eq_true, ↓reduceIte] at hgRel
       · exact hgRel
@@ -17189,7 +17272,8 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
           case countDistinct =>
             split at hhd <;> try contradiction
             injection hhd with e; subst e; dsimp only at hlow
-            simp only [AggOp.isOrderSensitive, Bool.false_eq_true, ↓reduceIte, TagSet.union_subset_iff,
+            simp only [remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg),
+              AggOp.isOrderSensitive, Bool.false_eq_true, ↓reduceIte, TagSet.union_subset_iff,
               TagSet.union_empty, Bool.and_eq_true] at hlow ⊢
             exact ⟨sTy, rTags, rfl, hlow.1.1, hlow.2, trivial⟩
           case argExtremum byCol dir =>
@@ -17205,7 +17289,9 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
             repeat (first
               | contradiction
               | (injection hhd with e; subst e; dsimp only at hlow;
-                 simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true] at hlow;
+                 simp only [remove_untrusted_nontext_subset_iff (untrustedObservable_of_safe hsafeProg),
+                   remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg),
+                   AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true] at hlow;
                  exact ⟨sTy, rTags, rfl, hlow.1, by simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true]; exact hlow.2, trivial⟩)
               | split at hhd)
           )
@@ -17278,7 +17364,7 @@ theorem evalSummarizeGroups_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     cases ht.wf2 with | table _ _ hrWf2 =>
     have hcols := fun c hc => (tableSchemaWf_cols_props hsch).2 c hc |>.1
     have hd : progDatasSortableForNI prog L = true := by
-      simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+      exact dataSortable_of_safe hsafeProg
     cases hga1 : evalGroupAggItems (evalRowExpr fuel' prog env1) tv1.cols _ (List.zip aggs aggCols) <;>
       rw [hga1] at hev1 <;> try contradiction
     cases hga2 : evalGroupAggItems (evalRowExpr fuel' prog env2) tv2.cols _ (List.zip aggs aggCols) <;>
@@ -19155,7 +19241,7 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
         henv hjenvSafe hjenvSub hw hprogDB1 hprogDB2 henvCl1 henvCl2 hesafe hens hesup her1 her2 hchk hnj1 hnj2
       have hchkOrig := hchk
       have hd : progDatasSortableForNI prog L = true := by
-        simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+        exact dataSortable_of_safe hsafeProg
       have hchk2 : checkExpr prog (envToTyEnv env2) jenv pc inSpec e = .ok lty := by
         rwa [← henv.envToTyEnv_eq]
       have henvNs1 : envNoSpecCalls prog env1 = true := envClosureSafe_imp_noSpecCalls henvCl1
@@ -20429,7 +20515,7 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               dsimp only
               rcases evalSeq_ni ihE hprog hsafeProg henv hw hprogDB1 hprogDB2 henvCl1 henvCl2
                 hesafe.2 hens hesup her1 her2 ha hseq1 hseq2 with ⟨hvsEq, hwa⟩
-              exact ⟨hwa, evalPrimOp_ni hsafeProg hvsEq hchk hp1 hp2⟩
+              exact ⟨hwa, evalPrimOp_ni hsafeProg hvsEq (checkPrimExpression_ok hchk) hp1 hp2⟩
         | rel plan =>
           dsimp only at hnj1 hnj2 ⊢
           unfold checkExpr at hchk; split at hchk <;> try contradiction
@@ -20455,6 +20541,7 @@ private theorem expr_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           unfold checkExpr at hchk; split at hchk <;> try contradiction
           simp only [bind, Except.bind] at hchk
           cases ha : checkExprList prog (envToTyEnv env1) pc inSpec args <;> rw [ha] at hchk <;> try contradiction
+          replace hchk := checkHostExpression_ok hchk
           have hargSinks := checkExprList_sinksAllowed hsafeProg (envSafeForNI_imp_tyEnv henv.safe_left) hesafe.2 hens ha
           cases hseq1 : evalSeq (eval fuel' prog env1 pc) w1 args with
           | aborted out =>
@@ -21613,7 +21700,7 @@ private theorem evalPivotLongerRows_relList {L : TagSet} {inCols : List ColSpec}
         (ih ht1 ht2)
   exact hrowsRel hrel hn1 hn2
 
-set_option maxHeartbeats 1200000 in
+set_option maxHeartbeats 2000000 in
 private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
     (ihE : ExprNIAt fuel' prog L) (ihP : PlanNIAt fuel' prog L) :
     PlanNIAt (fuel' + 1) prog L := by
@@ -21623,7 +21710,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
       intro hprog hsafeProg env1 env2 pc inSpec w1 w2 plan pTy v1 v2 w1' w2'
         henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hchk hev1 hev2
       have hd : progDatasSortableForNI prog L = true := by
-        simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
+        exact dataSortable_of_safe hsafeProg
       have hchk2 : checkPlan prog (envToTyEnv env2) pc inSpec plan = .ok pTy := by
         rwa [← henv.envToTyEnv_eq]
       have hwfOut1 := hsound.2.2.2.2 hprog env1 pc inSpec w1 plan pTy henv.wf_left hw.wf1 hchk
@@ -23392,7 +23479,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           intro hrLow; dsimp only
           exact ht.map_lowRows hrLow (fun r => { cells := r.cells.set cIdx (Val.text replacement), groupMeta := none })
             (fun r => { cells := r.cells.set cIdx (Val.text replacement), groupMeta := none }) (fun _ _ hr => by
-            apply cellsEquiv_set_at (fun c => if c.name == col then { c with ty := .text, tags := pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) cIdx hr
+            apply cellsEquiv_set_at (fun c => if c.name == col then { c with ty := .text, tags := (c.tags.structurallyCleared c.tags).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) cIdx hr
             intro i c hi
             refine ⟨fun _ _ => rfl, fun hne hsub => ?_⟩
             have hcnEq := (lookupColIdx?_props hcLk).2
@@ -23473,7 +23560,7 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
           let keyMat := match ver with
             | none => baseKeyMat
             | some vStr => vStr ++ ":" ++ baseKeyMat
-          let pColFn := fun (c : ColSpec) => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }
+          let pColFn := fun (c : ColSpec) => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).structurallyCleared clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }
           have hpRel : ∀ {rs1 rs2 o1 o2 : List TableRow},
               RelList (RowEquiv L tt.cols) rs1 rs2 →
               mapPseudonymizeRows keyMat cIdx rs1 = some o1 →
@@ -23498,14 +23585,18 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 dsimp only [pColFn] at hsub; simp only [hcnEq, beq_self_eq_true, ↓reduceIte, TagSet.union_subset_iff, Bool.and_eq_true] at hsub
                 have hcOrigLow : targetCol.tags.subset L = true :=
                   TagSet.subset_trans (prog.colTags_subset_colFullTags targetCol)
-                    (diff_subset_of_subset_L hclrL hsub.1)
+                    (by
+                      unfold TagSet.structurallyCleared at hsub
+                      split at hsub
+                      · exact (remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp hsub.1
+                      · exact diff_subset_of_subset_L hclrL hsub.1)
                 have hcellEq := hr.getElem?_eq hcGet hcOrigLow
                 rw [hg1, hg2] at hcellEq; injection hcellEq with ev; subst ev; rfl
               · have hneName : (c.name == col) = false := by
                   cases hb : (c.name == col); rfl
                   exact absurd (distinctIdents_idx_unique huniqIn hi hcGet ((beq_iff_eq.mp hb).trans hcnEq.symm)) hne
                 dsimp only [pColFn] at hsub; rw [hneName] at hsub; exact hsub
-          have hcolsMapEq : (tt.cols.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw })) =
+          have hcolsMapEq : (tt.cols.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).structurallyCleared clearSet).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw })) =
               tt.cols.map pColFn := by
             apply List.map_congr_left; intro c hc
             cases hb : (c.name == col)
@@ -23783,8 +23874,8 @@ theorem theorem2_program_noninterference_ok {prog : Program} {L : TagSet}
 theorem theorem2_public_noninterference {prog : Program}
     {w1 w2 : World} {rep1 rep2 : ExecReport} (fuel : Nat)
     (hprog : checkProgram prog = .ok ())
-    (hsafeProg : progSafeForNI prog TagSet.empty = true)
-    (hw : WorldEquiv prog TagSet.empty w1 w2)
+    (hsafeProg : progSafeForNI prog publicObserver = true)
+    (hw : WorldEquiv prog publicObserver w1 w2)
     (hpDB1 : progRespectsDB w1 prog)
     (hpDB2 : progRespectsDB w2 prog)
     (hrun1 : runProgram fuel prog w1 = .ok rep1)
@@ -23802,7 +23893,7 @@ private theorem tagSet_eq_empty_of_isEmpty {ts : TagSet} (h : ts.isEmpty = true)
 
 /-- **Theorem 2E (Automatic Sensitive Diagnostic Redaction on Explicit `Stop` Nodes):**
     Whenever an explicit `.stop kind (some dExpr)` executes from publicly equivalent states
-    (`L = TagSet.empty`) and its detail expression `dExpr` evaluates normally on both runs,
+    (`L = publicObserver`) and its detail expression `dExpr` evaluates normally on both runs,
     regardless of whether `dExpr` or `pc` is public or carries sensitive tags (`pii`,
     `ferpa`, `secret`, etc.), both executions stop with the **exact same `Bug`** (redacting
     sensitive payloads to `[REDACTED:...]` without inspecting `dVal`), preserve
@@ -23812,16 +23903,16 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
     {kind : BugKind} {dExpr : Expr} {lty : LTy} {dVal1 dVal2 : Val}
     (fuel : Nat)
     (hprog : checkProgram prog = .ok ())
-    (hsafeProg : progSafeForNI prog TagSet.empty = true)
-    (henv : EnvEquiv prog TagSet.empty env1 env2)
-    (hw : WorldEquiv prog TagSet.empty w1 w2)
+    (hsafeProg : progSafeForNI prog publicObserver = true)
+    (henv : EnvEquiv prog publicObserver env1 env2)
+    (hw : WorldEquiv prog publicObserver w1 w2)
     (hpDB1 : progRespectsDB w1 prog)
     (hpDB2 : progRespectsDB w2 prog)
-    (henvCl1 : envClosureSafe prog TagSet.empty w1 env1)
-    (henvCl2 : envClosureSafe prog TagSet.empty w2 env2)
-    (hesafe : exprSafeForNI TagSet.empty (.stop kind (some dExpr)) = true)
+    (henvCl1 : envClosureSafe prog publicObserver w1 env1)
+    (henvCl2 : envClosureSafe prog publicObserver w2 env2)
+    (hesafe : exprSafeForNI publicObserver (.stop kind (some dExpr)) = true)
     (hens : exprNoSpecCalls prog (.stop kind (some dExpr)) = true)
-    (hesup : exprSuppressSafe prog TagSet.empty (envToTyEnv env1) pc (.stop kind (some dExpr)) = true)
+    (hesup : exprSuppressSafe prog publicObserver (envToTyEnv env1) pc (.stop kind (some dExpr)) = true)
     (her1 : exprRespectsDB w1 dExpr)
     (her2 : exprRespectsDB w2 dExpr)
     (hchk : checkExpr prog (envToTyEnv env1) jenv pc inSpec (.stop kind (some dExpr)) = .ok lty)
@@ -23830,14 +23921,14 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
     ∃ b : Bug,
       eval (fuel + 1) prog env1 pc w1 (.stop kind (some dExpr)) = .stopped b w1' ∧
       eval (fuel + 1) prog env2 pc w2 (.stop kind (some dExpr)) = .stopped b w2' ∧
-      WorldEquiv prog TagSet.empty w1' w2' ∧
+      WorldEquiv prog publicObserver w1' w2' ∧
       extractReport (eval (fuel + 1) prog env1 pc w1 (.stop kind (some dExpr))) =
         extractReport (eval (fuel + 1) prog env2 pc w2 (.stop kind (some dExpr))) := by
-  have hd : progDatasSortableForNI prog TagSet.empty = true := by
-    simp only [progSafeForNI, Bool.and_eq_true] at hsafeProg; exact hsafeProg.1.1.1
-  have hdSafe : exprSafeForNI TagSet.empty dExpr = true := hesafe
+  have hd : progDatasSortableForNI prog publicObserver = true := by
+    exact dataSortable_of_safe hsafeProg
+  have hdSafe : exprSafeForNI publicObserver dExpr = true := hesafe
   have hdNs : exprNoSpecCalls prog dExpr = true := hens
-  have hdSup : exprSuppressSafe prog TagSet.empty (envToTyEnv env1) pc dExpr = true := hesup
+  have hdSup : exprSuppressSafe prog publicObserver (envToTyEnv env1) pc dExpr = true := hesup
   unfold checkExpr at hchk; dsimp only at hchk
   split at hchk <;> try contradiction
   simp only [bind, Except.bind] at hchk
@@ -23851,20 +23942,20 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
     checkExpr_inSpec_true hdChk1
   have hdTrue2 : checkExpr prog (envToTyEnv env2) [] pc true dExpr = .ok dLTy :=
     checkExpr_inSpec_true hdChk2
-  have hboth : WorldEquiv prog TagSet.empty w1' w2' ∧
+  have hboth : WorldEquiv prog publicObserver w1' w2' ∧
       formatDiagDetail ((prog.ltyFullTags dLTy).union pc) dVal1 =
         formatDiagDetail ((prog.ltyFullTags dLTy).union pc) dVal2 := by
-    cases hpc : pc.subset TagSet.empty
-    · rcases (eval_safe_and_confined_all prog TagSet.empty fuel).1 hprog hsafeProg env1 [] pc inSpec w1 dExpr dLTy
+    cases hpc : pc.subset publicObserver
+    · rcases (eval_safe_and_confined_all prog publicObserver fuel).1 hprog hsafeProg env1 [] pc inSpec w1 dExpr dLTy
         henv.wf_left henv.safe_left (envClosureSafe_imp_noSpecCalls henvCl1) rfl hw.wf1 hdSafe hdNs hdChk1 with ⟨_, _, hc1⟩
-      rcases (eval_safe_and_confined_all prog TagSet.empty fuel).1 hprog hsafeProg env2 [] pc inSpec w2 dExpr dLTy
+      rcases (eval_safe_and_confined_all prog publicObserver fuel).1 hprog hsafeProg env2 [] pc inSpec w2 dExpr dLTy
         henv.wf_right henv.safe_right (envClosureSafe_imp_noSpecCalls henvCl2) rfl hw.wf2 hdSafe hdNs hdChk2 with ⟨_, _, hc2⟩
       have hw1Eq : w1' = w1 := by have h := hc1 hpc; rw [hevD1] at h; exact h
       have hw2Eq : w2' = w2 := by have h := hc2 hpc; rw [hevD2] at h; exact h
       subst hw1Eq; subst hw2Eq
       have hne : ((prog.ltyFullTags dLTy).union pc).isEmpty = false := by
         cases he : ((prog.ltyFullTags dLTy).union pc).isEmpty; rfl
-        have hsub : ((prog.ltyFullTags dLTy).union pc).subset TagSet.empty = true := by
+        have hsub : ((prog.ltyFullTags dLTy).union pc).subset publicObserver = true := by
           rw [tagSet_eq_empty_of_isEmpty he]; exact TagSet.empty_subset _
         rw [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
         rw [hsub.2] at hpc; nomatch hpc
@@ -23874,7 +23965,7 @@ theorem theorem2_redacted_stop_noninterference {prog : Program} {pc : TagSet} {i
       refine ⟨hw', ?_⟩
       cases hemp : ((prog.ltyFullTags dLTy).union pc).isEmpty
       · exact formatDiagDetail_redacted hemp dVal1 dVal2
-      · have hsub : ((prog.ltyFullTags dLTy).union pc).subset TagSet.empty = true := by
+      · have hsub : ((prog.ltyFullTags dLTy).union pc).subset publicObserver = true := by
           rw [tagSet_eq_empty_of_isEmpty hemp]; exact TagSet.empty_subset _
         rw [TagSet.union_subset_iff, Bool.and_eq_true] at hsub
         simp only [formatDiagDetail, hemp, ↓reduceIte]

@@ -9,9 +9,8 @@ namespace DanaCore
 abbrev Ident := String
 abbrev Tag := String
 
-/-- Built-in sensitivity tags available in every Dana program without declaration. -/
 def builtInTags : List Tag :=
-  ["pii", "ferpa", "financial", "health", "secret"]
+  ["pii", "ferpa", "financial", "health", "secret", "untrusted"]
 
 /-! ## Strict Total Order on Strings / Tags -/
 
@@ -284,6 +283,9 @@ def remove (t : Tag) (s : TagSet) : TagSet :=
 
 def diff (s1 s2 : TagSet) : TagSet :=
   s1.filterTags (fun x => !s2.mem x)
+
+def structurallyCleared (s clears : TagSet) : TagSet :=
+  if s.mem "untrusted" then s.remove "untrusted" else s.diff clears
 
 def inter (s1 s2 : TagSet) : TagSet :=
   s1.filterTags (fun x => s2.mem x)

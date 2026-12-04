@@ -734,7 +734,7 @@ private def progWithSpecAndSensitiveDataAndPublicSuppress : Program := {
 }
 
 #guard checkProgram progWithSpecAndSensitiveDataAndPublicSuppress == .ok ()
-#guard progSafeForNI progWithSpecAndSensitiveDataAndPublicSuppress TagSet.empty == true
+#guard progSafeForNI progWithSpecAndSensitiveDataAndPublicSuppress publicObserver == true
 
 /-! ## Scenario 11: Multi-Group Complementary Suppression in `:mask` Mode (M3) -/
 

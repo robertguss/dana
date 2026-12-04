@@ -21,6 +21,7 @@ pub enum CheckErrorKind {
     Flow,
     GrainFanout,
     GrainMean,
+    Untrusted,
     Other,
 }
 
@@ -750,6 +751,19 @@ fn check_row_lit(prog: &Program, cols: &[ColSpec], row: &RowLit) -> bool {
 }
 
 pub fn check_prim_op(
+    prog: &Program,
+    pc: &TagSet,
+    op: &PrimOp,
+    args: &[LTy],
+) -> Result<LTy, CheckError> {
+    let mut lty = check_prim_op_types(prog, pc, op, args)?;
+    if op.validates_untrusted() {
+        lty.tags = lty.tags.remove("untrusted").union(pc);
+    }
+    Ok(lty)
+}
+
+fn check_prim_op_types(
     prog: &Program,
     pc: &TagSet,
     op: &PrimOp,
@@ -3685,6 +3699,7 @@ pub fn check_host_op(
     op: &HostOp,
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
+    check_interpreting_args(prog, op, args)?;
     check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::Enforce)
 }
 
@@ -3696,6 +3711,89 @@ pub(crate) fn infer_host_op_lty_for_lowering(
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
     check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::LoweringShape)
+}
+
+fn check_interpreting_args(prog: &Program, op: &HostOp, args: &[LTy]) -> Result<(), CheckError> {
+    use ExtHostOp as Ext;
+    let (path, header) = match op {
+        HostOp::ReadCsv(_)
+        | HostOp::ReadParquet(_)
+        | HostOp::ReadArrow(_)
+        | HostOp::WriteFile
+        | HostOp::WriteReportHtml
+        | HostOp::WriteParquet
+        | HostOp::WriteArrow
+        | HostOp::WriteXlsx
+        | HostOp::HttpsGetJson => (true, None),
+        HostOp::Ext(op) => match op.as_ref() {
+            Ext::ReadXlsx { .. } => (true, Some(2)),
+            Ext::HttpsGetJsonEx
+            | Ext::LocalHttpGetJson
+            | Ext::LocalHttpDeleteJson
+            | Ext::LocalSocketGetJson
+            | Ext::LocalSocketDeleteJson => (true, Some(2)),
+            Ext::HttpsPostJson
+            | Ext::HttpsPutJson
+            | Ext::LocalHttpPostJson
+            | Ext::LocalHttpPutJson
+            | Ext::LocalSocketPostJson
+            | Ext::LocalSocketPutJson => (true, Some(3)),
+            Ext::WritePrivate(_)
+            | Ext::OpenSqlite
+            | Ext::ReadJsonl(_)
+            | Ext::ReadCsvEx { .. }
+            | Ext::ReadParquetVerified(_)
+            | Ext::WriteCsv
+            | Ext::WriteJsonl
+            | Ext::WriteReportMarkdown
+            | Ext::WriteChartSvg
+            | Ext::S3List
+            | Ext::S3ReadParquet(_) => (true, None),
+            _ => (false, None),
+        },
+        _ => (false, None),
+    };
+    if matches!(op, HostOp::Ext(op) if **op == ExtHostOp::WritePrivate(WritePrivateTarget::WriteXlsx))
+        && let Some(LTy {
+            ty: Ty::Map { key, .. },
+            ..
+        }) = args.get(2)
+        && prog.lty_full_tags(key).contains("untrusted")
+    {
+        return Err(CheckError {
+            kind: CheckErrorKind::Untrusted,
+            ..CheckError::new("[untrusted] values cannot be used as sheet names")
+        });
+    }
+    for index in (path.then_some(1)).into_iter().chain(header) {
+        if let Some(arg) = args.get(index)
+            && prog.lty_full_tags(arg).contains("untrusted")
+        {
+            return Err(CheckError {
+                kind: CheckErrorKind::Untrusted,
+                ..CheckError::new(
+                    "[untrusted] values cannot be used as paths, sheet names, URLs, or headers",
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_untrusted_csv(table: Option<&LTy>, sanitized: bool) -> Result<(), CheckError> {
+    if !sanitized
+        && let Some(LTy {
+            ty: Ty::Table(table),
+            tags,
+        }) = table
+        && crate::core::syntax::untrusted_text_columns(table, tags)
+    {
+        return Err(CheckError {
+            kind: CheckErrorKind::Untrusted,
+            ..CheckError::new("CSV output contains [untrusted] text; pass sanitize_formulas: true")
+        });
+    }
+    Ok(())
 }
 
 fn check_host_op_with_mode(
@@ -6239,7 +6337,7 @@ fn check_agg_item_arc(
         TagSet::empty()
     };
     let base_ctx = in_tt.row_tags.union(&ord_tags);
-    match (&item.op, &item.arg) {
+    let mut spec = match (&item.op, &item.arg) {
         (AggOp::ArgExtremum { by, .. }, Some(re)) => {
             let (s_ty, r_tags) = check_row_expr_arc(prog, env, &in_tt.cols, re)?;
             let key = in_tt
@@ -6397,7 +6495,11 @@ fn check_agg_item_arc(
             "invalid argument arity for aggregate '{}'",
             item.name
         )),
+    }?;
+    if item.op.validates_untrusted(&spec.ty) {
+        spec.tags = spec.tags.remove("untrusted");
     }
+    Ok(spec)
 }
 
 fn is_const_core_row_expr(re: &RowExpr) -> bool {
@@ -6500,7 +6602,7 @@ pub(crate) fn apply_derive_item_arc(
                     let new_col = ColSpec {
                         name: name.clone(),
                         ty: ScalarTy::Text,
-                        tags: src_col.tags.clone(),
+                        tags: src_col.tags.remove("untrusted"),
                         bucketed: true,
                         agg_kind: AggKind::Raw,
                     };
@@ -6547,7 +6649,7 @@ pub(crate) fn apply_derive_item_arc(
                 let new_col = ColSpec {
                     name: name.clone(),
                     ty: ScalarTy::Text,
-                    tags: src_col.tags.clone(),
+                    tags: src_col.tags.remove("untrusted"),
                     bucketed: true,
                     agg_kind: AggKind::Raw,
                 };
@@ -8353,7 +8455,7 @@ fn infer_quick_plan_unary_step(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: cur_pc.clone(),
+                            tags: c.tags.structurally_cleared(&c.tags).union(cur_pc),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c
@@ -8429,7 +8531,7 @@ fn infer_quick_plan_unary_step(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: c.tags.diff(&clear_set).union(cur_pc),
+                            tags: c.tags.structurally_cleared(&clear_set).union(cur_pc),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c
@@ -8601,6 +8703,7 @@ enum CheckTask<'a> {
     },
     FinishPrim {
         op: &'a PrimOp,
+        sanitized: bool,
         n_args: usize,
         pc: TagSet,
     },
@@ -8609,6 +8712,7 @@ enum CheckTask<'a> {
     },
     FinishHost {
         op: &'a HostOp,
+        sanitized: bool,
         n_args: usize,
         pc: TagSet,
     },
@@ -8995,6 +9099,7 @@ fn check_ir_iter(
                     }
                     tasks.push(CheckTask::FinishPrim {
                         op,
+                        sanitized: matches!(args.get(1), Some(Expr::Lit(Literal::Bool(true)))),
                         n_args: args.len(),
                         pc: pc.clone(),
                     });
@@ -9026,6 +9131,7 @@ fn check_ir_iter(
                     }
                     tasks.push(CheckTask::FinishHost {
                         op,
+                        sanitized: matches!(args.get(4), Some(Expr::Lit(Literal::Bool(true)))),
                         n_args: args.len(),
                         pc: pc.clone(),
                     });
@@ -9622,12 +9728,20 @@ fn check_ir_iter(
                     extra_arg_tags.union(&pc),
                 )));
             }
-            CheckTask::FinishPrim { op, n_args, pc } => {
+            CheckTask::FinishPrim {
+                op,
+                sanitized,
+                n_args,
+                pc,
+            } => {
                 let arg_ltys: Vec<LTy> = vals
                     .split_off(vals.len() - n_args)
                     .into_iter()
                     .map(CheckedIr::into_lty)
                     .collect();
+                if matches!(op, PrimOp::Ext(op) if **op == ExtPrimOp::FormatCsv) {
+                    check_untrusted_csv(arg_ltys.first(), sanitized)?;
+                }
                 vals.push(CheckedIr::LTy(check_prim_op(prog, &pc, op, &arg_ltys)?));
             }
             CheckTask::FinishRel { pc } => {
@@ -9636,12 +9750,20 @@ fn check_ir_iter(
                 };
                 vals.push(CheckedIr::LTy(p_ty.to_lty(&pc)));
             }
-            CheckTask::FinishHost { op, n_args, pc } => {
+            CheckTask::FinishHost {
+                op,
+                sanitized,
+                n_args,
+                pc,
+            } => {
                 let arg_ltys: Vec<LTy> = vals
                     .split_off(vals.len() - n_args)
                     .into_iter()
                     .map(CheckedIr::into_lty)
                     .collect();
+                if matches!(op, HostOp::Ext(op) if **op == ExtHostOp::WriteCsv) {
+                    check_untrusted_csv(arg_ltys.get(2), sanitized)?;
+                }
                 vals.push(CheckedIr::LTy(check_host_op(
                     prog, &pc, in_spec, op, &arg_ltys,
                 )?));
@@ -9818,8 +9940,10 @@ fn check_ir_iter(
                                 .tags
                                 .is_subset(&TagSet::singleton("secret").union(&pc))
                         {
-                            let cleared_tags =
-                                prog.col_full_tags(target_col).diff(&clear_set).union(&pc);
+                            let cleared_tags = prog
+                                .col_full_tags(target_col)
+                                .structurally_cleared(&clear_set)
+                                .union(&pc);
                             let out_cols = tt
                                 .cols
                                 .into_iter()
@@ -10836,7 +10960,7 @@ fn check_plan_unary_step(
                             if c.name == *col {
                                 ColSpec {
                                     ty: ScalarTy::Text,
-                                    tags: pc.clone(),
+                                    tags: c.tags.structurally_cleared(&c.tags).union(&pc),
                                     bucketed: false,
                                     agg_kind: AggKind::Raw,
                                     ..c

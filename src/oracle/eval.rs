@@ -6096,7 +6096,10 @@ fn eval_plan_pseudo_finish(
             if c.name == *col {
                 ColSpec {
                     ty: ScalarTy::Text,
-                    tags: prog.col_full_tags(&c).diff(&clear_set).union(pc),
+                    tags: prog
+                        .col_full_tags(&c)
+                        .structurally_cleared(&clear_set)
+                        .union(pc),
                     bucketed: false,
                     agg_kind: AggKind::Raw,
                     ..c
@@ -6697,7 +6700,7 @@ fn eval_plan_unary_step(
                     if c.name == *col {
                         ColSpec {
                             ty: ScalarTy::Text,
-                            tags: pc.clone(),
+                            tags: c.tags.structurally_cleared(&c.tags).union(pc),
                             bucketed: false,
                             agg_kind: AggKind::Raw,
                             ..c
