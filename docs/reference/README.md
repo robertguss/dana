@@ -691,7 +691,7 @@ explicit tag allowlists:
 | --- | --- |
 | `Args` | CLI arguments (`args.first : Text?`, `args.list : List(Text)`) |
 | `Console` / `Console(allows: [...])` | Terminal output (`print`, `error`, `print_table`, `print_chart`, `print_profile`) |
-| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`); `open_sqlite("relative.db")` opens a workspace-local file read-only without CLI attachments. Use a named `ReadDB` if `schema.lock` contains sensitive data. |
+| `ReadFiles` | Read local files (`read_csv`, `read_jsonl`, `read_xlsx`, `read_parquet`, `open_sqlite`); `open_sqlite("relative.db")` opens a workspace-local file read-only (`PRAGMA query_only = ON`, enforcing `dana.policy`) without CLI attachments (use a named `ReadDB` if `schema.lock` contains sensitive data); `require_verified: true` verifies Ed25519 receipts against `dana.policy` `trust pubkey` |
 | `WriteFiles("prefix/", allows: [...])` | Confined directory writer (`0700` dirs / `0600` atomic temp+rename when `private: true` or non-empty `allows:`; sensitive tags require runtime `--allow-export=...`) |
 | `ReadDB(DbName)` | Typed read-only DB access (`db.table(Schema)`) with automatic SQL pushdown |
 | `WriteTable(DbName, "table_name", allows: [...])` | Typed DB upsert (`try w.upsert(tbl, key: .id)`) with column-by-column `schema.lock` tag verification |
@@ -711,6 +711,8 @@ Exact syntax:
 version 1
 
 min_group_size 5
+require attestation
+trust pubkey "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 forbid manual_declassify
 forbid repl_show_sensitive
 forbid local_http
@@ -1359,6 +1361,7 @@ Every `dana <subcommand>` accepts `-h` or `--help` to print its usage summary.
 dana check [--db Name=URI]... [--attach [DB:]schema=PATH]... [--schema-lock FILE] [--policy FILE] [--json] <FILE...>
 dana run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--attest (--attest-key FILE | --ephemeral-dev-key)] [--emit-core] [--json] <FILE> [-- ARGS...]
 dana dry-run [--oracle] [--oracle-steps N] [--secret-file Name=PATH]... [--db Name=URI]... [--attach [DB:]schema=PATH]... [--local-http Name=URL|ready:FILE]... [--local-socket Name=PATH]... [--schema-lock FILE] [--policy FILE] [--allow-export TAGS] [--json] <FILE> [-- ARGS...]
+dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]
 dana kernel [--host 127.0.0.1] [--port N] [--token TOK] [--ready-file PATH] [--work-dir DIR] [--policy FILE] [--schema-lock FILE] [--db Name=URI]... [--attach [DB:]schema=PATH]... [--show-sensitive TAGS]
 dana test [--oracle] [--oracle-steps N] [--policy FILE] [--filter SUBSTR] [PATH...]
 dana explain [--dialect sqlite|postgres] [--schema-lock FILE] [--policy FILE] <FILE>
@@ -1372,6 +1375,10 @@ dana verify <ARTIFACT> [--pubkey HEX_OR_FILE] [--policy FILE] [--json]
 dana guide [SECTION]
 dana --version | -V
 ```
+
+`dana run --attest` requires `--attest-key FILE` (unless `--ephemeral-dev-key` is explicitly
+passed for local development) and records real read input SHA-256 digests and suppression counts;
+`dana verify` and `require_verified: true` both fail closed unless pinned via `--pubkey` or `trust pubkey "..."` in `dana.policy`.
 
 `dana check` accepts `--db` and `--attach` for command-line parity with `dana run`/`dry-run`,
 but checking is offline: database shape is verified against `schema.lock` when supplied. Live
