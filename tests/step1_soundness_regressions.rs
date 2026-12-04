@@ -204,7 +204,7 @@ end
 }
 
 #[test]
-fn heterogeneous_containers_and_row_rest_rejected() -> TestResult {
+fn heterogeneous_containers_and_unbound_row_tails_rejected() -> TestResult {
     let bad = [
         (
             "hetero_list",
@@ -227,8 +227,8 @@ fn heterogeneous_containers_and_row_rest_rejected() -> TestResult {
             "module M\nfn f() : Int?\n  m = {\"a\": 1}\n  m[42]\nend\n",
         ),
         (
-            "row_rest_rejected",
-            "module M\nfn f(t: Table(id: Int, ..R)) : Int\n  t.count()\nend\n",
+            "unbound_row_tail",
+            "module M\nfn f(t: Table(id: Int, ..R)) : Table(id: Int, ..S)\n  t\nend\n",
         ),
         (
             "distinct_real_secrets_rejected",
