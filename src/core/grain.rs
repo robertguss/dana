@@ -393,7 +393,83 @@ impl Checker<'_> {
         }
     }
 
-    fn expr(&mut self, expr: &Expr, env: &mut Env) -> Result<Value, CheckError> {
+    fn expr(&mut self, mut expr: &Expr, env: &mut Env) -> Result<Value, CheckError> {
+        enum Frame<'a> {
+            Prim(&'a PrimOp, &'a [Expr]),
+            Call(&'a str, &'a [Expr]),
+            Branch(Value),
+            Binding(usize),
+        }
+
+        let base = env.len();
+        let result = (|| {
+            let mut frames = Vec::new();
+            let mut value = loop {
+                match expr {
+                    Expr::Prim { op, args } if !args.is_empty() => {
+                        frames.push(Frame::Prim(op, &args[1..]));
+                        expr = &args[0];
+                    }
+                    Expr::Call { fn_name, args } if !args.is_empty() => {
+                        frames.push(Frame::Call(fn_name, &args[1..]));
+                        expr = &args[0];
+                    }
+                    Expr::IfE {
+                        cond,
+                        then_br,
+                        else_br,
+                    } => {
+                        let condition = self.expr(cond, env)?.grain;
+                        let mut then_value = self.expr(then_br, env)?;
+                        then_value.grain = then_value.grain.combine(condition);
+                        frames.push(Frame::Branch(then_value));
+                        expr = else_br;
+                    }
+                    Expr::LetE {
+                        name,
+                        lty,
+                        bound,
+                        body,
+                    } => {
+                        let mut value = self.expr(bound, env)?;
+                        if value.table.is_none() && matches!(lty.ty, Ty::Table(_)) {
+                            value.table = Value::from_type(lty).table;
+                        }
+                        frames.push(Frame::Binding(env.len()));
+                        env.push((name.clone(), value));
+                        if let Some((var, key)) = asserted_key(bound) {
+                            let mut value = lookup(env, var);
+                            if let Some(table) = &mut value.table {
+                                table.keys.push(key.to_vec());
+                            }
+                            env.push((var.to_owned(), value));
+                        }
+                        expr = body;
+                    }
+                    _ => break self.expr_node(expr, env)?,
+                }
+            };
+            for frame in frames.into_iter().rev() {
+                match frame {
+                    Frame::Prim(op, tail) => {
+                        let values = self.remaining_args(value, tail, env)?;
+                        value = primitive_value(op, values)?;
+                    }
+                    Frame::Call(name, tail) => {
+                        let values = self.remaining_args(value, tail, env)?;
+                        value = self.call(name, values)?;
+                    }
+                    Frame::Branch(then_value) => value = then_value.merge(value),
+                    Frame::Binding(len) => env.truncate(len),
+                }
+            }
+            Ok(value)
+        })();
+        env.truncate(base);
+        result
+    }
+
+    fn expr_node(&mut self, expr: &Expr, env: &mut Env) -> Result<Value, CheckError> {
         Ok(match expr {
             Expr::Var(name) => lookup(env, name),
             Expr::Rel(plan) => Value::table(self.plan(plan, env, None)?),
@@ -402,42 +478,7 @@ impl Checker<'_> {
                 table.singleton = rows.len() <= 1;
                 Value::table(table)
             }
-            Expr::LetE {
-                name,
-                lty,
-                bound,
-                body,
-            } => {
-                let mut value = self.expr(bound, env)?;
-                if value.table.is_none() && matches!(lty.ty, Ty::Table(_)) {
-                    value.table = Value::from_type(lty).table;
-                }
-                env.push((name.clone(), value));
-                let result = if let Some((var, key)) = asserted_key(bound) {
-                    let mut value = lookup(env, var);
-                    if let Some(table) = &mut value.table {
-                        table.keys.push(key.to_vec());
-                    }
-                    env.push((var.to_owned(), value));
-                    let result = self.expr(body, env);
-                    env.pop();
-                    result
-                } else {
-                    self.expr(body, env)
-                };
-                env.pop();
-                result?
-            }
-            Expr::IfE {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                let a = self.expr(cond, env)?;
-                let mut branches = self.expr(then_br, env)?.merge(self.expr(else_br, env)?);
-                branches.grain = branches.grain.combine(a.grain);
-                branches
-            }
+            Expr::LetE { .. } | Expr::IfE { .. } => return self.expr(expr, env),
             Expr::CaseE { scrut, arms } => {
                 let input = self.expr(scrut, env)?;
                 let mut result = Value::default();
@@ -523,70 +564,7 @@ impl Checker<'_> {
                     .nth(idx.to_usize_saturating())
                     .unwrap_or_default()
             }
-            Expr::Prim { op, args } => {
-                let values = self.args(args, env)?;
-                if let PrimOp::Ext(op) = op {
-                    match op.as_ref() {
-                        ExtPrimOp::TableColSum(col)
-                        | ExtPrimOp::TableColMean(col)
-                        | ExtPrimOp::TableColStddev(col) => {
-                            let agg = match op.as_ref() {
-                                ExtPrimOp::TableColSum(_) => AggOp::Sum,
-                                ExtPrimOp::TableColMean(_) => AggOp::Mean,
-                                _ => AggOp::Stddev,
-                            };
-                            let grain = values
-                                .first()
-                                .and_then(|v| v.table.as_ref())
-                                .map_or_else(Grain::default, |table| table.column(col));
-                            return aggregate(&agg, grain).map(Value::scalar);
-                        }
-                        ExtPrimOp::TableCoerce(schema) => {
-                            let mut value = values.into_iter().next().unwrap_or_default();
-                            if let Some(table) = &mut value.table {
-                                table.cols = schema
-                                    .cols
-                                    .iter()
-                                    .map(|col| (col.name.clone(), table.column(&col.name)))
-                                    .collect();
-                            }
-                            return Ok(value);
-                        }
-                        ExtPrimOp::TableFirstBang(_) | ExtPrimOp::TableRowsToList(_) => {
-                            let table = values
-                                .into_iter()
-                                .next()
-                                .and_then(|v| v.table)
-                                .unwrap_or_default();
-                            return Ok(Value::fields(
-                                table
-                                    .cols
-                                    .into_iter()
-                                    .map(|(_, grain)| Value::scalar(grain))
-                                    .collect(),
-                            ));
-                        }
-                        ExtPrimOp::RecordField { field_idx, .. } => {
-                            return Ok(values
-                                .into_iter()
-                                .next()
-                                .and_then(|v| {
-                                    v.fields.into_iter().nth(field_idx.to_usize_saturating())
-                                })
-                                .unwrap_or_default());
-                        }
-                        _ => {}
-                    }
-                }
-                if matches!(
-                    op,
-                    PrimOp::UpcastLTy(_) | PrimOp::SomeVal(_) | PrimOp::OkVal(_)
-                ) {
-                    return Ok(values.into_iter().next().unwrap_or_default());
-                }
-                let grains: Vec<_> = values.iter().map(|v| v.grain).collect();
-                Value::scalar(primitive(op, &grains))
-            }
+            Expr::Prim { op, args } => primitive_value(op, self.args(args, env)?)?,
             Expr::Host { op, args } => {
                 self.args(args, env)?;
                 let name = match op {
@@ -633,6 +611,20 @@ impl Checker<'_> {
             .map_or_else(Value::default, |decl| {
                 Value::table(Table::new(&decl.schema))
             })
+    }
+
+    fn remaining_args(
+        &mut self,
+        first: Value,
+        rest: &[Expr],
+        env: &mut Env,
+    ) -> Result<Vec<Value>, CheckError> {
+        let mut values = Vec::with_capacity(rest.len() + 1);
+        values.push(first);
+        for expr in rest {
+            values.push(self.expr(expr, env)?);
+        }
+        Ok(values)
     }
 
     fn args(&mut self, args: &[Expr], env: &mut Env) -> Result<Vec<Value>, CheckError> {
@@ -896,6 +888,68 @@ impl Checker<'_> {
         };
         Ok(table)
     }
+}
+
+fn primitive_value(op: &PrimOp, values: Vec<Value>) -> Result<Value, CheckError> {
+    if let PrimOp::Ext(op) = op {
+        match op.as_ref() {
+            ExtPrimOp::TableColSum(col)
+            | ExtPrimOp::TableColMean(col)
+            | ExtPrimOp::TableColStddev(col) => {
+                let agg = match op.as_ref() {
+                    ExtPrimOp::TableColSum(_) => AggOp::Sum,
+                    ExtPrimOp::TableColMean(_) => AggOp::Mean,
+                    _ => AggOp::Stddev,
+                };
+                let grain = values
+                    .first()
+                    .and_then(|v| v.table.as_ref())
+                    .map_or_else(Grain::default, |table| table.column(col));
+                return aggregate(&agg, grain).map(Value::scalar);
+            }
+            ExtPrimOp::TableCoerce(schema) => {
+                let mut value = values.into_iter().next().unwrap_or_default();
+                if let Some(table) = &mut value.table {
+                    table.cols = schema
+                        .cols
+                        .iter()
+                        .map(|col| (col.name.clone(), table.column(&col.name)))
+                        .collect();
+                }
+                return Ok(value);
+            }
+            ExtPrimOp::TableFirstBang(_) | ExtPrimOp::TableRowsToList(_) => {
+                let table = values
+                    .into_iter()
+                    .next()
+                    .and_then(|v| v.table)
+                    .unwrap_or_default();
+                return Ok(Value::fields(
+                    table
+                        .cols
+                        .into_iter()
+                        .map(|(_, grain)| Value::scalar(grain))
+                        .collect(),
+                ));
+            }
+            ExtPrimOp::RecordField { field_idx, .. } => {
+                return Ok(values
+                    .into_iter()
+                    .next()
+                    .and_then(|v| v.fields.into_iter().nth(field_idx.to_usize_saturating()))
+                    .unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+    if matches!(
+        op,
+        PrimOp::UpcastLTy(_) | PrimOp::SomeVal(_) | PrimOp::OkVal(_)
+    ) {
+        return Ok(values.into_iter().next().unwrap_or_default());
+    }
+    let grains: Vec<_> = values.iter().map(|v| v.grain).collect();
+    Ok(Value::scalar(primitive(op, &grains)))
 }
 
 fn asserted_key(expr: &Expr) -> Option<(&str, &[Ident])> {
