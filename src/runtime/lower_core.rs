@@ -649,6 +649,7 @@ fn lower_host_op(op: &ExecHostOp, arg_count: usize) -> HostOp {
             require_verified: *require_verified,
         }),
         ExecHostOp::ReadParquetVerified(s) => ext(ExtHostOp::ReadParquetVerified(s.clone())),
+        ExecHostOp::ReadParquet { table, .. } => HostOp::ReadParquet(table.clone()),
         ExecHostOp::ReadArrow { table, .. } => HostOp::ReadArrow(table.clone()),
         ExecHostOp::ReadXlsx { schema, sheet } => ext(ExtHostOp::ReadXlsx {
             schema: schema.clone(),

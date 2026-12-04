@@ -19,9 +19,11 @@ use crate::core::check::{check_cap_against_policy, is_safe_relative_path, join_c
 use crate::core::syntax::*;
 use crate::db::schema_lock::{SchemaLockFile, to_snake_case};
 use crate::db::{DbError, DbRegistry, DbUri, SqlDialect, SqlParam, quote_sql_ident};
+use crate::formats::InputSchema;
 use crate::formats::arrow_ipc::{
-    ArrowCompression, ArrowFraming, read_arrow_bytes, read_arrow_file, read_arrow_stream,
-    write_arrow, write_arrow_bytes,
+    ArrowCompression, ArrowFraming, read_arrow_bytes_with_input_schema,
+    read_arrow_file_with_input_schema, read_arrow_stream_with_input_schema, write_arrow,
+    write_arrow_bytes,
 };
 use crate::formats::compress::{
     AutoDecodeReader, AutoEncodeWriter, CompressionKind, detect_compression_path,
@@ -34,12 +36,12 @@ use crate::formats::crypto::{
 };
 use crate::formats::csv::{
     CsvReadOptions, format_csv_table_with_options, format_csv_vm_table_with_options,
-    read_csv_stream_to_vm_table_with_options, read_csv_stream_with_options,
+    read_csv_stream_to_vm_with_input_schema, read_csv_stream_with_input_schema,
     write_csv_table_with_options, write_csv_vm_table_with_options,
 };
 use crate::formats::json::{
     encode_dana_val_to_json, format_json_array_table, format_json_array_vm_table,
-    format_jsonl_table, format_jsonl_vm_table, read_jsonl_stream_with_schema, write_jsonl_table,
+    format_jsonl_table, format_jsonl_vm_table, read_jsonl_with_input_schema, write_jsonl_table,
     write_jsonl_vm_table,
 };
 use crate::formats::parquet::{
@@ -53,7 +55,7 @@ use crate::formats::time::{
     midnight_in_tz, months_between_days, parse_decimal_i128, parse_iso_date, round_decimal_bigint,
     round_decimal_even_bigint,
 };
-use crate::formats::xlsx::{read_xlsx_bytes_with_schema, write_xlsx_sheets};
+use crate::formats::xlsx::{read_xlsx_with_input_schema, write_xlsx_sheets};
 use crate::net::{
     HttpsClientConfig, JsonResponse, ParsedHttpsUrl, https_get_json, https_post_json,
     https_put_json, local_http_delete_json, local_http_get_json, local_http_write_json,
@@ -3864,12 +3866,18 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => EvalOut::Failed("read_arrow expects (ReadFiles, path)".to_string()),
             },
+            ExecHostOp::ReadParquet { schema, table } => match args {
+                [Val::CapReadFiles(handle), Val::Text(path)] => {
+                    self.eval_read_parquet(table, Some(schema), *handle, path, false)
+                }
+                _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
+            },
             ExecHostOp::ReadParquetVerified(schema_name) => match args {
                 [Val::CapReadFiles(handle), Val::Text(path)] => {
                     let Some(cs) = self.prog.find_schema(schema_name).cloned() else {
                         return EvalOut::Failed(format!("unknown schema `{schema_name}`"));
                     };
-                    self.eval_read_parquet(&cs.decl.schema, *handle, path, true)
+                    self.eval_read_parquet(&cs.decl.schema, Some(schema_name), *handle, path, true)
                 }
                 _ => EvalOut::Failed("read_parquet expects (ReadFiles, path)".to_string()),
             },
@@ -4368,7 +4376,7 @@ impl<'a> Evaluator<'a> {
                 self.eval_read_arrow(schema, None, *handle, path)
             }
             (HostOp::ReadParquet(schema_tt), [Val::CapReadFiles(handle), Val::Text(path)]) => {
-                self.eval_read_parquet(schema_tt, *handle, path, false)
+                self.eval_read_parquet(schema_tt, None, *handle, path, false)
             }
             (
                 HostOp::HttpsGetJson,
@@ -4784,7 +4792,10 @@ impl<'a> Evaluator<'a> {
             record_thread_input_file(path, &resolved);
             let pool = MorselPool::new(cfg.max_threads).map_err(|e| e.to_string())?;
             let scan = CountScan {
-                schema: &schema.decl.schema,
+                input: InputSchema {
+                    table: &schema.decl.schema,
+                    source_names: &schema.source_names,
+                },
                 projection: &count.keys,
                 options: CsvScanOptions {
                     delimiter: if strip_compression_ext(path).ends_with(".tsv") {
@@ -4854,6 +4865,10 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let empty_env = RTEnv::new();
 
@@ -4908,9 +4923,9 @@ impl<'a> Evaluator<'a> {
                             )))));
                         }
                     };
-                    read_csv_stream_to_vm_table_with_options(
+                    read_csv_stream_to_vm_with_input_schema(
                         reader,
-                        &schema_tt,
+                        input_schema,
                         delimiter,
                         vm_cfg.batch_size,
                         opts,
@@ -4934,9 +4949,9 @@ impl<'a> Evaluator<'a> {
                     }
                     match self.open_input(path, require_verified) {
                         Ok(input) => decode_input(path, input, |reader| {
-                            read_csv_stream_to_vm_table_with_options(
+                            read_csv_stream_to_vm_with_input_schema(
                                 reader,
-                                &schema_tt,
+                                input_schema,
                                 delimiter,
                                 vm_cfg.batch_size,
                                 opts,
@@ -4996,9 +5011,15 @@ impl<'a> Evaluator<'a> {
                         )))));
                     }
                 };
-                read_csv_stream_with_options(reader, &schema_tt, delimiter, opts, |ci, val| {
-                    self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
-                })
+                read_csv_stream_with_input_schema(
+                    reader,
+                    input_schema,
+                    delimiter,
+                    opts,
+                    |ci, val| {
+                        self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
+                    },
+                )
             }
             CapHandle::Real => {
                 if !self.ew.live_io {
@@ -5008,9 +5029,9 @@ impl<'a> Evaluator<'a> {
                 }
                 match self.open_input(path, require_verified) {
                     Ok(input) => decode_input(path, input, |reader| {
-                        read_csv_stream_with_options(
+                        read_csv_stream_with_input_schema(
                             reader,
-                            &schema_tt,
+                            input_schema,
                             delimiter,
                             opts,
                             |ci, val| {
@@ -5053,6 +5074,10 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let empty_env = RTEnv::new();
 
@@ -5077,7 +5102,7 @@ impl<'a> Evaluator<'a> {
                         )))));
                     }
                 };
-                read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
+                read_jsonl_with_input_schema(reader, input_schema, |ci, val| {
                     self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
                 })
             }
@@ -5089,7 +5114,7 @@ impl<'a> Evaluator<'a> {
                 }
                 match self.open_input(path, false) {
                     Ok(input) => decode_input(path, input, |reader| {
-                        read_jsonl_stream_with_schema(reader, &schema_tt, |ci, val| {
+                        read_jsonl_with_input_schema(reader, input_schema, |ci, val| {
                             self.eval_schema_constraint(
                                 &self_cols,
                                 &constraints,
@@ -5539,6 +5564,11 @@ impl<'a> Evaluator<'a> {
         handle: CapHandle,
         path: &str,
     ) -> EvalOut {
+        let decl = schema_name.and_then(|name| self.prog.find_schema(name));
+        let input = InputSchema {
+            table: schema,
+            source_names: decl.map_or(&[], |cs| cs.source_names.as_slice()),
+        };
         let result = if handle == CapHandle::Real {
             self.open_binary_input(path).and_then(|file| {
                 let mut reader = BufReader::new(file);
@@ -5547,21 +5577,20 @@ impl<'a> Evaluator<'a> {
                     .map_err(|e| e.to_string())?
                     .starts_with(b"ARROW1")
                 {
-                    read_arrow_file(&mut reader, Some(schema))
+                    read_arrow_file_with_input_schema(&mut reader, Some(input))
                 } else {
-                    read_arrow_stream(&mut reader, Some(schema))
+                    read_arrow_stream_with_input_schema(&mut reader, Some(input))
                 }
             })
         } else {
             self.read_file_bytes(handle, path)
-                .and_then(|bytes| read_arrow_bytes(&bytes, Some(schema)))
+                .and_then(|bytes| read_arrow_bytes_with_input_schema(&bytes, Some(input)))
         };
         let table = match result {
             Ok(table) => table,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
-        if let Some(schema_name) = schema_name
-            && let Some(decl) = self.prog.find_schema(schema_name)
+        if let Some(decl) = decl
             && decl.constraints.iter().any(Option::is_some)
         {
             let constraints = decl.constraints.clone();
@@ -5724,6 +5753,7 @@ impl<'a> Evaluator<'a> {
     fn eval_read_parquet(
         &mut self,
         schema_tt: &TableTy,
+        schema_name: Option<&str>,
         handle: CapHandle,
         path: &str,
         require_verified: bool,
@@ -5731,7 +5761,7 @@ impl<'a> Evaluator<'a> {
         if handle != CapHandle::Real {
             return match self.read_file_bytes(handle, path) {
                 Ok(bytes) => {
-                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                    self.eval_read_parquet_from(schema_tt, schema_name, Cursor::new(bytes), false)
                 }
                 Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
             };
@@ -5740,13 +5770,13 @@ impl<'a> Evaluator<'a> {
             return match self.read_verified_input(path) {
                 Ok(bytes) => {
                     record_thread_input_bytes(path, &bytes);
-                    self.eval_read_parquet_from(schema_tt, None, Cursor::new(bytes), false)
+                    self.eval_read_parquet_from(schema_tt, schema_name, Cursor::new(bytes), false)
                 }
                 Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
             };
         }
         match self.open_binary_input(path) {
-            Ok(reader) => self.eval_read_parquet_from(schema_tt, None, reader, false),
+            Ok(reader) => self.eval_read_parquet_from(schema_tt, schema_name, reader, false),
             Err(e) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         }
     }
@@ -5779,6 +5809,12 @@ impl<'a> Evaluator<'a> {
                     })
                 })
         };
+        let input = InputSchema {
+            table: schema_tt,
+            source_names: schema_name
+                .and(schema)
+                .map_or(&[], |cs| cs.source_names.as_slice()),
+        };
         let constraints = schema.map_or_else(
             || vec![None; schema_tt.cols.len()],
             |cs| cs.constraints.clone(),
@@ -5797,7 +5833,7 @@ impl<'a> Evaluator<'a> {
                 .collect();
             return match read_parquet_source_to_vm(
                 &mut reader,
-                schema_tt,
+                input,
                 vm_cfg.batch_size,
                 &fast_constraints,
                 |ci, val| {
@@ -5809,7 +5845,7 @@ impl<'a> Evaluator<'a> {
                 Err(msg) => EvalOut::Ok(Val::ResErr(Box::new(Val::Text(msg)))),
             };
         }
-        match read_parquet_source_with_schema(&mut reader, schema_tt, |ci, val| {
+        match read_parquet_source_with_schema(&mut reader, input, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok(tv) => EvalOut::Ok(Val::ResOk(Box::new(Val::Table(tv)))),
@@ -5829,13 +5865,17 @@ impl<'a> Evaluator<'a> {
         };
         let constraints = cs.constraints.clone();
         let schema_tt = cs.decl.schema.clone();
+        let input_schema = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
         let self_cols = build_constraint_self_cols(&schema_tt);
         let bytes = match self.read_file_bytes(handle, path) {
             Ok(b) => b,
             Err(e) => return EvalOut::Ok(Val::ResErr(Box::new(Val::Text(e)))),
         };
         let empty_env = RTEnv::new();
-        match read_xlsx_bytes_with_schema(&bytes, sheet, &schema_tt, |ci, val| {
+        match read_xlsx_with_input_schema(&bytes, sheet, input_schema, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok((good, bad)) => EvalOut::Ok(Val::ResOk(Box::new(Val::Tuple(vec![
@@ -6529,7 +6569,11 @@ impl<'a> Evaluator<'a> {
             return EvalOut::Failed("invalid JsonResponse handle".to_string());
         };
         let empty_env = RTEnv::new();
-        match jresp.parse_table_with_fields(field, &schema_tt, &field_paths, |ci, val| {
+        let input = InputSchema {
+            table: &schema_tt,
+            source_names: &cs.source_names,
+        };
+        match jresp.parse_table_with_input_schema(field, input, &field_paths, |ci, val| {
             self.eval_schema_constraint(&self_cols, &constraints, ci, val, &empty_env)
         }) {
             Ok((good, bad)) => EvalOut::Ok(Val::Tuple(vec![Val::Table(good), Val::Table(bad)])),

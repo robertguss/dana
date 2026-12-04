@@ -147,6 +147,7 @@ pub struct SchemaField {
     pub name: SpannedName,
     pub ty: TypeExpr,
     pub tags: Vec<SpannedName>,
+    pub source_name: Option<String>,
     pub constraint: Option<Expr>,
     pub span: Span,
 }

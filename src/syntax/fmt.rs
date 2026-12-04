@@ -29,6 +29,26 @@ pub fn format_module(module: &Module) -> String {
     f.out
 }
 
+pub(crate) fn dana_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out.replace("#{", "\\#{")
+}
+
 struct Formatter<'a> {
     comments: &'a [Comment],
     blank_lines: &'a [u32],
@@ -206,6 +226,9 @@ impl<'a> Formatter<'a> {
             self.emit_comments_before(field.span.start, 1, false);
             self.indent(1);
             let _ = write!(self.out, "{}: {}", field.name.name, render_type(&field.ty));
+            if let Some(source_name) = &field.source_name {
+                let _ = write!(self.out, " from {}", dana_string_literal(source_name));
+            }
             if !field.tags.is_empty() {
                 self.out.push(' ');
                 self.out.push_str(&render_tags(&field.tags));

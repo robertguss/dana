@@ -312,6 +312,13 @@ end
 Named `schema` declarations sit at data boundaries (files, databases, public APIs). Inside
 pipelines, Dana infers structural table types `Table(col1: T1, col2: T2, ...)` automatically.
 
+- A column can specify its input name with `from "Raw Header"` after its type and before any tags.
+  Typed CSV, TSV, Parquet, Arrow IPC, JSONL and XLSX reads match an explicit source name
+  exactly, including case and spaces. `JsonResponse.parse_table` uses that name as a literal
+  object key. An entry in `fields:` overrides it using the canonical column name.
+  Source names must be nonempty and distinct within the schema. A column without an alias
+  uses its declared name. Tables, selectors, schema keys, and bad-row column diagnostics
+  use the declared name. Writers also emit the declared name.
 - Column constraints use `where` with `.` referring to the column value (`. > 0`,
   `. >= 0.00 and . <= 4.00`, `not .empty?`, `.contains?("@")`). Rows violating a constraint
   during `read_csv`/`read_jsonl`/`read_xlsx` are routed to `bad_rows` with
@@ -327,8 +334,8 @@ pipelines, Dana infers structural table types `Table(col1: T1, col2: T2, ...)` a
 tag counseling
 
 schema Student
-  student_id: Int [pii]
-  email: Text [pii] where .contains?("@")
+  student_id: Int from "Student ID" [pii]
+  email: Text from "Contact Email" [pii] where .contains?("@")
   gpa: Decimal? [ferpa] where . >= 0.00 and . <= 4.00
   program: Text where not .empty?
   active?: Bool
@@ -857,7 +864,20 @@ without noise:
   names of child columns that mirror parent columns.
 
 A numeric minimum or maximum, and a temporal bound, is the value of one source row. An untagged
-`Int` column whose values are all distinct becomes `1, 2, 3, …`.
+`Int` column with at least two rows and distinct, non-null values becomes `1, 2, 3, …` if any
+of the following holds:
+
+- The column is on either side of an explicit or inferred foreign key.
+- The column is marked as a primary key in `schema.lock` or in the database, or has an
+  unconditional single-column unique index in the database.
+- Its name is `id` or ends in `_id` or `_key`.
+- Its minimum is 0 or 1 and its inclusive range width (`max - min + 1`) is at most twice
+  the number of source rows.
+
+A unique integer measure draws from its numeric copula marginal within its observed minimum and
+maximum. With `--epsilon`, Dana still clips draws from the noisy marginal to that observed
+range. It rejects collisions across the whole generated table and takes the nearest unused
+integer when a draw collides. If the range runs out of distinct integers, synthesis fails.
 
 **Mirrored columns.** A child column mirrors a column of another table, its parent, when the
 two have the same name, tags and type (nullability aside), every child key occurs with one value
@@ -867,7 +887,8 @@ missing value counts as a value, and only the column's name enters the profile. 
 takes its key and its mirrored columns from one generated parent row, so `orders.email` equals
 `customers.email` across the join and a parent row with a missing value gives a missing value in
 its children. A child row whose key was not drawn from a parent row keeps values of its own. So
-does a column that is not nullable when the parent row's value is missing.
+does a column that is not nullable when the parent row's value is missing. A unique integer
+measure keeps its own copula marginal and range.
 
 **Foreign-key fanout.** For a child column linked to a generated parent table, the generator
 sets aside the rounded number of parent draws implied by the match share and the generated
@@ -1591,9 +1612,9 @@ dana q orders.csv --with customers=customers.csv "|> join_many_to_one(customers,
   and passes `dana check`. A tagged column holds synthetic values in the example and prints
   `[REDACTED]` from `main`. An untagged text column with at most 16 distinct values in its first
   2,048 rows uses those values in the example, so a `where(.region == "East")` example keeps
-  rows. `dana q` exits 1 and writes no script when the source is stdin, a glob or a Postgres
-  table, when inference renamed a column header (the message names each header), and when the
-  result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
+  rows. Inferred column names that differ from their source names carry a `from "Raw Header"`
+  clause in the generated schema. `dana q` exits 1 and writes no script when the source is
+  stdin, a glob or a Postgres table, or when the result cannot be printed or written as an example. `e` in `dana peek`, `:graduate` in
   `dana repl` and the MCP tool `graduate_script` write the same script; `:graduate` uses source
   values in the example only for a column of at most 2,048 values. When `e` cannot graduate the
   source, `dana peek` shows the reason on its `state:` line and stays open.

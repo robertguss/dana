@@ -277,7 +277,7 @@ fn count_groups(table: &VmTable, keys: &[String]) -> GroupCounts {
 
 #[derive(Debug)]
 pub(crate) struct CountScan<'a> {
-    pub(crate) schema: &'a TableTy,
+    pub(crate) input: crate::formats::InputSchema<'a>,
     pub(crate) projection: &'a [String],
     pub(crate) options: CsvScanOptions,
     pub(crate) pool: &'a MorselPool,
@@ -354,7 +354,7 @@ pub(crate) fn scan_counts<R: Read>(
     let mut stage_rows = Vec::new();
     scan_csv_chunks(
         reader,
-        scan.schema,
+        scan.input,
         scan.projection,
         scan.options,
         scan.pool,

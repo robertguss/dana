@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+pub(crate) use crate::syntax::fmt::dana_string_literal;
+
 use crate::core::bigint::BigInt;
 use crate::core::check::base_of_scalar;
 use crate::core::syntax::{AggKind, ColSpec, Float64, ScalarTy, TableTy, TagSet};
@@ -147,7 +149,7 @@ impl InferredColumn {
     #[must_use]
     pub fn from_header(raw: &str, name: String) -> Self {
         Self {
-            renamed_from: (raw.trim() != name).then(|| raw.to_string()),
+            renamed_from: (raw != name).then(|| raw.to_string()),
             ..Self::new(name)
         }
     }
@@ -311,9 +313,12 @@ impl InferredSchema {
             } else {
                 String::new()
             };
+            let source = c.renamed_from.as_deref().map_or_else(String::new, |name| {
+                format!(" from {}", dana_string_literal(name))
+            });
             let _ = writeln!(
                 out,
-                "  {}: {}{opt}{tags}{constraint}",
+                "  {}: {}{opt}{source}{tags}{constraint}",
                 c.name,
                 c.ty.dana_name()
             );
@@ -362,26 +367,6 @@ impl InferredSchema {
             ..TableTy::default()
         }
     }
-}
-
-pub(crate) fn dana_string_literal(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{{{:x}}}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out.replace("#{", "\\#{")
 }
 
 fn inferred_constraint(c: &InferredColumn) -> String {

@@ -393,7 +393,7 @@ pub(crate) fn stream_csv_counts(
         };
         let types: Vec<_> = inferred.cols.iter().map(|c| (c.ty, c.nullable)).collect();
         let scan = CountScan {
-            schema: &schema,
+            input: (&schema).into(),
             projection: &steps.projection,
             options: CsvScanOptions {
                 delimiter,
@@ -546,7 +546,7 @@ pub(crate) fn stream_csv_sort(
         let reader = open().ok()?;
         let scanned = scan_csv_chunks(
             reader,
-            &schema,
+            (&schema).into(),
             &steps.projection,
             CsvScanOptions {
                 delimiter,

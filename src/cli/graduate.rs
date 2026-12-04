@@ -162,28 +162,6 @@ pub fn graduate_pipeline(
 }
 
 pub fn graduate(req: &GraduateRequest<'_>) -> Result<String, String> {
-    for src in &req.sources {
-        let renamed: Vec<String> = src
-            .schema
-            .cols
-            .iter()
-            .filter_map(|c| {
-                Some(format!(
-                    "`{}` (read as `{}`)",
-                    c.renamed_from.as_ref()?,
-                    c.name
-                ))
-            })
-            .collect();
-        if !renamed.is_empty() {
-            return Err(format!(
-                "cannot graduate `{}`: a typed read matches columns by their exact header, and inference renamed {}. Rename the headers in the file to the names it reads them as, then graduate again",
-                src.path,
-                renamed.join(", ")
-            ));
-        }
-    }
-
     let mut schemas: Vec<InferredSchema> = Vec::with_capacity(req.sources.len());
     for src in &req.sources {
         let mut schema = src.schema.clone();

@@ -2379,19 +2379,20 @@ where
             reader,
             tail_only: false,
         },
-        schema,
+        schema.into(),
         check_constraint,
     )
 }
 
 pub(crate) fn read_parquet_source_with_schema<F>(
     reader: &mut ParquetInput<impl Read + Seek>,
-    schema: &TableTy,
+    input: super::InputSchema<'_>,
     mut check_constraint: F,
 ) -> Result<TableVal, String>
 where
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let (fm, footer_start) = read_footer(reader)?;
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
@@ -2409,8 +2410,8 @@ where
     }
 
     let mut mapped_cols: Vec<(usize, &SchemaElement)> = Vec::with_capacity(schema.cols.len());
-    for col in &schema.cols {
-        let Some(&(pq_col_idx, se)) = leaf_by_name.get(col.name.as_str()) else {
+    for (ci, col) in schema.cols.iter().enumerate() {
+        let Some(&(pq_col_idx, se)) = leaf_by_name.get(input.source_name(ci)) else {
             return Err(format!(
                 "Parquet schema drift: missing required column `{}`",
                 col.name
@@ -2445,7 +2446,7 @@ where
                 .iter()
                 .find(|c| {
                     c.meta_data.as_ref().is_some_and(|m| {
-                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == col.name
+                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == se.name
                     })
                 })
                 .or_else(|| rg.columns.get(pq_idx))
@@ -2634,7 +2635,7 @@ fn read_chunk(
     col: &ColSpec,
     se: &SchemaElement,
 ) -> Result<Vec<u8>, String> {
-    if meta.path_in_schema.as_slice() != [col.name.as_str()] || Some(meta.phys_type) != se.phys_type
+    if meta.path_in_schema.as_slice() != [se.name.as_str()] || Some(meta.phys_type) != se.phys_type
     {
         return Err(format!(
             "Parquet column chunk metadata mismatch for `{}`",
@@ -2828,7 +2829,7 @@ pub(crate) fn read_parquet_file_columnar_untyped(
     let cap = row_cap(&inferred);
     let mut table = read_parquet_row_groups(
         &mut file,
-        &raw_schema,
+        (&raw_schema).into(),
         BATCH_SIZE,
         &[],
         |_, _| true,
@@ -4612,7 +4613,7 @@ where
             reader,
             tail_only: false,
         },
-        schema,
+        schema.into(),
         batch_size,
         fast_constraints,
         fallback_constraint,
@@ -4636,7 +4637,7 @@ where
             reader,
             tail_only: true,
         },
-        schema,
+        schema.into(),
         batch_size,
         fast_constraints,
         fallback_constraint,
@@ -4646,7 +4647,7 @@ where
 
 pub(crate) fn read_parquet_source_to_vm<F>(
     reader: &mut ParquetInput<impl Read + Seek>,
-    schema: &TableTy,
+    input: super::InputSchema<'_>,
     batch_size: usize,
     fast_constraints: &[FastColConstraint],
     fallback_constraint: F,
@@ -4657,7 +4658,7 @@ where
 {
     read_parquet_row_groups(
         reader,
-        schema,
+        input,
         batch_size,
         fast_constraints,
         fallback_constraint,
@@ -4667,7 +4668,7 @@ where
 
 fn read_parquet_row_groups<F>(
     reader: &mut ParquetInput<impl Read + Seek>,
-    schema: &TableTy,
+    input: super::InputSchema<'_>,
     batch_size: usize,
     fast_constraints: &[FastColConstraint],
     mut fallback_constraint: F,
@@ -4676,6 +4677,7 @@ fn read_parquet_row_groups<F>(
 where
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let (fm, footer_start) = read_footer(reader)?;
     if fm.schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
@@ -4693,8 +4695,8 @@ where
     }
 
     let mut mapped_cols: Vec<(usize, &SchemaElement)> = Vec::with_capacity(schema.cols.len());
-    for col in &schema.cols {
-        let Some(&(pq_col_idx, se)) = leaf_by_name.get(col.name.as_str()) else {
+    for (ci, col) in schema.cols.iter().enumerate() {
+        let Some(&(pq_col_idx, se)) = leaf_by_name.get(input.source_name(ci)) else {
             return Err(format!(
                 "Parquet schema drift: missing required column `{}`",
                 col.name
@@ -4741,7 +4743,7 @@ where
                 .iter()
                 .find(|c| {
                     c.meta_data.as_ref().is_some_and(|m| {
-                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == col.name
+                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == se.name
                     })
                 })
                 .or_else(|| rg.columns.get(pq_idx))

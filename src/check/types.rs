@@ -1772,7 +1772,9 @@ impl<'a> Checker<'a> {
     fn register_schema_header(&mut self, s: &ast::SchemaDecl) {
         let row_tags = self.resolve_tags(&s.tags);
         let mut cols = Vec::with_capacity(s.fields.len());
+        let mut source_names = Vec::with_capacity(s.fields.len());
         let mut seen = HashSet::new();
+        let mut seen_sources = HashSet::new();
         for f in &s.fields {
             if !seen.insert(f.name.name.clone()) {
                 self.diags.push(
@@ -1784,6 +1786,24 @@ impl<'a> Checker<'a> {
                         ),
                     )
                     .with_span(f.name.span),
+                );
+            }
+            let source = f.source_name.as_deref().unwrap_or(&f.name.name);
+            if source.is_empty() {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::SchemaError, "empty source header")
+                        .with_span(f.span),
+                );
+            } else if !seen_sources.insert(source) {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::SchemaError,
+                        format!(
+                            "duplicate source header {source:?} in schema `{}`",
+                            s.name.name
+                        ),
+                    )
+                    .with_span(f.span),
                 );
             }
             let rty = self.resolve_type(&f.ty);
@@ -1801,6 +1821,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let tags = self.resolve_tags(&f.tags);
+            source_names.push(f.source_name.clone());
             cols.push(ColSpec {
                 name: f.name.name.clone(),
                 ty: scalar_ty,
@@ -1836,6 +1857,7 @@ impl<'a> Checker<'a> {
             s.name.name.clone(),
             CompiledSchema {
                 decl,
+                source_names,
                 constraints: vec![None; s.fields.len()],
             },
         );
@@ -13270,7 +13292,10 @@ impl<'a> Checker<'a> {
                 } else if require_verified {
                     ExecHostOp::ReadParquetVerified(schema_name)
                 } else {
-                    ExecHostOp::Core(HostOp::ReadParquet(cs.decl.schema))
+                    ExecHostOp::ReadParquet {
+                        schema: schema_name,
+                        table: cs.decl.schema,
+                    }
                 };
                 return (
                     ExecExpr::Host {

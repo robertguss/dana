@@ -466,6 +466,18 @@ impl Parser {
                 TokenKind::Colon => {
                     self.advance();
                     let ty = self.parse_type_expr()?;
+                    let source_name = if matches!(self.peek_kind(), TokenKind::Name(name) if name == "from")
+                    {
+                        self.advance();
+                        let TokenKind::Text { value, .. } = self.peek_kind() else {
+                            return Err(self.unexpected("source header text literal"));
+                        };
+                        let value = value.clone();
+                        self.advance();
+                        Some(value)
+                    } else {
+                        None
+                    };
                     let ftags = self.parse_opt_tags()?;
                     let constraint = if matches!(self.peek_kind(), TokenKind::KwWhere) {
                         self.advance();
@@ -478,6 +490,7 @@ impl Parser {
                         name: head.clone(),
                         ty,
                         tags: ftags,
+                        source_name,
                         constraint,
                         span: head.span.merge(end),
                     });

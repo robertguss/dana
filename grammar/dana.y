@@ -206,7 +206,7 @@ schema_fields
     ;
 
 schema_field
-    : ident COLON type_expr opt_tags opt_where NL opt_nls
+    : ident COLON type_expr opt_source_header opt_tags opt_where NL opt_nls
     | ident DOT ident NL opt_nls
     | ident LPAREN dot_col_list RPAREN NL opt_nls
     | ident ident COLON CAPNAME ident DOT ident NL opt_nls
@@ -230,6 +230,11 @@ tag_list
 tag_items
     : ident
     | tag_items COMMA ident
+    ;
+
+opt_source_header
+    : %empty
+    | NAME TEXT { if (!$1) { yyerror(&@1, lx, "expected from before source header"); YYERROR; } }
     ;
 
 opt_where

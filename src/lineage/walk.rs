@@ -1144,6 +1144,7 @@ impl Walk<'_, '_, '_> {
                 Some(schema)
             }
             ExecHostOp::ReadParquetVerified(schema)
+            | ExecHostOp::ReadParquet { schema, .. }
             | ExecHostOp::ReadArrow { schema, .. }
             | ExecHostOp::S3ReadParquet { schema, .. } => Some(schema),
             _ => None,

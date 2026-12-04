@@ -267,7 +267,7 @@ static int emit(Lexer *lx, int tok, DanaLoc *loc, int sl, int sc) {
 }
 
 int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
-    (void)yylval;
+    *(int *)yylval = 0;
 
     if (lx->has_error) {
         loc->first_line = lx->err_line;
@@ -437,6 +437,7 @@ int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
             if (lx->src[start] >= 'A' && lx->src[start] <= 'Z') {
                 return emit(lx, CAPNAME, loc, sl, sc);
             }
+            *(int *)yylval = !has_suffix && n == 4 && memcmp(lx->src + start, "from", 4) == 0;
             return emit(lx, NAME, loc, sl, sc);
         }
 

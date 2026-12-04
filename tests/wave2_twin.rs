@@ -63,7 +63,7 @@ fn twin_preserves_copula_correlation_fk_coherence_and_leaks_zero_pii() -> TestRe
     let mut ord_csv = String::from("order_id,customer_id,amount\n");
     for j in 1..=120 {
         let cid = ((j - 1) % 60) + 1;
-        let amt = 50 + (j * 7) % 500;
+        let amt = 50 + ((j * 7) % 500) * 20;
         ord_csv.push_str(&format!("{j},{cid},{amt}\n"));
     }
     let ord_path = dir.join("orders.csv");

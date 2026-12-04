@@ -1062,11 +1062,24 @@ pub fn read_xlsx_bytes_with_schema<F>(
     bytes: &[u8],
     sheet: Option<&str>,
     schema: &TableTy,
+    check_constraint: F,
+) -> Result<(TableVal, TableVal), String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    read_xlsx_with_input_schema(bytes, sheet, schema.into(), check_constraint)
+}
+
+pub(crate) fn read_xlsx_with_input_schema<F>(
+    bytes: &[u8],
+    sheet: Option<&str>,
+    input: super::InputSchema<'_>,
     mut check_constraint: F,
 ) -> Result<(TableVal, TableVal), String>
 where
     F: FnMut(usize, &Val) -> bool,
 {
+    let schema = input.table;
     let archive = ZipArchive::from_bytes(bytes).map_err(|e| e.to_string())?;
     let wb_bytes = archive
         .get_case_insensitive("xl/workbook.xml")
@@ -1143,17 +1156,31 @@ where
         ));
     };
 
+    let aliases: HashSet<_> = input
+        .source_names
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     let mut header_map: HashMap<String, usize> = HashMap::new();
+    let mut raw_header_map = HashMap::new();
     for (&col_idx, cell) in &header_row.cells {
-        let name = cell.raw_text().trim().to_string();
-        if !name.is_empty() {
-            header_map.entry(name).or_insert(col_idx);
+        let raw = cell.raw_text();
+        if aliases.contains(raw.as_str()) {
+            raw_header_map.entry(raw).or_insert(col_idx);
+        } else if !raw.trim().is_empty() {
+            header_map.entry(raw.trim().to_string()).or_insert(col_idx);
         }
     }
 
     let mut col_indices = Vec::with_capacity(schema.cols.len());
-    for col in &schema.cols {
-        let Some(&idx) = header_map.get(col.name.as_str()) else {
+    for (ci, col) in schema.cols.iter().enumerate() {
+        let map = if input.alias(ci).is_some() {
+            &raw_header_map
+        } else {
+            &header_map
+        };
+        let Some(&idx) = map.get(input.source_name(ci)) else {
             return Err(format!(
                 "missing required XLSX column `{}` in worksheet `{}`",
                 col.name, target_sheet.name
@@ -1353,8 +1380,8 @@ fn decode_xlsx_untyped_bytes(
     let mut header_cols: Vec<(usize, String)> = header_row
         .cells
         .iter()
-        .map(|(&idx, c)| (idx, c.raw_text().trim().to_string()))
-        .filter(|(_, name)| !name.is_empty())
+        .map(|(&idx, c)| (idx, c.raw_text()))
+        .filter(|(_, name)| !name.trim().is_empty())
         .collect();
     header_cols.sort_by_key(|(idx, _)| *idx);
     if header_cols.is_empty() {

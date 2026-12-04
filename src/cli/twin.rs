@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::core::check::policy_allows_export;
 use crate::core::syntax::{Policy, TagSet};
 use crate::formats::twin::{
-    FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts, extract_multi_table_profile,
-    load_twin_sources, synthesize_twin_checked,
+    FkSpec, TwinExtractOpts, TwinOutputFormat, TwinSynthOpts, load_twin_profile,
+    synthesize_twin_checked,
 };
 
 pub(crate) fn cmd_twin(args: &[String]) -> i32 {
@@ -296,10 +296,9 @@ pub(crate) fn cmd_twin(args: &[String]) -> i32 {
         }
         _ => None,
     };
-    let profile = match streamed.unwrap_or_else(|| {
-        let sources = load_twin_sources(db_uri.as_deref(), &from_specs, &cwd)?;
-        extract_multi_table_profile(&sources, &extract_opts)
-    }) {
+    let profile = match streamed
+        .unwrap_or_else(|| load_twin_profile(db_uri.as_deref(), &from_specs, &cwd, &extract_opts))
+    {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!("dana twin: {e}");

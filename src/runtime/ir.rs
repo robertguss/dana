@@ -28,6 +28,7 @@ pub struct StructLayout {
 #[derive(Clone, Debug)]
 pub struct CompiledSchema {
     pub decl: SchemaDecl,
+    pub source_names: Vec<Option<String>>,
     /// Parallel to `decl.schema.cols`; each `Some(re)` evaluates against a single-column row
     /// binding `.` (column name `"__self"`) to the non-null cell value and returns `Bool`.
     pub constraints: Vec<Option<ExecRowExpr>>,
@@ -257,6 +258,10 @@ pub enum ExecHostOp {
     },
     /// `files.read_parquet(path, as: Schema, require_verified: true)` verifying Ed25519 receipt.
     ReadParquetVerified(Ident),
+    ReadParquet {
+        schema: Ident,
+        table: TableTy,
+    },
     ReadArrow {
         schema: Ident,
         table: TableTy,
