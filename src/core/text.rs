@@ -2509,6 +2509,7 @@ fn encode_join_kind(k: JoinKind) -> SExp {
         JoinKind::InnerManyToOne => atom("inner-many-to-one"),
         JoinKind::InnerMany => atom("inner-many"),
         JoinKind::LeftOne => atom("left-one"),
+        JoinKind::LeftMany => atom("left-many"),
         JoinKind::LeftManyToOne => atom("left-many-to-one"),
         JoinKind::Semi => atom("semi"),
         JoinKind::Anti => atom("anti"),
@@ -2522,6 +2523,7 @@ fn decode_join_kind(s: &SExp) -> Result<JoinKind, WireError> {
             "inner-many-to-one" => Ok(JoinKind::InnerManyToOne),
             "inner-many" => Ok(JoinKind::InnerMany),
             "left-one" => Ok(JoinKind::LeftOne),
+            "left-many" => Ok(JoinKind::LeftMany),
             "left-many-to-one" => Ok(JoinKind::LeftManyToOne),
             "semi" => Ok(JoinKind::Semi),
             "anti" => Ok(JoinKind::Anti),
@@ -2566,7 +2568,7 @@ fn decode_join_on(s: &SExp) -> Result<JoinOn, WireError> {
     }
 }
 
-fn encode_agg_op(op: AggOp) -> SExp {
+fn encode_agg_op(op: &AggOp) -> SExp {
     match op {
         AggOp::Count => atom("count"),
         AggOp::CountIf => atom("count-if"),
@@ -2581,6 +2583,14 @@ fn encode_agg_op(op: AggOp) -> SExp {
         AggOp::Max => atom("max"),
         AggOp::First => atom("first"),
         AggOp::Last => atom("last"),
+        AggOp::StringAgg(sep) => SExp::List(vec![atom("string-agg"), SExp::Str(sep.clone())]),
+        AggOp::ArgExtremum { by, dir } => SExp::List(vec![
+            atom(match dir {
+                SortDir::Asc => "arg-min",
+                SortDir::Desc => "arg-max",
+            }),
+            encode_ident(by),
+        ]),
     }
 }
 
@@ -2602,6 +2612,17 @@ fn decode_agg_op(s: &SExp) -> Result<AggOp, WireError> {
             _ => err("invalid AggOp"),
         },
         SExp::List(xs) => match xs.as_slice() {
+            [SExp::Atom(name), SExp::Str(sep)] if name == "string-agg" => {
+                Ok(AggOp::StringAgg(sep.clone()))
+            }
+            [SExp::Atom(t), by] if t == "arg-min" || t == "arg-max" => Ok(AggOp::ArgExtremum {
+                by: decode_ident(by)?,
+                dir: if t == "arg-min" {
+                    SortDir::Asc
+                } else {
+                    SortDir::Desc
+                },
+            }),
             [SExp::Atom(t), b] if t == "percentile" => {
                 Ok(AggOp::Percentile(Float64::from_bits(decode_nat(b)?)))
             }
@@ -2615,7 +2636,7 @@ fn encode_agg_item(a: &AggItem) -> SExp {
     SExp::List(vec![
         atom("agg"),
         encode_ident(&a.name),
-        encode_agg_op(a.op),
+        encode_agg_op(&a.op),
         encode_opt(&a.arg, encode_row_expr),
     ])
 }
@@ -2977,6 +2998,7 @@ fn encode_expr(expr: &Expr) -> SExp {
                 | Plan::Window { input, .. }
                 | Plan::FillGaps { input, .. }
                 | Plan::PivotWider { input, .. }
+                | Plan::Unnest { input, .. }
                 | Plan::PivotLonger { input, .. }
                 | Plan::Crosstab { input, .. }
                 | Plan::Redact { input, .. } => {
@@ -3375,6 +3397,12 @@ fn encode_plan_unary_step(stage: &Plan, in_sexp: SExp) -> SExp {
             encode_ident(values_from),
             SExp::List(static_cols.iter().map(|c| encode_ident(c)).collect()),
             encode_literal(fill),
+        ]),
+        Plan::Unnest { col, separator, .. } => SExp::List(vec![
+            atom("unnest"),
+            in_sexp,
+            encode_ident(col),
+            encode_opt(separator, |sep| SExp::Str(sep.clone())),
         ]),
         Plan::PivotLonger {
             cols,
@@ -3778,7 +3806,10 @@ fn decode_expr(s: &SExp) -> Result<Expr, WireError> {
                         tasks.push(DecodeIrTask::Plan(a));
                     }
                     [SExp::Atom(t), a, _, _]
-                        if matches!(t.as_str(), "summarize" | "summary-post" | "redact") =>
+                        if matches!(
+                            t.as_str(),
+                            "summarize" | "summary-post" | "redact" | "unnest"
+                        ) =>
                     {
                         tasks.push(DecodeIrTask::Finish(DecodeIrBuild::PlanUnary(xs)));
                         tasks.push(DecodeIrTask::Plan(a));
@@ -4129,6 +4160,11 @@ fn decode_plan_unary_step(xs: &[SExp], input: Plan) -> Result<Plan, WireError> {
             _ => err("invalid Plan S-expression"),
         },
         [SExp::Atom(t), _, b, c] => match t.as_str() {
+            "unnest" => Ok(Plan::Unnest {
+                input: Box::new(input),
+                col: decode_ident(b)?,
+                separator: decode_opt(c, decode_str_only)?,
+            }),
             "summarize" => Ok(Plan::Summarize {
                 input: Box::new(input),
                 aggs: map_decode(as_list(b)?, decode_agg_item)?,

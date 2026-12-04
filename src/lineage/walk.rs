@@ -1331,36 +1331,6 @@ fn sheet_dataset(file: &str, sheet: &str) -> String {
     format!("{}#sheet={}", escape(file), escape(sheet))
 }
 
-fn unary_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Union { .. }
-        | ExecPlan::Join { .. } => None,
-    }
-}
-
 impl Walk<'_, '_, '_> {
     fn plan(&mut self, plan: &ExecPlan, env: &mut Env) -> Option<Table> {
         enum Task<'a> {
@@ -1373,7 +1343,7 @@ impl Walk<'_, '_, '_> {
         while let Some(task) = tasks.pop() {
             let result = match task {
                 Task::Visit(node) => {
-                    if let Some(child) = unary_input(node) {
+                    if let Some(child) = node.unary_input() {
                         tasks.push(Task::Unary(node));
                         tasks.push(Task::Visit(child));
                         continue;
@@ -1401,7 +1371,9 @@ impl Walk<'_, '_, '_> {
                             self.register_input(&ds, schema);
                             Some(Table::from_type(schema, Some(&ds)))
                         }
-                        ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+                        ExecPlan::Join { left, right, .. }
+                        | ExecPlan::AsofJoin { left, right, .. }
+                        | ExecPlan::Union { left, right } => {
                             tasks.push(Task::Binary(node));
                             tasks.push(Task::Visit(right));
                             tasks.push(Task::Visit(left));
@@ -1415,6 +1387,33 @@ impl Walk<'_, '_, '_> {
                     let right = values.pop().flatten();
                     let left = values.pop().flatten();
                     left.zip(right).and_then(|(left, right)| match node {
+                        ExecPlan::AsofJoin { spec, .. } => {
+                            let mut left = left;
+                            let keys = || std::iter::once(&spec.time).chain(&spec.by);
+                            let mut selection = left.by_names(keys());
+                            selection.include(&right.by_names(keys()));
+                            selection.include(&left.order);
+                            selection.include(&right.order);
+                            left.row.include(&selection.transformed(Transform::Join));
+                            left.row.include(&right.row);
+                            left.order.include(&right.order);
+                            left.outer.include(&right.outer);
+                            let lcols: Vec<_> = left.cols.iter().map(|c| c.spec.clone()).collect();
+                            let rcols: Vec<_> = right.cols.iter().map(|c| c.spec.clone()).collect();
+                            let specs = spec.output_cols(&lcols, &rcols).ok()?;
+                            let flows = left.cols.into_iter().map(|c| c.flow).chain(
+                                right.cols.into_iter().filter_map(|c| {
+                                    spec.keeps_right_col(&c.spec.name).then_some(c.flow)
+                                }),
+                            );
+                            left.cols = specs
+                                .into_iter()
+                                .zip(flows)
+                                .map(|(spec, flow)| Column::new(spec, flow))
+                                .collect();
+                            left.clear_grouping();
+                            Some(left)
+                        }
                         ExecPlan::Join {
                             kind, on, suffixes, ..
                         } => {
@@ -1621,6 +1620,9 @@ impl Walk<'_, '_, '_> {
                         )
                         .transformed(Transform::Aggregation);
                     // A constant aggregate depends on row selection, not the values of every column.
+                    if let Some(by) = agg.op.by_column() {
+                        flow.include(&t.flow(by).transformed(Transform::Aggregation));
+                    }
                     if agg.op.is_order_sensitive() {
                         flow.include(&t.order);
                     }
@@ -1823,6 +1825,16 @@ impl Walk<'_, '_, '_> {
                 }
                 t.clear_grouping();
             }
+            ExecPlan::Unnest { col, .. } => {
+                t.row.include(&t.flow(col).transformed(Transform::Filter));
+                if let Some(column) = t.cols.iter_mut().find(|c| c.spec.name == *col) {
+                    column.spec.ty = ScalarTy::Text;
+                    column.spec.bucketed = false;
+                    column.flow =
+                        std::mem::take(&mut column.flow).transformed(Transform::Expression);
+                }
+                t.clear_grouping();
+            }
             ExecPlan::PivotLonger {
                 cols,
                 names_to,
@@ -1905,6 +1917,7 @@ impl Walk<'_, '_, '_> {
             ExecPlan::SourceExpr(_)
             | ExecPlan::SourceDB { .. }
             | ExecPlan::Join { .. }
+            | ExecPlan::AsofJoin { .. }
             | ExecPlan::Union { .. } => {
                 unreachable!("handled by plan base")
             }

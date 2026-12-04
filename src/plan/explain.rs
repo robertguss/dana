@@ -954,7 +954,14 @@ fn trace_core_provenance(
                 } else {
                     TagSet::empty()
                 };
-                let col_tags = arg_tags.union(&tt.row_tags).union(&ord_tags);
+                let by_tags = op
+                    .by_column()
+                    .and_then(|by| tt.find_col(by))
+                    .map_or_else(TagSet::empty, |c| c.tags.clone());
+                let col_tags = arg_tags
+                    .union(&tt.row_tags)
+                    .union(&ord_tags)
+                    .union(&by_tags);
                 if !col_tags.is_empty() {
                     agg_notes.push(format!("{name}({op:?},{kind:?})={}", fmt_tags(&col_tags)));
                 }
@@ -1230,6 +1237,10 @@ fn trace_core_provenance(
             let mut tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
             tt.order_tags = TagSet::empty();
             Some(tt)
+        }
+        Plan::Unnest { input, col, .. } => {
+            let tt = trace_core_provenance(input, prog, var_tags, table_vars, lines)?;
+            crate::core::check::unnest_table_ty(tt, col).ok()
         }
         Plan::PivotLonger {
             input,
@@ -1908,7 +1919,14 @@ fn trace_exec_provenance(
                 } else {
                     TagSet::empty()
                 };
-                let col_tags = arg_tags.union(&tt.row_tags).union(&ord_tags);
+                let by_tags = op
+                    .by_column()
+                    .and_then(|by| tt.find_col(by))
+                    .map_or_else(TagSet::empty, |c| c.tags.clone());
+                let col_tags = arg_tags
+                    .union(&tt.row_tags)
+                    .union(&ord_tags)
+                    .union(&by_tags);
                 if !col_tags.is_empty() {
                     agg_notes.push(format!(
                         "{name}({},{kind:?})={}",
@@ -2112,6 +2130,20 @@ fn trace_exec_provenance(
                 ..TableTy::default()
             })
         }
+        ExecPlan::AsofJoin { left, right, spec } => {
+            let left = trace_exec_provenance(left, prog, var_tags, table_vars, lines)?;
+            let right = trace_exec_provenance(right, prog, var_tags, table_vars, lines)?;
+            let out = spec
+                .output_type(&left, &right, |c| c.full_tags(&prog.datas))
+                .ok()?;
+            if !out.row_tags.is_empty() {
+                lines.push(format!(
+                    "PROPAGATE AsofJoin: row_tags={}",
+                    fmt_tags(&out.row_tags)
+                ));
+            }
+            Some(out)
+        }
         ExecPlan::Join {
             kind,
             left,
@@ -2194,6 +2226,10 @@ fn trace_exec_provenance(
                 order_tags: tt.order_tags,
                 ..TableTy::default()
             })
+        }
+        ExecPlan::Unnest { input, col, .. } => {
+            let tt = trace_exec_provenance(input, prog, var_tags, table_vars, lines)?;
+            crate::core::check::unnest_table_ty(tt, col).ok()
         }
         ExecPlan::PivotLonger {
             input,
@@ -2469,6 +2505,19 @@ fn fmt_core_plan(plan: &Plan, depth: usize, out: &mut String) {
             let _ = writeln!(out, "Shuffle");
             fmt_core_plan(input, depth + 1, out);
         }
+        Plan::Unnest {
+            input,
+            col,
+            separator,
+        } => {
+            let verb = if separator.is_some() {
+                "UnnestSplit"
+            } else {
+                "UnnestJsonArray"
+            };
+            let _ = writeln!(out, "{verb}({col})");
+            fmt_core_plan(input, depth + 1, out);
+        }
         Plan::PivotLonger {
             input,
             cols,
@@ -2563,6 +2612,17 @@ fn fmt_exec_plan(plan: &ExecPlan, depth: usize, out: &mut String) {
             let _ = writeln!(out, "Limit({n})");
             fmt_exec_plan(input, depth + 1, out);
         }
+        ExecPlan::AsofJoin { left, right, spec } => {
+            let _ = writeln!(
+                out,
+                "AsofJoin({:?}, on={}, by=[{}])",
+                spec.direction,
+                spec.time,
+                spec.by.join(", ")
+            );
+            fmt_exec_plan(left, depth + 1, out);
+            fmt_exec_plan(right, depth + 1, out);
+        }
         ExecPlan::Join {
             kind,
             left,
@@ -2637,6 +2697,19 @@ fn fmt_exec_plan(plan: &ExecPlan, depth: usize, out: &mut String) {
             ..
         } => {
             let _ = writeln!(out, "PivotWider({names_from} -> {values_from})");
+            fmt_exec_plan(input, depth + 1, out);
+        }
+        ExecPlan::Unnest {
+            input,
+            col,
+            separator,
+        } => {
+            let verb = if separator.is_some() {
+                "UnnestSplit"
+            } else {
+                "UnnestJsonArray"
+            };
+            let _ = writeln!(out, "{verb}({col})");
             fmt_exec_plan(input, depth + 1, out);
         }
         ExecPlan::PivotLonger {

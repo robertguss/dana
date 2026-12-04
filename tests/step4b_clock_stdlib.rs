@@ -197,9 +197,8 @@ end
         run_program_tests(&program.exec, None, &cfg),
         run_program_tests_vm(&program.exec, None, &cfg, &vm_cfg),
     ] {
-        let [outcome] = outcomes.as_slice() else {
-            panic!("expected one timezone test")
-        };
+        assert_eq!(outcomes.len(), 1);
+        let outcome = &outcomes[0];
         let message = outcome
             .message
             .as_deref()
@@ -302,18 +301,19 @@ fn text_and_typed_json_work_in_scalar_and_row_expressions() {
     assert_both_engines(
         r#"
 module TextAndJson
+use Text as Strings
 
 test "text and JSON"
-  assert Text.split("a::b::", "::") == ["a", "b", ""]
+  assert Strings.split("a::b::", "::") == ["a", "b", ""]
   assert "a\r\nb\n".lines() == ["a", "b"]
-  assert Text.lines("a\r") == ["a\r"]
+  assert Strings.lines("a\r") == ["a\r"]
   assert "é".split("") == ["", "é", ""]
-  assert Text.replace("ababa", "ab", "x") == "xxa"
+  assert Strings.replace("ababa", "ab", "x") == "xxa"
   assert "éaβ".index_of("β") == 2
-  assert Text.index_of("é", "z").none?
+  assert Strings.index_of("é", "z").none?
   assert "é".pad_left(4, "ab") == "abaé"
   assert "é".pad_right(3) == "é  "
-  assert Text.pad_right("é", 4, "ab") == "éaba"
+  assert Strings.pad_right("é", 4, "ab") == "éaba"
   payload = "{\"a\":[{\"n\":-12,\"amount\":1.25,\"flux\":1e2,\"active\":true,\"s\":\"12\"}]}"
   assert payload.json_int("$.a[0].n") == -12
   assert payload.json_decimal("a[0].amount") == 1.25
@@ -332,7 +332,7 @@ test "text and JSON"
     | json    | label |
     | payload | "é"   |
   end
-  out = rows |> where(.json.json_bool("a[0].active") ?? false) |> derive(n: .json.json_int("a[0].n"), label: Text.pad_right(.label, 3, "."))
+  out = rows |> where(.json.json_bool("a[0].active") ?? false) |> derive(n: .json.json_int("a[0].n"), label: Strings.pad_right(.label, 3, "."))
   assert out.first!.n == -12
   assert out.first!.label == "é.."
 end
@@ -345,10 +345,15 @@ fn calendar_formats_and_arithmetic_work_in_scalar_and_row_expressions() {
     assert_both_engines(
         r#"
 module Calendar
+use Date
+use Timestamp
 
 test "dates and timestamps"
   day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
   assert day == 2024-02-29
+  assert Date.month(day) == 2
+  assert Date.day(day) == 29
+  assert Date.format(day, "%F") == "2024-02-29"
   assert day.month == 2
   assert day.day == 29
   assert day.format("%Y.%m.%d") == "2024.02.29"
@@ -359,6 +364,8 @@ test "dates and timestamps"
   instant = Timestamp.parse("1969-12-31 23:59:59.500000+0000", "%Y-%m-%d %H:%M:%S.%f%z") ?? 1970-01-01T00:00:00Z
   assert instant.epoch_seconds == -1
   assert instant.format("%Y-%m-%d %% %H:%M:%S.%f %z") == "1969-12-31 % 23:59:59.500000 +0000"
+  assert Timestamp.epoch_seconds(instant) == -1
+  assert Timestamp.format(instant, "%F") == "1969-12-31"
   assert Timestamp.parse("2024-02-29 99:00:00", "%Y-%m-%d %H:%M:%S").none?
   assert Timestamp.parse("1970-01-01T01:00:00+01:00", "%FT%T%:z") == 1970-01-01T00:00:00Z
   assert Date.parse("2024-02-29 trailing", "%F").none?
@@ -382,11 +389,14 @@ fn new_calls_enforce_arity_and_argument_types() {
         r#"Date.parse(1, "%Y")"#,
         r#"1.json_int("$.n")"#,
     ] {
-        let result = compile(&format!("module Invalid\nfn value()\n  {body}\nend\n"));
+        let result = compile(&format!(
+            "module Invalid\nuse Date\nuse Text\nfn value()\n  {body}\nend\n"
+        ));
         assert!(result.is_err(), "{body}");
     }
-    let err = compile("module Invalid\nfn value()\n  Date.parse(1, \"%Y\")\nend\n")
-        .expect_err("argument should fail surface checking");
+    let err =
+        compile("module Invalid\nuse Date\nuse Text\nfn value()\n  Date.parse(1, \"%Y\")\nend\n")
+            .expect_err("argument should fail surface checking");
     assert!(err.iter().any(|diag| diag.code() == DiagCode::TypeError));
 }
 
@@ -428,6 +438,9 @@ fn new_operations_execute_after_core_wire_round_trip() {
     let program = compile(
         r##"
 module CoreScalarStdlib
+use Text
+use Date
+use Timestamp
 
 fn main(console: Console) : Int
   pieces = Text.split("α|β|", "|")

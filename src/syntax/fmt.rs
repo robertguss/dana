@@ -166,8 +166,10 @@ impl<'a> Formatter<'a> {
             self.emit_comments_before(u.span.start, 0, false);
             self.out.push_str("use ");
             self.write_module_path(&u.path);
-            if let Some(items) = &u.items {
-                self.out.push_str(" {");
+            if let Some(alias) = &u.alias {
+                let _ = write!(self.out, " as {}", alias.name);
+            } else if let Some(items) = &u.items {
+                self.out.push_str(".{");
                 for (i, it) in items.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
@@ -927,9 +929,7 @@ impl<'a> Formatter<'a> {
                     .iter()
                     .map(|p| match p {
                         LambdaParam::Name(n) => n.name.clone(),
-                        LambdaParam::Typed(p) => {
-                            format!("{}{}", p.name.name, render_annotation(&p.ty, &p.tags))
-                        }
+                        LambdaParam::Typed(p) => render_param(p),
                         LambdaParam::Wildcard(_) => "_".to_string(),
                     })
                     .collect();

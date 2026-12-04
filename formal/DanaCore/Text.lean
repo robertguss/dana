@@ -1210,6 +1210,7 @@ def encodeJoinKind : JoinKind → SExp
   | .innerManyToOne => .atom "inner-many-to-one"
   | .innerMany => .atom "inner-many"
   | .leftOne => .atom "left-one"
+  | .leftMany => .atom "left-many"
   | .leftManyToOne => .atom "left-many-to-one"
   | .semi => .atom "semi"
   | .anti => .atom "anti"
@@ -1219,6 +1220,7 @@ def decodeJoinKind : SExp → Except String JoinKind
   | .atom "inner-many-to-one" => .ok .innerManyToOne
   | .atom "inner-many" => .ok .innerMany
   | .atom "left-one" => .ok .leftOne
+  | .atom "left-many" => .ok .leftMany
   | .atom "left-many-to-one" => .ok .leftManyToOne
   | .atom "semi" => .ok .semi
   | .atom "anti" => .ok .anti
@@ -1250,6 +1252,9 @@ def encodeAggOp : AggOp → SExp
   | .max => .atom "max"
   | .first => .atom "first"
   | .last => .atom "last"
+  | .stringAgg sep => .list [.atom "string-agg", .str sep]
+  | .argExtremum col .asc => .list [.atom "arg-min", encodeIdent col]
+  | .argExtremum col .desc => .list [.atom "arg-max", encodeIdent col]
 
 def decodeAggOp : SExp → Except String AggOp
   | .atom "count" => .ok .count
@@ -1265,6 +1270,9 @@ def decodeAggOp : SExp → Except String AggOp
   | .atom "max" => .ok .max
   | .atom "first" => .ok .first
   | .atom "last" => .ok .last
+  | .list [.atom "string-agg", .str sep] => .ok (.stringAgg sep)
+  | .list [.atom "arg-min", col] => (fun name => .argExtremum name .asc) <$> decodeIdent col
+  | .list [.atom "arg-max", col] => (fun name => .argExtremum name .desc) <$> decodeIdent col
   | _ => .error "invalid AggOp"
 
 def encodeAggItem (a : AggItem) : SExp :=
@@ -1407,6 +1415,8 @@ def encodePlan : Plan → SExp
   | .pivotWider p nf vf scs fill =>
     .list [.atom "pivot-wider", encodePlan p, encodeIdent nf, encodeIdent vf,
       .list (scs.map encodeIdent), encodeLiteral fill]
+  | .unnest p col separator =>
+    .list [.atom "unnest", encodePlan p, encodeIdent col, encodeOpt SExp.str separator]
   | .pivotLonger p cs nt vt vty vts =>
     .list [.atom "pivot-longer", encodePlan p, .list (cs.map encodeIdent),
       encodeIdent nt, encodeIdent vt, encodeScalarTy vty, encodeTagSet vts]
@@ -1554,6 +1564,10 @@ partial def decodePlan : SExp → Except String Plan
   | .list [.atom "pivot-wider", p, nf, vf, .list scs, fill] =>
     .pivotWider <$> decodePlan p <*> decodeIdent nf <*> decodeIdent vf <*>
       mapDecode decodeIdent scs <*> decodeLiteral fill
+  | .list [.atom "unnest", p, col, separator] =>
+    .unnest <$> decodePlan p <*> decodeIdent col <*> decodeOpt (fun
+      | .str s => .ok s
+      | _ => .error "expected separator string") separator
   | .list [.atom "pivot-longer", p, .list cs, nt, vt, vty, vts] =>
     .pivotLonger <$> decodePlan p <*> mapDecode decodeIdent cs <*>
       decodeIdent nt <*> decodeIdent vt <*> decodeScalarTy vty <*> decodeTagSet vts

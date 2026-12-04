@@ -270,7 +270,7 @@ fn twin_csprng_dp_omit_seed_skewed_fanout_0600_and_policy_gates() -> TestResult 
     let mut ord_csv = String::from("order_id,customer_id,amount\n");
     let mut oid = 1usize;
     for _ in 0..80 {
-        ord_csv.push_str(&format!("{oid},1,{}\n", 100 + oid));
+        ord_csv.push_str(&format!("{oid},1,{}\n", (100 + oid) * 10));
         oid += 1;
     }
     for c in 2..=21 {

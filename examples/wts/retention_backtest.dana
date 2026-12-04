@@ -1,5 +1,6 @@
 ## Online Campus term retention/DFW backtest reading `populi.enrollments`, enforcing `min: 10` distinct-student suppression, and writing private formula-sanitized CSV.
 module RetentionBacktest
+use DB
 
 schema PopuliEnrollment
   student_person_id: Int [pii]

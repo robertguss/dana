@@ -70,6 +70,7 @@ pub enum ExposeItem {
 pub struct UseDecl {
     pub path: Vec<SpannedName>,
     pub items: Option<Vec<SpannedName>>,
+    pub alias: Option<SpannedName>,
     pub span: Span,
 }
 

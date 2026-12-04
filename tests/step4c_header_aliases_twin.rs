@@ -453,6 +453,14 @@ end
     let vm = success(dir.run(&["run", "count.dana"])?);
     let oracle = success(dir.run(&["run", "--oracle", "count.dana"])?);
     assert_eq!(vm, oracle);
-    assert!(vm.contains("North") && vm.contains("South"), "{vm}");
+    for (region, count) in [("North", "2"), ("South", "1")] {
+        assert!(
+            vm.lines().any(|line| line
+                .split_whitespace()
+                .filter(|part| *part != "|")
+                .eq([region, count])),
+            "{vm}"
+        );
+    }
     Ok(())
 }

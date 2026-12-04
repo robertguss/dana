@@ -191,6 +191,7 @@ end
             "fake_capability_forbidden_outside_spec",
             r#"
 module FakeLeak
+use Console
 
 fn main() : Int
   c = Console.fake()
@@ -1684,6 +1685,7 @@ end
             "list_printed_tables_count_hint",
             r#"
 module ListCountHint
+use Console
 
 test "console printed_tables count hint"
   c = Console.fake()

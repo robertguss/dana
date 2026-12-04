@@ -4,6 +4,7 @@
 ## latency, z-score spike detection, zero-false-alarm [pii] column isolation,
 ## `redact`, and terminal + SVG charts.
 module LogAnomalyTriage
+use Report
 
 schema AccessLog
   ts: Timestamp

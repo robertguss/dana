@@ -85,12 +85,18 @@ lowercase hyphenated paths; `CourseOutcomes` -> `course-outcomes.dana`).
 module MyApp
 expose public_fn, MySchema, MyEnum(..)
 use Stats
-use Helpers
-use Helpers { helper_a, HelperType }
+use Helpers.{helper_a, HelperType}
+use Enrollment as Classes
 ```
 
 - Built-in stdlib namespaces (`Stats`, `Report`, `Table`, `Json`, `Args`, `Files`, `DB`, `Console`,
-  `Https`, `LocalHttp`, `LocalSocket`, `Secret`) require no disk files; declare `use Stats` when calling `Stats.*`.
+  `Https`, `LocalHttp`, `LocalSocket`, `S3`, `Secret`, `Clock`, `List`, `Map`, `Math`, `Text`,
+  `Date`, `Timestamp`) require no disk files. Declare `use Stats` before calling `Stats.*` in a
+  module. The same rule applies to local and vendored namespaces.
+- `use Helpers.{helper_a, HelperType}` brings the selected exposed names into scope.
+  `use Helpers { helper_a, HelperType }` also works. `use Enrollment as Classes` gives the
+  namespace the local name `Classes`. Call an exposed function as `Classes.read(...)` or use an
+  exposed type such as `Table(Classes.Student)`. Each module can define its own private types.
 - Source files are UTF-8. Invisible formatting/bidi/zero-width control characters are a lexing
   error anywhere in source, including comments and strings; write `"\u{200B}"` instead.
 
@@ -219,17 +225,30 @@ immediately before a closing delimiter, `.`, `|>`, or any binary operator other 
      `%d`, `%F` (ISO date), and `%%` (literal percent). Timestamp also accepts
      `%H`, `%M`, `%S`, `%T` (24-hour time), `%f` (one to six fractional-second
      digits), `%z`, and `%:z` (UTC offsets). The timestamp defaults to UTC and formats
-     in UTC. Use `value.format(fmt)` to render either type. `Date.month` is 1–12 and
-     `Date.day` is 1–31. `Timestamp.epoch_seconds` rounds down to the whole Unix
-     second. Subtracting two dates produces a `Duration`. Adding a duration to a date
+     in UTC. Use `value.format(fmt)` or the namespace form, such as `Date.format(day, fmt)`.
+     `day.month` is 1–12 and `day.day` is 1–31. `timestamp.epoch_seconds` rounds down to the
+     whole Unix second. These properties also have namespace forms, such as `Date.month(day)`. Subtracting two dates produces a `Duration`. Adding a duration to a date
      requires a whole number of days.
 
-<!-- dana-example: fragment -->
+<!-- dana-example: file -->
 ```dana
-parts = Text.split("north,west", ",")
-amount = payload.json_decimal("$.items[0].amount")
-day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
-following_day = (day + 1.days).format("%F")
+module ScalarHelpers
+use Text
+use Date
+use Timestamp
+
+test "normalize data from external files"
+  parts = Text.split("north,west", ",")
+  payload = "{\"items\":[{\"amount\":12.50}]}"
+  amount = payload.json_decimal("$.items[0].amount") ?? 0.00
+  day = Date.parse("29/02/2024", "%d/%m/%Y") ?? 1970-01-01
+  following_day = (day + 1.days).format("%F")
+  instant = Timestamp.parse("2024-02-29 13:15:00", "%F %T")
+  assert parts.last == "west"
+  assert amount == 12.50
+  assert following_day == "2024-03-01"
+  assert instant.some?
+end
 ```
 
 <!-- dana-example: fragment -->
@@ -262,8 +281,9 @@ Dana unifies SQL `NULL`, empty CSV cells, JSON `null`, Parquet nulls, and Excel 
   with `xs[i]`. Missing indices return `none`, and an optional element stays optional.
   Transform elements with `.map(fn)`, keep matching elements with `.filter(fn)`, and combine
   them left to right with `.fold(initial, fn)`. The fold callback takes the accumulator first.
-  `.any?(fn)` is false for an empty list and `.all?(fn)` is true. With `use List`, the same
-  operations accept the list as their first argument. `List(Text)` also supports `.join(sep)` (or
+  `.any?(fn)` is false for an empty list and `.all?(fn)` is true. With `use List`, the callback
+  operations, `first`, `last`, and `concat` also accept the list as their first argument.
+  `List(Text)` supports `.join(sep)` (or
   `.join(sep: ",")`), concatenating elements with separator `sep` while propagating sensitivity tags.
   Use `.reverse`, `.slice(start, len)`, and `.sort` to produce new lists. Slices use zero-based
   offsets, treat negative arguments as zero, and end at the list boundary. Sort orders scalar
@@ -274,7 +294,30 @@ Dana unifies SQL `NULL`, empty CSV cells, JSON `null`, Parquet nulls, and Excel 
   `.insert(key, value)`, `.remove(key)`, or `.merge(other)` to produce a new map. Insertion
   removes matching entries and appends the new pair. Merge keeps the unmatched left entries,
   followed by the right entries. Keys, values, and loops follow entry order.
-  Each operation also has a namespace form, such as `Map.insert(m, "requests", 1)`.
+  With `use Map`, each operation also has a namespace form, such as `Map.insert(m, "requests", 1)`.
+<!-- dana-example: file -->
+```dana
+module CollectionHelpers
+use List
+use Map
+use Math
+
+test "transform and total readings"
+  readings = [3, 1, 2]
+  scores = List.map(readings.sort, fn (reading: Int): Int = reading * 10 end)
+  total = scores.fold(0, fn (acc, score) acc + score end)
+  counts = Map.insert({north: 2}, "west", 1)
+  var entries = 0
+  for (key, count) in counts
+    entries = entries + count
+  end
+  assert scores[1] == 20
+  assert total == 60
+  assert entries == 3
+  assert Math.sqrt(9.0) == 3.0
+end
+```
+
 - **Named records (`struct`) & tagged unions (`enum`):**
 
 <!-- dana-example: file -->
@@ -498,6 +541,8 @@ end
 | `pivot_longer` | `pivot_longer(cols: [.a, .b], names_to: "metric", values_to: "val")` — Unpivot columns into `(names_to: Text, values_to: unified_ty)`. |
 | `crosstab` | `crosstab(rows: .r, cols: .c, values: .v, fill: 0)` — Dynamic display matrix returning `DynamicTable`. |
 | `union` | `union(other)` — Concatenate two tables with identical column names and types (unions tags). |
+| `union_by_name` | Align columns by name, keep the left column order, and append right-only columns. Fill absent columns with `none`. |
+| `cross_join` | Pair each left row with every right row. The two tables must have distinct column names. |
 | `redact` | `redact(.col)` — Replace column with `"[REDACTED]"` (`Text`), clearing `col_tags(.col)`. |
 | `pseudonymize` | `pseudonymize(.col, key: secret)` — Keyed HMAC-SHA256 `Text` token, clearing `[pii]`. |
 
@@ -520,6 +565,26 @@ broken ascending by `.category`.
 | `median(.col)` | `Decimal?` or `Float?` | **No** (stays tagged — order statistic) |
 | `percentile(.col, 0.95)` | `Float?` | **No** (stays tagged — order statistic) |
 | `min(.col)`, `max(.col)`, `first(.col)`, `last(.col)` | `T?` | **No** (stays tagged — extreme/single-row) |
+| `string_agg(.col, sep: ", ")` | `Text?` | No. Joins present values in input order and returns `none` when every value is missing. |
+| `arg_min(.value, by: .key)`, `arg_max(.value, by: .key)` | `T?` | **No** (stays tagged as a single-row result) |
+
+`arg_min` and `arg_max` choose the row with the smallest or largest present `by:` key in
+each group. Use an ordered scalar column such as `Int`, `Text`, or `Date` for the key.
+Rows with missing keys are skipped. For equal keys, the first row in the input order wins.
+The result is `none` when no key is present or when the winning row has a missing value.
+The result inherits tags from the value, the key, row selection, and input ordering.
+Dana evaluates these aggregates locally, including on database-backed tables.
+
+<!-- dana-example: fragment -->
+```dana
+scores
+  |> group_by(.team)
+  |> summarize(
+       first: arg_min(.name, by: .score),
+       last: arg_max(.name, by: .score),
+       players: string_agg(.name, sep: ", ")
+     )
+```
 
 Post-aggregate expressions (including coalescing and arithmetic over aggregates) work directly
 inside `summarize`:
@@ -590,6 +655,27 @@ end
 - `crosstab(rows: .r, cols: .c, values: .v, fill: 0)` handles data-dependent columns and
   returns a display-only `DynamicTable` (printable via `console.print_table`).
 
+#### Expanding text and JSON arrays into rows
+
+```dana
+parts = rows |> unnest_split(.labels, sep: ",")
+items = events |> unnest_json_array(.items)
+```
+
+`unnest_split(.col, sep: ",")` emits one row per part using a non-empty text literal as
+the separator. Leading, trailing, and adjacent separators produce empty parts. Empty text
+produces one empty part.
+
+`unnest_json_array(.col)` emits one row per element of a JSON array. It decodes JSON strings
+as text and renders numbers, booleans, null, objects, and nested arrays as compact JSON text.
+An empty array, malformed JSON, or a non-array JSON value emits zero rows.
+
+Both verbs accept a `Text` or `Text?` column. A `none` cell emits zero rows. The selected
+column becomes non-optional `Text` in place and retains its sensitivity tags. Every output row
+copies the other columns and follows input row order and part or element order. The selected
+column's tags also join `row_tags`, since its value determines the number of rows. Existing
+`order_tags` carry through.
+
 ### 6.6 Explicit-Cardinality Joins
 
 Joins declare expected cardinality so unexpected duplicate keys **stop loudly at runtime**
@@ -616,6 +702,45 @@ enriched = orders
   |> left_join_one(paid_by_order, on: .order_id)
   |> join_many_to_one(customers, on: left.cust_id == right.id, suffixes: ("_order", "_cust"))
 ```
+
+Use `left_join_many(other, on: .key)` to keep all left rows and allow multiple matching
+right rows. Right-hand columns are optional. `full_join(other, on: .key)` also keeps
+unmatched right rows. Both sides become optional, and a shared key takes its value from
+whichever side has a row.
+
+<!-- dana-example: fragment -->
+```dana
+order_lines = orders |> left_join_many(lines, on: .order_id)
+reconciled = internal |> full_join(external, on: .invoice_id)
+calendar = days |> cross_join(regions |> select(.region))
+history = old_orders |> union_by_name(new_orders)
+```
+
+#### As-of joins
+
+```dana
+enriched = trades |> asof_join(quotes, on: .ts, by: [.ticker], direction: :backward)
+```
+
+`asof_join(other, on: .ts)` retains every left row in input order. The default
+`:backward` direction takes the latest right time at or before the left time.
+`direction: :forward` takes the earliest right time at or after the left time.
+Both directions take the first right row in input order when eligible times tie.
+
+The `on:` column must exist on both sides and have the same underlying `Int`,
+`Date`, or `Timestamp` type. Missing left times produce unmatched rows and missing
+right times are skipped. Optional `by: [.k1, .k2]` restricts matches to equal
+keys in both tables. Key types must match, and missing keys compare equal to
+missing keys. Omitting `by:` searches all right rows.
+
+The output keeps the left time and partition columns and appends the remaining
+right columns as nullable values. Unmatched rows receive `none` for those
+columns. Rename or drop overlapping payload columns before joining. Sensitivity
+from both inputs' rows, time columns, partition keys, and ordering propagates
+to the result, including when the matching columns are dropped.
+
+The local VM merges time-sorted partitions in linear time and sorts row
+references within any unsorted partition before merging.
 
 ### 6.7 Table Scalar Helpers & Pure UDFs (Zero UDF Cliff)
 
@@ -719,7 +844,7 @@ There is no unguarded manual `declassify` escape hatch. Use Dana's audited decla
    - **Clears:** `row_tags`, `order_tags`, **blending** aggregates (`count`, `count_distinct`,
      `count_if`, `sum`, `mean`, `stddev`, `variance`), and **`bucketed`** group keys.
    - **Keeps tagged:** non-bucketed sensitive group keys AND **order statistics / extremes**
-     (`min`, `max`, `median`, `percentile`, `first`, `last`) — preventing single-record outlier
+     (`min`, `max`, `median`, `percentile`, `first`, `last`, `arg_min`, `arg_max`) — preventing single-record outlier
      re-identification!
    - With `mode: :mask`, suppressed cells (and complementary suppression cells) become `none`
      and aggregate columns widen to `T?`.
@@ -876,8 +1001,8 @@ of the following holds:
 
 A unique integer measure draws from its numeric copula marginal within its observed minimum and
 maximum. With `--epsilon`, Dana still clips draws from the noisy marginal to that observed
-range. It rejects collisions across the whole generated table and takes the nearest unused
-integer when a draw collides. If the range runs out of distinct integers, synthesis fails.
+range. It rejects collisions across the whole generated table and uses the unused integer
+nearest to the copula draw. If the range runs out of distinct integers, synthesis fails.
 
 **Mirrored columns.** A child column mirrors a column of another table, its parent, when the
 two have the same name, tags and type (nullability aside), every child key occurs with one value
@@ -1135,6 +1260,7 @@ end
 <!-- dana-example: file -->
 ```dana
 module HttpsPostAndNestedDemo
+use Https
 
 schema Quake
   id: Text
@@ -1203,6 +1329,9 @@ co-resident services (for example `mo serve` or local Unix admin sockets) **with
 <!-- dana-example: file -->
 ```dana
 module LocalHttpAndSocketDemo
+use LocalHttp
+use LocalSocket
+use Secret
 
 struct ProductIn
   sku: Text
@@ -1313,6 +1442,7 @@ Build self-contained HTML5 or Markdown reports with `Report.new("Title")`:
 ```dana
 module StatsChartReportDemo
 use Stats
+use Report
 
 schema Reading
   group: Text
@@ -1401,6 +1531,9 @@ captures tables passed to `print_table`). Use `List` properties `.size` (or `.le
 <!-- dana-example: file -->
 ```dana
 module FakeCapsDemo
+use Args
+use Files
+use Console
 
 schema Row
   k: Text
@@ -1564,6 +1697,8 @@ An internal lowering/checker mismatch fails compilation loudly with `E0301` (`Co
 
 **Instant queries (`dana q`):** `dana q SOURCE "<pipeline>"` infers a schema for `SOURCE`, binds
 the table as `rows`, and runs the pipeline on it.
+Instant pipelines can call stdlib namespaces directly. `--graduate` adds their `use`
+declarations to the generated module.
 
 ```sh
 dana q [--threads N] [--memory-limit SIZE] [--from SOURCE] [--with NAME=SOURCE]... [--format table|csv|jsonl|json|parquet|arrow] [--out PATH] [--policy FILE] [--show-sensitive TAGS] [--hive|--no-hive] [--union-by-name] [--graduate OUT.dana] [SOURCE] ["<pipeline>"]

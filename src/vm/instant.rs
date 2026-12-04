@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::base::{Diagnostic, FileId, Severity, SourceMap, Span, render_diagnostic};
+use crate::check::resolve::STDLIB_MODULES;
 use crate::check::{check_resolved_with_lock, resolve_module_in_dir};
 use crate::core::syntax::{BUILT_IN_TAGS, Policy, TableTy};
 use crate::db::schema_lock::SchemaLockFile;
@@ -12,7 +13,7 @@ use crate::lower::{LoweredProgram, lower_program};
 use crate::oracle::value::Val;
 use crate::repl::render_table_ty_as_schema;
 use crate::runtime::{EvalProgramResult, ExecExpr, ExecPlan, RunConfig};
-use crate::syntax::parse_module;
+use crate::syntax::{TokenKind, lex, parse_module};
 use crate::vm::trace::split_pipeline_stages;
 use crate::vm::{VmConfig, VmTable, eval_exec_entry_vm};
 
@@ -48,7 +49,9 @@ impl<'a> InstantSource<'a> {
 }
 
 fn build_module(sources: &[InstantSource<'_>], pipeline: &str) -> (String, Range<usize>) {
-    let mut text = String::from("module DanaQuery\nuse Stats\n\n");
+    let mut text = String::from("module DanaQuery\n");
+    text.push_str(&instant_stdlib_uses(pipeline));
+    text.push('\n');
     let mut custom_tags = Vec::new();
     for src in sources {
         let col_tags = src.ty.cols.iter().flat_map(|c| c.tags.elems());
@@ -88,6 +91,22 @@ fn build_module(sources: &[InstantSource<'_>], pipeline: &str) -> (String, Range
     let end = text.len();
     text.push_str("\nend\n");
     (text, start..end)
+}
+
+pub(crate) fn instant_stdlib_uses(pipeline: &str) -> String {
+    let Ok(lexed) = lex(FileId(0), pipeline) else {
+        return String::new();
+    };
+    let mut uses = String::new();
+    for module in STDLIB_MODULES {
+        if lexed.tokens.windows(2).any(|pair| {
+            matches!(&pair[0].kind, TokenKind::CapName(name) if name == module)
+                && pair[1].kind == TokenKind::Dot
+        }) {
+            let _ = writeln!(uses, "use {module}");
+        }
+    }
+    uses
 }
 
 pub(crate) fn instant_expr_prefix(trimmed: &str) -> (String, usize) {

@@ -3,6 +3,7 @@
 ## Replaces 100+ lines of nested SQL CTEs or Pandas multi-index pivot gymnastics
 ## with one typed, readable pipeline that pushes down to Postgres.
 module SaasCohortRetention
+use Report
 
 schema Subscription
   account_id: Int

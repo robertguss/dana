@@ -2,6 +2,7 @@
 ## utilization, stripping all direct [pii] while keeping [counseling] tracked to
 ## an explicitly authorized Institutional Research export folder.
 module ResearchExport
+use Secret
 
 tag counseling
 

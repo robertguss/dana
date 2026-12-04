@@ -338,6 +338,15 @@ pub struct ColSpec {
 }
 
 impl ColSpec {
+    pub(crate) fn for_unnest(mut self, col: &str) -> Self {
+        self.agg_kind = AggKind::Raw;
+        if self.name == col {
+            self.ty = ScalarTy::Text;
+            self.bucketed = false;
+        }
+        self
+    }
+
     #[must_use]
     pub fn full_tags(&self, datas: &[DataDecl]) -> TagSet {
         self.tags.union(&self.ty.full_tags(datas))
@@ -2048,6 +2057,7 @@ pub enum JoinKind {
     InnerMany,
     LeftOne,
     LeftManyToOne,
+    LeftMany,
     Semi,
     Anti,
 }
@@ -2058,7 +2068,7 @@ pub enum JoinOn {
     Pairs(Vec<(Ident, Ident)>),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AggOp {
     #[default]
     Count,
@@ -2074,11 +2084,16 @@ pub enum AggOp {
     Max,
     First,
     Last,
+    StringAgg(String),
+    ArgExtremum {
+        by: Ident,
+        dir: SortDir,
+    },
 }
 
 impl AggOp {
     #[must_use]
-    pub const fn is_blending(self) -> bool {
+    pub const fn is_blending(&self) -> bool {
         match self {
             Self::Count
             | Self::CountIf
@@ -2092,13 +2107,26 @@ impl AggOp {
             | Self::Min
             | Self::Max
             | Self::First
-            | Self::Last => false,
+            | Self::Last
+            | Self::StringAgg(_)
+            | Self::ArgExtremum { .. } => false,
         }
     }
 
     #[must_use]
-    pub const fn is_order_sensitive(self) -> bool {
-        matches!(self, Self::First | Self::Last)
+    pub const fn is_order_sensitive(&self) -> bool {
+        matches!(
+            self,
+            Self::First | Self::Last | Self::StringAgg(_) | Self::ArgExtremum { .. }
+        )
+    }
+
+    #[must_use]
+    pub fn by_column(&self) -> Option<&str> {
+        match self {
+            Self::ArgExtremum { by, .. } => Some(by),
+            _ => None,
+        }
     }
 }
 
@@ -2380,6 +2408,11 @@ pub enum Plan {
         values_from: Ident,
         static_cols: Vec<Ident>,
         fill: Literal,
+    },
+    Unnest {
+        input: Box<Plan>,
+        col: Ident,
+        separator: Option<String>,
     },
     PivotLonger {
         input: Box<Plan>,
@@ -3018,6 +3051,7 @@ fn push_plan_children(plan: &mut Plan, stack: &mut Vec<DropNode>) {
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::PivotLonger { input, .. }
         | Plan::Crosstab { input, .. }
         | Plan::Redact { input, .. } => {

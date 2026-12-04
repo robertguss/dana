@@ -2,7 +2,7 @@
 
 pub mod exec;
 pub mod ir;
-mod lower_core;
+pub(crate) mod lower_core;
 
 pub use exec::{
     AttestCollector, EvalProgramResult, RunConfig, RunResult, TestOutcome, eval_exec_entry,

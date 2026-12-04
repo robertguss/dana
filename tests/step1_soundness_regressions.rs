@@ -110,7 +110,7 @@ fn container_and_order_tag_laundering_rejected_and_tagged_containers_accepted() 
         ),
         (
             "report_launder",
-            "module M\nschema R\n  k: Text [pii]\nend\nfn leak(t: Table(R)) : Report\n  Report.new(\"R\") |> add_table(t)\nend\n",
+            "module M\nuse Report\nschema R\n  k: Text [pii]\nend\nfn leak(t: Table(R)) : Report\n  Report.new(\"R\") |> add_table(t)\nend\n",
         ),
         (
             "profile_launder",
@@ -143,6 +143,7 @@ fn container_and_order_tag_laundering_rejected_and_tagged_containers_accepted() 
     }
 
     let ok_src = r#"module OkContainers
+use Report
 
 schema Sec
   id: Int

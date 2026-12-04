@@ -5,6 +5,7 @@
 ## `suppress_small_groups(min: 5, distinct_by: .student_id)` declassification, and
 ## partitioned 3-term `rolling_mean` window analytics.
 module BenchW3SqlitePushdownPrivacy
+use DB
 
 schema StudentEnrollment
   enrollment_id: Int

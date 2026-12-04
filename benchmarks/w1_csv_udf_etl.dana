@@ -5,6 +5,7 @@
 ## 2,048-row vectorized columnar bytecode (zero UDF cliff), exact Decimal arithmetic, and
 ## multi-core radix-partitioned aggregation.
 module BenchW1CsvUdfEtl
+use Files
 
 schema OrderLine
   order_id: Int

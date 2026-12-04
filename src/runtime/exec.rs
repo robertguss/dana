@@ -6754,7 +6754,7 @@ impl<'a> Evaluator<'a> {
         // relational pipelines evaluate in O(1) call stack.
         let mut unary_stack: Vec<&ExecPlan> = Vec::new();
         let mut leaf = plan;
-        while let Some(child) = unary_plan_input(leaf) {
+        while let Some(child) = leaf.unary_input() {
             unary_stack.push(leaf);
             leaf = child;
         }
@@ -6872,6 +6872,17 @@ impl<'a> Evaluator<'a> {
                 };
                 ltv.rows.extend(rtv.rows);
                 EvalOut::Ok(Val::Table(ltv))
+            }
+            ExecPlan::AsofJoin { left, right, spec } => {
+                let ltv = match self.eval_plan_table(left, env) {
+                    Ok(t) => t,
+                    Err(out) => return *out,
+                };
+                let rtv = match self.eval_plan_table(right, env) {
+                    Ok(t) => t,
+                    Err(out) => return *out,
+                };
+                eval_asof_join(ltv, &rtv, spec)
             }
             ExecPlan::Join {
                 kind,
@@ -7433,6 +7444,12 @@ impl<'a> Evaluator<'a> {
                 fill,
                 ..
             } => eval_pivot_wider(tv, names_from, values_from, static_cols, eval_literal(fill)),
+            ExecPlan::Unnest { col, separator, .. } => {
+                crate::oracle::eval::eval_unnest(tv, col, separator.as_deref()).map_or_else(
+                    || EvalOut::Failed("unnest: missing column".to_owned()),
+                    |out| EvalOut::Ok(Val::Table(out)),
+                )
+            }
             ExecPlan::PivotLonger {
                 cols,
                 names_to,
@@ -7589,7 +7606,7 @@ impl<'a> Evaluator<'a> {
         for agg in aggs {
             out_cols.push(ColSpec {
                 name: agg.name.clone(),
-                ty: infer_exec_agg_output_ty(agg.op, agg.arg.as_ref(), &tv.cols),
+                ty: infer_exec_agg_output_ty(&agg.op, agg.arg.as_ref(), &tv.cols),
                 tags: TagSet::empty(),
                 bucketed: false,
                 agg_kind: if agg.op.is_blending() {
@@ -7624,7 +7641,15 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 }
-                match eval_agg_values(agg.op, &arg_vals, group_rows.len()) {
+                if let ExecAggOp::Core(AggOp::ArgExtremum { by, dir }) = &agg.op {
+                    let Some(idx) = tv.cols.iter().position(|c| c.name == *by) else {
+                        return EvalOut::Failed(format!("summarize: missing by column `{by}`"));
+                    };
+                    let keys = group_rows.iter().map(|row| &row.cells[idx]);
+                    cells.push(crate::oracle::eval::arg_extremum(*dir, keys, arg_vals));
+                    continue;
+                }
+                match eval_agg_values(&agg.op, &arg_vals, group_rows.len()) {
                     EvalOut::Ok(v) => cells.push(v),
                     other => return other,
                 }
@@ -7654,7 +7679,7 @@ fn extract_group_keys(plan: &ExecPlan) -> Vec<Ident> {
 }
 
 pub(crate) fn infer_exec_agg_output_ty(
-    op: ExecAggOp,
+    op: &ExecAggOp,
     arg: Option<&ExecRowExpr>,
     input_cols: &[ColSpec],
 ) -> ScalarTy {
@@ -7674,6 +7699,7 @@ pub(crate) fn infer_exec_agg_output_ty(
         ExecAggOp::Core(op) => op,
     };
     match core {
+        AggOp::StringAgg(_) => ScalarTy::Option(Box::new(ScalarTy::Text)),
         AggOp::Count | AggOp::CountDistinct | AggOp::CountIf => ScalarTy::Int,
         AggOp::Sum => base_ty.unwrap_or(ScalarTy::Unit),
         AggOp::Mean => {
@@ -7687,14 +7713,15 @@ pub(crate) fn infer_exec_agg_output_ty(
             ScalarTy::Option(Box::new(ScalarTy::Float))
         }
         AggOp::Median => ScalarTy::Option(Box::new(ScalarTy::Float)),
-        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last => base_ty.map_or_else(
-            || ScalarTy::Option(Box::new(ScalarTy::Unit)),
-            |ty| ScalarTy::Option(Box::new(ty)),
-        ),
+        AggOp::Min | AggOp::Max | AggOp::First | AggOp::Last | AggOp::ArgExtremum { .. } => base_ty
+            .map_or_else(
+                || ScalarTy::Option(Box::new(ScalarTy::Unit)),
+                |ty| ScalarTy::Option(Box::new(ty)),
+            ),
     }
 }
 
-fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
+fn eval_agg_values(op: &ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
     let op = match op {
         ExecAggOp::CountIf => {
             let cnt = vals
@@ -7706,6 +7733,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
         ExecAggOp::Core(c) => c,
     };
     match op {
+        AggOp::StringAgg(sep) => EvalOut::Ok(crate::oracle::eval::string_agg(vals, sep)),
         AggOp::Count => EvalOut::Ok(Val::Int(BigInt::from(row_count))),
         AggOp::CountIf => {
             let cnt = vals
@@ -7858,6 +7886,7 @@ fn eval_agg_values(op: ExecAggOp, vals: &[Val], row_count: usize) -> EvalOut {
             Some(v) => EvalOut::Ok(Val::OptSome(Box::new(v.clone()))),
             None => EvalOut::Ok(Val::OptNone),
         },
+        AggOp::ArgExtremum { .. } => EvalOut::Failed("missing aggregate by column".to_string()),
         AggOp::Last => match vals.last().and_then(unwrap_opt_ref) {
             Some(v) => EvalOut::Ok(Val::OptSome(Box::new(v.clone()))),
             None => EvalOut::Ok(Val::OptNone),
@@ -7878,7 +7907,7 @@ fn eval_table_col_agg(tv: &TableVal, col: &str, op: AggOp) -> EvalOut {
             _ => EvalOut::Ok(Val::Int(BigInt::ZERO)),
         };
     }
-    eval_agg_values(ExecAggOp::Core(op), &vals, tv.rows.len())
+    eval_agg_values(&ExecAggOp::Core(op), &vals, tv.rows.len())
 }
 
 fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
@@ -7894,7 +7923,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                 _ => EvalOut::Ok(Val::Int(BigInt::ZERO)),
             },
             AggOp::Mean | AggOp::Stddev => EvalOut::Ok(Val::OptNone),
-            _ => eval_agg_values(ExecAggOp::Core(op), &[], 0),
+            _ => eval_agg_values(&ExecAggOp::Core(op), &[], 0),
         };
     }
 
@@ -7928,7 +7957,7 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
         }
     }
 
-    match (op, layout.unwrap_or(NumLayout::Other)) {
+    match (&op, layout.unwrap_or(NumLayout::Other)) {
         (AggOp::Sum, NumLayout::Int) => {
             let mut sum: i128 = 0;
             let mut overflow: Option<BigInt> = None;
@@ -8191,39 +8220,61 @@ fn eval_vm_table_col_agg(vm: &VmTable, col: &str, op: AggOp) -> EvalOut {
                     vals.push(c.get_val(usize::from(r_u16)));
                 }
             }
-            eval_agg_values(ExecAggOp::Core(op), &vals, total_rows)
+            eval_agg_values(&ExecAggOp::Core(op), &vals, total_rows)
         }
     }
 }
 
-fn unary_plan_input(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Join { .. }
-        | ExecPlan::Union { .. } => None,
+fn eval_asof_join(mut left: TableVal, right: &TableVal, spec: &AsofJoin) -> EvalOut {
+    let indexes = |cols: &[ColSpec]| {
+        std::iter::once(&spec.time)
+            .chain(&spec.by)
+            .map(|name| cols.iter().position(|c| &c.name == name))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(lkeys), Some(rkeys)) = (indexes(&left.cols), indexes(&right.cols)) else {
+        return EvalOut::Failed("asof_join input is missing a key column".into());
+    };
+    let cols = match spec.output_cols(&left.cols, &right.cols) {
+        Ok(cols) => cols,
+        Err(error) => return EvalOut::Failed(error.to_string()),
+    };
+    let rkeep = spec.payload_indices(&right.cols);
+    for row in &mut left.rows {
+        let mut best: Option<(&Val, &TableRow)> = None;
+        if let Some(time) = unwrap_opt_ref(&row.cells[lkeys[0]]) {
+            for candidate in &right.rows {
+                let Some(other) = unwrap_opt_ref(&candidate.cells[rkeys[0]]) else {
+                    continue;
+                };
+                let cmp = val_cmp(other, time);
+                let eligible = match spec.direction {
+                    AsofDirection::Backward => cmp.is_le(),
+                    AsofDirection::Forward => cmp.is_ge(),
+                };
+                if eligible
+                    && lkeys[1..]
+                        .iter()
+                        .zip(&rkeys[1..])
+                        .all(|(&l, &r)| val_eq(&row.cells[l], &candidate.cells[r]))
+                    && best.is_none_or(|(old, _)| match spec.direction {
+                        AsofDirection::Backward => val_cmp(other, old).is_gt(),
+                        AsofDirection::Forward => val_cmp(other, old).is_lt(),
+                    })
+                {
+                    best = Some((other, candidate));
+                }
+            }
+        }
+        row.cells.extend(rkeep.iter().map(|&i| {
+            best.map_or(Val::OptNone, |(_, r)| {
+                wrap_opt_if_needed(r.cells[i].clone())
+            })
+        }));
+        row.group_meta = None;
     }
+    left.cols = cols;
+    EvalOut::Ok(Val::Table(left))
 }
 
 fn eval_join(
@@ -8272,7 +8323,10 @@ fn eval_join(
         }));
     }
 
-    let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let check_right_unique = matches!(
         kind,
         JoinKind::InnerOne | JoinKind::InnerManyToOne | JoinKind::LeftOne | JoinKind::LeftManyToOne

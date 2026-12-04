@@ -378,7 +378,7 @@ pub enum ExecRowExpr {
 
 /// Aggregate operator for surface `ExecPlan::Summarize`, extending Core [`AggOp`]
 /// with conditional `count_if(cond)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExecAggOp {
     Core(AggOp),
     CountIf,
@@ -386,7 +386,7 @@ pub enum ExecAggOp {
 
 impl ExecAggOp {
     #[must_use]
-    pub const fn is_blending(self) -> bool {
+    pub const fn is_blending(&self) -> bool {
         match self {
             Self::Core(op) => op.is_blending(),
             Self::CountIf => true,
@@ -394,7 +394,7 @@ impl ExecAggOp {
     }
 
     #[must_use]
-    pub const fn is_order_sensitive(self) -> bool {
+    pub const fn is_order_sensitive(&self) -> bool {
         match self {
             Self::Core(op) => op.is_order_sensitive(),
             Self::CountIf => false,
@@ -402,8 +402,22 @@ impl ExecAggOp {
     }
 
     #[must_use]
-    pub fn display_name(self) -> String {
+    pub fn by_column(&self) -> Option<&str> {
         match self {
+            Self::Core(op) => op.by_column(),
+            Self::CountIf => None,
+        }
+    }
+
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Core(AggOp::ArgExtremum {
+                dir: SortDir::Asc, ..
+            }) => "arg_min".to_string(),
+            Self::Core(AggOp::ArgExtremum {
+                dir: SortDir::Desc, ..
+            }) => "arg_max".to_string(),
             Self::Core(op) => format!("{op:?}"),
             Self::CountIf => "CountIf".to_string(),
         }
@@ -522,6 +536,11 @@ pub enum ExecPlan {
         on: JoinOn,
         suffixes: Suffixes,
     },
+    AsofJoin {
+        left: Box<ExecPlan>,
+        right: Box<ExecPlan>,
+        spec: AsofJoin,
+    },
     Union {
         left: Box<ExecPlan>,
         right: Box<ExecPlan>,
@@ -571,6 +590,11 @@ pub enum ExecPlan {
         static_cols: Vec<Ident>,
         fill: Literal,
     },
+    Unnest {
+        input: Box<ExecPlan>,
+        col: Ident,
+        separator: Option<String>,
+    },
     PivotLonger {
         input: Box<ExecPlan>,
         cols: Vec<Ident>,
@@ -598,6 +622,40 @@ pub enum ExecPlan {
         version: Option<String>,
         clears: Vec<String>,
     },
+}
+
+impl ExecPlan {
+    pub(crate) fn unary_input(&self) -> Option<&Self> {
+        match self {
+            Self::Select { input, .. }
+            | Self::Drop { input, .. }
+            | Self::Rename { input, .. }
+            | Self::Derive { input, .. }
+            | Self::Filter { input, .. }
+            | Self::Distinct { input, .. }
+            | Self::DedupeBy { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::GroupBy { input, .. }
+            | Self::Summarize { input, .. }
+            | Self::SuppressSmallGroups { input, .. }
+            | Self::Shuffle { input, .. }
+            | Self::SuppressSmallCells { input, .. }
+            | Self::Window { input, .. }
+            | Self::FillGaps { input, .. }
+            | Self::PivotWider { input, .. }
+            | Self::Unnest { input, .. }
+            | Self::PivotLonger { input, .. }
+            | Self::Crosstab { input, .. }
+            | Self::Redact { input, .. }
+            | Self::Pseudonymize { input, .. } => Some(input),
+            Self::SourceExpr(_)
+            | Self::SourceDB { .. }
+            | Self::Join { .. }
+            | Self::AsofJoin { .. }
+            | Self::Union { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -763,6 +821,83 @@ enum CloneBuildRow<'a> {
     CallPure(&'a Ident, usize),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AsofDirection {
+    #[default]
+    Backward,
+    Forward,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsofJoin {
+    pub time: Ident,
+    pub by: Vec<Ident>,
+    pub direction: AsofDirection,
+}
+
+impl AsofJoin {
+    pub fn output_cols(
+        &self,
+        left: &[ColSpec],
+        right: &[ColSpec],
+    ) -> Result<Vec<ColSpec>, crate::core::check::CheckError> {
+        let payload_and_keys: Vec<_> = right
+            .iter()
+            .filter(|c| c.name != self.time)
+            .cloned()
+            .collect();
+        let mut cols = crate::core::check::build_joined_cols(
+            JoinKind::LeftManyToOne,
+            left,
+            &payload_and_keys,
+            &JoinOn::SameKeys(self.by.clone()),
+            &None,
+        )?;
+        if let Some(time) = cols.iter_mut().find(|c| c.name == self.time) {
+            time.bucketed = false;
+        }
+        Ok(cols)
+    }
+
+    pub(crate) fn keeps_right_col(&self, name: &str) -> bool {
+        name != self.time && !self.by.iter().any(|key| key == name)
+    }
+
+    pub(crate) fn payload_indices(&self, right: &[ColSpec]) -> Vec<usize> {
+        right
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| self.keeps_right_col(&c.name).then_some(i))
+            .collect()
+    }
+
+    pub(crate) fn output_type(
+        &self,
+        left: &TableTy,
+        right: &TableTy,
+        full_tags: impl Fn(&ColSpec) -> TagSet,
+    ) -> Result<TableTy, crate::core::check::CheckError> {
+        let order_tags = left.order_tags.union(&right.order_tags);
+        let key_tags = TagSet::union_owned(
+            left.cols
+                .iter()
+                .chain(&right.cols)
+                .filter(|c| c.name == self.time || self.by.contains(&c.name))
+                .map(full_tags),
+        );
+        Ok(TableTy {
+            cols: self.output_cols(&left.cols, &right.cols)?,
+            row_tags: left
+                .row_tags
+                .union(&right.row_tags)
+                .union(&key_tags)
+                .union(&order_tags),
+            order_tags,
+            ..TableTy::default()
+        })
+    }
+}
+
 enum CloneBuildPlan<'a> {
     SourceExpr,
     SourceDB(&'a Ident, &'a TableTy),
@@ -776,6 +911,7 @@ enum CloneBuildPlan<'a> {
     Sort(&'a [(Ident, SortDir)]),
     Limit(&'a BigInt),
     Join(JoinKind, &'a JoinOn, &'a Suffixes),
+    AsofJoin(&'a AsofJoin),
     Union,
     GroupBy(&'a [Ident]),
     Summarize(&'a [ExecAggItem], &'a Option<Ident>),
@@ -785,6 +921,7 @@ enum CloneBuildPlan<'a> {
     Window(&'a [WindowItem]),
     FillGaps(&'a Ident, &'a BigInt, &'a [Ident], &'a [(Ident, Literal)]),
     PivotWider(&'a Ident, &'a Ident, &'a [Ident], &'a Literal),
+    Unnest(&'a Ident, &'a Option<String>),
     PivotLonger(&'a [Ident], &'a Ident, &'a Ident, &'a ScalarTy, &'a TagSet),
     Crosstab(&'a Ident, &'a Ident, &'a Ident, &'a Literal),
     Redact(&'a Ident, &'a str),
@@ -973,6 +1110,11 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                     tasks.push(ExecCloneTask::Plan(right));
                     tasks.push(ExecCloneTask::Plan(left));
                 }
+                ExecPlan::AsofJoin { left, right, spec } => {
+                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::AsofJoin(spec)));
+                    tasks.push(ExecCloneTask::Plan(right));
+                    tasks.push(ExecCloneTask::Plan(left));
+                }
                 ExecPlan::Union { left, right } => {
                     tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Union));
                     tasks.push(ExecCloneTask::Plan(right));
@@ -1056,6 +1198,16 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         values_from,
                         static_cols,
                         fill,
+                    )));
+                    tasks.push(ExecCloneTask::Plan(input));
+                }
+                ExecPlan::Unnest {
+                    input,
+                    col,
+                    separator,
+                } => {
+                    tasks.push(ExecCloneTask::BuildPlan(CloneBuildPlan::Unnest(
+                        col, separator,
                     )));
                     tasks.push(ExecCloneTask::Plan(input));
                 }
@@ -1263,6 +1415,15 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         });
                     }
                 }
+                CloneBuildPlan::AsofJoin(spec) => {
+                    if let (Some(right), Some(left)) = (plans.pop(), plans.pop()) {
+                        plans.push(ExecPlan::AsofJoin {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            spec: spec.clone(),
+                        });
+                    }
+                }
                 CloneBuildPlan::Union => {
                     if let (Some(right), Some(left)) = (plans.pop(), plans.pop()) {
                         plans.push(ExecPlan::Union {
@@ -1288,7 +1449,7 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                         for a in aggs {
                             caggs.push(ExecAggItem {
                                 name: a.name.clone(),
-                                op: a.op,
+                                op: a.op.clone(),
                                 arg: if a.arg.is_some() {
                                     arg_vals.next()
                                 } else {
@@ -1358,6 +1519,15 @@ fn run_exec_clone(initial: ExecCloneTask<'_>) -> (Vec<ExecExpr>, Vec<ExecPlan>, 
                             values_from: values_from.clone(),
                             static_cols: static_cols.to_vec(),
                             fill: fill.clone(),
+                        });
+                    }
+                }
+                CloneBuildPlan::Unnest(col, separator) => {
+                    if let Some(input) = plans.pop() {
+                        plans.push(ExecPlan::Unnest {
+                            input: Box::new(input),
+                            col: col.clone(),
+                            separator: separator.clone(),
                         });
                     }
                 }
@@ -1899,6 +2069,7 @@ fn push_exec_plan_children(plan: &mut ExecPlan, stack: &mut Vec<ExecDropNode>) {
         | ExecPlan::Window { input, .. }
         | ExecPlan::FillGaps { input, .. }
         | ExecPlan::PivotWider { input, .. }
+        | ExecPlan::Unnest { input, .. }
         | ExecPlan::PivotLonger { input, .. }
         | ExecPlan::Crosstab { input, .. }
         | ExecPlan::Redact { input, .. } => {
@@ -1946,7 +2117,9 @@ fn push_exec_plan_children(plan: &mut ExecPlan, stack: &mut Vec<ExecDropNode>) {
                 }
             }
         }
-        ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+        ExecPlan::Join { left, right, .. }
+        | ExecPlan::AsofJoin { left, right, .. }
+        | ExecPlan::Union { left, right } => {
             stack.push(ExecDropNode::Plan(std::mem::replace(
                 left.as_mut(),
                 dummy_plan(),

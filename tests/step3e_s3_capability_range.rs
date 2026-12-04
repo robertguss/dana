@@ -41,6 +41,7 @@ end
 "#;
 const READ_SOURCE: &str = r#"
 module S3Read
+use S3
 
 schema Projected
   id: Int
@@ -616,6 +617,7 @@ fn dry_run_and_fake_agree_across_engines() {
     let fake = format!(
         r#"
 module S3Fake
+use S3
 
 schema Projected
   id: Int

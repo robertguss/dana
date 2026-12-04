@@ -310,7 +310,12 @@ impl Parser {
 
     fn parse_module_path(&mut self) -> Result<Vec<SpannedName>, Diagnostic> {
         let mut path = vec![self.parse_cap_name()?];
-        while matches!(self.peek_kind(), TokenKind::Dot) {
+        while matches!(self.peek_kind(), TokenKind::Dot)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| matches!(token.kind, TokenKind::CapName(_)))
+        {
             self.advance();
             path.push(self.parse_cap_name()?);
         }
@@ -350,8 +355,12 @@ impl Parser {
     fn parse_use(&mut self) -> Result<UseDecl, Diagnostic> {
         let start = self.expect(&TokenKind::KwUse)?;
         let path = self.parse_module_path()?;
-        let items = if matches!(self.peek_kind(), TokenKind::LBrace) {
+        let dotted = matches!(self.peek_kind(), TokenKind::Dot);
+        if dotted {
             self.advance();
+        }
+        let items = if dotted || matches!(self.peek_kind(), TokenKind::LBrace) {
+            self.expect(&TokenKind::LBrace)?;
             let mut list = vec![self.parse_use_item()?];
             while matches!(self.peek_kind(), TokenKind::Comma) {
                 self.advance();
@@ -362,10 +371,19 @@ impl Parser {
         } else {
             None
         };
+        let alias = if items.is_none()
+            && matches!(self.peek_kind(), TokenKind::Name(name) if name == "as")
+        {
+            self.advance();
+            Some(self.parse_cap_name()?)
+        } else {
+            None
+        };
         let end = self.expect_nl()?;
         Ok(UseDecl {
             path,
             items,
+            alias,
             span: start.merge(end),
         })
     }
@@ -725,6 +743,10 @@ impl Parser {
 
     fn parse_param(&mut self) -> Result<Param, Diagnostic> {
         let name = self.parse_ident()?;
+        self.parse_typed_param(name)
+    }
+
+    fn parse_typed_param(&mut self, name: SpannedName) -> Result<Param, Diagnostic> {
         self.expect(&TokenKind::Colon)?;
         let ty = self.parse_type_expr()?;
         let tags = self.parse_opt_tags()?;
@@ -799,7 +821,23 @@ impl Parser {
     fn parse_type_expr_inner(&mut self) -> Result<TypeExpr, Diagnostic> {
         let (kind, mut span) = match self.peek_kind() {
             TokenKind::CapName(_) => {
-                let name = self.parse_cap_name()?;
+                let names = self.parse_module_path()?;
+                if matches!(self.peek_kind(), TokenKind::Dot) {
+                    return Err(self.unexpected("qualified type name or `=` before lambda body"));
+                }
+                let name_span = names
+                    .iter()
+                    .skip(1)
+                    .fold(names[0].span, |span, part| span.merge(part.span));
+                let raw = names
+                    .iter()
+                    .map(|name| name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let name = SpannedName {
+                    name: raw,
+                    span: name_span,
+                };
                 let mut sp = name.span;
                 let mut args = Vec::new();
                 if matches!(self.peek_kind(), TokenKind::LParen) {
@@ -1761,16 +1799,7 @@ impl Parser {
         } else {
             let name = self.parse_ident()?;
             if matches!(self.peek_kind(), TokenKind::Colon) {
-                self.advance();
-                let ty = self.parse_type_expr()?;
-                let tags = self.parse_opt_tags()?;
-                let end = tags.last().map_or(ty.span, |tag| tag.span);
-                Ok(LambdaParam::Typed(Param {
-                    span: name.span.merge(end),
-                    name,
-                    ty,
-                    tags,
-                }))
+                self.parse_typed_param(name).map(LambdaParam::Typed)
             } else {
                 Ok(LambdaParam::Name(name))
             }

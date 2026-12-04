@@ -630,7 +630,7 @@ fn gen_joins_windows(rng: &mut SplitMix64, count: usize) -> Vec<SurfaceCase> {
                 "module JW{i}\n\nfn main(console: Console) : Int\n  long_t = table\n    | k | col  | v   |\n    | 1 | \"Q1\" | 10  |\n    | 1 | \"Q2\" | 20  |\n  end\n  wide = long_t |> pivot_wider(names_from: .col, values_from: .v, columns: [\"Q1\", \"Q2\"], fill: 0)\n  back = wide |> pivot_longer(cols: [.Q1, .Q2], names_to: \"q\", values_to: \"amt\")\n  console.print(\"pw=#{{wide.count()}}:#{{back.count()}}\")\n  0\nend\n"
             ),
             _ => format!(
-                "module JW{i}\n\nfn main(console: Console) : Int\n  rows = table\n    | r     | c    | v   |\n    | \"eng\" | \"Q1\" | 10  |\n    | \"eng\" | \"Q2\" | 20  |\n    | \"ops\" | \"Q1\" | 5   |\n  end\n  ct = rows |> crosstab(rows: .r, cols: .c, values: .v, fill: 0)\n  console.print(\"#{{ct}}\")\n  0\nend\n\ntest \"crosstab print_table {i}\"\n  c = Console.fake()\n  rows = table\n    | r     | c    | v   |\n    | \"eng\" | \"Q1\" | 10  |\n    | \"ops\" | \"Q2\" | 5   |\n  end\n  ct = rows |> crosstab(rows: .r, cols: .c, values: .v, fill: 0)\n  c.print_table(ct)\n  assert c.printed_tables.len == 1\nend\n"
+                "module JW{i}\nuse Console\n\nfn main(console: Console) : Int\n  rows = table\n    | r     | c    | v   |\n    | \"eng\" | \"Q1\" | 10  |\n    | \"eng\" | \"Q2\" | 20  |\n    | \"ops\" | \"Q1\" | 5   |\n  end\n  ct = rows |> crosstab(rows: .r, cols: .c, values: .v, fill: 0)\n  console.print(\"#{{ct}}\")\n  0\nend\n\ntest \"crosstab print_table {i}\"\n  c = Console.fake()\n  rows = table\n    | r     | c    | v   |\n    | \"eng\" | \"Q1\" | 10  |\n    | \"ops\" | \"Q2\" | 5   |\n  end\n  ct = rows |> crosstab(rows: .r, cols: .c, values: .v, fill: 0)\n  c.print_table(ct)\n  assert c.printed_tables.len == 1\nend\n"
             ),
         };
         out.push(SurfaceCase {
@@ -662,7 +662,7 @@ fn gen_privacy_specs(rng: &mut SplitMix64, count: usize) -> Vec<SurfaceCase> {
             ),
             _ => (
                 format!(
-                    "module Priv{i}\n\nfn main(console: Console) : Int\n  console.print(\"ok\")\n  0\nend\n\ntest \"fake args and files {i}\"\n  a = Args.of([\"--flag\"])\n  fs = Files.in_memory({{\"in.txt\": \"val={thresh}\"}})\n  c = Console.fake()\n  _rf = fs\n  c.print(\"#{{a.first ?? \"none\"}}\")\n  assert c.printed_lines.len == 1\nend\n"
+                    "module Priv{i}\nuse Args\nuse Files\nuse Console\n\nfn main(console: Console) : Int\n  console.print(\"ok\")\n  0\nend\n\ntest \"fake args and files {i}\"\n  a = Args.of([\"--flag\"])\n  fs = Files.in_memory({{\"in.txt\": \"val={thresh}\"}})\n  c = Console.fake()\n  _rf = fs\n  c.print(\"#{{a.first ?? \"none\"}}\")\n  assert c.printed_lines.len == 1\nend\n"
                 ),
                 Vec::new(),
             ),
@@ -891,6 +891,120 @@ fn differential_surface_e2e_2000_plus_cases() -> TestResult {
     let sqlite_count = verify_sqlite_pushdown_family(&mut rng, 175)?;
     assert_eq!(cases.len() + sqlite_count, 2100);
     Ok(())
+}
+
+#[test]
+fn differential_asof_join_agrees_with_lean() -> TestResult {
+    verify_case_engines(&SurfaceCase {
+        label: "asof_join".into(),
+        src: r##"
+module AsOfCoreParity
+
+fn main(console: Console)
+  queries = table
+    | ts         | id |
+    | 2026-01-05 | 1  |
+    | 2026-01-02 | 2  |
+    | none       | 3  |
+  end
+  events = table
+    | ts         | payload |
+    | 2026-01-03 | 30      |
+    | 2026-01-01 | 10      |
+    | 2026-01-01 | 11      |
+    | none       | 100     |
+  end
+  backward = queries |> asof_join(events, on: .ts)
+  forward = queries |> asof_join(events, on: .ts, direction: :forward)
+  for row in backward
+    console.print("#{row.id}=#{row.payload ?? 0}")
+  end
+  for row in forward
+    console.print("#{row.id}=#{row.payload ?? 0}")
+  end
+end
+"##
+        .into(),
+        allow_export: Vec::new(),
+        fuel: 16384,
+    })
+}
+
+#[test]
+fn differential_outer_joins_and_string_aggregation_agree_with_lean() -> TestResult {
+    verify_case_engines(&SurfaceCase {
+        label: "outer_joins_and_string_aggregation".into(),
+        src: r##"
+module RelationalCoreParity
+
+fn main(console: Console)
+  left = table
+    | id | region |
+    | 1 | "N" |
+    | 2 | "S" |
+  end
+  right = table
+    | id | label |
+    | 1 | "b" |
+    | 1 | "a" |
+    | 3 | none |
+  end
+
+  for row in left |> left_join_many(right, on: .id)
+    console.print("#{row.id} #{row.region} #{row.label ?? "-"}")
+  end
+  for row in left |> full_join(right, on: .id)
+    console.print("#{row.id ?? -1} #{row.region ?? "-"} #{row.label ?? "-"}")
+  end
+  for row in left |> cross_join(right |> select(.label))
+    console.print("#{row.id} #{row.region} #{row.label ?? "-"}")
+  end
+  for row in left |> union_by_name(right)
+    console.print("#{row.id} #{row.region ?? "-"} #{row.label ?? "-"}")
+  end
+  for row in right |> group_by(.id) |> summarize(labels: string_agg(.label, sep: ", "))
+    console.print("#{row.id} #{row.labels ?? "-"}")
+  end
+end
+"##
+        .into(),
+        allow_export: Vec::new(),
+        fuel: 16384,
+    })
+}
+
+#[test]
+fn differential_unnest_agrees_with_lean() -> TestResult {
+    verify_case_engines(&SurfaceCase {
+        label: "unnest".into(),
+        src: r##"
+module UnnestCoreParity
+
+fn main(console: Console)
+  delimited = table
+    | id | value |
+    | 1 | "a::::b::" |
+    | 2 | none |
+  end
+  for row in delimited |> unnest_split(.value, sep: "::")
+    console.print("#{row.id}=#{row.value}")
+  end
+
+  arrays = table
+    | id | value |
+    | 3 | "[\"text\\n\",1e-02,null,{\"b\":2,\"a\":[0]}]" |
+    | 4 | "[2,]" |
+    | 5 | none |
+  end
+  for row in arrays |> unnest_json_array(.value)
+    console.print("#{row.id}=#{row.value}")
+  end
+end
+"##
+        .into(),
+        allow_export: Vec::new(),
+        fuel: 16384,
+    })
 }
 
 #[test]

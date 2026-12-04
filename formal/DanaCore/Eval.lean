@@ -4,6 +4,7 @@
   ordering, capability/fake World state, automatic sensitive diagnostic redaction,
   and canonical observable Report extraction for Dana Core IR v1.0.
 -/
+import Lean.Data.Json
 import DanaCore.Syntax
 import DanaCore.Check
 import DanaCore.ScalarStdlib
@@ -937,7 +938,20 @@ def percentileSortedFloats (p : Float64) (sorted : List Val) : Float64 :=
       if vlo == vhi then floatToF64 vlo
       else floatToF64 ((1.0 - frac) * vlo + frac * vhi)
 
-def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResult :=
+def argExtremumIndex (dir : SortDir) (keys : List Val) : Option Nat :=
+  (keys.zipIdx.foldl (fun (best : Option (Val × Nat)) candidate =>
+    if candidate.1 matches .optNone then best
+    else
+      match best with
+      | none => some candidate
+      | some (key, _) =>
+        let preferred := match dir with
+          | .asc => valLt candidate.1 key
+          | .desc => valLt key candidate.1
+        if preferred then some candidate else best) none).map Prod.snd
+
+def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val)
+    (byKeys : List Val := []) : PrimResult :=
   let nonNull : List Val := rawVals.filterMap (fun v =>
     match v with
     | .optNone => none
@@ -945,6 +959,12 @@ def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResu
     | other => some other)
   let sorted := insertionSortBy valLt nonNull
   match op with
+  | .argExtremum _ dir =>
+    let winner := (argExtremumIndex dir byKeys).bind (fun i => rawVals[i]?)
+    .ok (match winner with
+      | none | some .optNone => .optNone
+      | some (.optSome inner) => .optSome inner
+      | some v => .optSome v)
   | .count => checkedInt (Int.ofNat rawVals.length)
   | .countIf =>
     let cnt := (rawVals.filter (fun v => match v with | .bool true => true | _ => false)).length
@@ -1018,6 +1038,10 @@ def evalAggClean (op : AggOp) (outTy : ScalarTy) (rawVals : List Val) : PrimResu
     match nonNull.getLast? with
     | none => .ok .optNone
     | some v => .ok (.optSome v)
+  | .stringAgg sep =>
+    let strings := nonNull.filterMap (fun v => match v with | .text s => some s | _ => none)
+    if strings.isEmpty then .ok .optNone
+    else .ok (.optSome (.text (String.intercalate sep strings)))
 
 def extractKeyVals (cols : List ColSpec) (keyNames : List Ident) (row : TableRow) :
     Option (List Val) :=
@@ -2904,6 +2928,11 @@ def evalArgOnGroupRows (evalRE : List ColSpec → TableRow → RowExpr → PrimR
     | .outOfFuel => .outOfFuel
     | .wrong => .wrong
 
+def aggGroupKeys (op : AggOp) (cols : List ColSpec) (rows : List TableRow) : List Val :=
+  match op with
+  | .argExtremum byCol _ => ((projectColCells { cols, rows } byCol).map Prod.snd).getD []
+  | _ => []
+
 def evalGroupAggItems (evalRE : List ColSpec → TableRow → RowExpr → PrimResult)
     (cols : List ColSpec) (gRows : List TableRow) : List (AggItem × ColSpec) → RowListResult
   | [] => .ok []
@@ -2914,7 +2943,7 @@ def evalGroupAggItems (evalRE : List ColSpec → TableRow → RowExpr → PrimRe
       | some re => evalArgOnGroupRows evalRE cols re gRows
     match valsRes with
     | .ok argVals =>
-      match evalAggClean aItem.op aSpec.ty argVals with
+      match evalAggClean aItem.op aSpec.ty argVals (aggGroupKeys aItem.op cols gRows) with
       | .ok aggCell =>
         match evalGroupAggItems evalRE cols gRows rest with
         | .ok restCells => .ok (aggCell :: restCells)
@@ -3012,6 +3041,122 @@ def isMaskedAggRow (cols : List ColSpec) (r : TableRow) : Bool :=
        | .groupKey | .raw => true) && go cs vs
     | _, _ => false
   go cols r.cells
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonChar : Parser Char := do
+  if (← peek!) != '\\' then
+    satisfy (fun c => c != '"' && c.toNat >= 0x20)
+  else
+    skip
+    if (← peek!) != 'u' then
+      Lean.Json.Parser.escapedChar
+    else
+      skip
+      let a ← Lean.Json.Parser.hexChar
+      let b ← Lean.Json.Parser.hexChar
+      let c ← Lean.Json.Parser.hexChar
+      let d ← Lean.Json.Parser.hexChar
+      let code := (a <<< 12) ||| (b <<< 8) ||| (c <<< 4) ||| d
+      if code < 0xD800 || code >= 0xE000 then
+        pure (Char.ofNat code.toNat)
+      else if code < 0xDC00 then
+        Lean.Json.Parser.finishSurrogatePair code
+      else
+        fail "unpaired surrogate"
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonString : Parser String := do
+  skipChar '"'
+  let text ← manyChars unnestJsonChar
+  skipChar '"'
+  pure text
+
+private def unnestJsonQuote (text : String) : String :=
+  (text.foldl (fun out c =>
+    match c with
+    | '\x08' => out ++ "\\b"
+    | '\x0c' => out ++ "\\f"
+    | '\t' => out ++ "\\t"
+    | c => Lean.Json.escape (String.singleton c) out) "\"").push '"'
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonNumber : Parser String := do
+  let sign ← (pchar '-' *> pure "-") <|> pure ""
+  let whole ← (pchar '0' *> pure "0") <|> many1Chars (satisfy Char.isDigit)
+  let fraction ← (do
+    skipChar '.'
+    return "." ++ (← many1Chars (satisfy Char.isDigit))) <|> pure ""
+  let exponent ← (do
+    let marker ← satisfy (fun c => c == 'e' || c == 'E')
+    let expSign ← (String.singleton <$> satisfy (fun c => c == '+' || c == '-')) <|> pure ""
+    return String.singleton marker ++ expSign ++ (← many1Chars (satisfy Char.isDigit))) <|> pure ""
+  pure (sign ++ whole ++ fraction ++ exponent)
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonElements (close : Char) (item : Parser α) : Parser (List α) := do
+  ws
+  if (← peek!) == close then
+    skip
+    pure []
+  else
+    let first ← item
+    let rest ← many (skipChar ',' *> ws *> item)
+    skipChar close
+    pure (first :: rest.toList)
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonValue (depth : Nat) : Parser (String × Option String) := do
+  let value ← match ← peek! with
+    | '"' => do
+      let text ← unnestJsonString
+      pure (unnestJsonQuote text, some text)
+    | 't' => skipString "true" *> pure ("true", none)
+    | 'f' => skipString "false" *> pure ("false", none)
+    | 'n' => skipString "null" *> pure ("null", none)
+    | '[' =>
+      match depth with
+      | 0 => fail "maximum JSON depth"
+      | n + 1 => do
+        skip
+        let items ← unnestJsonElements ']' (unnestJsonValue n)
+        pure ("[" ++ String.intercalate "," (items.map Prod.fst) ++ "]", none)
+    | '{' =>
+      match depth with
+      | 0 => fail "maximum JSON depth"
+      | n + 1 => do
+        skip
+        let items ← unnestJsonElements '}' (do
+          let name ← unnestJsonString
+          ws
+          skipChar ':'
+          ws
+          let (encoded, _) ← unnestJsonValue n
+          pure (unnestJsonQuote name ++ ":" ++ encoded))
+        pure ("{" ++ String.intercalate "," items ++ "}", none)
+    | _ => do
+      let number ← unnestJsonNumber
+      pure (number, none)
+  ws
+  pure value
+
+open Std.Internal.Parsec Std.Internal.Parsec.String in
+private def unnestJsonParts (text : String) : List String :=
+  let parser := ws *> skipChar '[' *> unnestJsonElements ']' (unnestJsonValue 255) <* ws <* eof
+  match Parser.run parser text with
+  | .ok parts => parts.map (fun (raw, decoded) => decoded.getD raw)
+  | .error _ => []
+
+def unnestParts (separator : Option String) (value : Option Val) : List String :=
+  match value with
+  | some (.text text) | some (.optSome (.text text)) =>
+    match separator with
+    | some sep => text.splitOn sep
+    | none => unnestJsonParts text
+  | _ => []
+
+def unnestRow (separator : Option String) (idx : Nat) (r : TableRow) : List TableRow :=
+  (unnestParts separator r.cells[idx]?).map
+    (fun part => { cells := r.cells.set idx (.text part), groupMeta := none })
 
 mutual
 def evalRowExpr (fuel : Nat) (prog : Program) (env : Env) (cols : List ColSpec)
@@ -3577,7 +3722,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
               match kind with
               | .innerOne | .leftOne | .innerManyToOne | .leftManyToOne =>
                 checkUniqueJoinKeys rTV.cols rKeyNames keyTags rTV.rows
-              | .innerMany | .semi | .anti => none
+              | .innerMany | .leftMany | .semi | .anti => none
             let leftDupBug? : Option Bug :=
               match kind with
               | .innerOne | .leftOne =>
@@ -3588,7 +3733,7 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
             | none =>
               let sameKeyNames : List Ident := match on with | .sameKeys ks => ks | .pairs _ => []
               let rKeepIdxs := rTV.cols.zipIdx.filter (fun (rc, _) => !sameKeyNames.contains rc.name)
-              let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+              let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
               let nullRightCells : List Val := rKeepIdxs.map (fun _ => Val.optNone)
               match joinTableRows kind lTV.cols rTV.cols lKeyNames rKeyNames
                       rKeepIdxs isLeftOuter nullRightCells rTV.rows lTV.rows with
@@ -3793,6 +3938,16 @@ def evalPlan (fuel : Nat) (prog : Program) (env : Env) (pc : TagSet) (world : Wo
           | _, _ => .wrong
         | .ok _ _ => .wrong
         | other => other
+    | .unnest input col separator =>
+      match evalPlan fuel' prog env pc world input with
+      | .ok (.table tv) w1 =>
+        match lookupColIdx? tv.cols col with
+        | some (idx, _) => .ok (.table {
+            cols := tv.cols.map (unnestColSpec col)
+            rows := tv.rows.flatMap (unnestRow separator idx) }) w1
+        | none => .wrong
+      | .ok _ _ => .wrong
+      | other => other
     | .pivotLonger input cols namesTo valuesTo valueTy valueTags =>
       match evalPlan fuel' prog env pc world input with
       | .ok (.table tv) w1 =>

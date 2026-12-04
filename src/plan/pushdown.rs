@@ -413,14 +413,18 @@ pub(crate) enum PipelinePlacement {
 /// Follow the primary input even for multi-input stages.
 pub(crate) fn exec_pipeline_child(plan: &ExecPlan) -> Option<&ExecPlan> {
     match plan {
-        ExecPlan::Join { left, .. } | ExecPlan::Union { left, .. } => Some(left),
-        other => exec_unary_child(other),
+        ExecPlan::Join { left, .. }
+        | ExecPlan::AsofJoin { left, .. }
+        | ExecPlan::Union { left, .. } => Some(left),
+        other => other.unary_input(),
     }
 }
 
 fn exec_pipeline_right(plan: &ExecPlan) -> Option<&ExecPlan> {
     match plan {
-        ExecPlan::Join { right, .. } | ExecPlan::Union { right, .. } => Some(right),
+        ExecPlan::Join { right, .. }
+        | ExecPlan::AsofJoin { right, .. }
+        | ExecPlan::Union { right, .. } => Some(right),
         _ => None,
     }
 }
@@ -568,6 +572,11 @@ pub fn bind_exec_plan_sources(plan: &ExecPlan, bindings: &HashMap<Ident, ExecPla
             input: Box::new(bind_exec_plan_sources(input, bindings)),
             n: n.clone(),
         },
+        ExecPlan::AsofJoin { left, right, spec } => ExecPlan::AsofJoin {
+            left: Box::new(bind_exec_plan_sources(left, bindings)),
+            right: Box::new(bind_exec_plan_sources(right, bindings)),
+            spec: spec.clone(),
+        },
         ExecPlan::Join {
             kind,
             left,
@@ -653,6 +662,15 @@ pub fn bind_exec_plan_sources(plan: &ExecPlan, bindings: &HashMap<Ident, ExecPla
             values_from: values_from.clone(),
             static_cols: static_cols.clone(),
             fill: fill.clone(),
+        },
+        ExecPlan::Unnest {
+            input,
+            col,
+            separator,
+        } => ExecPlan::Unnest {
+            input: Box::new(bind_exec_plan_sources(input, bindings)),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         ExecPlan::PivotLonger {
             input,
@@ -3120,7 +3138,9 @@ impl PushedNode {
                     });
                 }
                 let sql_kind = match kind {
-                    JoinKind::LeftOne | JoinKind::LeftManyToOne => SqlJoinKind::Left,
+                    JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany => {
+                        SqlJoinKind::Left
+                    }
                     _ => SqlJoinKind::Inner,
                 };
                 let q = SqlQuery::Select {
@@ -5692,6 +5712,7 @@ fn core_plan_has_source_db(plan: &Plan, ctx: &CoreSplitCtx<'_>, filter_db: Optio
             | Plan::Window { input, .. }
             | Plan::FillGaps { input, .. }
             | Plan::PivotWider { input, .. }
+            | Plan::Unnest { input, .. }
             | Plan::PivotLonger { input, .. }
             | Plan::DedupeBy { input, .. }
             | Plan::SummaryPost { input, .. }
@@ -6184,6 +6205,11 @@ fn rebuild_core_unary(stage: &Plan, new_input: Plan) -> Plan {
         Plan::Shuffle { seed, .. } => Plan::Shuffle {
             input: Box::new(new_input),
             seed: seed.clone(),
+        },
+        Plan::Unnest { col, separator, .. } => Plan::Unnest {
+            input: Box::new(new_input),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         Plan::PivotLonger {
             cols,
@@ -6680,7 +6706,7 @@ fn split_core_node(
                                 }
                             },
                         };
-                        translated_aggs.push((name.clone(), ExecAggOp::Core(*op), t_arg));
+                        translated_aggs.push((name.clone(), ExecAggOp::Core(op.clone()), t_arg));
                     }
                     match node.apply_summarize(
                         group_keys,
@@ -6927,6 +6953,14 @@ fn split_core_node(
             false,
             "shuffle operator requires local VM",
         ),
+        Plan::Unnest { input, .. } => split_core_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            false,
+            "unnest operator requires local VM",
+        ),
         Plan::PivotLonger { input, .. } => split_core_local_barrier(
             plan,
             input,
@@ -7136,6 +7170,7 @@ fn core_unary_child(plan: &Plan) -> Option<&Plan> {
         | Plan::Window { input, .. }
         | Plan::FillGaps { input, .. }
         | Plan::PivotWider { input, .. }
+        | Plan::Unnest { input, .. }
         | Plan::PivotLonger { input, .. }
         | Plan::DedupeBy { input, .. }
         | Plan::SummaryPost { input, .. }
@@ -7381,48 +7416,20 @@ fn exec_plan_has_source_db(
                 }
             }
             ExecPlan::SourceExpr(_) => {}
-            ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+            ExecPlan::Join { left, right, .. }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Union { left, right } => {
                 stack.push(left);
                 stack.push(right);
             }
             other => {
-                if let Some(child) = exec_unary_child(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }
         }
     }
     false
-}
-
-fn exec_unary_child(plan: &ExecPlan) -> Option<&ExecPlan> {
-    match plan {
-        ExecPlan::Select { input, .. }
-        | ExecPlan::Drop { input, .. }
-        | ExecPlan::Rename { input, .. }
-        | ExecPlan::Derive { input, .. }
-        | ExecPlan::Filter { input, .. }
-        | ExecPlan::Distinct { input, .. }
-        | ExecPlan::DedupeBy { input, .. }
-        | ExecPlan::Sort { input, .. }
-        | ExecPlan::Limit { input, .. }
-        | ExecPlan::GroupBy { input, .. }
-        | ExecPlan::Summarize { input, .. }
-        | ExecPlan::SuppressSmallGroups { input, .. }
-        | ExecPlan::Shuffle { input, .. }
-        | ExecPlan::SuppressSmallCells { input, .. }
-        | ExecPlan::Window { input, .. }
-        | ExecPlan::FillGaps { input, .. }
-        | ExecPlan::PivotWider { input, .. }
-        | ExecPlan::PivotLonger { input, .. }
-        | ExecPlan::Crosstab { input, .. }
-        | ExecPlan::Redact { input, .. }
-        | ExecPlan::Pseudonymize { input, .. } => Some(input),
-        ExecPlan::SourceExpr(_)
-        | ExecPlan::SourceDB { .. }
-        | ExecPlan::Join { .. }
-        | ExecPlan::Union { .. } => None,
-    }
 }
 
 fn exec_placeholder_plan(var: &str) -> ExecPlan {
@@ -7540,6 +7547,11 @@ fn rebuild_exec_unary(stage: &ExecPlan, new_input: ExecPlan) -> ExecPlan {
             values_from: values_from.clone(),
             static_cols: static_cols.clone(),
             fill: fill.clone(),
+        },
+        ExecPlan::Unnest { col, separator, .. } => ExecPlan::Unnest {
+            input: Box::new(new_input),
+            col: col.clone(),
+            separator: separator.clone(),
         },
         ExecPlan::PivotLonger {
             cols,
@@ -8962,7 +8974,7 @@ fn split_exec_node(
                                 }
                             },
                         };
-                        translated_aggs.push((name.clone(), *op, t_arg));
+                        translated_aggs.push((name.clone(), op.clone(), t_arg));
                     }
                     match node.apply_summarize(
                         group_keys,
@@ -9041,6 +9053,9 @@ fn split_exec_node(
                 },
             }
         }
+        ExecPlan::AsofJoin { .. } => NodeSplit::LocalOnly {
+            reason: "asof_join requires a local ordered merge".to_string(),
+        },
         ExecPlan::Join {
             kind,
             left,
@@ -9198,6 +9213,15 @@ fn split_exec_node(
             false,
             "pivot_wider operator requires local VM",
         ),
+        ExecPlan::Unnest { input, .. } => split_exec_local_barrier(
+            plan,
+            input,
+            ctx,
+            false,
+            SuppressPushCtx::None,
+            false,
+            "unnest operator requires local VM",
+        ),
         ExecPlan::PivotLonger { input, .. } => split_exec_local_barrier(
             plan,
             input,
@@ -9306,6 +9330,26 @@ fn collect_exec_rec(
             rename_exec_placeholder(&local_plan, &placeholder_var, &var)
         }
         NodeSplit::LocalOnly { reason } => match plan {
+            ExecPlan::AsofJoin { left, right, spec } => {
+                reasons.push(reason);
+                let mut collect = |input| {
+                    Box::new(collect_exec_rec(
+                        input,
+                        ctx,
+                        false,
+                        SuppressPushCtx::None,
+                        false,
+                        next_id,
+                        branches,
+                        reasons,
+                    ))
+                };
+                ExecPlan::AsofJoin {
+                    left: collect(left),
+                    right: collect(right),
+                    spec: spec.clone(),
+                }
+            }
             ExecPlan::Join {
                 kind,
                 left,
@@ -9452,7 +9496,7 @@ fn collect_exec_rec(
                 rebuild_exec_unary(plan, new_in)
             }
             other => {
-                if let Some(child) = exec_unary_child(other) {
+                if let Some(child) = other.unary_input() {
                     let child_suppress =
                         if matches!(other, ExecPlan::Drop { .. } | ExecPlan::Derive { .. }) {
                             suppress_ctx.indirect_if_active()
@@ -9493,6 +9537,11 @@ fn rename_exec_placeholder(plan: &ExecPlan, from: &str, to: &str) -> ExecPlan {
             plan.clone()
         }
         ExecPlan::SourceDB { .. } => plan.clone(),
+        ExecPlan::AsofJoin { left, right, spec } => ExecPlan::AsofJoin {
+            left: Box::new(rename_exec_placeholder(left, from, to)),
+            right: Box::new(rename_exec_placeholder(right, from, to)),
+            spec: spec.clone(),
+        },
         ExecPlan::Join {
             kind,
             left,
@@ -9511,7 +9560,7 @@ fn rename_exec_placeholder(plan: &ExecPlan, from: &str, to: &str) -> ExecPlan {
             right: Box::new(rename_exec_placeholder(right, from, to)),
         },
         other => {
-            if let Some(child) = exec_unary_child(other) {
+            if let Some(child) = other.unary_input() {
                 rebuild_exec_unary(other, rename_exec_placeholder(child, from, to))
             } else {
                 other.clone()
@@ -9570,12 +9619,14 @@ pub fn exec_plan_db_names(plan: &ExecPlan, prog: &ExecProgram) -> Vec<Ident> {
                     out.push(db);
                 }
             }
-            ExecPlan::Join { left, right, .. } | ExecPlan::Union { left, right } => {
+            ExecPlan::Join { left, right, .. }
+            | ExecPlan::AsofJoin { left, right, .. }
+            | ExecPlan::Union { left, right } => {
                 stack.push(right);
                 stack.push(left);
             }
             other => {
-                if let Some(child) = exec_unary_child(other) {
+                if let Some(child) = other.unary_input() {
                     stack.push(child);
                 }
             }

@@ -2325,7 +2325,9 @@ impl SourceColumnStats {
             .validity
             .as_ref()
             .map_or(0, |bm| column.data.len() - bm.count_valid());
-        if let ColumnData::Int(values) = &column.data {
+        if let ColumnData::Int(values) = &column.data
+            && (self.collision_filter.is_none() || self.ascending || self.descending)
+        {
             for (_, &value) in values.iter().enumerate().filter(|(row, _)| valid(*row)) {
                 if self.collision_filter.is_none() {
                     extend_integer_bounds(&mut self.integer_bounds, value);

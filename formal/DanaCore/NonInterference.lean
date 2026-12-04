@@ -1009,7 +1009,7 @@ def planSafeForNI (L : TagSet) : Plan → Bool
   | .sourceDB cap _ _ => exprSafeForNI L cap
   | .select p _ | .drop p _ | .rename p _ | .distinct p _ | .dedupeBy p _ _ _
   | .sort p _ | .limit p _ | .groupBy p _ | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _
   | .crosstab p _ _ _ _ | .redact p _ _
   | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _ => planSafeForNI L p
   | .derive p items => planSafeForNI L p && items.all (deriveItemSafeForNI L)
@@ -1061,7 +1061,7 @@ def planNoSpecCalls (prog : Program) : Plan → Bool
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
   | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
-  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planNoSpecCalls prog p
   | .join _ l r _ _ | .union l r => planNoSpecCalls prog l && planNoSpecCalls prog r
   | .shuffle p seed => planNoSpecCalls prog p && exprNoSpecCalls prog seed
@@ -1152,7 +1152,7 @@ def planSuppressSafe (prog : Program) (L : TagSet) (env : TyEnv) (pc : TagSet) :
   | .select p _ | .drop p _ | .rename p _ | .derive p _ | .filter p _
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .window p _ | .fillGaps p _ _ _ _
-  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planSuppressSafe prog L env pc p
   | .join _ l r _ _ | .union l r =>
     planSuppressSafe prog L env pc l && planSuppressSafe prog L env pc r
@@ -1335,7 +1335,7 @@ theorem checkPlan_noSpecCalls {prog : Program} :
   | _, _, .groupBy p _, _, hchk | _, _, .summarize p _ _, _, hchk | _, _, .summaryPost p _ _, _, hchk
   | _, _, .suppressSmallGroups p _ _ _, _, hchk | _, _, .suppressSmallCells p _ _ _, _, hchk
   | _, _, .window p _, _, hchk | _, _, .fillGaps p _ _ _ _, _, hchk
-  | _, _, .pivotWider p _ _ _ _, _, hchk | _, _, .pivotLonger p _ _ _ _ _, _, hchk
+  | _, _, .pivotWider p _ _ _ _, _, hchk | _, _, .unnest p _ _, _, hchk | _, _, .pivotLonger p _ _ _ _ _, _, hchk
   | _, _, .crosstab p _ _ _ _, _, hchk | _, _, .redact p _ _, _, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hp : checkPlan prog _ _ false p <;> rw [hp] at hchk <;> try contradiction
@@ -5629,7 +5629,7 @@ theorem eval_safe_and_confined_all (prog : Program) (L : TagSet) :
                       dsimp only
                       cases decide (st.schema.cols.map ColSpec.ty = schema.cols.map ColSpec.ty) <;> rfl
       | select inp _ | drop inp _ | rename inp _ | distinct inp _ | dedupeBy inp _ _ _ | sort inp _
-      | limit inp _ | groupBy inp _ | suppressSmallGroups inp _ _ _ | pivotLonger inp _ _ _ _ _
+      | limit inp _ | groupBy inp _ | suppressSmallGroups inp _ _ _ | unnest inp _ _ | pivotLonger inp _ _ _ _ _
       | crosstab inp _ _ _ _ | redact inp _ _ =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -6860,7 +6860,7 @@ def planRespectsDB (w : World) : Plan → Prop
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
   | .suppressSmallCells p _ _ _ | .window p _ | .fillGaps p _ _ _ _
-  | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planRespectsDB w p
   | .join _ l r _ _ | .union l r => planRespectsDB w l ∧ planRespectsDB w r
   | .shuffle p seed => planRespectsDB w p ∧ exprRespectsDB w seed
@@ -7733,6 +7733,28 @@ def planTyMainTags : PlanTy → TagSet
   | .table tt => tt.rowTags
   | .dynamic ts => ts
 
+private theorem checkUnnest_inv {prog : Program} {env : TyEnv} {pc : TagSet} {inSpec : Bool}
+    {inp : Plan} {col : Ident} {separator : Option String} {pTy : PlanTy}
+    (hchk : checkPlan prog env pc inSpec (.unnest inp col separator) = .ok pTy) :
+    ∃ tt source, checkPlan prog env pc inSpec inp = .ok (.table tt) ∧
+      tt.findCol? col = some source ∧ pTy = .table (unnestTableTy tt col source) := by
+  unfold checkPlan at hchk
+  simp only [bind, Except.bind] at hchk
+  cases hi : checkPlan prog env pc inSpec inp with
+  | error _ => simp [hi] at hchk
+  | ok inP =>
+    simp only [hi] at hchk
+    cases inP <;> try contradiction
+    case table tt =>
+      cases hc : tt.findCol? col with
+      | none => simp [hc] at hchk
+      | some source =>
+        simp only [hc] at hchk
+        split at hchk <;> try contradiction
+        split at hchk <;> try contradiction
+        injection hchk with hp
+        exact ⟨tt, source, rfl, hc, hp.symm⟩
+
 theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     ∀ {env : TyEnv} {pc : TagSet} {inSpec : Bool} {plan : Plan} {pTy : PlanTy},
       planSafeForNI L plan = true →
@@ -7934,6 +7956,10 @@ theorem checkPlan_pc_subset_tags {prog : Program} {L : TagSet} :
     dsimp only at hchk
     repeat (split at hchk <;> try contradiction)
     injection hchk with h; subst h; exact ih
+  | env, pc, inSpec, .unnest inp col sep, _, hs, hchk => by
+    rcases checkUnnest_inv hchk with ⟨tt, source, hi, _, rfl⟩
+    have ih := checkPlan_pc_subset_tags (plan := inp) hs hi
+    exact TagSet.subset_trans ih (TagSet.subset_union_left tt.rowTags source.tags)
   | env, pc, inSpec, .pivotLonger inp cols _ _ _ _, _, hs, hchk => by
     unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
     cases hi : checkPlan prog env pc inSpec inp <;> rw [hi] at hchk <;> try contradiction
@@ -9539,12 +9565,12 @@ theorem perm_filterMap {α β : Type} (f : α → Option β) :
   | _, _, .trans h1 h2 => (perm_filterMap f h1).trans (perm_filterMap f h2)
 
 theorem evalAggClean_perm_eq {op : AggOp} {outTy : ScalarTy} {raw1 raw2 : List Val}
-    {c1 c2 : Val}
+    {c1 c2 : Val} {keys1 keys2 : List Val}
     (hord : op.isOrderSensitive = false)
     (hperm : List.Perm raw1 raw2)
     (hsort : ∀ u ∈ raw1.filterMap (fun v => match v with | .optNone => none | .optSome inner => some inner | other => some other), SortableVal u)
-    (hev1 : evalAggClean op outTy raw1 = .ok c1)
-    (hev2 : evalAggClean op outTy raw2 = .ok c2) :
+    (hev1 : evalAggClean op outTy raw1 keys1 = .ok c1)
+    (hev2 : evalAggClean op outTy raw2 keys2 = .ok c2) :
     c1 = c2 := by
   have hlenEq : raw1.length = raw2.length := hperm.length_eq
   have hsortEq : ∀ (f : Val → Option Val),
@@ -9557,7 +9583,7 @@ theorem evalAggClean_perm_eq {op : AggOp} {outTy : ScalarTy} {raw1 raw2 : List V
   unfold evalAggClean at hev1 hev2
   dsimp only at hev1 hev2
   cases op with
-  | first | last => simp [AggOp.isOrderSensitive] at hord
+  | first | last | stringAgg _ | argExtremum _ _ => simp [AggOp.isOrderSensitive] at hord
   | count => rw [hlenEq] at hev1; rw [hev2] at hev1; injection hev1 with e; exact e.symm
   | countIf =>
     rw [(hperm.filter _).length_eq] at hev1
@@ -13059,6 +13085,7 @@ theorem planRespectsDB_congr {w1 w2 : World} (hw : WorldDBSame w1 w2) :
   | .window p _, h => planRespectsDB_congr hw (p := p) h
   | .fillGaps p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .pivotWider p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
+  | .unnest p _ _, h => planRespectsDB_congr hw (p := p) h
   | .pivotLonger p _ _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .crosstab p _ _ _ _, h => planRespectsDB_congr hw (p := p) h
   | .redact p _ _, h => planRespectsDB_congr hw (p := p) h
@@ -14873,7 +14900,7 @@ theorem eval_preserves_db_all (prog : Program) (L : TagSet) :
             have hw02 := hw1.trans hw12
             cases sv <;> first | trivial | exact ⟨trivial, hw02⟩
       | select inp _ | drop inp _ | rename inp _ | distinct inp _ | dedupeBy inp _ _ _
-      | sort inp _ | limit inp _ | groupBy inp _ | pivotLonger inp _ _ _ _ _
+      | sort inp _ | limit inp _ | groupBy inp _ | unnest inp _ _ | pivotLonger inp _ _ _ _ _
       | crosstab inp _ _ _ _ | redact inp _ _ =>
         dsimp only
         unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk
@@ -16700,7 +16727,7 @@ theorem buildJoinedCols_tags_eq (kind : JoinKind) (lCols rCols joinedCols : List
     | _ =>
       let sameKeyNames := match on with | .sameKeys ks => ks | .pairs _ => []
       let rFiltered := rCols.filter (fun rc => !sameKeyNames.contains rc.name)
-      let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+      let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
       let lUpdated := lCols.map (fun lc =>
         if sameKeyNames.contains lc.name then
           match rCols.find? (fun rc => rc.name == lc.name) with
@@ -16751,7 +16778,7 @@ theorem buildJoinedCols_tags_eq (kind : JoinKind) (lCols rCols joinedCols : List
         · rw [hsf] at h; simp only [↓reduceIte] at h; contradiction
   cases kind with
   | semi | anti => unfold buildJoinedCols at hb; injection hb with e; exact e.symm
-  | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+  | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
     unfold buildJoinedCols at hb
     exact hcolStep _ _ hb
 
@@ -16796,7 +16823,7 @@ private theorem joinTableRows_cons_eq (kind : JoinKind) (lCols rCols : List ColS
         intro b t o; cases b <;> cases o <;> rfl
       cases kind with
       | semi | anti => rfl
-      | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+      | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
         exact hite _ _ _
 
 theorem joinTableRows_perm_right (kind : JoinKind) (lCols rCols : List ColSpec)
@@ -16831,7 +16858,7 @@ theorem joinTableRows_perm_right (kind : JoinKind) (lCols rCols : List ColSpec)
         (rw [hm] at h1 h2
          try simp only [Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h1 h2
          injection h1 with e1; injection h2 with e2; subst e1; subst e2; first | exact ih | exact .cons _ ih)
-    | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+    | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
       dsimp only at h1 h2
       rw [hemEq] at h1
       cases hm : (rRows2.filter (joinMatchPred rCols rKeyNames lkv)).isEmpty
@@ -16882,7 +16909,7 @@ private theorem joinTableRows_eq_flatMap (kind : JoinKind) (lCols rCols : List C
         rw [hmEmpty] at h
         simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte] at h ⊢
         injection h with e; subst e; rfl
-      | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+      | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
         rw [hmEmpty] at h
         simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
         cases hc : combineJoinMatches isLeftOuter rKeepIdxs lRow.cells (rRows.filter (joinMatchPred rCols rKeyNames lkv)) <;> rw [hc] at h <;> try contradiction
@@ -16892,7 +16919,7 @@ private theorem joinTableRows_eq_flatMap (kind : JoinKind) (lCols rCols : List C
         rw [hmEmpty] at h
         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
         injection h with e; subst e; rfl
-      | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+      | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
         rw [hmEmpty] at h
         simp only [↓reduceIte] at h ⊢
         cases isLeftOuter <;> simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢ <;>
@@ -16919,7 +16946,7 @@ theorem joinTableRows_relList {L : TagSet} (kind : JoinKind)
     (hrRel : match kind with
              | .semi | .anti => ∃ rRows1', List.Perm rRows1 rRows1' ∧ RelList (RowEquiv L rCols) rRows1' rRows2
              | _ => RelList (RowEquiv L rCols) rRows1 rRows2) :
-    let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+    let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
     let nullRightCells := rKeepIdxs.map (fun _ => Val.optNone)
     ∀ {lRows1 lRows2 out1 out2 : List TableRow},
       RelList (RowEquiv L lCols) lRows1 lRows2 →
@@ -16960,7 +16987,7 @@ theorem joinTableRows_relList {L : TagSet} (kind : JoinKind)
          try simp only [Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ho1 ho2
          injection ho1 with e1; injection ho2 with e2; subst e1; subst e2
          first | exact hrestRel | exact .cons (cellsEquiv_map_tags (fun c => { c with aggKind := .raw }) hlr (fun _ _ h => h)) hrestRel)
-    | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+    | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
       dsimp only [isLeftOuter] at hrRel htags ho1 ho2 ⊢
       have hrM := hrRel.filter_congr hmpCongr
       have hemEq : (rRows1.filter (joinMatchPred rCols rKeyNames lkv)).isEmpty =
@@ -17059,6 +17086,21 @@ theorem evalArgOnGroupRows_eq_filterMap
         refine ⟨by simp [rowExprOpt, hc, ihEq], ?_⟩
         intro x hx; rcases List.mem_cons.mp hx with rfl | hr; exact ⟨cv, hc⟩; exact ihAll x hr
 
+private def aggByLow (L : TagSet) (tt : TableTy) : AggOp → Prop
+  | .argExtremum byCol _ => ∃ key, tt.findCol? byCol = some key ∧ key.tags.subset L = true
+  | _ => True
+
+private theorem aggGroupKeys_eq_of_low {L : TagSet} {tt : TableTy} {op : AggOp}
+    {rs1 rs2 : List TableRow} (hlow : aggByLow L tt op)
+    (hrows : RelList (RowEquiv L tt.cols) rs1 rs2) :
+    aggGroupKeys op tt.cols rs1 = aggGroupKeys op tt.cols rs2 := by
+  cases op <;> try rfl
+  case argExtremum byCol dir =>
+    rcases hlow with ⟨key, hfind, htags⟩
+    rcases lookupColIdx?_of_find? hfind with ⟨idx, hlookup, hidx⟩
+    simp only [aggGroupKeys, projectColCells, hlookup, bind, Option.bind]
+    rw [projectColCells_gather_eq_of_low hidx htags hrows]
+
 theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     {env1 env2 : Env} {inTT : TableTy} {gRows1 gRows2 : List TableRow}
     (hprog : checkProgram prog = .ok ())
@@ -17100,8 +17142,11 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     cases harg : aItem.arg with
     | none =>
       rw [harg] at hhd hev1 hev2; dsimp only at hev1 hev2
-      cases hac1 : evalAggClean aItem.op aSpec.ty (gRows1.map (fun _ => Val.unit)) <;> rw [hac1] at hev1 <;> try contradiction
-      cases hac2 : evalAggClean aItem.op aSpec.ty (gRows2.map (fun _ => Val.unit)) <;> rw [hac2] at hev2 <;> try contradiction
+      have hop : aItem.op = .count := by
+        cases h : aItem.op <;> simp [h] at hhd ⊢
+      simp only [hop, aggGroupKeys] at hev1 hev2
+      cases hac1 : evalAggClean .count aSpec.ty (gRows1.map (fun _ => Val.unit)) <;> rw [hac1] at hev1 <;> try contradiction
+      cases hac2 : evalAggClean .count aSpec.ty (gRows2.map (fun _ => Val.unit)) <;> rw [hac2] at hev2 <;> try contradiction
       dsimp only at hev1 hev2
       cases hrest1 : evalGroupAggItems (evalRowExpr fuel' prog env1) inTT.cols gRows1 (List.zip restAggs tlSpecs) <;> rw [hrest1] at hev1 <;> try contradiction
       cases hrest2 : evalGroupAggItems (evalRowExpr fuel' prog env2) inTT.cols gRows2 (List.zip restAggs tlSpecs) <;> rw [hrest2] at hev2 <;> try contradiction
@@ -17122,8 +17167,8 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
       cases hv1 : evalArgOnGroupRows (evalRowExpr fuel' prog env1) inTT.cols re gRows1 <;> rw [hv1] at hev1 <;> try contradiction
       cases hv2 : evalArgOnGroupRows (evalRowExpr fuel' prog env2) inTT.cols re gRows2 <;> rw [hv2] at hev2 <;> try contradiction
       dsimp only at hev1 hev2
-      cases hac1 : evalAggClean aItem.op aSpec.ty _ <;> rw [hac1] at hev1 <;> try contradiction
-      cases hac2 : evalAggClean aItem.op aSpec.ty _ <;> rw [hac2] at hev2 <;> try contradiction
+      cases hac1 : evalAggClean aItem.op aSpec.ty _ (aggGroupKeys aItem.op inTT.cols gRows1) <;> rw [hac1] at hev1 <;> try contradiction
+      cases hac2 : evalAggClean aItem.op aSpec.ty _ (aggGroupKeys aItem.op inTT.cols gRows2) <;> rw [hac2] at hev2 <;> try contradiction
       dsimp only at hev1 hev2
       cases hrest1 : evalGroupAggItems (evalRowExpr fuel' prog env1) inTT.cols gRows1 (List.zip restAggs tlSpecs) <;> rw [hrest1] at hev1 <;> try contradiction
       cases hrest2 : evalGroupAggItems (evalRowExpr fuel' prog env2) inTT.cols gRows2 (List.zip restAggs tlSpecs) <;> rw [hrest2] at hev2 <;> try contradiction
@@ -17133,7 +17178,8 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
       have hargProps : ∃ sTy rTags,
           checkRowExpr prog (envToTyEnv env1) inTT.cols re = .ok (sTy, rTags) ∧
           rTags.subset L = true ∧
-          (inTT.rowTags.union (if aItem.op.isOrderSensitive then inTT.orderTags else TagSet.empty)).subset L = true := by
+          (inTT.rowTags.union (if aItem.op.isOrderSensitive then inTT.orderTags else TagSet.empty)).subset L = true ∧
+          aggByLow L inTT aItem.op := by
         cases hre : checkRowExpr prog (envToTyEnv env1) inTT.cols re with
         | error _ =>
           cases hop : aItem.op <;> simp only [hop, bind, Except.bind, hre] at hhd <;> contradiction
@@ -17145,17 +17191,25 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
             injection hhd with e; subst e; dsimp only at hlow
             simp only [AggOp.isOrderSensitive, Bool.false_eq_true, ↓reduceIte, TagSet.union_subset_iff,
               TagSet.union_empty, Bool.and_eq_true] at hlow ⊢
-            exact ⟨sTy, rTags, rfl, hlow.1.1, hlow.2⟩
+            exact ⟨sTy, rTags, rfl, hlow.1.1, hlow.2, trivial⟩
+          case argExtremum byCol dir =>
+            cases hkey : inTT.findCol? byCol <;> rw [hkey] at hhd <;> try contradiction
+            rename_i key
+            dsimp only at hhd
+            split at hhd <;> try contradiction
+            injection hhd with e; subst e; dsimp only at hlow
+            simp only [AggOp.isOrderSensitive, ↓reduceIte, TagSet.union_subset_iff, Bool.and_eq_true] at hlow ⊢
+            exact ⟨sTy, rTags, rfl, hlow.1, hlow.2.1, key, hkey, hlow.2.2⟩
           all_goals (
             try dsimp only at hhd
             repeat (first
               | contradiction
               | (injection hhd with e; subst e; dsimp only at hlow;
                  simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true] at hlow;
-                 exact ⟨sTy, rTags, rfl, hlow.1, by simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true]; exact hlow.2⟩)
+                 exact ⟨sTy, rTags, rfl, hlow.1, by simp only [AggOp.isOrderSensitive, TagSet.union_subset_iff, Bool.and_eq_true]; exact hlow.2, trivial⟩)
               | split at hhd)
           )
-      rcases hargProps with ⟨sTy, rTags, hreChk, hrLow, hroLow⟩
+      rcases hargProps with ⟨sTy, rTags, hreChk, hroArgLow, hroLow, hbyLow⟩
       rcases evalArgOnGroupRows_eq_filterMap _ _ _ hv1 with ⟨hfm1, hall1⟩
       rcases evalArgOnGroupRows_eq_filterMap _ _ _ hv2 with ⟨hfm2, hall2⟩
       let f1 := rowExprOpt (evalRowExpr fuel' prog env1) inTT.cols re
@@ -17164,7 +17218,7 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
         intro gr1 gr2 hm1 hm2 hr
         rcases hall1 gr1 hm1 with ⟨c1, hc1⟩
         rcases hall2 gr2 hm2 with ⟨c2, hc2⟩
-        have hvEq := evalRowExpr_low_eq hprog hsafeProg henv hcols (hgWf1 gr1 hm1) (hgWf2 gr2 hm2) hr hreChk hrLow hc1 hc2
+        have hvEq := evalRowExpr_low_eq hprog hsafeProg henv hcols (hgWf1 gr1 hm1) (hgWf2 gr2 hm2) hr hreChk hroArgLow hc1 hc2
         dsimp only [f1, f2, rowExprOpt]; rw [hc1, hc2, hvEq]
       cases hos : aItem.op.isOrderSensitive
       · have hpVals : List.Perm (gRows1.filterMap f1) (gRows2.filterMap f2) := by
@@ -17187,7 +17241,7 @@ theorem evalGroupAggItems_ni {fuel' : Nat} {prog : Program} {L : TagSet}
           hgRel.with_mem.filterMap_congr (fun a b ⟨ha, hb, hr⟩ => hfCongr a b ha hb hr)
         rw [hfm1] at hac1; rw [hfm2] at hac2
         dsimp only [f1, f2] at heqVals
-        rw [heqVals, hac2] at hac1; injection hac1 with e; exact e.symm
+        rw [heqVals, aggGroupKeys_eq_of_low hbyLow hgRel, hac2] at hac1; injection hac1 with e; exact e.symm
 
 theorem evalSummarizeGroups_ni {fuel' : Nat} {prog : Program} {L : TagSet}
     {env1 env2 : Env} {tv1 tv2 : TableVal} {inTT : TableTy}
@@ -21394,6 +21448,28 @@ private theorem list_mapM_eq_filterMap {α β : Type} (f : α → Option β) :
     injection h with e; subst e
     simp [hx, list_mapM_eq_filterMap f htl]
 
+private theorem unnestRows_equiv {L : TagSet} {cols : List ColSpec}
+    {idx : Nat} {col : Ident} {source : ColSpec} (separator : Option String)
+    (hget : cols[idx]? = some source) (hlow : source.tags.subset L = true)
+    {rows1 rows2 : List TableRow} (hrows : RelList (RowEquiv L cols) rows1 rows2) :
+    RelList (RowEquiv L (cols.map (unnestColSpec col)))
+      (rows1.flatMap (unnestRow separator idx)) (rows2.flatMap (unnestRow separator idx)) := by
+  induction hrows with
+  | nil => exact .nil
+  | @cons r1 r2 rs1 rs2 hrow _ ih =>
+    simp only [List.flatMap_cons]
+    refine RelList.append ?_ ih
+    have hrow' : CellsEquiv L cols r1.cells r2.cells := hrow
+    have heq := hrow'.getElem?_eq hget hlow
+    unfold unnestRow
+    rw [heq]
+    apply RelList.map _ _ _ (RelList.refl_of_forall (R := Eq) (fun _ _ => rfl))
+    intro a b hab
+    subst b
+    apply cellsEquiv_set_at (unnestColSpec col) idx hrow'
+    intro i c _
+    exact ⟨fun _ _ => rfl, fun _ h => by unfold unnestColSpec at h; split at h <;> exact h⟩
+
 private theorem pivotLonger_meltPairs_tags {cols : List ColSpec} {valueTy : ScalarTy} {valueTags : TagSet} :
     ∀ {meltCols : List Ident},
       (∀ cn ∈ meltCols, ∃ c, cols.find? (fun x => x.name == cn) = some c ∧
@@ -22628,13 +22704,25 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                 rw [joinTableRows_eq_flatMap _ _ _ _ _ _ _ _ _ hjMid, joinTableRows_eq_flatMap _ _ _ _ _ _ _ _ _ hj1']
                 exact perm_flatMap _ hpL
               exact ⟨out1', hp1.trans hp2, joinTableRows_relList .leftManyToOne hbj hrKeepFst hrKeepGet hlLowKeys hrLowKeys hrelR hrelL hj1' hj2⟩
+            | leftMany =>
+              dsimp only at htyM hj1 hj2 ⊢
+              have htyMatch' : joinedCols.map ColSpec.ty = lTT.cols.map ColSpec.ty ++
+                  ((rTT.cols.zipIdx.filter (fun (rc, _) => !sks.contains rc.name)).map (fun (rc, _) => { rc with ty := if true then ensureOptionScalar rc.ty else rc.ty })).map ColSpec.ty := by
+                rw [htyPrep true]; exact htyM
+              rcases joinTableRows_sound .leftMany hrColsVal hlKeysEx hrKeepGet hrWf1' htyMatch' lTV1.rows hrWfL1.to_forall with ⟨outMid, hjMid, _⟩
+              rcases joinTableRows_sound .leftMany hrColsVal hlKeysEx hrKeepGet hrWf1' htyMatch' lRows1' hlWf1' with ⟨out1', hj1', _⟩
+              have hp1 := joinTableRows_perm_right .leftMany lTT.cols rTT.cols _ _ _ _ _ hpR hj1 hjMid
+              have hp2 : List.Perm outMid out1' := by
+                rw [joinTableRows_eq_flatMap _ _ _ _ _ _ _ _ _ hjMid, joinTableRows_eq_flatMap _ _ _ _ _ _ _ _ _ hj1']
+                exact perm_flatMap _ hpL
+              exact ⟨out1', hp1.trans hp2, joinTableRows_relList .leftMany hbj hrKeepFst hrKeepGet hlLowKeys hrLowKeys hrelR hrelL hj1' hj2⟩
           · simp only [↓reduceIte]
             cases kind with
             | semi | anti =>
               dsimp only [newOrderTags] at hord
               have hlrL := htL.lowRows hrLLow; simp only [hord, ↓reduceIte] at hlrL
               exact joinTableRows_relList _ hbj hrKeepFst hrKeepGet hlLowKeys hrLowKeys (htR.perm_rows hrRLow) hlrL hj1 hj2
-            | innerOne | leftOne | innerManyToOne | leftManyToOne | innerMany =>
+            | innerOne | leftOne | innerManyToOne | leftManyToOne | leftMany | innerMany =>
               dsimp only [newOrderTags] at hord
               simp only [TagSet.union_subset_iff, Bool.and_eq_true] at hord
               have hlrL := htL.lowRows hrLLow; simp only [hord.1, ↓reduceIte] at hlrL
@@ -23151,6 +23239,36 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
               (staticCols := staticCols) (fillVal := evalLiteral fill)
             simp only [List.map_map, Function.comp_def, hc1, hc2] at hpiv ⊢
             exact hpiv
+        | unnest inp col separator =>
+          dsimp only at hev1 hev2
+          rcases checkUnnest_inv hchk with ⟨tt, source, hi, hc, rfl⟩
+          rcases match_table_eq_ok hev1 with ⟨tv1, wi1, hoI1, hev1⟩
+          rcases match_table_eq_ok hev2 with ⟨tv2, wi2, hoI2, hev2⟩
+          rcases ihP hprog hsafeProg env1 env2 pc inSpec w1 w2 inp (.table tt) (.table tv1) (.table tv2) _ _
+            henv hw hpDB1 hpDB2 henvCl1 henvCl2 hpsafe hpns hpsup hpr1 hpr2 hi hoI1 hoI2 with ⟨hivEq, hw'⟩
+          have ht := TableEquiv.of_planTy_valEquiv hpc hivEq
+          rcases ht.cols_eq with ⟨hc1, hc2⟩
+          rcases lookupColIdx?_of_find? hc with ⟨idx, hlook, hget⟩
+          rw [hc1, hlook] at hev1
+          rw [hc2, hlook] at hev2
+          injection hev1 with e1 ew1
+          injection hev2 with e2 ew2
+          subst e1; subst e2; subst ew1; subst ew2
+          have hw1Raw := hvWf1.table_change_tags (tt.rowTags.union source.tags) tt.orderTags
+          have hw2Raw := hvWf2.table_change_tags (tt.rowTags.union source.tags) tt.orderTags
+          refine ⟨TableEquiv.to_valEquiv_planTy (tt := unnestTableTy tt col source)
+            ⟨hw1Raw, hw2Raw, groupingLow_of_groupedBy_none rfl hw1Raw.table_schemaWf, ?_, fun h _ => by nomatch h⟩, hw'⟩
+          intro hrLow
+          change (tt.rowTags.union source.tags).subset L = true at hrLow
+          rw [TagSet.union_subset_iff, Bool.and_eq_true] at hrLow
+          have hlr := ht.lowRows hrLow.1
+          simp only [unnestTableTy]
+          by_cases hord : tt.orderTags.subset L = true
+          · simp only [hord, ↓reduceIte] at hlr ⊢
+            exact unnestRows_equiv separator hget hrLow.2 hlr
+          · simp only [hord] at hlr ⊢
+            rcases hlr with ⟨rows1', hp, hr⟩
+            exact ⟨_, hp.flatMap_right _, unnestRows_equiv separator hget hrLow.2 hr⟩
         | pivotLonger inp cols namesTo valuesTo valueTy valueTags =>
           dsimp only at hev1 hev2
           unfold checkPlan at hchk; simp only [bind, Except.bind] at hchk

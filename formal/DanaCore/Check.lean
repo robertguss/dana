@@ -243,7 +243,7 @@ def noFreeJumpsPlan : Plan → Bool
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _
   | .suppressSmallCells p _ _ _ | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _
   | .crosstab p _ _ _ _ | .redact p _ _ => noFreeJumpsPlan p
   | .shuffle p seed => noFreeJumpsPlan p && noFreeJumps [] seed
   | .join _ l r _ _ | .union l r => noFreeJumpsPlan l && noFreeJumpsPlan r
@@ -1754,7 +1754,7 @@ def buildJoinedCols (kind : JoinKind) (lCols rCols : List ColSpec) (on : JoinOn)
       | .sameKeys ks => ks
       | .pairs _ => []
     let rFiltered := rCols.filter (fun rc => !sameKeyNames.contains rc.name)
-    let isLeftOuter := match kind with | .leftOne | .leftManyToOne => true | _ => false
+    let isLeftOuter := match kind with | .leftOne | .leftManyToOne | .leftMany => true | _ => false
     -- Merge sensitivity tags on shared `sameKeys` columns
     let lUpdated := lCols.map (fun lc =>
       if sameKeyNames.contains lc.name then
@@ -1855,6 +1855,19 @@ def checkAggItem (prog : Program) (env : TyEnv) (inTT : TableTy) (item : AggItem
   | .last, some re => do
     let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
     .ok { name := item.name, ty := ensureOptionScalar sTy, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+  | .stringAgg _, some re => do
+    let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
+    if baseOfScalar sTy = .text then
+      .ok { name := item.name, ty := .option .text, tags := rTags.union baseCtx, bucketed := false, aggKind := kind }
+    else .error "string_agg requires Text or Text?"
+  | .argExtremum byCol _, some re => do
+    let (sTy, rTags) ← checkRowExpr prog env inTT.cols re
+    match inTT.findCol? byCol with
+    | some key =>
+      if isOrderedScalarTy (baseOfScalar key.ty).toTy then
+        .ok { name := item.name, ty := ensureOptionScalar sTy, tags := rTags.union (baseCtx.union key.tags), bucketed := false, aggKind := kind }
+      else .error "arg_min/arg_max requires an ordered by column"
+    | none => .error s!"unknown aggregate by column '{byCol}'"
   | _, _ => .error s!"invalid argument arity for aggregate '{item.name}'"
 
 def isTextTy : ScalarTy → Bool
@@ -2149,6 +2162,14 @@ def mergeUnionCols : List ColSpec → List ColSpec → Option (List ColSpec)
 
 /- Structural non-jumping branch inspector to propose a `Join`'s return `LTy`
    before full verification by `checkExpr`. -/
+def unnestColSpec (col : Ident) (c : ColSpec) : ColSpec :=
+  if c.name == col then { c with ty := .text, bucketed := false, aggKind := .raw }
+  else { c with aggKind := .raw }
+
+def unnestTableTy (tt : TableTy) (col : Ident) (source : ColSpec) : TableTy :=
+  { cols := tt.cols.map (unnestColSpec col), rowTags := tt.rowTags.union source.tags,
+    orderTags := tt.orderTags }
+
 mutual
 def inferBranchLTy (prog : Program) (env : TyEnv) (jenv : JoinEnv) (curPc : TagSet)
     (skipLabels : List Ident) : Expr → Option LTy
@@ -2450,6 +2471,11 @@ def inferQuickPlanLTy (prog : Program) (env : TyEnv) (curPc : TagSet)
           { c with ty := .text, tags := (c.tags.diff clearSet).union curPc, bucketed := false, aggKind := .raw }
         else { c with aggKind := .raw })
       some (PlanTy.toLTy curPc (.table { cols := outCols, rowTags := tt.rowTags, orderTags := tt.orderTags }))
+    | _ => none
+  | .unnest p col _ =>
+    match inferQuickPlanLTy prog env curPc skipLabels p with
+    | some (.mk (.table tt) _) =>
+      (tt.findCol? col).map (fun c => PlanTy.toLTy curPc (.table (unnestTableTy tt col c)))
     | _ => none
   | .pivotLonger p cols namesTo valuesTo valueTy valueTags =>
     match inferQuickPlanLTy prog env curPc skipLabels p with
@@ -3315,6 +3341,19 @@ def checkPlan (prog : Program) (env : TyEnv) (pc : TagSet) (inSpec : Bool)
                 else .error "PivotWider staticCols collide with remaining id columns"
         | _, _ => .error "PivotWider missing namesFrom or valuesFrom column"
     | .dynamic _ => .error "cannot PivotWider on DynamicTable"
+  | .unnest input col separator => do
+    let inPlan ← checkPlan prog env pc inSpec input
+    match inPlan with
+    | .table tt =>
+      match tt.findCol? col with
+      | none => .error "Unnest references missing column"
+      | some source =>
+        if !(source.ty == .text || source.ty == .option .text) then
+          .error "Unnest requires a Text or Text? column"
+        else if separator.any String.isEmpty then
+          .error "Unnest requires a non-empty separator"
+        else .ok (.table (unnestTableTy tt col source))
+    | .dynamic _ => .error "cannot Unnest on DynamicTable"
   | .pivotLonger input cols namesTo valuesTo valueTy valueTags => do
     let inPlan ← checkPlan prog env pc inSpec input
     match inPlan with
@@ -3487,7 +3526,7 @@ def planIsPure : Plan → Bool
   | .distinct p _ | .dedupeBy p _ _ _ | .sort p _ | .limit p _ | .groupBy p _
   | .summarize p _ _ | .summaryPost p _ _ | .suppressSmallGroups p _ _ _ | .suppressSmallCells p _ _ _
   | .window p _
-  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
+  | .fillGaps p _ _ _ _ | .pivotWider p _ _ _ _ | .unnest p _ _ | .pivotLonger p _ _ _ _ _ | .crosstab p _ _ _ _
   | .redact p _ _ => planIsPure p
   | .shuffle p s => planIsPure p && exprIsPure s
   | .join _ l r _ _ | .union l r => planIsPure l && planIsPure r

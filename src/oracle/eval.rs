@@ -1760,7 +1760,7 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         }
         (ExtPrimOp::TableColSum(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
-                Some(n_ty) => eval_agg_clean(AggOp::Sum, &n_ty, &vals),
+                Some(n_ty) => eval_agg_clean(&AggOp::Sum, &n_ty, &vals),
                 None => PrimResult::Wrong,
             },
             None => PrimResult::Wrong,
@@ -1768,12 +1768,12 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::TableColMean(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
                 Some(ScalarTy::Decimal) => eval_agg_clean(
-                    AggOp::Mean,
+                    &AggOp::Mean,
                     &ScalarTy::Option(Box::new(ScalarTy::Decimal)),
                     &vals,
                 ),
                 Some(_) => eval_agg_clean(
-                    AggOp::Mean,
+                    &AggOp::Mean,
                     &ScalarTy::Option(Box::new(ScalarTy::Float)),
                     &vals,
                 ),
@@ -1784,7 +1784,7 @@ fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimRe
         (ExtPrimOp::TableColStddev(col), [Val::Table(tv)]) => match project_col_cells(tv, col) {
             Some((c_spec, vals)) => match numeric_core_of_scalar(&c_spec.ty) {
                 Some(_) => eval_agg_clean(
-                    AggOp::Stddev,
+                    &AggOp::Stddev,
                     &ScalarTy::Option(Box::new(ScalarTy::Float)),
                     &vals,
                 ),
@@ -3535,7 +3535,57 @@ pub fn percentile_sorted_floats(p: Float64, sorted: &[Val]) -> Float64 {
     }
 }
 
-fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult {
+pub(crate) fn arg_extremum<'a>(
+    dir: SortDir,
+    keys: impl IntoIterator<Item = &'a Val>,
+    vals: Vec<Val>,
+) -> Val {
+    let better = match dir {
+        SortDir::Asc => std::cmp::Ordering::Less,
+        SortDir::Desc => std::cmp::Ordering::Greater,
+    };
+    let winner = keys
+        .into_iter()
+        .zip(vals)
+        .filter(|(key, _)| !matches!(key, Val::OptNone))
+        .reduce(|best, candidate| {
+            if crate::oracle::value::val_cmp(candidate.0, best.0) == better {
+                candidate
+            } else {
+                best
+            }
+        });
+    match winner {
+        None => Val::OptNone,
+        Some((_, v @ (Val::OptNone | Val::OptSome(_)))) => v,
+        Some((_, v)) => Val::OptSome(Box::new(v)),
+    }
+}
+
+pub(crate) fn string_agg(values: &[Val], sep: &str) -> Val {
+    let mut parts = values.iter().filter_map(|value| match value {
+        Val::Text(text) => Some(text.as_str()),
+        Val::OptSome(inner) => match inner.as_ref() {
+            Val::Text(text) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(first) = parts.next() else {
+        return Val::OptNone;
+    };
+    let mut joined = first.to_owned();
+    for text in parts {
+        joined.push_str(sep);
+        joined.push_str(text);
+    }
+    Val::OptSome(Box::new(Val::Text(joined)))
+}
+
+fn eval_agg_clean(op: &AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult {
+    if let AggOp::StringAgg(sep) = op {
+        return PrimResult::Ok(string_agg(raw_vals, sep));
+    }
     let non_null: Vec<Val> = raw_vals
         .iter()
         .filter_map(|v| match v {
@@ -3546,6 +3596,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
         .collect();
     let sorted = insertion_sort_by(&non_null, val_lt);
     match op {
+        AggOp::StringAgg(_) => unreachable!("string aggregation is handled before numeric sorting"),
         AggOp::Count => checked_int(BigInt::from(raw_vals.len())),
         AggOp::CountIf => {
             let cnt = raw_vals
@@ -3654,7 +3705,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
                 PrimResult::Ok(Val::OptNone)
             } else {
                 PrimResult::Ok(Val::OptSome(Box::new(Val::Float(
-                    percentile_sorted_floats(p, &sorted),
+                    percentile_sorted_floats(*p, &sorted),
                 ))))
             }
         }
@@ -3670,6 +3721,7 @@ fn eval_agg_clean(op: AggOp, out_ty: &ScalarTy, raw_vals: &[Val]) -> PrimResult 
             None => PrimResult::Ok(Val::OptNone),
             Some(v) => PrimResult::Ok(Val::OptSome(Box::new(v.clone()))),
         },
+        AggOp::ArgExtremum { .. } => PrimResult::Wrong,
         AggOp::Last => match non_null.last() {
             None => PrimResult::Ok(Val::OptNone),
             Some(v) => PrimResult::Ok(Val::OptSome(Box::new(v.clone()))),
@@ -3844,7 +3896,7 @@ fn eval_window_compute_cell(
                 .iter()
                 .filter_map(|pr| pr.cells.get(c_idx).cloned())
                 .collect();
-            match eval_agg_clean(AggOp::Sum, target_ty, &vals) {
+            match eval_agg_clean(&AggOp::Sum, target_ty, &vals) {
                 PrimResult::Ok(v) => Some(v),
                 _ => Some(default_val_for_scalar(target_ty)),
             }
@@ -5419,6 +5471,7 @@ fn eval_ir_iter<'a>(prog: &'a Program, world: &mut World, init_target: EvalTarge
                         | Plan::GroupBy { input, .. }
                         | Plan::SuppressSmallGroups { input, .. }
                         | Plan::SuppressSmallCells { input, .. }
+                        | Plan::Unnest { input, .. }
                         | Plan::PivotLonger { input, .. }
                         | Plan::Crosstab { input, .. }
                         | Plan::Redact { input, .. } => {
@@ -5963,7 +6016,7 @@ fn eval_plan_join_finish(
         | JoinKind::LeftManyToOne => {
             check_unique_join_keys(&r_tv.cols, &r_key_names, &key_tags, &r_tv.rows)
         }
-        JoinKind::InnerMany | JoinKind::Semi | JoinKind::Anti => None,
+        JoinKind::InnerMany | JoinKind::LeftMany | JoinKind::Semi | JoinKind::Anti => None,
     };
     if let Some(bug) = left_dup_bug.or(right_dup_bug) {
         return EvalStep::Stopped(bug);
@@ -5979,7 +6032,10 @@ fn eval_plan_join_finish(
         .filter(|(_, rc)| !same_key_names.contains(&rc.name))
         .map(|(i, rc)| (rc, i))
         .collect();
-    let is_left_outer = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+    let is_left_outer = matches!(
+        kind,
+        JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+    );
     let join_ctx = JoinExecCtx {
         kind,
         l_cols: &l_tv.cols,
@@ -6584,6 +6640,10 @@ fn eval_plan_unary_step(
                 None => EvalStep::Wrong,
             }
         }
+        Plan::Unnest { col, separator, .. } => match eval_unnest(tv, col, separator.as_deref()) {
+            Some(out) => EvalStep::Ok(Val::Table(out)),
+            None => EvalStep::Wrong,
+        },
         Plan::PivotLonger {
             cols,
             names_to,
@@ -6730,6 +6790,34 @@ fn dedupe_by_table_rows(
             })
             .collect(),
     )
+}
+
+pub(crate) fn eval_unnest(tv: TableVal, col: &str, separator: Option<&str>) -> Option<TableVal> {
+    let (idx, _) = lookup_col_idx(&tv.cols, col)?;
+    let cols = tv
+        .cols
+        .into_iter()
+        .map(|spec| spec.for_unnest(col))
+        .collect();
+    let mut rows = Vec::new();
+    for row in tv.rows {
+        let value = match row.cells.get(idx) {
+            Some(Val::OptSome(inner)) => inner.as_ref(),
+            Some(value) => value,
+            None => return None,
+        };
+        if let Val::Text(text) = value {
+            crate::formats::json::for_each_unnest_part(text, separator, |part| {
+                let mut cells = row.cells.clone();
+                cells[idx] = Val::Text(part.to_owned());
+                rows.push(TableRow {
+                    cells,
+                    group_meta: None,
+                });
+            });
+        }
+    }
+    Some(TableVal { cols, rows })
 }
 
 fn eval_pivot_longer_rows(
@@ -7176,7 +7264,22 @@ fn eval_summarize_groups(
                     vals
                 }
             };
-            match eval_agg_clean(a_item.op, &a_spec.ty, &arg_vals) {
+            let outcome = if let AggOp::ArgExtremum { by, dir } = &a_item.op {
+                let Some((idx, _)) = lookup_col_idx(&tv.cols, by) else {
+                    return EvalStep::Wrong;
+                };
+                let Some(keys) = g_rows
+                    .iter()
+                    .map(|r| r.cells.get(idx))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return EvalStep::Wrong;
+                };
+                PrimResult::Ok(arg_extremum(*dir, keys, arg_vals))
+            } else {
+                eval_agg_clean(&a_item.op, &a_spec.ty, &arg_vals)
+            };
+            match outcome {
                 PrimResult::Ok(agg_cell) => agg_cells.push(agg_cell),
                 PrimResult::Stopped(b) => return EvalStep::Stopped(b),
                 PrimResult::OutOfFuel => return EvalStep::OutOfFuel,

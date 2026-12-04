@@ -1,9 +1,3 @@
-/* The executable grammar of Dana, Language Reference v0.1.
- *
- * Bison builds an IELR(1) parser with ZERO conflicts (%expect 0) and ZERO
- * operator precedence declarations: every precedence level is explicit.
- */
-
 %code top {
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +43,7 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token TEXT "text"
 %token TEXT_HEAD "text before #{" TEXT_MID "text between interpolations" TEXT_TAIL "text after }"
 
-%token MODULE "module" EXPOSE "expose" USE "use" TAG "tag"
+%token MODULE "module" EXPOSE "expose" USE "use" TAG "tag" AS "as"
 %token SCHEMA "schema" STRUCT "struct" ENUM "enum" CONST "const"
 %token FN "fn" VAR "var" IF "if" ELSE "else" CASE "case"
 %token FOR "for" IN "in" WHILE "while"
@@ -67,7 +61,7 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
 
 %precedence TYPE_ANNOTATION_END
-%precedence LPAREN LBRACK
+%precedence LPAREN LBRACK DOT
 
 %start start
 
@@ -98,12 +92,14 @@ opt_nls
 
 ident
     : NAME
+    | AS
     | WHERE
     | TAG
     ;
 
 member_name
     : NAME
+    | AS
     | CAPNAME
     | WHERE
     | TAG
@@ -145,6 +141,8 @@ uses
 use_decl
     : USE module_path NL opt_nls
     | USE module_path LBRACE use_items RBRACE NL opt_nls
+    | USE module_path DOT LBRACE use_items RBRACE NL opt_nls
+    | USE module_path AS CAPNAME NL opt_nls
     ;
 
 use_items
@@ -336,14 +334,23 @@ type_expr
     : type_atom
     | type_atom QMARK
     | CAPNAME LPAREN RPAREN ARROW type_expr
+      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
     | CAPNAME LPAREN type_args RPAREN ARROW type_expr
+      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
     ;
 
 type_atom
     : CAPNAME %prec TYPE_ANNOTATION_END
     | CAPNAME LPAREN type_args RPAREN
+    | qualified_type_name %prec TYPE_ANNOTATION_END
+    | qualified_type_name LPAREN type_args RPAREN
     | LPAREN type_tuple_items RPAREN
     | LPAREN type_expr RPAREN
+    ;
+
+qualified_type_name
+    : CAPNAME DOT CAPNAME
+    | qualified_type_name DOT CAPNAME
     ;
 
 type_tuple_items

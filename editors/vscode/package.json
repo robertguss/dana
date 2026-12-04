@@ -1,0 +1,28 @@
+{
+  "name": "dana-language",
+  "displayName": "Dana",
+  "description": "Syntax highlighting for the Dana data language.",
+  "version": "0.7.3",
+  "publisher": "robertguss",
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "dana",
+        "aliases": ["Dana", "dana"],
+        "extensions": [".dana"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "dana",
+        "scopeName": "source.dana",
+        "path": "./syntaxes/dana.tmLanguage.json"
+      }
+    ]
+  }
+}

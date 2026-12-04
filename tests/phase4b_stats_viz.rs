@@ -1176,6 +1176,7 @@ fn write_html_markdown_svg_exports_privacy_confinement_and_dry_run() -> TestResu
     let src = r##"
 module ExportSuite
 use Stats
+use Report
 
 fn main(out: WriteFiles("reports/"), console: Console) : Int
   pts = table
@@ -1278,6 +1279,7 @@ end
     check_fails_with(
         r#"
 module RejectMdPii
+use Report
 schema Sec
   x: Float [pii]
   y: Float
@@ -1296,6 +1298,7 @@ end
     check_fails_with(
         r#"
 module RejectTraversal
+use Report
 fn main(out: WriteFiles("reports/")) : Int
   rep = Report.new("Ok")
   try out.write_markdown("../escape.md", rep)

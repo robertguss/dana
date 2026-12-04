@@ -5,6 +5,7 @@
 ## OLS trendline overlay, and self-contained HTML5 report generation.
 module BenchW4ParquetStatsReport
 use Stats
+use Report
 
 schema TelemetryRow
   reading_id: Int

@@ -275,16 +275,23 @@ const TABLE_VERBS: &[&str] = &[
     "window",
     "fill_gaps",
     "pivot_wider",
+    "unnest_split",
+    "unnest_json_array",
     "pivot_longer",
     "crosstab",
     "union",
+    "union_by_name",
+    "cross_join",
     "redact",
     "pseudonymize",
     "join_one",
     "join_many_to_one",
+    "asof_join",
     "join_many",
     "left_join_one",
     "left_join_many_to_one",
+    "left_join_many",
+    "full_join",
     "semi_join",
     "anti_join",
 ];
@@ -386,16 +393,48 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn module_idx_for_use(&self, u: &ast::UseDecl) -> Option<usize> {
-        let full = crate::check::resolve::join_module_path(&u.path);
+    fn module_idx_for_use(&self, usage: &ast::UseDecl) -> Option<usize> {
         self.resolved
-            .modules
-            .iter()
-            .enumerate()
-            .find_map(|(idx, m)| {
-                (m.full_name == full || m.full_name.rsplit('.').next() == Some(full.as_str()))
-                    .then_some(idx)
-            })
+            .module_index
+            .get(&crate::check::resolve::join_module_path(&usage.path))
+            .copied()
+    }
+
+    fn scoped_namespace(&self, name: &str) -> Option<String> {
+        let current = &self.resolved.modules[self.current_mod_idx];
+        if current.full_name == name && !crate::check::resolve::STDLIB_MODULES.contains(&name) {
+            return Some(name.to_owned());
+        }
+        current.module.header.uses.iter().find_map(|usage| {
+            let full = crate::check::resolve::join_module_path(&usage.path);
+            let matches = if let Some(alias) = &usage.alias {
+                alias.name == name
+            } else {
+                full == name || usage.path.last().is_some_and(|last| last.name == name)
+            };
+            matches.then_some(full)
+        })
+    }
+
+    fn namespace_function(&self, module: usize, name: &str) -> Option<FnSig<'a>> {
+        let resolved = &self.resolved.modules[module];
+        if module != self.current_mod_idx
+            && !crate::check::resolve::is_value_exposed(resolved, name)
+        {
+            return None;
+        }
+        self.fn_sigs
+            .get(&self.lowered_symbol_name(module, name))
+            .filter(|sig| sig.module_idx == module)
+            .cloned()
+    }
+
+    fn type_key(&self, module: usize, name: &str) -> Ident {
+        if module == 0 {
+            name.to_owned()
+        } else {
+            format!("{}${name}", self.resolved.modules[module].full_name)
+        }
     }
 
     fn resolve_scoped_fn_name(&self, name: &str) -> Option<Ident> {
@@ -408,6 +447,9 @@ impl<'a> Checker<'a> {
             .header
             .uses
         {
+            if u.alias.is_some() {
+                continue;
+            }
             let Some(target_idx) = self.module_idx_for_use(u) else {
                 continue;
             };
@@ -438,6 +480,9 @@ impl<'a> Checker<'a> {
             .header
             .uses
         {
+            if u.alias.is_some() {
+                continue;
+            }
             let Some(target_idx) = self.module_idx_for_use(u) else {
                 continue;
             };
@@ -458,78 +503,141 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn type_visible_from_module(&self, name: &str, owner_idx: usize) -> bool {
-        if owner_idx == self.current_mod_idx {
-            return true;
+    fn scoped_type(&self, name: &str) -> Option<Ident> {
+        if let Some((namespace, member)) = name.rsplit_once('.') {
+            let namespace = self.scoped_namespace(namespace)?;
+            let module = *self.resolved.module_index.get(&namespace)?;
+            let key = self.type_key(module, member);
+            return (self.type_owners.contains_key(&key)
+                && (module == self.current_mod_idx
+                    || crate::check::resolve::is_type_exposed(
+                        &self.resolved.modules[module],
+                        member,
+                    )))
+            .then_some(key);
+        }
+        let local = self.type_key(self.current_mod_idx, name);
+        if self.type_owners.contains_key(&local) {
+            return Some(local);
         }
         self.resolved.modules[self.current_mod_idx]
             .module
             .header
             .uses
             .iter()
-            .any(|u| {
-                self.module_idx_for_use(u) == Some(owner_idx)
-                    && u.items
+            .find_map(|usage| {
+                if usage.alias.is_some()
+                    || usage
+                        .items
                         .as_ref()
-                        .is_none_or(|items| items.iter().any(|i| i.name == name))
-                    && crate::check::resolve::is_type_exposed(
-                        &self.resolved.modules[owner_idx],
+                        .is_some_and(|items| !items.iter().any(|item| item.name == name))
+                {
+                    return None;
+                }
+                let module = self.module_idx_for_use(usage)?;
+                let key = self.type_key(module, name);
+                (self.type_owners.contains_key(&key)
+                    && crate::check::resolve::is_type_exposed(&self.resolved.modules[module], name))
+                .then_some(key)
+            })
+    }
+
+    fn visible_schema(&mut self, name: &str, span: Span) -> Option<CompiledSchema> {
+        let schema = self
+            .scoped_type(name)
+            .and_then(|key| self.schemas.get(&key))
+            .cloned();
+        if schema.is_none() {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::SchemaError,
+                    format!("unknown or private schema `{name}`"),
+                )
+                .with_span(span),
+            );
+        }
+        schema
+    }
+
+    fn scoped_enum_ctor(&self, name: &str) -> Option<(Ident, usize)> {
+        let local = self.type_key(self.current_mod_idx, name);
+        if let Some(ctor) = self.ctor_to_enum.get(&local) {
+            return Some(ctor.clone());
+        }
+        self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+            .iter()
+            .find_map(|usage| {
+                if usage.alias.is_some() {
+                    return None;
+                }
+                let module = self.module_idx_for_use(usage)?;
+                let (enum_name, idx) = self.ctor_to_enum.get(&self.type_key(module, name))?;
+                let short = enum_name
+                    .rsplit_once('$')
+                    .map_or(enum_name.as_str(), |(_, short)| short);
+                (usage.items.as_ref().is_none_or(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.name == short || item.name == name)
+                }) && crate::check::resolve::is_type_ctors_exposed(
+                    &self.resolved.modules[module],
+                    short,
+                ))
+                .then(|| (enum_name.clone(), *idx))
+            })
+    }
+
+    fn enum_fields_visible(&self, key: &str, ctor: &str) -> bool {
+        let Some(&owner) = self.type_owners.get(key) else {
+            return false;
+        };
+        if owner == self.current_mod_idx {
+            return true;
+        }
+        let name = key.rsplit_once('$').map_or(key, |(_, name)| name);
+        self.resolved.modules[self.current_mod_idx]
+            .module
+            .header
+            .uses
+            .iter()
+            .any(|usage| {
+                self.module_idx_for_use(usage) == Some(owner)
+                    && usage.items.as_ref().is_none_or(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.name == name || item.name == ctor)
+                    })
+                    && crate::check::resolve::is_type_ctors_exposed(
+                        &self.resolved.modules[owner],
                         name,
                     )
             })
     }
 
-    fn check_type_visible(&mut self, name: &str, span: Span) -> bool {
-        let Some(owner_idx) = self.type_owners.get(name).copied() else {
-            return false;
-        };
-        if self.type_visible_from_module(name, owner_idx) {
-            return true;
-        }
-        self.diags.push(
-            Diagnostic::error(
-                DiagCode::ResolveError,
-                format!(
-                    "type `{name}` is not exposed by module `{}`",
-                    self.resolved.modules[owner_idx].full_name
-                ),
-            )
-            .with_span(span),
-        );
-        false
-    }
-
-    fn enum_ctor_visible(&self, ctor: &str) -> bool {
-        let Some((enum_name, _)) = self.ctor_to_enum.get(ctor) else {
-            return true;
-        };
-        let Some(owner_idx) = self.type_owners.get(enum_name).copied() else {
-            return true;
-        };
-        if owner_idx == self.current_mod_idx {
-            return true;
-        }
-        self.resolved.modules[self.current_mod_idx]
-            .module
-            .header
-            .uses
-            .iter()
-            .any(|u| {
-                self.module_idx_for_use(u) == Some(owner_idx)
-                    && u.items.as_ref().is_none_or(|items| {
-                        items.iter().any(|i| i.name == *enum_name || i.name == ctor)
-                    })
-                    && crate::check::resolve::is_type_ctors_exposed(
-                        &self.resolved.modules[owner_idx],
-                        enum_name,
-                    )
-            })
-    }
-
     fn validate_use_items(&mut self) {
-        for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
-            let _ = mod_idx;
+        for rm in &self.resolved.modules {
+            let mut namespaces = HashMap::new();
             for u in &rm.module.header.uses {
+                if let Some(name) = u.alias.as_ref().or_else(|| u.path.last()) {
+                    let full = crate::check::resolve::join_module_path(&u.path);
+                    if let Some(previous) = namespaces.insert(&name.name, full.clone())
+                        && previous != full
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::ResolveError,
+                                format!(
+                                    "module namespace `{}` is already bound to `{previous}`",
+                                    name.name
+                                ),
+                            )
+                            .with_span(name.span),
+                        );
+                    }
+                }
                 let Some(items) = &u.items else {
                     continue;
                 };
@@ -596,12 +704,21 @@ impl<'a> Checker<'a> {
     }
 
     fn check_all(&mut self) -> Result<(), Vec<Diagnostic>> {
-        // 1. Collect enums, structs, schemas across all resolved modules.
+        for (module, resolved) in self.resolved.modules.iter().enumerate() {
+            for item in &resolved.module.items {
+                let name = match item {
+                    TopItem::Enum(e) => &e.name.name,
+                    TopItem::Schema(s) => &s.name.name,
+                    TopItem::Struct(s) => &s.name.name,
+                    _ => continue,
+                };
+                self.type_owners.insert(self.type_key(module, name), module);
+            }
+        }
         for (mod_idx, rm) in self.resolved.modules.iter().enumerate() {
             self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Enum(e) = item {
-                    self.type_owners.insert(e.name.name.clone(), mod_idx);
                     self.register_enum(e);
                 }
             }
@@ -610,7 +727,6 @@ impl<'a> Checker<'a> {
             self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Schema(s) = item {
-                    self.type_owners.insert(s.name.name.clone(), mod_idx);
                     self.register_schema_header(s);
                 }
             }
@@ -619,7 +735,6 @@ impl<'a> Checker<'a> {
             self.current_mod_idx = mod_idx;
             for item in &rm.module.items {
                 if let TopItem::Struct(s) = item {
-                    self.type_owners.insert(s.name.name.clone(), mod_idx);
                     self.register_struct(s);
                 }
             }
@@ -945,7 +1060,7 @@ impl<'a> Checker<'a> {
                         ..
                     }),
                 ] = args
-                    && let Some(cs) = self.schemas.get(&sname.name)
+                    && let Some(cs) = self.visible_schema(&sname.name, sname.span)
                 {
                     Ty::Table(quarantine_bad_row_table_ty(&cs.decl.schema))
                 } else {
@@ -1167,28 +1282,19 @@ impl<'a> Checker<'a> {
                 let allows = self.extract_allows_arg(args, span);
                 Ty::Declassify(allows)
             }
-            other => {
-                if self.structs.contains_key(other) || self.enums.contains_key(other) {
-                    if self.check_type_visible(other, span) {
-                        Ty::Data(other.to_string())
-                    } else {
-                        Ty::Unit
-                    }
-                } else if self.schemas.contains_key(other) {
-                    // Schema name used directly inside `Table(Schema)` is handled by `resolve_table_type`.
-                    if self.check_type_visible(other, span) {
-                        Ty::Data(other.to_string())
-                    } else {
-                        Ty::Unit
-                    }
-                } else {
+            other => self.scoped_type(other).map_or_else(
+                || {
                     self.diags.push(
-                        Diagnostic::error(DiagCode::TypeError, format!("unknown type `{other}`"))
-                            .with_span(span),
+                        Diagnostic::error(
+                            DiagCode::ResolveError,
+                            format!("unknown or private type `{other}`"),
+                        )
+                        .with_span(span),
                     );
                     Ty::Unit
-                }
-            }
+                },
+                Ty::Data,
+            ),
         }
     }
 
@@ -1201,24 +1307,10 @@ impl<'a> Checker<'a> {
             if name.name == "BadRow" {
                 return self.resolve_named_type(name, iargs, inner.span);
             }
-            if let Some(schema) = self
-                .schemas
-                .get(&name.name)
-                .map(|cs| cs.decl.schema.clone())
-            {
-                if self.check_type_visible(&name.name, name.span) {
-                    return Ty::Table(schema);
-                }
-                return Ty::Table(TableTy::default());
-            }
-            self.diags.push(
-                Diagnostic::error(
-                    DiagCode::SchemaError,
-                    format!("unknown schema `{}` in `Table(...)`", name.name),
-                )
-                .with_span(name.span),
+            return self.visible_schema(&name.name, name.span).map_or_else(
+                || Ty::Table(TableTy::default()),
+                |schema| Ty::Table(schema.decl.schema),
             );
-            return Ty::Table(TableTy::default());
         }
 
         // Case 2: Structural `Table(col: Ty [tags], ...)`
@@ -1737,6 +1829,7 @@ impl<'a> Checker<'a> {
     // -----------------------------------------------------------------------
 
     fn register_enum(&mut self, e: &ast::EnumDecl) {
+        let data_name = self.type_key(self.current_mod_idx, &e.name.name);
         let mut ctors = Vec::with_capacity(e.variants.len());
         for (idx, v) in e.variants.iter().enumerate() {
             let mut fields = Vec::with_capacity(v.fields.len());
@@ -1753,17 +1846,19 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.ctor_to_enum
-                .insert(v.name.name.clone(), (e.name.name.clone(), idx));
+            self.ctor_to_enum.insert(
+                self.type_key(self.current_mod_idx, &v.name.name),
+                (data_name.clone(), idx),
+            );
             ctors.push(CtorDecl {
                 name: v.name.name.clone(),
                 fields,
             });
         }
         self.enums.insert(
-            e.name.name.clone(),
+            data_name.clone(),
             DataDecl {
-                name: e.name.name.clone(),
+                name: data_name,
                 ctors,
             },
         );
@@ -1839,8 +1934,9 @@ impl<'a> Checker<'a> {
                 .with_span(s.span),
             );
         }
+        let key = self.type_key(self.current_mod_idx, &s.name.name);
         let decl = SchemaDecl {
-            name: s.name.name.clone(),
+            name: key.clone(),
             schema: TableTy {
                 cols,
                 row_tags,
@@ -1850,11 +1946,10 @@ impl<'a> Checker<'a> {
                 distinct_by: None,
             },
         };
-        self.spans
-            .push((s.name.name.clone(), s.name.name.clone(), s.span));
-        self.schema_order.push(s.name.name.clone());
+        self.spans.push((key.clone(), s.name.name.clone(), s.span));
+        self.schema_order.push(key.clone());
         self.schemas.insert(
-            s.name.name.clone(),
+            key,
             CompiledSchema {
                 decl,
                 source_names,
@@ -1864,7 +1959,8 @@ impl<'a> Checker<'a> {
     }
 
     fn validate_schema_keys_and_relations(&mut self, s: &ast::SchemaDecl) {
-        let Some(existing) = self.schemas.get(&s.name.name).cloned() else {
+        let key = self.type_key(self.current_mod_idx, &s.name.name);
+        let Some(existing) = self.schemas.get(&key).cloned() else {
             return;
         };
         let mut seen_key_cols = std::collections::HashSet::new();
@@ -1887,7 +1983,8 @@ impl<'a> Checker<'a> {
             }
         }
         for rel in &s.relations {
-            let Some(target) = self.schemas.get(&rel.target_schema.name).cloned() else {
+            let Some(target) = self.visible_schema(&rel.target_schema.name, rel.target_schema.span)
+            else {
                 self.diags.push(
                     Diagnostic::error(
                         DiagCode::SchemaError,
@@ -1926,7 +2023,8 @@ impl<'a> Checker<'a> {
     }
 
     fn compile_schema_constraints(&mut self, s: &ast::SchemaDecl) {
-        let Some(existing) = self.schemas.get(&s.name.name).cloned() else {
+        let key = self.type_key(self.current_mod_idx, &s.name.name);
+        let Some(existing) = self.schemas.get(&key).cloned() else {
             return;
         };
         let mut compiled = Vec::with_capacity(s.fields.len());
@@ -1969,7 +2067,7 @@ impl<'a> Checker<'a> {
                 compiled.push(None);
             }
         }
-        if let Some(entry) = self.schemas.get_mut(&s.name.name) {
+        if let Some(entry) = self.schemas.get_mut(&key) {
             entry.constraints = compiled;
         }
     }
@@ -1997,10 +2095,11 @@ impl<'a> Checker<'a> {
             field_names.push(f.name.name.clone());
             field_ltys.push(LTy::new(rty, tags));
         }
+        let name = self.type_key(self.current_mod_idx, &s.name.name);
         self.structs.insert(
-            s.name.name.clone(),
+            name.clone(),
             StructLayout {
-                name: s.name.name.clone(),
+                name,
                 field_names,
                 field_ltys,
             },
@@ -2412,9 +2511,6 @@ impl<'a> Checker<'a> {
                     sig.ast_decl.span,
                     "function return value",
                 );
-                // If no runtime `TableCoerce` was needed (columns/types already match), preserve
-                // the body's exact Core IR `TableTy` metadata (`summarized`, `agg_kind`, `bucketed`)
-                // so `core::check_program` validates pure Core IR v0.1 functions directly.
                 if !matches!(
                     body_expr,
                     ExecExpr::Prim {
@@ -4054,12 +4150,10 @@ impl<'a> Checker<'a> {
                 if name == "Unit" {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 }
-                if name == "None" && !self.ctor_to_enum.contains_key("None") {
+                if name == "None" && self.scoped_enum_ctor("None").is_none() {
                     return check_none_literal(expected);
                 }
-                if let Some((enum_name, idx)) = self.ctor_to_enum.get(name).cloned()
-                    && self.enum_ctor_visible(name)
-                {
+                if let Some((enum_name, idx)) = self.scoped_enum_ctor(name) {
                     let fields_len = self
                         .enums
                         .get(&enum_name)
@@ -4075,21 +4169,23 @@ impl<'a> Checker<'a> {
                             LTy::new(Ty::Data(enum_name), pc.clone()),
                         );
                     }
-                }
-                if self.ctor_to_enum.contains_key(name) && !self.enum_ctor_visible(name) {
+                } else if self.resolved.modules[self.current_mod_idx]
+                    .module
+                    .header
+                    .uses
+                    .iter()
+                    .filter_map(|usage| self.module_idx_for_use(usage))
+                    .any(|module| self.ctor_to_enum.contains_key(&self.type_key(module, name)))
+                {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::ResolveError,
-                            format!(
-                                "constructor `{name}` is not exposed outside its defining module"
-                            ),
+                            format!("constructor `{name}` is not in scope"),
                         )
                         .with_span(expr.span),
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 }
-                // CapNames can also be passed as schema/db/namespace names in specific calls
-                // (handled at Call/Field sites); as a standalone expression, treat as label.
                 (
                     ExecExpr::Lit(Literal::Text(name.clone())),
                     LTy::public(Ty::Text),
@@ -5567,6 +5663,41 @@ impl<'a> Checker<'a> {
                 valid_prefix = false;
                 continue;
             };
+            if let ExprKind::Field { receiver, member } = &callee.kind
+                && let Some(namespace) = extract_cap_path(receiver)
+            {
+                let function = self
+                    .scoped_namespace(&namespace)
+                    .and_then(|name| self.resolved.module_index.get(&name).copied())
+                    .and_then(|module| self.namespace_function(module, &member.name));
+                let Some(sig) = function else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::ResolveError,
+                            format!(
+                                "function `{}.{}` requires an explicit import and exposure",
+                                namespace, member.name
+                            ),
+                        )
+                        .with_span(callee.span),
+                    );
+                    valid_prefix = false;
+                    continue;
+                };
+                let errors_before = self.diags.len() + self.committed_diags.len();
+                (cur_ex, cur_lty) = self.check_named_call(
+                    sig,
+                    Some((cur_ex, cur_lty, lhs_span)),
+                    args,
+                    stage_span,
+                    env,
+                    pc,
+                    scope,
+                    ret_ctx,
+                );
+                valid_prefix &= errors_before == self.diags.len() + self.committed_diags.len();
+                continue;
+            }
             let ExprKind::Ident(verb) = &callee.kind else {
                 self.diags.push(
                     Diagnostic::error(
@@ -6858,8 +6989,182 @@ impl<'a> Checker<'a> {
             "window" => self.check_window_verb(in_plan, in_tt, outer_tags, args, span, env),
             "fill_gaps" => self.check_fill_gaps_verb(in_plan, in_tt, outer_tags, args, span),
             "pivot_wider" => self.check_pivot_wider_verb(in_plan, in_tt, outer_tags, args, span),
+            "unnest_split" | "unnest_json_array" => {
+                let parsed = args.split_first().and_then(|(first, rest)| {
+                    let CallArg::Positional(first) = first else {
+                        return None;
+                    };
+                    let ExprKind::DotField(col) = &first.kind else {
+                        return None;
+                    };
+                    match (verb, rest) {
+                        ("unnest_json_array", []) => Some((col, None)),
+                        ("unnest_split", [CallArg::Named { name, value, .. }])
+                            if name.name == "sep" =>
+                        {
+                            match &value.kind {
+                                ExprKind::Text { value, .. } if !value.is_empty() => {
+                                    Some((col, Some(value.clone())))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                });
+                let Some((col, separator)) = parsed else {
+                    let message = if verb == "unnest_split" {
+                        "`unnest_split` expects `(.column, sep: \"non-empty text\")`"
+                    } else {
+                        "`unnest_json_array` expects `(.column)`"
+                    };
+                    self.diags
+                        .push(Diagnostic::error(DiagCode::TypeError, message).with_span(span));
+                    return (
+                        ExecExpr::Rel(Box::new(in_plan)),
+                        LTy::new(Ty::Table(in_tt), outer_tags),
+                    );
+                };
+                if in_tt.find_col(&col.name).is_none() {
+                    self.unknown_column(
+                        format!("unknown column `.{}`", col.name),
+                        &col.name,
+                        &in_tt.cols,
+                        col.span,
+                    );
+                    return (
+                        ExecExpr::Rel(Box::new(in_plan)),
+                        LTy::new(Ty::Table(in_tt), outer_tags),
+                    );
+                }
+                match crate::core::check::unnest_table_ty(in_tt.clone(), &col.name) {
+                    Ok(out) => (
+                        ExecExpr::Rel(Box::new(ExecPlan::Unnest {
+                            input: Box::new(in_plan),
+                            col: col.name.clone(),
+                            separator,
+                        })),
+                        LTy::new(Ty::Table(out), outer_tags),
+                    ),
+                    Err(e) => {
+                        self.diags.push(
+                            Diagnostic::error(DiagCode::TypeError, e.to_string())
+                                .with_span(col.span),
+                        );
+                        (
+                            ExecExpr::Rel(Box::new(in_plan)),
+                            LTy::new(Ty::Table(in_tt), outer_tags),
+                        )
+                    }
+                }
+            }
             "pivot_longer" => self.check_pivot_longer_verb(in_plan, in_tt, outer_tags, args, span),
             "crosstab" => self.check_crosstab_verb(in_plan, in_tt, outer_tags, args, span),
+            "cross_join" | "union_by_name" => {
+                let [CallArg::Positional(other)] = args else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`{verb}` requires one table argument"),
+                        )
+                        .with_span(span),
+                    );
+                    return (
+                        ExecExpr::Rel(Box::new(in_plan)),
+                        LTy::new(Ty::Table(in_tt), outer_tags),
+                    );
+                };
+                let (right, other_lty) = self.check_expr(other, env, None, pc, scope, ret_ctx);
+                let Ty::Table(other_tt) = &other_lty.ty else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`{verb}` requires a table argument"),
+                        )
+                        .with_span(other.span),
+                    );
+                    return (
+                        ExecExpr::Rel(Box::new(in_plan)),
+                        LTy::new(Ty::Table(in_tt), outer_tags),
+                    );
+                };
+                let mut right = expr_to_plan(right);
+                let mut left = in_plan;
+                let mut cols = in_tt.cols.clone();
+                let plan = if verb == "cross_join" {
+                    if other_tt
+                        .cols
+                        .iter()
+                        .any(|col| in_tt.find_col(&col.name).is_some())
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`cross_join` requires distinct column names across both tables",
+                            )
+                            .with_span(span),
+                        );
+                    }
+                    cols.extend(other_tt.cols.iter().cloned());
+                    let mut key = self.fresh("cross_key");
+                    while in_tt.find_col(&key).is_some() || other_tt.find_col(&key).is_some() {
+                        key = self.fresh("cross_key");
+                    }
+                    crate::runtime::lower_core::cross_join_plan(left, right, key)
+                } else {
+                    for col in &mut cols {
+                        if let Some(other) = other_tt.find_col(&col.name) {
+                            if col.ty != other.ty {
+                                let widened = ensure_option_scalar(&col.ty);
+                                if widened == ensure_option_scalar(&other.ty) {
+                                    col.ty = widened;
+                                    col.bucketed = false;
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        DiagCode::TypeError, format!("column `.{}` has incompatible types across `union_by_name`", col.name),
+                                    ).with_span(span));
+                                }
+                            }
+                            col.tags = col.tags.union(&other.tags);
+                            col.bucketed &= other.bucketed;
+                        } else {
+                            col.ty = ensure_option_scalar(&col.ty);
+                            col.bucketed = false;
+                        }
+                    }
+                    cols.extend(
+                        other_tt
+                            .cols
+                            .iter()
+                            .filter(|col| in_tt.find_col(&col.name).is_none())
+                            .cloned()
+                            .map(|mut col| {
+                                col.ty = ensure_option_scalar(&col.ty);
+                                col.bucketed = false;
+                                col
+                            }),
+                    );
+                    left = crate::runtime::lower_core::align_named_union(left, &in_tt, &cols);
+                    right = crate::runtime::lower_core::align_named_union(right, other_tt, &cols);
+                    ExecPlan::Union {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }
+                };
+                for col in &mut cols {
+                    col.agg_kind = AggKind::Raw;
+                }
+                let out_tt = TableTy {
+                    cols,
+                    row_tags: in_tt.row_tags.union(&other_tt.row_tags),
+                    order_tags: in_tt.order_tags.union(&other_tt.order_tags),
+                    ..TableTy::default()
+                };
+                (
+                    ExecExpr::Rel(Box::new(plan)),
+                    LTy::new(Ty::Table(out_tt), outer_tags.union(&other_lty.tags)),
+                )
+            }
             "union" => {
                 let Some(CallArg::Positional(other_e)) = args.first() else {
                     self.diags.push(
@@ -7184,11 +7489,16 @@ impl<'a> Checker<'a> {
                     LTy::new(Ty::Table(out_tt), outer_tags),
                 )
             }
+            "asof_join" => self.check_asof_join(
+                in_plan, in_tt, outer_tags, args, span, env, pc, scope, ret_ctx,
+            ),
             "join_one"
             | "join_many_to_one"
             | "join_many"
             | "left_join_one"
             | "left_join_many_to_one"
+            | "left_join_many"
+            | "full_join"
             | "semi_join"
             | "anti_join" => {
                 let kind = match verb {
@@ -7196,12 +7506,23 @@ impl<'a> Checker<'a> {
                     "join_many_to_one" => JoinKind::InnerManyToOne,
                     "join_many" => JoinKind::InnerMany,
                     "left_join_one" => JoinKind::LeftOne,
+                    "left_join_many" | "full_join" => JoinKind::LeftMany,
                     "left_join_many_to_one" => JoinKind::LeftManyToOne,
                     "semi_join" => JoinKind::Semi,
                     _ => JoinKind::Anti,
                 };
                 self.check_join_verb(
-                    kind, in_plan, in_tt, outer_tags, args, span, env, pc, scope, ret_ctx,
+                    kind,
+                    verb == "full_join",
+                    in_plan,
+                    in_tt,
+                    outer_tags,
+                    args,
+                    span,
+                    env,
+                    pc,
+                    scope,
+                    ret_ctx,
                 )
             }
             _ => {
@@ -8118,6 +8439,7 @@ impl<'a> Checker<'a> {
             None
         };
 
+        let mut by_tags = TagSet::empty();
         let (op, out_ty) = match agg_name.as_str() {
             "count_if" => {
                 if re_ty != Ty::Bool {
@@ -8181,8 +8503,95 @@ impl<'a> Checker<'a> {
                     ScalarTy::Option(Box::new(ScalarTy::Float)),
                 )
             }
+            "arg_min" | "arg_max" => {
+                let by_arg = match args.as_slice() {
+                    [
+                        CallArg::Positional(Expr {
+                            kind: ExprKind::DotField(_),
+                            ..
+                        }),
+                        CallArg::Named {
+                            name,
+                            value:
+                                value @ Expr {
+                                    kind: ExprKind::DotField(by),
+                                    ..
+                                },
+                            ..
+                        },
+                    ] if name.name == "by" => Some((value, by)),
+                    _ => None,
+                };
+                let Some((value, by)) = by_arg else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`{agg_name}` expects `.value, by: .column`"),
+                        )
+                        .with_span(expr.span),
+                    );
+                    return None;
+                };
+                let (_, by_ty, tags) = self.check_row_expr(value, &in_tt.cols, env, None, false);
+                let by_ty = by_ty.to_scalar_ty().unwrap_or(ScalarTy::Unit);
+                if !crate::core::check::is_ordered_scalar_ty(
+                    &crate::core::check::base_of_scalar(&by_ty).to_ty(),
+                ) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`{agg_name}` requires an ordered `by:` column"),
+                        )
+                        .with_span(value.span),
+                    );
+                    return None;
+                }
+                by_tags = tags;
+                let dir = if agg_name == "arg_min" {
+                    SortDir::Asc
+                } else {
+                    SortDir::Desc
+                };
+                (
+                    ExecAggOp::Core(AggOp::ArgExtremum {
+                        by: by.name.clone(),
+                        dir,
+                    }),
+                    ensure_option_scalar(&s_ty),
+                )
+            }
             "min" => (ExecAggOp::Core(AggOp::Min), ensure_option_scalar(&s_ty)),
             "max" => (ExecAggOp::Core(AggOp::Max), ensure_option_scalar(&s_ty)),
+            "string_agg" => {
+                let Some(Expr {
+                    kind: ExprKind::Text { value: sep, .. },
+                    ..
+                }) = named_expr_arg(args, "sep")
+                else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`string_agg` expects `sep:` with a literal Text separator",
+                        )
+                        .with_span(expr.span),
+                    );
+                    return None;
+                };
+                if args.len() != 2 || crate::core::check::base_of_scalar(&s_ty) != &ScalarTy::Text {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`string_agg` expects a Text or Text? argument and a separator",
+                        )
+                        .with_span(expr.span),
+                    );
+                    return None;
+                }
+                (
+                    ExecAggOp::Core(AggOp::StringAgg(sep.clone())),
+                    ScalarTy::Option(Box::new(ScalarTy::Text)),
+                )
+            }
             "first" => (ExecAggOp::Core(AggOp::First), ensure_option_scalar(&s_ty)),
             "last" => (ExecAggOp::Core(AggOp::Last), ensure_option_scalar(&s_ty)),
             _ => {
@@ -8207,7 +8616,7 @@ impl<'a> Checker<'a> {
         } else {
             &TagSet::empty()
         };
-        let col_tags = re_tags.union(base_ctx).union(extra_order);
+        let col_tags = re_tags.union(base_ctx).union(extra_order).union(&by_tags);
         Some((
             ExecAggItem {
                 name: out_name.to_string(),
@@ -9739,11 +10148,151 @@ impl<'a> Checker<'a> {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "asof_join checks both tables and the named arguments in the caller context"
+    )]
+    fn check_asof_join(
+        &mut self,
+        left: ExecPlan,
+        mut left_tt: TableTy,
+        outer_tags: TagSet,
+        args: &[CallArg],
+        span: Span,
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let mut build = || -> Result<_, String> {
+            let Some(CallArg::Positional(right_expr)) = args.first() else {
+                return Err("asof_join requires a right-hand table argument".into());
+            };
+            let (right, right_lty) = self.check_expr(right_expr, env, None, pc, scope, ret_ctx);
+            let Some(mut right_tt) = right_lty.ty.into_table() else {
+                return Err("asof_join right-hand operand must be a Table".into());
+            };
+            let mut time = None;
+            let mut by = Vec::new();
+            let mut direction = AsofDirection::default();
+            let mut seen = HashSet::new();
+            for arg in &args[1..] {
+                let CallArg::Named { name, value, .. } = arg else {
+                    return Err("asof_join takes exactly one positional argument".into());
+                };
+                if !seen.insert(name.name.as_str()) {
+                    return Err(format!("duplicate asof_join argument `{}:`", name.name));
+                }
+                match (name.name.as_str(), &value.kind) {
+                    ("on", ExprKind::DotField(col)) => time = Some(col.name.clone()),
+                    ("by", ExprKind::List(items)) => {
+                        for item in items {
+                            let ExprKind::DotField(col) = &item.kind else {
+                                return Err(
+                                    "asof_join `by:` requires a list of .column selectors".into()
+                                );
+                            };
+                            by.push(col.name.clone());
+                        }
+                    }
+                    ("direction", ExprKind::Atom(dir)) if dir == "backward" => {
+                        direction = AsofDirection::Backward;
+                    }
+                    ("direction", ExprKind::Atom(dir)) if dir == "forward" => {
+                        direction = AsofDirection::Forward;
+                    }
+                    ("on", _) => return Err("asof_join `on:` requires one .column selector".into()),
+                    ("by", _) => {
+                        return Err("asof_join `by:` requires a list of .column selectors".into());
+                    }
+                    ("direction", _) => {
+                        return Err("asof_join `direction:` requires :backward or :forward".into());
+                    }
+                    _ => return Err(format!("unknown asof_join argument `{}:`", name.name)),
+                }
+            }
+            let time = time.ok_or("asof_join requires `on: .column`")?;
+            let key_cols = |name: &str| {
+                left_tt
+                    .find_col(name)
+                    .zip(right_tt.find_col(name))
+                    .ok_or_else(|| format!("asof_join column `.{name}` must exist in both tables"))
+            };
+            let (left_time, right_time) = key_cols(&time)?;
+            let time_ty = crate::core::check::base_of_scalar(&left_time.ty);
+            if time_ty != crate::core::check::base_of_scalar(&right_time.ty)
+                || !matches!(
+                    time_ty,
+                    ScalarTy::Int | ScalarTy::Date | ScalarTy::Timestamp
+                )
+            {
+                return Err(
+                    "asof_join time columns must have the same Int, Date, or Timestamp type".into(),
+                );
+            }
+            let mut keys = HashSet::from([&time]);
+            for key in &by {
+                if !keys.insert(key) {
+                    return Err(format!("duplicate asof_join key `.{key}`"));
+                }
+                let (lc, rc) = key_cols(key)?;
+                if lc.ty != rc.ty || !crate::core::check::is_equatable_ty(&lc.ty.to_ty()) {
+                    return Err(format!(
+                        "asof_join key `.{key}` requires matching equatable types"
+                    ));
+                }
+            }
+            let left_extra = outer_tags.union(pc);
+            let right_extra = right_lty.tags.union(pc);
+            left_tt.row_tags = left_tt.row_tags.union(&left_extra);
+            left_tt.order_tags = left_tt.order_tags.union(&left_extra);
+            right_tt.row_tags = right_tt.row_tags.union(&right_extra);
+            right_tt.order_tags = right_tt.order_tags.union(&right_extra);
+            let spec = AsofJoin {
+                time,
+                by,
+                direction,
+            };
+            let out = spec
+                .output_type(&left_tt, &right_tt, |col| {
+                    self.whole_value_tags(&LTy::new(col.ty.to_ty(), col.tags.clone()))
+                })
+                .map_err(
+                    |_| "overlapping non-key join columns in asof_join; rename or drop them first",
+                )?;
+            Ok((
+                expr_to_plan(right),
+                spec,
+                out,
+                outer_tags.union(&right_lty.tags),
+            ))
+        };
+        match build() {
+            Ok((right, spec, out, tags)) => (
+                ExecExpr::Rel(Box::new(ExecPlan::AsofJoin {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    spec,
+                })),
+                LTy::new(Ty::Table(out), tags),
+            ),
+            Err(message) => {
+                self.diags
+                    .push(Diagnostic::error(DiagCode::TypeError, message).with_span(span));
+                (
+                    ExecExpr::Rel(Box::new(left)),
+                    LTy::new(Ty::Table(left_tt), outer_tags),
+                )
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         reason = "join verb validates keys, column collisions, suffixes, and tag propagation"
     )]
     fn check_join_verb(
         &mut self,
         kind: JoinKind,
+        full: bool,
         left_plan: ExecPlan,
         left_tt: TableTy,
         outer_tags: TagSet,
@@ -9913,7 +10462,10 @@ impl<'a> Checker<'a> {
                 match kind {
                     JoinKind::Semi | JoinKind::Anti => left_tt.cols.clone(),
                     _ => {
-                        let is_left = matches!(kind, JoinKind::LeftOne | JoinKind::LeftManyToOne);
+                        let is_left = matches!(
+                            kind,
+                            JoinKind::LeftOne | JoinKind::LeftManyToOne | JoinKind::LeftMany
+                        );
                         let right_skip: HashSet<&str> = match &join_on {
                             JoinOn::SameKeys(ks) => ks.iter().map(String::as_str).collect(),
                             JoinOn::Pairs(_) => HashSet::new(),
@@ -9947,6 +10499,38 @@ impl<'a> Checker<'a> {
             summarized: false,
             distinct_by: None,
         };
+        if full {
+            let left = self.fresh("full_join_left");
+            let right = self.fresh("full_join_right");
+            let left_lty = LTy::new(Ty::Table(left_tt.clone()), outer_tags.clone());
+            let (plan, columns) = crate::runtime::lower_core::full_join_plan(
+                &left,
+                &right,
+                &left_tt,
+                &right_tt,
+                &out_tt.cols,
+                join_on,
+                suffixes,
+            );
+            let out_tt = TableTy {
+                cols: columns,
+                ..out_tt
+            };
+            return (
+                ExecExpr::LetE {
+                    name: left,
+                    lty: left_lty,
+                    bound: Box::new(ExecExpr::Rel(Box::new(left_plan))),
+                    body: Box::new(ExecExpr::LetE {
+                        name: right,
+                        lty: rlty.clone(),
+                        bound: Box::new(rex),
+                        body: Box::new(ExecExpr::Rel(Box::new(plan))),
+                    }),
+                },
+                LTy::new(Ty::Table(out_tt), outer_tags.union(&rlty.tags)),
+            );
+        }
         let right_plan = expr_to_plan(rex);
         (
             ExecExpr::Rel(Box::new(ExecPlan::Join {
@@ -10081,14 +10665,15 @@ impl<'a> Checker<'a> {
             let (next_ex, next_lty) = match step {
                 PostfixStep::Field(member, sp) => {
                     if let ExecExpr::Lit(Literal::Text(ns)) = &cur_ex
-                        && let Some((target_idx, target)) =
-                            self.resolved.modules.iter().enumerate().find(|(_, m)| {
-                                m.full_name == *ns || m.full_name.rsplit('.').next() == Some(ns)
-                            })
+                        && let Some(full) = self.scoped_namespace(ns)
+                        && let Some(&target_idx) = self.resolved.module_index.get(&full)
                     {
+                        let target = &self.resolved.modules[target_idx];
                         let key = self.lowered_symbol_name(target_idx, &member.name);
                         if let Some(c) = self.consts.get(&key).cloned() {
-                            if crate::check::resolve::is_value_exposed(target, &member.name) {
+                            if target_idx == self.current_mod_idx
+                                || crate::check::resolve::is_value_exposed(target, &member.name)
+                            {
                                 (ExecExpr::ConstRef(key), c.lty.clone())
                             } else {
                                 self.diags.push(
@@ -10103,11 +10688,17 @@ impl<'a> Checker<'a> {
                                 );
                                 (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
                             }
-                        } else if let Some((enum_name, _)) =
-                            self.ctor_to_enum.get(&member.name).cloned()
-                            && self.type_owners.get(&enum_name) == Some(&target_idx)
+                        } else if let Some((enum_name, _)) = self
+                            .ctor_to_enum
+                            .get(&self.type_key(target_idx, &member.name))
+                            .cloned()
                         {
-                            if self.enum_ctor_visible(&member.name) {
+                            let short = enum_name
+                                .rsplit_once('$')
+                                .map_or(enum_name.as_str(), |(_, short)| short);
+                            if target_idx == self.current_mod_idx
+                                || crate::check::resolve::is_type_ctors_exposed(target, short)
+                            {
                                 (
                                     ExecExpr::Ctor {
                                         type_name: enum_name.clone(),
@@ -10543,7 +11134,6 @@ impl<'a> Checker<'a> {
         if let Some((op, 0)) = collection_method(&rlty.ty, &member.name) {
             return self.collection_prim(op, vec![rex], &[rlty], &TagSet::empty(), span);
         }
-        // Duration suffixes on Int (`5.minutes`, `30.days`, `10.seconds`, `2.hours`).
         if rlty.ty == Ty::Int {
             let mult = match member.name.as_str() {
                 "seconds" => Some(MICROS_PER_SECOND),
@@ -10571,7 +11161,6 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        // Scalar properties (`abs`, `ceil`, `floor`, `trunc`, `to_int`, `to_float`, `to_decimal`, `trim`, ...).
         if let Some((op, out_ty)) = numeric_prop_op(&rlty.ty, member.name.as_str()) {
             return (
                 ExecExpr::Prim {
@@ -11404,6 +11993,17 @@ impl<'a> Checker<'a> {
         scope: LocalScopeKind,
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
+        let Some(namespace) = self.scoped_namespace(ns) else {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::ResolveError,
+                    format!("namespace `{ns}` requires an explicit `use`"),
+                )
+                .with_span(span),
+            );
+            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+        };
+        let ns = namespace.as_str();
         if let Some((op, arity)) = collection_op(ns, method)
             && let Some(CallArg::Positional(receiver)) = args.first()
         {
@@ -12441,39 +13041,36 @@ impl<'a> Checker<'a> {
                 )
             }
             _ => {
-                // Qualified call to an imported local or vendored module (`Helpers.double(...)`
-                // or `Acme.Helpers.double(...)`).
-                if let Some((mod_idx, rm)) =
-                    self.resolved.modules.iter().enumerate().find(|(_, m)| {
-                        m.full_name == ns || m.full_name.rsplit('.').next() == Some(ns)
-                    })
-                {
-                    if let Some((enum_name, vidx)) = self.ctor_to_enum.get(method).cloned()
-                        && self.type_owners.get(&enum_name) == Some(&mod_idx)
+                if let Some(&mod_idx) = self.resolved.module_index.get(ns) {
+                    let rm = &self.resolved.modules[mod_idx];
+                    let type_key = self.type_key(mod_idx, method);
+                    if self.structs.contains_key(&type_key)
+                        && (mod_idx == self.current_mod_idx
+                            || crate::check::resolve::is_type_exposed(rm, method))
                     {
-                        if !self.enum_ctor_visible(method) {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::ResolveError,
-                                    format!(
-                                        "constructor `{method}` is not exposed by module `{}`",
-                                        rm.full_name
-                                    ),
-                                )
-                                .with_span(span),
-                            );
-                            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
-                        }
-                        return self.check_enum_ctor(
-                            (enum_name, vidx),
-                            args,
-                            env,
-                            pc,
-                            scope,
-                            ret_ctx,
-                        );
+                        return self
+                            .check_struct_call(&type_key, method, args, env, pc, scope, ret_ctx);
                     }
-                    if !crate::check::resolve::is_value_exposed(rm, method) {
+                    if let Some((enum_name, vidx)) = self.ctor_to_enum.get(&type_key).cloned() {
+                        let enum_short = enum_name
+                            .rsplit_once('$')
+                            .map_or(enum_name.as_str(), |(_, short)| short);
+                        if mod_idx == self.current_mod_idx
+                            || crate::check::resolve::is_type_ctors_exposed(rm, enum_short)
+                        {
+                            return self.check_enum_ctor(
+                                (enum_name, vidx),
+                                args,
+                                env,
+                                pc,
+                                scope,
+                                ret_ctx,
+                            );
+                        }
+                    }
+                    if mod_idx != self.current_mod_idx
+                        && !crate::check::resolve::is_value_exposed(rm, method)
+                    {
                         self.diags.push(
                             Diagnostic::error(
                                 DiagCode::ResolveError,
@@ -12486,10 +13083,7 @@ impl<'a> Checker<'a> {
                         );
                         return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                     }
-                    let method_key = self.lowered_symbol_name(mod_idx, method);
-                    if let Some(sig) = self.fn_sigs.get(&method_key).cloned()
-                        && sig.module_idx == mod_idx
-                    {
+                    if let Some(sig) = self.namespace_function(mod_idx, method) {
                         return self
                             .check_named_call(sig, None, args, span, env, pc, scope, ret_ctx);
                     }
@@ -12996,16 +13590,10 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let Some(cs) = self.schemas.get(&schema_name).cloned() else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::SchemaError,
-                            format!("unknown schema `{schema_name}`"),
-                        )
-                        .with_span(span),
-                    );
+                let Some(cs) = self.visible_schema(&schema_name, span) else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
+                let schema_name = cs.decl.name.clone();
                 let mut error_on_bad_rows = false;
                 let mut coerce_integral_floats = false;
                 let mut seen_as = false;
@@ -13243,16 +13831,10 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let Some(cs) = self.schemas.get(&schema_name).cloned() else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::SchemaError,
-                            format!("unknown schema `{schema_name}`"),
-                        )
-                        .with_span(span),
-                    );
+                let Some(cs) = self.visible_schema(&schema_name, span) else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
+                let schema_name = cs.decl.name.clone();
                 let mut require_verified = false;
                 for extra in args.iter().skip(1) {
                     if let CallArg::Named { name, value, .. } = extra
@@ -13722,27 +14304,18 @@ impl<'a> Checker<'a> {
                 );
             }
             (Ty::ReadDB(db), "table") => {
-                let sname = match args.first() {
-                    Some(CallArg::Positional(Expr {
-                        kind: ExprKind::CapName(s),
-                        ..
-                    })) => s.clone(),
-                    _ => {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::SchemaError,
-                                "`db.table(Schema)` expects a schema name",
-                            )
-                            .with_span(span),
-                        );
-                        return (
-                            ExecExpr::TableLit {
-                                schema: TableTy::default(),
-                                rows: Vec::new(),
-                            },
-                            LTy::public(Ty::Table(TableTy::default())),
-                        );
-                    }
+                let Some(sname) = args.first().and_then(|arg| match arg {
+                    CallArg::Positional(expr) => extract_cap_path(expr),
+                    CallArg::Named { .. } => None,
+                }) else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::SchemaError,
+                            "`db.table` requires a schema name",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let mut from_table: Option<String> = None;
                 for extra in args.iter().skip(1) {
@@ -13796,14 +14369,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                let Some(cs) = self.schemas.get(&sname).cloned() else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::SchemaError,
-                            format!("unknown schema `{sname}`"),
-                        )
-                        .with_span(span),
-                    );
+                let Some(cs) = self.visible_schema(&sname, span) else {
                     return (
                         ExecExpr::TableLit {
                             schema: TableTy::default(),
@@ -14095,16 +14661,10 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let Some(cs) = self.schemas.get(&schema_name).cloned() else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::SchemaError,
-                            format!("unknown schema `{schema_name}`"),
-                        )
-                        .with_span(span),
-                    );
+                let Some(cs) = self.visible_schema(&schema_name, span) else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
+                let schema_name = cs.decl.name.clone();
                 let mut param_tags = TagSet::empty();
                 let params_ex = if let Some(pe) = named_expr_arg(args, "params") {
                     if let ExprKind::List(items) = &pe.kind {
@@ -14236,14 +14796,7 @@ impl<'a> Checker<'a> {
                         );
                         return invalid;
                     };
-                    let Some(schema) = self.schemas.get(&schema_name) else {
-                        self.diags.push(
-                            Diagnostic::error(
-                                DiagCode::SchemaError,
-                                format!("unknown schema `{schema_name}`"),
-                            )
-                            .with_span(span),
-                        );
+                    let Some(schema) = self.visible_schema(&schema_name, span) else {
                         return invalid;
                     };
                     let table = schema.decl.schema.clone();
@@ -14399,9 +14952,10 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let Some(cs) = self.schemas.get(&sname).cloned() else {
+                let Some(cs) = self.visible_schema(&sname, span) else {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
+                let sname = cs.decl.name.clone();
                 let (fields_ex, fields_tags) = if let Some(fe) = named_expr_arg(args, "fields") {
                     let (fex_map, flty_map) = self.check_expr(fe, env, None, pc, scope, ret_ctx);
                     let valid_map = matches!(
@@ -15440,77 +15994,13 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 // Struct constructor (positional or named fields in any order).
-                if let Some(layout) = self.structs.get(cname).cloned() {
-                    let mut ordered: Vec<Option<ExecExpr>> = vec![None; layout.field_names.len()];
-                    let mut extra_arg_tags = pc.clone();
-                    for (idx, arg) in args.iter().enumerate() {
-                        let (fidx, expr_arg) = match arg {
-                            CallArg::Named { name, value, .. } => {
-                                if let Some(pos) =
-                                    layout.field_names.iter().position(|n| n == &name.name)
-                                {
-                                    (pos, value)
-                                } else {
-                                    self.diags.push(
-                                        Diagnostic::error(
-                                            DiagCode::TypeError,
-                                            format!(
-                                                "struct `{cname}` has no field `{}`",
-                                                name.name
-                                            ),
-                                        )
-                                        .with_span(name.span),
-                                    );
-                                    continue;
-                                }
-                            }
-                            CallArg::Positional(e) => (idx, e),
-                        };
-                        if let Some(flty) = layout.field_ltys.get(fidx) {
-                            let (mut aex, alty) =
-                                self.check_expr(expr_arg, env, Some(&flty.ty), pc, scope, ret_ctx);
-                            extra_arg_tags = extra_arg_tags
-                                .union(&alty.effective_tags().diff(&flty.effective_tags()));
-                            aex = self.coerce_expr(
-                                aex,
-                                &alty,
-                                flty,
-                                expr_arg.span,
-                                &format!("field `{}.{}`", cname, layout.field_names[fidx]),
-                            );
-                            ordered[fidx] = Some(aex);
-                        }
-                    }
-                    let final_args = ordered
-                        .into_iter()
-                        .map(|o| o.unwrap_or(ExecExpr::Lit(Literal::Unit)))
-                        .collect();
-                    return (
-                        ExecExpr::Ctor {
-                            type_name: cname.to_string(),
-                            ctor_name: cname.to_string(),
-                            args: final_args,
-                        },
-                        LTy::new(Ty::Data(cname.to_string()), extra_arg_tags),
-                    );
+                if let Some(key) = self.scoped_type(cname)
+                    && self.structs.contains_key(&key)
+                {
+                    return self.check_struct_call(&key, cname, args, env, pc, scope, ret_ctx);
                 }
 
-                // Enum variant constructor.
-                if self.ctor_to_enum.contains_key(cname) && !self.enum_ctor_visible(cname) {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::ResolveError,
-                            format!(
-                                "constructor `{cname}` is not exposed outside its defining module"
-                            ),
-                        )
-                        .with_span(span),
-                    );
-                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
-                }
-                if let Some((enum_name, vidx)) = self.ctor_to_enum.get(cname).cloned()
-                    && self.enum_ctor_visible(cname)
-                {
+                if let Some((enum_name, vidx)) = self.scoped_enum_ctor(cname) {
                     return self.check_enum_ctor((enum_name, vidx), args, env, pc, scope, ret_ctx);
                 }
 
@@ -15524,6 +16014,70 @@ impl<'a> Checker<'a> {
                 (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "struct arguments use the enclosing type and flow context"
+    )]
+    fn check_struct_call(
+        &mut self,
+        key: &str,
+        cname: &str,
+        args: &[CallArg],
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let layout = self.structs[key].clone();
+        let mut ordered: Vec<Option<ExecExpr>> = vec![None; layout.field_names.len()];
+        let mut extra_arg_tags = pc.clone();
+        for (idx, arg) in args.iter().enumerate() {
+            let (fidx, expr_arg) = match arg {
+                CallArg::Named { name, value, .. } => {
+                    if let Some(pos) = layout.field_names.iter().position(|n| n == &name.name) {
+                        (pos, value)
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!("struct `{cname}` has no field `{}`", name.name),
+                            )
+                            .with_span(name.span),
+                        );
+                        continue;
+                    }
+                }
+                CallArg::Positional(e) => (idx, e),
+            };
+            if let Some(flty) = layout.field_ltys.get(fidx) {
+                let (mut aex, alty) =
+                    self.check_expr(expr_arg, env, Some(&flty.ty), pc, scope, ret_ctx);
+                extra_arg_tags =
+                    extra_arg_tags.union(&alty.effective_tags().diff(&flty.effective_tags()));
+                aex = self.coerce_expr(
+                    aex,
+                    &alty,
+                    flty,
+                    expr_arg.span,
+                    &format!("field `{}.{}`", cname, layout.field_names[fidx]),
+                );
+                ordered[fidx] = Some(aex);
+            }
+        }
+        let final_args = ordered
+            .into_iter()
+            .map(|o| o.unwrap_or(ExecExpr::Lit(Literal::Unit)))
+            .collect();
+        (
+            ExecExpr::Ctor {
+                type_name: key.to_owned(),
+                ctor_name: key.to_owned(),
+                args: final_args,
+            },
+            LTy::new(Ty::Data(key.to_owned()), extra_arg_tags),
+        )
     }
 
     fn check_enum_ctor(
@@ -16639,7 +17193,7 @@ impl<'a> Checker<'a> {
                     .get(dname)
                     .and_then(|d| d.ctors.iter().find(|c| c.name == cname));
                 if let Some(c) = found {
-                    if !self.enum_ctor_visible(cname) {
+                    if !self.enum_fields_visible(dname, cname) {
                         self.diags.push(
                             Diagnostic::error(
                                 DiagCode::ResolveError,
@@ -18168,19 +18722,35 @@ impl<'a> Checker<'a> {
                 }
                 // Method calls inside row expressions (`.lower`, `.slice`, `.starts_with?`, `.in?`, `.clamp`, etc.).
                 if let ExprKind::Field { receiver, member } = &callee.kind {
-                    if let Some(ns) = extract_cap_path(receiver)
-                        && let Some(op) = scalar_stdlib_namespace(&ns, &member.name)
-                    {
-                        return self.check_row_scalar_stdlib_call(
-                            op,
-                            None,
-                            &member.name,
-                            args,
-                            expr.span,
-                            cols,
-                            outer_env,
-                            allow_dot_self,
-                        );
+                    if let Some(ns) = extract_cap_path(receiver) {
+                        let imported = self.scoped_namespace(&ns);
+                        let namespace = imported.as_deref().unwrap_or(&ns);
+                        if let Some(op) = scalar_stdlib_namespace(namespace, &member.name) {
+                            if imported.is_none() {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::ResolveError,
+                                        format!("namespace `{ns}` requires an explicit `use`"),
+                                    )
+                                    .with_span(receiver.span),
+                                );
+                                return (
+                                    ExecRowExpr::Lit(Literal::Unit),
+                                    Ty::Unit,
+                                    TagSet::empty(),
+                                );
+                            }
+                            return self.check_row_scalar_stdlib_call(
+                                op,
+                                None,
+                                &member.name,
+                                args,
+                                expr.span,
+                                cols,
+                                outer_env,
+                                allow_dot_self,
+                            );
+                        }
                     }
                     let (re, rty, rtags) =
                         self.check_row_expr(receiver, cols, outer_env, None, allow_dot_self);
@@ -20610,16 +21180,7 @@ fn named_dot_col(args: &[CallArg], key: &str) -> Option<Ident> {
 }
 
 fn named_cap_arg(args: &[CallArg], key: &str) -> Option<Ident> {
-    args.iter().find_map(|a| match a {
-        CallArg::Named { name, value, .. } if name.name == key => {
-            if let ExprKind::CapName(s) = &value.kind {
-                Some(s.clone())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    })
+    named_expr_arg(args, key).and_then(extract_cap_path)
 }
 
 fn named_expr_arg<'a>(args: &'a [CallArg], key: &str) -> Option<&'a Expr> {
@@ -20786,6 +21347,8 @@ fn numeric_prop_op(ty: &Ty, prop: &str) -> Option<(ExecPrimOp, Ty)> {
 const AGG_FN_NAMES: &[&str] = &[
     "count",
     "count_if",
+    "arg_min",
+    "arg_max",
     "count_distinct",
     "sum",
     "mean",
@@ -20798,6 +21361,7 @@ const AGG_FN_NAMES: &[&str] = &[
     "max",
     "first",
     "last",
+    "string_agg",
 ];
 
 fn is_direct_agg_call(expr: &Expr) -> bool {
@@ -21296,7 +21860,12 @@ fn scalar_stdlib_namespace(namespace: &str, member: &str) -> Option<ScalarStdlib
         ("Text", "pad_left") => Some(TextPadLeft),
         ("Text", "pad_right") => Some(TextPadRight),
         ("Date", "parse") => Some(DateParse),
+        ("Date", "format") => Some(DateFormat),
+        ("Date", "month") => Some(DateMonth),
+        ("Date", "day") => Some(DateDay),
         ("Timestamp", "parse") => Some(TimestampParse),
+        ("Timestamp", "format") => Some(TimestampFormat),
+        ("Timestamp", "epoch_seconds") => Some(TimestampEpochSeconds),
         _ => None,
     }
 }

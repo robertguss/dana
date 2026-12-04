@@ -150,6 +150,24 @@ enum ContainerFrame {
     },
 }
 
+pub(crate) fn for_each_unnest_part(
+    text: &str,
+    separator: Option<&str>,
+    mut emit: impl FnMut(&str),
+) {
+    if let Some(separator) = separator {
+        text.split(separator).for_each(emit);
+    } else if let Ok(JsonValue::Array(values)) = parse_json(text).as_ref() {
+        for value in values {
+            if let JsonValue::Str(text) = value {
+                emit(text);
+            } else {
+                emit(&to_json_compact(value));
+            }
+        }
+    }
+}
+
 /// Strictly parse an RFC 8259 JSON document iteratively in O(1) call stack.
 ///
 /// # Errors

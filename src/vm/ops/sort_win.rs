@@ -1156,6 +1156,86 @@ fn coerce_pivot_cell(val: Val, target: &ScalarTy) -> Val {
     }
 }
 
+pub(crate) fn op_unnest(
+    tbl: VmTable,
+    col: &str,
+    separator: Option<&str>,
+    cfg: &OpExecConfig,
+) -> Result<VmTable, OpErr> {
+    let Some(idx) = tbl.find_col_idx(col) else {
+        return Err(OpErr::Failed(format!("unnest: missing column `{col}`")));
+    };
+    let cols: Vec<_> = tbl
+        .cols
+        .into_iter()
+        .map(|spec| spec.for_unnest(col))
+        .collect();
+    let batch_size = cfg.batch_size.max(1);
+    let mut batches = Vec::new();
+    let mut rows = Vec::with_capacity(batch_size);
+    let mut offsets = vec![0];
+    let mut data = Vec::new();
+    let mut flush =
+        |rows: &mut Vec<(&Batch, usize)>, offsets: &mut Vec<usize>, data: &mut Vec<u8>| {
+            let text = ColumnData::Text {
+                offsets: std::mem::replace(offsets, vec![0]).into(),
+                data: std::mem::take(data).into(),
+            };
+            let batch_cols = cols
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| {
+                    if i == idx {
+                        Column {
+                            spec: spec.clone(),
+                            data: text.clone(),
+                            validity: None,
+                        }
+                    } else {
+                        Column::gather(
+                            spec.clone(),
+                            rows.iter().map(|(batch, row)| (&batch.cols[i], *row)),
+                        )
+                    }
+                })
+                .collect();
+            batches.push(Batch {
+                cols: batch_cols,
+                len: rows.len(),
+                selection: None,
+                group_meta: None,
+            });
+            rows.clear();
+        };
+    for batch in &tbl.batches {
+        let source = &batch.cols[idx];
+        for row in batch.active_indices().into_iter().map(usize::from) {
+            if source
+                .validity
+                .as_ref()
+                .is_some_and(|valid| !valid.is_valid(row))
+            {
+                continue;
+            }
+            let Some(text) = source.data.text_at(row) else {
+                return Err(OpErr::Failed("unnest: expected a Text column".to_owned()));
+            };
+            crate::formats::json::for_each_unnest_part(text, separator, |part| {
+                rows.push((batch, row));
+                data.extend_from_slice(part.as_bytes());
+                offsets.push(data.len());
+                if rows.len() == batch_size {
+                    flush(&mut rows, &mut offsets, &mut data);
+                }
+            });
+        }
+    }
+    if !rows.is_empty() {
+        flush(&mut rows, &mut offsets, &mut data);
+    }
+    Ok(VmTable { cols, batches })
+}
+
 /// Columnar `PivotLonger` unpivoting `cols` into `(names_to, values_to)` with exact
 /// scalar type coercion and sensitivity tag propagation.
 pub fn op_pivot_longer(

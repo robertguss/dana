@@ -1,4 +1,5 @@
 module S3Grammar
+use S3
 
 schema Projected
   id: Int

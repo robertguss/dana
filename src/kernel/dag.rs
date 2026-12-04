@@ -2503,6 +2503,8 @@ fn is_builtin_symbol(sym: &str) -> bool {
                 | "mean"
                 | "min"
                 | "max"
+                | "arg_min"
+                | "arg_max"
                 | "median"
                 | "stddev"
                 | "count_distinct"

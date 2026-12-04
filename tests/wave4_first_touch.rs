@@ -825,6 +825,26 @@ fn example_output(script: &str) -> Vec<&str> {
 }
 
 #[test]
+fn instant_stdlib_calls_graduate_with_imports() -> TestResult {
+    let dir = graduate_dir("stdlib")?;
+    fs::write(dir.join("dates.csv"), "start\n2025-09-12\n")?;
+    let (shown, script) = graduate_query(
+        &dir,
+        &[
+            "dates.csv",
+            "|> derive(month: Date.month(.start), text: \"Text.replace\")",
+            "--format",
+            "csv",
+        ],
+        "dates.dana",
+    )?;
+    assert_eq!(shown, "start,month,text\n2025-09-12,9,Text.replace\n");
+    assert!(script.contains("use Date\n"), "{script}");
+    assert!(!script.contains("use Text\n"), "{script}");
+    Ok(())
+}
+
+#[test]
 fn a_graduated_query_reads_the_typed_path_prints_the_table_and_reports_a_missing_file() -> TestResult
 {
     let dir = graduate_dir("table")?;

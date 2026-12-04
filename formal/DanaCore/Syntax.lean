@@ -1426,6 +1426,7 @@ inductive JoinKind where
   | innerMany
   | leftOne
   | leftManyToOne
+  | leftMany
   | semi
   | anti
   deriving DecidableEq, Repr, Inhabited
@@ -1451,16 +1452,18 @@ inductive AggOp where
   | max
   | first
   | last
+  | stringAgg (sep : String)
+  | argExtremum (byCol : Ident) (dir : SortDir)
   deriving DecidableEq, Repr, Inhabited
 
 namespace AggOp
 def isBlending : AggOp → Bool
   | .count | .countIf | .countDistinct | .sum | .mean
   | .stddev | .variance => true
-  | .median | .percentile _ | .min | .max | .first | .last => false
+  | .median | .percentile _ | .min | .max | .first | .last | .stringAgg _ | .argExtremum _ _ => false
 
 def isOrderSensitive : AggOp → Bool
-  | .first | .last => true
+  | .first | .last | .stringAgg _ | .argExtremum _ _ => true
   | _ => false
 end AggOp
 
@@ -1574,6 +1577,7 @@ inductive Plan where
       (fill : List (Ident × Literal))
   | pivotWider (input : Plan) (namesFrom : Ident) (valuesFrom : Ident)
       (staticCols : List Ident) (fill : Literal)
+  | unnest (input : Plan) (col : Ident) (separator : Option String)
   | pivotLonger (input : Plan) (cols : List Ident) (namesTo : Ident) (valuesTo : Ident)
       (valueTy : ScalarTy) (valueTags : TagSet)
   | crosstab (input : Plan) (rowsCol : Ident) (colsCol : Ident)

@@ -2384,23 +2384,18 @@ where
     )
 }
 
-pub(crate) fn read_parquet_source_with_schema<F>(
-    reader: &mut ParquetInput<impl Read + Seek>,
+fn map_parquet_columns<'a>(
+    file_schema: &'a [SchemaElement],
     input: super::InputSchema<'_>,
-    mut check_constraint: F,
-) -> Result<TableVal, String>
-where
-    F: FnMut(usize, &Val) -> bool,
-{
+) -> Result<Vec<(usize, &'a SchemaElement)>, String> {
     let schema = input.table;
-    let (fm, footer_start) = read_footer(reader)?;
-    if fm.schema.is_empty() {
+    if file_schema.is_empty() {
         return Err("Parquet file has empty schema".to_string());
     }
 
     let mut leaf_by_name: HashMap<String, (usize, &SchemaElement)> = HashMap::new();
     let mut leaf_idx = 0usize;
-    for se in fm.schema.iter().skip(1) {
+    for se in file_schema.iter().skip(1) {
         if se.phys_type.is_some() {
             leaf_by_name
                 .entry(se.name.clone())
@@ -2420,6 +2415,41 @@ where
         verify_parquet_col_compat(col, se)?;
         mapped_cols.push((pq_col_idx, se));
     }
+    Ok(mapped_cols)
+}
+
+fn parquet_column_metadata<'a>(
+    row_group: &'a RowGroup,
+    index: usize,
+    source_name: &str,
+    column_name: &str,
+) -> Result<&'a ColumnMetaData, String> {
+    let chunk = row_group
+        .columns
+        .iter()
+        .find(|chunk| {
+            chunk.meta_data.as_ref().is_some_and(|meta| {
+                meta.path_in_schema.len() == 1 && meta.path_in_schema[0] == source_name
+            })
+        })
+        .or_else(|| row_group.columns.get(index))
+        .ok_or_else(|| format!("Parquet row group missing column chunk for `{column_name}`"))?;
+    chunk.meta_data.as_ref().ok_or_else(|| {
+        format!("Parquet column chunk for `{column_name}` is missing inline metadata")
+    })
+}
+
+pub(crate) fn read_parquet_source_with_schema<F>(
+    reader: &mut ParquetInput<impl Read + Seek>,
+    input: super::InputSchema<'_>,
+    mut check_constraint: F,
+) -> Result<TableVal, String>
+where
+    F: FnMut(usize, &Val) -> bool,
+{
+    let schema = input.table;
+    let (fm, footer_start) = read_footer(reader)?;
+    let mapped_cols = map_parquet_columns(&fm.schema, input)?;
 
     let total_rows = usize::try_from(fm.num_rows)
         .map_err(|_| "Parquet file has negative num_rows".to_string())?;
@@ -2441,24 +2471,7 @@ where
         for (ci, col) in schema.cols.iter().enumerate() {
             let (pq_idx, se) = mapped_cols[ci];
 
-            let chunk = rg
-                .columns
-                .iter()
-                .find(|c| {
-                    c.meta_data.as_ref().is_some_and(|m| {
-                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == se.name
-                    })
-                })
-                .or_else(|| rg.columns.get(pq_idx))
-                .ok_or_else(|| {
-                    format!("Parquet row group missing column chunk for `{}`", col.name)
-                })?;
-            let meta = chunk.meta_data.as_ref().ok_or_else(|| {
-                format!(
-                    "Parquet column chunk for `{}` is missing inline metadata",
-                    col.name
-                )
-            })?;
+            let meta = parquet_column_metadata(rg, pq_idx, &se.name, &col.name)?;
             let vals = decode_column_chunk(reader, footer_start, meta, col, se, rg_rows)?;
             col_data.push(vals);
         }
@@ -4679,32 +4692,7 @@ where
 {
     let schema = input.table;
     let (fm, footer_start) = read_footer(reader)?;
-    if fm.schema.is_empty() {
-        return Err("Parquet file has empty schema".to_string());
-    }
-
-    let mut leaf_by_name: HashMap<String, (usize, &SchemaElement)> = HashMap::new();
-    let mut leaf_idx = 0usize;
-    for se in fm.schema.iter().skip(1) {
-        if se.phys_type.is_some() {
-            leaf_by_name
-                .entry(se.name.clone())
-                .or_insert((leaf_idx, se));
-            leaf_idx += 1;
-        }
-    }
-
-    let mut mapped_cols: Vec<(usize, &SchemaElement)> = Vec::with_capacity(schema.cols.len());
-    for (ci, col) in schema.cols.iter().enumerate() {
-        let Some(&(pq_col_idx, se)) = leaf_by_name.get(input.source_name(ci)) else {
-            return Err(format!(
-                "Parquet schema drift: missing required column `{}`",
-                col.name
-            ));
-        };
-        verify_parquet_col_compat(col, se)?;
-        mapped_cols.push((pq_col_idx, se));
-    }
+    let mapped_cols = map_parquet_columns(&fm.schema, input)?;
 
     let total_rows = usize::try_from(fm.num_rows)
         .map_err(|_| "Parquet file has negative num_rows".to_string())?;
@@ -4738,24 +4726,7 @@ where
             Vec::with_capacity(schema.cols.len());
         for (ci, col) in schema.cols.iter().enumerate() {
             let (pq_idx, se) = mapped_cols[ci];
-            let chunk = rg
-                .columns
-                .iter()
-                .find(|c| {
-                    c.meta_data.as_ref().is_some_and(|m| {
-                        m.path_in_schema.len() == 1 && m.path_in_schema[0] == se.name
-                    })
-                })
-                .or_else(|| rg.columns.get(pq_idx))
-                .ok_or_else(|| {
-                    format!("Parquet row group missing column chunk for `{}`", col.name)
-                })?;
-            let meta = chunk.meta_data.as_ref().ok_or_else(|| {
-                format!(
-                    "Parquet column chunk for `{}` is missing inline metadata",
-                    col.name
-                )
-            })?;
+            let meta = parquet_column_metadata(rg, pq_idx, &se.name, &col.name)?;
             col_tasks.push((col, se, meta));
         }
 

@@ -177,7 +177,7 @@ static bool next_line_continues(const Lexer *lx) {
 
 static int lookup_keyword(const char *s, size_t n) {
     struct { const char *kw; int tok; } table[] = {
-        {"and", AND}, {"assert", ASSERT}, {"break", BREAK}, {"case", CASE},
+        {"and", AND}, {"as", AS}, {"assert", ASSERT}, {"break", BREAK}, {"case", CASE},
         {"const", CONST}, {"continue", CONTINUE}, {"else", ELSE}, {"end", END},
         {"enum", ENUM}, {"examples", EXAMPLES}, {"expose", EXPOSE}, {"false", FALSE},
         {"fn", FN}, {"for", FOR}, {"if", IF}, {"in", IN}, {"is", IS},
@@ -435,6 +435,7 @@ int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
                 }
             }
             if (lx->src[start] >= 'A' && lx->src[start] <= 'Z') {
+                *(int *)yylval = n == 2 && memcmp(lx->src + start, "Fn", 2) == 0;
                 return emit(lx, CAPNAME, loc, sl, sc);
             }
             *(int *)yylval = !has_suffix && n == 4 && memcmp(lx->src + start, "from", 4) == 0;

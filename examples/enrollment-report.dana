@@ -3,6 +3,8 @@
 ## Demonstrates Postgres SQL pushdown, [pii]/[ferpa] taint tracking,
 ## distinct-student small-cell suppression, rolling windows, and SVG HTML reports.
 module EnrollmentReport
+use Report
+use DB
 
 schema Student
   student_id: Int [pii]
