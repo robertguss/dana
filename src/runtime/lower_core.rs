@@ -257,8 +257,7 @@ fn collect_refined_var_ltys(
     fun_sigs: &HashMap<Ident, (Vec<(Ident, LTy)>, TagSet, LTy, bool)>,
     out: &mut HashMap<Ident, LTy>,
 ) {
-    let mut stack: Vec<(&ExecExpr, Option<Ty>)> =
-        vec![(expr, expected_ret.map(lower_ty))];
+    let mut stack: Vec<(&ExecExpr, Option<Ty>)> = vec![(expr, expected_ret.map(lower_ty))];
     while let Some((cur, exp_ty)) = stack.pop() {
         if let Some(ref et) = exp_ty
             && let ExecExpr::Var(v) = unwrap_surface_coerces(cur)
