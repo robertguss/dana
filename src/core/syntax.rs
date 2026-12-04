@@ -1592,6 +1592,11 @@ pub enum OutlierMethod {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtPrimOp {
+    MathSqrt,
+    MathPow,
+    MathExp,
+    MathLn,
+    MathLog10,
     AddFloat,
     SubFloat,
     MulFloat,
@@ -1804,6 +1809,7 @@ pub enum WritePrivateTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtHostOp {
     WritePrivate(WritePrivateTarget),
+    FakeClock,
     FakeArgsOf,
     ArgsFirst,
     FakeFilesInMemory,

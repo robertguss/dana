@@ -924,7 +924,7 @@ def primOpSafeForNI (L : TagSet) : PrimOp → Bool
   | _ => true
 
 def extHostOpSafeForNI (_L : TagSet) : ExtHostOp → Bool
-  | .fakeArgsOf | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeClock | .fakeArgsOf | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount
   | .fakeConsoleLines | .fakeConsoleErrors | .fakeConsoleTables
@@ -1660,6 +1660,7 @@ private theorem checkExtPrimOp_sinksAllowed {prog : Program} {L pc : TagSet} {op
     ltySinksAllowed L lty = true := by
   unfold checkExtPrimOp at hchk
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact checkExtPrimOpArith1_sinksAllowed hchk
@@ -1778,7 +1779,7 @@ private theorem checkExtHostOp_sinksAllowed {prog : Program} {L pc : TagSet} {in
     unfold checkExtHostOpFakeIO at hchk
     dsimp only at hchk
     split at hchk <;> first | contradiction | (injection hchk with h; subst h; rfl)
-  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
@@ -3260,6 +3261,7 @@ private theorem evalExtPrimOp_safeForNI {prog : Program} {L : TagSet}
     valSafeForNI L v = true := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_safeForNI hev
@@ -3395,7 +3397,7 @@ private theorem evalExtHostOp_valSafe {prog : Program} {L : TagSet} {op : ExtHos
   | argsFirst =>
     dsimp only [evalExtHostOpFakeIO]
     split <;> first | trivial | rfl | (split <;> rfl)
-  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
@@ -3548,7 +3550,7 @@ private theorem evalExtHostOp_confined {prog : Program} {L pc : TagSet} {inSpec 
   | argsFirst =>
     dsimp only [evalExtHostOpFakeIO]
     split <;> first | trivial | rfl | (split <;> rfl)
-  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
@@ -4060,6 +4062,7 @@ private theorem evalExtPrimOp_noSpecCalls {prog : Program} {L : TagSet}
     valNoSpecCalls prog v = true := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_noSpecCalls hev
@@ -4175,7 +4178,7 @@ private theorem evalExtHostOp_noSpecCalls {prog : Program} {L : TagSet} {op : Ex
   | argsFirst =>
     dsimp only [evalExtHostOpFakeIO]
     split <;> first | trivial | rfl | (split <;> rfl)
-  | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
@@ -5881,7 +5884,7 @@ inductive ValPayloadEquiv (prog : Program) (L : TagSet) : Val → Val → Ty →
         (.closure params fnPc retLTy body capEnv2)
         (.fn (params.map Prod.snd) fnPc retLTy)
   | capArgs : ValPayloadEquiv prog L .capArgs .capArgs .args
-  | capClock : ValPayloadEquiv prog L .capClock .capClock .clock
+  | capClock (fixed : Option Int) : ValPayloadEquiv prog L (.capClock fixed) (.capClock fixed) .clock
   | capConsole (h : CapHandle) (allows : TagSet) :
       ValPayloadEquiv prog L (.capConsole h allows) (.capConsole h allows) (.console allows)
   | capReadFiles (h : CapHandle) :
@@ -6144,7 +6147,7 @@ private def valTagIdx : Val → Nat
   | .tuple _ => 14 | .list _ => 15 | .map _ => 16 | .ctor _ _ _ => 17 | .table _ => 18
   | .dynTable _ _ => 19 | .chart _ => 20 | .report _ => 21 | .profile _ => 22
   | .linearModel _ _ _ => 23 | .statTest _ _ => 24 | .closure _ _ _ _ _ => 25
-  | .capArgs => 26 | .capClock => 27 | .capConsole _ _ => 28 | .capReadFiles _ => 29
+  | .capArgs => 26 | .capClock _ => 27 | .capConsole _ _ => 28 | .capReadFiles _ => 29
   | .capWriteFiles _ _ _ => 30 | .capReadDB _ _ => 31 | .capWriteTable _ _ _ => 32
   | .capRawReadDB _ => 33 | .capHttpsAllow _ _ _ => 34 | .capSecret _ _ => 35
   | .capDeclassify _ => 36 | .capLocalHttpAllow _ _ _ => 37 | .capLocalSocketAllow _ _ _ => 38 | .capS3Allow _ _ _ => 39
@@ -7117,6 +7120,7 @@ private theorem checkExtPrimOp_pc_subset_tags {prog : Program} {pc : TagSet} {op
     pc.subset lty.tags = true := by
   unfold checkExtPrimOp at hchk
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact checkExtPrimOpArith1_pc_subset_tags hchk
@@ -7236,7 +7240,7 @@ private theorem checkExtHostOp_pc_subset_tags {prog : Program} {pc : TagSet} {in
   unfold checkExtHostOp at hchk
   cases op with
   | writePrivate tg => exact checkExtHostOpWritePrivate_pc_subset_tags hchk
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -8239,7 +8243,7 @@ private theorem valPayloadEquiv_renderPublicVal_nonCap (prog : Program) (L : Tag
   | _, _, _, _, _, .statTest _ _ => rfl
   | _, _, _, hnc, _, .closure _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capArgs => by simp [hasCapOrFnTy] at hnc
-  | _, _, _, hnc, _, .capClock => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, _, .capClock _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capConsole _ _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capReadFiles _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, _, .capWriteFiles _ _ _ => by simp [hasCapOrFnTy] at hnc
@@ -8459,7 +8463,7 @@ private theorem valPayloadEquiv_retagValToTy (prog : Program) (L : TagSet) :
     case profile ts2 => exact .profile (fun hs => hlow (TagSet.subset_trans hsub hs))
   | _, _, _, _, hnc, _, .closure _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capArgs, _, _ => by simp [hasCapOrFnTy] at hnc
-  | _, _, _, _, hnc, _, .capClock, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, _, hnc, _, .capClock _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capConsole _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capReadFiles _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, _, hnc, _, .capWriteFiles _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
@@ -8592,7 +8596,7 @@ private theorem evalInList_stripGroupMeta :
   | .resOk _, xs | .resErr _, xs | .tuple _, xs | .list _, xs | .map _, xs
   | .ctor _ _ _, xs | .table _, xs | .dynTable _ _, xs | .chart _, xs | .report _, xs
   | .profile _, xs | .linearModel _ _ _, xs | .statTest _ _, xs
-  | .closure _ _ _ _ _, xs | .capArgs, xs | .capClock, xs | .capConsole _ _, xs
+  | .closure _ _ _ _ _, xs | .capArgs, xs | .capClock _, xs | .capConsole _ _, xs
   | .capReadFiles _, xs | .capWriteFiles _ _ _, xs | .capReadDB _ _, xs
   | .capWriteTable _ _ _, xs | .capRawReadDB _, xs | .capHttpsAllow _ _ _, xs
   | .capLocalHttpAllow _ _ _, xs | .capLocalSocketAllow _ _ _, xs | .capS3Allow _ _ _, xs
@@ -10067,6 +10071,7 @@ private theorem evalExtPrimOp_ni {prog : Program} {L pc : TagSet} {op : ExtPrimO
   unfold checkExtPrimOp at hchk
   unfold evalExtPrimOp at hev1 hev2
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_ni hd hargs hchk hwf1 hlow hev1 hev2
@@ -11148,7 +11153,7 @@ private theorem valPayloadEquiv_stripTagsFromVal (prog : Program) (L clear : Tag
     .profile (fun h => hlow (diff_subset_of_subset_L hcl h))
   | _, _, _, hnc, .closure _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capArgs, _, _ => by simp [hasCapOrFnTy] at hnc
-  | _, _, _, hnc, .capClock, _, _ => by simp [hasCapOrFnTy] at hnc
+  | _, _, _, hnc, .capClock _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capConsole _ _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capReadFiles _, _, _ => by simp [hasCapOrFnTy] at hnc
   | _, _, _, hnc, .capWriteFiles _ _ _, _, _ => by simp [hasCapOrFnTy] at hnc
@@ -11782,7 +11787,7 @@ private theorem evalExtHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool
   cases op with
   | writePrivate tg =>
     exact evalExtHostOpWritePrivate_ni hargSinks hargs hw hwf1 hwf2 hwwf1 hwwf2 hs1 hs2 hchk hev1 hev2
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -11872,14 +11877,16 @@ theorem evalHostOp_ni {prog : Program} {L pc : TagSet} {inSpec : Bool}
       | nil => exact .nil _
       | cons s tl ih => exact .cons (.low rfl (.text s) (.text s) rfl rfl (.text s)) ih
     exact .list (hlist w2.args)
-  -- 2. clockNow
   · injection hchk with hret; subst hret
     rcases valListEquiv_one hargs with ⟨a1, a2, rfl, rfl, ha⟩
     cases ha.wf_left; cases ha.wf_right
     injection hev1 with hv1 hw1'; injection hev2 with hv2 hw2'
     subst hv1; subst hv2; subst hw1'; subst hw2'
-    refine ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun _ => ?_), hw⟩
-    rw [hw.clockEq]; exact .timestamp _
+    refine ⟨ValEquiv.mk_smart hwf1 hwf2 hs1 hs2 (fun hlo => ?_), hw⟩
+    simp only [LTy.tags, TagSet.union_subset_iff, Bool.and_eq_true] at hlo
+    cases ha.payload hlo.1
+    rw [hw.clockEq]
+    exact .timestamp _
   -- 3. consolePrint
   · simp only [bind, Except.bind] at hchk
     split at hchk <;> try contradiction
@@ -12652,7 +12659,7 @@ theorem valClosureSafe_imp_noSpecCalls {prog : Program} {L : TagSet} {w : World}
   | .unit, _ | .bool _, _ | .int _, _ | .decimal _, _ | .float _, _ | .text _, _ | .bytes _, _
   | .date _, _ | .timestamp _, _ | .duration _, _ | .optNone, _ | .table _, _ | .dynTable _ _, _
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
-  | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
+  | .capArgs, _ | .capClock _, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
   | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => rfl
@@ -12696,7 +12703,7 @@ theorem valClosureSafe_congr {prog : Program} {L : TagSet} {w1 w2 : World} (hw :
   | .unit, _ | .bool _, _ | .int _, _ | .decimal _, _ | .float _, _ | .text _, _ | .bytes _, _
   | .date _, _ | .timestamp _, _ | .duration _, _ | .optNone, _ | .table _, _ | .dynTable _ _, _
   | .chart _, _ | .report _, _ | .profile _, _ | .linearModel _ _ _, _ | .statTest _ _, _
-  | .capArgs, _ | .capClock, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
+  | .capArgs, _ | .capClock _, _ | .capConsole _ _, _ | .capReadFiles _, _ | .capWriteFiles _ _ _, _
   | .capReadDB _ _, _ | .capWriteTable _ _ _, _ | .capRawReadDB _, _ | .capHttpsAllow _ _ _, _
   | .capLocalHttpAllow _ _ _, _ | .capLocalSocketAllow _ _ _, _ | .capS3Allow _ _ _, _
   | .capSecret _ _, _ | .capDeclassify _, _ => trivial
@@ -13112,6 +13119,7 @@ private theorem evalExtPrimOp_closureSafe {prog : Program} {L : TagSet} {w : Wor
     valClosureSafe prog L w v := by
   unfold evalExtPrimOp at hev
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_closureSafe hev
@@ -13283,7 +13291,7 @@ private theorem evalHostOp_db_and_closureSafe {prog : Program} {L : TagSet} {op 
           try (exact outcomeDBAndClosureSafe_wrong _ _ _)
           try (split <;> exact outcomeDBAndClosureSafe_ok trivial rfl rfl)
         | cons _ _ => exact outcomeDBAndClosureSafe_wrong _ _ _
-    | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+    | fakeClock | fakeArgsOf | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
     | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
     | fakeWriteTableUpsertCount | fakeWriteTableRowCount
     | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables
@@ -22923,7 +22931,7 @@ theorem mkEntryEnv_equiv (prog : Program) (L : TagSet) :
         (∀ w, valClosureSafe prog L w cv) := by
       cases hty : pLTy.ty <;> rw [hty] at hcap <;> try simp [isCapabilityTy] at hcap
       · exact ⟨_, rfl, .capArgs, rfl, .capArgs, fun _ => trivial⟩
-      · exact ⟨_, rfl, .capClock, rfl, .capClock, fun _ => trivial⟩
+      · exact ⟨_, rfl, .capClock none, rfl, .capClock none, fun _ => trivial⟩
       · exact ⟨_, rfl, .capConsole .real _, rfl, .capConsole .real _, fun _ => trivial⟩
       · exact ⟨_, rfl, .capReadFiles .real, rfl, .capReadFiles .real, fun _ => trivial⟩
       · exact ⟨_, rfl, .capWriteFiles .real _ _, rfl, .capWriteFiles .real _ _, fun _ => trivial⟩

@@ -1241,6 +1241,11 @@ fn decode_dedupe_keep(s: &SExp) -> Result<DedupeKeep, WireError> {
 
 fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
     match op {
+        ExtPrimOp::MathSqrt => atom("math-sqrt"),
+        ExtPrimOp::MathPow => atom("math-pow"),
+        ExtPrimOp::MathExp => atom("math-exp"),
+        ExtPrimOp::MathLn => atom("math-ln"),
+        ExtPrimOp::MathLog10 => atom("math-log10"),
         ExtPrimOp::AddFloat => atom("add-float"),
         ExtPrimOp::SubFloat => atom("sub-float"),
         ExtPrimOp::MulFloat => atom("mul-float"),
@@ -1411,6 +1416,11 @@ fn encode_ext_prim_op(op: &ExtPrimOp) -> SExp {
 fn decode_ext_prim_op(s: &SExp) -> Result<ExtPrimOp, WireError> {
     match s {
         SExp::Atom(a) => match a.as_str() {
+            "math-sqrt" => Ok(ExtPrimOp::MathSqrt),
+            "math-pow" => Ok(ExtPrimOp::MathPow),
+            "math-exp" => Ok(ExtPrimOp::MathExp),
+            "math-ln" => Ok(ExtPrimOp::MathLn),
+            "math-log10" => Ok(ExtPrimOp::MathLog10),
             "add-float" => Ok(ExtPrimOp::AddFloat),
             "sub-float" => Ok(ExtPrimOp::SubFloat),
             "mul-float" => Ok(ExtPrimOp::MulFloat),
@@ -1748,6 +1758,7 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
             atom("write-private"),
             encode_write_private_target(*tg),
         ]),
+        ExtHostOp::FakeClock => atom("fake-clock"),
         ExtHostOp::FakeArgsOf => atom("fake-args-of"),
         ExtHostOp::ArgsFirst => atom("args-first"),
         ExtHostOp::FakeFilesInMemory => atom("fake-files-in-memory"),
@@ -1901,6 +1912,7 @@ fn encode_ext_host_op(op: &ExtHostOp) -> SExp {
 fn decode_ext_host_op(s: &SExp) -> Result<ExtHostOp, WireError> {
     match s {
         SExp::Atom(a) => match a.as_str() {
+            "fake-clock" => Ok(ExtHostOp::FakeClock),
             "fake-args-of" => Ok(ExtHostOp::FakeArgsOf),
             "args-first" => Ok(ExtHostOp::ArgsFirst),
             "fake-files-in-memory" => Ok(ExtHostOp::FakeFilesInMemory),

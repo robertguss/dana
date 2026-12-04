@@ -2826,7 +2826,9 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
         (HostOp::ArgsGet, [Val::CapArgs]) => {
             VmStep::Ok(Val::List(w.args.iter().cloned().map(Val::Text).collect()))
         }
-        (HostOp::ClockNow, [Val::CapClock]) => VmStep::Ok(Val::Timestamp(w.clock_micros.clone())),
+        (HostOp::ClockNow, [Val::CapClock(fixed)]) => VmStep::Ok(Val::Timestamp(
+            fixed.clone().unwrap_or_else(|| w.clock_micros.clone()),
+        )),
         (HostOp::ConsolePrint, [Val::CapConsole { handle: h, allows }, Val::Text(msg)]) => {
             if let Some(bug) = check_core_export_gate(*h, allows, w) {
                 return VmStep::Stopped(bug);
@@ -3193,7 +3195,7 @@ fn eval_core_host_vm(prog: &Program, op: &HostOp, args: &[Val], w: &mut World) -
 fn build_core_entry_cap(ty: &Ty) -> Option<Val> {
     match ty {
         Ty::Args => Some(Val::CapArgs),
-        Ty::Clock => Some(Val::CapClock),
+        Ty::Clock => Some(Val::CapClock(None)),
         Ty::Console(allows) => Some(Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),

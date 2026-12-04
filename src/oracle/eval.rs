@@ -1216,6 +1216,21 @@ fn parse_chart_ex_args(
 fn eval_ext_prim_op(op: &crate::core::syntax::ExtPrimOp, args: &[Val]) -> PrimResult {
     use crate::core::syntax::ExtPrimOp;
     match (op, args) {
+        (ExtPrimOp::MathSqrt, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().sqrt())))
+        }
+        (ExtPrimOp::MathPow, [Val::Float(a), Val::Float(b)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().powf(b.to_f64()))))
+        }
+        (ExtPrimOp::MathExp, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().exp())))
+        }
+        (ExtPrimOp::MathLn, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().ln())))
+        }
+        (ExtPrimOp::MathLog10, [Val::Float(a)]) => {
+            PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64().log10())))
+        }
         (ExtPrimOp::AddFloat, [Val::Float(a), Val::Float(b)]) => {
             PrimResult::Ok(Val::Float(Float64::from_f64(a.to_f64() + b.to_f64())))
         }
@@ -1867,8 +1882,8 @@ fn eval_host_op(prog: &Program, op: &HostOp, args: &[Val], mut w: World) -> Outc
             let vals = w.args.iter().cloned().map(Val::Text).collect();
             Outcome::Ok(Val::List(vals), w)
         }
-        (HostOp::ClockNow, [Val::CapClock]) => {
-            let ts = w.clock_micros.clone();
+        (HostOp::ClockNow, [Val::CapClock(fixed)]) => {
+            let ts = fixed.clone().unwrap_or_else(|| w.clock_micros.clone());
             Outcome::Ok(Val::Timestamp(ts), w)
         }
         (HostOp::ConsolePrint, [Val::CapConsole { handle: h, allows }, Val::Text(msg)]) => {
@@ -2515,6 +2530,9 @@ pub(crate) fn eval_ext_host_op_with_schema(
             )
         }
         (ExtHostOp::WritePrivate(tg), _) => eval_ext_host_write_private(*tg, args, w),
+        (ExtHostOp::FakeClock, [Val::Timestamp(ts)]) => {
+            Outcome::Ok(Val::CapClock(Some(ts.clone())), w)
+        }
         (ExtHostOp::FakeArgsOf, [Val::List(_)]) => Outcome::Stopped(
             Bug {
                 kind: BugKind::OutsideBoundary,
@@ -6937,7 +6955,7 @@ fn eval_summarize_groups(
 fn build_entry_cap_val(ty: &Ty) -> Option<Val> {
     match ty {
         Ty::Args => Some(Val::CapArgs),
-        Ty::Clock => Some(Val::CapClock),
+        Ty::Clock => Some(Val::CapClock(None)),
         Ty::Console(allows) => Some(Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),

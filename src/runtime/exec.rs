@@ -244,8 +244,19 @@ struct ExecWorld {
 
 impl ExecWorld {
     fn from_config(cfg: &RunConfig) -> Self {
+        let clock_micros = if cfg.live_io {
+            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let micros = match elapsed {
+                Ok(duration) => i128::try_from(duration.as_micros()).unwrap_or(i128::MAX),
+                Err(error) => -i128::try_from(error.duration().as_micros()).unwrap_or(i128::MAX),
+            };
+            BigInt::from(micros)
+        } else {
+            BigInt::default()
+        };
         let world = World {
             args: cfg.args.clone(),
+            clock_micros,
             real_secrets: cfg
                 .secret_bindings
                 .iter()
@@ -574,7 +585,7 @@ pub(crate) fn eval_pure_exec_call(
 fn real_cap_for_ty(ty: &Ty) -> Val {
     match ty {
         Ty::Args => Val::CapArgs,
-        Ty::Clock => Val::CapClock,
+        Ty::Clock => Val::CapClock(None),
         Ty::Console(allows) => Val::CapConsole {
             handle: CapHandle::Real,
             allows: allows.clone(),
@@ -4258,9 +4269,11 @@ impl<'a> Evaluator<'a> {
                 let list = self.extract_args_list(Some(cap));
                 EvalOut::Ok(Val::List(list.into_iter().map(Val::Text).collect()))
             }
-            (HostOp::ClockNow, [Val::CapClock]) => {
-                EvalOut::Ok(Val::Timestamp(self.ew.world.clock_micros.clone()))
-            }
+            (HostOp::ClockNow, [Val::CapClock(fixed)]) => EvalOut::Ok(Val::Timestamp(
+                fixed
+                    .clone()
+                    .unwrap_or_else(|| self.ew.world.clock_micros.clone()),
+            )),
             (HostOp::ConsolePrint, [Val::CapConsole { handle, .. }, Val::Text(msg)]) => {
                 match handle {
                     CapHandle::Real => self.ew.world.stdout.push(msg.clone()),

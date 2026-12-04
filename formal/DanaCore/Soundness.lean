@@ -104,7 +104,7 @@ inductive ValWf (prog : Program) : Val → Ty → Prop where
       (hsub : ltySubtype bodyLTy retLTy = true) :
       ValWf prog (.closure params fnPc retLTy body capEnv) (.fn (params.map Prod.snd) fnPc retLTy)
   | capArgs : ValWf prog .capArgs .args
-  | capClock : ValWf prog .capClock .clock
+  | capClock (fixed : Option Int) : ValWf prog (.capClock fixed) .clock
   | capConsole (h : CapHandle) (allows : TagSet) :
       ValWf prog (.capConsole h allows) (.console allows)
   | capReadFiles (h : CapHandle) :
@@ -541,7 +541,7 @@ theorem checkExtHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool
   | localSocketGetJson | localSocketPostJson | localSocketPutJson | localSocketDeleteJson
   | jsonParseTable _ | jsonHas | jsonBoolAt | jsonTextAt | jsonIntAt =>
     exact h
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -1308,7 +1308,7 @@ theorem stripTagsFromVal_wf {prog : Program} (clear : TagSet) :
   | _, _, .statTest _ _ => .statTest _ _
   | _, _, .closure henv hchk hsub => .closure henv hchk hsub
   | _, _, .capArgs => .capArgs
-  | _, _, .capClock => .capClock
+  | _, _, .capClock fixed => .capClock fixed
   | _, _, .capConsole _ _ => .capConsole _ _
   | _, _, .capReadFiles _ => .capReadFiles _
   | _, _, .capWriteFiles _ _ _ => .capWriteFiles _ _ _
@@ -2100,6 +2100,11 @@ private theorem evalExtPrimOpArith1_sound {prog : Program} {pc : TagSet} {op : E
     PrimResultWf prog retLTy.ty (evalExtPrimOpArith1 op argVals) := by
   unfold checkExtPrimOpArith1 at hchk
   split at hchk <;> try contradiction
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
+  · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
   · injection hchk with h; subst h; rcases valListWf_two hargs with ⟨_, _, rfl, h1, h2⟩; cases h1; cases h2; exact .ok (.float _)
@@ -2627,6 +2632,7 @@ theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
     (hargs : ValListWf prog argVals argLTys) :
     PrimResultWf prog retLTy.ty (evalExtPrimOp op argVals) := by
   cases op with
+  | mathSqrt | mathPow | mathExp | mathLn | mathLog10
   | addFloat | subFloat | mulFloat | divFloat | negFloat | absFloat | absDecimal | absInt
   | roundFloat | roundFloatEven | roundDecimal | roundDecimalEven | ceilFloat | floorFloat =>
     exact evalExtPrimOpArith1_sound hchk hargs
@@ -3082,6 +3088,11 @@ private theorem evalExtHostOpFakeIO_sound {prog : Program} {pc : TagSet} {inSpec
   split at hchk <;> try contradiction
   · split at hchk <;> try contradiction
     injection hchk with h; subst h
+    rcases valListWf_one hargs with ⟨_, rfl, h1⟩
+    cases h1
+    exact .ok (.capClock _) hw
+  · split at hchk <;> try contradiction
+    injection hchk with h; subst h
     rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1; exact .stopped _ hw
   · injection hchk with h; subst h; rcases valListWf_one hargs with ⟨_, rfl, h1⟩; cases h1
     dsimp only [evalExtHostOpFakeIO, LTy.ty]
@@ -3464,7 +3475,7 @@ theorem evalExtHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
   cases op with
   | fakeS3 _ _ | s3List | s3ReadParquet _ => exact .stopped _ hw
   | writePrivate tg => exact evalExtHostOpWritePrivate_sound hchk hargs hw
-  | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
+  | fakeClock | fakeArgsOf | argsFirst | fakeFilesInMemory | fakeWriteFiles _ _ | fakeFilesMakeWriter _ _
   | fakeWriteFilesMap | fakeWriteFilesPaths | fakeDbInMemory _ _ | fakeWriteTable _ _ _ _ _
   | fakeWriteTableUpsertCount | fakeWriteTableRowCount
   | fakeConsoleLines | fakeConsoleErrors | fakeConsoleTables =>
@@ -10530,7 +10541,7 @@ theorem mkEntryEnv_sound (prog : Program) :
     have hbuild : ∃ cv, buildEntryCapVal prog pLTy.ty = some cv ∧ ValWf prog cv pLTy.ty := by
       cases hty : pLTy.ty <;> rw [hty] at hcap <;> try simp [isCapabilityTy] at hcap
       · exact ⟨_, rfl, .capArgs⟩
-      · exact ⟨_, rfl, .capClock⟩
+      · exact ⟨_, rfl, .capClock none⟩
       · exact ⟨_, rfl, .capConsole .real _⟩
       · exact ⟨_, rfl, .capReadFiles .real⟩
       · exact ⟨_, rfl, .capWriteFiles .real _ _⟩

@@ -10110,6 +10110,7 @@ impl<'a> Checker<'a> {
                 PostfixStep::Index(index, sp) => {
                     let key_hint = match &cur_lty.ty {
                         Ty::Map { key, .. } => Some(key.ty.clone()),
+                        Ty::List(_) => Some(Ty::Int),
                         _ => None,
                     };
                     let (iex, ilty) =
@@ -10149,10 +10150,32 @@ impl<'a> Checker<'a> {
                                 ),
                             )
                         }
+                        Ty::List(elem) => {
+                            if ilty.ty != Ty::Int {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "list index must be Int",
+                                    )
+                                    .with_span(index.span),
+                                );
+                            }
+                            let result = LTy::new(
+                                list_lookup_type(&elem.ty),
+                                cur_lty.tags.union(&elem.tags).union(&ilty.tags).union(pc),
+                            );
+                            (
+                                self.lower_list_lookup(cur_ex, cur_lty, Some((iex, ilty))),
+                                result,
+                            )
+                        }
                         _ => {
                             self.diags.push(
-                                Diagnostic::error(DiagCode::TypeError, "indexing requires a `Map`")
-                                    .with_span(sp),
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "indexing requires a List or Map",
+                                )
+                                .with_span(sp),
                             );
                             (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit))
                         }
@@ -10163,6 +10186,305 @@ impl<'a> Checker<'a> {
             cur_lty = next_lty;
         }
         (cur_ex, cur_lty)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "list callbacks share expression, control-flow and return checking"
+    )]
+    fn check_list_transform(
+        &mut self,
+        list: ExecExpr,
+        list_lty: LTy,
+        verb: &str,
+        args: &[CallArg],
+        span: Span,
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let (initial, callback) = match (verb, args) {
+            ("fold", [CallArg::Positional(initial), CallArg::Positional(callback)]) => (
+                Some(self.check_expr(initial, env, None, pc, scope, ret_ctx)),
+                callback,
+            ),
+            (method, [CallArg::Positional(callback)]) if method != "fold" => (None, callback),
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("invalid arguments to `List.{verb}`"),
+                    )
+                    .with_span(span),
+                );
+                return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+            }
+        };
+        let Ty::List(elem) = &list_lty.ty else {
+            unreachable!("list transform receiver is already checked");
+        };
+        let loop_pc = pc.union(&list_lty.tags);
+        let item_lty = elem.add_tags(&loop_pc);
+        let mut params = Vec::with_capacity(if initial.is_some() { 2 } else { 1 });
+        if let Some((_, lty)) = &initial {
+            params.push(lty.add_tags(&item_lty.tags));
+        }
+        params.push(item_lty.clone());
+        let expected_ret = match &initial {
+            Some((_, lty)) => lty.ty.clone(),
+            None if verb == "map" => Ty::Unit,
+            None => Ty::Bool,
+        };
+        let hint = Ty::Fn {
+            params: params.clone(),
+            pc: loop_pc.clone(),
+            ret: Box::new(LTy::public(expected_ret.clone())),
+        };
+        let (callback_expr, callback_lty) =
+            self.check_expr(callback, env, Some(&hint), pc, scope, ret_ctx);
+        let Ty::Fn {
+            params: callback_params,
+            pc: callback_pc,
+            ret,
+        } = &callback_lty.ty
+        else {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("`List.{verb}` requires a function"),
+                )
+                .with_span(callback.span),
+            );
+            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+        };
+        let call_pc = loop_pc.union(&callback_lty.tags);
+        if !call_pc.is_subset(callback_pc) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    format!("`List.{verb}` callback cannot run under the list's sensitivity tags"),
+                )
+                .with_span(callback.span),
+            );
+        }
+        if callback_params.len() != params.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!(
+                        "`List.{verb}` callback expects {} parameter(s)",
+                        params.len()
+                    ),
+                )
+                .with_span(callback.span),
+            );
+            return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+        }
+        if verb != "map" && !self.types_compat_no_diag(&ret.ty, &expected_ret) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("`List.{verb}` callback must return {expected_ret:?}"),
+                )
+                .with_span(callback.span),
+            );
+        }
+        let callback_name = self.fresh("list_callback");
+        let list_name = self.fresh("list_input");
+        let item = self.fresh("list_item");
+        let state = self.fresh("list_state");
+        let state_ref = ExecExpr::Var(state.clone());
+        let item_ref = ExecExpr::Var(item.clone());
+        let mut sources = Vec::with_capacity(params.len());
+        if initial.is_some() {
+            sources.push(state_ref.clone());
+        }
+        sources.push(item_ref.clone());
+        let applied_lty = ret.add_tags(&call_pc);
+        let result_tags = loop_pc.union(&applied_lty.tags);
+        if initial.is_some() {
+            params[0].tags = params[0].tags.union(&result_tags);
+        }
+        let applied = ExecExpr::App {
+            fn_expr: Box::new(ExecExpr::Var(callback_name.clone())),
+            args: sources
+                .into_iter()
+                .zip(params.iter().zip(callback_params))
+                .map(|(arg, (src, dst))| {
+                    self.coerce_expr(arg, src, dst, callback.span, "list callback argument")
+                })
+                .collect(),
+        };
+        let (seed, lty, next) = match verb {
+            "fold" => {
+                let Some((seed, seed_lty)) = initial else {
+                    unreachable!("fold arguments are already checked");
+                };
+                let lty = seed_lty.add_tags(&result_tags);
+                (
+                    seed,
+                    lty.clone(),
+                    self.coerce_expr(applied, &applied_lty, &lty, span, "fold accumulator"),
+                )
+            }
+            "any?" | "all?" => {
+                let all = verb == "all?";
+                if !result_tags.is_subset(callback_pc) {
+                    self.diags.push(Diagnostic::error(
+                        DiagCode::PrivacyError,
+                        format!("`List.{verb}` callback must accept the sensitivity tags of its accumulated result"),
+                    ).with_span(callback.span));
+                }
+                let done = ExecExpr::Lit(Literal::Bool(!all));
+                let next = if all {
+                    ExecExpr::IfE {
+                        cond: Box::new(state_ref.clone()),
+                        then_br: Box::new(applied),
+                        else_br: Box::new(done),
+                    }
+                } else {
+                    ExecExpr::IfE {
+                        cond: Box::new(state_ref.clone()),
+                        then_br: Box::new(done),
+                        else_br: Box::new(applied),
+                    }
+                };
+                (
+                    ExecExpr::Lit(Literal::Bool(all)),
+                    LTy::new(Ty::Bool, result_tags),
+                    next,
+                )
+            }
+            "map" | "filter" => {
+                let filtered = verb == "filter";
+                let out_elem = if filtered {
+                    item_lty.add_tags(&applied_lty.tags)
+                } else {
+                    applied_lty
+                };
+                let append = ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::ListAppend),
+                    args: vec![
+                        state_ref.clone(),
+                        if filtered { item_ref } else { applied.clone() },
+                    ],
+                };
+                let next = if filtered {
+                    ExecExpr::IfE {
+                        cond: Box::new(applied),
+                        then_br: Box::new(append),
+                        else_br: Box::new(state_ref.clone()),
+                    }
+                } else {
+                    append
+                };
+                (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::ListLit(out_elem.clone())),
+                        args: Vec::new(),
+                    },
+                    LTy::new(Ty::List(Box::new(out_elem)), result_tags),
+                    next,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let iter = ExecExpr::ForLoop {
+            item_var: item,
+            iter_expr: Box::new(ExecExpr::Var(list_name.clone())),
+            state_vars: vec![(state.clone(), lty.clone())],
+            body: Box::new(ExecExpr::Tuple(vec![next])),
+            after: Box::new(state_ref),
+        };
+        (
+            ExecExpr::LetE {
+                name: list_name,
+                lty: list_lty,
+                bound: Box::new(list),
+                body: Box::new(ExecExpr::LetE {
+                    name: state,
+                    lty: lty.clone(),
+                    bound: Box::new(seed),
+                    body: Box::new(ExecExpr::LetE {
+                        name: callback_name,
+                        lty: callback_lty,
+                        bound: Box::new(callback_expr),
+                        body: Box::new(iter),
+                    }),
+                }),
+            },
+            lty,
+        )
+    }
+
+    fn lower_list_lookup(
+        &mut self,
+        list: ExecExpr,
+        list_lty: LTy,
+        index: Option<(ExecExpr, LTy)>,
+    ) -> ExecExpr {
+        let Ty::List(elem) = &list_lty.ty else {
+            unreachable!("list lookup receiver is already checked");
+        };
+        let list_var = self.fresh("indexed_list");
+        let list_ref = ExecExpr::Var(list_var.clone());
+        let len = ExecExpr::Prim {
+            op: ExecPrimOp::Core(PrimOp::ListLen),
+            args: vec![list_ref.clone()],
+        };
+        let (index, index_lty) = index.unwrap_or_else(|| {
+            (
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::SubInt),
+                    args: vec![len.clone(), ExecExpr::Lit(Literal::int(1i64))],
+                },
+                LTy::new(Ty::Int, list_lty.tags.clone()),
+            )
+        });
+        let index_var = self.fresh("list_index");
+        let index_ref = ExecExpr::Var(index_var.clone());
+        let nth = ExecExpr::Prim {
+            op: ExecPrimOp::Core(PrimOp::ListNth),
+            args: vec![list_ref, index_ref.clone()],
+        };
+        let (some, inner) = if let Ty::Option(inner) = &elem.ty {
+            (nth, inner.as_ref().clone())
+        } else {
+            (
+                ExecExpr::Prim {
+                    op: ExecPrimOp::Core(PrimOp::SomeVal(elem.ty.clone())),
+                    args: vec![nth],
+                },
+                elem.ty.clone(),
+            )
+        };
+        let nonnegative = ExecExpr::Prim {
+            op: ExecPrimOp::Core(PrimOp::Ge),
+            args: vec![index_ref.clone(), ExecExpr::Lit(Literal::int(0i64))],
+        };
+        let below_end = ExecExpr::Prim {
+            op: ExecPrimOp::Core(PrimOp::Lt),
+            args: vec![index_ref, len],
+        };
+        ExecExpr::LetE {
+            name: list_var,
+            lty: list_lty,
+            bound: Box::new(list),
+            body: Box::new(ExecExpr::LetE {
+                name: index_var,
+                lty: index_lty,
+                bound: Box::new(index),
+                body: Box::new(ExecExpr::IfE {
+                    cond: Box::new(ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::AndBool),
+                        args: vec![nonnegative, below_end],
+                    }),
+                    then_br: Box::new(some),
+                    else_br: Box::new(ExecExpr::Lit(Literal::NoneLit(inner))),
+                }),
+            }),
+        }
     }
 
     fn check_field_access_on_val(
@@ -10270,17 +10592,11 @@ impl<'a> Checker<'a> {
                     LTy::new(Ty::Bool, rlty.tags),
                 );
             }
-            (Ty::List(el), "first") => {
-                return (
-                    ExecExpr::Prim {
-                        op: ExecPrimOp::ListFirst,
-                        args: vec![rex],
-                    },
-                    LTy::new(
-                        Ty::Option(Box::new(el.ty.clone())),
-                        rlty.tags.union(&el.tags),
-                    ),
-                );
+            (Ty::List(elem), "first" | "last") => {
+                let ty = LTy::new(list_lookup_type(&elem.ty), rlty.tags.union(&elem.tags));
+                let index = (member.name == "first")
+                    .then(|| (ExecExpr::Lit(Literal::int(0i64)), LTy::public(Ty::Int)));
+                return (self.lower_list_lookup(rex, rlty, index), ty);
             }
             (Ty::List(el), "first!") => {
                 return (
@@ -10896,6 +11212,162 @@ impl<'a> Checker<'a> {
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
         match (ns, method) {
+            ("List", "first" | "last" | "concat" | "map" | "filter" | "fold" | "any?" | "all?") => {
+                let [CallArg::Positional(list), rest @ ..] = args else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`List.{method}` expects a list as its first argument"),
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                let (list, lty) = self.check_expr(list, env, None, pc, scope, ret_ctx);
+                let member = ast::SpannedName {
+                    name: method.to_string(),
+                    span,
+                };
+                if matches!(method, "first" | "last") && rest.is_empty() {
+                    self.check_field_access_on_val(list, lty, &member, span, scope)
+                } else {
+                    self.check_method_call_on_val(
+                        list, lty, &member, rest, span, env, pc, scope, ret_ctx,
+                    )
+                }
+            }
+            ("Math", "sqrt" | "pow" | "exp" | "ln" | "log10") => {
+                let (op, arity) = match method {
+                    "sqrt" => (ExtPrimOp::MathSqrt, 1),
+                    "pow" => (ExtPrimOp::MathPow, 2),
+                    "exp" => (ExtPrimOp::MathExp, 1),
+                    "ln" => (ExtPrimOp::MathLn, 1),
+                    "log10" => (ExtPrimOp::MathLog10, 1),
+                    _ => unreachable!(),
+                };
+                let mut lowered = Vec::with_capacity(arity);
+                let mut tags = pc.clone();
+                for arg in args {
+                    let CallArg::Positional(expr) = arg else {
+                        break;
+                    };
+                    let (value, lty) =
+                        self.check_expr(expr, env, Some(&Ty::Float), pc, scope, ret_ctx);
+                    if lty.ty != Ty::Float {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!("`Math.{method}` expects Float arguments"),
+                            )
+                            .with_span(expr.span),
+                        );
+                    }
+                    tags = tags.union(&lty.tags);
+                    lowered.push(value);
+                }
+                if lowered.len() != arity || args.len() != arity {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`Math.{method}` expects {arity} positional argument(s)"),
+                        )
+                        .with_span(span),
+                    );
+                }
+                (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::Ext(Box::new(op))),
+                        args: lowered,
+                    },
+                    LTy::new(Ty::Float, tags),
+                )
+            }
+            ("Math", "min" | "max") => {
+                let [CallArg::Positional(left), CallArg::Positional(right)] = args else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("`Math.{method}` expects two positional arguments"),
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                let (left_expr, left_lty) = self.check_expr(left, env, None, pc, scope, ret_ctx);
+                let (right_expr, right_lty) =
+                    self.check_expr(right, env, Some(&left_lty.ty), pc, scope, ret_ctx);
+                if left_lty.ty != right_lty.ty
+                    || !matches!(left_lty.ty, Ty::Int | Ty::Decimal | Ty::Float)
+                {
+                    self.diags.push(Diagnostic::error(
+                        DiagCode::TypeError, format!("`Math.{method}` requires two Int, Decimal, or Float values of the same type"),
+                    ).with_span(span));
+                }
+                let result = left_lty.add_tags(&right_lty.tags.union(pc));
+                let left = self.fresh("math_left");
+                let right = self.fresh("math_right");
+                let choose = ExecExpr::IfE {
+                    cond: Box::new(ExecExpr::Prim {
+                        op: ExecPrimOp::Core(if method == "min" {
+                            PrimOp::Le
+                        } else {
+                            PrimOp::Ge
+                        }),
+                        args: vec![ExecExpr::Var(left.clone()), ExecExpr::Var(right.clone())],
+                    }),
+                    then_br: Box::new(ExecExpr::Var(left.clone())),
+                    else_br: Box::new(ExecExpr::Var(right.clone())),
+                };
+                (
+                    ExecExpr::LetE {
+                        name: left,
+                        lty: left_lty,
+                        bound: Box::new(left_expr),
+                        body: Box::new(ExecExpr::LetE {
+                            name: right,
+                            lty: right_lty,
+                            bound: Box::new(right_expr),
+                            body: Box::new(choose),
+                        }),
+                    },
+                    result,
+                )
+            }
+            ("Clock", "fixed") => {
+                if !matches!(scope, LocalScopeKind::Spec) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::CapabilityError,
+                            "`Clock.fixed` is only available in tests and examples",
+                        )
+                        .with_span(span),
+                    );
+                }
+                let timestamp =
+                    extract_one_arg(args, "iso_text").and_then(|expr| match &expr.kind {
+                        ExprKind::Text { value, .. } => {
+                            crate::formats::time::parse_iso_timestamp(value).ok()
+                        }
+                        _ => None,
+                    });
+                let Some(timestamp) = timestamp else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`Clock.fixed` expects an ISO 8601 timestamp string literal",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                };
+                (
+                    ExecExpr::Host {
+                        op: ExecHostOp::Core(HostOp::Ext(Box::new(ExtHostOp::FakeClock))),
+                        args: vec![ExecExpr::Lit(Literal::timestamp(timestamp))],
+                    },
+                    LTy::new(Ty::Clock, pc.clone()),
+                )
+            }
             ("Json", "encode") => {
                 if args.len() != 1 {
                     self.diags.push(
@@ -11836,6 +12308,63 @@ impl<'a> Checker<'a> {
         scope: LocalScopeKind,
         ret_ctx: Option<(&str, Option<&Ty>)>,
     ) -> (ExecExpr, LTy) {
+        if rlty.ty == Ty::Clock {
+            let now = ExecExpr::Host {
+                op: ExecHostOp::Core(HostOp::ClockNow),
+                args: vec![rex],
+            };
+            let tags = rlty.tags.union(pc);
+            match member.name.as_str() {
+                "now" if args.is_empty() => return (now, LTy::new(Ty::Timestamp, tags)),
+                "today" => {
+                    let (tz, tz_lty) = if args.is_empty() {
+                        (
+                            ExecExpr::Lit(Literal::Text("UTC".to_string())),
+                            LTy::public(Ty::Text),
+                        )
+                    } else if let Some(tz) = extract_one_arg(args, "tz") {
+                        let (expr, ty) =
+                            self.check_expr(tz, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                        if ty.ty != Ty::Text {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    DiagCode::TypeError,
+                                    "`clock.today` expects a Text timezone",
+                                )
+                                .with_span(tz.span),
+                            );
+                        }
+                        (expr, ty)
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`clock.today` accepts one `tz:` argument",
+                            )
+                            .with_span(span),
+                        );
+                        return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                    };
+                    return (
+                        ExecExpr::Prim {
+                            op: ExecPrimOp::DateInTz,
+                            args: vec![now, tz],
+                        },
+                        LTy::new(Ty::Date, tags.union(&tz_lty.tags)),
+                    );
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "Clock supports `now()` and `today(tz:)`",
+                        )
+                        .with_span(span),
+                    );
+                    return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
+                }
+            }
+        }
         // Capability methods: Console, ReadFiles, WriteFiles, ReadDB, WriteTable, HttpsAllow.
         match (&rlty.ty, member.name.as_str()) {
             (Ty::Declassify(allows), "approve") => {
@@ -14114,6 +14643,73 @@ impl<'a> Checker<'a> {
                         args: vec![rex, pex],
                     },
                     LTy::new(rlty.ty, rlty.tags.union(&plty.tags)),
+                );
+            }
+            (Ty::List(_), "map" | "filter" | "fold" | "any?" | "all?") => {
+                return self.check_list_transform(
+                    rex,
+                    rlty,
+                    &member.name,
+                    args,
+                    span,
+                    env,
+                    pc,
+                    scope,
+                    ret_ctx,
+                );
+            }
+            (Ty::List(_), "concat") => {
+                let Some(arg) = extract_one_arg(args, "other") else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`List.concat` expects one list argument",
+                        )
+                        .with_span(span),
+                    );
+                    return (rex, rlty);
+                };
+                let (other, other_lty) =
+                    self.check_expr(arg, env, Some(&rlty.ty), pc, scope, ret_ctx);
+                if !self.types_compat_no_diag(&rlty.ty, &other_lty.ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`List.concat` requires lists of the same element type",
+                        )
+                        .with_span(arg.span),
+                    );
+                    return (rex, rlty);
+                }
+                let inner_list = LTy::new(
+                    union_ty_tags(&rlty.ty, &other_lty.ty),
+                    rlty.tags.union(&other_lty.tags).union(pc),
+                );
+                let Ty::List(elem) = &inner_list.ty else {
+                    unreachable!("compatible list types produce a list type");
+                };
+                let result = LTy::new(
+                    Ty::List(Box::new(elem.add_tags(&inner_list.tags))),
+                    inner_list.tags.clone(),
+                );
+                return (
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::Core(PrimOp::ListConcat),
+                        args: vec![ExecExpr::Prim {
+                            op: ExecPrimOp::Core(PrimOp::ListLit(inner_list.clone())),
+                            args: vec![
+                                self.coerce_expr(rex, &rlty, &inner_list, span, "left list"),
+                                self.coerce_expr(
+                                    other,
+                                    &other_lty,
+                                    &inner_list,
+                                    arg.span,
+                                    "right list",
+                                ),
+                            ],
+                        }],
+                    },
+                    result,
                 );
             }
             (Ty::List(el), "append") => {
@@ -18482,6 +19078,13 @@ fn record_assign_lhs(lhs: &Expr, env: &HashMap<Ident, VarBinding>, found: &mut H
             }
         }
         _ => {}
+    }
+}
+
+fn list_lookup_type(elem: &Ty) -> Ty {
+    match elem {
+        Ty::Option(_) => elem.clone(),
+        other => Ty::Option(Box::new(other.clone())),
     }
 }
 

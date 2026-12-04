@@ -1566,7 +1566,11 @@ fn check_ext_prim_op_arith_and_text(
 ) -> Result<LTy, CheckError> {
     match (op, args) {
         (
-            ExtPrimOp::AddFloat | ExtPrimOp::SubFloat | ExtPrimOp::MulFloat | ExtPrimOp::DivFloat,
+            ExtPrimOp::AddFloat
+            | ExtPrimOp::SubFloat
+            | ExtPrimOp::MulFloat
+            | ExtPrimOp::DivFloat
+            | ExtPrimOp::MathPow,
             [
                 LTy {
                     ty: Ty::Float,
@@ -1579,7 +1583,12 @@ fn check_ext_prim_op_arith_and_text(
             ],
         ) => Ok(LTy::new(Ty::Float, t1.union(t2).union(pc))),
         (
-            ExtPrimOp::NegFloat | ExtPrimOp::AbsFloat,
+            ExtPrimOp::NegFloat
+            | ExtPrimOp::AbsFloat
+            | ExtPrimOp::MathSqrt
+            | ExtPrimOp::MathExp
+            | ExtPrimOp::MathLn
+            | ExtPrimOp::MathLog10,
             [
                 LTy {
                     ty: Ty::Float,
@@ -2881,7 +2890,12 @@ fn check_ext_prim_op(
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
     match op {
-        ExtPrimOp::AddFloat
+        ExtPrimOp::MathSqrt
+        | ExtPrimOp::MathPow
+        | ExtPrimOp::MathExp
+        | ExtPrimOp::MathLn
+        | ExtPrimOp::MathLog10
+        | ExtPrimOp::AddFloat
         | ExtPrimOp::SubFloat
         | ExtPrimOp::MulFloat
         | ExtPrimOp::DivFloat
@@ -4276,6 +4290,15 @@ fn check_ext_host_op_fake_io_and_net(
 ) -> Result<LTy, CheckError> {
     let spec_ok = check_in_spec_in_mode(mode, in_spec);
     match (op, args) {
+        (
+            ExtHostOp::FakeClock,
+            [
+                LTy {
+                    ty: Ty::Timestamp,
+                    tags,
+                },
+            ],
+        ) if spec_ok => Ok(LTy::new(Ty::Clock, tags.union(pc))),
         (
             ExtHostOp::FakeArgsOf,
             [
@@ -5793,7 +5816,8 @@ fn check_ext_host_op_with_mode(
             check_s3_op(prog, pc, in_spec, op, args, mode)
         }
         ExtHostOp::WritePrivate(tg) => check_ext_host_op_write_private(prog, pc, *tg, args, mode),
-        ExtHostOp::FakeArgsOf
+        ExtHostOp::FakeClock
+        | ExtHostOp::FakeArgsOf
         | ExtHostOp::ArgsFirst
         | ExtHostOp::FakeFilesInMemory
         | ExtHostOp::FakeWriteFiles { .. }

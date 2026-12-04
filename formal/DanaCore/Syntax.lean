@@ -1085,6 +1085,11 @@ inductive OutlierMethod where
 
 inductive ExtPrimOp where
   -- Float scalar arithmetic & math
+  | mathSqrt
+  | mathPow
+  | mathExp
+  | mathLn
+  | mathLog10
   | addFloat
   | subFloat
   | mulFloat
@@ -1265,6 +1270,7 @@ inductive WritePrivateTarget where
 
 inductive ExtHostOp where
   | writePrivate (target : WritePrivateTarget)
+  | fakeClock
   | fakeArgsOf
   | argsFirst
   | fakeFilesInMemory

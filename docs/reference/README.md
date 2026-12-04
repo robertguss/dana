@@ -52,7 +52,7 @@ Key design rules:
 - **Explicit capabilities, zero ambient authority.** `main` receives every I/O capability as a
   typed parameter (`Args`, `ReadFiles`, `WriteFiles(...)`, `ReadDB(...)`, `WriteTable(...)`,
   `RawReadDB(...)`, `HttpsAllow(...)`, `LocalHttpAllow(...)`, `LocalSocketAllow(...)`, `S3Allow(...)`, `Console`,
-  `Secret(...)`). Functions without capability parameters are **pure** and can run inside
+  `Clock`, `Secret(...)`). Functions without capability parameters are **pure** and can run inside
   vectorized table pipelines.
 - **`main`'s result is the exit code.** `main ... : Int` exits with the integer it returns.
   `main ... : Result(Int, E)` exits with `n` for `Ok(n)`. For `Error(e)` it writes `e` to stderr
@@ -196,6 +196,10 @@ immediately before a closing delimiter, `.`, `|>`, or any binary operator other 
      (or `at_midnight_in_tz(d, tz)`), `.ts.in_tz("America/Chicago") : Text`,
      `.ts.date_in_tz("America/Chicago") : Date`, `ts + dur : Timestamp`, `ts1 - ts2 : Duration`.
 
+With `use Math`, call `Math.sqrt(x)`, `Math.pow(x, y)`, `Math.exp(x)`, `Math.ln(x)`, and
+`Math.log10(x)` on `Float` values. `Math.min(x, y)` and `Math.max(x, y)` accept two values
+of the same numeric type.
+
 <!-- dana-example: fragment -->
 ```dana
 pct = ((active.to_decimal / total.to_decimal) * 100).round(1)
@@ -222,7 +226,12 @@ Dana unifies SQL `NULL`, empty CSV cells, JSON `null`, Parquet nulls, and Excel 
 
 - **Tuples:** `(A, B)`, destructured via `(rows, bad_rows) = ...`.
 - **Lists:** `[1, 2, 3] : List(Int)` with `.size` (or `.len`), `.empty?`, `.first : T?`,
-  `.first! : T`, and immutable `.append(x)`. `List(Text)` also supports `.join(sep)` (or
+  `.last : T?`, `.first! : T`, and immutable `.append(x)` and `.concat(other)`. Index from zero
+  with `xs[i]`. Missing indices return `none`, and an optional element stays optional.
+  Transform elements with `.map(fn)`, keep matching elements with `.filter(fn)`, and combine
+  them left to right with `.fold(initial, fn)`. The fold callback takes the accumulator first.
+  `.any?(fn)` is false for an empty list and `.all?(fn)` is true. With `use List`, the same
+  operations accept the list as their first argument. `List(Text)` also supports `.join(sep)` (or
   `.join(sep: ",")`), concatenating elements with separator `sep` while propagating sensitivity tags.
 - **Maps:** `{"Authorization": "Bearer #{token}"}` or `{requests: 0}` (`Map(K, V)`), indexed
   via `m[key] : V?`.
@@ -1360,6 +1369,24 @@ end
 ```
 
 ---
+A `Clock` capability gives a pipeline a consistent snapshot of the current time.
+`clock.now()` returns a `Timestamp`, and `clock.today(tz: "America/New_York")` returns
+the calendar date in the given timezone. Omit `tz:` to use UTC.
+
+<!-- dana-example: file -->
+```dana
+module ClockDemo
+use Clock
+
+fn current_day(clock: Clock) : Date
+  clock.today(tz: "America/New_York")
+end
+
+test "calendar date follows the timezone"
+  clock = Clock.fixed("2026-10-01T00:30:00Z")
+  assert current_day(clock) == 2026-09-30
+end
+```
 
 ## 11. Modules, Vendoring, REPL & CLI
 

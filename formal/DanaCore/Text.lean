@@ -524,6 +524,11 @@ def decodeDedupeKeep : SExp → Except String DedupeKeep
   | _ => .error "invalid DedupeKeep"
 
 def encodeExtPrimOp : ExtPrimOp → SExp
+  | .mathSqrt => .atom "math-sqrt"
+  | .mathPow => .atom "math-pow"
+  | .mathExp => .atom "math-exp"
+  | .mathLn => .atom "math-ln"
+  | .mathLog10 => .atom "math-log10"
   | .addFloat => .atom "add-float"
   | .subFloat => .atom "sub-float"
   | .mulFloat => .atom "mul-float"
@@ -617,6 +622,11 @@ def encodeExtPrimOp : ExtPrimOp → SExp
   | .reportAddTabs => .atom "report-add-tabs"
 
 def decodeExtPrimOp : SExp → Except String ExtPrimOp
+  | .atom "math-sqrt" => .ok .mathSqrt
+  | .atom "math-pow" => .ok .mathPow
+  | .atom "math-exp" => .ok .mathExp
+  | .atom "math-ln" => .ok .mathLn
+  | .atom "math-log10" => .ok .mathLog10
   | .atom "add-float" => .ok .addFloat
   | .atom "sub-float" => .ok .subFloat
   | .atom "mul-float" => .ok .mulFloat
@@ -853,6 +863,7 @@ def decodePrimOp : SExp → Except String PrimOp
 
 def encodeExtHostOp : ExtHostOp → SExp
   | .writePrivate tgt => .list [.atom "write-private", encodeWritePrivateTarget tgt]
+  | .fakeClock => .atom "fake-clock"
   | .fakeArgsOf => .atom "fake-args-of"
   | .argsFirst => .atom "args-first"
   | .fakeFilesInMemory => .atom "fake-files-in-memory"
@@ -919,6 +930,7 @@ def encodeExtHostOp : ExtHostOp → SExp
 
 def decodeExtHostOp : SExp → Except String ExtHostOp
   | .list [.atom "write-private", tgt] => .writePrivate <$> decodeWritePrivateTarget tgt
+  | .atom "fake-clock" => .ok .fakeClock
   | .atom "fake-args-of" => .ok .fakeArgsOf
   | .atom "args-first" => .ok .argsFirst
   | .atom "fake-files-in-memory" => .ok .fakeFilesInMemory

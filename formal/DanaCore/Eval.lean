@@ -97,7 +97,7 @@ inductive Val where
       (body : Expr) (capturedEnv : List EnvEntry)
   -- First-class capability values
   | capArgs
-  | capClock
+  | capClock (fixed : Option Int)
   | capConsole (h : CapHandle) (allows : TagSet)
   | capReadFiles (h : CapHandle)
   | capWriteFiles (h : CapHandle) (root : String) (allows : TagSet)
@@ -1340,6 +1340,11 @@ def hasDupKeyTuples (cols : List ColSpec) (keyNames : List Ident) :
 
 def evalExtPrimOpArith1 (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op, args with
+  | .mathSqrt, [.float a] => .ok (.float (floatToF64 (Float.sqrt (f64ToFloat a))))
+  | .mathPow, [.float a, .float b] => .ok (.float (floatToF64 (Float.pow (f64ToFloat a) (f64ToFloat b))))
+  | .mathExp, [.float a] => .ok (.float (floatToF64 (Float.exp (f64ToFloat a))))
+  | .mathLn, [.float a] => .ok (.float (floatToF64 (Float.log (f64ToFloat a))))
+  | .mathLog10, [.float a] => .ok (.float (floatToF64 (Float.log10 (f64ToFloat a))))
   | .addFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a + f64ToFloat b)))
   | .subFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a - f64ToFloat b)))
   | .mulFloat, [.float a, .float b] => .ok (.float (floatToF64 (f64ToFloat a * f64ToFloat b)))
@@ -1594,6 +1599,7 @@ def evalExtPrimOpReportMisc (op : ExtPrimOp) (args : List Val) : PrimResult :=
 
 def evalExtPrimOp (op : ExtPrimOp) (args : List Val) : PrimResult :=
   match op with
+  | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
     evalExtPrimOpArith1 op args
@@ -1882,6 +1888,7 @@ def evalExtHostOpWritePrivate (tg : WritePrivateTarget) (args : List Val) (w : W
 
 def evalExtHostOpFakeIO (op : ExtHostOp) (args : List Val) (w : World) : Outcome :=
   match op, args with
+  | .fakeClock, [.timestamp ts] => .ok (.capClock (some ts)) w
   | .fakeArgsOf, [.list _] =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: FakeArgsOf is outside the Lean Core oracle" } w
   | .argsFirst, [.capArgs] =>
@@ -2067,7 +2074,7 @@ def evalExtHostOp (prog : Program) (op : ExtHostOp) (args : List Val) (w : World
   | .fakeS3 _ _ | .s3List | .s3ReadParquet _ =>
     .stopped { kind := .outsideBoundary, message := "outside boundary: S3 I/O is outside the Lean Core oracle" } w
   | .writePrivate tg => evalExtHostOpWritePrivate tg args w
-  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeClock | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
   | .fakeConsoleTables =>
@@ -2089,8 +2096,8 @@ def evalHostOp (prog : Program) (op : HostOp) (args : List Val) (w : World) : Ou
   match op, args with
   | .argsGet, [.capArgs] =>
     .ok (.list (w.args.map Val.text)) w
-  | .clockNow, [.capClock] =>
-    .ok (.timestamp w.clockMicros) w
+  | .clockNow, [.capClock fixed] =>
+    .ok (.timestamp (fixed.getD w.clockMicros)) w
   | .consolePrint, [.capConsole h allows, .text msg] =>
     match checkRuntimeExportGate h allows w with
     | some bug => .stopped bug w
@@ -3833,7 +3840,7 @@ theorem suppressSmallCellsRows_subset {tv : TableVal} {byCols : List Ident} {min
 def buildEntryCapVal (prog : Program) (ty : Ty) : Option Val :=
   match ty with
   | .args => some .capArgs
-  | .clock => some .capClock
+  | .clock => some (.capClock none)
   | .console allows => some (.capConsole .real allows)
   | .readFiles => some (.capReadFiles .real)
   | .writeFiles root allows => some (.capWriteFiles .real root allows)

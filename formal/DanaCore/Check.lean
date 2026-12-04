@@ -326,6 +326,16 @@ def validReportKpiElem (el : LTy) : Bool :=
 def checkExtPrimOpArith1 (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
     Except String LTy :=
   match op, args with
+  | .mathSqrt, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathPow, [.mk .float t1, .mk .float t2] =>
+    .ok (.mk .float ((t1.union t2).union pc))
+  | .mathExp, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathLn, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
+  | .mathLog10, [.mk .float t1] =>
+    .ok (.mk .float (t1.union pc))
   | .addFloat, [.mk .float t1, .mk .float t2]
   | .subFloat, [.mk .float t1, .mk .float t2]
   | .mulFloat, [.mk .float t1, .mk .float t2]
@@ -664,6 +674,7 @@ def checkExtPrimOpReportMisc (prog : Program) (pc : TagSet) (op : ExtPrimOp) (ar
 def checkExtPrimOp (prog : Program) (pc : TagSet) (op : ExtPrimOp) (args : List LTy) :
     Except String LTy :=
   match op with
+  | .mathSqrt | .mathPow | .mathExp | .mathLn | .mathLog10
   | .addFloat | .subFloat | .mulFloat | .divFloat | .negFloat | .absFloat | .absDecimal | .absInt
   | .roundFloat | .roundFloatEven | .roundDecimal | .roundDecimalEven | .ceilFloat | .floorFloat =>
     checkExtPrimOpArith1 pc op args
@@ -1130,6 +1141,9 @@ def checkExtHostOpWritePrivate (prog : Program) (pc : TagSet) (tg : WritePrivate
 def checkExtHostOpFakeIO (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostOp)
     (args : List LTy) : Except String LTy :=
   match op, args with
+  | .fakeClock, [.mk .timestamp ts] =>
+    if inSpec then .ok (.mk .clock (ts.union pc))
+    else .error "fakeClock is only permitted in spec functions"
   | .fakeArgsOf, [.mk (.list (.mk .text elTs)) lTs] =>
     if inSpec then .ok (.mk .args ((elTs.union lTs).union pc))
     else .error "fakeArgsOf is only permitted in spec functions"
@@ -1479,7 +1493,7 @@ def checkExtHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : ExtHostO
   match op with
   | .fakeS3 _ _ | .s3List | .s3ReadParquet _ => checkExtHostOpS3 prog pc inSpec op args
   | .writePrivate tg => checkExtHostOpWritePrivate prog pc tg args
-  | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
+  | .fakeClock | .fakeArgsOf | .argsFirst | .fakeFilesInMemory | .fakeWriteFiles _ _ | .fakeFilesMakeWriter _ _
   | .fakeWriteFilesMap | .fakeWriteFilesPaths | .fakeDbInMemory _ _ | .fakeWriteTable _ _ _ _ _
   | .fakeWriteTableUpsertCount | .fakeWriteTableRowCount | .fakeConsoleLines | .fakeConsoleErrors
   | .fakeConsoleTables =>
