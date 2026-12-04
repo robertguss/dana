@@ -122,7 +122,7 @@ static bool token_continues_after(int tok) {
         case COMMA: case DOT: case ASSIGN: case PIPE:
         case AND: case OR: case NOT: case IS: case QQ:
         case EQ: case NE: case LT: case LE: case GT: case GE:
-        case PLUS: case MINUS: case STAR: case SLASH: case PERCENT:
+        case PLUS: case MINUS: case ARROW: case STAR: case SLASH: case PERCENT:
             return true;
         default:
             return false;
@@ -440,7 +440,7 @@ int dana_lex(void *yylval, DanaLoc *loc, Lexer *lx) {
             return emit(lx, NAME, loc, sl, sc);
         }
 
-        /* Multi-character operators & punctuation. */
+        if (c == '-' && c2 == '>') { advance(lx); advance(lx); return emit(lx, ARROW, loc, sl, sc); }
         if (c == '|' && c2 == '>') { advance(lx); advance(lx); return emit(lx, PIPE, loc, sl, sc); }
         if (c == '?' && c2 == '?') { advance(lx); advance(lx); return emit(lx, QQ, loc, sl, sc); }
         if (c == '.' && c2 == '.') { advance(lx); advance(lx); return emit(lx, DOTDOT, loc, sl, sc); }

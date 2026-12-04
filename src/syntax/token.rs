@@ -120,6 +120,7 @@ pub enum TokenKind {
     Ge,
     Plus,
     Minus,
+    Arrow,
     Star,
     Slash,
     Percent,
@@ -202,6 +203,7 @@ impl TokenKind {
             Self::Ge => "`>=`",
             Self::Plus => "`+`",
             Self::Minus => "`-`",
+            Self::Arrow => "`->`",
             Self::Star => "`*`",
             Self::Slash => "`/`",
             Self::Percent => "`%`",
@@ -234,6 +236,7 @@ impl TokenKind {
                 | Self::Ge
                 | Self::Plus
                 | Self::Minus
+                | Self::Arrow
                 | Self::Star
                 | Self::Slash
                 | Self::Percent

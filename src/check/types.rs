@@ -200,6 +200,8 @@ struct FnSig<'a> {
     is_pure: bool,
     module_idx: usize,
     ast_decl: &'a ast::FnDecl,
+    row_params: Vec<Option<Ident>>,
+    row_ret: Option<Ident>,
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +304,8 @@ struct Checker<'a> {
     const_order: Vec<Ident>,
     fn_sigs: HashMap<Ident, FnSig<'a>>,
     fn_order: Vec<Ident>,
+    row_instances: HashMap<(Ident, Vec<LTy>), Ident>,
+    active_row_templates: HashSet<Ident>,
     checked_funs: HashMap<Ident, ExecFun>,
     in_progress_fns: HashSet<Ident>,
     table_row_schemas: HashMap<Ident, TableTy>,
@@ -354,6 +358,8 @@ impl<'a> Checker<'a> {
             const_order: Vec::new(),
             fn_sigs: HashMap::new(),
             fn_order: Vec::new(),
+            row_instances: HashMap::new(),
+            active_row_templates: HashSet::new(),
             checked_funs: HashMap::new(),
             in_progress_fns: HashSet::new(),
             table_row_schemas: HashMap::new(),
@@ -813,12 +819,48 @@ impl<'a> Checker<'a> {
                 Ty::Tuple(ltys)
             }
             ast::TypeKind::Named { name, args } => self.resolve_named_type(name, args, te.span),
+            ast::TypeKind::Function { params, ret } => {
+                let mut types = Vec::with_capacity(params.len());
+                let mut pc = None;
+                for arg in params {
+                    match arg {
+                        ast::TypeArg::Type(ty) => types.push(LTy::public(self.resolve_type(ty))),
+                        ast::TypeArg::NamedType { ty, tags, .. } => {
+                            types.push(self.resolve_lty(ty, tags));
+                        }
+                        ast::TypeArg::NamedTags { name, tags, .. }
+                            if name.name == "pc" && pc.is_none() =>
+                        {
+                            pc = Some(self.resolve_tags(tags));
+                        }
+                        _ => self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                "`Fn` expects parameter types and an optional `pc: [tags]`",
+                            )
+                            .with_span(te.span),
+                        ),
+                    }
+                }
+                let pc = pc.unwrap_or_default();
+                Ty::Fn {
+                    params: types,
+                    ret: Box::new(LTy::new(self.resolve_type(ret), pc.clone())),
+                    pc,
+                }
+            }
         };
         if te.optional {
             Ty::Option(Box::new(base))
         } else {
             base
         }
+    }
+
+    fn resolve_lty(&mut self, ty: &ast::TypeExpr, tags: &[ast::SpannedName]) -> LTy {
+        let tags = self.resolve_tags(tags);
+        let ty = distribute_tags_into_container_ty(&self.resolve_type(ty), &tags);
+        LTy::new(ty, tags)
     }
 
     fn resolve_named_type(
@@ -1225,7 +1267,7 @@ impl<'a> Checker<'a> {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::TypeError,
-                            "row polymorphism `..R` is not yet supported",
+                            "a row tail must follow the required columns of a function parameter or return type",
                         )
                         .with_span(*rspan),
                     );
@@ -1988,9 +2030,11 @@ impl<'a> Checker<'a> {
             );
         }
         let mut params = Vec::with_capacity(f.params.len());
+        let mut row_params = Vec::with_capacity(f.params.len());
         let mut is_pure = true;
         for p in &f.params {
-            let pty = self.resolve_type(&p.ty);
+            let (pty, tail) = self.resolve_fn_row_type(&p.ty);
+            row_params.push(tail);
             self.check_capability_policy(&pty, p.span);
             if is_capability_ty(&pty) {
                 is_pure = false;
@@ -1999,12 +2043,22 @@ impl<'a> Checker<'a> {
             let pty = distribute_tags_into_container_ty(&pty, &ptags);
             params.push((p.name.name.clone(), LTy::new(pty, ptags)));
         }
-        let ret = f.ret_ty.as_ref().map(|r| {
-            let rtags = self.resolve_tags(&r.tags);
-            let base_rty = self.resolve_type(&r.ty);
-            let rty = distribute_tags_into_container_ty(&base_rty, &rtags);
-            LTy::new(rty, rtags)
-        });
+        let (ret, row_ret) = if let Some(r) = &f.ret_ty {
+            let (ty, tail) = self.resolve_fn_row_type(&r.ty);
+            let tags = self.resolve_tags(&r.tags);
+            let ty = distribute_tags_into_container_ty(&ty, &tags);
+            if let Some(name) = &tail
+                && !row_params.iter().flatten().any(|param| param == name)
+            {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::TypeError, format!("unbound row tail `..{name}`"))
+                        .with_span(r.span),
+                );
+            }
+            (Some(LTy::new(ty, tags)), tail)
+        } else {
+            (None, None)
+        };
         let lowered_name = self.lowered_symbol_name(mod_idx, &f.name.name);
         self.spans
             .push((lowered_name.clone(), f.name.name.clone(), f.span));
@@ -2018,6 +2072,8 @@ impl<'a> Checker<'a> {
                 is_pure,
                 module_idx: mod_idx,
                 ast_decl: f,
+                row_params,
+                row_ret,
             },
         );
     }
@@ -2025,6 +2081,221 @@ impl<'a> Checker<'a> {
     // -----------------------------------------------------------------------
     // Function, Examples, Promise & Test Checking
     // -----------------------------------------------------------------------
+
+    fn resolve_fn_row_type(&mut self, ty: &ast::TypeExpr) -> (Ty, Option<Ident>) {
+        if let ast::TypeKind::Named { name, args } = &ty.kind
+            && name.name == "Table"
+            && !ty.optional
+            && let Some(ast::TypeArg::RowRest { name, .. }) = args.last()
+        {
+            let required = &args[..args.len() - 1];
+            if required
+                .iter()
+                .all(|arg| matches!(arg, ast::TypeArg::NamedType { .. }))
+            {
+                return (
+                    self.resolve_table_type(required, ty.span),
+                    Some(name.name.clone()),
+                );
+            }
+        }
+        (self.resolve_type(ty), None)
+    }
+
+    fn instantiate_row_call(
+        &mut self,
+        mut sig: FnSig<'a>,
+        args: &[(ExecExpr, LTy, Span)],
+    ) -> FnSig<'a> {
+        if sig.params.len() != args.len() || sig.row_params.iter().all(Option::is_none) {
+            return sig;
+        }
+        let mut tails = HashMap::<Ident, Vec<ColSpec>>::new();
+        let template = sig.name.clone();
+        for ((tail, (_, param)), (_, actual, span)) in
+            sig.row_params.iter().zip(&mut sig.params).zip(args)
+        {
+            let Some(tail) = tail else { continue };
+            let (Ty::Table(required), Ty::Table(actual_table)) = (&param.ty, &actual.ty) else {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::TypeError, "open row parameter expects a table")
+                        .with_span(*span),
+                );
+                return sig;
+            };
+            if !table_has_columns(actual_table, required) {
+                self.diags.push(Diagnostic::error(DiagCode::TypeError, format!(
+                    "table argument for `{template}` must contain required columns with the declared types"
+                )).with_span(*span));
+                return sig;
+            }
+            let extra: Vec<_> = actual_table
+                .cols
+                .iter()
+                .filter(|col| required.find_col(&col.name).is_none())
+                .cloned()
+                .collect();
+            if let Some(bound) = tails.get(tail) {
+                if bound.len() != extra.len()
+                    || !bound
+                        .iter()
+                        .zip(&extra)
+                        .all(|(l, r)| l.name == r.name && l.ty == r.ty)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            format!("table arguments for `{template}` disagree on `..{tail}`"),
+                        )
+                        .with_span(*span),
+                    );
+                    return sig;
+                }
+            } else {
+                tails.insert(tail.clone(), extra);
+            }
+            *param = actual.clone();
+        }
+        let key = (
+            template.clone(),
+            sig.params.iter().map(|(_, ty)| ty.clone()).collect(),
+        );
+        if let Some(name) = self.row_instances.get(&key)
+            && let Some(existing) = self.fn_sigs.get(name)
+        {
+            return existing.clone();
+        }
+        if self.active_row_templates.contains(&template) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!("recursive call to `{template}` changes its row type"),
+                )
+                .with_span(sig.ast_decl.span),
+            );
+            return sig;
+        }
+        if let Some(tail) = sig.row_ret.as_ref().and_then(|name| tails.remove(name))
+            && let Some(LTy {
+                ty: Ty::Table(table),
+                ..
+            }) = &mut sig.ret
+        {
+            if tail.iter().any(|col| table.find_col(&col.name).is_some()) {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        format!("row tail in `{template}` overlaps a declared return column"),
+                    )
+                    .with_span(sig.ast_decl.span),
+                );
+                return sig;
+            }
+            table.cols.extend(tail);
+        }
+        sig.name = self.fresh("row_instance");
+        sig.row_params.clear();
+        self.row_instances.insert(key, sig.name.clone());
+        self.fn_sigs.insert(sig.name.clone(), sig.clone());
+        self.active_row_templates.insert(template.clone());
+        sig.ret = self.ensure_fn_checked(&sig.name).or(sig.ret);
+        self.active_row_templates.remove(&template);
+        sig
+    }
+
+    fn lower_named_call(
+        &mut self,
+        sig: FnSig<'a>,
+        args: Vec<(ExecExpr, LTy, Span)>,
+        span: Span,
+        pc: &TagSet,
+    ) -> (ExecExpr, LTy) {
+        let name = &sig.ast_decl.name.name;
+        if !sig.is_pure && !pc.is_empty() {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    format!(
+                        "cannot call impure function `{name}` under sensitive control flow {:?}",
+                        pc.elems()
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        if args.len() != sig.params.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::TypeError,
+                    format!(
+                        "function `{name}` expects {} argument(s), got {}",
+                        sig.params.len(),
+                        args.len()
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        let sig = self.instantiate_row_call(sig, &args);
+        let ret = self
+            .ensure_fn_checked(&sig.name)
+            .or(sig.ret)
+            .unwrap_or_else(|| LTy::public(Ty::Unit));
+        let mut arg_tags = TagSet::empty();
+        let args = args
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (expr, actual, span))| {
+                arg_tags = arg_tags.union(&actual.tags);
+                if let Some((_, expected)) = sig.params.get(idx) {
+                    self.coerce_expr(
+                        expr,
+                        &actual,
+                        expected,
+                        span,
+                        &format!("argument {} of `{name}`", idx + 1),
+                    )
+                } else {
+                    expr
+                }
+            })
+            .collect();
+        (
+            ExecExpr::Call {
+                fn_name: sig.name,
+                args,
+            },
+            taint_return_with_pc(ret, &arg_tags, pc),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "named calls share argument checking for direct, qualified and piped invocations"
+    )]
+    fn check_named_call(
+        &mut self,
+        sig: FnSig<'a>,
+        first: Option<(ExecExpr, LTy, Span)>,
+        args: &[CallArg],
+        span: Span,
+        env: &HashMap<Ident, VarBinding>,
+        pc: &TagSet,
+        scope: LocalScopeKind,
+        ret_ctx: Option<(&str, Option<&Ty>)>,
+    ) -> (ExecExpr, LTy) {
+        let mut checked = Vec::with_capacity(args.len() + usize::from(first.is_some()));
+        checked.extend(first);
+        for arg in args {
+            let expr = match arg {
+                CallArg::Positional(expr) | CallArg::Named { value: expr, .. } => expr,
+            };
+            let expected = sig.params.get(checked.len()).map(|(_, lty)| &lty.ty);
+            let (arg, lty) = self.check_expr(expr, env, expected, pc, scope, ret_ctx);
+            checked.push((arg, lty, expr.span));
+        }
+        self.lower_named_call(sig, checked, span, pc)
+    }
 
     fn ensure_fn_checked(&mut self, name: &str) -> Option<LTy> {
         if let Some(done) = self.checked_funs.get(name) {
@@ -2041,7 +2312,12 @@ impl<'a> Checker<'a> {
         let outer_diags = std::mem::take(&mut self.diags);
         let outer_flow = std::mem::take(&mut self.flow_stack);
         let outer_loops = std::mem::take(&mut self.loop_state_stack);
-        let outer_decl_ret = std::mem::replace(&mut self.current_fn_declared_ret, sig.ret.clone());
+        let declared_ret = if sig.row_ret.is_some() {
+            None
+        } else {
+            sig.ret.clone()
+        };
+        let outer_decl_ret = std::mem::replace(&mut self.current_fn_declared_ret, declared_ret);
         let outer_mod_idx = std::mem::replace(&mut self.current_mod_idx, sig.module_idx);
 
         let mut env: HashMap<Ident, VarBinding> = HashMap::new();
@@ -2079,41 +2355,64 @@ impl<'a> Checker<'a> {
             expected_ret.as_ref(),
             &TagSet::empty(),
             LocalScopeKind::Normal,
-            Some((&ret_label, expected_ret.as_ref())),
+            Some((
+                &ret_label,
+                if sig.row_ret.is_some() {
+                    None
+                } else {
+                    expected_ret.as_ref()
+                },
+            )),
         );
         let fn_flow = self.flow_stack.pop().unwrap_or_default();
         inferred_ret.tags = inferred_ret.tags.union(&fn_flow.ret_tags);
 
         let final_ret = if let Some(declared) = &sig.ret {
-            body_expr = self.coerce_expr(
-                body_expr,
-                &inferred_ret,
-                declared,
-                sig.ast_decl.span,
-                "function return value",
-            );
-            // If no runtime `TableCoerce` was needed (columns/types already match), preserve
-            // the body's exact Core IR `TableTy` metadata (`summarized`, `agg_kind`, `bucketed`)
-            // so `core::check_program` validates pure Core IR v0.1 functions directly.
-            if !matches!(
-                body_expr,
-                ExecExpr::Prim {
-                    op: ExecPrimOp::TableCoerce(_),
-                    ..
+            if sig.row_ret.is_some() {
+                if !matches!((&inferred_ret.ty, &declared.ty), (Ty::Table(actual), Ty::Table(expected))
+                    if actual.cols.len() == expected.cols.len() && table_has_columns(actual, expected))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "function return table does not match its declared row type",
+                        )
+                        .with_span(sig.ast_decl.span),
+                    );
                 }
-            ) && let (Ty::Table(inf_tt), Ty::Table(decl_tt)) = (&inferred_ret.ty, &declared.ty)
-                && inf_tt.row_tags == decl_tt.row_tags
-                && inf_tt.cols.len() == decl_tt.cols.len()
-                && inf_tt
-                    .cols
-                    .iter()
-                    .zip(&decl_tt.cols)
-                    .all(|(a, b)| a.name == b.name && a.tags == b.tags)
-                && inferred_ret.tags == declared.tags
-            {
                 inferred_ret
             } else {
-                declared.clone()
+                body_expr = self.coerce_expr(
+                    body_expr,
+                    &inferred_ret,
+                    declared,
+                    sig.ast_decl.span,
+                    "function return value",
+                );
+                // If no runtime `TableCoerce` was needed (columns/types already match), preserve
+                // the body's exact Core IR `TableTy` metadata (`summarized`, `agg_kind`, `bucketed`)
+                // so `core::check_program` validates pure Core IR v0.1 functions directly.
+                if !matches!(
+                    body_expr,
+                    ExecExpr::Prim {
+                        op: ExecPrimOp::TableCoerce(_),
+                        ..
+                    }
+                ) && let (Ty::Table(inf_tt), Ty::Table(decl_tt)) =
+                    (&inferred_ret.ty, &declared.ty)
+                    && inf_tt.row_tags == decl_tt.row_tags
+                    && inf_tt.cols.len() == decl_tt.cols.len()
+                    && inf_tt
+                        .cols
+                        .iter()
+                        .zip(&decl_tt.cols)
+                        .all(|(a, b)| a.name == b.name && a.tags == b.tags)
+                    && inferred_ret.tags == declared.tags
+                {
+                    inferred_ret
+                } else {
+                    declared.clone()
+                }
             }
         } else {
             inferred_ret
@@ -2157,9 +2456,10 @@ impl<'a> Checker<'a> {
             };
         }
 
-        // Update signature return type so subsequent callers and examples see inferred return type.
-        if let Some(s_entry) = self.fn_sigs.get_mut(name) {
-            s_entry.ret = Some(final_ret.clone());
+        if sig.row_params.iter().all(Option::is_none)
+            && let Some(entry) = self.fn_sigs.get_mut(name)
+        {
+            entry.ret = Some(final_ret.clone());
         }
 
         let exit_tags = if sig.name == "main" {
@@ -2206,7 +2506,11 @@ impl<'a> Checker<'a> {
         self.current_fn_declared_ret = outer_decl_ret;
 
         // Now check inline `examples ... end` blocks (in Spec scope, with the function's final sig visible!).
-        for (idx, (ex_stmts, ex_span)) in example_blocks.into_iter().enumerate() {
+        for (idx, (ex_stmts, ex_span)) in example_blocks
+            .into_iter()
+            .enumerate()
+            .filter(|_| !sig.name.starts_with("__row_instance"))
+        {
             let ex_name = format!("__example_{}_{}", sig.name, idx + 1);
             self.spans
                 .push((ex_name.clone(), format!("{} (example)", sig.name), ex_span));
@@ -4064,60 +4368,131 @@ impl<'a> Checker<'a> {
                     &mut ignored_envs,
                 )
             }
-            ExprKind::Lambda { params, body } => {
-                let mut l_env = env.clone();
-                let mut param_names: HashSet<Ident> = HashSet::new();
-                let mut l_params = Vec::with_capacity(params.len());
-                for p in params {
-                    let pname = match p {
-                        ast::LambdaParam::Name(n) => n.name.clone(),
-                        ast::LambdaParam::Wildcard(_) => self.fresh("wild"),
+            ExprKind::Lambda {
+                params,
+                ret_ty,
+                body,
+            } => {
+                let fn_hint = match expected {
+                    Some(Ty::Option(inner)) => Some(inner.as_ref()),
+                    other => other,
+                };
+                let (expected_params, fn_pc, expected_ret) = match fn_hint {
+                    Some(Ty::Fn {
+                        params,
+                        pc: expected_pc,
+                        ret,
+                    }) => (params.as_slice(), pc.union(expected_pc), Some(&ret.ty)),
+                    _ => (&[][..], pc.clone(), None),
+                };
+                let mut lambda_env = env.clone();
+                let mut param_names = HashSet::new();
+                let mut lambda_params = Vec::with_capacity(params.len());
+                for (idx, param) in params.iter().enumerate() {
+                    let inferred = || {
+                        expected_params
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| LTy::public(Ty::Int))
                     };
-                    param_names.insert(pname.clone());
-                    let plty = LTy::public(Ty::Int);
-                    l_env.insert(
-                        pname.clone(),
+                    let (name, lty) = match param {
+                        ast::LambdaParam::Name(n) => (n.name.clone(), inferred()),
+                        ast::LambdaParam::Typed(p) => {
+                            (p.name.name.clone(), self.resolve_lty(&p.ty, &p.tags))
+                        }
+                        ast::LambdaParam::Wildcard(_) => (self.fresh("wild"), inferred()),
+                    };
+                    if !param_names.insert(name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                DiagCode::TypeError,
+                                format!("duplicate closure parameter `{name}`"),
+                            )
+                            .with_span(expr.span),
+                        );
+                    }
+                    lambda_env.insert(
+                        name.clone(),
                         VarBinding {
-                            lty: plty.clone(),
+                            lty: lty.clone(),
                             mutable: false,
                         },
                     );
-                    l_params.push((pname, plty));
+                    lambda_params.push((name, lty));
                 }
-                // Closures cannot capture mutable `var` bindings (prevents stale-snapshot tag
-                // laundering and hidden mutation side effects across closure boundaries).
                 let mut_captures = collect_captured_mut_vars_lambda(body, env, &param_names);
                 if !mut_captures.is_empty() {
                     self.diags.push(
                         Diagnostic::error(
                             DiagCode::PrivacyError,
                             format!(
-                                "closure cannot capture mutable `var` binding(s) {:?}",
-                                mut_captures
+                                "closure cannot capture mutable `var` binding(s) {mut_captures:?}"
                             ),
                         )
                         .with_span(expr.span),
                     );
                 }
-                let (bex, blty) = match body {
+                let declared_ret = ret_ty
+                    .as_ref()
+                    .map(|r| self.resolve_lty(&r.ty, &r.tags).add_tags(&fn_pc));
+                let expected_ret = declared_ret.as_ref().map(|lty| &lty.ty).or(expected_ret);
+                let ret_label = self.fresh("lambda_ret");
+                let lambda_ctx = Some((ret_label.as_str(), expected_ret));
+                let outer_decl_ret =
+                    std::mem::replace(&mut self.current_fn_declared_ret, declared_ret.clone());
+                let outer_loops = std::mem::take(&mut self.loop_state_stack);
+                let outer_flow = std::mem::take(&mut self.flow_stack);
+                self.flow_stack.push(FlowState::default());
+                let (mut body_expr, mut body_lty) = match body {
                     ast::LambdaBody::Expr(ex) => {
-                        self.check_expr(ex, &l_env, None, pc, scope, ret_ctx)
+                        self.check_expr(ex, &lambda_env, expected_ret, &fn_pc, scope, lambda_ctx)
                     }
-                    ast::LambdaBody::Block(stmts) => {
-                        self.check_block(stmts, &mut l_env, None, pc, scope, ret_ctx)
-                    }
+                    ast::LambdaBody::Block(stmts) => self.check_block(
+                        stmts,
+                        &mut lambda_env,
+                        expected_ret,
+                        &fn_pc,
+                        scope,
+                        lambda_ctx,
+                    ),
                 };
+                let lambda_flow = self.flow_stack.pop().unwrap_or_default();
+                self.flow_stack = outer_flow;
+                self.loop_state_stack = outer_loops;
+                self.current_fn_declared_ret = outer_decl_ret;
+                body_lty.tags = body_lty.tags.union(&lambda_flow.ret_tags).union(&fn_pc);
+                let ret = if let Some(declared) = declared_ret {
+                    body_expr = self.coerce_expr(
+                        body_expr,
+                        &body_lty,
+                        &declared,
+                        expr.span,
+                        "closure return value",
+                    );
+                    declared
+                } else {
+                    body_lty
+                };
+                if expr_jumps_to(&body_expr, &ret_label) {
+                    let name = self.fresh("lambda_result");
+                    body_expr = ExecExpr::Join {
+                        label: ret_label,
+                        params: vec![(name.clone(), ret.clone())],
+                        rhs: Box::new(ExecExpr::Var(name)),
+                        body: Box::new(body_expr),
+                    };
+                }
                 let fn_ty = Ty::Fn {
-                    params: l_params.iter().map(|(_, l)| l.clone()).collect(),
-                    pc: pc.clone(),
-                    ret: Box::new(blty.clone()),
+                    params: lambda_params.iter().map(|(_, lty)| lty.clone()).collect(),
+                    pc: fn_pc.clone(),
+                    ret: Box::new(ret.clone()),
                 };
                 (
                     ExecExpr::Lam {
-                        params: l_params,
-                        pc: pc.clone(),
-                        ret: blty,
-                        body: Arc::new(bex),
+                        params: lambda_params,
+                        pc: fn_pc,
+                        ret,
+                        body: Arc::new(body_expr),
                     },
                     LTy::new(fn_ty, pc.clone()),
                 )
@@ -5179,8 +5554,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
-            // Table pipeline verbs and chart constructors.
-            if let Ty::Table(in_tt) = &cur_lty.ty {
+            if let Ty::Table(in_tt) = &cur_lty.ty
+                && (TABLE_VERBS.contains(&verb.as_str())
+                    || self.resolve_scoped_fn_name(verb).is_none())
+            {
                 let in_tt = in_tt.clone();
                 let observed = observe && valid_prefix;
                 let terminal =
@@ -5532,75 +5909,15 @@ impl<'a> Checker<'a> {
         if let Some(resolved_fname) = self.resolve_scoped_fn_name(fname)
             && let Some(sig) = self.fn_sigs.get(&resolved_fname).cloned()
         {
-            if !sig.is_pure && !pc.is_empty() {
-                self.diags.push(
-                    Diagnostic::error(
-                        DiagCode::PrivacyError,
-                        format!(
-                            "cannot call impure function `{fname}` under sensitive control flow {:?}",
-                            pc.elems()
-                        ),
-                    )
-                    .with_span(span),
-                );
-            }
-            let ret_lty = self
-                .ensure_fn_checked(&resolved_fname)
-                .or(sig.ret)
-                .unwrap_or_else(|| LTy::public(Ty::Unit));
-            let total_args = 1 + rest_args.len();
-            if total_args != sig.params.len() {
-                self.diags.push(
-                    Diagnostic::error(
-                        DiagCode::TypeError,
-                        format!(
-                            "function `{fname}` expects {} argument(s), got {total_args}",
-                            sig.params.len(),
-                        ),
-                    )
-                    .with_span(span),
-                );
-            }
-            let mut lowered_args = Vec::with_capacity(total_args);
-            let mut arg_tags = first_lty.tags.clone();
-            let a0 = if let Some((_, p0)) = sig.params.first() {
-                self.coerce_expr(
-                    first_ex,
-                    &first_lty,
-                    p0,
-                    first_span,
-                    &format!("argument 1 of `{fname}`"),
-                )
-            } else {
-                first_ex
-            };
-            lowered_args.push(a0);
-            for (i, arg) in rest_args.iter().enumerate() {
-                let expr_arg = match arg {
-                    CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
-                };
-                let param_lty = sig.params.get(i + 1).map(|(_, l)| l);
-                let (mut aex, alty) =
-                    self.check_expr(expr_arg, env, param_lty.map(|l| &l.ty), pc, scope, ret_ctx);
-                if let Some(plty) = param_lty {
-                    aex = self.coerce_expr(
-                        aex,
-                        &alty,
-                        plty,
-                        expr_arg.span,
-                        &format!("argument {} of `{fname}`", i + 2),
-                    );
-                }
-                arg_tags = arg_tags.union(&alty.tags);
-                lowered_args.push(aex);
-            }
-            let out_ret = taint_return_with_pc(ret_lty, &arg_tags, pc);
-            return (
-                ExecExpr::Call {
-                    fn_name: fname.to_string(),
-                    args: lowered_args,
-                },
-                out_ret,
+            return self.check_named_call(
+                sig,
+                Some((first_ex, first_lty, first_span)),
+                rest_args,
+                span,
+                env,
+                pc,
+                scope,
+                ret_ctx,
             );
         }
 
@@ -10433,70 +10750,7 @@ impl<'a> Checker<'a> {
             if let Some(resolved_fname) = self.resolve_scoped_fn_name(fname)
                 && let Some(sig) = self.fn_sigs.get(&resolved_fname).cloned()
             {
-                if !sig.is_pure && !pc.is_empty() {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::PrivacyError,
-                            format!(
-                                "cannot call impure function `{fname}` under sensitive control flow {:?}",
-                                pc.elems()
-                            ),
-                        )
-                        .with_span(span),
-                    );
-                }
-                let ret_lty = self
-                    .ensure_fn_checked(&resolved_fname)
-                    .or(sig.ret)
-                    .unwrap_or_else(|| LTy::public(Ty::Unit));
-                if args.len() != sig.params.len() {
-                    self.diags.push(
-                        Diagnostic::error(
-                            DiagCode::TypeError,
-                            format!(
-                                "function `{fname}` expects {} argument(s), got {}",
-                                sig.params.len(),
-                                args.len()
-                            ),
-                        )
-                        .with_span(span),
-                    );
-                }
-                let mut lowered_args = Vec::with_capacity(args.len());
-                let mut arg_tags = TagSet::empty();
-                for (i, arg) in args.iter().enumerate() {
-                    let expr_arg = match arg {
-                        CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
-                    };
-                    let param_lty = sig.params.get(i).map(|(_, l)| l);
-                    let (mut aex, alty) = self.check_expr(
-                        expr_arg,
-                        env,
-                        param_lty.map(|l| &l.ty),
-                        pc,
-                        scope,
-                        ret_ctx,
-                    );
-                    if let Some(plty) = param_lty {
-                        aex = self.coerce_expr(
-                            aex,
-                            &alty,
-                            plty,
-                            expr_arg.span,
-                            &format!("argument {} of `{fname}`", i + 1),
-                        );
-                    }
-                    arg_tags = arg_tags.union(&alty.tags);
-                    lowered_args.push(aex);
-                }
-                let out_ret = taint_return_with_pc(ret_lty, &arg_tags, pc);
-                return (
-                    ExecExpr::Call {
-                        fn_name: resolved_fname.clone(),
-                        args: lowered_args,
-                    },
-                    out_ret,
-                );
+                return self.check_named_call(sig, None, args, span, env, pc, scope, ret_ctx);
             }
         }
 
@@ -11550,70 +11804,8 @@ impl<'a> Checker<'a> {
                     if let Some(sig) = self.fn_sigs.get(&method_key).cloned()
                         && sig.module_idx == mod_idx
                     {
-                        if !sig.is_pure && !pc.is_empty() {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::PrivacyError,
-                                    format!(
-                                        "cannot call impure function `{ns}.{method}` under sensitive control flow {:?}",
-                                        pc.elems()
-                                    ),
-                                )
-                                .with_span(span),
-                            );
-                        }
-                        let ret_lty = self
-                            .ensure_fn_checked(&method_key)
-                            .or(sig.ret)
-                            .unwrap_or_else(|| LTy::public(Ty::Unit));
-                        if args.len() != sig.params.len() {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    DiagCode::TypeError,
-                                    format!(
-                                        "function `{ns}.{method}` expects {} argument(s), got {}",
-                                        sig.params.len(),
-                                        args.len()
-                                    ),
-                                )
-                                .with_span(span),
-                            );
-                        }
-                        let mut lowered_args = Vec::with_capacity(args.len());
-                        let mut arg_tags = TagSet::empty();
-                        for (i, arg) in args.iter().enumerate() {
-                            let expr_arg = match arg {
-                                CallArg::Positional(e) | CallArg::Named { value: e, .. } => e,
-                            };
-                            let param_lty = sig.params.get(i).map(|(_, l)| l);
-                            let (mut aex, alty) = self.check_expr(
-                                expr_arg,
-                                env,
-                                param_lty.map(|l| &l.ty),
-                                pc,
-                                scope,
-                                ret_ctx,
-                            );
-                            if let Some(plty) = param_lty {
-                                aex = self.coerce_expr(
-                                    aex,
-                                    &alty,
-                                    plty,
-                                    expr_arg.span,
-                                    &format!("argument {} of `{ns}.{method}`", i + 1),
-                                );
-                            }
-                            arg_tags = arg_tags.union(&alty.tags);
-                            lowered_args.push(aex);
-                        }
-                        let out_ret = taint_return_with_pc(ret_lty, &arg_tags, pc);
-                        return (
-                            ExecExpr::Call {
-                                fn_name: method_key.clone(),
-                                args: lowered_args,
-                            },
-                            out_ret,
-                        );
+                        return self
+                            .check_named_call(sig, None, args, span, env, pc, scope, ret_ctx);
                     }
                 }
                 self.diags.push(
@@ -17575,6 +17767,62 @@ impl<'a> Checker<'a> {
             context,
         );
 
+        if let (
+            Ty::Fn {
+                params: src,
+                ret: src_ret,
+                ..
+            },
+            Ty::Fn {
+                params: dst,
+                pc,
+                ret: dst_ret,
+            },
+        ) = (&actual.ty, &expected.ty)
+            && actual.ty != expected.ty
+            && self.types_compat_no_diag(&actual.ty, &expected.ty)
+        {
+            let captured = self.fresh("coerced_fn");
+            let params: Vec<_> = dst
+                .iter()
+                .map(|ty| (self.fresh("fn_arg"), ty.clone()))
+                .collect();
+            let args = params
+                .iter()
+                .zip(src)
+                .map(|((name, from), to)| {
+                    self.coerce_expr(
+                        ExecExpr::Var(name.clone()),
+                        &from.add_tags(pc),
+                        to,
+                        span,
+                        context,
+                    )
+                })
+                .collect();
+            let body = self.coerce_expr(
+                ExecExpr::App {
+                    fn_expr: Box::new(ExecExpr::Var(captured.clone())),
+                    args,
+                },
+                &src_ret.add_tags(&pc.union(&actual.tags)),
+                dst_ret,
+                span,
+                context,
+            );
+            return ExecExpr::LetE {
+                name: captured,
+                lty: actual.clone(),
+                bound: Box::new(expr),
+                body: Box::new(ExecExpr::Lam {
+                    params,
+                    pc: pc.clone(),
+                    ret: dst_ret.as_ref().clone(),
+                    body: Arc::new(body),
+                }),
+            };
+        }
+
         // Spec-only `Secret.fake(...)` coercion to a named `Secret("...")` parameter.
         if let (Ty::FakeSecret, Ty::Secret(dst_name)) = (&actual.ty, &expected.ty) {
             if let ExecExpr::Host {
@@ -17799,6 +18047,33 @@ impl<'a> Checker<'a> {
             }
         };
         match (actual_ty, expected_ty) {
+            (
+                Ty::Fn {
+                    params: src,
+                    pc: src_pc,
+                    ret: src_ret,
+                },
+                Ty::Fn {
+                    params: dst,
+                    pc: dst_pc,
+                    ret: dst_ret,
+                },
+            ) => {
+                emit(&mut self.diags, &dst_pc.union(amb_src), src_pc);
+                for (s, d) in src.iter().zip(dst) {
+                    emit(&mut self.diags, &d.tags, &s.tags);
+                    self.check_container_tags(&d.ty, &s.ty, &d.tags, &s.tags, span, context);
+                }
+                emit(&mut self.diags, &src_ret.tags, &dst_ret.tags);
+                self.check_container_tags(
+                    &src_ret.ty,
+                    &dst_ret.ty,
+                    &src_ret.tags,
+                    &dst_ret.tags,
+                    span,
+                    context,
+                );
+            }
             (Ty::List(s_el), Ty::List(d_el)) if !matches!(&s_el.ty, Ty::Data(n) if n == TY_UNRESOLVED_LIST_ELEM) =>
             {
                 let next_s = s_el.tags.union(amb_src);
@@ -17879,6 +18154,25 @@ impl<'a> Checker<'a> {
             return true;
         }
         match (actual, expected) {
+            (
+                Ty::Fn {
+                    params: src,
+                    ret: src_ret,
+                    ..
+                },
+                Ty::Fn {
+                    params: dst,
+                    ret: dst_ret,
+                    ..
+                },
+            ) => {
+                src.len() == dst.len()
+                    && src
+                        .iter()
+                        .zip(dst)
+                        .all(|(s, d)| self.types_compat_no_diag(&d.ty, &s.ty))
+                    && self.types_compat_no_diag(&src_ret.ty, &dst_ret.ty)
+            }
             (Ty::Option(a), Ty::Option(b)) => self.types_compat_no_diag(a, b),
             (
                 Ty::Result {
@@ -18189,6 +18483,14 @@ fn record_assign_lhs(lhs: &Expr, env: &HashMap<Ident, VarBinding>, found: &mut H
         }
         _ => {}
     }
+}
+
+fn table_has_columns(actual: &TableTy, required: &TableTy) -> bool {
+    required.cols.iter().all(|col| {
+        actual
+            .find_col(&col.name)
+            .is_some_and(|provided| provided.ty == col.ty)
+    })
 }
 
 fn taint_return_with_pc(mut ret_lty: LTy, arg_tags: &TagSet, pc: &TagSet) -> LTy {
@@ -19064,9 +19366,10 @@ fn expr_references_ident(expr: &Expr, ident: &str) -> bool {
             }
             stmts_reference_ident(&arm_stmts, ident)
         }
-        ExprKind::Lambda { params, body } => {
+        ExprKind::Lambda { params, body, .. } => {
             let shadowed = params.iter().any(|p| match p {
                 ast::LambdaParam::Name(n) => n.name == ident,
+                ast::LambdaParam::Typed(p) => p.name.name == ident,
                 ast::LambdaParam::Wildcard(_) => false,
             });
             if shadowed {

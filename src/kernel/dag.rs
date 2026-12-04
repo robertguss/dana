@@ -2574,6 +2574,14 @@ fn collect_type_expr_reads(ty: &TypeExpr, reads: &mut HashSet<String>) {
                 }
             }
         }
+        TypeKind::Function { params, ret } => {
+            for param in params {
+                if let TypeArg::Type(ty) | TypeArg::NamedType { ty, .. } = param {
+                    collect_type_expr_reads(ty, reads);
+                }
+            }
+            collect_type_expr_reads(ret, reads);
+        }
         TypeKind::Tuple(elems) => {
             for t in elems {
                 collect_type_expr_reads(t, reads);

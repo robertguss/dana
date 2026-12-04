@@ -62,7 +62,7 @@ static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
 %token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
 %token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
 %token PIPE "|>" QMARK "?" QQ "??"
-%token ASSIGN "="
+%token ASSIGN "=" ARROW "->"
 %token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
 
@@ -327,12 +327,15 @@ test_decl
 type_expr
     : type_atom
     | type_atom QMARK
+    | CAPNAME LPAREN RPAREN ARROW type_expr
+    | CAPNAME LPAREN type_args RPAREN ARROW type_expr
     ;
 
 type_atom
     : CAPNAME
     | CAPNAME LPAREN type_args RPAREN
     | LPAREN type_tuple_items RPAREN
+    | LPAREN type_expr RPAREN
     ;
 
 type_tuple_items
@@ -588,7 +591,8 @@ case_line
 
 lambda_expr
     : FN LPAREN opt_lambda_params RPAREN expr END
-    | FN LPAREN opt_lambda_params RPAREN NL opt_nls stmts END
+    | FN LPAREN opt_lambda_params RPAREN opt_return_type NL opt_nls stmts END
+    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags ASSIGN expr END
     ;
 
 opt_lambda_params
@@ -597,10 +601,14 @@ opt_lambda_params
     ;
 
 lambda_params
+    : lambda_param
+    | lambda_params COMMA lambda_param
+    ;
+
+lambda_param
     : ident
+    | ident COLON type_expr opt_tags
     | UNDERSCORE
-    | lambda_params COMMA ident
-    | lambda_params COMMA UNDERSCORE
     ;
 
 /* Markdown Table Literals */

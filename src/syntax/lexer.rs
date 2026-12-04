@@ -772,6 +772,7 @@ impl<'a> Lexer<'a> {
             let two = match (b, b2) {
                 (b'|', b'>') => Some(TokenKind::Pipe),
                 (b'?', b'?') => Some(TokenKind::QQ),
+                (b'-', b'>') => Some(TokenKind::Arrow),
                 (b'.', b'.') => Some(TokenKind::DotDot),
                 (b'=', b'=') => Some(TokenKind::Eq),
                 (b'!', b'=') => Some(TokenKind::Ne),

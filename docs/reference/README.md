@@ -344,7 +344,11 @@ the operator, never a silently wrong result:
 - **Loops:** `for x in items ... end` (iterates lists or table rows), `while cond ... end`,
   with `break`, `continue`, and `return` supporting optional trailing guards
   (`break if not more`, `return 2 if bad`).
-- **Constants & Lambdas:** `const MAX_ROWS = 1000`, `fn(x) x + 1 end`.
+- **Constants and lambdas:** `const MAX_ROWS = 1000`, `fn(x: Int) x + 1 end`.
+  Use `Fn(Int) -> Int` for a function type and `(Fn(Int) -> Int)?` for an optional function.
+  A function parameter type supplies missing lambda parameter types. An explicit lambda return
+  type follows the closing parenthesis. Start the body on the next line or use `=` for an
+  expression body. A `return` inside a lambda exits that lambda.
 
 <!-- dana-example: fragment -->
 ```dana
@@ -371,6 +375,32 @@ Every `Table(...)` carries a compile-time schema: ordered columns `(name, Scalar
 plus table-level context tags (`row_tags`, `order_tags`). Table pipelines are **strictly pure**
 so Dana can optimize them, push eligible prefixes down into parameterized SQL, and execute
 local stages in parallel 2,048-row columnar batches.
+
+A function parameter can write `Table(active: Bool, ..R)` to accept a table with the required
+columns and any additional columns. Reusing `..R` in its return type preserves the extra
+columns. Each call retains the input column types, nullability, and sensitivity metadata.
+
+<!-- dana-example: file -->
+```dana
+module OpenRows
+
+fn keep_active(rows: Table(active: Bool, ..R)) : Table(active: Bool, ..R)
+  rows |> where(.active)
+end
+
+fn label(f: Fn(Int) -> Text) : Text
+  f(42)
+end
+
+test "open rows and typed callbacks"
+  rows = table
+    | label | active |
+    | "A"   | true   |
+  end
+  assert keep_active(rows).first!.label == "A"
+  assert label(fn (n) "Item #{n}" end) == "Item 42"
+end
+```
 
 ### 6.1 Markdown Table Literals
 

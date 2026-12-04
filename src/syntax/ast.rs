@@ -269,6 +269,10 @@ pub enum TypeKind {
         args: Vec<TypeArg>,
     },
     Tuple(Vec<TypeExpr>),
+    Function {
+        params: Vec<TypeArg>,
+        ret: Box<TypeExpr>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,6 +481,7 @@ pub enum ExprKind {
     },
     Lambda {
         params: Vec<LambdaParam>,
+        ret_ty: Option<Box<ReturnType>>,
         body: LambdaBody,
     },
     TableLit {
@@ -542,6 +547,7 @@ pub enum CaseLine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LambdaParam {
     Name(SpannedName),
+    Typed(Param),
     Wildcard(Span),
 }
 
@@ -792,6 +798,22 @@ fn push_type_children(t: &mut TypeExpr, stack: &mut Vec<AstDropNode>) {
                     TypeArg::Text { .. } | TypeArg::NamedTags { .. } | TypeArg::RowRest { .. } => {}
                 }
             }
+        }
+        TypeKind::Function { params, ret } => {
+            for arg in std::mem::take(params) {
+                if let TypeArg::Type(ty) | TypeArg::NamedType { ty, .. } = arg {
+                    stack.push(AstDropNode::Type(ty));
+                }
+            }
+            let placeholder = TypeExpr {
+                kind: TypeKind::Tuple(Vec::new()),
+                optional: false,
+                span: ret.span,
+            };
+            stack.push(AstDropNode::Type(std::mem::replace(
+                ret.as_mut(),
+                placeholder,
+            )));
         }
         TypeKind::Tuple(ts) => {
             for ty in std::mem::take(ts) {
