@@ -183,3 +183,133 @@ fn mcp_handles_keep_pagination_and_preserve_confidentiality()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn declassify_and_console_cannot_authorize_untrusted_text() {
+    for cap in ["Declassify", "Console"] {
+        let source = format!("module Firewall\nfn f(cap: {cap}(allows: [untrusted]))\n  1\nend\n");
+        let errors = compile(&source).expect_err("integrity cannot be granted at this boundary");
+        assert_eq!(errors[0].code(), DiagCode::PrivacyError, "{errors:?}");
+        compile(&source.replace("untrusted", "pii"))
+            .expect("confidential authorization remains supported");
+    }
+}
+
+#[test]
+fn redaction_clears_both_confidentiality_and_integrity() {
+    let source = r#"
+module Firewall
+schema Rows
+  text: Text [pii, untrusted]
+end
+fn cleaned(rows: Table(Rows)) : Table(text: Text)
+  rows |> redact(.text)
+end
+"#;
+    compile(source).expect("redact replaces the value and clears both tags");
+    assert!(compile(&source.replace(" |> redact(.text)", "")).is_err());
+}
+
+#[test]
+fn csv_sanitization_covers_row_and_order_tags() {
+    for verb in ["where(.taint != \"\")", "sort_by(.taint)"] {
+        let source = format!(
+            "module Firewall\nfn csv(rows: Table(label: Text, taint: Text [untrusted]))\n  (rows |> {verb} |> select(.label)).format_csv()\nend\n"
+        );
+        let errors = compile(&source).expect_err("CSV must sanitize under untrusted rows or order");
+        assert_eq!(errors[0].code(), DiagCode::PrivacyError, "{errors:?}");
+        compile(&source.replace("format_csv()", "format_csv(sanitize_formulas: true)"))
+            .expect("explicit sanitizer permits safe output");
+    }
+}
+
+#[test]
+fn conditional_path_is_rejected_by_the_surface_checker() {
+    let source = r#"
+module Firewall
+schema Rows
+  id: Int
+end
+fn read(files: ReadFiles, flag: Bool [untrusted])
+  if flag
+    files.read_csv("rows.csv", as: Rows)
+  else
+    files.read_csv("trusted.csv", as: Rows)
+  end
+end
+"#;
+    let errors = compile(source).expect_err("untrusted control flow is reflected on paths");
+    assert_eq!(errors[0].code(), DiagCode::PrivacyError, "{errors:?}");
+    compile(&source.replace("Bool [untrusted]", "Bool"))
+        .expect("trusted control flow allows the same paths");
+}
+
+#[test]
+fn console_output_requires_runtime_consent_even_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    use dana::formats::json::to_json_compact;
+    use dana::mcp::{McpConfig, McpServer};
+    let directory = std::env::temp_dir().join(format!("dana-step5-console-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join("rows.csv"), "body\nprivate-value\n")?;
+    std::fs::write(
+        directory.join("console.dana"),
+        r#"
+module Firewall
+schema Rows
+  body: Text [pii]
+end
+fn main(console: Console(allows: [pii]), files: ReadFiles) : Int
+  (rows, _) = try files.read_csv("rows.csv", as: Rows)
+  console.print(rows.first!.body)
+  0
+end
+"#,
+    )?;
+    for authorized in [false, true] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dana"));
+        command
+            .current_dir(&directory)
+            .args(["run", "console.dana"]);
+        if authorized {
+            command.args(["--allow-export", "pii"]);
+        }
+        let output = command.output()?;
+        assert_eq!(
+            output.status.success(),
+            authorized,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).contains("private-value"),
+            authorized
+        );
+    }
+    let server = McpServer::new(McpConfig {
+        work_dir: directory.clone(),
+        ..McpConfig::default()
+    });
+    let frame = server.handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dry_run_script","arguments":{"script":"console.dana"}}}"#).expect("MCP response");
+    let response = to_json_compact(&frame);
+    assert!(!response.contains("private-value"));
+    assert!(response.contains("authorization required"), "{response}");
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn xlsx_sheet_names_are_checked_in_literals_and_variables() {
+    for body in [
+        r##"out.write_xlsx("data.xlsx", sheets: {"#{title}": rows})"##,
+        "sheets = {\"#{title}\": rows}\n  out.write_xlsx(\"data.xlsx\", sheets: sheets)",
+    ] {
+        let source = format!(
+            "module Firewall\nfn workbook(out: WriteFiles(\"out/\", allows: [untrusted]), title: Text [untrusted], rows: Table(id: Int))\n  {body}\nend\n"
+        );
+        let errors = compile(&source).expect_err("sheet names are interpreted");
+        assert_eq!(errors[0].code(), DiagCode::PrivacyError, "{errors:?}");
+        compile(&source.replace("title: Text [untrusted]", "title: Text"))
+            .expect("trusted sheet names work with both map forms");
+    }
+}

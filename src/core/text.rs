@@ -4696,6 +4696,58 @@ pub fn print_program(prog: &Program) -> String {
     with_large_stack(|| print_program_inner(prog))
 }
 
+pub(crate) fn metric_dependency_wire(
+    prog: &Program,
+    root: &str,
+    explicit_schemas: &[String],
+) -> (String, std::collections::BTreeSet<String>) {
+    with_large_stack(|| {
+        let mut decls = std::collections::BTreeMap::<&str, Vec<SExp>>::new();
+        for f in &prog.funs {
+            decls.entry(&f.name).or_default().push(encode_fun_decl(f));
+        }
+        for d in &prog.datas {
+            decls.entry(&d.name).or_default().push(encode_data_decl(d));
+        }
+        for c in &prog.consts {
+            decls.entry(&c.name).or_default().push(encode_const_decl(c));
+        }
+        for sc in &prog.schemas {
+            decls
+                .entry(&sc.name)
+                .or_default()
+                .push(encode_schema_decl(sc));
+        }
+        let mut pending = vec![root];
+        pending.extend(explicit_schemas.iter().map(String::as_str));
+        let mut reachable = std::collections::BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !reachable.insert(name.to_owned()) {
+                continue;
+            }
+            if let Some(decls) = decls.get(name) {
+                let mut expressions: Vec<_> = decls.iter().collect();
+                while let Some(expr) = expressions.pop() {
+                    match expr {
+                        SExp::List(children) => expressions.extend(children),
+                        SExp::Str(symbol) if symbol != name => pending.push(symbol),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reachable.retain(|name| decls.contains_key(name.as_str()));
+        let mut result = String::new();
+        for name in &reachable {
+            for decl in &decls[name.as_str()] {
+                result.push_str(&print_sexp(decl));
+                result.push('\n');
+            }
+        }
+        (result, reachable)
+    })
+}
+
 fn print_program_inner(prog: &Program) -> String {
     let mut custom_tags = vec![atom("custom-tags")];
     custom_tags.extend(prog.tags.iter().map(|t| encode_ident(t)));

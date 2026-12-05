@@ -148,3 +148,115 @@ end
     let errors = compile(source).expect_err("a mean does not restore current row grain");
     assert_eq!(errors[0].code().as_str(), "E0205", "{errors:?}");
 }
+
+#[test]
+fn renamed_and_derived_columns_retain_grain() {
+    for invalid in [
+        "orders |> join_many(lines, on: .id) |> rename(revenue: .total) |> summarize(result: sum(.revenue))",
+        "orders |> join_many(lines, on: .id) |> derive(unit: 1) |> derive(scaled: .total * .unit) |> summarize(result: sum(.scaled))",
+        "orders |> join_many(lines, on: .id) |> derive(unit: 1, scaled: .total * .unit) |> summarize(result: sum(.scaled))",
+        "orders |> join_many(lines, on: .id) |> pivot_longer(cols: [.total, .tax], names_to: \"metric\", values_to: \"value\") |> summarize(result: sum(.value))",
+        "orders |> join_many(lines, on: .id) |> window(avg: rolling_mean(.total, rows: 2), order: .id) |> summarize(result: sum(.avg))",
+        "orders |> group_by(.id) |> summarize(avg: mean(.total)) |> summarize(result: sum(.avg))",
+    ] {
+        let errors = check(invalid).expect_err(invalid);
+        assert_eq!(errors[0].code().as_str(), "E0205", "{invalid}: {errors:?}");
+    }
+    for valid in [
+        "orders |> join_many(lines, on: .id) |> rename(revenue: .tax) |> summarize(result: sum(.revenue))",
+        "orders |> join_many(lines, on: .id) |> derive(rate: .tax, scaled: .total * .rate) |> summarize(result: sum(.scaled))",
+    ] {
+        check(valid).expect(valid);
+    }
+}
+
+#[test]
+fn closure_application_and_loop_carried_values_keep_grain() {
+    let cases = [
+        r#"
+module Grain
+fn total(orders: Table(id: Int, total: Int), lines: Table(id: Int, tax: Int)) : Int
+  f = fn(t: Table(id: Int, total: Int, tax: Int)) : Int
+    t.sum(.total)
+  end
+  f(orders |> join_many(lines, on: .id))
+end
+"#,
+        r#"
+module Grain
+fn total(orders: Table(id: Int, total: Int), lines: Table(id: Int, tax: Int)) : Int
+  var rows = orders
+  for i in [1, 2]
+    rows = rows |> join_many(lines, on: .id) |> select(.id, .total)
+  end
+  rows.sum(.total)
+end
+"#,
+        r#"
+module Grain
+fn total(orders: Table(id: Int, total: Int), lines: Table(id: Int, tax: Int), n: Int) : Int
+  if n <= 0
+    orders.sum(.total)
+  else
+    total(orders |> join_many(lines, on: .id) |> select(.id, .total), lines, n - 1)
+  end
+end
+"#,
+    ];
+    for source in cases {
+        let errors = compile(source).expect_err("grain must survive control flow");
+        assert_eq!(errors[0].code().as_str(), "E0205", "{source}: {errors:?}");
+        let fixed = source.replace("join_many(lines, on: .id)", "join_one(lines, on: .id)");
+        compile(&fixed).expect("non-fanned inputs remain valid");
+    }
+}
+
+#[test]
+fn invalid_unique_promises_are_surface_diagnostics() {
+    for key in ["", ".id, .id"] {
+        let source = format!(
+            "module Grain\nfn keyed(rows: Table(id: Int))\n  promise unique({key})\n  rows\nend\n"
+        );
+        let errors = compile(&source).expect_err("invalid uniqueness promise");
+        assert_eq!(
+            errors[0].code(),
+            dana::base::DiagCode::TypeError,
+            "{errors:?}"
+        );
+        assert!(errors[0].primary().is_some());
+    }
+    compile("module Grain\nfn keyed(rows: Table(id: Int))\n  promise unique(.id)\n  rows\nend\n")
+        .expect("valid uniqueness promise");
+}
+
+#[test]
+fn core_schema_keys_are_checked_by_both_verifiers() {
+    let source = "module Grain\nschema Rows\n  id: Int\n  key .id\nend\n";
+    let checked = compile(source).expect("keyed schema");
+    let mut program = checked.verified_core.expect("Core program");
+    let file = std::env::temp_dir().join(format!("dana-grain-schema-{}.core", std::process::id()));
+    let danacore =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("formal/.lake/build/bin/danacore");
+    for (keys, valid) in [
+        (vec![vec!["id".to_owned()]], true),
+        (vec![vec![]], false),
+        (vec![vec!["id".to_owned(), "id".to_owned()]], false),
+        (vec![vec!["absent".to_owned()]], false),
+    ] {
+        program.schemas[0].keys = keys;
+        assert_eq!(dana::core::check_program(&program).is_ok(), valid);
+        std::fs::write(&file, dana::core::print_program(&program)).expect("Core wire");
+        let output = std::process::Command::new(&danacore)
+            .arg("check")
+            .arg(&file)
+            .output()
+            .expect("built danacore");
+        assert_eq!(
+            output.status.success(),
+            valid,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_file(file).expect("remove fixture");
+}

@@ -3199,7 +3199,7 @@ theorem checkSchema_valid {prog : Program} {sName : Ident} {sDecl : SchemaDecl}
     · rename_i hall
       have h1 := (List.all_eq_true.mp hall) sDecl hmem
       simp only [Bool.and_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none] at h1
-      exact ⟨validTableTy_imp_schemaWf h1.1.1.1.1, h1.1.1.1.2, h1.1.2⟩
+      exact ⟨validTableTy_imp_schemaWf h1.1.1.1.1.1, h1.1.1.1.2, h1.1.2⟩
     · contradiction
 
 theorem quarantineBadRow_schemaWf {prog : Program} (s : TableTy) :

@@ -2347,6 +2347,7 @@ pub struct CompiledMetric {
     pub params: Vec<(Ident, LTy)>,
     pub return_ty: LTy,
     pub metric_sha256: String,
+    pub param_schemas: Vec<Option<Ident>>,
 }
 
 /// Complete lowered Phase 2 executable program.

@@ -285,7 +285,7 @@ def diff (s1 s2 : TagSet) : TagSet :=
   s1.filterTags (fun x => !s2.mem x)
 
 def structurallyCleared (s clears : TagSet) : TagSet :=
-  if s.mem "untrusted" then s.remove "untrusted" else s.diff clears
+  (s.diff clears).remove "untrusted"
 
 def inter (s1 s2 : TagSet) : TagSet :=
   s1.filterTags (fun x => s2.mem x)

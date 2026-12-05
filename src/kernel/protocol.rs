@@ -913,10 +913,19 @@ pub fn cell_value_to_json(
                     ("text", json_str(redacted_marker(&unauth))),
                 ]);
             }
+            let headers = if lty.tags.union(dtags).remove("untrusted").is_empty() {
+                json_arr(headers.iter().map(json_str).collect())
+            } else {
+                json_arr(
+                    (1..=headers.len())
+                        .map(|index| json_str(format!("col_{index}")))
+                        .collect(),
+                )
+            };
             json_obj(vec![
                 ("kind", json_str("dynamic_table")),
                 ("row_count", json_usize(rows.len())),
-                ("headers", json_arr(headers.iter().map(json_str).collect())),
+                ("headers", headers),
                 (
                     "rows",
                     json_arr(

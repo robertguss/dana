@@ -1522,18 +1522,53 @@ fn cmd_run_impl(args: &[String], dry_run: bool) -> i32 {
                 return 1;
             }
         }
-        Some(kp)
+        Some(std::sync::Arc::new(kp))
     } else {
         None
     };
 
-    let attest_sink = if keypair.is_some() {
-        Some(std::sync::Arc::new(std::sync::Mutex::new(
-            crate::runtime::AttestCollector::default(),
-        )))
+    let report_metric_signer = if let Some(key) = &keypair
+        && !lowered.exec.metrics.is_empty()
+    {
+        let directory = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let active_policy = policy_path
+            .clone()
+            .or_else(|| discover_policy_path(directory));
+        let active_lock = lock_path.clone().or_else(|| {
+            crate::db::schema_lock::discover_schema_lock(directory)
+                .ok()
+                .flatten()
+        });
+        let hashes = match crate::metric::metric_input_hashes(
+            &path,
+            &resolved,
+            &sm,
+            active_policy.as_deref(),
+            active_lock.as_deref(),
+        ) {
+            Ok(hashes) => hashes,
+            Err(err) => {
+                eprintln!("{cmd_name}: {err}");
+                return 1;
+            }
+        };
+        Some(crate::metric::ReportMetricSigner {
+            key: std::sync::Arc::clone(key),
+            hashes,
+        })
     } else {
         None
     };
+    let attest_sink = keypair.as_ref().map(|_| {
+        let collector = crate::runtime::AttestCollector {
+            report_metric_signer,
+            ..crate::runtime::AttestCollector::default()
+        };
+        std::sync::Arc::new(std::sync::Mutex::new(collector))
+    });
     let def_cfg = RunConfig::default();
     let cfg = RunConfig {
         args: prog_args,
@@ -4419,15 +4454,24 @@ fn cmd_metric(args: &[String]) -> i32 {
         }
 
         let path = Path::new(file);
-        let schema_lock = load_schema_lock_for(path, None).map_err(|d| d.message().to_owned())?;
-        let policy = load_policy_for(path, None, &mut SourceMap::new())
-            .map_err(|d| d.message().to_owned())?;
-        let (lowered, hash) =
-            crate::metric::load_metric_program(path, policy, schema_lock.as_ref())?;
         let work_dir = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let lock_path = crate::db::schema_lock::discover_schema_lock(work_dir)
+            .map_err(|err| err.to_string())?;
+        let policy_path = discover_policy_path(work_dir);
+        let schema_lock =
+            load_schema_lock_for(path, lock_path.as_deref()).map_err(|d| d.message().to_owned())?;
+        let policy = load_policy_for(path, policy_path.as_deref(), &mut SourceMap::new())
+            .map_err(|d| d.message().to_owned())?;
+        let (lowered, hash) = crate::metric::load_metric_program(
+            path,
+            policy,
+            schema_lock.as_ref(),
+            policy_path.as_deref(),
+            lock_path.as_deref(),
+        )?;
         let config = RunConfig {
             work_dir: Some(work_dir.to_path_buf()),
             confine_read_files: true,
@@ -4557,6 +4601,12 @@ fn cmd_mcp(args: &[String]) -> i32 {
         i += 1;
     }
 
+    let policy_path = policy_path.or_else(|| discover_policy_path(&work_dir));
+    let lock_path = lock_path.or_else(|| {
+        crate::db::schema_lock::discover_schema_lock(&work_dir)
+            .ok()
+            .flatten()
+    });
     let policy = match load_policy_for_dir(&work_dir, policy_path.as_deref()) {
         Ok(p) => p,
         Err(d) => {
@@ -4608,6 +4658,8 @@ fn cmd_mcp(args: &[String]) -> i32 {
             db_bindings,
         },
         signer,
+        policy_path,
+        lock_path,
     ) {
         eprintln!("dana mcp: {e}");
         return 1;
@@ -4630,24 +4682,9 @@ fn load_policy_from_dir_or_ancestors(
     explicit: Option<&Path>,
     sm: &mut SourceMap,
 ) -> Result<Option<Policy>, Diagnostic> {
-    let chosen = match explicit {
-        Some(p) => Some(p.to_path_buf()),
-        None => {
-            let start_dir = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-            let mut found = None;
-            for anc in start_dir.ancestors() {
-                let candidate = anc.join("dana.policy");
-                if candidate.is_file() {
-                    found = Some(candidate);
-                    break;
-                }
-                if anc.join(".git").exists() {
-                    break;
-                }
-            }
-            found
-        }
-    };
+    let chosen = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| discover_policy_path(start_dir));
     let Some(p) = chosen else {
         return Ok(None);
     };
@@ -4659,6 +4696,20 @@ fn load_policy_from_dir_or_ancestors(
     })?;
     let fid = sm.add_file(p.display().to_string(), src.clone());
     parse_policy(fid, &src).map(Some)
+}
+
+fn discover_policy_path(start_dir: &Path) -> Option<PathBuf> {
+    let start_dir = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    for ancestor in start_dir.ancestors() {
+        let path = ancestor.join("dana.policy");
+        if path.is_file() {
+            return Some(path);
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    None
 }
 
 fn expand_dana_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {

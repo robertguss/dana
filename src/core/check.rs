@@ -30,6 +30,7 @@ pub struct CheckError {
     pub message: String,
     pub kind: CheckErrorKind,
     pub function: Option<Ident>,
+    pub(crate) grain_site: Option<(AggOp, Option<Ident>)>,
 }
 
 impl CheckError {
@@ -39,6 +40,7 @@ impl CheckError {
             message: message.into(),
             kind: CheckErrorKind::Other,
             function: None,
+            grain_site: None,
         }
     }
 }
@@ -218,13 +220,13 @@ pub fn valid_ty(prog: &Program, ty: &Ty) -> bool {
                     return false;
                 }
             }
-            Ty::DynamicTable(ts)
-            | Ty::Chart(ts)
-            | Ty::Report(ts)
-            | Ty::Profile(ts)
-            | Ty::Console(ts)
-            | Ty::Declassify(ts) => {
+            Ty::DynamicTable(ts) | Ty::Chart(ts) | Ty::Report(ts) | Ty::Profile(ts) => {
                 if !valid_tag_set(prog, ts) {
+                    return false;
+                }
+            }
+            Ty::Console(ts) | Ty::Declassify(ts) => {
+                if ts.contains("untrusted") || !valid_tag_set(prog, ts) {
                     return false;
                 }
             }
@@ -3699,7 +3701,7 @@ pub fn check_host_op(
     op: &HostOp,
     args: &[LTy],
 ) -> Result<LTy, CheckError> {
-    check_interpreting_args(prog, op, args)?;
+    check_interpreting_args(prog, pc, op, args)?;
     check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::Enforce)
 }
 
@@ -3713,7 +3715,39 @@ pub(crate) fn infer_host_op_lty_for_lowering(
     check_host_op_with_mode(prog, pc, in_spec, op, args, HostCheckMode::LoweringShape)
 }
 
-fn check_interpreting_args(prog: &Program, op: &HostOp, args: &[LTy]) -> Result<(), CheckError> {
+fn check_interpreting_args(
+    prog: &Program,
+    pc: &TagSet,
+    op: &HostOp,
+    args: &[LTy],
+) -> Result<(), CheckError> {
+    if matches!(op, HostOp::DeclassifyApprove(tags) if tags.contains("untrusted"))
+        || args.first().is_some_and(|arg| {
+            matches!(&arg.ty,
+            Ty::Console(tags) | Ty::Declassify(tags) if tags.contains("untrusted"))
+        })
+    {
+        return Err(CheckError {
+            kind: CheckErrorKind::Untrusted,
+            ..CheckError::new("the capability cannot allow or clear [untrusted]")
+        });
+    }
+    fn sheet_names_untrusted(prog: &Program, payload: &LTy) -> bool {
+        let key = match &payload.ty {
+            Ty::Map { key, .. } => Some(key.as_ref()),
+            Ty::Tuple(parts) => {
+                return payload.tags.contains("untrusted")
+                    || parts.iter().step_by(2).any(|part| match &part.ty {
+                        Ty::Map { .. } => sheet_names_untrusted(prog, part),
+                        _ => prog.lty_full_tags(part).contains("untrusted"),
+                    });
+            }
+            _ => None,
+        };
+        key.is_some_and(|k| {
+            payload.tags.contains("untrusted") || prog.lty_full_tags(k).contains("untrusted")
+        })
+    }
     use ExtHostOp as Ext;
     let (path, header) = match op {
         HostOp::ReadCsv(_)
@@ -3754,11 +3788,9 @@ fn check_interpreting_args(prog: &Program, op: &HostOp, args: &[LTy]) -> Result<
         _ => (false, None),
     };
     if matches!(op, HostOp::Ext(op) if **op == ExtHostOp::WritePrivate(WritePrivateTarget::WriteXlsx))
-        && let Some(LTy {
-            ty: Ty::Map { key, .. },
-            ..
-        }) = args.get(2)
-        && prog.lty_full_tags(key).contains("untrusted")
+        && args
+            .get(2)
+            .is_some_and(|payload| sheet_names_untrusted(prog, payload))
     {
         return Err(CheckError {
             kind: CheckErrorKind::Untrusted,
@@ -3767,7 +3799,7 @@ fn check_interpreting_args(prog: &Program, op: &HostOp, args: &[LTy]) -> Result<
     }
     for index in (path.then_some(1)).into_iter().chain(header) {
         if let Some(arg) = args.get(index)
-            && prog.lty_full_tags(arg).contains("untrusted")
+            && (pc.contains("untrusted") || prog.lty_full_tags(arg).contains("untrusted"))
         {
             return Err(CheckError {
                 kind: CheckErrorKind::Untrusted,
@@ -11027,6 +11059,15 @@ fn check_schema_decls(prog: &Program) -> Result<(), CheckError> {
     }
     let ok = prog.schemas.iter().all(|s| {
         valid_table_ty(prog, &s.schema)
+            && s.keys.iter().all(|key| {
+                !key.is_empty()
+                    && distinct_idents(key)
+                    && key.iter().all(|name| {
+                        s.schema
+                            .find_col(name)
+                            .is_some_and(|col| is_equatable_ty(&col.ty.to_ty()))
+                    })
+            })
             && !s.schema.summarized
             && s.schema.grouped_by.is_none()
             && s.schema.distinct_by.is_none()

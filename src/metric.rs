@@ -8,15 +8,17 @@ use crate::attest::{
     AttestationPayload, PARQUET_ATTEST_KEY, SignedReceipt, sign_receipt, unix_timestamp_now,
 };
 use crate::check::vendor::sha256_hex;
-use crate::core::syntax::{LTy, TableTy, Ty};
+use crate::core::syntax::{LTy, Ty};
 use crate::ffi::crypto::Ed25519Keypair;
-use crate::formats::csv::read_csv_stream_with_schema;
+use crate::formats::InputSchema;
+use crate::formats::csv::{CsvReadOptions, read_csv_stream_with_input_schema};
 use crate::formats::json::{
-    JsonValue, json_value_to_dana, parse_json, push_dana_val_as_json, to_json_compact,
+    JsonValue, json_value_to_dana, parse_json, push_dana_val_as_json, read_jsonl_with_input_schema,
+    to_json_compact,
 };
 use crate::lower::LoweredProgram;
-use crate::oracle::value::{TableRow, TableVal, Val};
-use crate::runtime::ir::CompiledMetric;
+use crate::oracle::value::Val;
+use crate::runtime::ir::{CompiledMetric, CompiledSchema, ExecProgram};
 use crate::runtime::{AttestCollector, EvalProgramResult, RunConfig};
 use crate::vm::{VmConfig, eval_exec_entry_vm};
 
@@ -51,12 +53,20 @@ pub(crate) fn metric_info(metric: &CompiledMetric) -> JsonValue {
     ])
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MetricInputHashes {
+    source: String,
+    vendor_lock: Option<String>,
+    schema_lock: Option<String>,
+    policy: Option<String>,
+}
+
 pub(crate) fn evaluate_metric(
     lowered: &LoweredProgram,
     selector: &str,
     arguments: &[(String, JsonValue)],
     mut config: RunConfig,
-    source_sha256: String,
+    hashes: MetricInputHashes,
     signer: Option<&Ed25519Keypair>,
 ) -> Result<(JsonValue, Option<SignedReceipt>), String> {
     let mut candidates = lowered.exec.metrics.iter().filter(|metric| {
@@ -89,10 +99,11 @@ pub(crate) fn evaluate_metric(
     let mut collector = AttestCollector::default();
     let mut prebound = Vec::new();
     for (name, argument) in arguments {
-        let (_, expected) = metric
+        let (index, (_, expected)) = metric
             .params
             .iter()
-            .find(|(param, _)| param == name)
+            .enumerate()
+            .find(|(_, (param, _))| param == name)
             .ok_or_else(|| format!("unknown metric argument {name}"))?;
         if crate::core::check::is_capability_ty(&expected.ty) {
             return Err(format!(
@@ -106,7 +117,12 @@ pub(crate) fn evaluate_metric(
             .full_tags(&lowered.exec.datas)
             .remove("untrusted")
             .is_empty();
+        let schema = metric.param_schemas[index]
+            .as_deref()
+            .and_then(|name| lowered.exec.find_schema(name));
         let value = bind_argument(
+            &lowered.exec,
+            schema,
             name,
             expected,
             argument,
@@ -138,7 +154,7 @@ pub(crate) fn evaluate_metric(
     let mut encoded = String::new();
     push_dana_val_as_json(&mut encoded, &value);
     let value = parse_json(&encoded).map_err(|err| err.to_string())?;
-    let value_text = value.as_str().map_or(encoded.as_str(), |s| s).to_owned();
+    let value_text = to_json_compact(&value);
     let collector = collector
         .lock()
         .map_err(|_| "metric input telemetry is unavailable")?;
@@ -150,30 +166,14 @@ pub(crate) fn evaluate_metric(
         (collector.inputs.as_slice(), collector.suppressed_rows)
     };
     let receipt = if let Some(signer) = signer {
-        let payload = AttestationPayload {
-            schema_version: PARQUET_ATTEST_KEY.to_owned(),
-            artifact_path: format!("{}.{}", metric.module, metric.name),
-            artifact_sha256: sha256_hex(value_text.as_bytes()),
-            source_sha256: Some(source_sha256),
-            vendor_lock_sha256: None,
-            schema_lock_sha256: None,
-            policy_sha256: None,
-            formal_tier: lowered.formal_tier().to_owned(),
-            min_group_size: lowered
-                .exec
-                .policy
-                .as_ref()
-                .and_then(|policy| policy.min_group_size.to_usize()),
-            suppressed_rows,
-            inputs: inputs.to_vec(),
-            provenance_complete: Some(provenance_complete),
-            created_at_unix: unix_timestamp_now(),
-            metric_name: Some(metric.name.clone()),
-            metric_sha256: Some(metric.metric_sha256.clone()),
-            metric_value: Some(value_text),
-            input_rows,
-        };
-        Some(sign_receipt(payload, signer)?)
+        Some(sign_metric_result(
+            metric,
+            value_text,
+            &hashes,
+            &collector,
+            &lowered.exec,
+            signer,
+        )?)
     } else {
         None
     };
@@ -223,6 +223,8 @@ pub(crate) fn evaluate_metric(
 }
 
 fn bind_argument(
+    prog: &ExecProgram,
+    declared: Option<&CompiledSchema>,
     name: &str,
     expected: &LTy,
     argument: &JsonValue,
@@ -230,35 +232,59 @@ fn bind_argument(
     collector: &mut AttestCollector,
 ) -> Result<Val, String> {
     if let Ty::Table(schema) = &expected.ty {
-        let (table, digest) = match argument {
-            JsonValue::Array(rows) => {
-                let table = bind_inline_table(schema, rows)?;
-                (table, sha256_hex(to_json_compact(argument).as_bytes()))
-            }
-            JsonValue::Str(path) => {
-                let path = confined_metric_file(work_dir.unwrap_or_else(|| Path::new(".")), path)?;
-                let bytes =
-                    fs::read(&path).map_err(|err| format!("cannot read table input: {err}"))?;
-                let delimiter = if path.extension().is_some_and(|ext| ext == "tsv") {
-                    b'\t'
-                } else {
-                    b','
+        let input = InputSchema {
+            table: schema,
+            source_names: declared.map_or(&[], |cs| cs.source_names.as_slice()),
+        };
+        let (table, digest) =
+            crate::runtime::exec::with_metric_schema_validator(prog, declared, |validate| {
+                let (table, rejected, digest) = match argument {
+                    JsonValue::Array(rows) => {
+                        let lines = rows
+                            .iter()
+                            .map(to_json_compact)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let (table, rejected) =
+                            read_jsonl_with_input_schema(lines.as_bytes(), input, validate)?;
+                        (
+                            table,
+                            rejected,
+                            sha256_hex(to_json_compact(argument).as_bytes()),
+                        )
+                    }
+                    JsonValue::Str(path) => {
+                        let path =
+                            confined_metric_file(work_dir.unwrap_or_else(|| Path::new(".")), path)?;
+                        let bytes = fs::read(&path)
+                            .map_err(|err| format!("cannot read table input: {err}"))?;
+                        let delimiter = if path.extension().is_some_and(|ext| ext == "tsv") {
+                            b'\t'
+                        } else {
+                            b','
+                        };
+                        let (table, rejected) = read_csv_stream_with_input_schema(
+                            bytes.as_slice(),
+                            input,
+                            delimiter,
+                            CsvReadOptions::default(),
+                            validate,
+                        )?;
+                        (table, rejected, sha256_hex(&bytes))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "table parameter {name} needs JSON rows or a relative CSV/TSV path"
+                        ));
+                    }
                 };
-                let (table, rejected) =
-                    read_csv_stream_with_schema(bytes.as_slice(), schema, delimiter, |_, _| true)?;
                 if !rejected.rows.is_empty() {
                     return Err(format!(
                         "table parameter {name} has rows that do not match the declared schema"
                     ));
                 }
-                (table, sha256_hex(&bytes))
-            }
-            _ => {
-                return Err(format!(
-                    "table parameter {name} needs JSON rows or a relative CSV/TSV path"
-                ));
-            }
-        };
+                Ok((table, digest))
+            })?;
         collector.input_rows = collector.input_rows.saturating_add(table.rows.len());
         collector.inputs.push((name.to_owned(), digest));
         return Ok(Val::Table(table));
@@ -277,51 +303,24 @@ fn bind_argument(
     Ok(val)
 }
 
-fn bind_inline_table(schema: &TableTy, rows: &[JsonValue]) -> Result<TableVal, String> {
-    let rows = rows
-        .iter()
-        .map(|row| {
-            let fields = row
-                .as_object()
-                .ok_or("table input rows must be JSON objects")?;
-            if fields
-                .iter()
-                .any(|(name, _)| schema.find_col(name).is_none())
-            {
-                return Err("table input has a column outside the metric schema".to_owned());
-            }
-            let cells = schema
-                .cols
-                .iter()
-                .map(|col| {
-                    json_value_to_dana(row.get(&col.name), &col.ty).map_err(|_| {
-                        format!(
-                            "table input value for .{} does not match its schema",
-                            col.name
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(TableRow {
-                cells,
-                group_meta: None,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(TableVal {
-        cols: schema.cols.clone(),
-        rows,
-    })
-}
-
 pub(crate) fn confined_metric_file(work_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if !crate::core::check::is_safe_relative_path(name)
+        || Path::new(name).components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err("metric input must remain inside the workspace".to_owned());
+    }
     let root = work_dir
         .canonicalize()
         .map_err(|err| format!("cannot open metric workspace: {err}"))?;
     let path = root
         .join(name)
         .canonicalize()
-        .map_err(|err| format!("cannot open metric input: {err}"))?;
+        .map_err(|_| "metric input is unavailable in the workspace".to_owned())?;
     if !path.starts_with(&root) {
         return Err("metric input must remain inside the workspace".to_owned());
     }
@@ -332,7 +331,9 @@ pub(crate) fn load_metric_program(
     path: &Path,
     policy: Option<crate::core::syntax::Policy>,
     schema_lock: Option<&crate::db::schema_lock::SchemaLockFile>,
-) -> Result<(LoweredProgram, String), String> {
+    policy_path: Option<&Path>,
+    lock_path: Option<&Path>,
+) -> Result<(LoweredProgram, MetricInputHashes), String> {
     use crate::base::{SourceMap, render_diagnostic};
     use crate::check::{check_resolved_with_lock, resolve_path};
     use crate::lower::lower_program;
@@ -354,11 +355,108 @@ pub(crate) fn load_metric_program(
                 .map(|diagnostic| render_diagnostic(diagnostic, &sources))
                 .collect::<String>()
         })?;
-    let source = sources
-        .file(resolved.root().file_id)
-        .ok_or("metric source missing")?;
-    let fingerprint = sha256_hex(source.source.as_bytes());
+    let fingerprint = metric_input_hashes(path, &resolved, &sources, policy_path, lock_path)?;
     let lowered =
         lower_program(checked).map_err(|diagnostic| render_diagnostic(&diagnostic, &sources))?;
     Ok((lowered, fingerprint))
+}
+
+pub(crate) fn metric_input_hashes(
+    path: &Path,
+    resolved: &crate::check::resolve::ResolvedProgram,
+    sources: &crate::base::SourceMap,
+    policy_path: Option<&Path>,
+    lock_path: Option<&Path>,
+) -> Result<MetricInputHashes, String> {
+    let mut module_hashes = resolved
+        .modules
+        .iter()
+        .map(|module| {
+            let source = sources
+                .file(module.file_id)
+                .ok_or("metric module source missing")?;
+            Ok((
+                module.full_name.as_str(),
+                sha256_hex(source.source.as_bytes()),
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    module_hashes.sort_unstable();
+    let mut source = crate::formats::crypto::Sha256::new();
+    for (name, digest) in module_hashes {
+        source.update(name.as_bytes());
+        source.update(b"\0");
+        source.update(digest.as_bytes());
+    }
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let vendor_lock = directory
+        .ancestors()
+        .map(|dir| dir.join("vendor/vendor.lock"))
+        .find(|path| path.is_file());
+    Ok(MetricInputHashes {
+        source: crate::formats::crypto::to_hex_lower(&source.finalize()),
+        vendor_lock: vendor_lock
+            .as_deref()
+            .and_then(crate::attest::sha256_file_hex),
+        schema_lock: lock_path.and_then(crate::attest::sha256_file_hex),
+        policy: policy_path.and_then(crate::attest::sha256_file_hex),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReportMetricSigner {
+    pub key: Arc<Ed25519Keypair>,
+    pub hashes: MetricInputHashes,
+}
+
+pub(crate) fn sign_metric_result(
+    metric: &CompiledMetric,
+    value: String,
+    hashes: &MetricInputHashes,
+    telemetry: &AttestCollector,
+    program: &ExecProgram,
+    signer: &Ed25519Keypair,
+) -> Result<SignedReceipt, String> {
+    let confidential = telemetry.has_confidential_inputs
+        || metric
+            .params
+            .iter()
+            .any(|(_, ty)| !ty.full_tags(&program.datas).remove("untrusted").is_empty());
+    let complete = !telemetry.has_untracked_inputs && !confidential;
+    sign_receipt(
+        AttestationPayload {
+            schema_version: PARQUET_ATTEST_KEY.to_owned(),
+            artifact_path: format!("{}.{}", metric.module, metric.name),
+            artifact_sha256: sha256_hex(value.as_bytes()),
+            source_sha256: Some(hashes.source.clone()),
+            vendor_lock_sha256: hashes.vendor_lock.clone(),
+            schema_lock_sha256: hashes.schema_lock.clone(),
+            policy_sha256: hashes.policy.clone(),
+            formal_tier: "core-v1.0-lean-verified".into(),
+            min_group_size: program
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.min_group_size.to_usize()),
+            suppressed_rows: if confidential {
+                0
+            } else {
+                telemetry.suppressed_rows
+            },
+            inputs: if confidential {
+                Vec::new()
+            } else {
+                telemetry.inputs.clone()
+            },
+            provenance_complete: Some(complete),
+            created_at_unix: unix_timestamp_now(),
+            metric_name: Some(metric.name.clone()),
+            metric_sha256: Some(metric.metric_sha256.clone()),
+            metric_value: Some(value),
+            input_rows: complete.then_some(telemetry.input_rows),
+        },
+        signer,
+    )
 }

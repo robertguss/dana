@@ -83,7 +83,7 @@ def validTy (prog : Program) : Ty → Bool
   | .data name => (prog.findData? name).isSome
   | .table tt => validTableTy prog tt
   | .dynamicTable ts | .chart ts | .report ts | .profile ts
-  | .console ts | .declassify ts => validTagSet prog ts
+  | .console ts | .declassify ts => validTagSet prog ts && !ts.mem "untrusted"
   | .writeFiles _ ts | .httpsAllow _ ts
   | .localHttpAllow _ ts | .localSocketAllow _ ts => validTagSet prog ts
   | .s3Allow target ts => validS3Target target && validTagSet prog ts
@@ -1769,17 +1769,31 @@ private def interpretingArgs : HostOp → List Nat
   | .ext .s3List | .ext (.s3ReadParquet _) => [1]
   | _ => []
 
-private def untrustedHostArg (prog : Program) (op : HostOp) (args : List LTy) : Bool :=
+private def untrustedSheetKey (prog : Program) : LTy → Bool
+  | .mk (.map key _) tags => tags.mem "untrusted" || (prog.ltyFullTags key).mem "untrusted"
+  | key => (prog.ltyFullTags key).mem "untrusted"
+
+private def untrustedSheetKeys (prog : Program) : List LTy → Bool
+  | key :: _ :: rest => untrustedSheetKey prog key || untrustedSheetKeys prog rest
+  | [key] => untrustedSheetKey prog key
+  | [] => false
+
+private def untrustedHostArg (prog : Program) (pc : TagSet) (op : HostOp) (args : List LTy) : Bool :=
   (interpretingArgs op).any (fun index =>
-    args[index]?.any (fun arg => (prog.ltyFullTags arg).mem "untrusted")) ||
+    args[index]?.any (fun arg => pc.mem "untrusted" || (prog.ltyFullTags arg).mem "untrusted")) ||
+  (match op with | .declassifyApprove tags => tags.mem "untrusted" | _ => false) ||
+  args.head?.any (fun arg => match arg.ty with
+    | .console tags | .declassify tags => tags.mem "untrusted"
+    | _ => false) ||
   match op, (args[2]? : Option LTy) with
-  | .ext (.writePrivate .writeXlsx), some (.mk (.map key _) _) =>
-    (prog.ltyFullTags key).mem "untrusted"
+  | .ext (.writePrivate .writeXlsx), some (.mk (.tuple sheets) tags) =>
+    tags.mem "untrusted" || untrustedSheetKeys prog sheets
+  | .ext (.writePrivate .writeXlsx), some payload => untrustedSheetKey prog payload
   | _, _ => false
 
 def checkHostOp (prog : Program) (pc : TagSet) (inSpec : Bool) (op : HostOp)
     (args : List LTy) : Except String LTy :=
-  if untrustedHostArg prog op args then
+  if untrustedHostArg prog pc op args then
     .error "[untrusted] values cannot be used as paths, sheet names, URLs, or headers"
   else checkHostOpTypes prog pc inSpec op args
 
@@ -1801,7 +1815,7 @@ private def untrustedCsvText : Option LTy → Bool
   | some (.mk (.table t) outer) =>
     t.cols.any (fun col =>
       (col.ty == .text || col.ty == .option .text) &&
-      (outer.mem "untrusted" || col.tags.mem "untrusted"))
+      (outer.mem "untrusted" || t.rowTags.mem "untrusted" || t.orderTags.mem "untrusted" || col.tags.mem "untrusted"))
   | _ => false
 
 private def literalTrue : Option Expr → Bool
@@ -3623,6 +3637,8 @@ def checkSchemaDecls (prog : Program) : Except String Unit :=
     .error "duplicate schema names"
   else if prog.schemas.all (fun s =>
       validTableTy prog s.schema &&
+      s.keys.all (fun key => !key.isEmpty && distinctIdents key &&
+        key.all (fun name => s.schema.cols.any (fun col => col.name == name && isEquatableTy col.ty.toTy))) &&
       !s.schema.summarized &&
       s.schema.groupedBy.isNone &&
       s.schema.distinctBy.isNone &&

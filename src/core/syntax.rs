@@ -109,11 +109,7 @@ impl TagSet {
     }
 
     pub(crate) fn structurally_cleared(&self, clears: &Self) -> Self {
-        if self.contains("untrusted") {
-            self.remove("untrusted")
-        } else {
-            self.diff(clears)
-        }
+        self.diff(clears).remove("untrusted")
     }
 
     #[must_use]
@@ -406,7 +402,10 @@ pub(crate) fn untrusted_text_columns(table: &TableTy, outer: &TagSet) -> bool {
     table.cols.iter().any(|col| {
         (col.ty == ScalarTy::Text
             || matches!(&col.ty, ScalarTy::Option(inner) if **inner == ScalarTy::Text))
-            && (outer.contains("untrusted") || col.tags.contains("untrusted"))
+            && (outer.contains("untrusted")
+                || table.row_tags.contains("untrusted")
+                || table.order_tags.contains("untrusted")
+                || col.tags.contains("untrusted"))
     })
 }
 

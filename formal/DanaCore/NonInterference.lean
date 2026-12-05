@@ -23587,9 +23587,8 @@ private theorem plan_ni_step {prog : Program} {L : TagSet} {fuel' : Nat}
                   TagSet.subset_trans (prog.colTags_subset_colFullTags targetCol)
                     (by
                       unfold TagSet.structurallyCleared at hsub
-                      split at hsub
-                      · exact (remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp hsub.1
-                      · exact diff_subset_of_subset_L hclrL hsub.1)
+                      exact diff_subset_of_subset_L hclrL
+                        ((remove_untrusted_subset_iff (untrustedObservable_of_safe hsafeProg)).mp hsub.1))
                 have hcellEq := hr.getElem?_eq hcGet hcOrigLow
                 rw [hg1, hg2] at hcellEq; injection hcellEq with ev; subst ev; rfl
               · have hneName : (c.name == col) = false := by

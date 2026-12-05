@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use crate::core::check::{CheckError, CheckErrorKind};
 use crate::core::syntax::{
     AggOp, CaseArm, DeriveItem, Expr, ExtHostOp, ExtPrimOp, HostOp, Ident, JoinKind, JoinOn, LTy,
@@ -14,7 +16,7 @@ pub enum ColGrain {
     NonAdditiveMean,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Grain {
     row: bool,
     fanned: bool,
@@ -45,7 +47,7 @@ impl Grain {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Table {
     cols: Vec<(Ident, Grain)>,
     keys: Vec<Vec<Ident>>,
@@ -70,15 +72,14 @@ impl Table {
             .iter()
             .find_map(|(col, grain)| (col == name).then_some(*grain))
             .unwrap_or_default()
-            .as_column()
     }
 
     fn put(&mut self, name: Ident, grain: Grain) {
         self.keys.retain(|key| !key.contains(&name));
         if let Some((_, prev)) = self.cols.iter_mut().find(|(col, _)| col == &name) {
-            *prev = grain.as_column();
+            *prev = grain;
         } else {
-            self.cols.push((name, grain.as_column()));
+            self.cols.push((name, grain));
         }
     }
 
@@ -89,7 +90,7 @@ impl Table {
 
     fn rename(&mut self, pairs: &[(Ident, Ident)]) {
         let rename = |name: &mut Ident| {
-            if let Some((_, to)) = pairs.iter().find(|(from, _)| from == name) {
+            if let Some((to, _)) = pairs.iter().find(|(_, from)| from == name) {
                 name.clone_from(to);
             }
         };
@@ -113,21 +114,34 @@ impl Table {
     }
 
     fn merge(mut self, other: &Self) -> Self {
-        for (name, grain) in &other.cols {
-            if let Some((_, prev)) = self.cols.iter_mut().find(|(col, _)| col == name) {
-                *prev = prev.combine(*grain);
-            } else {
-                self.cols.push((name.clone(), *grain));
+        let right_only: Vec<_> = other
+            .cols
+            .iter()
+            .filter(|(name, _)| !self.cols.iter().any(|(left, _)| left == name))
+            .cloned()
+            .collect();
+        for (name, grain) in &mut self.cols {
+            if let Some((_, right)) = other.cols.iter().find(|(right, _)| right == name) {
+                *grain = grain.combine(*right);
             }
         }
+        self.cols.extend(right_only);
         self.keys.retain(|key| other.keys.contains(key));
         self.singleton &= other.singleton;
         self
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(PartialEq, Eq)]
+struct Closure {
+    params: Vec<(Ident, LTy)>,
+    body: Expr,
+    captured: Env,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Value {
+    closures: Vec<Arc<Closure>>,
     grain: Grain,
     table: Option<Table>,
     fields: Vec<Self>,
@@ -165,6 +179,11 @@ impl Value {
 
     fn merge(mut self, other: Self) -> Self {
         self.grain = self.grain.combine(other.grain);
+        for closure in other.closures {
+            if !self.closures.contains(&closure) {
+                self.closures.push(closure);
+            }
+        }
         self.table = match (self.table, other.table) {
             (Some(left), Some(right)) => Some(left.merge(&right)),
             (left, right) => left.or(right),
@@ -207,24 +226,26 @@ fn primitive(op: &PrimOp, args: &[Grain]) -> Grain {
     output
 }
 
-fn aggregate(op: &AggOp, grain: Grain) -> Result<Grain, CheckError> {
+fn aggregate(op: &AggOp, grain: Grain, target: Option<&str>) -> Result<Grain, CheckError> {
     let (kind, message) = match (grain.classification(), op) {
         (ColGrain::FannedOut, AggOp::Sum | AggOp::Mean | AggOp::Stddev | AggOp::Variance) => (
             CheckErrorKind::GrainFanout,
             "aggregate uses a value repeated by row expansion",
         ),
-        (ColGrain::NonAdditiveMean, AggOp::Mean) => (
+        (ColGrain::NonAdditiveMean, AggOp::Sum | AggOp::Mean) => (
             CheckErrorKind::GrainMean,
-            "mean of a previously aggregated mean requires weighting",
+            "aggregate of a previously aggregated mean requires weighting",
         ),
         _ => {
             return Ok(Grain {
+                row: true,
                 mean: *op == AggOp::Mean,
                 ..Grain::default()
             });
         }
     };
     Err(CheckError {
+        grain_site: Some((op.clone(), target.map(str::to_owned))),
         kind,
         ..CheckError::new(message)
     })
@@ -271,7 +292,7 @@ fn join_tables(
         for (table, suffix) in [(&mut left, left_suffix), (&mut right, right_suffix)] {
             let renames: Vec<_> = overlaps
                 .iter()
-                .map(|name| (name.clone(), format!("{name}{suffix}")))
+                .map(|name| (format!("{name}{suffix}"), name.clone()))
                 .collect();
             table.rename(&renames);
         }
@@ -327,9 +348,17 @@ fn full_join_left<'a>(left: &'a Plan, right: &Plan) -> Option<&'a Plan> {
     (a == d && b == c && a_keys == d_keys && b_keys == c_keys).then_some(join)
 }
 
+struct CallState {
+    recurred: bool,
+    name: Ident,
+    args: Value,
+    output: Value,
+}
+
 struct Checker<'a> {
     program: &'a Program,
-    calls: Vec<Ident>,
+    calls: Vec<CallState>,
+    jumps: Vec<(Ident, Option<Value>)>,
 }
 
 impl Checker<'_> {
@@ -337,17 +366,47 @@ impl Checker<'_> {
         let Some(fun) = self.program.find_fun(name) else {
             return Ok(Value::default());
         };
-        if self.calls.iter().any(|active| active == name) {
-            return Ok(args.into_iter().fold(Value::default(), Value::merge));
+        let args = Value::fields(args);
+        if let Some(active) = self
+            .calls
+            .iter_mut()
+            .rev()
+            .find(|active| active.name == name)
+        {
+            active.recurred = true;
+            active.args = std::mem::take(&mut active.args).merge(args);
+            return Ok(active.output.clone());
         }
-        self.calls.push(name.to_owned());
-        let mut env = fun
-            .params
-            .iter()
-            .map(|(name, _)| name.clone())
-            .zip(args)
-            .collect();
-        let result = self.expr(&fun.body, &mut env);
+        let depth = self.calls.len();
+        self.calls.push(CallState {
+            recurred: false,
+            name: name.into(),
+            args,
+            output: Value::default(),
+        });
+        let result = (|| {
+            for _ in 0..128 {
+                let state = &self.calls[depth];
+                let args = state.args.clone();
+                let mut env = fun
+                    .params
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .zip(args.fields.iter().cloned())
+                    .collect();
+                let output = self.expr(&fun.body, &mut env)?;
+                let state = &mut self.calls[depth];
+                if !state.recurred {
+                    return Ok(output);
+                }
+                let output = state.output.clone().merge(output);
+                if state.args == args && state.output == output {
+                    return Ok(output);
+                }
+                state.output = output;
+            }
+            Err(CheckError::new("recursive grain analysis did not converge"))
+        })();
         self.calls.pop();
         result.map_err(|mut err| {
             if err.function.is_none() {
@@ -424,6 +483,17 @@ impl Checker<'_> {
                         then_value.grain = then_value.grain.combine(condition);
                         frames.push(Frame::Branch(then_value));
                         expr = else_br;
+                    }
+                    Expr::CaseE { scrut, arms }
+                        if !arms.is_empty() && arms.iter().all(|arm| arm.binders.is_empty()) =>
+                    {
+                        let mut value = self.expr(scrut, env)?;
+                        value = Value::scalar(value.grain);
+                        for arm in &arms[1..] {
+                            value = value.merge(self.expr(&arm.body, env)?);
+                        }
+                        frames.push(Frame::Branch(value));
+                        expr = &arms[0].body;
                     }
                     Expr::LetE {
                         name,
@@ -508,53 +578,79 @@ impl Checker<'_> {
                 result
             }
             Expr::Join {
-                params, rhs, body, ..
+                label,
+                params,
+                rhs,
+                body,
             } => {
-                let value = self.expr(body, env)?;
-                let prev_len = env.len();
-                let actuals = &value.fields;
-                env.extend(params.iter().enumerate().map(|(index, (name, lty))| {
-                    (
-                        name.clone(),
-                        actuals
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_else(|| Value::from_type(lty)),
-                    )
-                }));
-                let end = self.expr(rhs, env);
-                env.truncate(prev_len);
-                end?.merge(value)
+                let index = self.jumps.len();
+                self.jumps.push((label.clone(), None));
+                let result = (|| {
+                    let mut result = self.expr(body, env)?;
+                    for _ in 0..128 {
+                        let Some(state) = self.jumps[index].1.clone() else {
+                            return Ok(result);
+                        };
+                        let mut rhs_env = env.clone();
+                        rhs_env.extend(
+                            params
+                                .iter()
+                                .map(|(name, _)| name.clone())
+                                .zip(state.fields.iter().cloned()),
+                        );
+                        result = result.merge(self.expr(rhs, &mut rhs_env)?);
+                        if self.jumps[index].1.as_ref() == Some(&state) {
+                            return Ok(result);
+                        }
+                    }
+                    Err(CheckError::new("loop grain analysis did not converge"))
+                })();
+                self.jumps.truncate(index);
+                result?
             }
             Expr::Call { fn_name, args } => {
                 let args = self.args(args, env)?;
                 self.call(fn_name, args)?
             }
-            Expr::Lam { params, body, .. } => {
-                let prev_len = env.len();
-                env.extend(
-                    params
-                        .iter()
-                        .map(|(name, lty)| (name.clone(), Value::from_type(lty))),
-                );
-                let result = self.expr(body, env);
-                env.truncate(prev_len);
-                result?
-            }
+            Expr::Lam { params, body, .. } => Value {
+                closures: vec![Arc::new(Closure {
+                    params: params.clone(),
+                    body: body.as_ref().clone(),
+                    captured: env.clone(),
+                })],
+                ..Value::default()
+            },
             Expr::App { fn_expr, args } => {
+                let function = self.expr(fn_expr, env)?;
                 let args = self.args(args, env)?;
-                if let Expr::Lam { params, body, .. } = fn_expr.as_ref() {
-                    let prev_len = env.len();
-                    env.extend(params.iter().map(|(name, _)| name.clone()).zip(args));
-                    let result = self.expr(body, env);
-                    env.truncate(prev_len);
-                    result?
-                } else {
-                    self.expr(fn_expr, env)?
-                        .merge(args.into_iter().fold(Value::default(), Value::merge))
+                let mut result = Value::default();
+                for closure in function.closures {
+                    let mut captured = closure.captured.clone();
+                    captured.extend(
+                        closure
+                            .params
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .zip(args.iter().cloned()),
+                    );
+                    result = result.merge(self.expr(&closure.body, &mut captured)?);
                 }
+                result
             }
-            Expr::Tuple(args) | Expr::Jump { args, .. } => Value::fields(self.args(args, env)?),
+            Expr::Tuple(args) => Value::fields(self.args(args, env)?),
+            Expr::Jump { label, args } => {
+                let value = Value::fields(self.args(args, env)?);
+                if let Some((_, state)) =
+                    self.jumps.iter_mut().rev().find(|(name, _)| name == label)
+                {
+                    *state = Some(
+                        state
+                            .take()
+                            .map_or_else(|| value.clone(), |prev| prev.merge(value.clone())),
+                    );
+                }
+                Value::default()
+            }
             Expr::Ctor { args, .. } => Value::fields(self.args(args, env)?),
             Expr::Proj { tup, idx } => {
                 let value = self.expr(tup, env)?;
@@ -631,6 +727,45 @@ impl Checker<'_> {
         args.iter().map(|arg| self.expr(arg, env)).collect()
     }
 
+    fn union_plan(
+        &mut self,
+        plan: &Plan,
+        env: &mut Env,
+        full: Option<&Plan>,
+    ) -> Result<Table, CheckError> {
+        enum Work<'a> {
+            Visit(&'a Plan, Option<&'a Plan>),
+            Merge,
+        }
+        let mut work = vec![Work::Visit(plan, full)];
+        let mut tables = Vec::<Table>::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Work::Visit(Plan::Union { left, right }, full) => {
+                    work.push(Work::Merge);
+                    work.push(Work::Visit(right, full));
+                    work.push(Work::Visit(left, full_join_left(left, right)));
+                }
+                Work::Visit(plan, full) => tables.push(self.plan(plan, env, full)?),
+                Work::Merge => {
+                    let right = tables
+                        .pop()
+                        .ok_or_else(|| CheckError::new("missing right union input"))?;
+                    let left = tables
+                        .pop()
+                        .ok_or_else(|| CheckError::new("missing left union input"))?;
+                    let mut merged = left.merge(&right);
+                    merged.keys.clear();
+                    merged.singleton = false;
+                    tables.push(merged);
+                }
+            }
+        }
+        tables
+            .pop()
+            .ok_or_else(|| CheckError::new("missing union result"))
+    }
+
     fn plan(
         &mut self,
         plan: &Plan,
@@ -668,15 +803,14 @@ impl Checker<'_> {
             }
             Plan::Derive { input, items } => {
                 let mut table = child(self, input, env)?;
-                let original = table.clone();
                 for item in items {
                     match item {
                         DeriveItem::ColExpr { name, expr } => {
-                            table.put(name.clone(), self.row(expr, &original, env)?);
+                            table.put(name.clone(), self.row(expr, &table, env)?);
                         }
                         DeriveItem::BucketCol { name, source, .. }
                         | DeriveItem::CoarsenCol { name, source, .. } => {
-                            table.put(name.clone(), original.column(source));
+                            table.put(name.clone(), table.column(source));
                         }
                     }
                 }
@@ -747,13 +881,7 @@ impl Checker<'_> {
                 }
                 join_tables(l, r, on, suffixes, fan_l, fan_r)
             }
-            Plan::Union { left, right } => {
-                let left = self.plan(left, env, full_join_left(left, right))?;
-                let mut merged = left.merge(&child(self, right, env)?);
-                merged.keys.clear();
-                merged.singleton = false;
-                merged
-            }
+            Plan::Union { .. } => return self.union_plan(plan, env, full),
             Plan::GroupBy { input, keys } => {
                 let mut table = child(self, input, env)?;
                 table.grouped.clone_from(keys);
@@ -776,7 +904,10 @@ impl Checker<'_> {
                         .arg
                         .as_ref()
                         .map_or_else(|| Ok(Grain::default()), |arg| self.row(arg, &table, env))?;
-                    output.put(item.name.clone(), aggregate(&item.op, grain)?);
+                    output.put(
+                        item.name.clone(),
+                        aggregate(&item.op, grain, Some(&item.name))?,
+                    );
                 }
                 output
             }
@@ -786,9 +917,8 @@ impl Checker<'_> {
                 drops,
             } => {
                 let mut table = child(self, input, env)?;
-                let original = table.clone();
                 for (name, expr, _) in derives {
-                    table.put(name.clone(), self.row(expr, &original, env)?);
+                    table.put(name.clone(), self.row(expr, &table, env)?);
                 }
                 table.retain(|name| !drops.iter().any(|drop| drop == name));
                 table
@@ -800,9 +930,11 @@ impl Checker<'_> {
                         WindowFn::Lag { col, .. }
                         | WindowFn::Lead { col, .. }
                         | WindowFn::RunningSum { col } => table.column(col),
-                        WindowFn::RowNumber
-                        | WindowFn::Rank { .. }
-                        | WindowFn::RollingMean { .. } => Grain::default(),
+                        WindowFn::RollingMean { col, .. } => Grain {
+                            mean: false,
+                            ..table.column(col)
+                        },
+                        WindowFn::RowNumber | WindowFn::Rank { .. } => Grain::default().as_column(),
                     };
                     table.put(item.name.clone(), grain);
                 }
@@ -811,7 +943,7 @@ impl Checker<'_> {
             Plan::Unnest { input, col, .. } => {
                 let mut table = child(self, input, env)?;
                 for (name, grain) in &mut table.cols {
-                    grain.fanned = name != col;
+                    grain.fanned |= name != col;
                 }
                 table.keys.clear();
                 table.singleton = false;
@@ -826,16 +958,18 @@ impl Checker<'_> {
             } => {
                 let mut table = child(self, input, env)?;
                 let mean = cols.iter().any(|name| table.column(name).mean);
+                let fanned = cols.iter().any(|name| table.column(name).fanned);
                 table.retain(|name| !cols.iter().any(|col| col == name));
                 for (_, grain) in &mut table.cols {
                     grain.fanned = true;
                 }
-                table.put(names_to.clone(), Grain::default());
+                table.put(names_to.clone(), Grain::default().as_column());
                 table.put(
                     values_to.clone(),
                     Grain {
+                        row: true,
+                        fanned,
                         mean,
-                        ..Grain::default()
                     },
                 );
                 table.keys.clear();
@@ -905,11 +1039,14 @@ fn primitive_value(op: &PrimOp, values: Vec<Value>) -> Result<Value, CheckError>
                     .first()
                     .and_then(|v| v.table.as_ref())
                     .map_or_else(Grain::default, |table| table.column(col));
-                return aggregate(&agg, grain).map(Value::scalar);
+                return aggregate(&agg, grain, Some(col)).map(Value::scalar);
             }
             ExtPrimOp::TableCoerce(schema) => {
                 let mut value = values.into_iter().next().unwrap_or_default();
                 if let Some(table) = &mut value.table {
+                    table
+                        .keys
+                        .retain(|key| key.iter().all(|col| schema.find_col(col).is_some()));
                     table.cols = schema
                         .cols
                         .iter()
@@ -970,6 +1107,7 @@ pub(crate) fn check_program_grain(program: &Program) -> Result<(), CheckError> {
     let mut checker = Checker {
         program,
         calls: Vec::new(),
+        jumps: Vec::new(),
     };
     for fun in &program.funs {
         checker.call(

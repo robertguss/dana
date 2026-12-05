@@ -1709,8 +1709,9 @@ workspace, never from the artifact's directory. `files.read_csv` and `files.read
 #### Versioned metrics
 
 A metric takes scalar values, tables, or read-only capabilities and declares a public scalar
-return type. Dana functions call metrics by name. The metric version is the SHA-256 of its
-canonical declaration and body.
+return type. Dana functions call metrics by name. The metric hash covers its canonical
+declaration and the reachable functions, constants, and schema definitions. Receipts
+also fingerprint resolved module sources and the active policy and lock files.
 
 ```dana
 module Metrics
@@ -1739,8 +1740,9 @@ MCP signing keys must live outside the served workspace. MCP `list_metrics` take
 `inputs` object. It returns the typed value, version, verification tier, input telemetry and a
 signed `dana.attestation.v1` receipt. For an evaluation whose row count is unavailable, such as a
 query pushed to a database, `input_rows` is null. Public metric receipts withhold provenance
-derived from confidential inputs. A report renderer given signed metric receipts displays an
-expandable receipt on KPI cards whose label and value match the metric name and value.
+derived from confidential inputs. When you run an HTML report with `dana run --attest`,
+its KPI cards show expandable receipts when their labels and values match metrics the
+report evaluated. The receipt stores the value as JSON so strings and null stay distinct.
 
 **Verification tier:** every valid Dana program compiles totally to **Core IR v1.0** and is
 verified unconditionally by `core::check_program` (`core-v1.0-lean-verified`), matching the Lean 4

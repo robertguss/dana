@@ -275,7 +275,14 @@ fn render_html_block(
                 }
                 for receipt in receipts.iter().filter(|receipt| {
                     receipt.payload.metric_name.as_ref() == Some(label)
-                        && receipt.payload.metric_value.as_ref() == Some(value)
+                        && receipt
+                            .payload
+                            .metric_value
+                            .as_deref()
+                            .is_some_and(|encoded| {
+                                crate::formats::json::parse_json(encoded)
+                                    .is_ok_and(|parsed| parsed.as_str().unwrap_or(encoded) == value)
+                            })
                 }) {
                     let _ = write!(
                         out,

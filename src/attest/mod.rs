@@ -823,6 +823,12 @@ pub(crate) fn load_verified_artifact(
     };
 
     let receipt = parse_receipt_json(&receipt_json)?;
+    if receipt.payload.metric_name.is_some()
+        || receipt.payload.metric_sha256.is_some()
+        || receipt.payload.metric_value.is_some()
+    {
+        return Err("metric receipts cannot verify file artifacts".to_owned());
+    }
     verify_receipt_signature_trusted(&receipt, trusted_pubkeys)?;
     if receipt.payload.artifact_sha256 != actual_digest {
         return Err(format!(
