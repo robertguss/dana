@@ -2552,6 +2552,11 @@ impl<'a> Checker<'a> {
             table.cols.extend(tail);
         }
         sig.name = self.fresh("row_instance");
+        self.spans.push((
+            sig.name.clone(),
+            sig.ast_decl.name.name.clone(),
+            sig.ast_decl.span,
+        ));
         sig.row_params.clear();
         self.row_instances.insert(key, sig.name.clone());
         self.fn_sigs.insert(sig.name.clone(), sig.clone());

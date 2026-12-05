@@ -260,3 +260,21 @@ fn core_schema_keys_are_checked_by_both_verifiers() {
     }
     std::fs::remove_file(file).expect("remove fixture");
 }
+
+#[test]
+fn row_polymorphic_grain_diagnostics_point_to_the_aggregate() {
+    let source = r#"
+module Grain
+fn total(rows: Table(total: Int, ..R)) : Int
+  rows.sum(.total)
+end
+fn audited(orders: Table(id: Int, total: Int), lines: Table(id: Int, tax: Int)) : Int
+  total(orders |> join_many(lines, on: .id))
+end
+"#;
+    let errors = compile(source).expect_err("fanned grain at instantiated call");
+    assert_eq!(errors[0].code().as_str(), "E0205");
+    let span = errors[0].primary().expect("aggregate span").span;
+    assert_eq!(&source[span.start as usize..span.end as usize], "sum");
+    compile(&source.replace("join_many", "join_one")).expect("grain-preserving join works");
+}
