@@ -734,7 +734,7 @@ private def progWithSpecAndSensitiveDataAndPublicSuppress : Program := {
 }
 
 #guard checkProgram progWithSpecAndSensitiveDataAndPublicSuppress == .ok ()
-#guard progSafeForNI progWithSpecAndSensitiveDataAndPublicSuppress TagSet.empty == true
+#guard progSafeForNI progWithSpecAndSensitiveDataAndPublicSuppress publicObserver == true
 
 /-! ## Scenario 11: Multi-Group Complementary Suppression in `:mask` Mode (M3) -/
 
@@ -1399,5 +1399,48 @@ private def forbidLocalHttpPolicyProg : Program := {
 #print axioms theorem2_program_noninterference_ok
 #print axioms theorem2_public_noninterference
 #print axioms theorem2_redacted_stop_noninterference
+
+#print axioms checkProgramGrain_safe
+
+private def grainAuditCols (names : List Ident) : TableTy :=
+  { cols := names.map (fun name => { name := name, ty := .int, tags := pub }) }
+
+private def grainAuditJoin : Plan :=
+  .join .innerMany (.sourceExpr (.var "orders")) (.sourceExpr (.var "items"))
+    (.sameKeys ["id"]) none
+
+private def grainAuditProgram (plan : Plan) : Program :=
+  { funs := [{
+      name := "metric"
+      params := [("orders", .mk (.table (grainAuditCols ["id", "total"])) pub),
+        ("items", .mk (.table (grainAuditCols ["id", "price"])) pub)]
+      ret := .mk .unit pub
+      body := .rel plan }] }
+
+private def grainAuditAgg (op : AggOp) (input : Plan) (column : Ident) : Plan :=
+  .summarize input [⟨"a", op, some (.col column)⟩] none
+
+#guard checkProgramGrain (grainAuditProgram
+  (.summarize grainAuditJoin [⟨"a", .sum, some (.prim .mulInt [.col "total", .col "price"])⟩] none)) == .ok ()
+
+#guard hasErrSubstr (checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .sum (.rename grainAuditJoin [("renamed", "total")]) "renamed"))) "E0205"
+
+#guard hasErrSubstr (checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .sum (.derive grainAuditJoin [.colExpr "unit" (.lit (.int 1)),
+    .colExpr "scaled" (.prim .mulInt [.col "total", .col "unit"])]) "scaled"))) "E0205"
+
+#guard hasErrSubstr (checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .sum (.unnest grainAuditJoin "total" none) "total"))) "E0205"
+
+#guard hasErrSubstr (checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .sum (.pivotLonger grainAuditJoin ["total", "price"] "name" "value" .int pub) "value"))) "E0205"
+
+#guard hasErrSubstr (checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .mean (grainAuditAgg .mean (.sourceExpr (.var "orders")) "total") "a"))) "E0205"
+
+#guard checkProgramGrain (grainAuditProgram
+  (grainAuditAgg .sum (.window (.sourceExpr (.var "orders"))
+    [{ name := "rolling", fn := .rollingMean "total" 2, over := [], order := [("id", .asc)] }]) "rolling")) == .ok ()
 
 end DanaCore.Tests

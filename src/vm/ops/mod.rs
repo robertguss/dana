@@ -878,9 +878,9 @@ pub fn op_redact(
                 ColSpec {
                     ty: ScalarTy::Text,
                     tags: if mode == VmMode::CoreV01 {
-                        pc.clone()
+                        c.tags.structurally_cleared(&c.tags).union(pc)
                     } else {
-                        TagSet::empty()
+                        c.tags.structurally_cleared(&c.tags)
                     },
                     bucketed: false,
                     agg_kind: if mode == VmMode::CoreV01 {
@@ -959,6 +959,7 @@ pub fn op_pseudonymize(
         }
         return Ok(tbl);
     };
+    let clear_set = TagSet::of_list(clears.to_vec());
     let out_cols: Vec<ColSpec> = tbl
         .cols
         .into_iter()
@@ -968,9 +969,7 @@ pub fn op_pseudonymize(
                 ColSpec {
                     ty: ScalarTy::Text,
                     tags: {
-                        let base = clears
-                            .iter()
-                            .fold(c.tags.clone(), |tags, tag| tags.remove(tag));
+                        let base = c.tags.structurally_cleared(&clear_set);
                         if mode == VmMode::CoreV01 {
                             base.union(pc)
                         } else {

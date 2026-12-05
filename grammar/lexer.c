@@ -181,7 +181,7 @@ static int lookup_keyword(const char *s, size_t n) {
         {"const", CONST}, {"continue", CONTINUE}, {"else", ELSE}, {"end", END},
         {"enum", ENUM}, {"examples", EXAMPLES}, {"expose", EXPOSE}, {"false", FALSE},
         {"fn", FN}, {"for", FOR}, {"if", IF}, {"in", IN}, {"is", IS},
-        {"module", MODULE}, {"none", NONE}, {"not", NOT}, {"or", OR},
+        {"metric", METRIC}, {"module", MODULE}, {"none", NONE}, {"not", NOT}, {"or", OR},
         {"promise", PROMISE}, {"return", RETURN}, {"schema", SCHEMA}, {"stop", STOP},
         {"struct", STRUCT}, {"table", TABLE}, {"tag", TAG}, {"test", TEST},
         {"true", TRUE}, {"try", TRY}, {"use", USE}, {"var", VAR},

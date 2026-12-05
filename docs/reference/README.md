@@ -129,6 +129,8 @@ Contextual words:
 - `where` introduces column constraints in `schema` and filters rows in `|> where(...)`.
 - `tag` declares custom sensitivity tags (`tag donor`) and remains usable as a variable/column
   name (`.tag`).
+- `metric` introduces a versioned metric declaration and remains usable as a name in table
+  literals and selectors such as `.metric`.
 - After `.`, `table`, `where`, `tag`, and capitalized column names (`.M0`, `.Q1`) are valid
   member names (e.g., `db.table(Student)`, `.M0 - .M3`).
 - Named-argument labels (`as`, `on`, `from`, `left`, `right`, `allows`, `over`, `order`, `cuts`,
@@ -366,7 +368,7 @@ pipelines, Dana infers structural table types `Table(col1: T1, col2: T2, ...)` a
   `. >= 0.00 and . <= 4.00`, `not .empty?`, `.contains?("@")`). Rows violating a constraint
   during `read_csv`/`read_jsonl`/`read_xlsx` are routed to `bad_rows` with
   `error_kind == "ConstraintFailed"`.
-- Built-in sensitivity tags: `pii`, `ferpa`, `financial`, `health`, `secret`.
+- Built-in sensitivity tags: `pii`, `ferpa`, `financial`, `health`, `secret`, and `untrusted`.
 - Custom sensitivity tags: declare `tag name` at module level (e.g., `tag donor`,
   `tag counseling`).
 - Attach tags to individual columns (`email: Text [pii]`) or to an entire schema when row
@@ -716,6 +718,24 @@ calendar = days |> cross_join(regions |> select(.region))
 history = old_orders |> union_by_name(new_orders)
 ```
 
+#### Grain checks
+
+Dana tracks whether row expansion repeats a column's original value. Aggregating such a value
+with `sum`, `mean`, `stddev`, or `variance` fails with `E0205`. This applies after joins
+and to parent columns copied by `unnest_split`, `unnest_json_array`, and `pivot_longer`.
+For an unmodified measure, aggregate before the join or use `dedupe_by` on its original key.
+Use `count_distinct` to count source entities or `count()` to count joined pairs.
+
+In a full join, a unique key on the opposite input preserves grain. Declare a single-column
+key with `key .id` or a composite key with `key (.tenant, .id)`. In a cross join, an input
+with at most one row, such as `limit(1)` or an ungrouped summary, preserves the other input's
+grain. Scaling a repeated measure by a current per-row column can produce a current measure.
+Scaling by a constant or adding another column leaves the repeated grain in place.
+
+A summary column produced by `mean` carries its non-additive origin. Combine groups by
+retaining numerator and denominator columns and calculating `sum(.numerator) / sum(.denominator)`,
+or compute the mean from the original rows.
+
 #### As-of joins
 
 ```dana
@@ -963,6 +983,18 @@ remain permitted by default. `S3Allow` always requires a matching `allow s3` rul
 - Exporting sensitive data to `WriteFiles`, `HttpsAllow`, `LocalHttpAllow`, `LocalSocketAllow`, or `S3Allow`
   requires **both** compile-time `allows: [...]` (permitted by `dana.policy`) **and** runtime
   `--allow-export=tag1,tag2`.
+
+### Untrusted inputs
+
+Use `[untrusted]` on text from external documents or APIs. Paths, spreadsheet names, HTTP
+targets and headers reject the tag even when a capability lists it in `allows:`. For CSV
+output with untrusted text, pass the literal `sanitize_formulas: true`. Export capability and
+policy rules still apply.
+
+Bounded parsers, closed-set coarseners and numeric aggregates remove the integrity tag from
+the resulting value while retaining confidentiality tags. MCP `query_dana` replaces untrusted
+text with `[UNTRUSTED_TEXT:sha256:<12-hex>:len=<bytes>]`. Pagination remains exact for filters
+and sorts that carry only `[untrusted]`.
 
 ### 7.5 Synthetic Twins (`dana twin`)
 
@@ -1667,13 +1699,50 @@ Ed25519 seed encoded as 64 hex digits. Use `--ephemeral-dev-key` instead only fo
 development. A `dana.policy` can set `require attestation` and pin one or more signers with
 `trust pubkey "<64-hex>"`. The CLI checks a required signer before it runs the program and
 publishes staged exports with matching `.dana-receipt.json` sidecars. The receipt suffix is
-reserved in attested runs. A public receipt omits input paths, digests, and suppression counts;
-private receipts include captured telemetry. `provenance_complete: false` indicates that
-telemetry was withheld or that a source such as a database wasn't fingerprinted.
+reserved in attested runs. Receipts include captured input digests and suppression counts when they can be shared.
+`provenance_complete: false` identifies withheld provenance or a source Dana could not fingerprint.
 
 `dana verify` uses `--pubkey`, an explicit `--policy`, or `dana.policy` discovered from the current
 workspace, never from the artifact's directory. `files.read_csv` and `files.read_parquet` with
 `require_verified: true` require a trusted key in the program's policy.
+
+#### Versioned metrics
+
+A metric takes scalar values, tables, or read-only capabilities and declares a public scalar
+return type. Dana functions call metrics by name. The metric hash covers its canonical
+declaration and the reachable functions, constants, and schema definitions. Receipts
+also fingerprint resolved module sources and the active policy and lock files.
+
+```dana
+module Metrics
+
+schema Order
+  amount: Decimal
+end
+
+metric net_revenue(orders: Table(Order)) : Decimal
+  orders |> summarize(rev: sum(.amount)) |> .first!.rev
+end
+```
+
+Evaluate a metric with table arguments supplied as JSON rows or as CSV/TSV paths relative to
+the script directory. MCP uses paths relative to its workspace. Pass database bindings with
+`--db Name=URI` when the metric accepts `ReadDB(Name)`.
+
+```sh
+dana metric eval metrics.dana net_revenue --inputs '{"orders":"orders.csv"}' \
+  --attest-key ./signing.seed --out-receipt revenue.dana-receipt.json
+dana verify revenue.dana-receipt.json --pubkey ./signer.pub
+dana mcp --work-dir . --attest-key ../signing.seed
+```
+
+MCP signing keys must live outside the served workspace. MCP `list_metrics` takes `script`. `evaluate_metric` takes `script`, `metric`, and an optional
+`inputs` object. It returns the typed value, version, verification tier, input telemetry and a
+signed `dana.attestation.v1` receipt. For an evaluation whose row count is unavailable, such as a
+query pushed to a database, `input_rows` is null. Public metric receipts withhold provenance
+derived from confidential inputs. When you run an HTML report with `dana run --attest`,
+its KPI cards show expandable receipts when their labels and values match metrics the
+report evaluated. The receipt stores the value as JSON so strings and null stay distinct.
 
 **Verification tier:** every valid Dana program compiles totally to **Core IR v1.0** and is
 verified unconditionally by `core::check_program` (`core-v1.0-lean-verified`), matching the Lean 4

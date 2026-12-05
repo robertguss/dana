@@ -208,7 +208,7 @@ impl Parser {
     fn is_ident_kind(k: &TokenKind) -> bool {
         matches!(
             k,
-            TokenKind::Name(_) | TokenKind::KwWhere | TokenKind::KwTag
+            TokenKind::Name(_) | TokenKind::KwWhere | TokenKind::KwTag | TokenKind::KwMetric
         )
     }
 
@@ -219,6 +219,7 @@ impl Parser {
                 | TokenKind::CapName(_)
                 | TokenKind::KwWhere
                 | TokenKind::KwTag
+                | TokenKind::KwMetric
                 | TokenKind::KwTable
         )
     }
@@ -234,9 +235,14 @@ impl Parser {
                 self.advance();
                 Ok(SpannedName::new("where", tok.span))
             }
-            TokenKind::KwTag => {
+            TokenKind::KwTag | TokenKind::KwMetric => {
+                let name = if tok.kind == TokenKind::KwMetric {
+                    "metric"
+                } else {
+                    "tag"
+                };
                 self.advance();
-                Ok(SpannedName::new("tag", tok.span))
+                Ok(SpannedName::new(name, tok.span))
             }
             _ => Err(self.unexpected("identifier")),
         }
@@ -264,9 +270,14 @@ impl Parser {
                 self.advance();
                 Ok(SpannedName::new("where", tok.span))
             }
-            TokenKind::KwTag => {
+            TokenKind::KwTag | TokenKind::KwMetric => {
+                let name = if tok.kind == TokenKind::KwMetric {
+                    "metric"
+                } else {
+                    "tag"
+                };
                 self.advance();
-                Ok(SpannedName::new("tag", tok.span))
+                Ok(SpannedName::new(name, tok.span))
             }
             TokenKind::KwTable => {
                 self.advance();
@@ -407,7 +418,7 @@ impl Parser {
             TokenKind::KwStruct => Ok(TopItem::Struct(self.parse_struct_decl()?)),
             TokenKind::KwEnum => Ok(TopItem::Enum(self.parse_enum_decl()?)),
             TokenKind::KwConst => Ok(TopItem::Const(self.parse_const_decl()?)),
-            TokenKind::KwFn => Ok(TopItem::Fn(self.parse_fn_decl()?)),
+            TokenKind::KwFn | TokenKind::KwMetric => Ok(TopItem::Fn(self.parse_fn_decl()?)),
             TokenKind::KwTest => Ok(TopItem::Test(self.parse_test_decl()?)),
             _ => Err(self.unexpected("top-level declaration")),
         }
@@ -426,7 +437,7 @@ impl Parser {
             ))),
             TokenKind::KwEnum => Ok(FragmentItem::Top(TopItem::Enum(self.parse_enum_decl()?))),
             TokenKind::KwConst => Ok(FragmentItem::Top(TopItem::Const(self.parse_const_decl()?))),
-            TokenKind::KwFn if Self::is_ident_kind(&self.peek_at(1).kind) => {
+            TokenKind::KwFn | TokenKind::KwMetric if Self::is_ident_kind(&self.peek_at(1).kind) => {
                 Ok(FragmentItem::Top(TopItem::Fn(self.parse_fn_decl()?)))
             }
             TokenKind::KwTest => Ok(FragmentItem::Top(TopItem::Test(self.parse_test_decl()?))),
@@ -696,7 +707,8 @@ impl Parser {
     }
 
     fn parse_fn_decl(&mut self) -> Result<FnDecl, Diagnostic> {
-        let start = self.expect(&TokenKind::KwFn)?;
+        let is_metric = matches!(self.peek_kind(), TokenKind::KwMetric);
+        let start = self.advance().span;
         let name = self.parse_ident()?;
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
@@ -709,6 +721,9 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen)?;
         let ret_ty = self.parse_return_type()?;
+        if is_metric && ret_ty.is_none() {
+            return Err(self.unexpected("explicit metric return type"));
+        }
         self.expect_nl()?;
         let mut body = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
@@ -717,6 +732,7 @@ impl Parser {
         let end_kw = self.expect(&TokenKind::KwEnd)?;
         self.expect_nl()?;
         Ok(FnDecl {
+            is_metric,
             name,
             params,
             ret_ty,
@@ -1494,10 +1510,15 @@ impl Parser {
                     span: tok.span,
                 })
             }
-            TokenKind::KwTag => {
+            TokenKind::KwTag | TokenKind::KwMetric => {
+                let name = if tok.kind == TokenKind::KwMetric {
+                    "metric"
+                } else {
+                    "tag"
+                };
                 self.advance();
                 Ok(Expr {
-                    kind: ExprKind::Ident("tag".to_string()),
+                    kind: ExprKind::Ident(name.to_string()),
                     span: tok.span,
                 })
             }

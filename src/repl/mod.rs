@@ -2335,7 +2335,12 @@ pub fn format_repl_value_with_limit(
             } else {
                 Some(redact_tags(&unallowed))
             };
-            format_dyn_table(headers, rows, redact_marker.as_deref())
+            format_dyn_table(
+                headers,
+                rows,
+                redact_marker.as_deref(),
+                !lty.tags.union(dtags).remove("untrusted").is_empty(),
+            )
         }
         (other, _) => format_public_scalar(other),
     }
@@ -2565,7 +2570,21 @@ fn format_repl_vm_table(
     out
 }
 
-fn format_dyn_table(headers: &[String], rows: &[Vec<Val>], redact_marker: Option<&str>) -> String {
+fn format_dyn_table(
+    headers: &[String],
+    rows: &[Vec<Val>],
+    redact_marker: Option<&str>,
+    redact_headers: bool,
+) -> String {
+    let masked_headers;
+    let headers = if redact_headers || redact_marker.is_some() {
+        masked_headers = (1..=headers.len())
+            .map(|index| format!("col_{index}"))
+            .collect::<Vec<_>>();
+        &masked_headers
+    } else {
+        headers
+    };
     let preview_rows = rows.len().min(MAX_TABLE_PREVIEW_ROWS);
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     let mut rendered: Vec<Vec<String>> = Vec::with_capacity(preview_rows);

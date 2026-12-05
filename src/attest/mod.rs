@@ -41,6 +41,10 @@ pub struct AttestationPayload {
     pub inputs: Vec<(String, String)>,
     pub provenance_complete: Option<bool>,
     pub created_at_unix: u64,
+    pub metric_name: Option<String>,
+    pub metric_sha256: Option<String>,
+    pub metric_value: Option<String>,
+    pub input_rows: Option<usize>,
 }
 
 impl AttestationPayload {
@@ -103,6 +107,18 @@ impl AttestationPayload {
         }
         if let Some(complete) = self.provenance_complete {
             fields.push(("provenance_complete".to_string(), JsonValue::Bool(complete)));
+        }
+        for (name, value) in [
+            ("metric_name", &self.metric_name),
+            ("metric_sha256", &self.metric_sha256),
+            ("metric_value", &self.metric_value),
+        ] {
+            if let Some(value) = value {
+                fields.push((name.to_owned(), JsonValue::Str(value.clone())));
+            }
+        }
+        if let Some(rows) = self.input_rows {
+            fields.push(("input_rows".to_owned(), JsonValue::Number(rows.to_string())));
         }
         to_json_compact(&JsonValue::Object(fields))
     }
@@ -270,6 +286,7 @@ pub fn parse_receipt_json(raw: &str) -> Result<SignedReceipt, String> {
         }
     }
 
+    let metric_field = |key| pval.get(key).and_then(JsonValue::as_str).map(str::to_owned);
     Ok(SignedReceipt {
         payload: AttestationPayload {
             schema_version,
@@ -300,6 +317,13 @@ pub fn parse_receipt_json(raw: &str) -> Result<SignedReceipt, String> {
                 _ => None,
             },
             created_at_unix,
+            metric_name: metric_field("metric_name"),
+            metric_sha256: metric_field("metric_sha256"),
+            metric_value: metric_field("metric_value"),
+            input_rows: pval
+                .get("input_rows")
+                .and_then(JsonValue::as_i64)
+                .and_then(|rows| usize::try_from(rows).ok()),
         },
         canonical_payload_json: payload_str,
         public_key_hex,
@@ -721,6 +745,39 @@ pub(crate) fn load_verified_artifact(
     let raw_bytes = fs::read(artifact).map_err(|e| format!("{}: {e}", artifact.display()))?;
     let lower = artifact.to_string_lossy().to_ascii_lowercase();
 
+    if lower.ends_with(".dana-receipt.json") {
+        let text = std::str::from_utf8(&raw_bytes).map_err(|_| "receipt is not UTF-8")?;
+        let receipt = parse_receipt_json(text)?;
+        verify_receipt_signature_trusted(&receipt, trusted_pubkeys)?;
+        let payload = &receipt.payload;
+        if payload.schema_version != PARQUET_ATTEST_KEY
+            || payload.metric_name.as_ref().is_none_or(String::is_empty)
+            || payload
+                .metric_sha256
+                .as_deref()
+                .is_none_or(|hash| decode_hex_fixed::<32>(hash).is_err())
+        {
+            return Err("standalone verification requires a metric receipt".to_owned());
+        }
+        let value = payload
+            .metric_value
+            .as_deref()
+            .ok_or("metric receipt is missing its value")?;
+        let actual_digest = to_hex_lower(&sha256(value.as_bytes()));
+        if payload.artifact_sha256 != actual_digest {
+            return Err("metric receipt value digest does not match".to_owned());
+        }
+        let report = VerifyReport {
+            artifact_path: artifact.display().to_string(),
+            source_kind: "metric-receipt",
+            public_key_hex: receipt.public_key_hex.clone(),
+            artifact_sha256: actual_digest,
+            formal_tier: payload.formal_tier.clone(),
+            receipt,
+        };
+        return Ok((report, raw_bytes));
+    }
+
     let (source_kind, receipt_json, actual_digest) = if lower.ends_with(".parquet") {
         let kv = read_parquet_kv_metadata(&raw_bytes)?;
         let embedded = kv
@@ -766,6 +823,12 @@ pub(crate) fn load_verified_artifact(
     };
 
     let receipt = parse_receipt_json(&receipt_json)?;
+    if receipt.payload.metric_name.is_some()
+        || receipt.payload.metric_sha256.is_some()
+        || receipt.payload.metric_value.is_some()
+    {
+        return Err("metric receipts cannot verify file artifacts".to_owned());
+    }
     verify_receipt_signature_trusted(&receipt, trusted_pubkeys)?;
     if receipt.payload.artifact_sha256 != actual_digest {
         return Err(format!(
@@ -856,6 +919,10 @@ mod tests {
                 inputs: Vec::new(),
                 provenance_complete: None,
                 created_at_unix: 0,
+                metric_name: None,
+                metric_sha256: None,
+                metric_value: None,
+                input_rows: None,
             };
             let old = attest_artifact_file(&target, payload.clone(), &key)?;
             let new = StagedWrite::new(&target, false, |file| file.write_all(b"new artifact"))

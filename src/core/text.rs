@@ -4479,23 +4479,38 @@ fn decode_data_decl(s: &SExp) -> Result<DataDecl, WireError> {
 }
 
 fn encode_schema_decl(s: &SchemaDecl) -> SExp {
-    SExp::List(vec![
+    let mut items = vec![
         atom("schema-decl"),
         encode_ident(&s.name),
         encode_table_ty(&s.schema),
-    ])
+    ];
+    if !s.keys.is_empty() {
+        items.push(SExp::List(
+            s.keys
+                .iter()
+                .map(|key| SExp::List(key.iter().map(|col| encode_ident(col)).collect()))
+                .collect(),
+        ));
+    }
+    SExp::List(items)
 }
 
 fn decode_schema_decl(s: &SExp) -> Result<SchemaDecl, WireError> {
-    let [SExp::Atom(t), n, tt] = as_list(s)? else {
-        return err("expected schema-decl");
+    let (n, tt, keys) = match as_list(s)? {
+        [SExp::Atom(tag), n, tt] if tag == "schema-decl" => (n, tt, Vec::new()),
+        [SExp::Atom(tag), n, tt, keys] if tag == "schema-decl" => (
+            n,
+            tt,
+            map_decode(as_list(keys)?, |key| {
+                map_decode(as_list(key)?, decode_ident)
+            })?,
+        ),
+        _ => return err("expected schema-decl"),
     };
-    if t != "schema-decl" {
-        return err("expected schema-decl");
-    }
     Ok(SchemaDecl {
         name: decode_ident(n)?,
         schema: decode_table_ty(tt)?,
+        keys,
     })
 }
 
@@ -4679,6 +4694,58 @@ fn decode_metadata(s: &SExp) -> Result<CompilerMetadata, WireError> {
 #[must_use]
 pub fn print_program(prog: &Program) -> String {
     with_large_stack(|| print_program_inner(prog))
+}
+
+pub(crate) fn metric_dependency_wire(
+    prog: &Program,
+    root: &str,
+    explicit_schemas: &[String],
+) -> (String, std::collections::BTreeSet<String>) {
+    with_large_stack(|| {
+        let mut decls = std::collections::BTreeMap::<&str, Vec<SExp>>::new();
+        for f in &prog.funs {
+            decls.entry(&f.name).or_default().push(encode_fun_decl(f));
+        }
+        for d in &prog.datas {
+            decls.entry(&d.name).or_default().push(encode_data_decl(d));
+        }
+        for c in &prog.consts {
+            decls.entry(&c.name).or_default().push(encode_const_decl(c));
+        }
+        for sc in &prog.schemas {
+            decls
+                .entry(&sc.name)
+                .or_default()
+                .push(encode_schema_decl(sc));
+        }
+        let mut pending = vec![root];
+        pending.extend(explicit_schemas.iter().map(String::as_str));
+        let mut reachable = std::collections::BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !reachable.insert(name.to_owned()) {
+                continue;
+            }
+            if let Some(decls) = decls.get(name) {
+                let mut expressions: Vec<_> = decls.iter().collect();
+                while let Some(expr) = expressions.pop() {
+                    match expr {
+                        SExp::List(children) => expressions.extend(children),
+                        SExp::Str(symbol) if symbol != name => pending.push(symbol),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reachable.retain(|name| decls.contains_key(name.as_str()));
+        let mut result = String::new();
+        for name in &reachable {
+            for decl in &decls[name.as_str()] {
+                result.push_str(&print_sexp(decl));
+                result.push('\n');
+            }
+        }
+        (result, reachable)
+    })
 }
 
 fn print_program_inner(prog: &Program) -> String {

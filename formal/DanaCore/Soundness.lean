@@ -559,8 +559,10 @@ theorem checkHostOp_inSpec_mono {prog : Program} {pc : TagSet} {inSpec : Bool}
     (h : checkHostOp prog pc inSpec op args = .ok lty) :
     checkHostOp prog pc true op args = .ok lty := by
   cases inSpec
-  · unfold checkHostOp at h ⊢
-    split at h <;> first | simp_all | exact checkExtHostOp_inSpec_mono h
+  · apply checkHostOp_mono h
+    have ht := checkHostOp_types h
+    unfold checkHostOpTypes at ht ⊢
+    split at ht <;> first | simp_all | exact checkExtHostOp_inSpec_mono ht
   · exact h
 
 mutual
@@ -777,7 +779,7 @@ theorem checkExpr_inSpec_true {prog : Program} :
         | error _ => simp [ha] at h
         | ok aLTys =>
           rw [checkExprList_inSpec_true ha]; simp only [ha] at h
-          exact checkHostOp_inSpec_mono h
+          exact checkHostExpression_congr h (checkHostOp_inSpec_mono (checkHostExpression_ok h))
     | stop _ d =>
       cases d with
       | none => exact h
@@ -930,7 +932,8 @@ theorem checkConst_sound {prog : Program} {name : Ident} {cDecl : ConstDecl}
     (hfind : prog.findConst? name = some cDecl) :
     ValWf prog (evalLiteral cDecl.value) cDecl.lty.ty := by
   have hmem := List.mem_of_find?_eq_some hfind
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try simp at hprog
   split at hprog <;> try simp at hprog
   cases hp : checkPolicyWf prog <;> simp [hp] at hprog
@@ -1162,12 +1165,12 @@ theorem flattenValLists_wf {prog : Program} {elemLTy : LTy} :
 theorem buildPairs_wf {prog : Program} {kLTy vLTy : LTy} :
     ∀ (ls : List LTy) (vs : List Val),
       ValListWf prog vs ls →
-      checkPrimOp.checkPairs kLTy vLTy ls = true →
+      checkPrimOpTypes.checkPairs kLTy vLTy ls = true →
       ∃ ps, buildPairs vs = some ps ∧ ValPairsWf prog ps kLTy.ty vLTy.ty
   | [], [], .nil, _ => ⟨[], rfl, .nil _ _⟩
-  | [_], [_], .cons _ .nil, hcp => by simp [checkPrimOp.checkPairs] at hcp
+  | [_], [_], .cons _ .nil, hcp => by simp [checkPrimOpTypes.checkPairs] at hcp
   | _ :: _ :: restL, _ :: _ :: restV, .cons hk (.cons hv htl), hcp => by
-    simp only [checkPrimOp.checkPairs, Bool.and_eq_true, ltySubtype, decide_eq_true_eq] at hcp
+    simp only [checkPrimOpTypes.checkPairs, Bool.and_eq_true, ltySubtype, decide_eq_true_eq] at hcp
     rcases buildPairs_wf restL restV htl hcp.2 with ⟨tlPs, hbp, htlWf⟩
     exact ⟨_ :: tlPs, by simp [buildPairs, hbp], .cons (hcp.1.1.1 ▸ hk) (hcp.1.2.1 ▸ hv) htlWf⟩
 
@@ -2833,12 +2836,12 @@ theorem evalExtPrimOp_sound {prog : Program} {pc : TagSet} {op : ExtPrimOp}
   | reportAddCallout _ | reportAddProfile | reportAddTabs =>
     exact evalExtPrimOpReportMisc_sound hchk hargs
 
-theorem evalPrimOp_sound {prog : Program} {pc : TagSet} {op : PrimOp}
+theorem evalPrimOpTypes_sound {prog : Program} {pc : TagSet} {op : PrimOp}
     {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
-    (hchk : checkPrimOp prog pc op argLTys = .ok retLTy)
+    (hchk : checkPrimOpTypes prog pc op argLTys = .ok retLTy)
     (hargs : ValListWf prog argVals argLTys) :
     PrimResultWf prog retLTy.ty (evalPrimOp op argVals) := by
-  unfold checkPrimOp at hchk
+  unfold checkPrimOpTypes at hchk
   split at hchk
   -- 1. someVal
   · split at hchk <;> try contradiction
@@ -3167,12 +3170,23 @@ theorem evalPrimOp_sound {prog : Program} {pc : TagSet} {op : PrimOp}
 
 /-! ## Host Capability Soundness -/
 
+theorem evalPrimOp_sound {prog : Program} {pc : TagSet} {op : PrimOp}
+    {argLTys : List LTy} {argVals : List Val} {retLTy : LTy}
+    (hchk : checkPrimOp prog pc op argLTys = .ok retLTy)
+    (hargs : ValListWf prog argVals argLTys) :
+    PrimResultWf prog retLTy.ty (evalPrimOp op argVals) := by
+  rcases checkPrimOp_result hchk with ⟨raw, hraw, rfl⟩
+  rw [validatedPrimType_ty]
+  exact evalPrimOpTypes_sound hraw hargs
+
+
 theorem checkSchema_valid {prog : Program} {sName : Ident} {sDecl : SchemaDecl}
     (hprog : checkProgram prog = .ok ())
     (hfind : prog.findSchema? sName = some sDecl) :
     TableSchemaWf prog sDecl.schema = true ∧ sDecl.schema.summarized = false ∧ sDecl.schema.distinctBy = none := by
   have hmem := List.mem_of_find?_eq_some hfind
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try simp at hprog
   split at hprog <;> try simp at hprog
   cases hp : checkPolicyWf prog <;> simp [hp] at hprog
@@ -3185,7 +3199,7 @@ theorem checkSchema_valid {prog : Program} {sName : Ident} {sDecl : SchemaDecl}
     · rename_i hall
       have h1 := (List.all_eq_true.mp hall) sDecl hmem
       simp only [Bool.and_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none] at h1
-      exact ⟨validTableTy_imp_schemaWf h1.1.1.1.1, h1.1.1.1.2, h1.1.2⟩
+      exact ⟨validTableTy_imp_schemaWf h1.1.1.1.1.1, h1.1.1.1.2, h1.1.2⟩
     · contradiction
 
 theorem quarantineBadRow_schemaWf {prog : Program} (s : TableTy) :
@@ -3679,7 +3693,8 @@ theorem evalHostOp_sound {prog : Program} {pc : TagSet} {inSpec : Bool}
     (hargs : ValListWf prog argVals argLTys)
     (hw : WorldWf prog w) :
     OutcomeWf prog [] retLTy.ty (evalHostOp prog op argVals w) := by
-  unfold checkHostOp at hchk
+  replace hchk := checkHostOp_types hchk
+  unfold checkHostOpTypes at hchk
   split at hchk
   -- 1. argsGet
   · injection hchk with hret; subst hret
@@ -3960,7 +3975,8 @@ theorem checkProgram_parts {prog : Program} (hprog : checkProgram prog = .ok ())
     checkSchemaDecls prog = .ok () ∧
     checkConstDecls prog = .ok () ∧
     checkFunDecls prog prog.funs = .ok () := by
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try contradiction
   split at hprog <;> try contradiction
   cases hp : checkPolicyWf prog <;> simp only [hp] at hprog <;> try contradiction
@@ -4731,7 +4747,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
       cases hb : checkBucketCuts prog srcCol.ty cuts labels
       · simp [hb] at happly
       · simp only [hb, ↓reduceIte] at happly
-        let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+        let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }
         have heq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
             cols.map (fun c => if c.name == nc.name then nc else c)
           else cols ++ [nc]) := by
@@ -4748,7 +4764,7 @@ theorem applyDeriveItem_props {prog : Program} {tEnv : TyEnv} {cols nextCols : L
     | some srcCol =>
       simp only [hs] at happly
       split at happly
-      · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+      · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }
         have heq : nextCols = (if (cols.find? (fun c => c.name == nc.name)).isSome then
             cols.map (fun c => if c.name == nc.name then nc else c)
           else cols ++ [nc]) := by
@@ -4805,7 +4821,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
       | some srcCol =>
         simp only [hs] at happly
         split at happly
-        · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }
+        · let nc : ColSpec := { name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }
           rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlookSrc, hgetSrc⟩
           rcases hrCells.getElem?_wf hgetSrc with ⟨sVal, hsVal, _⟩
           refine ⟨nc, rfl, ?_, ?_⟩
@@ -4848,7 +4864,7 @@ theorem evalDeriveMapRows_sound {prog : Program} {tEnv : TyEnv}
           rcases lookupColIdx?_of_find? hs with ⟨sIdx, hlookSrc, hgetSrc⟩
           rcases hrCells.getElem?_wf hgetSrc with ⟨sVal, hsVal, _⟩
           rcases evalBucketCell_sound sVal hb with ⟨bVal, hbVal, hbWf⟩
-          refine ⟨{ name := name, ty := .text, tags := srcCol.tags, bucketed := true, aggKind := .raw }, rfl, ?_, ?_⟩
+          refine ⟨{ name := name, ty := .text, tags := srcCol.tags.remove "untrusted", bucketed := true, aggKind := .raw }, rfl, ?_, ?_⟩
           · dsimp only [itemName, deriveItemName]
             split at happly <;> simp_all
           · simp only [evalDeriveCell, hlookSrc, hsVal, hbVal]; exact .ok hbWf
@@ -8801,7 +8817,7 @@ theorem eval_fuel_sound (prog : Program) :
           | ok vs w1 =>
             dsimp only
             rw [hseqOut] at hseq; rcases hseq with ⟨hvsWf, hw1⟩
-            have hprim := evalPrimOp_sound hchk hvsWf
+            have hprim := evalPrimOp_sound (checkPrimExpression_ok hchk) hvsWf
             cases hp : evalPrimOp op vs with
             | ok v => dsimp only; rw [hp] at hprim; cases hprim with | ok hv => exact .ok hv hw1
             | stopped b => dsimp only; exact .stopped b hw1
@@ -8833,7 +8849,7 @@ theorem eval_fuel_sound (prog : Program) :
           | ok vs w1 =>
             dsimp only
             rw [hseqOut] at hseq; rcases hseq with ⟨hvsWf, hw1⟩
-            exact (evalHostOp_sound hprog hchk hvsWf hw1).weaken_nil
+            exact (evalHostOp_sound hprog (checkHostExpression_ok hchk) hvsWf hw1).weaken_nil
       | stop kind detail =>
         dsimp only
         unfold checkExpr at hchk
@@ -10654,7 +10670,7 @@ theorem eval_fuel_sound (prog : Program) :
                 rcases lookupColIdx?_of_find? hc with ⟨cIdx, hlook, _⟩
                 simp only [hlook]
                 let redF : ColSpec → ColSpec := fun c =>
-                  if c.name == col then { c with ty := .text, tags := pc, bucketed := false, aggKind := .raw }
+                  if c.name == col then { c with ty := .text, tags := (c.tags.structurallyCleared c.tags).union pc, bucketed := false, aggKind := .raw }
                   else { c with aggKind := .raw }
                 have hredNames : (tt.cols.map redF).map ColSpec.name = tt.cols.map ColSpec.name := by
                   induction tt.cols with
@@ -10724,10 +10740,10 @@ theorem eval_fuel_sound (prog : Program) :
                     rcases lookupColIdx?_of_find? hc with ⟨cIdx, hlook, _⟩
                     simp only [hlook]
                     have htargetEqCols : tv.cols.map (fun c =>
-                        if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
+                        if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).structurallyCleared (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                         else { c with aggKind := .raw }) =
                         tt.cols.map (fun c =>
-                          if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
+                          if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).structurallyCleared (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                           else { c with aggKind := .raw }) := by
                       rw [hcolsEq]
                       have htIn : targetCol ∈ tt.cols := List.mem_of_find?_eq_some (hcolsEq ▸ hc)
@@ -10750,8 +10766,8 @@ theorem eval_fuel_sound (prog : Program) :
                             · exfalso; exact hdnot (hceqt.symm ▸ List.mem_map_of_mem hctl)
                             · exact ih hdtl httl hctl
                       have hmapCongr : ∀ (cs : List ColSpec), (∀ x ∈ cs, x ∈ tt.cols) →
-                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) =
-                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) := by
+                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags c).structurallyCleared (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) =
+                          cs.map (fun c => if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).structurallyCleared (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw } else { c with aggKind := .raw }) := by
                         intro cs hsub
                         induction cs with
                         | nil => rfl
@@ -10762,7 +10778,7 @@ theorem eval_fuel_sound (prog : Program) :
                           · rw [huniqEq d (hsub d (.head _)) hdn]
                       exact hmapCongr tt.cols (fun _ h => h)
                     let psF : ColSpec → ColSpec := fun c =>
-                      if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).diff (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
+                      if c.name == col then { c with ty := .text, tags := ((prog.colFullTags targetCol).structurallyCleared (TagSet.ofList clears)).union pc, bucketed := false, aggKind := .raw }
                       else { c with aggKind := .raw }
                     have hpsNames : (tt.cols.map psF).map ColSpec.name = tt.cols.map ColSpec.name := by
                       induction tt.cols with
@@ -10774,7 +10790,7 @@ theorem eval_fuel_sound (prog : Program) :
                       dsimp only [psF]; split
                       · exact ⟨rfl, fun h => by simp at h, rfl⟩
                       · exact ⟨(httProps o ho).1, (httProps o ho).2, rfl⟩
-                    rcases mapPseudonymizeRows_sound (fun c => ((prog.colFullTags c).diff (TagSet.ofList clears)).union pc) _ (hcolsEq ▸ httUniq) hlook rfl tv.rows
+                    rcases mapPseudonymizeRows_sound (fun c => ((prog.colFullTags c).structurallyCleared (TagSet.ofList clears)).union pc) _ (hcolsEq ▸ httUniq) hlook rfl tv.rows
                       (hcolsEq ▸ hrows.to_forall) with ⟨outRows, hpsEq, houtRowsWf⟩
                     rw [hpsEq]
                     exact .ok (.table (by dsimp only [PlanTy.toLTy]; exact htargetEqCols)
@@ -10871,7 +10887,8 @@ theorem theorem1_program_soundness {prog : Program} {initWorld : World} (fuel : 
       eval fuel prog initEnv TagSet.empty initWorld mainFn.body = .outOfFuel) ∨
     (∃ rep, runProgram fuel prog initWorld = .ok rep) := by
   have hprogSave := hprog
-  simp only [checkProgram, bind, Except.bind] at hprog
+  replace hprog := checkProgram_types hprog
+  simp only [checkProgramTypes, bind, Except.bind] at hprog
   split at hprog <;> try contradiction
   split at hprog <;> try contradiction
   cases hp : checkPolicyWf prog <;> simp only [hp] at hprog <;> try contradiction

@@ -31,6 +31,9 @@ case surface differential suite (`tests/differential_surface_e2e.rs` in `make te
 `--memory-limit` Zstd + AES-256-CTR encrypted disk spill, `Read + Seek` Parquet v2 & Arrow IPC,
 canonical `Summarize` ordering & deep SQL/window pushdown + Postgres binary batch decode, and
 `S3Allow` SigV4 + HTTP `Range:` Parquet) is also complete on `main`.
+Step 4 added typed lambdas, row polymorphism, header aliases, scalar helpers, and additional
+relational verbs. Step 5 / Wave 5 adds compile-time grain checks (`E0205`), the
+`[untrusted]` interpreting-sink and MCP firewall, and versioned metrics with signed receipts.
 **`v1.0` GA is intentionally held** for sustained production soak and final
 hardening sign-off. Run `make check-all` (or `make check-v07`) after
 changes to `grammar/`, `examples/`, `formal/`, `src/`, or `docs/reference/README.md`. The verified corpus contains 13 example scripts: 11 top-level

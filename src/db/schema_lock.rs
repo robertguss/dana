@@ -94,6 +94,14 @@ impl LockedTable {
         self.cols.iter().find(|c| c.name == name)
     }
 
+    pub(crate) fn primary_key(&self) -> Option<Vec<Ident>> {
+        let key: Vec<_> = self.cols.iter().filter(|col| col.pk).collect();
+        if key.is_empty() || key.iter().any(|col| col.nullable) {
+            return None;
+        }
+        Some(key.into_iter().map(|col| col.name.clone()).collect())
+    }
+
     /// Convert this locked table into a Dana [`TableTy`].
     #[must_use]
     pub fn to_table_ty(&self) -> TableTy {

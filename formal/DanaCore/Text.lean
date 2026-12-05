@@ -1717,10 +1717,18 @@ def decodeDataDecl : SExp → Except String DataDecl
   | _ => .error "expected data-decl"
 
 def encodeSchemaDecl (s : SchemaDecl) : SExp :=
-  .list [.atom "schema-decl", encodeIdent s.name, encodeTableTy s.schema]
+  let head := [.atom "schema-decl", encodeIdent s.name, encodeTableTy s.schema]
+  .list (if s.keys.isEmpty then head else
+    head ++ [.list (s.keys.map (fun key => .list (key.map encodeIdent)))])
 
 def decodeSchemaDecl : SExp → Except String SchemaDecl
-  | .list [.atom "schema-decl", n, tt] => SchemaDecl.mk <$> decodeIdent n <*> decodeTableTy tt
+  | .list [.atom "schema-decl", n, tt] => do
+    return ⟨← decodeIdent n, ← decodeTableTy tt, []⟩
+  | .list [.atom "schema-decl", n, tt, .list keys] => do
+    let keys ← mapDecode (fun key => match key with
+      | .list cols => mapDecode decodeIdent cols
+      | _ => .error "expected schema key") keys
+    return ⟨← decodeIdent n, ← decodeTableTy tt, keys⟩
   | _ => .error "expected schema-decl"
 
 def encodeConstDecl (c : ConstDecl) : SExp :=

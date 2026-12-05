@@ -203,6 +203,7 @@ fn wire_roundtrip_and_strict_rejections() {
             ],
         }],
         schemas: vec![SchemaDecl {
+            keys: Vec::new(),
             name: "S".to_string(),
             schema: TableTy {
                 cols: vec![col("id", ScalarTy::Int, ts(&["pii"]))],
@@ -374,6 +375,7 @@ fn world_fixtures_real_db_csv_and_fake_handles() {
     // Real DB + bucket + suppress_small_groups(distinct_by: .id)
     let k_anon_prog = Program {
         schemas: vec![SchemaDecl {
+            keys: Vec::new(),
             name: "Students".to_string(),
             schema: student_schema.clone(),
         }],

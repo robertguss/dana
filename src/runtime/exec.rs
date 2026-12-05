@@ -95,7 +95,11 @@ pub struct AttestCollector {
     pub written: Vec<AttestWrittenFile>,
     pub inputs: Vec<(String, String)>,
     pub suppressed_rows: usize,
+    pub input_rows: usize,
     pub has_untracked_inputs: bool,
+    pub has_confidential_inputs: bool,
+    pub metric_receipts: Vec<crate::attest::SignedReceipt>,
+    pub(crate) report_metric_signer: Option<crate::metric::ReportMetricSigner>,
 }
 
 /// Configuration for running an [`ExecProgram`].
@@ -106,6 +110,7 @@ pub struct RunConfig {
     pub allow_export: TagSet,
     pub work_dir: Option<std::path::PathBuf>,
     pub live_io: bool,
+    pub confine_read_files: bool,
     pub fuel: usize,
     pub pseudonymize_mode: PseudonymizeMode,
     /// Named real `Secret("name")` bindings supplied out-of-band (e.g. `--secret-file`).
@@ -136,6 +141,7 @@ impl Default for RunConfig {
             allow_export: TagSet::empty(),
             work_dir: None,
             live_io: true,
+            confine_read_files: false,
             fuel: DEFAULT_FUEL,
             pseudonymize_mode: PseudonymizeMode::HmacSha256,
             secret_bindings: HashMap::new(),
@@ -234,6 +240,7 @@ struct ExecWorld {
     fake_local_socket: Vec<FakeLocalEndpointState>,
     work_dir: Option<std::path::PathBuf>,
     live_io: bool,
+    confine_read_files: bool,
     pseudonymize_mode: PseudonymizeMode,
     db_registry: DbRegistry,
     local_http_bindings: HashMap<String, String>,
@@ -295,6 +302,7 @@ impl ExecWorld {
             fake_local_socket: Vec::new(),
             work_dir: cfg.work_dir.clone(),
             live_io: cfg.live_io,
+            confine_read_files: cfg.confine_read_files,
             pseudonymize_mode: cfg.pseudonymize_mode,
             db_registry,
             local_http_bindings: cfg.local_http_bindings.clone(),
@@ -665,6 +673,34 @@ fn map_db_err_to_bug(err: DbError) -> Bug {
             message: other.to_string(),
         },
     }
+}
+
+pub(crate) fn with_metric_schema_validator<T>(
+    prog: &ExecProgram,
+    schema: Option<&crate::runtime::ir::CompiledSchema>,
+    parse: impl FnOnce(&mut dyn FnMut(usize, &Val) -> bool) -> T,
+) -> T {
+    let Some(schema) = schema else {
+        return parse(&mut |_, _| true);
+    };
+    let cfg = RunConfig {
+        live_io: false,
+        ..RunConfig::default()
+    };
+    let mut world = ExecWorld::from_config(&cfg);
+    let env = RTEnv::new();
+    let cols = build_constraint_self_cols(&schema.decl.schema);
+    let mut evaluator = Evaluator {
+        prog,
+        ew: &mut world,
+        fuel: cfg.fuel,
+        initial_fuel: cfg.fuel,
+        vm_cfg: None,
+    };
+    parse(&mut |index, val| {
+        evaluator.fuel = cfg.fuel;
+        evaluator.eval_schema_constraint(&cols, &schema.constraints, index, val, &env)
+    })
 }
 
 fn build_constraint_self_cols(schema_tt: &TableTy) -> Vec<[ColSpec; 1]> {
@@ -1404,7 +1440,7 @@ impl<'a> Evaluator<'a> {
                             Val::Text(rel),
                         ) = (&cap_v, &path_v)
                         {
-                            if !self.ew.dry_run
+                            if (!self.ew.dry_run || self.ew.confine_read_files)
                                 && let Some(bug) = self.check_export_gate(
                                     *handle,
                                     allows,
@@ -1535,7 +1571,38 @@ impl<'a> Evaluator<'a> {
                             other => return other,
                         }
                     }
-                    return self.eval_exec_host(op, &vals);
+                    let result = self.eval_exec_host(op, &vals);
+                    let input_schema = match op {
+                        ExecHostOp::Core(HostOp::ReadCsv(schema))
+                        | ExecHostOp::ReadCsvEx { schema, .. }
+                        | ExecHostOp::ReadJsonl(schema)
+                        | ExecHostOp::ReadParquet { schema, .. }
+                        | ExecHostOp::ReadParquetVerified(schema)
+                        | ExecHostOp::ReadArrow { schema, .. }
+                        | ExecHostOp::ReadXlsx { schema, .. } => Some(schema),
+                        _ => None,
+                    };
+                    if let Some(schema) = input_schema {
+                        let confidential = self.prog.find_schema(schema).is_none_or(|schema| {
+                            !schema
+                                .decl
+                                .schema
+                                .full_tags(&self.prog.datas)
+                                .remove("untrusted")
+                                .is_empty()
+                        });
+                        let rows = match &result {
+                            EvalOut::Ok(Val::ResOk(value)) => match value.as_ref() {
+                                Val::Tuple(values) => {
+                                    values.iter().filter_map(Val::table_row_count).sum()
+                                }
+                                table => table.table_row_count().unwrap_or(0),
+                            },
+                            _ => 0,
+                        };
+                        record_thread_input_rows(rows, confidential);
+                    }
+                    return result;
                 }
                 ExecExpr::Assert {
                     cond,
@@ -1577,14 +1644,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_call(&mut self, fn_name: &str, args: Vec<Val>) -> EvalOut {
-        let Some(f) = self.prog.find_fun(fn_name) else {
-            return EvalOut::Failed(format!("unknown function `{fn_name}`"));
-        };
-        let mut fenv = RTEnv::new();
-        for ((pname, _), val) in f.params.iter().zip(args) {
-            fenv.insert(pname.clone(), Arc::new(val));
-        }
-        self.eval_expr(&f.body, &fenv)
+        self.eval_call_arcs(fn_name, args.into_iter().map(Arc::new).collect())
     }
 
     fn eval_call_arcs(&mut self, fn_name: &str, args: Vec<Arc<Val>>) -> EvalOut {
@@ -1595,7 +1655,36 @@ impl<'a> Evaluator<'a> {
         for ((pname, _), val) in f.params.iter().zip(args) {
             fenv.insert(pname.clone(), val);
         }
-        self.eval_expr(&f.body, &fenv)
+        let result = self.eval_expr(&f.body, &fenv);
+        if let EvalOut::Ok(value) = &result
+            && let Some(metric) = self
+                .prog
+                .metrics
+                .iter()
+                .find(|metric| metric.function == fn_name)
+            && let Some(sink) = ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().clone())
+        {
+            let mut encoded = String::new();
+            crate::formats::json::push_dana_val_as_json(&mut encoded, value);
+            let Ok(mut telemetry) = sink.lock() else {
+                return EvalOut::Failed("metric attestation collector unavailable".into());
+            };
+            let Some(signing) = &telemetry.report_metric_signer else {
+                return result;
+            };
+            match crate::metric::sign_metric_result(
+                metric,
+                encoded,
+                &signing.hashes,
+                &telemetry,
+                self.prog,
+                &signing.key,
+            ) {
+                Ok(receipt) => telemetry.metric_receipts.push(receipt),
+                Err(err) => return EvalOut::Failed(err),
+            }
+        }
+        result
     }
 
     fn eval_promise(&mut self, ret_var: &str, promise: &ExecPromise, env: &RTEnv) -> EvalOut {
@@ -3251,7 +3340,12 @@ impl<'a> Evaluator<'a> {
                 }
             }
             ExecHostOp::ConsolePrintChart => {
-                if let [Val::CapConsole { handle, .. }, payload] = args {
+                if let [Val::CapConsole { handle, allows }, payload] = args {
+                    if !allows.is_empty()
+                        && let Some(bug) = self.check_export_gate(*handle, allows, "Console")
+                    {
+                        return EvalOut::Stopped(bug);
+                    }
                     let rendered = match payload {
                         Val::Chart(ch) => crate::viz::terminal::render_chart_terminal(ch),
                         other => format_display_val(other),
@@ -3270,7 +3364,12 @@ impl<'a> Evaluator<'a> {
                 }
             }
             ExecHostOp::ConsolePrintProfile => {
-                if let [Val::CapConsole { handle, .. }, payload] = args {
+                if let [Val::CapConsole { handle, allows }, payload] = args {
+                    if !allows.is_empty()
+                        && let Some(bug) = self.check_export_gate(*handle, allows, "Console")
+                    {
+                        return EvalOut::Stopped(bug);
+                    }
                     let rendered = match payload {
                         Val::Profile(prof) => crate::stats::profile::render_profile_terminal(prof),
                         other => format_display_val(other),
@@ -3400,7 +3499,7 @@ impl<'a> Evaluator<'a> {
                     allows,
                 } = cap
                 {
-                    if !self.ew.dry_run
+                    if (!self.ew.dry_run || self.ew.confine_read_files)
                         && let Some(bug) = self.check_export_gate(
                             *handle,
                             allows,
@@ -3465,7 +3564,7 @@ impl<'a> Evaluator<'a> {
                     allows,
                 } = cap
                 {
-                    if !self.ew.dry_run
+                    if (!self.ew.dry_run || self.ew.confine_read_files)
                         && let Some(bug) = self.check_export_gate(
                             *handle,
                             allows,
@@ -3521,7 +3620,7 @@ impl<'a> Evaluator<'a> {
                     allows,
                 } = cap
                 {
-                    if !self.ew.dry_run
+                    if (!self.ew.dry_run || self.ew.confine_read_files)
                         && let Some(bug) = self.check_export_gate(
                             *handle,
                             allows,
@@ -3559,7 +3658,7 @@ impl<'a> Evaluator<'a> {
                     allows,
                 } = cap
                 {
-                    if !self.ew.dry_run
+                    if (!self.ew.dry_run || self.ew.confine_read_files)
                         && let Some(bug) = self.check_export_gate(
                             *handle,
                             allows,
@@ -3630,7 +3729,7 @@ impl<'a> Evaluator<'a> {
                     for col in &tv.cols {
                         required_tags = required_tags.union(&col.tags);
                     }
-                    if !self.ew.dry_run
+                    if (!self.ew.dry_run || self.ew.confine_read_files)
                         && let Some(bug) = self.check_export_gate(
                             *handle,
                             &required_tags,
@@ -4277,12 +4376,22 @@ impl<'a> Evaluator<'a> {
                 let list = self.extract_args_list(Some(cap));
                 EvalOut::Ok(Val::List(list.into_iter().map(Val::Text).collect()))
             }
-            (HostOp::ClockNow, [Val::CapClock(fixed)]) => EvalOut::Ok(Val::Timestamp(
-                fixed
-                    .clone()
-                    .unwrap_or_else(|| self.ew.world.clock_micros.clone()),
-            )),
-            (HostOp::ConsolePrint, [Val::CapConsole { handle, .. }, Val::Text(msg)]) => {
+            (HostOp::ClockNow, [Val::CapClock(fixed)]) => {
+                if fixed.is_none() {
+                    record_untracked_input();
+                }
+                EvalOut::Ok(Val::Timestamp(
+                    fixed
+                        .clone()
+                        .unwrap_or_else(|| self.ew.world.clock_micros.clone()),
+                ))
+            }
+            (HostOp::ConsolePrint, [Val::CapConsole { handle, allows }, Val::Text(msg)]) => {
+                if !allows.is_empty()
+                    && let Some(bug) = self.check_export_gate(*handle, allows, "Console")
+                {
+                    return EvalOut::Stopped(bug);
+                }
                 match handle {
                     CapHandle::Real => self.ew.world.stdout.push(msg.clone()),
                     CapHandle::Fake(idx) => {
@@ -4293,7 +4402,12 @@ impl<'a> Evaluator<'a> {
                 }
                 EvalOut::Ok(Val::Unit)
             }
-            (HostOp::ConsoleError, [Val::CapConsole { handle, .. }, Val::Text(msg)]) => {
+            (HostOp::ConsoleError, [Val::CapConsole { handle, allows }, Val::Text(msg)]) => {
+                if !allows.is_empty()
+                    && let Some(bug) = self.check_export_gate(*handle, allows, "Console")
+                {
+                    return EvalOut::Stopped(bug);
+                }
                 match handle {
                     CapHandle::Real => self.ew.world.stderr.push(msg.clone()),
                     CapHandle::Fake(idx) => {
@@ -4314,10 +4428,15 @@ impl<'a> Evaluator<'a> {
             (
                 HostOp::ConsolePrintTable,
                 [
-                    Val::CapConsole { handle, .. },
+                    Val::CapConsole { handle, allows },
                     tbl_val @ (Val::Table(_) | Val::Columnar(_)),
                 ],
             ) => {
+                if !allows.is_empty()
+                    && let Some(bug) = self.check_export_gate(*handle, allows, "Console")
+                {
+                    return EvalOut::Stopped(bug);
+                }
                 let owned_tv;
                 let tv: &TableVal = match tbl_val {
                     Val::Table(tv) => tv,
@@ -4608,6 +4727,15 @@ impl<'a> Evaluator<'a> {
         if let Some(bug) = self.check_export_gate(handle, allows, "Console") {
             return EvalOut::Stopped(bug);
         }
+        let masked_headers;
+        let headers = if allows.remove("untrusted").is_empty() {
+            headers
+        } else {
+            masked_headers = (1..=headers.len())
+                .map(|index| format!("col_{index}"))
+                .collect::<Vec<_>>();
+            &masked_headers
+        };
         let rendered = format_pretty_dyn_table(headers, rows);
         match handle {
             CapHandle::Real => self.ew.world.stdout.push(rendered),
@@ -4621,6 +4749,20 @@ impl<'a> Evaluator<'a> {
             }
         }
         EvalOut::Ok(Val::Unit)
+    }
+
+    fn confined_read_path(&self, path: &str) -> Result<PathBuf, String> {
+        if self.ew.confine_read_files {
+            crate::metric::confined_metric_file(
+                self.ew
+                    .work_dir
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(".")),
+                path,
+            )
+        } else {
+            Ok(self.resolve_read_path(path))
+        }
     }
 
     fn resolve_input_path(&self, path: &str) -> PathBuf {
@@ -4658,7 +4800,8 @@ impl<'a> Evaluator<'a> {
         if !self.ew.live_io {
             return Err(format!("file I/O disabled in spec mode: {path}"));
         }
-        if self.resolve_read_path(path) != self.resolve_input_path(path) {
+        let resolved = self.confined_read_path(path)?;
+        if !self.ew.confine_read_files && resolved != self.resolve_input_path(path) {
             return Err("an output staged by the current run is not yet attested".to_string());
         }
         let trusted = self
@@ -4666,8 +4809,13 @@ impl<'a> Evaluator<'a> {
             .policy
             .as_ref()
             .map_or(&[][..], |p| p.trusted_pubkeys.as_slice());
-        crate::attest::load_verified_artifact(&self.resolve_input_path(path), trusted)
-            .map(|(_, bytes)| bytes)
+        crate::attest::load_verified_artifact(&resolved, trusted)
+            .and_then(|(verified, bytes)| {
+                if verified.source_kind == "metric-receipt" {
+                    return Err("a metric receipt cannot verify a data file".to_owned());
+                }
+                Ok(bytes)
+            })
             .map_err(|err| format!("attestation verification failed: {err}"))
     }
 
@@ -4676,7 +4824,7 @@ impl<'a> Evaluator<'a> {
             self.read_verified_input(path)
                 .map(|bytes| Box::new(Cursor::new(bytes)) as Box<dyn Read>)
         } else {
-            File::open(self.resolve_read_path(path))
+            File::open(self.confined_read_path(path)?)
                 .map(|file| Box::new(file) as Box<dyn Read>)
                 .map_err(|err| format!("{path}: {err}"))
         }
@@ -4689,6 +4837,9 @@ impl<'a> Evaluator<'a> {
         body: &ExecExpr,
         env: &RTEnv,
     ) -> Option<EvalOut> {
+        if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
         use crate::formats::csv::CsvScanOptions;
         use crate::vm::morsel::{CountPlan, CountScan, MorselPool, scan_counts, scan_plain_counts};
 
@@ -5178,7 +5329,7 @@ impl<'a> Evaluator<'a> {
                 "write op `{op:?}` expects (WriteFiles, path, payload)"
             ));
         };
-        if !self.ew.dry_run
+        if (!self.ew.dry_run || self.ew.confine_read_files)
             && let Some(bug) =
                 self.check_export_gate(*handle, allows, &format!("WriteFiles(\"{root}\")"))
         {
@@ -5196,7 +5347,24 @@ impl<'a> Evaluator<'a> {
                 self.write_confined_output(*handle, &full_rel, content.clone(), is_private)
             }
             (HostOp::WriteReportHtml, Val::Report(rep)) => {
-                let html = crate::viz::report::render_html_report(rep);
+                let html: Result<String, &str> = ATTEST_WRITTEN_PATHS.with(|slot| {
+                    let sink = slot.borrow();
+                    if let Some(sink) = sink.as_ref() {
+                        let telemetry = sink
+                            .lock()
+                            .map_err(|_| "metric attestation collector unavailable")?;
+                        Ok(crate::viz::report::render_html_report_with_metric_receipts(
+                            rep,
+                            &telemetry.metric_receipts,
+                        ))
+                    } else {
+                        Ok(crate::viz::report::render_html_report(rep))
+                    }
+                });
+                let html = match html {
+                    Ok(html) => html,
+                    Err(err) => return EvalOut::Failed(err.into()),
+                };
                 self.write_confined_output(*handle, &full_rel, html, is_private)
             }
             (HostOp::WriteParquet, Val::Table(tv)) => {
@@ -5496,7 +5664,7 @@ impl<'a> Evaluator<'a> {
                     return Err(format!("file I/O disabled in spec mode: {path}"));
                 }
                 let bytes =
-                    fs::read(self.resolve_read_path(path)).map_err(|e| format!("{path}: {e}"))?;
+                    fs::read(self.confined_read_path(path)?).map_err(|e| format!("{path}: {e}"))?;
                 record_thread_input_bytes(path, &bytes);
                 Ok(bytes)
             }
@@ -5547,7 +5715,7 @@ impl<'a> Evaluator<'a> {
         if !self.ew.live_io {
             return Err(format!("file I/O disabled in spec mode: {path}"));
         }
-        let resolved = self.resolve_read_path(path);
+        let resolved = self.confined_read_path(path)?;
         let mut file = File::open(&resolved).map_err(|e| format!("{path}: {e}"))?;
         if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
             let digest = hash_attested_input(&mut file).map_err(|e| format!("{path}: {e}"))?;
@@ -5736,14 +5904,12 @@ impl<'a> Evaluator<'a> {
             Ok(client) => client,
             Err(e) => return error(e.message),
         };
+        record_untracked_input();
         match schema {
-            Some((name, table)) => {
-                record_untracked_input();
-                match client.open(scope, path) {
-                    Ok(reader) => self.eval_read_parquet_from(table, Some(name), reader, true),
-                    Err(e) => error(e.message),
-                }
-            }
+            Some((name, table)) => match client.open(scope, path) {
+                Ok(reader) => self.eval_read_parquet_from(table, Some(name), reader, true),
+                Err(e) => error(e.message),
+            },
             None => client
                 .list(scope, path)
                 .map_or_else(|e| error(e.message), list),
@@ -7474,7 +7640,7 @@ impl<'a> Evaluator<'a> {
                 let mut tv = tv;
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    tv.cols[idx].tags = TagSet::empty();
+                    tv.cols[idx].tags = tv.cols[idx].tags.structurally_cleared(&tv.cols[idx].tags);
                     for r in &mut tv.rows {
                         r.cells[idx] = Val::Text(replacement.clone());
                     }
@@ -7522,9 +7688,8 @@ impl<'a> Evaluator<'a> {
                 }
                 if let Some(idx) = tv.cols.iter().position(|c| c.name == *col) {
                     tv.cols[idx].ty = ScalarTy::Text;
-                    for tag in clears {
-                        tv.cols[idx].tags = tv.cols[idx].tags.remove(tag);
-                    }
+                    let clears = TagSet::of_list(clears.clone());
+                    tv.cols[idx].tags = tv.cols[idx].tags.structurally_cleared(&clears);
                     let mode = self.ew.pseudonymize_mode;
                     for r in &mut tv.rows {
                         let tok = match mode {
@@ -9632,6 +9797,17 @@ fn record_thread_input_bytes(display_path: &str, bytes: &[u8]) {
     if ATTEST_WRITTEN_PATHS.with(|slot| slot.borrow().is_some()) {
         record_thread_input_digest(display_path, to_hex_lower(&sha256(bytes)));
     }
+}
+
+fn record_thread_input_rows(count: usize, confidential: bool) {
+    ATTEST_WRITTEN_PATHS.with(|slot| {
+        if let Some(ref sink) = *slot.borrow()
+            && let Ok(mut collector) = sink.lock()
+        {
+            collector.input_rows = collector.input_rows.saturating_add(count);
+            collector.has_confidential_inputs |= confidential;
+        }
+    });
 }
 
 fn record_untracked_input() {

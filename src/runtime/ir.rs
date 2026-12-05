@@ -2338,6 +2338,18 @@ pub struct ExecFun {
     pub body: ExecExpr,
 }
 
+#[derive(Clone, Debug)]
+pub struct CompiledMetric {
+    pub name: Ident,
+    pub function: Ident,
+    pub module: String,
+    pub doc: String,
+    pub params: Vec<(Ident, LTy)>,
+    pub return_ty: LTy,
+    pub metric_sha256: String,
+    pub param_schemas: Vec<Option<Ident>>,
+}
+
 /// Complete lowered Phase 2 executable program.
 #[derive(Clone, Debug, Default)]
 pub struct ExecProgram {
@@ -2347,8 +2359,10 @@ pub struct ExecProgram {
     pub datas: Vec<DataDecl>,
     pub struct_layouts: HashMap<Ident, StructLayout>,
     pub schemas: Vec<CompiledSchema>,
+    pub db_primary_keys: HashMap<(Ident, Ident), Vec<Ident>>,
     pub consts: Vec<ConstDecl>,
     pub funs: Vec<ExecFun>,
+    pub metrics: Vec<CompiledMetric>,
     pub entry: Option<Ident>,
     pub metadata: CompilerMetadata,
 }

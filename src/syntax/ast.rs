@@ -206,6 +206,7 @@ pub struct ConstDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnDecl {
+    pub is_metric: bool,
     pub name: SpannedName,
     pub params: Vec<Param>,
     pub ret_ty: Option<ReturnType>,

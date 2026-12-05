@@ -32,6 +32,140 @@ use crate::vm::instant::{
 };
 use crate::vm::{VmConfig, run_exec_program_vm};
 
+fn untrusted_text_handle(text: &str) -> String {
+    use crate::formats::crypto::{sha256, to_hex_lower};
+    let digest = to_hex_lower(&sha256(text.as_bytes()));
+    format!(
+        "[UNTRUSTED_TEXT:sha256:{}:len={}]",
+        &digest[..12],
+        text.len()
+    )
+}
+
+fn mask_untrusted_text(value: &mut Val) {
+    let cell = match value {
+        Val::OptSome(inner) => inner.as_mut(),
+        other => other,
+    };
+    if let Val::Text(text) = cell {
+        *text = untrusted_text_handle(text);
+    }
+}
+
+fn mask_query_value(
+    value: &mut Val,
+    ty: &Ty,
+    outer: &TagSet,
+    layouts: &HashMap<String, crate::runtime::ir::StructLayout>,
+) -> Result<(), String> {
+    let mask_child = |value: &mut Val, child: &LTy| {
+        mask_query_value(value, &child.ty, &outer.union(&child.tags), layouts)
+    };
+    if !outer.remove("untrusted").is_empty() {
+        if matches!(ty, Ty::Table(_) | Ty::DynamicTable(_)) {
+            return Err(
+                "E0202: privacy firewall blocked a query containing a sensitive table".into(),
+            );
+        }
+        return Ok(());
+    }
+    match (value, ty) {
+        (Val::Text(text), Ty::Text) if outer.contains("untrusted") => {
+            *text = untrusted_text_handle(text);
+        }
+        (Val::OptSome(value), Ty::Option(ty)) => mask_query_value(value, ty, outer, layouts)?,
+        (Val::ResOk(value), Ty::Result { ok_ty, .. }) => {
+            mask_query_value(value, ok_ty, outer, layouts)?
+        }
+        (Val::ResErr(value), Ty::Result { err_ty, .. }) => {
+            mask_query_value(value, err_ty, outer, layouts)?
+        }
+        (Val::List(values), Ty::List(child)) => {
+            for value in values {
+                mask_child(value, child)?;
+            }
+        }
+        (Val::Tuple(values), Ty::Tuple(types)) => {
+            for (value, child) in values.iter_mut().zip(types) {
+                mask_child(value, child)?;
+            }
+        }
+        (Val::Map(pairs), Ty::Map { key, val }) => {
+            for (k, v) in pairs {
+                mask_child(k, key)?;
+                mask_child(v, val)?;
+            }
+        }
+        (
+            Val::Ctor {
+                ctor_name, fields, ..
+            },
+            Ty::Data(data_name),
+        ) => {
+            if let Some(layout) = layouts.get(data_name).or_else(|| {
+                layouts.get(&crate::check::types::enum_ctor_layout_key(
+                    data_name, ctor_name,
+                ))
+            }) {
+                for (field, child) in fields.iter_mut().zip(&layout.field_ltys) {
+                    mask_child(field, child)?;
+                }
+            }
+        }
+        (value, Ty::Table(table_ty)) => {
+            let row_tags = table_ty.row_tags.union(&table_ty.order_tags).union(outer);
+            if !row_tags.remove("untrusted").is_empty() {
+                return Err(
+                    "E0202: privacy firewall blocked a query containing a sensitive table".into(),
+                );
+            }
+            if let Some(mut table) = value.to_table_val() {
+                for (index, (runtime, declared)) in
+                    table.cols.iter().zip(&table_ty.cols).enumerate()
+                {
+                    let tags = runtime.tags.union(&declared.tags).union(&row_tags);
+                    if tags == TagSet::singleton("untrusted") {
+                        for row in &mut table.rows {
+                            if let Some(cell) = row.cells.get_mut(index) {
+                                mask_untrusted_text(cell);
+                            }
+                        }
+                    }
+                }
+                *value = Val::Table(table);
+            }
+        }
+        (_, Ty::Chart(tags) | Ty::Profile(tags) | Ty::Report(tags))
+            if tags.contains("untrusted") || outer.contains("untrusted") =>
+        {
+            return Err(
+                "E0202: privacy firewall blocked a display value carrying [untrusted]".into(),
+            );
+        }
+        (Val::DynTable { headers, rows }, Ty::DynamicTable(tags)) => {
+            let tags = tags.union(outer);
+            if !tags.remove("untrusted").is_empty() {
+                return Err(
+                    "E0202: privacy firewall blocked a query containing a sensitive dynamic table"
+                        .into(),
+                );
+            }
+            if tags.contains("untrusted") {
+                for header in headers {
+                    *header = untrusted_text_handle(header);
+                }
+                for row in rows {
+                    for cell in row {
+                        mask_untrusted_text(cell);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 const MAX_PAGE_LIMIT: usize = 100;
 
 fn schema_column_fields(
@@ -79,12 +213,20 @@ impl Default for McpConfig {
 #[derive(Debug)]
 pub struct McpServer {
     cfg: McpConfig,
+    metric_signer: Option<crate::ffi::crypto::Ed25519Keypair>,
+    metric_policy_path: Option<PathBuf>,
+    metric_lock_path: Option<PathBuf>,
 }
 
 impl McpServer {
     #[must_use]
     pub fn new(cfg: McpConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            metric_signer: None,
+            metric_policy_path: None,
+            metric_lock_path: None,
+        }
     }
 
     /// Run the JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams.
@@ -218,6 +360,8 @@ impl McpServer {
             "list_sources" => self.tool_list_sources(),
             "inspect_schema" => self.tool_inspect_schema(args)?,
             "profile_table" => self.tool_profile_table(args)?,
+            "list_metrics" => self.tool_list_metrics(args)?,
+            "evaluate_metric" => self.tool_evaluate_metric(args)?,
             "query_dana" => self.tool_query_dana(args)?,
             "explain_plan" => self.tool_explain_plan(args)?,
             "dry_run_script" => self.tool_dry_run_script(args)?,
@@ -525,23 +669,23 @@ impl McpServer {
             self.cfg.policy.as_ref(),
             self.cfg.schema_lock.as_ref(),
         )?;
-        let (val, ret_lty, layouts) = self.eval_checked_pipeline(&loaded, pipeline)?;
+        let (mut val, ret_lty, layouts) = self.eval_checked_pipeline(&loaded, pipeline)?;
 
-        // IRON-CLAD PRIVACY FIREWALL: block implicit filter/order/group side channels.
+        let untrusted = TagSet::singleton("untrusted");
         if let Ty::Table(ref tt) = ret_lty.ty {
-            if !tt.row_tags.is_empty() {
+            if !tt.row_tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query with row-level sensitive taint [{}] (filter/group on sensitive data requires `suppress_small_groups` or removing sensitive predicates)",
                     tt.row_tags.elems().join(", ")
                 ));
             }
-            if !tt.order_tags.is_empty() {
+            if !tt.order_tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query with sensitive sort ordering [{}] (sorting by sensitive columns leaks ordering)",
                     tt.order_tags.elems().join(", ")
                 ));
             }
-            if !ret_lty.tags.is_empty() {
+            if !ret_lty.tags.is_subset(&untrusted) {
                 return Err(format!(
                     "E0202: privacy firewall blocked query carrying outer sensitive taint [{}]",
                     ret_lty.tags.elems().join(", ")
@@ -560,14 +704,25 @@ impl McpServer {
                     (tv.rows.len(), tv)
                 }
             };
-            let safe_tv = redact_table_for_output(&tv, tt, &ret_lty.tags, &TagSet::empty());
             let page = TableVal {
-                cols: safe_tv.cols,
-                rows: safe_tv.rows.into_iter().skip(offset).take(limit).collect(),
+                cols: tv.cols,
+                rows: tv.rows.into_iter().skip(offset).take(limit).collect(),
             };
-            let page_len = page.rows.len();
+            let mut safe_page = redact_table_for_output(&page, tt, &ret_lty.tags, &untrusted);
+            let outer = tt.row_tags.union(&tt.order_tags).union(&ret_lty.tags);
+            for (index, (static_col, runtime_col)) in tt.cols.iter().zip(&page.cols).enumerate() {
+                let tags = static_col.tags.union(&runtime_col.tags).union(&outer);
+                if tags == untrusted {
+                    for row in &mut safe_page.rows {
+                        if let Some(cell) = row.cells.get_mut(index) {
+                            mask_untrusted_text(cell);
+                        }
+                    }
+                }
+            }
+            let page_len = safe_page.rows.len();
             let page_rows =
-                parse_json(&format_json_array_table(&page)).map_err(|e| e.to_string())?;
+                parse_json(&format_json_array_table(&safe_page)).map_err(|e| e.to_string())?;
             let cols: Vec<JsonValue> = tt
                 .cols
                 .iter()
@@ -605,8 +760,24 @@ impl McpServer {
             ]));
         }
 
-        if !ret_lty.tags.is_empty() {
-            let marker = redact_tags(&ret_lty.tags);
+        let untrusted_scalar = ret_lty.tags == untrusted
+            && match &val {
+                Val::Text(_) | Val::OptNone => true,
+                Val::OptSome(cell) => matches!(cell.as_ref(), Val::Text(_)),
+                _ => false,
+            };
+        if !ret_lty.tags.remove("untrusted").is_empty() || untrusted_scalar {
+            let marker = match &val {
+                Val::Text(text) if ret_lty.tags == untrusted => {
+                    JsonValue::Str(untrusted_text_handle(text))
+                }
+                Val::OptSome(cell) if ret_lty.tags == untrusted => match cell.as_ref() {
+                    Val::Text(text) => JsonValue::Str(untrusted_text_handle(text)),
+                    _ => JsonValue::Str(redact_tags(&ret_lty.tags)),
+                },
+                Val::OptNone if ret_lty.tags == untrusted => JsonValue::Null,
+                _ => JsonValue::Str(redact_tags(&ret_lty.tags)),
+            };
             return Ok(JsonValue::Object(vec![
                 ("kind".to_string(), JsonValue::Str("scalar".to_string())),
                 (
@@ -614,11 +785,18 @@ impl McpServer {
                     JsonValue::Str(format_lty_human(&ret_lty)),
                 ),
                 ("redacted".to_string(), JsonValue::Bool(true)),
-                ("value".to_string(), JsonValue::Str(marker)),
+                ("value".to_string(), marker),
             ]));
         }
 
-        let rendered = format_repl_value(&val, &ret_lty, &TagSet::empty(), &layouts);
+        let formatting_tags = if matches!(ret_lty.ty, Ty::Chart(_) | Ty::Report(_) | Ty::Profile(_))
+        {
+            TagSet::empty()
+        } else {
+            mask_query_value(&mut val, &ret_lty.ty, &ret_lty.tags, &layouts)?;
+            untrusted
+        };
+        let rendered = format_repl_value(&val, &ret_lty, &formatting_tags, &layouts);
         Ok(JsonValue::Object(vec![
             ("kind".to_string(), JsonValue::Str("scalar".to_string())),
             (
@@ -628,6 +806,56 @@ impl McpServer {
             ("redacted".to_string(), JsonValue::Bool(false)),
             ("value".to_string(), JsonValue::Str(rendered)),
         ]))
+    }
+
+    fn tool_list_metrics(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
+        let path = self.confine_path(arg_str(args, "script")?)?;
+        let (program, _) = crate::metric::load_metric_program(
+            &path,
+            self.cfg.policy.clone(),
+            self.cfg.schema_lock.as_ref(),
+            self.metric_policy_path.as_deref(),
+            self.metric_lock_path.as_deref(),
+        )?;
+        let metrics = program
+            .exec
+            .metrics
+            .iter()
+            .map(crate::metric::metric_info)
+            .collect();
+        Ok(JsonValue::Object(vec![(
+            "metrics".to_owned(),
+            JsonValue::Array(metrics),
+        )]))
+    }
+
+    fn tool_evaluate_metric(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
+        let path = self.confine_path(arg_str(args, "script")?)?;
+        let selector = arg_str(args, "metric")?;
+        let signer = self
+            .metric_signer
+            .as_ref()
+            .ok_or("evaluate_metric requires dana mcp --attest-key or --ephemeral-dev-key")?;
+        let inputs = match obj_get(args, "inputs") {
+            Some(value) => value.as_object().ok_or("metric inputs must be an object")?,
+            None => &[],
+        };
+        let (program, hash) = crate::metric::load_metric_program(
+            &path,
+            self.cfg.policy.clone(),
+            self.cfg.schema_lock.as_ref(),
+            self.metric_policy_path.as_deref(),
+            self.metric_lock_path.as_deref(),
+        )?;
+        let cfg = RunConfig {
+            work_dir: Some(self.cfg.work_dir.clone()),
+            confine_read_files: true,
+            db_bindings: self.cfg.db_bindings.iter().cloned().collect(),
+            schema_lock: self.cfg.schema_lock.clone(),
+            ..RunConfig::default()
+        };
+        crate::metric::evaluate_metric(&program, selector, inputs, cfg, hash, Some(signer))
+            .map(|(value, _)| value)
     }
 
     fn tool_explain_plan(&self, args: &[(String, JsonValue)]) -> Result<JsonValue, String> {
@@ -678,6 +906,7 @@ impl McpServer {
         let run_cfg = RunConfig {
             work_dir: Some(self.cfg.work_dir.clone()),
             dry_run: true,
+            confine_read_files: true,
             db_bindings: self.cfg.db_bindings.iter().cloned().collect(),
             schema_lock: self.cfg.schema_lock.clone(),
             ..RunConfig::default()
@@ -909,6 +1138,20 @@ fn tool_definitions() -> JsonValue {
             ],
         ),
         tool_def(
+            "list_metrics",
+            "List checked metric declarations, signatures, and version digests in a workspace script.",
+            &[("script", "string", true)],
+        ),
+        tool_def(
+            "evaluate_metric",
+            "Evaluate a checked read-only metric and sign its value and input provenance.",
+            &[
+                ("script", "string", true),
+                ("metric", "string", true),
+                ("inputs", "object", false),
+            ],
+        ),
+        tool_def(
             "explain_plan",
             "Explain the optimized query plan, SQL pushdown boundary, and sensitivity provenance.",
             &[("source", "string", true), ("pipeline", "string", false)],
@@ -968,8 +1211,68 @@ fn tool_def(name: &str, desc: &str, props: &[(&str, &str, bool)]) -> JsonValue {
 /// # Errors
 /// Returns an I/O error if stdio transport fails.
 pub fn run_mcp_stdio(cfg: McpConfig) -> io::Result<()> {
-    let server = McpServer::new(cfg);
+    run_mcp_stdio_signed(cfg, None, None, None)
+}
+
+pub(crate) fn run_mcp_stdio_signed(
+    cfg: McpConfig,
+    metric_signer: Option<crate::ffi::crypto::Ed25519Keypair>,
+    metric_policy_path: Option<PathBuf>,
+    metric_lock_path: Option<PathBuf>,
+) -> io::Result<()> {
+    let server = McpServer {
+        cfg,
+        metric_signer,
+        metric_policy_path,
+        metric_lock_path,
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     server.serve_io(stdin.lock(), &mut stdout.lock())
+}
+
+#[cfg(test)]
+mod firewall_tests {
+    use super::*;
+
+    #[test]
+    fn nested_dynamic_and_text_values_are_sanitized() {
+        let integrity = TagSet::singleton("untrusted");
+        let inner = Ty::Tuple(vec![
+            LTy::public(Ty::DynamicTable(integrity.clone())),
+            LTy::public(Ty::List(Box::new(LTy::new(
+                Ty::Option(Box::new(Ty::Text)),
+                integrity.clone(),
+            )))),
+        ]);
+        let raw = Val::Text("quarantined text".into());
+        let mut value = Val::Tuple(vec![
+            Val::DynTable {
+                headers: vec!["quarantined header".into()],
+                rows: vec![vec![raw.clone()]],
+            },
+            Val::List(vec![Val::OptSome(Box::new(raw))]),
+        ]);
+        let layouts = HashMap::new();
+        mask_query_value(&mut value, &inner, &TagSet::empty(), &layouts)
+            .expect("mask nested output");
+        let shown = format_repl_value(&value, &LTy::public(inner.clone()), &integrity, &layouts);
+        assert_eq!(shown.matches("[UNTRUSTED_TEXT:sha256:").count(), 3);
+        assert!(!shown.contains("quarantined"));
+        let mut sensitive = Val::DynTable {
+            headers: vec!["sensitive heading".into()],
+            rows: vec![vec![Val::Int(1.into())]],
+        };
+        let tags = TagSet::singleton("pii");
+        let ty = Ty::DynamicTable(tags.clone());
+        let shown = format_repl_value(
+            &sensitive,
+            &LTy::public(ty.clone()),
+            &TagSet::empty(),
+            &layouts,
+        );
+        assert!(shown.contains("col_1"));
+        assert!(!shown.contains("sensitive heading"));
+        assert!(mask_query_value(&mut sensitive, &ty, &TagSet::empty(), &layouts).is_err());
+    }
 }

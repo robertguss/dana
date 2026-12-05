@@ -61,6 +61,7 @@ type FunSig = (Vec<(Ident, LTy)>, TagSet, LTy, bool);
 
 struct LowerCtx {
     prog_shell: Program,
+    db_primary_keys: HashMap<(Ident, Ident), Vec<Ident>>,
     fun_sigs: HashMap<Ident, FunSig>,
     counter: usize,
     resolved_var_ltys: HashMap<Ident, LTy>,
@@ -69,9 +70,10 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
-    fn new(prog_shell: Program) -> Self {
+    fn new(prog_shell: Program, db_primary_keys: HashMap<(Ident, Ident), Vec<Ident>>) -> Self {
         Self {
             prog_shell,
+            db_primary_keys,
             fun_sigs: HashMap::new(),
             counter: 0,
             resolved_var_ltys: HashMap::new(),
@@ -1687,12 +1689,51 @@ fn lower_plan_node(
             table_name,
             schema,
         } => {
-            let (ce, _) = lower_expr(ctx, env, jenv, pc, in_spec, cap, loop_target)?;
-            Ok(Plan::SourceDB {
+            let (ce, cap_lty) = lower_expr(ctx, env, jenv, pc, in_spec, cap, loop_target)?;
+            let schema = lower_table_ty(schema);
+            let scan = Plan::SourceDB {
                 cap: Box::new(ce),
                 table_name: table_name.clone(),
-                schema: lower_table_ty(schema),
-            })
+                schema: schema.clone(),
+            };
+            let key = match &cap_lty.ty {
+                Ty::ReadDB(db) => ctx.db_primary_keys.get(&(db.clone(), table_name.clone())),
+                _ => None,
+            };
+            let Some(key) = key
+                .filter(|key| {
+                    key.iter().all(|col| {
+                        schema
+                            .find_col(col)
+                            .is_some_and(|col| is_equatable_ty(&col.ty.to_ty()))
+                    })
+                })
+                .cloned()
+            else {
+                return Ok(scan);
+            };
+            let name = ctx.fresh("locked_table");
+            let proof = ctx.fresh("locked_key");
+            let tags = cap_lty.tags.union(pc);
+            let schema = TableTy {
+                row_tags: schema.row_tags.union(&tags),
+                order_tags: schema.order_tags.union(&tags),
+                ..schema
+            };
+            Ok(Plan::SourceExpr(Box::new(Expr::LetE {
+                name: name.clone(),
+                lty: LTy::new(Ty::Table(schema), pc.clone()),
+                bound: Box::new(Expr::Rel(Box::new(scan))),
+                body: Box::new(Expr::LetE {
+                    name: proof,
+                    lty: LTy::new(Ty::Unit, pc.clone()),
+                    bound: Box::new(Expr::Prim {
+                        op: PrimOp::PromiseUnique(key),
+                        args: vec![Expr::Var(name.clone())],
+                    }),
+                    body: Box::new(Expr::Var(name)),
+                }),
+            })))
         }
         ExecPlan::Select { input, cols } => Ok(Plan::Select {
             input: Box::new(lower_plan(ctx, env, jenv, pc, in_spec, input, loop_target)?),
@@ -5359,6 +5400,7 @@ fn exec_program_to_core_inner(exec: &ExecProgram) -> Result<Program, String> {
         .map(|s| crate::core::syntax::SchemaDecl {
             name: s.decl.name.clone(),
             schema: lower_table_ty(&s.decl.schema),
+            keys: s.decl.keys.clone(),
         })
         .collect();
 
@@ -5384,7 +5426,7 @@ fn exec_program_to_core_inner(exec: &ExecProgram) -> Result<Program, String> {
         metadata: exec.metadata.clone(),
     };
 
-    let mut ctx = LowerCtx::new(prog_shell);
+    let mut ctx = LowerCtx::new(prog_shell, exec.db_primary_keys.clone());
     for f in &exec.funs {
         let params: Vec<(Ident, LTy)> = f
             .params

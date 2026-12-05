@@ -43,13 +43,33 @@ impl LoweredProgram {
 /// # Errors
 /// Returns a [`Diagnostic`] with [`DiagCode::CoreVerifyError`] if Core IR v1.0 lowering
 /// or `core::check_program` verification fails (indicating a compiler defect).
-pub fn lower_program(checked: CheckedProgram) -> Result<LoweredProgram, Diagnostic> {
+pub fn lower_program(mut checked: CheckedProgram) -> Result<LoweredProgram, Diagnostic> {
     let core_prog = checked
         .exec
         .try_to_core_program()
         .map_err(|reason| core_lowering_defect(&reason, &checked.spans))?;
-    check_program(&core_prog).map_err(|err| core_defect(&err, &checked.spans))?;
+    check_program(&core_prog).map_err(|err| {
+        crate::check::types::grain_diagnostic(&err, &checked.spans, None)
+            .unwrap_or_else(|| core_defect(&err, &checked.spans))
+    })?;
 
+    for metric in &mut checked.exec.metrics {
+        let schema_names: Vec<_> = metric.param_schemas.iter().flatten().cloned().collect();
+        let (wire, reachable) =
+            crate::core::text::metric_dependency_wire(&core_prog, &metric.function, &schema_names);
+        let mut hash = crate::formats::crypto::Sha256::new();
+        hash.update(b"dana.metric.v1\0");
+        hash.update(metric.metric_sha256.as_bytes());
+        hash.update(wire.as_bytes());
+        for schema in &checked.exec.schemas {
+            if reachable.contains(&schema.decl.name) {
+                hash.update(
+                    format!("{:?}{:?}", schema.source_names, schema.constraints).as_bytes(),
+                );
+            }
+        }
+        metric.metric_sha256 = crate::formats::crypto::to_hex_lower(&hash.finalize());
+    }
     Ok(LoweredProgram {
         root_name: checked.root_name,
         exec: checked.exec,

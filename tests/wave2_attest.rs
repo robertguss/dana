@@ -43,6 +43,10 @@ fn sample_payload(path: &str) -> AttestationPayload {
         inputs: vec![("input.csv".to_string(), "deadbeef".to_string())],
         provenance_complete: None,
         created_at_unix: unix_timestamp_now(),
+        metric_name: None,
+        metric_sha256: None,
+        metric_value: None,
+        input_rows: None,
     }
 }
 

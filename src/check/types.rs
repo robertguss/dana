@@ -59,7 +59,94 @@ pub fn check_resolved_with_lock(
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let mut checker = Checker::new(resolved, sm, schema_lock);
     checker.check_all()?;
-    Ok(checker.finish())
+    ensure_surface_grain(checker.finish(), sm)
+}
+
+fn ensure_surface_grain(
+    checked: CheckedProgram,
+    sm: &SourceMap,
+) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    if let Ok(program) = checked.exec.try_to_core_program()
+        && let Err(error) =
+            crate::core::with_large_stack(|| crate::core::grain::check_program_grain(&program))
+        && let Some(diagnostic) = grain_diagnostic(&error, &checked.spans, Some(sm))
+    {
+        return Err(vec![diagnostic]);
+    }
+    Ok(checked)
+}
+
+fn aggregate_span(
+    sm: &SourceMap,
+    function: Span,
+    op: &AggOp,
+    target: Option<&str>,
+) -> Option<Span> {
+    let op = match op {
+        AggOp::Sum => "sum",
+        AggOp::Mean => "mean",
+        AggOp::Stddev => "stddev",
+        AggOp::Variance => "variance",
+        _ => return None,
+    };
+    let source = &sm.file(function.file)?.source;
+    let fragment = source.get(function.start as usize..function.end as usize)?;
+    let tokens = crate::syntax::lexer::lex(function.file, fragment)
+        .ok()?
+        .tokens;
+    let spelling = |index: usize| {
+        let token = tokens.get(index)?;
+        fragment.get(token.span.start as usize..token.span.end as usize)
+    };
+    let candidates: Vec<_> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| spelling(*i) == Some(op) && spelling(i + 1) == Some("("))
+        .collect();
+    let (_, token) = candidates
+        .iter()
+        .copied()
+        .find(|(i, _)| {
+            target.is_some_and(|name| {
+                i.checked_sub(2).and_then(spelling) == Some(name) && spelling(i - 1) == Some(":")
+                    || spelling(i + 2) == Some(".") && spelling(i + 3) == Some(name)
+            })
+        })
+        .or_else(|| candidates.first().copied())?;
+    Some(Span::new(
+        function.file,
+        function.start + token.span.start,
+        function.start + token.span.end,
+    ))
+}
+
+pub(crate) fn grain_diagnostic(
+    error: &crate::core::check::CheckError,
+    spans: &[(Ident, String, Span)],
+    sm: Option<&SourceMap>,
+) -> Option<Diagnostic> {
+    use crate::core::check::CheckErrorKind;
+    let hint = match error.kind {
+        CheckErrorKind::GrainFanout => {
+            "pre-aggregate before joining, use `count_distinct`, or deduplicate back to the origin key with `dedupe_by`"
+        }
+        CheckErrorKind::GrainMean => {
+            "compute `sum(.numerator) / sum(.denominator)` or aggregate raw rows"
+        }
+        CheckErrorKind::Flow | CheckErrorKind::Untrusted | CheckErrorKind::Other => return None,
+    };
+    let mut diagnostic = Diagnostic::error(DiagCode::GrainError, &error.message).with_hint(hint);
+    if let Some((_, _, span)) = spans
+        .iter()
+        .find(|(id, _, _)| Some(id) == error.function.as_ref())
+    {
+        let primary = sm.and_then(|sm| {
+            let (op, target) = error.grain_site.as_ref()?;
+            aggregate_span(sm, *span, op, target.as_deref())
+        });
+        diagnostic = diagnostic.with_span(primary.unwrap_or(*span));
+    }
+    Some(diagnostic)
 }
 
 /// Editor-only semantic facts. Ordinary checks do not collect these snapshots.
@@ -111,7 +198,7 @@ pub(crate) fn check_resolved_for_tooling(
     let mut checker = Checker::new(resolved, sm, schema_lock);
     checker.tooling = Some(observations);
     checker.check_all()?;
-    Ok(checker.finish())
+    ensure_surface_grain(checker.finish(), sm)
 }
 
 /// The root of a lowered plan is moved when it becomes a new stage's input, but the box
@@ -799,7 +886,7 @@ impl<'a> Checker<'a> {
 
     fn finish(mut self) -> CheckedProgram {
         let mut struct_layouts = self.display_layouts();
-        let mut datas: Vec<DataDecl> = self.enums.into_values().collect();
+        let mut datas: Vec<DataDecl> = std::mem::take(&mut self.enums).into_values().collect();
         for (name, layout) in &self.structs {
             if !name.starts_with("__") || name == TY_UPSERT_STATS {
                 datas.push(DataDecl {
@@ -851,7 +938,9 @@ impl<'a> Checker<'a> {
             }
         }
         // Append spec functions (`examples`, `test`) in deterministic order.
-        let mut extra_funs: Vec<ExecFun> = self.checked_funs.into_values().collect();
+        let mut extra_funs: Vec<ExecFun> = std::mem::take(&mut self.checked_funs)
+            .into_values()
+            .collect();
         extra_funs.sort_by(|a, b| a.name.cmp(&b.name));
         funs.extend(extra_funs);
 
@@ -873,6 +962,49 @@ impl<'a> Checker<'a> {
             });
         }
 
+        let metrics = funs
+            .iter()
+            .filter_map(|fun| {
+                let sig = self.fn_sigs.get(&fun.name)?.clone();
+                let decl = sig.ast_decl;
+                if !decl.is_metric {
+                    return None;
+                }
+                self.current_mod_idx = sig.module_idx;
+                let param_schemas = decl
+                    .params
+                    .iter()
+                    .map(|param| self.param_schema(&param.ty).map(|schema| schema.decl.name))
+                    .collect();
+                let module = &self.resolved.modules[sig.module_idx];
+                let line = self.sm.line_col(decl.span.file, decl.span.start).line;
+                let mut doc: Vec<_> = module
+                    .module
+                    .comments
+                    .iter()
+                    .rev()
+                    .filter(|comment| comment.span.end <= decl.span.start)
+                    .zip((1..line).rev())
+                    .take_while(|(comment, line)| {
+                        comment.is_doc && !comment.is_inline && comment.line == *line
+                    })
+                    .map(|(comment, _)| comment.text.trim_start_matches('#').trim())
+                    .collect();
+                doc.reverse();
+                let canonical = crate::syntax::fmt::format_metric(decl);
+                Some(CompiledMetric {
+                    name: decl.name.name.clone(),
+                    function: fun.name.clone(),
+                    module: module.full_name.clone(),
+                    doc: doc.join("\n"),
+                    params: fun.params.clone(),
+                    param_schemas,
+                    return_ty: fun.ret.clone(),
+                    metric_sha256: crate::check::vendor::sha256_hex(canonical.as_bytes()),
+                })
+            })
+            .collect();
+
         struct_layouts.extend(self.structs);
 
         CheckedProgram {
@@ -884,8 +1016,20 @@ impl<'a> Checker<'a> {
                 datas,
                 struct_layouts,
                 schemas,
+                db_primary_keys: self
+                    .schema_lock
+                    .into_iter()
+                    .flat_map(|lock| &lock.dbs)
+                    .flat_map(|db| {
+                        db.tables.iter().filter_map(|table| {
+                            let key = table.primary_key()?;
+                            Some(((db.name.clone(), table.name.clone()), key))
+                        })
+                    })
+                    .collect(),
                 consts,
                 funs,
+                metrics,
                 entry,
                 metadata,
             },
@@ -1082,6 +1226,7 @@ impl<'a> Checker<'a> {
             "Profile" => Ty::Profile(self.extract_container_allows_arg(args, "Profile", span)),
             "Console" => {
                 let allows = self.extract_allows_arg(args, span);
+                self.reject_untrusted_input(&allows, "Console grants", span);
                 Ty::Console(allows)
             }
             "WriteFiles" => {
@@ -1280,6 +1425,7 @@ impl<'a> Checker<'a> {
             }
             "Declassify" => {
                 let allows = self.extract_allows_arg(args, span);
+                self.reject_untrusted_input(&allows, "Declassify grants", span);
                 Ty::Declassify(allows)
             }
             other => self.scoped_type(other).map_or_else(
@@ -1668,6 +1814,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn reject_untrusted_input(&mut self, tags: &TagSet, position: &str, span: Span) {
+        if tags.contains("untrusted") {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    format!("[untrusted] values cannot be used as {position}"),
+                )
+                .with_span(span),
+            );
+        }
+    }
+
+    fn reject_untrusted_csv(
+        &mut self,
+        table: &TableTy,
+        tags: &TagSet,
+        sanitized: bool,
+        span: Span,
+    ) {
+        if !sanitized && crate::core::syntax::untrusted_text_columns(table, tags) {
+            self.diags.push(
+                Diagnostic::error(
+                    DiagCode::PrivacyError,
+                    "CSV output contains [untrusted] text",
+                )
+                .with_span(span)
+                .with_hint("pass sanitize_formulas: true"),
+            );
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "shared privacy/type check across HttpsAllow, LocalHttpAllow, and LocalSocketAllow"
@@ -1700,6 +1877,7 @@ impl<'a> Checker<'a> {
         };
         let (uex, ulty) = self.check_expr(url_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
         let url_tags = self.whole_value_tags(&ulty).union(pc);
+        self.reject_untrusted_input(&url_tags, target_word, url_e.span);
         if !url_tags.is_subset(allows) {
             self.diags.push(
                 Diagnostic::error(
@@ -1789,6 +1967,7 @@ impl<'a> Checker<'a> {
         let (hdr_ex, hdr_non_secret) = if let Some(he) = named_expr_arg(args, "headers") {
             let (hex, hlty) = self.check_expr(he, env, None, pc, scope, ret_ctx);
             let non_secret = self.whole_value_tags(&hlty).remove("secret");
+            self.reject_untrusted_input(&non_secret, "HTTP headers", he.span);
             if !non_secret.is_subset(allows) {
                 self.diags.push(
                     Diagnostic::error(
@@ -1937,6 +2116,11 @@ impl<'a> Checker<'a> {
         let key = self.type_key(self.current_mod_idx, &s.name.name);
         let decl = SchemaDecl {
             name: key.clone(),
+            keys: s
+                .keys
+                .iter()
+                .map(|key| key.cols.iter().map(|c| c.name.clone()).collect())
+                .collect(),
             schema: TableTy {
                 cols,
                 row_tags,
@@ -1965,7 +2149,14 @@ impl<'a> Checker<'a> {
         };
         let mut seen_key_cols = std::collections::HashSet::new();
         for key in &s.keys {
+            let mut names = HashSet::new();
             for col in &key.cols {
+                if !names.insert(&col.name) {
+                    self.diags.push(
+                        Diagnostic::error(DiagCode::SchemaError, "duplicate column in schema key")
+                            .with_span(col.span),
+                    );
+                }
                 if !existing.decl.schema.cols.iter().any(|c| c.name == col.name) {
                     self.diags.push(
                         Diagnostic::error(
@@ -2156,6 +2347,31 @@ impl<'a> Checker<'a> {
         let mut is_pure = true;
         for p in &f.params {
             let (pty, tail) = self.resolve_fn_row_type(&p.ty);
+            if f.is_metric
+                && let Ty::S3Allow { allows, .. } = &pty
+                && !allows.is_empty()
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::PrivacyError,
+                        "metric S3Allow capabilities require an empty allows list",
+                    )
+                    .with_span(p.span),
+                );
+            }
+            if f.is_metric
+                && !matches!(
+                    &pty,
+                    Ty::Table(_) | Ty::ReadFiles | Ty::ReadDB(_) | Ty::S3Allow { .. } | Ty::Clock
+                )
+                && !metric_scalar_type(&pty)
+            {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::CapabilityError,
+                        "metric parameters require tables, scalar values, or read-only capabilities")
+                        .with_span(p.span),
+                );
+            }
             row_params.push(tail);
             self.check_capability_policy(&pty, p.span);
             if is_capability_ty(&pty) {
@@ -2181,6 +2397,26 @@ impl<'a> Checker<'a> {
         } else {
             (None, None)
         };
+        if f.is_metric {
+            if ret
+                .as_ref()
+                .is_none_or(|ret| !metric_scalar_type(&ret.ty) || !ret.tags.is_empty())
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        DiagCode::TypeError,
+                        "a metric requires an explicit public scalar return type",
+                    )
+                    .with_span(f.ret_ty.as_ref().map_or(f.span, |ret| ret.span)),
+                );
+            }
+            if f.name.name == "main" {
+                self.diags.push(
+                    Diagnostic::error(DiagCode::ResolveError, "a metric cannot be named main")
+                        .with_span(f.name.span),
+                );
+            }
+        }
         let lowered_name = self.lowered_symbol_name(mod_idx, &f.name.name);
         self.spans
             .push((lowered_name.clone(), f.name.name.clone(), f.span));
@@ -2316,6 +2552,11 @@ impl<'a> Checker<'a> {
             table.cols.extend(tail);
         }
         sig.name = self.fresh("row_instance");
+        self.spans.push((
+            sig.name.clone(),
+            sig.ast_decl.name.name.clone(),
+            sig.ast_decl.span,
+        ));
         sig.row_params.clear();
         self.row_instances.insert(key, sig.name.clone());
         self.fn_sigs.insert(sig.name.clone(), sig.clone());
@@ -2417,6 +2658,51 @@ impl<'a> Checker<'a> {
             checked.push((arg, lty, expr.span));
         }
         self.lower_named_call(sig, checked, span, pc)
+    }
+
+    fn require_keys(
+        &mut self,
+        var: &Ident,
+        ty: &LTy,
+        keys: Vec<Vec<Ident>>,
+        mut body: ExecExpr,
+    ) -> ExecExpr {
+        for key in keys {
+            body = ExecExpr::LetE {
+                name: self.fresh("schema_key"),
+                lty: LTy::new(Ty::Unit, ty.tags.clone()),
+                bound: Box::new(ExecExpr::CheckPromise {
+                    ret_var: var.clone(),
+                    promise: ExecPromise::UniqueCols(key),
+                }),
+                body: Box::new(body),
+            };
+        }
+        body
+    }
+
+    fn param_schema(&mut self, ty: &ast::TypeExpr) -> Option<CompiledSchema> {
+        let ast::TypeKind::Named { name, args } = &ty.kind else {
+            return None;
+        };
+        let [ast::TypeArg::Type(schema)] = args.as_slice() else {
+            return None;
+        };
+        if name.name != "Table" || ty.optional {
+            return None;
+        }
+        let ast::TypeKind::Named { name, args } = &schema.kind else {
+            return None;
+        };
+        if !args.is_empty() || schema.optional {
+            return None;
+        }
+        self.visible_schema(&name.name, name.span)
+    }
+
+    fn param_keys(&mut self, ty: &ast::TypeExpr) -> Vec<Vec<Ident>> {
+        self.param_schema(ty)
+            .map_or_else(Vec::new, |schema| schema.decl.keys)
     }
 
     fn ensure_fn_checked(&mut self, name: &str) -> Option<LTy> {
@@ -2586,6 +2872,10 @@ impl<'a> Checker<'a> {
         } else {
             TagSet::empty()
         };
+        for (param, (name, ty)) in sig.ast_decl.params.iter().zip(&sig.params).rev() {
+            let keys = self.param_keys(&param.ty);
+            wrapped_body = self.require_keys(name, ty, keys, wrapped_body);
+        }
         let exec_fn = ExecFun {
             name: sig.name.clone(),
             kind: FunKind::Function,
@@ -2654,6 +2944,15 @@ impl<'a> Checker<'a> {
         {
             if fname == "unique" {
                 let mut cols = Vec::new();
+                if args.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            DiagCode::TypeError,
+                            "`promise unique` requires at least one column",
+                        )
+                        .with_span(span),
+                    );
+                }
                 if let Ty::Table(tt) = &ret_lty.ty {
                     for arg in args {
                         if let CallArg::Positional(ae) = arg
@@ -2667,6 +2966,15 @@ impl<'a> Checker<'a> {
                                             "unknown column `.{}` in `promise unique(...)`",
                                             m.name
                                         ),
+                                    )
+                                    .with_span(m.span),
+                                );
+                            }
+                            if cols.contains(&m.name) {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        DiagCode::TypeError,
+                                        "duplicate column in `promise unique`",
                                     )
                                     .with_span(m.span),
                                 );
@@ -5626,6 +5934,22 @@ impl<'a> Checker<'a> {
             valid_prefix = base_errors == self.diags.len() + self.committed_diags.len();
         }
         while let Some((stage_rhs, stage_span, lhs_span)) = stages.pop() {
+            let mut fields = Vec::new();
+            let mut projection = stage_rhs;
+            while let ExprKind::Field { receiver, member } = &projection.kind {
+                fields.push(member);
+                projection = receiver;
+            }
+            if let ExprKind::DotField(member) = &projection.kind {
+                fields.push(member);
+                let errors_before = self.diags.len() + self.committed_diags.len();
+                for field in fields.into_iter().rev() {
+                    (cur_ex, cur_lty) =
+                        self.check_field_access_on_val(cur_ex, cur_lty, field, field.span, scope);
+                }
+                valid_prefix &= errors_before == self.diags.len() + self.committed_diags.len();
+                continue;
+            }
             let ExprKind::Call { callee, args } = &stage_rhs.kind else {
                 let mut diag = Diagnostic::error(
                     DiagCode::TypeError,
@@ -7256,7 +7580,7 @@ impl<'a> Checker<'a> {
                         );
                     }
                     c.ty = ScalarTy::Text;
-                    c.tags = pc.clone();
+                    c.tags = c.tags.structurally_cleared(&c.tags).union(pc);
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -7465,10 +7789,10 @@ impl<'a> Checker<'a> {
                         );
                     }
                     c.ty = ScalarTy::Text;
-                    for tag in &clears {
-                        c.tags = c.tags.remove(tag);
-                    }
-                    c.tags = c.tags.union(pc);
+                    c.tags = c
+                        .tags
+                        .structurally_cleared(&TagSet::of_list(clears.clone()))
+                        .union(pc);
                     c.bucketed = false;
                 } else if !col_name.is_empty() {
                     self.unknown_column(
@@ -7713,8 +8037,7 @@ impl<'a> Checker<'a> {
         let spec = ColSpec {
             name: out_col.to_string(),
             ty: ScalarTy::Text,
-            // Stays tagged on individual rows; clears under `suppress_small_groups` because `bucketed = true`!
-            tags: src_col.tags.clone(),
+            tags: src_col.tags.remove("untrusted"),
             bucketed: true,
             agg_kind: AggKind::Raw,
         };
@@ -7917,8 +8240,7 @@ impl<'a> Checker<'a> {
         let spec = ColSpec {
             name: out_col.to_string(),
             ty: ScalarTy::Text,
-            // Always produces non-null `Text`; clears under `suppress_small_groups` & `suppress_small_cells`.
-            tags: src_col.tags.clone(),
+            tags: src_col.tags.remove("untrusted"),
             bucketed: true,
             agg_kind: AggKind::Raw,
         };
@@ -8409,7 +8731,7 @@ impl<'a> Checker<'a> {
                 ColSpec {
                     name: out_name.to_string(),
                     ty: ScalarTy::Int,
-                    tags: base_ctx.clone(),
+                    tags: base_ctx.remove("untrusted"),
                     bucketed: false,
                     agg_kind: AggKind::Blending,
                 },
@@ -8617,6 +8939,10 @@ impl<'a> Checker<'a> {
             &TagSet::empty()
         };
         let col_tags = re_tags.union(base_ctx).union(extra_order).union(&by_tags);
+        let col_tags = match &op {
+            ExecAggOp::Core(op) if op.validates_untrusted(&out_ty) => col_tags.remove("untrusted"),
+            _ => col_tags,
+        };
         Some((
             ExecAggItem {
                 name: out_name.to_string(),
@@ -9294,9 +9620,14 @@ impl<'a> Checker<'a> {
             out_tags = out_tags.union(&lty.effective_tags());
             ex
         } else {
-            let _ = span;
             ExecExpr::Lit(Literal::Bool(false))
         };
+        self.reject_untrusted_csv(
+            tbl_tt,
+            tbl_tags,
+            matches!(san_ex, ExecExpr::Lit(Literal::Bool(true))),
+            span,
+        );
         (
             ExecExpr::Prim {
                 op: ExecPrimOp::FormatCsv,
@@ -11178,7 +11509,7 @@ impl<'a> Checker<'a> {
                             op,
                             args: vec![rex],
                         },
-                        LTy::new(out_ty, rlty.tags),
+                        LTy::new(out_ty, text_prop_tags(prop, rlty.tags)),
                     );
                 }
             }
@@ -11217,7 +11548,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::ListLen),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Int, rlty.tags),
+                    LTy::new(Ty::Int, rlty.tags.remove("untrusted")),
                 );
             }
             (Ty::List(_), "empty?") => {
@@ -11226,7 +11557,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::ListEmpty),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Bool, rlty.tags),
+                    LTy::new(Ty::Bool, rlty.tags.remove("untrusted")),
                 );
             }
             (Ty::List(elem), "first" | "last") => {
@@ -11250,7 +11581,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::TableEmpty,
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Bool, tt.row_tags.union(&rlty.tags)),
+                    LTy::new(Ty::Bool, tt.row_tags.union(&rlty.tags).remove("untrusted")),
                 );
             }
             (Ty::Table(tt), "first!") => {
@@ -11925,6 +12256,9 @@ impl<'a> Checker<'a> {
                 args.push(ExecExpr::Lit(Literal::Text(" ".to_string())));
             }
         }
+        if op.validates_untrusted() {
+            tags = tags.remove("untrusted").union(pc);
+        }
         (
             ExecExpr::Prim {
                 op: scalar_stdlib_prim(op),
@@ -12047,6 +12381,9 @@ impl<'a> Checker<'a> {
             } else {
                 args.push(ExecRowExpr::Lit(Literal::Text(" ".to_string())));
             }
+        }
+        if op.validates_untrusted() {
+            tags = tags.remove("untrusted");
         }
         (
             ExecRowExpr::Prim {
@@ -13581,6 +13918,11 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(
+                    &plty.effective_tags().union(pc),
+                    "file paths",
+                    path_e.span,
+                );
                 if plty.ty != Ty::Text {
                     self.diags.push(
                         Diagnostic::error(
@@ -13642,6 +13984,11 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(
+                    &plty.effective_tags().union(pc),
+                    "file paths",
+                    path_e.span,
+                );
                 let Some(schema_name) = named_cap_arg(args, "as") else {
                     self.diags.push(
                         Diagnostic::error(
@@ -13858,6 +14205,11 @@ impl<'a> Checker<'a> {
                                     scope,
                                     ret_ctx,
                                 );
+                                self.reject_untrusted_input(
+                                    &slty.effective_tags().union(pc),
+                                    "sheet names",
+                                    sheet_e.span,
+                                );
                                 out_tags = out_tags.union(&slty.tags);
                                 call_args.push(sex);
                                 None
@@ -13883,6 +14235,11 @@ impl<'a> Checker<'a> {
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(
+                    &plty.effective_tags().union(pc),
+                    "file paths",
+                    path_e.span,
+                );
                 let Some(schema_name) = named_cap_arg(args, "as") else {
                     self.diags.push(
                         Diagnostic::error(
@@ -13977,6 +14334,11 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let (pex, plty) = self.check_expr(path_e, env, Some(&Ty::Text), pc, scope, ret_ctx);
+                self.reject_untrusted_input(
+                    &plty.effective_tags().union(pc),
+                    "file paths",
+                    path_e.span,
+                );
 
                 let mut payload_expr: Option<&Expr> = None;
                 let mut is_xlsx_sheets_arg = false;
@@ -14134,6 +14496,11 @@ impl<'a> Checker<'a> {
                                     .with_span(k.span),
                                 );
                             }
+                            self.reject_untrusted_input(
+                                &klty.effective_tags().union(pc),
+                                "sheet names",
+                                k.span,
+                            );
                             sheet_tags = sheet_tags.union(&self.whole_value_tags(&klty));
                             let (mut vex, vlty) = self.check_expr(v, env, None, pc, scope, ret_ctx);
                             if let Ty::Table(ref tt) = vlty.ty {
@@ -14218,6 +14585,26 @@ impl<'a> Checker<'a> {
                                     format!("`out.{}` requires a Table payload", member.name),
                                 )
                                 .with_span(pe.span),
+                            );
+                        }
+                        if member.name == "write_csv"
+                            && let Ty::Table(table) = &lty.ty
+                        {
+                            self.reject_untrusted_csv(
+                                table,
+                                &lty.tags,
+                                sanitize_expr
+                                    .is_some_and(|expr| matches!(expr.kind, ExprKind::Bool(true))),
+                                pe.span,
+                            );
+                        }
+                        if member.name == "write_xlsx"
+                            && let Ty::Map { key, .. } = &lty.ty
+                        {
+                            self.reject_untrusted_input(
+                                &key.effective_tags().union(&lty.tags).union(pc),
+                                "sheet names",
+                                pe.span,
                             );
                         }
                         let tags = self.whole_value_tags(&lty);
@@ -14443,6 +14830,7 @@ impl<'a> Checker<'a> {
                 let declared_name = sname.rsplit('.').next().unwrap_or(&sname);
                 let lookup_name = from_table.as_deref().unwrap_or(declared_name);
                 let mut resolved_table_name = lookup_name.to_string();
+                let keys = cs.decl.keys;
                 if let Some(locked_db) = self.schema_lock.and_then(|l| l.find_db(db)) {
                     match locked_db.resolve_table(lookup_name) {
                         Ok(locked_tbl) => {
@@ -14502,13 +14890,25 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                let ty = LTy::public(Ty::Table(cs.decl.schema.clone()));
+                let table = ExecExpr::Rel(Box::new(ExecPlan::SourceDB {
+                    cap: Box::new(rex),
+                    table_name: resolved_table_name,
+                    schema: cs.decl.schema,
+                }));
+                if keys.is_empty() {
+                    return (table, ty);
+                }
+                let var = self.fresh("keyed_table");
+                let body = self.require_keys(&var, &ty, keys, ExecExpr::Var(var.clone()));
                 return (
-                    ExecExpr::Rel(Box::new(ExecPlan::SourceDB {
-                        cap: Box::new(rex),
-                        table_name: resolved_table_name,
-                        schema: cs.decl.schema.clone(),
-                    })),
-                    LTy::public(Ty::Table(cs.decl.schema)),
+                    ExecExpr::LetE {
+                        name: var,
+                        lty: ty.clone(),
+                        bound: Box::new(table),
+                        body: Box::new(body),
+                    },
+                    ty,
                 );
             }
             (
@@ -14923,6 +15323,11 @@ impl<'a> Checker<'a> {
                     },
                     |e| self.check_expr(e, env, Some(&Ty::Text), pc, scope, ret_ctx),
                 );
+                self.reject_untrusted_input(
+                    &path_ty.effective_tags().union(pc),
+                    "S3 object paths",
+                    span,
+                );
                 let tags = pc.union(&rlty.tags).union(&path_ty.tags);
                 if !tags.is_subset(allows) {
                     self.diags.push(
@@ -15257,7 +15662,7 @@ impl<'a> Checker<'a> {
                             op,
                             args: vec![rex],
                         },
-                        LTy::new(out_ty, rlty.tags),
+                        LTy::new(out_ty, text_prop_tags(prop, rlty.tags)),
                     );
                 }
             }
@@ -15805,7 +16210,7 @@ impl<'a> Checker<'a> {
                         op: ExecPrimOp::Core(PrimOp::TableCount),
                         args: vec![rex],
                     },
-                    LTy::new(Ty::Int, tt.row_tags.union(&rlty.tags)),
+                    LTy::new(Ty::Int, tt.row_tags.union(&rlty.tags).remove("untrusted")),
                 );
             }
             (Ty::Table(tt), "profile") => {
@@ -15851,7 +16256,11 @@ impl<'a> Checker<'a> {
                     );
                     return (ExecExpr::Lit(Literal::Unit), LTy::public(Ty::Unit));
                 };
-                let tags = tt.row_tags.union(&cs.tags).union(&rlty.tags);
+                let tags = tt
+                    .row_tags
+                    .union(&cs.tags)
+                    .union(&rlty.tags)
+                    .remove("untrusted");
                 let (pop, out_ty) = match member.name.as_str() {
                     "sum" => (
                         ExecPrimOp::TableColSum(col),
@@ -17607,7 +18016,11 @@ impl<'a> Checker<'a> {
             && rty == Ty::Text
             && let Some((op, out_ty)) = text_prop_op(member)
         {
-            return Some((ExecRowExpr::Prim { op, args: vec![re] }, out_ty, rtags));
+            return Some((
+                ExecRowExpr::Prim { op, args: vec![re] },
+                out_ty,
+                text_prop_tags(member, rtags),
+            ));
         }
         if args.is_empty()
             && matches!(member, "ceil" | "floor" | "trunc" | "to_int")
@@ -21999,6 +22412,30 @@ fn temporal_prop_op(ty: &Ty, prop: &str) -> Option<(ExecPrimOp, Ty)> {
         _ => return None,
     };
     Some((op, Ty::Int))
+}
+
+fn metric_scalar_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::Data(_) => false,
+        Ty::Option(inner) => metric_scalar_type(inner),
+        ty => ty.to_scalar_ty().is_some(),
+    }
+}
+
+fn text_prop_tags(prop: &str, tags: TagSet) -> TagSet {
+    if matches!(
+        prop,
+        "empty?"
+            | "len"
+            | "try_parse_date"
+            | "try_parse_int"
+            | "try_parse_decimal"
+            | "try_parse_float"
+    ) {
+        tags.remove("untrusted")
+    } else {
+        tags
+    }
 }
 
 fn text_prop_op(prop: &str) -> Option<(ExecPrimOp, Ty)> {

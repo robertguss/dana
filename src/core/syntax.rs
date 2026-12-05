@@ -11,8 +11,7 @@ use crate::core::bigint::BigInt;
 pub type Ident = String;
 pub type Tag = String;
 
-/// Built-in sensitivity tags available in every Dana program without declaration.
-pub const BUILT_IN_TAGS: &[&str] = &["pii", "ferpa", "financial", "health", "secret"];
+pub const BUILT_IN_TAGS: &[&str] = &["pii", "ferpa", "financial", "health", "secret", "untrusted"];
 
 /// Canonical bounded join-semilattice of sensitivity tags `(Set(Tag), ∅, ∪, ⊆)`
 /// represented as a strictly sorted, duplicate-free `Vec<Tag>` ordered by Unicode scalar value
@@ -107,6 +106,10 @@ impl TagSet {
         out.extend_from_slice(&self.elems[i..]);
         out.extend_from_slice(&other.elems[j..]);
         Self { elems: out }
+    }
+
+    pub(crate) fn structurally_cleared(&self, clears: &Self) -> Self {
+        self.diff(clears).remove("untrusted")
     }
 
     #[must_use]
@@ -393,6 +396,17 @@ pub fn suppress_small_cells_cols(pc: &TagSet, by_cols: &[Ident], cols: &[ColSpec
     cols.iter()
         .map(|c| suppress_small_cells_col(pc, by_cols, c))
         .collect()
+}
+
+pub(crate) fn untrusted_text_columns(table: &TableTy, outer: &TagSet) -> bool {
+    table.cols.iter().any(|col| {
+        (col.ty == ScalarTy::Text
+            || matches!(&col.ty, ScalarTy::Option(inner) if **inner == ScalarTy::Text))
+            && (outer.contains("untrusted")
+                || table.row_tags.contains("untrusted")
+                || table.order_tags.contains("untrusted")
+                || col.tags.contains("untrusted"))
+    })
 }
 
 impl TableTy {
@@ -1622,6 +1636,18 @@ pub enum ScalarStdlibOp {
     TimestampEpochSeconds,
 }
 impl ScalarStdlibOp {
+    pub(crate) fn validates_untrusted(self) -> bool {
+        matches!(
+            self,
+            Self::JsonInt
+                | Self::JsonDecimal
+                | Self::JsonFloat
+                | Self::JsonBool
+                | Self::DateParse
+                | Self::TimestampParse
+        )
+    }
+
     pub(crate) fn signature(self) -> (&'static [Ty], Ty) {
         const TEXT_TEXT: &[Ty] = &[Ty::Text, Ty::Text];
         const TEXT: &[Ty] = &[Ty::Text];
@@ -1872,6 +1898,28 @@ pub enum PrimOp {
     Ext(Box<ExtPrimOp>),
 }
 
+impl PrimOp {
+    pub(crate) fn validates_untrusted(&self) -> bool {
+        match self {
+            Self::EmptyText | Self::ListLen | Self::ListEmpty | Self::TableCount => true,
+            Self::Ext(op) => match op.as_ref() {
+                ExtPrimOp::TextLen
+                | ExtPrimOp::TryParseDate
+                | ExtPrimOp::TryParseInt
+                | ExtPrimOp::TryParseDecimal
+                | ExtPrimOp::TryParseFloat
+                | ExtPrimOp::TableEmpty
+                | ExtPrimOp::TableColSum(_)
+                | ExtPrimOp::TableColMean(_)
+                | ExtPrimOp::TableColStddev(_) => true,
+                ExtPrimOp::ScalarStdlib(op) => op.validates_untrusted(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WritePrivateTarget {
     #[default]
@@ -2092,6 +2140,25 @@ pub enum AggOp {
 }
 
 impl AggOp {
+    pub(crate) fn validates_untrusted(&self, output: &ScalarTy) -> bool {
+        match self {
+            Self::Count
+            | Self::CountIf
+            | Self::CountDistinct
+            | Self::Sum
+            | Self::Mean
+            | Self::Stddev
+            | Self::Variance
+            | Self::Median
+            | Self::Percentile(_) => true,
+            Self::Min | Self::Max => {
+                !matches!(output, ScalarTy::Text)
+                    && !matches!(output, ScalarTy::Option(inner) if **inner == ScalarTy::Text)
+            }
+            Self::First | Self::Last | Self::StringAgg(_) | Self::ArgExtremum { .. } => false,
+        }
+    }
+
     #[must_use]
     pub const fn is_blending(&self) -> bool {
         match self {
@@ -2600,6 +2667,7 @@ pub fn is_datas_tag_closed(datas: &[DataDecl]) -> bool {
 pub struct SchemaDecl {
     pub name: Ident,
     pub schema: TableTy,
+    pub keys: Vec<Vec<Ident>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
