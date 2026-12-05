@@ -322,7 +322,7 @@ pub(crate) fn confined_metric_file(work_dir: &Path, name: &str) -> Result<PathBu
         .canonicalize()
         .map_err(|_| "metric input is unavailable in the workspace".to_owned())?;
     if !path.starts_with(&root) {
-        return Err("metric input must remain inside the workspace".to_owned());
+        return Err("metric input is unavailable in the workspace".to_owned());
     }
     Ok(path)
 }

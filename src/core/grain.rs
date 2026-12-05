@@ -1120,3 +1120,37 @@ pub(crate) fn check_program_grain(program: &Program) -> Result<(), CheckError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::syntax::{AggKind, ColSpec, ScalarTy, TagSet};
+
+    #[test]
+    fn table_coercion_retains_only_keys_in_the_output() {
+        let column = |name: &str| ColSpec {
+            name: name.into(),
+            ty: ScalarTy::Int,
+            tags: TagSet::empty(),
+            bucketed: false,
+            agg_kind: AggKind::Raw,
+        };
+        let source = TableTy {
+            cols: vec![column("id"), column("code")],
+            ..TableTy::default()
+        };
+        let mut value = Table::new(&source);
+        value.keys = vec![vec!["id".into()], vec!["code".into()]];
+        let output = TableTy {
+            cols: vec![column("id")],
+            ..TableTy::default()
+        };
+        let value = primitive_value(
+            &PrimOp::Ext(Box::new(ExtPrimOp::TableCoerce(output))),
+            vec![Value::table(value)],
+        )
+        .expect("table grain");
+        let table = value.table.expect("coerced table");
+        assert_eq!(table.keys, vec![vec!["id".to_owned()]]);
+    }
+}

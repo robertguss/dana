@@ -513,6 +513,12 @@ fn metric_rejects_paths_before_probing_the_filesystem() {
     assert!(String::from_utf8_lossy(&rejection).contains("must remain inside the workspace"));
     assert_eq!(rejection, failure(missing.to_str().expect("missing path")));
     assert_eq!(rejection, failure("../missing.csv"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside.0, workspace.0.join("linked"))
+            .expect("outside symlink");
+        assert_eq!(failure("linked/orders.csv"), failure("linked/missing.csv"));
+    }
 }
 
 #[test]

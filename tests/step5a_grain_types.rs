@@ -278,3 +278,43 @@ end
     assert_eq!(&source[span.start as usize..span.end as usize], "sum");
     compile(&source.replace("join_many", "join_one")).expect("grain-preserving join works");
 }
+
+#[test]
+fn promised_keys_survive_table_value_bindings() {
+    let source = r#"
+module Grain
+fn by_id(lines: Table(id: Int, tax: Int))
+  promise unique(.id)
+  lines
+end
+fn revenue(orders: Table(id: Int, total: Int), lines: Table(id: Int, tax: Int)) : Int
+  alias = by_id(lines)
+  (orders |> full_join(alias, on: .id)).sum(.total)
+end
+"#;
+    compile(source).expect("the checked key survives the return and local binding");
+    let invalid = source.replace("  promise unique(.id)\n", "");
+    assert_eq!(
+        compile(&invalid).expect_err("unverified right key")[0]
+            .code()
+            .as_str(),
+        "E0205"
+    );
+}
+
+#[test]
+fn unnest_does_not_clear_existing_fanout() {
+    let source = r#"
+module Grain
+fn measure(orders: Table(id: Int, labels: Text), lines: Table(id: Int, tax: Int))
+  orders
+    |> join_many(lines, on: .id)
+    |> unnest_split(.labels, sep: ",")
+    |> summarize(bytes: sum(.labels.len))
+end
+"#;
+    let errors = compile(source).expect_err("splitting repeated labels does not restore grain");
+    assert_eq!(errors[0].code().as_str(), "E0205", "{errors:?}");
+    compile(&source.replace("join_many", "join_one"))
+        .expect("freshly expanded values are additive");
+}
