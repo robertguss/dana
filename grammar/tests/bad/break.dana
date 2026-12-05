@@ -1,1 +1,1 @@
-fn f() -> Int { break }
+fn f() -> Int { break if true }

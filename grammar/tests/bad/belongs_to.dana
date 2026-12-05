@@ -1,1 +1,1 @@
-fn f() -> Int { belongs_to }
+schema A { id: Int belongs_to b: B on .id }

@@ -2,8 +2,14 @@ source a = https(host: "example.org", path: "/a", auth: bearer(secret("k")),
   paginate: cursor(param: "after", items: "rows", next: "token", max_pages: 8)) as A
 source b = https(host: "example.org", path: "/b", auth: bearer(secret("k")),
   paginate: link_header(items: "rows", max_pages: 3), allows: []) as A
+source c = https(host: "example.org", path: "/public",
+  paginate: single(items: "rows")) as A
+source d = https(host: "example.org", path: "/single-auth", auth: bearer(secret("k")),
+  paginate: single(items: "rows"), allows: [pii]) as A
 test "empty" {
   fake_secret("k", "dummy")
   fake_https(a, "{\"rows\":[],\"token\":null}")
+  fake_https(c, "{\"rows\":[]}")
   assert table(a.ok) == table { | id | | --- | }
+  assert table(c.ok) == table { | id | | --- | }
 }

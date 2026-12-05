@@ -1,12 +1,32 @@
 database Seminary postgres
 table "enrollments" {
+  row [ferpa, pii]
+  order [ferpa, pii]
   enrollment_id: bigint [ferpa]
-  student_id: bigint [pii]
+  student_id: bigint [pii, person_id]
   credits: bigint [ferpa]
   key(.enrollment_id)
 }
 table "students" {
-  student_id: bigint [pii]
+  row [ferpa, pii]
+  order [ferpa, pii]
+  student_id: bigint [pii, person_id]
+  email: text [pii, untrusted]
+  program: text [ferpa, untrusted]
+  key(.student_id)
+}
+
+file "expenses.csv" {
+  row []
+  order []
+  Category: text [trusted]
+  Amount: numeric []
+}
+
+https "api.populiweb.com" "/v2/students" {
+  row [ferpa, pii]
+  order [ferpa, pii]
+  student_id: bigint [pii, person_id]
   email: text [pii, untrusted]
   program: text [ferpa, untrusted]
   key(.student_id)

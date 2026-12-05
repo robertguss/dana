@@ -1,0 +1,45 @@
+schema AuditRecord {
+  key: Text from "Key"
+  host: Text
+  path: Text
+  version: Int
+  reason: Text
+  mode: Text
+  end: Date
+  module: Text
+  return: Decimal
+  var: Decimal
+  ok: Bool
+  bad: Bool
+  private: Bool
+  desc: Text
+  key(.key)
+}
+source events = file("audit.csv") as AuditRecord
+pipeline summary = events.ok
+  |> derive(min: .version, max: .version, count: 1, sum: .return)
+  |> group_by(.host, .path, .end)
+  |> summarize(
+    count: count(),
+    sum: sum(.return),
+    min: min(.version),
+    max: max(.version),
+    mean: mean(.var)
+  )
+  |> window(order_by: [desc(.count)], rank: rank())
+  |> sort(asc(.rank), asc(.host))
+pipeline pivoted = events.ok
+  |> select(.host, .mode, .version)
+  |> pivot_wider(names: .mode, values: .version, columns: [ok, bad, min, max])
+fn clamp_range(x: Int, min: Int, max: Int) -> Int {
+  if x < min { min } else { if x > max { max } else { x } }
+}
+test "contextual names work in schemas, aggregates, windows, and tables" {
+  assert clamp_range(5, 0, 10) == 5
+  assert -(-1) == 1
+  assert not not true
+  assert table(summary) == table {
+    | host | path | end | count | sum | min | max | mean | rank |
+    | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  }
+}

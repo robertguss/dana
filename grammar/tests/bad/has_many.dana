@@ -1,1 +1,1 @@
-fn f() -> Int { has_many }
+schema A { id: Int has_many b: B on .id }

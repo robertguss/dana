@@ -1,1 +1,1 @@
-fn f() -> Int { return }
+fn f() -> Int { return 1 }

@@ -44,8 +44,16 @@ docs = sum(snippets(p) for p in ("README.md", "docs/REFERENCE.md"))
 bad = files("grammar/tests/bad", 1)
 invalid = [bytes([c]) for c in range(32) if c not in (9, 10, 13)]
 invalid += [b"\x7f", b"\x80", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe2\x82"]
-invalid += [chr(c).encode() for c in (0x85, 0x61c, 0x200b, 0x200d, 0x202e, 0x2066, 0xfeff)]
+invalid += [
+    chr(c).encode()
+    for c in (
+        0x85, 0xAD, 0x34F, 0x61C, 0x115F, 0x17B4, 0x180B, 0x200B, 0x200D,
+        0x2028, 0x202E, 0x2060, 0x2066, 0x3164, 0xFE00, 0xFEFF, 0xFFA0,
+        0xFFF0, 0x1BCA0, 0x1D173, 0xE0000,
+    )
+]
 for value in invalid:
     check(repr(value), b'source x = file("a' + value + b'b") as A', 1)
+check("raw-tab-in-string", b'fn f() -> Text { "a\tb" }', 1)
 print(f"0 conflicts | {examples} examples | {good} good tests | {docs} doc snippets | "
-      f"{bad} bad tests rejected | {len(invalid)} invalid byte sequences rejected")
+      f"{bad} bad tests rejected | {len(invalid) + 1} invalid byte sequences rejected")

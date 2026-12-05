@@ -107,6 +107,7 @@ static const struct { const char *word; int token; } words[] = {
     {"select", SELECT},
     {"semi_join", SEMI_JOIN},
     {"shuffle", SHUFFLE},
+    {"single", SINGLE},
     {"sink", SINK},
     {"sort", SORT},
     {"source", SOURCE},
@@ -133,19 +134,6 @@ static const struct { const char *word; int token; } words[] = {
     {"version", VERSION},
     {"where", WHERE},
     {"window", WINDOW},
-    {"module", YYUNDEF},
-    {"end", YYUNDEF},
-    {"main", YYUNDEF},
-    {"var", YYUNDEF},
-    {"while", YYUNDEF},
-    {"for", YYUNDEF},
-    {"break", YYUNDEF},
-    {"continue", YYUNDEF},
-    {"return", YYUNDEF},
-    {"struct", YYUNDEF},
-    {"enum", YYUNDEF},
-    {"has_many", YYUNDEF},
-    {"belongs_to", YYUNDEF},
 };
 
 static unsigned char *buf;

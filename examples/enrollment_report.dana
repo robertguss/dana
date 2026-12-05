@@ -20,12 +20,12 @@ pipeline report = students
   |> group_by(.program)
   |> summarize(headcount: count_distinct(.student_id), credits: sum(.credits))
   |> suppress_small_groups(min: 5, distinct_by: .student_id)
-  |> window(order_by: [desc(.credits)], position: rank())
-  |> sort(asc(.position), asc(.program))
+  |> window(order_by: [desc(.credits)], rank: rank())
+  |> sort(asc(.rank), asc(.program))
 
 sink enrollment = file("reports/enrollment.parquet", private: true, allows: [pii, ferpa]) from report
 
-test "five people qualify, repeated credits count once per enrollment, small program disappears" {
+test "five people qualify, repeated credits count once per enrollment, two small programs disappear" {
   fake_db(students, table {
     | student_id | email | program |
     | --- | --- | --- |
@@ -35,6 +35,7 @@ test "five people qualify, repeated credits count once per enrollment, small pro
     | 4 | "d@example.org" | "Arts" |
     | 5 | "e@example.org" | "Arts" |
     | 6 | "f@example.org" | "Music" |
+    | 7 | "g@example.org" | "History" |
   })
   fake_db(enrollments, table {
     | enrollment_id | student_id | credits |
@@ -46,9 +47,10 @@ test "five people qualify, repeated credits count once per enrollment, small pro
     | 15 | 4 | 3 |
     | 16 | 5 | 3 |
     | 17 | 6 | 3 |
+    | 18 | 7 | 3 |
   })
   assert table(report) == table {
-    | program | headcount | credits | position |
+    | program | headcount | credits | rank |
     | --- | --- | --- | --- |
     | "Arts" | 5 | 17 | 1 |
   }
