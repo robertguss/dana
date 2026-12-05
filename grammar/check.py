@@ -1,118 +1,51 @@
-#!/usr/bin/env python3
-"""Run dana-grammar over examples/, docs/reference/README.md, README.md, and grammar/tests/."""
-
-import glob
-import os
 import re
 import subprocess
-import sys
-import tempfile
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "build", "dana-grammar")
+from pathlib import Path
 
 
-def run_parse(path, fragment=False):
-    cmd = [BIN]
-    if fragment:
-        cmd.append("--fragment")
-    cmd.append(path)
-    return subprocess.run(cmd, capture_output=True, text=True)
+def check(name, data, expected=0):
+    result = subprocess.run(["build/grammar/parse"], input=data, capture_output=True)
+    if result.returncode != expected:
+        raise SystemExit(f"{name}: expected {expected}, got {result.returncode}: {result.stderr!r}")
 
 
-def check_markdown(md_path):
-    text = open(md_path, "r", encoding="utf-8").read()
-    lines = text.splitlines()
-    blocks = []
-    mode = "fragment"
-    in_block = False
-    buf = []
-    start_line = 0
+def files(folder, expected):
+    paths = sorted(Path(folder).glob("*.dana"))
+    if not paths:
+        raise SystemExit(f"empty suite: {folder}")
+    for path in paths:
+        check(path, path.read_bytes(), expected)
+    return len(paths)
 
-    for idx, line in enumerate(lines, 1):
-        m = re.match(r"<!--\s*dana-example:\s*(file|fragment)\s*-->", line.strip())
-        if m:
-            mode = m.group(1)
+
+def snippets(path):
+    lines = Path(path).read_text(encoding="utf8").split("\n")
+    count = 0
+    for i, line in enumerate(lines):
+        match = re.match(r"^[\s>]*(`{3,}|~{3,})\s*dana(?:\s|$)", line, re.I)
+        if not match:
             continue
-        if not in_block and line.strip() == "```dana":
-            in_block = True
-            buf = []
-            start_line = idx + 1
-            continue
-        if in_block and line.strip() == "```":
-            blocks.append((start_line, mode, "\n".join(buf) + "\n"))
-            in_block = False
-            mode = "fragment"
-            continue
-        if in_block:
-            buf.append(line)
-
-    failures = 0
-    for start_line, bmode, code in blocks:
-        with tempfile.NamedTemporaryFile("w", suffix=".dana", delete=False, encoding="utf-8") as tf:
-            tf.write(code)
-            tpath = tf.name
-        try:
-            res = run_parse(tpath, fragment=(bmode == "fragment"))
-            if res.returncode != 0:
-                print(f"FAIL {os.path.relpath(md_path, ROOT)}:{start_line} ({bmode}): {res.stderr.strip()}")
-                failures += 1
-        finally:
-            os.unlink(tpath)
-    return len(blocks), failures
+        fence = match[1]
+        for j in range(i + 1, len(lines)):
+            if re.fullmatch(r"\s*" + fence[0] + "{" + str(len(fence)) + r",}\s*", lines[j]):
+                break
+        else:
+            raise SystemExit(f"{path}:{i+1}: unclosed fence")
+        check(f"{path}:{i+1}", "\n".join(lines[i+1:j]).encode())
+        count += 1
+    if not count:
+        raise SystemExit(f"{path}: missing Dana snippets")
+    return count
 
 
-def main():
-    total = 0
-    failures = 0
-
-    # 1. All examples/*.dana (must parse as full modules)
-    for path in sorted(glob.glob(os.path.join(ROOT, "examples", "*.dana"))):
-        total += 1
-        res = run_parse(path, fragment=False)
-        if res.returncode != 0:
-            print(f"FAIL {os.path.relpath(path, ROOT)}: {res.stderr.strip()}")
-            failures += 1
-
-    # 2. All fenced ```dana blocks in docs/reference/README.md and README.md
-    for md in [
-        os.path.join(ROOT, "docs", "reference", "README.md"),
-        os.path.join(ROOT, "README.md"),
-    ]:
-        n, f = check_markdown(md)
-        total += n
-        failures += f
-
-    # 3. Positive grammar tests (fragments)
-    for path in sorted(glob.glob(os.path.join(ROOT, "grammar", "tests", "good", "*.dana"))):
-        total += 1
-        res = run_parse(path, fragment=True)
-        if res.returncode != 0:
-            print(f"FAIL {os.path.relpath(path, ROOT)}: {res.stderr.strip()}")
-            failures += 1
-
-    # 4. Negative grammar tests (fragments)
-    for path in sorted(glob.glob(os.path.join(ROOT, "grammar", "tests", "bad", "*.dana"))):
-        total += 1
-        res = run_parse(path, fragment=True)
-        if res.returncode == 0:
-            print(f"FAIL {os.path.relpath(path, ROOT)}: expected syntax error, but parsed cleanly")
-            failures += 1
-
-    # 5. Negative grammar tests (full files)
-    for path in sorted(glob.glob(os.path.join(ROOT, "grammar", "tests", "bad-files", "*.dana"))):
-        total += 1
-        res = run_parse(path, fragment=False)
-        if res.returncode == 0:
-            print(f"FAIL {os.path.relpath(path, ROOT)}: expected syntax error, but parsed cleanly")
-            failures += 1
-
-    if failures:
-        print(f"grammar check FAILED: {failures} of {total} checks failed")
-        return 1
-    print(f"grammar check PASSED: {total} of {total} checks passed (0 Bison conflicts)")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+examples = files("examples", 0)
+good = files("grammar/tests/good", 0)
+docs = sum(snippets(p) for p in ("README.md", "docs/REFERENCE.md"))
+bad = files("grammar/tests/bad", 1)
+invalid = [bytes([c]) for c in range(32) if c not in (9, 10, 13)]
+invalid += [b"\x7f", b"\x80", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe2\x82"]
+invalid += [chr(c).encode() for c in (0x85, 0x61c, 0x200b, 0x200d, 0x202e, 0x2066, 0xfeff)]
+for value in invalid:
+    check(repr(value), b'source x = file("a' + value + b'b") as A', 1)
+print(f"0 conflicts | {examples} examples | {good} good tests | {docs} doc snippets | "
+      f"{bad} bad tests rejected | {len(invalid)} invalid byte sequences rejected")

@@ -1,0 +1,1 @@
+source a = https(host: "h", path: "/", paginate: link_header(items: "x", max_pages: 1)) as A

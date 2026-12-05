@@ -1,0 +1,15 @@
+pipeline safe = raw.ok
+  |> derive(band: bucket(.age, 10), month: coarsen(.day), cost: .amount.round_to(2))
+  |> redact(.name)
+  |> pseudonymize(.id, key: secret("salt"), version: 2)
+  |> shuffle
+  |> declassify(.band, reason: "reviewed")
+pipeline masked = raw.ok |> group_by(.city) |> summarize(n: count())
+  |> suppress_small_groups(min: 5, distinct_by: .id, mode: mask)
+pipeline dropped = raw.ok |> summarize(n: count())
+  |> suppress_small_groups(min: 5, distinct_by: .id, mode: drop)
+pipeline cells = raw.ok |> summarize(n: count())
+  |> suppress_small_cells(min: 5, distinct_by: .id, columns: [.n])
+sink out = file("out.csv", private: true, sanitize_formulas: true, allows: [pii]) from safe
+sink public_data = file("public.csv", sanitize_formulas: true) from cells
+sink both = db_upsert(Db, "data", key: .a, .b, allows: []) from dropped

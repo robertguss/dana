@@ -1,0 +1,55 @@
+schema Student {
+  student_id: Int [pii]
+  email: Text [pii, untrusted]
+  program: Text [ferpa, untrusted]
+  key(.student_id)
+}
+
+schema Enrollment {
+  enrollment_id: Int [ferpa]
+  student_id: Int [pii]
+  credits: Int [ferpa]
+  key(.enrollment_id)
+}
+
+source students = db(Seminary, "students") as Student
+source enrollments = db(Seminary, "enrollments") as Enrollment
+
+pipeline report = students
+  |> join_many(enrollments, on: .student_id)
+  |> group_by(.program)
+  |> summarize(headcount: count_distinct(.student_id), credits: sum(.credits))
+  |> suppress_small_groups(min: 5, distinct_by: .student_id)
+  |> window(order_by: [desc(.credits)], position: rank())
+  |> sort(asc(.position), asc(.program))
+
+sink enrollment = file("reports/enrollment.parquet", private: true, allows: [pii, ferpa]) from report
+
+test "five people qualify, repeated credits count once per enrollment, small program disappears" {
+  fake_db(students, table {
+    | student_id | email | program |
+    | --- | --- | --- |
+    | 1 | "a@example.org" | "Arts" |
+    | 2 | "b@example.org" | "Arts" |
+    | 3 | "c@example.org" | "Arts" |
+    | 4 | "d@example.org" | "Arts" |
+    | 5 | "e@example.org" | "Arts" |
+    | 6 | "f@example.org" | "Music" |
+  })
+  fake_db(enrollments, table {
+    | enrollment_id | student_id | credits |
+    | --- | --- | --- |
+    | 11 | 1 | 3 |
+    | 12 | 1 | 2 |
+    | 13 | 2 | 3 |
+    | 14 | 3 | 3 |
+    | 15 | 4 | 3 |
+    | 16 | 5 | 3 |
+    | 17 | 6 | 3 |
+  })
+  assert table(report) == table {
+    | program | headcount | credits | position |
+    | --- | --- | --- | --- |
+    | "Arts" | 5 | 17 | 1 |
+  }
+}

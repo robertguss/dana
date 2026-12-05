@@ -1,0 +1,26 @@
+pipeline combine(a: Table(A), b: Table(A)) = a |> union(b)
+pipeline clean = combine(a.ok, b.ok)
+  |> rename(x: .amount, y: .price)
+  |> drop(.extra)
+  |> distinct
+  |> sort(desc(.x), asc(.y))
+  |> dedupe_by(.id)
+  |> limit(10)
+pipeline j = a
+  |> join_one(b, on: .id)
+  |> join_many_to_one(c, on: .id)
+  |> join_many(d, on: .id)
+  |> left_join_one(e, on: .id)
+  |> left_join_many_to_one(f, on: .id)
+  |> left_join_many(g, on: .id)
+  |> semi_join(h, on: .id, .day)
+  |> anti_join(i, on: .id)
+pipeline stats = clean |> summarize(
+  n: count(), people: count_distinct(.id), yes: count_if(.x > 0),
+  total: sum(.x), average: mean(.x), sd: stddev(.x), spread: variance(.x),
+  lo: min(.x), hi: max(.x), mid: median(.x), p: percentile(.x, 0.95))
+pipeline series = clean |> window(partition_by: [.id], order_by: [asc(.day)],
+  prev: lag(.x), following: lead(.x), n: row_number(), r: rank(),
+  total: running_sum(.x), avg: rolling_mean(.x, 3))
+pipeline wide = tall |> pivot_wider(names: .kind, values: .x, columns: [a, b])
+pipeline long = wide |> pivot_longer([.a, .b], names: kind, values: x)

@@ -1,3 +1,0 @@
-# Negative test: missing `end` on schema block.
-schema Broken
-  id: Int

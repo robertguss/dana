@@ -1,0 +1,12 @@
+schema Pair { a: Int b: Int key(.a, .b) }
+source pairs = file("pairs.tsv.zst") as Pair
+pipeline identity(t: Table(Pair)) = t
+pipeline empty_pairs = identity(pairs.ok) |> limit(0)
+sink out = file("pairs.json", private: false) from empty_pairs
+sink copy = db_upsert(Store, "pairs", key: .a, .b) from pairs.ok
+fn choose(x: Int?, y: Int?) -> Int { x ?? y ?? 0 }
+test "empty table" {
+  fake_file(pairs, table { | a | b | | --- | --- | | 1 | 2 | })
+  assert table(empty_pairs) == table { | a | b | | --- | --- | }
+  assert choose(none, 2) == 2
+}

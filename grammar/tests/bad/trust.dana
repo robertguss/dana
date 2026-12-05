@@ -1,0 +1,1 @@
+sink s = file("x", allows: [untrusted]) from a

@@ -1,0 +1,13 @@
+database Seminary postgres
+table "enrollments" {
+  enrollment_id: bigint [ferpa]
+  student_id: bigint [pii]
+  credits: bigint [ferpa]
+  key(.enrollment_id)
+}
+table "students" {
+  student_id: bigint [pii]
+  email: text [pii, untrusted]
+  program: text [ferpa, untrusted]
+  key(.student_id)
+}
