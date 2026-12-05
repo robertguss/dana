@@ -1,0 +1,190 @@
+# Dana v2 language reference
+
+This is the contract of the future embedded guide. Phase 0 recognizes syntax only. [Privacy](PRIVACY.md) defines mandatory label and multiplicity checks. [Core](CORE-IR.md) defines evaluator interchange. The [examples](../examples/) are complete programs with synthetic fixtures.
+
+## File and tokens
+
+A nonempty file contains declarations in any order. Names are unique within the file, fields within a schema, parameters within a signature and test titles within a file. Resolve references statically. Reject cycles including indirect calls and unused cyclic declarations. Braces delimit bodies. Space, tab, LF and CR separate tokens and have no other significance outside strings. No comments or semicolons.
+
+Decode strictly as UTF-8 without normalization. Reject C0 except those three whitespace controls, DEL, C1, BOM, bidi controls, zero-width format controls and invisible selectors anywhere. Exact additional forbidden hex ranges are AD, 034F, 061C, 115F–1160, 17B4–17B5, 180B–180F, 200B–200F, 2028–202E, 2060–206F, 3164, FE00–FE0F, FEFF, FFA0, FFF0–FFFB, 1BCA0–1BCA3, 1D173–1D17A and E0000–E0FFF. Identifiers match ASCII `[A-Za-z_][A-Za-z_0-9]*`. Case matters. Only structural keywords (`tag`, `schema`, `source`, `pipeline`, `fn`, `sink`, `test`, `if`, `else`, `and`, `or`, `not`, `true`, `false`, `none`, `as`, `from`, `where`, `assert`, `table`) and built-in type names (`Int`, `Decimal`, `Float`, `Bool`, `Text`, `Bytes`, `Date`, `Timestamp`, `Duration`, `Table`) are globally reserved; built-in verbs, aggregates, option keys and methods are contextual and valid as schema fields, `.col` selectors, named outputs and table headers (`untrusted` is rejected in `tag` and `allows` positions). Longest tokens win, including `---` in tables.
+
+Double quotes enclose single-line Text. Raw ASCII control characters (including tab `0x09`, LF and CR) are rejected inside strings; escape only quote, backslash, n, r, t and dollar with backslash. In expressions `${expr}` inserts canonical scalar display (Text unchanged, absent spelled none, other values as reference literals). Nesting is legal. All metadata strings, including paths and test titles, are literal only.
+
+## Values
+
+| Type | Domain and spelling |
+|---|---|
+| Int | Signed 64-bit decimal digits with optional unary minus. No leading zeros except zero. |
+| Decimal | Exact coefficient with magnitude at most 2^127−1, unit 10^-18. A decimal point and 1–18 fractional digits distinguish `2.00`. |
+| Float | Finite binary64, integer or fractional digits suffixed `f`, e.g. `1.5f`. Round nearest even, normalize negative zero. |
+| Bool, Text, Bytes | `true`, `false`, Unicode scalar sequences, `Bytes("00ff")` (even lowercase hex). |
+| Date | `Date("2026-12-05")`, real proleptic Gregorian YYYY-MM-DD, years 0001–9999. |
+| Timestamp | `Timestamp("2026-12-05T12:00:00Z")`, same dates, UTC, 00–23 hours, 00–59 minutes and seconds, optional 1–6 fractional second digits before Z. |
+| Duration | `Duration("PT1.25S")`, optional leading minus before PT, whole seconds and optional 1–6 fractional digits, signed 64-bit microseconds. |
+
+A single type suffix `?` admits `none`. Infer its base from context or reject. Lift required values into optional positions only. No nested optional, implicit numeric mixing (including Int plus Decimal), or Float to Decimal conversion. `to_decimal(i)` accepts Int. Check range after unary literal sign. Overflow, invalid typed payloads, nonfinite results and division by zero fail, with protected diagnostics. Decimal operations use exact intermediates and round once to scale 18, nearest even. Display minimal digits retaining one fractional digit on Decimal, shortest round-tripping Float with expanded exponent and suffix, minimal fractional time digits and lowercase hex.
+
+## Declarations and scalar expressions
+
+```dana
+tag payroll
+schema Pay {
+  id: Int [pii]
+  amount: Decimal? from "Gross Pay" [financial, payroll] where (.amount ?? 0.00) >= 0.00
+  key(.id)
+}
+fn amount_or_zero(x: Decimal?) -> Decimal { x ?? 0.00 }
+source wages = file("pay.csv.gz") as Pay
+pipeline normalize(t: Table(Pay)) = t |> derive(amount: amount_or_zero(.amount))
+pipeline cleaned = normalize(wages.ok)
+sink ledger = file("pay.parquet", private: true, allows: [pii, financial, payroll]) from cleaned
+test "defaults" { assert amount_or_zero(none) == 0.00 }
+```
+
+A tag declaration uses a fresh name. It adds a confidentiality name to pii, ferpa, health, financial and secret. The independent annotation untrusted affects integrity. An omitted list adds no labels. Reject duplicate annotations. Each schema has at least one field. Optional clauses appear in order as above. Match exact raw headers (default field name), rejecting duplicates, missing or extra fields. Decode the whole row before testing each required Bool predicate in declaration order. Each trailing key lists one or more distinct required fields, unique jointly across accepted records. Check violations before effects and abort on duplicates. Multiple keys are independent promises.
+
+A helper has zero or more typed scalar parameters and exactly one expression of its declared result type. Bare names denote parameters. Dot names read a field of the current row where bound. No implicit captures. Everywhere uses this same precedence, tightest first.
+
+| Layer | Forms and associativity |
+|---|---|
+| Primary | literals, parameters, `.field`, calls, parentheses, interpolation, `if condition { a } else { b }` |
+| Postfix | methods chain left |
+| Prefix | unary `-` (parenthesize nested negation, e.g. `-(-x)`), right-nesting `not` |
+| Product | `*`, `/`, left |
+| Sum | `+`, `-`, left |
+| Comparison | `== != < <= > >=`, exactly one per comparison |
+| Conjunction | `and`, left |
+| Disjunction | `or`, left |
+| Default | `??`, right |
+
+Arithmetic needs equal numeric types and preserves them (integer division truncates toward zero). Ordered comparisons use scalar order, false first, unsigned bytes and Unicode scalar order. Equality compares like types including absence (two absent equal). Other strict operations lift absence without evaluating the primitive. Boolean connectives require required Bool and short-circuit left first. Conditional evaluates only the chosen branch, requiring Bool and compatible branches. Default requires optional left and evaluates the like-base right only on absence, taking its optionality. Static dependencies include all branches.
+
+Text methods are `.trim` (ASCII space, tab, CR, LF at edges), `.lower` (ASCII), `.empty` and substring `.contains(text)` yielding Bool on the last two. `validate_token(text)` checks the entire ASCII token against `[A-Za-z0-9_]{1,64}` or fails. `bucket(i, width)` floors Int to a positive integer multiple grid (lower endpoint). `coarsen(date)` yields the first day of its month. Decimal `.round_to(n)` uses nearest even at literal scale 0–18. Clearance is specified separately.
+
+## Sources and destinations
+
+```dana
+schema Entry { id: Int key(.id) }
+source local = db(Store, "entries") as Entry
+source remote = https(
+  host: "api.example.org", path: "/entries",
+  auth: bearer(secret("reader")),
+  paginate: cursor(param: "after", items: "rows", next: "token", max_pages: 20)
+) as Entry
+pipeline additions = remote.ok |> anti_join(local, on: .id)
+sink write_new = db_upsert(Store, "entries", key: .id, allows: []) from additions
+```
+
+DB reads yield a table directly, abort on invalid records and order by first locked key ascending (otherwise all fields in schema order). File and HTTPS reads require `.ok` or `.bad`. Preserve input order. Quarantine is exactly `line: Int` (one-based logical record across pages, excluding header), `column: Text` (logical field or empty on record failure), `error_kind: Text` (shape, decode or constraint). Report first failure in that priority then schema order. No raw payload. Abort on broken framing, transport failure or uncertain completeness.
+
+File extensions select UTF-8 CSV/TSV (header, doubled quotes, LF or CRLF, unquoted empty means absent, quote empty Text), optionally .gz or .zst, .json (object array), .jsonl (one object per line) or .parquet (flat, uncompressed/gzip/zstd). JSON rejects duplicate keys, uses null, booleans, exact number tokens and strings including hex and ISO payloads. Match Parquet logical types losslessly. Reject unsupported encodings. Output uses logical headers.
+
+HTTPS is GET over verified TLS 1.2+ to the exact approved DNS host, port 443 and absolute path. No redirects, credentials in URLs, fragments, traversal or private network targets. Pin validated addresses per connection, enforce host byte and wall-clock budgets, require successful JSON object responses. Optional `auth: bearer(secret("..."))` binds the credential only in Authorization (omitted sends no Authorization header); reject header controls. Items names a top-level array. Concatenate in request order. Fixed argument order:
+
+- `single(items: "rows")` issues one GET request and reads the named top-level array.
+- `page_number(param: "page", per_page: 200, items: "rows", has_more: "more", max_pages: 20)` starts at 1, sends the named counter and per_page, increments on required true and stops on false.
+- Cursor as above omits the parameter initially, then percent-encodes the named next string as one value until explicit null.
+- `link_header(items: "rows", max_pages: 20)` follows the sole next relation in Link, stopping on absence. Require identical origin and path with only host-approved `query_keys` and validated encoded values.
+- Positive literal bounds are mandatory on multi-page modes. Reject malformed metadata, cycles or further pages at the cap. Optional trailing `allows: [...]` bounds response confidentiality, default empty. Credentials confer no data release.
+
+Every sink consumes a flow after `from`. Bare stdout is always filtered. File options in order are optional `private: true`, `sanitize_formulas: true`, `allows: [...]` (defaults false, false, empty). Write atomically within approved root without following symlinks. Require private parent 0700 and file 0600 on sensitive writes, inaccessible to agent. Sanitization applies only to delimited output. DB upsert names one or more comma-separated key columns after `key:`, then optional allows. Require matching locked unique key, unique input and compatible destination including labels. Bind values, insert or replace non-key fields transactionally. Preflight all sinks, execute in declaration order against one materialized logical input snapshot. Atomicity is per destination.
+
+## Relational algebra
+
+Bare pipeline declarations bind a flow directly. Parameterized declarations list one or more named Table(Schema) inputs in parentheses. A flow begins with a table reference or positional pipeline application to references. Append verbs with `|>`. Typed pipeline parameters require matching ordered schema and keys, retaining stronger actual labels and grain. Evaluate once logically per binding. Tables are ordered bags. Preserve order unless specified. Reject unknown or duplicate column names. Absent values compare equal in grouping and sort last in either direction.
+
+| Verb | Effect |
+|---|---|
+| `where(e)` | Keep true rows, required Bool. |
+| `select(.a,.b)`, `drop(.a)` | Project in listed order or remove listed fields. Require nonempty result. |
+| `rename(new: .old)`, `derive(x: e,y: e)` | Simultaneous renames in place or expressions on original row, replacing in place and appending new names in listed order. |
+| `sort(asc(.a),desc(.b))`, `limit(n)` | Stable lexicographic sort or first nonnegative literal n rows. |
+| `distinct`, `dedupe_by(.a,.b)` | First occurrence per whole row or listed tuple. |
+| `union(other)` | Concatenate identical ordered names and scalar types, joining labels. |
+| `join_one(b,on: .id)`, `join_many_to_one`, `join_many` | Equal same-named, same-type tuples (comma list), absence never matches. Require checked uniqueness on both, right, left respectively. A covered unique key or singleton proves uniqueness. Reject otherwise at check time. Emit matching pairs in left then right order. Keep left fields and append right nonkeys. Rename collisions first. |
+| `left_join_one`, `left_join_many_to_one`, `left_join_many` | Same checks, also emit unmatched left once with optional right fields absent. |
+| `semi_join`, `anti_join` | Same arguments, retain left once on existence or absence of a match, no uniqueness requirement. |
+| `group_by(.a,.b) |> summarize(n: count())` | Adjacent pair. One row per observed tuple in first occurrence order, keys then named aggregates. Bare summarize makes one global row even on empty input. |
+| `window(partition_by: [.a], order_by: [asc(.b)], r: rank())` | Optional partition list, mandatory ordering list. Stable ties. Append simultaneous named results, restoring input order. |
+| `pivot_wider(names: .kind, values: .v, columns: [a,b])` | Group by remaining fields in first occurrence order. Map required Text names to fixed optional identifier columns (pre-derive identifier keys if raw values contain spaces or leading digits). Reject unknown or duplicate cells. |
+| `pivot_longer([.a,.b], names: kind, values: v)` | Per row emit remaining fields plus Text field name and like-typed value, including absence, in list order. |
+
+Named aggregate arguments evaluate per input row. Ignore absent observations. `count()`, `count_distinct(e)`, `count_if(e)` count rows, distinct present values or true values as Int. Numeric `sum(e)` yields same type and typed zero on empty. `min(e)`, `max(e)` preserve base. Numeric `mean(e)`, `variance(e)`, `stddev(e)`, `median(e)`, `percentile(e,0.95)` yield Decimal on exact inputs and Float otherwise. Use sample variance and its square root, linear interpolation at decimal p times (n−1) in ascending zero-based order, median p=0.5, reject p outside [0,1]. Compute mathematical result on exact represented inputs then round once. All except counts and sum are optional, absent on empty or insufficient sample (variance and deviation need two).
+
+Windows use one-based Int `row_number()` and `rank()` (first peer position), optional adjacent `lag(e)` and `lead(e)` with absent boundaries, inclusive prefix `running_sum(e)` and trailing `rolling_mean(e,n)` over at most n rows including current, positive literal n. Aggregate rules apply.
+
+Audited verbs are `redact(.a,.b)`, `pseudonymize(.id,key: secret("k"),version: 1)`, `suppress_small_groups(min: 5,distinct_by: .id)` (optional trailing `mode: drop` or `mode: mask`), `suppress_small_cells(min: 5,distinct_by: .id,columns: [.n])`, `shuffle` and `declassify(.a,reason: "ticket")`. See [exact release conditions](PRIVACY.md).
+
+For example, the distinct-person check below resolves the identifier against the input to summarize. The report stays protected unless the host separately approves a release.
+
+```dana
+schema Visit {
+  person: Int [pii]
+  day: Date [health]
+}
+source visits = file("visits.jsonl") as Visit
+pipeline monthly = visits.ok
+  |> derive(month: coarsen(.day))
+  |> group_by(.month)
+  |> summarize(people: count_distinct(.person))
+  |> suppress_small_groups(min: 5, distinct_by: .person)
+sink internal = file("monthly.parquet", private: true, allows: [pii, health]) from monthly
+```
+
+## Offline tests
+
+```dana
+schema Item { price: Decimal }
+source purchases = file("items.csv") as Item
+pipeline total = purchases.ok |> summarize(cost: sum(.price))
+test "one purchase" {
+  fake_file(purchases, table {
+    | price |
+    | --- |
+    | 2.50 |
+  })
+  assert table(total) == table { | cost | | --- | | 2.50 | }
+  assert true
+}
+```
+
+Before one or more assertions bind each accessed source exactly once. File and DB doubles take source name and pre-constraint table with logical headers. HTTPS takes source name and one or more literal JSON page strings (Link fixtures wrap each body as object field body with nullable Text link header). Bind every used credential with `fake_secret("name","value")`. No live fallback. Simulate reachable sinks in memory, fixed test randomness, no writes. Require closed required Bool assertions or exact ordered table equality against a literal typed by the actual schema. Each pipe-bounded header, separator (one triple dash per column) and zero or more expression rows has identical positive width. Whitespace can wrap rows. Fail on missing fixtures, extra pages or mismatches. Protect failure output.
+
+## Host contracts
+
+[Example policy](../examples/dana.policy) is UTF-8, one directive per line, blank lines ignored. Use literal strings, identifiers and comma-separated bracket lists as above. Keywords are contextual in these two host files. Grammar below uses vertical bars as alternatives and angle brackets as metavariables.
+
+```text
+min_group_size <positive integer>
+forbid manual_declassify
+allow read|write|export <target> [<tags>]
+allow https "<host>" "<path>" none|"<credential>" [query_keys ["<k>", ...]] [<tags>]
+allow release "<plan digest>" "<reason>" [coarser [<col>, ...]] [<tags>]
+allow secret "<name>"
+<target> = file "<relative path>" | db <connection> "<table>"
+```
+
+Choose exactly one of read, write and export after allow in the target rule. Lists may be empty. Reject malformed or duplicate directives per action and target (release keyed by digest and reason). Exact matches only. Host restrictions intersect every grant. Denials win, thresholds take the maximum (floor and default 5). Missing grants deny. A read or HTTPS list bounds the complete effective input tag union. Filtered stdout needs no grant. An HTTPS grant with a credential authorizes only that bearer binding; `none` authorizes unauthenticated GET only; optional `query_keys` lists the sole query parameter names permitted on `link_header` transitions. Other key use needs allow secret. Release is bound to the canonical checked plan SHA-256 before approval, including input identities and destination; optional `coarser [...]` explicitly approves genuinely coarser generalized grouping keys for suppression clearance. See privacy rules on source lock floors, approval and export.
+
+[Example lock](../examples/schema.lock) is the host-owned resource classification and schema snapshot covering `database Name postgres|sqlite` sections (`table "..."` entries sorted by quoted name), `file "<relative path>"` entries and `https "<host>" "<path>"` entries. Every entry uses braces with mandatory `row [<tags>]` and `order [<tags>]` confidentiality floors, ordered physical column declarations (`name: native_type [?] [<attrs>]`), and trailing `key(...)` tuples. Column attribute lists carry confidentiality tags plus optional independent host attributes `trusted` (affirmative override for external Text/Bytes, which otherwise default `untrusted`), `untrusted`, `person_id` (certified non-null person identifier for `distinct_by`), and `non_additive` (marks a base measure non-additive for grain checking). Native spellings are bigint/integer (Int), numeric (Decimal exact domain), double/real (Float), boolean, text, blob/bytea, date, timestamptz and duration_us in matching domains only. SQLite requires enforced lossless storage and runtime checks. Reject ambiguous mappings. Sort lock labels by byte spelling with host attributes last. Sort database sections, file/https entries, and key tuples by encoded name sequence. The host pins connection, namespace, root path, and physical mapping including precision and constraints. Compare live database catalog, order, types, nullability and unique keys against the reviewed snapshot before read or write in the same snapshot. Drift or missing lock entry aborts. Lock labels and floors are host minimums; schema annotations may only strengthen them. Never silently refresh. Push down only parameterized operations with proven equivalent ordering, checks, arithmetic and labels.
+
+In [the examples](../examples/), [examples/schema.lock](../examples/schema.lock) and [examples/dana.policy](../examples/dana.policy) completely specify all host floors, trusted overrides (`expenses.csv`'s `category`), certified `person_id` keys (`student_id`), and permissions. Neither checked-in sample file grants authority by itself until installed by the host broker. Public expenses need only its lock/policy read mount and filtered stdout. The two regulated jobs require host export enablement even though their offline tests need none.
+
+## Command surface
+
+Use `dana COMMAND FILE` unless specified. Failures exit nonzero. All rendering follows the same privacy rules.
+
+| Command | Contract |
+|---|---|
+| check | Resolve, type and policy check offline against approved metadata. |
+| run | Check then execute. Only host-authorized run accepts `--allow-export`. |
+| dry-run | Check and preview protected changes, no writes. |
+| explain | Show checked dependencies, labels, keys, releases and pushdown decisions without values. |
+| test | Run isolated fixtures. |
+| format | Print deterministic equivalent source, idempotently. |
+| schema-sync | Propose lock from approved catalog, require independent human installation. |
+| infer-schema | Propose schema from authorized metadata without samples or lowering floors. |
+| fake | Generate deterministic synthetic fixtures from schema only. |
+| guide | No file. Print embedded reference. |
+
+`dana mcp` is a separate stdio interface to check, explain, dry-run, test, fake and guide only. Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.

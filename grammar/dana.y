@@ -1,659 +1,183 @@
-%code top {
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-}
-
-%code requires {
+%{
 #include "lexer.h"
-}
-
-%code provides {
-int yylex(void *value, DanaLoc *location, Lexer *lx);
-}
-
-%code {
-int yylex(void *value, DanaLoc *location, Lexer *lx) {
-    return dana_lex(value, location, lx);
-}
-
-static void yyerror(DanaLoc *location, Lexer *lx, const char *message) {
-    if (!lx->has_error) {
-        lx->has_error = true;
-        lx->err_line = location->first_line;
-        lx->err_col = location->first_column;
-        snprintf(lx->err_msg, sizeof(lx->err_msg), "%s", message);
-    }
-}
-}
-
-%define api.pure full
-%define api.value.type {int}
-%define parse.error detailed
+%}
 %define lr.type ielr
-%locations
-%param {Lexer *lx}
+%define parse.error detailed
 %expect 0
-
-%token START_FILE START_FRAGMENT
-%token NL "end of line"
-%token NAME "name" CAPNAME "capitalized name" UNDERSCORE "_"
-%token ATOM "atom"
-%token INT "whole number" DECIMAL "decimal number" DATE "date literal" TIMESTAMP "timestamp literal"
-%token TEXT "text"
-%token TEXT_HEAD "text before #{" TEXT_MID "text between interpolations" TEXT_TAIL "text after }"
-
-%token MODULE "module" EXPOSE "expose" USE "use" TAG "tag" AS "as"
-%token SCHEMA "schema" STRUCT "struct" ENUM "enum" CONST "const"
-%token FN "fn" METRIC "metric" VAR "var" IF "if" ELSE "else" CASE "case"
-%token FOR "for" IN "in" WHILE "while"
-%token BREAK "break" CONTINUE "continue" RETURN "return" TRY "try"
-%token AND "and" OR "or" NOT "not" IS "is"
-%token TRUE "true" FALSE "false" NONE "none"
-%token STOP "stop" PROMISE "promise" EXAMPLES "examples" TEST "test" ASSERT "assert"
-%token TABLE "table" WHERE "where" END "end"
-
-%token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
-%token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
-%token PIPE "|>" QMARK "?" QQ "??"
-%token ASSIGN "=" ARROW "->"
-%token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
-%token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
-
-%precedence TYPE_ANNOTATION_END
-%precedence LPAREN LBRACK DOT
-
-%start start
-
+%token ALLOWS AND ANTI_JOIN ARROW AS ASC ASSERT AUTH BAD BEARER BOOL BUCKET BYTES COALESCE
+%token COARSEN COLUMNS CONTAINS COUNT COUNT_DISTINCT COUNT_IF CURSOR DASH DATE DB DB_UPSERT
+%token DEC DECIMAL DECLASSIFY DEDUPE_BY DERIVE DESC DISTINCT DISTINCT_BY DROP DURATION ELSE
+%token EMPTY EQ FAKE_DB FAKE_FILE FAKE_HTTPS FAKE_SECRET FALSE FILEKW FINISH FLOAT FN FROM
+%token GE GROUP_BY HAS_MORE HOST HTTPS ID IF INT ITEMS JOIN_MANY JOIN_MANY_TO_ONE JOIN_ONE
+%token KEY LAG LE LEAD LEFT_JOIN_MANY LEFT_JOIN_MANY_TO_ONE LEFT_JOIN_ONE LIMIT LINK_HEADER
+%token LOWER MASK MAX MAX_PAGES MEAN MEDIAN MIDDLE MIN MODE NAMES NE NEXT NONE NOT OK ON OR
+%token ORDER_BY PAGE_NUMBER PAGINATE PARAM PARTITION_BY PATH PERCENTILE PER_PAGE PIPE
+%token PIPELINE PIVOT_LONGER PIVOT_WIDER POS PRIVATE PSEUDONYMIZE RANK REAL REASON REDACT
+%token RENAME ROLLING_MEAN ROUND_TO ROW_NUMBER RUNNING_SUM SANITIZE_FORMULAS SCHEMA SECRET
+%token SELECT SEMI_JOIN SHUFFLE SINGLE SINK SORT SOURCE START STDDEV STDOUT STR SUM SUMMARIZE
+%token SUPPRESS_SMALL_CELLS SUPPRESS_SMALL_GROUPS TABLE TABLETYPE TAG TEST TEXT TIMESTAMP
+%token TO_DECIMAL TRIM TRUE UNION UNTRUSTED VALIDATE_TOKEN VALUES VARIANCE VERSION WHERE
+%token WINDOW ZERO
 %%
-
-start
-    : START_FILE file
-    | START_FRAGMENT fragment
-    ;
-
-/* Files and Fragments */
-
-file
-    : opt_nls module_header top_items
-    ;
-
-fragment
-    : opt_nls fragment_items
-    | opt_nls module_header fragment_items
-    ;
-
-opt_nls
-    : %empty
-    | opt_nls NL
-    ;
-
-/* Identifiers */
-
-ident
-    : NAME
-    | AS
-    | WHERE
-    | TAG
-    | METRIC
-    ;
-
-member_name
-    : NAME
-    | AS
-    | CAPNAME
-    | WHERE
-    | TAG
-    | METRIC
-    | TABLE
-    ;
-
-/* Module Header */
-
-module_header
-    : MODULE module_path NL opt_nls expose uses
-    ;
-
-module_path
-    : CAPNAME
-    | module_path DOT CAPNAME
-    ;
-
-expose
-    : %empty
-    | EXPOSE expose_items NL opt_nls
-    ;
-
-expose_items
-    : expose_item
-    | expose_items COMMA expose_item
-    ;
-
-expose_item
-    : ident
-    | CAPNAME
-    | CAPNAME LPAREN DOTDOT RPAREN
-    ;
-
-uses
-    : %empty
-    | uses use_decl
-    ;
-
-use_decl
-    : USE module_path NL opt_nls
-    | USE module_path LBRACE use_items RBRACE NL opt_nls
-    | USE module_path DOT LBRACE use_items RBRACE NL opt_nls
-    | USE module_path AS CAPNAME NL opt_nls
-    ;
-
-use_items
-    : use_item
-    | use_items COMMA use_item
-    ;
-
-use_item
-    : ident
-    | CAPNAME
-    ;
-
-/* Top-level Items */
-
-top_items
-    : %empty
-    | top_items top_item
-    ;
-
-top_item
-    : tag_decl
-    | schema_decl
-    | struct_decl
-    | enum_decl
-    | const_decl
-    | fn_decl
-    | metric_decl
-    | test_decl
-    ;
-
-fragment_items
-    : %empty
-    | fragment_items fragment_item
-    ;
-
-fragment_item
-    : tag_decl
-    | schema_decl
-    | struct_decl
-    | enum_decl
-    | const_decl
-    | fn_decl
-    | metric_decl
-    | test_decl
-    | stmt
-    ;
-
-/* Declarations */
-
-tag_decl
-    : TAG ident NL opt_nls
-    ;
-
-schema_decl
-    : SCHEMA CAPNAME opt_tags NL opt_nls schema_fields END NL opt_nls
-    ;
-
-schema_fields
-    : %empty
-    | schema_fields schema_field
-    ;
-
-schema_field
-    : ident COLON type_expr opt_source_header opt_tags opt_where NL opt_nls
-    | ident DOT ident NL opt_nls
-    | ident LPAREN dot_col_list RPAREN NL opt_nls
-    | ident ident COLON CAPNAME ident DOT ident NL opt_nls
-    ;
-
-dot_col_list
-    : DOT ident
-    | dot_col_list COMMA DOT ident
-    ;
-
-opt_tags
-    : %empty %prec TYPE_ANNOTATION_END
-    | LBRACK tag_list RBRACK
-    ;
-
-tag_list
-    : %empty
-    | tag_items
-    ;
-
-tag_items
-    : ident
-    | tag_items COMMA ident
-    ;
-
-opt_source_header
-    : %empty
-    | NAME TEXT { if (!$1) { yyerror(&@1, lx, "expected from before source header"); YYERROR; } }
-    ;
-
-opt_where
-    : %empty
-    | WHERE expr
-    ;
-
-struct_decl
-    : STRUCT CAPNAME NL opt_nls struct_fields END NL opt_nls
-    ;
-
-struct_fields
-    : %empty
-    | struct_fields struct_field
-    ;
-
-struct_field
-    : ident COLON type_expr opt_tags NL opt_nls
-    ;
-
-enum_decl
-    : ENUM CAPNAME NL opt_nls enum_variants END NL opt_nls
-    ;
-
-enum_variants
-    : %empty
-    | enum_variants enum_variant
-    ;
-
-enum_variant
-    : CAPNAME NL opt_nls
-    | CAPNAME LPAREN field_params RPAREN NL opt_nls
-    ;
-
-field_params
-    : field_param
-    | field_params COMMA field_param
-    ;
-
-field_param
-    : ident COLON type_expr opt_tags
-    | type_expr
-    ;
-
-const_decl
-    : CONST ident COLON type_expr ASSIGN expr NL opt_nls
-    | CONST ident ASSIGN expr NL opt_nls
-    ;
-
-fn_decl
-    : FN ident LPAREN opt_params RPAREN opt_return_type NL opt_nls fn_body END NL opt_nls
-    ;
-
-metric_decl
-    : METRIC ident LPAREN opt_params RPAREN COLON type_expr opt_tags NL opt_nls fn_body END NL opt_nls
-    ;
-
-opt_params
-    : %empty
-    | param_list
-    ;
-
-param_list
-    : param
-    | param_list COMMA param
-    ;
-
-param
-    : ident COLON type_expr opt_tags
-    ;
-
-opt_return_type
-    : %empty
-    | COLON type_expr opt_tags
-    ;
-
-fn_body
-    : %empty
-    | fn_body fn_stmt
-    ;
-
-fn_stmt
-    : examples_block
-    | promise_stmt
-    | stmt
-    ;
-
-examples_block
-    : EXAMPLES NL opt_nls stmts END NL opt_nls
-    ;
-
-promise_stmt
-    : PROMISE expr NL opt_nls
-    ;
-
-test_decl
-    : TEST TEXT NL opt_nls stmts END NL opt_nls
-    ;
-
-/* Types */
-
-type_expr
-    : type_atom
-    | type_atom QMARK
-    | CAPNAME LPAREN RPAREN ARROW type_expr
-      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
-    | CAPNAME LPAREN type_args RPAREN ARROW type_expr
-      { if (!$1) { yyerror(&@1, lx, "function types start with Fn"); YYERROR; } }
-    ;
-
-type_atom
-    : CAPNAME %prec TYPE_ANNOTATION_END
-    | CAPNAME LPAREN type_args RPAREN
-    | qualified_type_name %prec TYPE_ANNOTATION_END
-    | qualified_type_name LPAREN type_args RPAREN
-    | LPAREN type_tuple_items RPAREN
-    | LPAREN type_expr RPAREN
-    ;
-
-qualified_type_name
-    : CAPNAME DOT CAPNAME
-    | qualified_type_name DOT CAPNAME
-    ;
-
-type_tuple_items
-    : type_expr COMMA type_expr
-    | type_tuple_items COMMA type_expr
-    ;
-
-type_args
-    : type_arg
-    | type_args COMMA type_arg
-    ;
-
-type_arg
-    : type_expr
-    | TEXT
-    | ident COLON type_expr opt_tags
-    | ident COLON LBRACK tag_list RBRACK
-    | DOTDOT CAPNAME
-    ;
-
-/* Statements */
-
-stmts
-    : %empty
-    | stmts stmt
-    ;
-
-stmt
-    : VAR ident ASSIGN expr NL opt_nls
-    | VAR ident COLON type_expr ASSIGN expr NL opt_nls
-    | ASSERT expr NL opt_nls
-    | RETURN NL opt_nls
-    | RETURN pipe_expr NL opt_nls
-    | RETURN pipe_expr IF expr NL opt_nls
-    | RETURN if_inline_expr NL opt_nls
-    | BREAK opt_guard NL opt_nls
-    | CONTINUE opt_guard NL opt_nls
-    | STOP opt_expr NL opt_nls
-    | FOR for_target IN expr NL opt_nls stmts END NL opt_nls
-    | WHILE expr NL opt_nls stmts END NL opt_nls
-    | expr ASSIGN expr NL opt_nls
-    | expr NL opt_nls
-    ;
-
-opt_expr
-    : %empty
-    | expr
-    ;
-
-opt_guard
-    : %empty
-    | IF expr
-    ;
-
-for_target
-    : ident
-    | UNDERSCORE
-    | LPAREN for_target_list RPAREN
-    ;
-
-for_target_list
-    : for_target COMMA for_target
-    | for_target_list COMMA for_target
-    ;
-
-/* Expressions (strictly stratified by precedence; no %left/%right) */
-
-expr
-    : pipe_expr
-    | if_inline_expr
-    ;
-
-pipe_expr
-    : or_expr
-    | pipe_expr PIPE or_expr
-    ;
-
-or_expr
-    : and_expr
-    | or_expr OR and_expr
-    ;
-
-and_expr
-    : not_expr
-    | and_expr AND not_expr
-    ;
-
-not_expr
-    : cmp_expr
-    | NOT not_expr
-    ;
-
-cmp_expr
-    : coalesce_expr
-    | coalesce_expr EQ coalesce_expr
-    | coalesce_expr NE coalesce_expr
-    | coalesce_expr LT coalesce_expr
-    | coalesce_expr LE coalesce_expr
-    | coalesce_expr GT coalesce_expr
-    | coalesce_expr GE coalesce_expr
-    | coalesce_expr IS coalesce_expr
-    ;
-
-coalesce_expr
-    : add_expr
-    | add_expr QQ coalesce_expr
-    ;
-
-add_expr
-    : mul_expr
-    | add_expr PLUS mul_expr
-    | add_expr MINUS mul_expr
-    ;
-
-mul_expr
-    : unary_expr
-    | mul_expr STAR unary_expr
-    | mul_expr SLASH unary_expr
-    | mul_expr PERCENT unary_expr
-    ;
-
-unary_expr
-    : postfix_expr
-    | MINUS unary_expr
-    | TRY unary_expr
-    ;
-
-postfix_expr
-    : primary_expr
-    | postfix_expr DOT member_name
-    | postfix_expr LPAREN opt_call_args RPAREN
-    | postfix_expr LBRACK expr RBRACK
-    ;
-
-primary_expr
-    : INT
-    | DECIMAL
-    | DATE
-    | TIMESTAMP
-    | TEXT
-    | interp_text
-    | ATOM
-    | TRUE
-    | FALSE
-    | NONE
-    | ident
-    | CAPNAME
-    | UNDERSCORE
-    | DOT member_name
-    | DOT
-    | LPAREN expr RPAREN
-    | LPAREN tuple_items RPAREN
-    | LBRACK opt_expr_list RBRACK
-    | LBRACE opt_map_entries RBRACE
-    | if_block_expr
-    | case_expr
-    | table_lit
-    | lambda_expr
-    ;
-
-interp_text
-    : TEXT_HEAD expr interp_tail
-    ;
-
-interp_tail
-    : TEXT_TAIL
-    | TEXT_MID expr interp_tail
-    ;
-
-tuple_items
-    : expr COMMA expr
-    | tuple_items COMMA expr
-    ;
-
-opt_expr_list
-    : %empty
-    | expr_list
-    ;
-
-expr_list
-    : expr
-    | expr_list COMMA expr
-    ;
-
-opt_map_entries
-    : %empty
-    | map_entries
-    ;
-
-map_entries
-    : map_entry
-    | map_entries COMMA map_entry
-    ;
-
-map_entry
-    : expr COLON expr
-    ;
-
-opt_call_args
-    : %empty
-    | call_args
-    ;
-
-call_args
-    : call_arg
-    | call_args COMMA call_arg
-    ;
-
-call_arg
-    : expr
-    | ident COLON expr
-    ;
-
-/* Inline and block `if` expressions */
-
-if_inline_expr
-    : IF pipe_expr COLON opt_nls expr opt_nls if_inline_tail
-    ;
-
-if_inline_tail
-    : ELSE COLON opt_nls expr
-    | ELSE IF pipe_expr COLON opt_nls expr opt_nls if_inline_tail
-    ;
-
-if_block_expr
-    : IF expr NL opt_nls stmts if_block_tail END
-    ;
-
-if_block_tail
-    : %empty
-    | ELSE NL opt_nls stmts
-    | ELSE IF expr NL opt_nls stmts if_block_tail
-    ;
-
-/* `case` expressions (flat arm/stmt sequence, LR(1)-unambiguous like Mo) */
-
-case_expr
-    : CASE expr NL opt_nls case_lines END
-    ;
-
-case_lines
-    : case_line
-    | case_lines case_line
-    ;
-
-case_line
-    : unary_expr COLON NL opt_nls
-    | unary_expr COLON expr NL opt_nls
-    | stmt
-    ;
-
-/* Anonymous functions */
-
-lambda_expr
-    : FN LPAREN opt_lambda_params RPAREN expr END
-    | FN LPAREN opt_lambda_params RPAREN opt_return_type NL opt_nls stmts END
-    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags ASSIGN expr END
-    | FN LPAREN opt_lambda_params RPAREN COLON type_expr opt_tags expr END
-    ;
-
-opt_lambda_params
-    : %empty
-    | lambda_params
-    ;
-
-lambda_params
-    : lambda_param
-    | lambda_params COMMA lambda_param
-    ;
-
-lambda_param
-    : ident
-    | ident COLON type_expr opt_tags
-    | UNDERSCORE
-    ;
-
-/* Markdown Table Literals */
-
-table_lit
-    : TABLE NL opt_nls BAR table_header BAR NL opt_nls table_rows END
-    ;
-
-table_header
-    : ident
-    | table_header BAR ident
-    ;
-
-table_rows
-    : %empty
-    | table_rows BAR table_cells BAR NL opt_nls
-    ;
-
-table_cells
-    : expr
-    | table_cells BAR expr
-    ;
-
-%%
+program: declaration | program declaration;
+declaration:
+    TAG conf_name
+  | SCHEMA ID '{' schema_body '}'
+  | SOURCE name '=' input AS ID
+  | PIPELINE name params '=' flow
+  | FN name '(' arguments ')' ARROW type '{' expr '}'
+  | SINK name '=' output FROM flow
+  | TEST STR '{' fixtures assertions '}';
+name: conf_name | UNTRUSTED;
+conf_name: non_key_name | KEY;
+non_key_name:
+    ID | ALLOWS | ANTI_JOIN | ASC | AUTH | BAD | BEARER | BUCKET | COARSEN | COLUMNS
+  | CONTAINS | COUNT | COUNT_DISTINCT | COUNT_IF | CURSOR | DB | DB_UPSERT | DECLASSIFY
+  | DEDUPE_BY | DERIVE | DESC | DISTINCT | DISTINCT_BY | DROP | EMPTY | FAKE_DB | FAKE_FILE
+  | FAKE_HTTPS | FAKE_SECRET | FILEKW | GROUP_BY | HAS_MORE | HOST | HTTPS | ITEMS | JOIN_MANY
+  | JOIN_MANY_TO_ONE | JOIN_ONE | LAG | LEAD | LEFT_JOIN_MANY | LEFT_JOIN_MANY_TO_ONE
+  | LEFT_JOIN_ONE | LIMIT | LINK_HEADER | LOWER | MASK | MAX | MAX_PAGES | MEAN | MEDIAN | MIN
+  | MODE | NAMES | NEXT | OK | ON | ORDER_BY | PAGE_NUMBER | PAGINATE | PARAM | PARTITION_BY
+  | PATH | PERCENTILE | PER_PAGE | PIVOT_LONGER | PIVOT_WIDER | PRIVATE | PSEUDONYMIZE | RANK
+  | REASON | REDACT | RENAME | ROLLING_MEAN | ROUND_TO | ROW_NUMBER | RUNNING_SUM
+  | SANITIZE_FORMULAS | SECRET | SELECT | SEMI_JOIN | SHUFFLE | SINGLE | SORT | STDDEV | STDOUT
+  | SUM | SUMMARIZE | SUPPRESS_SMALL_CELLS | SUPPRESS_SMALL_GROUPS | TO_DECIMAL | TRIM | UNION
+  | VALIDATE_TOKEN | VALUES | VARIANCE | VERSION | WINDOW;
+field_no_key_name: non_key_name | UNTRUSTED;
+var_name:
+    ID | ALLOWS | ANTI_JOIN | ASC | AUTH | BAD | BEARER | COLUMNS | CONTAINS | COUNT
+  | COUNT_DISTINCT | COUNT_IF | CURSOR | DB | DB_UPSERT | DECLASSIFY | DEDUPE_BY | DERIVE
+  | DESC | DISTINCT | DISTINCT_BY | DROP | EMPTY | FAKE_DB | FAKE_FILE | FAKE_HTTPS
+  | FAKE_SECRET | FILEKW | GROUP_BY | HAS_MORE | HOST | HTTPS | ITEMS | JOIN_MANY
+  | JOIN_MANY_TO_ONE | JOIN_ONE | KEY | LAG | LEAD | LEFT_JOIN_MANY | LEFT_JOIN_MANY_TO_ONE
+  | LEFT_JOIN_ONE | LIMIT | LINK_HEADER | LOWER | MASK | MAX | MAX_PAGES | MEAN | MEDIAN | MIN
+  | MODE | NAMES | NEXT | OK | ON | ORDER_BY | PAGE_NUMBER | PAGINATE | PARAM | PARTITION_BY
+  | PATH | PERCENTILE | PER_PAGE | PIVOT_LONGER | PIVOT_WIDER | PRIVATE | PSEUDONYMIZE | RANK
+  | REASON | REDACT | RENAME | ROLLING_MEAN | ROUND_TO | ROW_NUMBER | RUNNING_SUM
+  | SANITIZE_FORMULAS | SECRET | SELECT | SEMI_JOIN | SHUFFLE | SINGLE | SORT | STDDEV | STDOUT
+  | SUM | SUMMARIZE | SUPPRESS_SMALL_CELLS | SUPPRESS_SMALL_GROUPS | TRIM | UNION | UNTRUSTED
+  | VALUES | VARIANCE | VERSION | WINDOW;
+schema_body:
+    field_no_key_name ':' type alias labels constraint schema_tail
+  | KEY ':' type alias labels constraint schema_tail;
+schema_tail:
+    %empty
+  | field_no_key_name ':' type alias labels constraint schema_tail
+  | KEY ':' type alias labels constraint schema_tail
+  | KEY '(' cols ')' keys;
+alias: %empty | FROM STR;
+labels: %empty | '[' tags ']';
+tags: name | tags ',' name;
+constraint: %empty | WHERE expr;
+keys: %empty | KEY '(' cols ')' keys;
+type: base | base '?';
+base: INT | DECIMAL | FLOAT | BOOL | TEXT | BYTES | DATE | TIMESTAMP | DURATION;
+params: %empty | '(' tables ')';
+tables: param | tables ',' param;
+param: name ':' TABLETYPE '(' ID ')';
+arguments: %empty | args;
+args: var_name ':' type | args ',' var_name ':' type;
+input:
+    DB '(' ID ',' STR ')'
+  | FILEKW '(' STR ')'
+  | HTTPS '(' HOST ':' STR ',' PATH ':' STR ',' https_tail ')';
+https_tail:
+    AUTH ':' BEARER '(' secret ')' ',' PAGINATE ':' pages allows
+  | PAGINATE ':' pages allows;
+secret: SECRET '(' STR ')';
+pages:
+    SINGLE '(' ITEMS ':' STR ')'
+  | PAGE_NUMBER '(' PARAM ':' STR ',' PER_PAGE ':' POS ',' ITEMS ':' STR ',' HAS_MORE ':' STR cap ')'
+  | CURSOR '(' PARAM ':' STR ',' ITEMS ':' STR ',' NEXT ':' STR cap ')'
+  | LINK_HEADER '(' ITEMS ':' STR cap ')';
+cap: ',' MAX_PAGES ':' POS;
+allows: %empty | ',' ALLOWS ':' '[' permissions ']';
+permissions: %empty | clearances;
+clearances: clearance | clearances ',' clearance;
+clearance: conf_name;
+output:
+    STDOUT
+  | FILEKW '(' STR file_options ')'
+  | DB_UPSERT '(' ID ',' STR ',' KEY ':' col extra_keys ')';
+extra_keys: %empty | ',' col extra_keys | ',' ALLOWS ':' '[' permissions ']';
+file_options: %empty | ',' PRIVATE ':' boolean after_private | ',' SANITIZE_FORMULAS ':' boolean allows | ',' ALLOWS ':' '[' permissions ']';
+after_private: allows | ',' SANITIZE_FORMULAS ':' boolean allows;
+flow: ref | flow PIPE verb;
+ref: name | name '.' OK | name '.' BAD | name '(' refs ')';
+refs: ref | refs ',' ref;
+col: '.' name;
+cols: col | cols ',' col;
+bindings: name ':' expr | bindings ',' name ':' expr;
+renames: name ':' col | renames ',' name ':' col;
+orders: order | orders ',' order;
+order: ASC '(' col ')' | DESC '(' col ')';
+natural: ZERO | POS;
+verb:
+    WHERE '(' expr ')'
+  | SELECT '(' cols ')' | DROP '(' cols ')' | RENAME '(' renames ')'
+  | DERIVE '(' bindings ')' | SORT '(' orders ')' | LIMIT '(' natural ')'
+  | DISTINCT | DEDUPE_BY '(' cols ')'
+  | join '(' ref ',' ON ':' cols ')' | UNION '(' ref ')'
+  | grouping SUMMARIZE '(' aggregates ')'
+  | WINDOW '(' partition ORDER_BY ':' '[' orders ']' ',' windows ')'
+  | PIVOT_WIDER '(' NAMES ':' col ',' VALUES ':' col ',' COLUMNS ':' '[' ids ']' ')'
+  | PIVOT_LONGER '(' '[' cols ']' ',' NAMES ':' name ',' VALUES ':' name ')'
+  | REDACT '(' cols ')' | PSEUDONYMIZE '(' col ',' KEY ':' secret ',' VERSION ':' POS ')'
+  | SUPPRESS_SMALL_GROUPS '(' threshold mode ')'
+  | SUPPRESS_SMALL_CELLS '(' threshold ',' COLUMNS ':' '[' cols ']' ')'
+  | SHUFFLE | DECLASSIFY '(' col ',' REASON ':' STR ')';
+ids: name | ids ',' name;
+threshold: MIN ':' POS ',' DISTINCT_BY ':' col;
+mode: %empty | ',' MODE ':' DROP | ',' MODE ':' MASK;
+join: JOIN_ONE | JOIN_MANY_TO_ONE | JOIN_MANY | LEFT_JOIN_ONE | LEFT_JOIN_MANY_TO_ONE
+    | LEFT_JOIN_MANY | SEMI_JOIN | ANTI_JOIN;
+grouping: %empty | GROUP_BY '(' cols ')' PIPE;
+aggregates: name ':' agg | aggregates ',' name ':' agg;
+agg: COUNT '(' ')' | unaryagg '(' expr ')' | PERCENTILE '(' expr ',' DEC ')';
+unaryagg: COUNT_DISTINCT | COUNT_IF | SUM | MEAN | STDDEV | VARIANCE | MIN | MAX | MEDIAN;
+partition: %empty | PARTITION_BY ':' '[' cols ']' ',';
+windows: name ':' win | windows ',' name ':' win;
+win: LAG '(' expr ')' | LEAD '(' expr ')' | ROW_NUMBER '(' ')' | RANK '(' ')'
+   | RUNNING_SUM '(' expr ')' | ROLLING_MEAN '(' expr ',' POS ')';
+expr: disj | disj COALESCE expr;
+disj: conj | disj OR conj;
+conj: comparison | conj AND comparison;
+comparison: add | add cmp add;
+cmp: EQ | NE | '<' | '>' | LE | GE;
+add: product | add '+' product | add '-' product;
+product: unary | product '*' unary | product '/' unary;
+unary: postfix | '-' postfix | NOT unary;
+postfix: primary | postfix '.' method;
+method: TRIM | LOWER | EMPTY | CONTAINS '(' expr ')' | ROUND_TO '(' natural ')';
+primary:
+    literal | var_name | col | var_name '(' expressions ')' | '(' expr ')'
+  | IF expr '{' expr '}' ELSE '{' expr '}'
+  | START expr segments FINISH
+  | BUCKET '(' expr ',' POS ')' | COARSEN '(' expr ')'
+  | VALIDATE_TOKEN '(' expr ')' | TO_DECIMAL '(' expr ')';
+segments: %empty | segments MIDDLE expr;
+expressions: %empty | exprs;
+exprs: expr | exprs ',' expr;
+boolean: TRUE | FALSE;
+literal: natural | DEC | REAL | STR | boolean | NONE | DATE '(' STR ')' | TIMESTAMP '(' STR ')'
+       | DURATION '(' STR ')' | BYTES '(' STR ')';
+fixtures: %empty | fixtures fixture;
+fixture:
+    FAKE_DB '(' name ',' table ')' | FAKE_FILE '(' name ',' table ')'
+  | FAKE_HTTPS '(' name ',' STR more_pages ')' | FAKE_SECRET '(' STR ',' STR ')';
+more_pages: %empty | more_pages ',' STR;
+assertions: assertion | assertions assertion;
+assertion: ASSERT expr | ASSERT TABLE '(' ref ')' EQ table;
+table: TABLE '{' table_rows '}';
+table_rows:
+    '|' headers '|' '|' separators '|' {
+        if ($2 != $5) { yyerror("separator width"); YYABORT; }
+        $$ = $2;
+    }
+  | table_rows '|' cells '|' {
+        if ($1 != $3) { yyerror("row width"); YYABORT; }
+        $$ = $1;
+    };
+headers: name { $$ = 1; } | headers '|' name { $$ = $1 + 1; };
+separators: DASH { $$ = 1; } | separators '|' DASH { $$ = $1 + 1; };
+cells: expr { $$ = 1; } | cells '|' expr { $$ = $1 + 1; };

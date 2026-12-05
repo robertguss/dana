@@ -1,9 +1,0 @@
-module ContextualSourceHeader
-
-schema Orders
-  from: Int from "Order ID" [pii]
-end
-
-fn read(db: ReadDB) : Table(Orders)
-  db.table(Orders, from: "sales")
-end

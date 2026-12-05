@@ -1,0 +1,31 @@
+tag payroll
+schema Types {
+  id: Int
+  value: Decimal? [payroll, financial]
+  flag: Bool
+  ratio: Float
+  data: Bytes [secret]
+  day: Date
+  instant: Timestamp
+  span: Duration
+  note: Text [health, untrusted]
+  key(.id, .day)
+  key(.data)
+}
+fn scale(x: Int, y: Decimal?) -> Decimal {
+  if not (x < 0 or x == 2) and x >= 1 { (y ?? 0.00) * to_decimal(x) } else { -1.00 }
+}
+fn label() -> Text { "α ${if true { "x${1}" } else { "y" }} ${2}" }
+test "scalar forms" {
+  assert scale(1, none) == 0.00
+  assert 2 + 3 * 4 - 1 > 8
+  assert 2.0f / 1f != 0f
+  assert Date("2026-12-01") <= Date("2026-12-02")
+  assert Timestamp("2026-12-01T00:00:00Z") == Timestamp("2026-12-01T00:00:00Z")
+  assert Duration("PT1S") == Duration("PT1S")
+  assert Bytes("ff") == Bytes("ff")
+  assert label().contains("α")
+  assert validate_token("abc") == "abc"
+  assert not " text ".trim.lower.empty
+  assert false or true
+}

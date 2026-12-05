@@ -1,0 +1,1 @@
+test "x" { fake_file(t, table { | a | | --- | | 1 | 2 | }) assert true }

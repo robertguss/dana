@@ -1,0 +1,1 @@
+test "x" { assert table(a) == table { | x | | 1 | } }

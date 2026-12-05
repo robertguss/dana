@@ -1,28 +1,12 @@
-# Optional institutional privacy policy (example upper bound for examples/).
-# When present in a repository, Dana enforces this file as a hard ceiling on
-# every script during both `dana check` and `dana run`.
-version 1
-
 min_group_size 5
 forbid manual_declassify
-forbid repl_show_sensitive
-
-# Authorized external exports
-allow export "ir-exports/"        tags [counseling]
-allow export "finance-audit/"     tags [donor, financial]
-allow export "reports/"           tags []
-allow export "catalog-out/"       tags []
-
-# Authorized HTTPS endpoints
-allow https  "api.populiweb.com"  tags [pii]
-allow https  "earthquake.usgs.gov" tags []
-
-# Authorized local services
-allow local_http   MoShop         tags []
-allow local_socket AuditSock      tags []
-
-# Authorized database table writes
-allow write  Seminary.students    tags [pii, ferpa]
-allow write  AuditDB.ledger_runs  tags []
-allow write  Warehouse.quakes     tags []
-allow write  Warehouse.mo_products tags []
+allow read file "expenses.csv" []
+allow read db Seminary "students" [pii, ferpa]
+allow read db Seminary "enrollments" [pii, ferpa]
+allow https "api.populiweb.com" "/v2/students" "registrar_token" [pii, ferpa]
+allow write db Seminary "students" [pii, ferpa]
+allow write file "reports/enrollment.parquet" [pii, ferpa]
+allow write file "reports/rejected.jsonl" [pii, ferpa]
+allow export db Seminary "students" [pii, ferpa]
+allow export file "reports/enrollment.parquet" [pii, ferpa]
+allow export file "reports/rejected.jsonl" [pii, ferpa]

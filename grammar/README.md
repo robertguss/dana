@@ -1,33 +1,9 @@
-# Dana Executable Grammar
+# Syntax gate
 
-`dana-grammar` is Dana's executable syntax verifier for Language Reference v0.1. It checks:
+Run `make clean && make grammar CC=gcc`, then repeat with `CC=clang`. Use GNU Bison 3.8+, Python 3.8+ and C17. Override `BISON` to select a modern binary. On macOS check `gcc --version` and also run the installed GNU compiler by its versioned name.
 
-- every sample program in `examples/*.dana`;
-- every fenced `dana` code block in `docs/reference/README.md` and `README.md`;
-- positive and negative syntax tests under `grammar/tests/`.
+Bison warnings are fatal. The IELR grammar has no precedence directives. The lexer validates the entire byte stream before scanning and tracks nested interpolation braces. Pipe boundaries delimit table rows independent of line wrapping. Run `build/grammar/parse < examples/expenses.dana` to recognize one file.
 
-It is a **dev-only syntax instrument**, not the production compiler (the production compiler
-is Zero-Crate Rust under `src/`).
+The gate requires nonempty positive and negative suites and independently parses each Dana fence in the reference and root README. Rejections must exit 1. Fixtures may be fragments with unresolved names. Generated parser files stay under ignored build output.
 
-## Design
-
-- **`dana.y`** uses Bison's IELR(1) parser with `%expect 0` and `-Werror`. Expression
-  precedence is defined by grammar rules. Type-annotation precedence tells Bison to consume
-  type suffixes before an inline lambda body. The build rejects unresolved shift/reduce and
-  reduce/reduce conflicts.
-- **`lexer.c` / `lexer.h`**: Handles UTF-8 validation, rejects invisible/control characters,
-  emits statement-terminating `NL` tokens according to Reference 2.4 line-continuation
-  rules, and lexes ISO `Date`/`Timestamp` literals, `:atom` symbols, `?`/`!` identifier
-  suffixes, multiline `"""` strings, and `#{...}` string interpolation.
-- **`main.c`**: Parses a full module (`dana-grammar FILE.dana`) or a fragment
-  (`dana-grammar --fragment FILE`).
-- **`check.py`**: Runs `dana-grammar` across `examples/`, `docs/reference/README.md`,
-  `README.md`, and `grammar/tests/`.
-
-## Usage
-
-```sh
-make grammar
-build/dana-grammar examples/expenses.dana
-build/dana-grammar --fragment snippet.dana
-```
+This gate checks syntax. Table widths must agree. Name resolution, typed literal payloads, policy and lock validation, evaluation and proof obligations belong to later phases.

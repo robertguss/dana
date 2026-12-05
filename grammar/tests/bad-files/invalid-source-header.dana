@@ -1,5 +1,0 @@
-module InvalidSourceHeader
-
-schema Orders
-  order_id: Int alias "Order ID"
-end

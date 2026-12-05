@@ -1,3 +1,0 @@
-# Negative test: Python-style `def` is not valid Dana.
-def add(a, b):
-  return a + b

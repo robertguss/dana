@@ -1,5 +1,0 @@
-module InvalidFunctionType
-
-fn apply(f: Example(Int) -> Int) : Int
-  f(1)
-end
