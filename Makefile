@@ -10,7 +10,7 @@ grammar:
 clean:
 	rm -rf build/grammar
 
-.PHONY: lean-bin formal oracle check-phase1
+.PHONY: lean-bin formal oracle frontend check-phase1 check-phase2
 lean-bin:
 	cd formal && lake build DanaCore danacore
 
@@ -31,4 +31,16 @@ oracle: lean-bin
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 	cargo test --all-targets
 
+frontend:
+	cargo build --bin dana
+	./target/debug/dana guide > /dev/null
+	for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
+		./target/debug/dana check "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
+		./target/debug/dana test "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
+		./target/debug/dana format "$$f" > /dev/null; \
+		./target/debug/dana fake "$$f" --rows 2 --seed 7 > /dev/null; \
+	done
+
 check-phase1: grammar formal oracle
+
+check-phase2: grammar formal oracle frontend

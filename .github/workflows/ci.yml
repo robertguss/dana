@@ -21,3 +21,11 @@ jobs:
       - run: make formal
       - run: make oracle
         if: always()
+  phase2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y elan bison
+      - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
+      - run: rustup component add clippy rustfmt
+      - run: make check-phase2
