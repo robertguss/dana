@@ -112,34 +112,81 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
     Ok((ty, label, failure, ColGrain(risk, origins)))
 }
 
-fn children(e: &mut Expr) -> Vec<&mut Expr> {
-    match &mut e.4 {
+fn children(e: &Expr) -> Vec<&Expr> {
+    match &e.4 {
         Term::Lit(_) | Term::Field(_) => vec![],
         Term::If(c, a, b) => vec![c, a, b],
         Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => vec![a],
         Term::Bin(_, a, b) => vec![a, b],
-        Term::Interpolate(_, parts) => parts.iter_mut().map(|p| &mut p.0).collect(),
+        Term::Interpolate(_, parts) => parts.iter().map(|p| &p.0).collect(),
     }
 }
-pub fn annotate(e: &mut Expr, fields: &[Field]) -> Parsed<()> {
-    for x in children(e) {
-        annotate(x, fields)?
+
+fn rebuild<E>(
+    root: &Expr,
+    mut visit: impl FnMut(&mut Expr) -> std::result::Result<(), E>,
+) -> std::result::Result<Expr, E> {
+    let mut parents = Vec::new();
+    let mut current = (root, children(root).into_iter(), Vec::<Expr>::new());
+    loop {
+        if let Some(child) = current.1.next() {
+            parents.push(current);
+            current = (child, children(child).into_iter(), vec![]);
+            continue;
+        }
+        let (x, _, mut args) = current;
+        let term = match &x.4 {
+            Term::Lit(v) => Term::Lit(v.clone()),
+            Term::Field(n) => Term::Field(n.clone()),
+            Term::If(..) => Term::If(
+                Box::new(args.remove(0)),
+                Box::new(args.remove(0)),
+                Box::new(args.remove(0)),
+            ),
+            Term::Un(op, _) => Term::Un(*op, Box::new(args.remove(0))),
+            Term::Bin(op, ..) => Term::Bin(*op, Box::new(args.remove(0)), Box::new(args.remove(0))),
+            Term::Bucket(_, n) => Term::Bucket(Box::new(args.remove(0)), *n),
+            Term::Round(_, n) => Term::Round(Box::new(args.remove(0)), *n),
+            Term::Interpolate(s, parts) => Term::Interpolate(
+                s.clone(),
+                args.into_iter()
+                    .zip(parts.iter().map(|p| p.1.clone()))
+                    .collect(),
+            ),
+        };
+        let mut node = Expr(x.0, x.1.clone(), x.2.clone(), x.3.clone(), term);
+        visit(&mut node)?;
+        let Some(parent) = parents.pop() else {
+            return Ok(node);
+        };
+        current = parent;
+        current.2.push(node);
     }
-    (e.0, e.1, e.2, e.3) = infer(e, fields)?;
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        match rebuild(self, |_| Ok::<_, std::convert::Infallible>(())) {
+            Ok(e) => e,
+            Err(never) => match never {},
+        }
+    }
+}
+
+pub fn annotate(e: &mut Expr, fields: &[Field]) -> Parsed<()> {
+    *e = rebuild(e, |x| {
+        (x.0, x.1, x.2, x.3) = infer(x, fields)?;
+        Ok::<_, Code>(())
+    })?;
     Ok(())
 }
+
 pub fn check_expr(e: &Expr, fields: &[Field]) -> Parsed<()> {
     let mut todo = vec![e];
     while let Some(x) = todo.pop() {
         let (t, l, f, g) = infer(x, fields)?;
         require((t, &l, &f, &g) == (x.0, &x.1, &x.2, &x.3))?;
-        match &x.4 {
-            Term::Lit(_) | Term::Field(_) => (),
-            Term::If(c, a, b) => todo.extend([c.as_ref(), a, b]),
-            Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => todo.push(a),
-            Term::Bin(_, a, b) => todo.extend([a.as_ref(), b]),
-            Term::Interpolate(_, parts) => todo.extend(parts.iter().map(|p| &p.0)),
-        }
+        todo.extend(children(x))
     }
     Ok(())
 }

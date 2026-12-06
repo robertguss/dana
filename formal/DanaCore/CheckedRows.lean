@@ -27,12 +27,13 @@ theorem graph_checked {p ctx} (ok : check p ctx = .ok ()) :
   rw [eq,h]
 
 theorem source_schema {p i s ctx} (ok : checkSource p i s ctx = .ok ()) :
-    s.ty.accepted.fields = declaredFields p i s ∧ s.ty.quarantine = declaredQuarantine p i s := by
+    s.ty.accepted.fields = declaredFields p i s ∧ s.ty.quarantine = declaredQuarantine p i s ∧
+    s.ty.accepted.grain = normalize ⟨s.keys,false⟩ := by
   unfold checkSource at ok
   split at ok
   · cases ok
   rename_i eq
-  simpa using eq
+  simpa [and_assoc] using eq
 
 theorem column_fields (cs : List Column) (origins : List Origin) (vs : List Value)
     (valid : columnRow cs vs) :
@@ -54,7 +55,7 @@ theorem checked_admission {p i s ctx records result}
     (ok : admitRows s records = .ok result) :
     (∀ x ∈ result.1, rowConforms s.ty.accepted x) ∧
     (∀ t, s.ty.quarantine = some t → ∀ x ∈ result.2, rowConforms t x) := by
-  obtain ⟨fields,bad⟩ := source_schema ((graph_checked checked).1 _ member)
+  obtain ⟨fields,bad,_⟩ := source_schema ((graph_checked checked).1 _ member)
   constructor
   · intro x hx
     unfold rowConforms

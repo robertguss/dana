@@ -78,3 +78,47 @@ theorem checked_derivation (r inputs l i rows)
     by rwa [eq,List.take_append_of_le_length (Nat.le_of_lt lt)],size,ok⟩
 
 end DanaCore
+
+namespace DanaCore
+
+def bagsSatisfy (p : Program) (bags : Array Rows) (inv : Nat → Plan → Rows → Prop) :=
+  ∀ (i : Nat) rows, bags[i]? = some rows → ∃ q, p.plans[i]? = some q ∧ inv i q rows
+
+theorem graph_induction (r inputs l inv)
+    (checked : check r.program (some r.context) = .ok ())
+    (step : ∀ i q prior rows, r.program.plans[i]? = some q →
+      inferPlan r.program i q.op (some r.context) = .ok q.ty →
+      Built r inputs (r.program.plans.take i) prior → prior.size = i →
+      bagsSatisfy r.program prior inv →
+      evalPlan r.program i q inputs prior r.live.permutations r.live.macs = .ok rows →
+      inv i q rows) :
+    bagsSatisfy r.program (runPlans r inputs r.program.plans #[] l).bags inv := by
+  obtain ⟨done,rest,eq,built,_⟩ := prefix_built r inputs r.program.plans #[] l [] .start
+  simp only [List.nil_append] at built
+  suffices ∀ ds bs, Built r inputs ds bs → ∀ tail, r.program.plans = ds ++ tail →
+      bagsSatisfy r.program bs inv from this done _ built rest eq
+  clear eq built
+  intro ds bs h
+  induction h with
+  | start => simp [bagsSatisfy]
+  | @step ds bs q rows before run ih =>
+    intro tail eq
+    have prior := ih (q::tail) (by simpa using eq)
+    intro i xs found
+    have size := built_size before
+    by_cases lt : i < bs.size
+    · rw [Array.getElem?_push_lt lt] at found
+      exact prior i xs (by rwa [Array.getElem?_eq_getElem lt])
+    have bound := (Array.getElem?_eq_some_iff.mp found).choose
+    simp at bound
+    have idx : i = bs.size := by omega
+    subst i
+    simp at found
+    subst xs
+    have lookup : r.program.plans[bs.size]? = some q := by simp [eq,size]
+    have mem : (q,bs.size) ∈ r.program.plans.zipIdx := by
+      simp [List.mem_zipIdx_iff_le_and_getElem?_sub,lookup]
+    exact ⟨q,lookup,step _ _ _ _ lookup ((graph_checked checked).2 _ mem)
+      (by simpa [eq,size] using before) rfl prior run⟩
+
+end DanaCore

@@ -102,3 +102,9 @@ end DanaCore
 #print axioms DanaCore.selection_preservation
 #print axioms DanaCore.joined_rows
 #print axioms DanaCore.join_schema
+#print axioms DanaCore.evaluated_read
+#print axioms DanaCore.normalize_sound
+#print axioms DanaCore.covers_unique
+#print axioms DanaCore.left_copy_bound
+#print axioms DanaCore.right_copy_bound
+#print axioms DanaCore.graph_induction

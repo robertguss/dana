@@ -44,7 +44,7 @@ pub struct TableTy(pub Vec<Field>, pub Label, pub Label, pub Grain, pub Label);
 pub struct SourceTy(pub Adapter, pub TableTy, pub Option<TableTy>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SinkTy(pub Destination, pub TableTy, pub TagSet);
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Expr(pub ScalarTy, pub Label, pub Label, pub ColGrain, pub Term);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Program(

@@ -183,7 +183,7 @@ theorem partner_values (kind : Kind) (hits : List α) :
       if kind == .semi || kind == .anti then [] else hits := by
   cases kind <;> cases hits <;> simp [joinPartners,Kind.outer,List.filterMap_map,Function.comp_def]
 
-theorem right_multiplicity [DecidableEq β] (kind : Kind) (hit : α → β → Bool)
+theorem right_multiplicity [BEq β] [LawfulBEq β] (kind : Kind) (hit : α → β → Bool)
     (xs : List α) (ys : List β) (y : β) :
     (rightContributions kind hit xs ys).count y =
       if kind == .semi || kind == .anti then 0 else

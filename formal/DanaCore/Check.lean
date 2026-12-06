@@ -17,7 +17,8 @@ def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
     some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,t.outcome⟩
 
 def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit :=
-  if s.ty.accepted.fields != declaredFields p i s || s.ty.quarantine != declaredQuarantine p i s then .error .invalid
+  if s.ty.accepted.fields != declaredFields p i s || s.ty.quarantine != declaredQuarantine p i s ||
+      s.ty.accepted.grain != normalize ⟨s.keys,false⟩ then .error .invalid
   else do
     let t := s.ty.accepted
     require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
@@ -30,7 +31,7 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
         | .pageNumber _ size _ _ cap => size > 0 && cap > 0
         | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
       outcome := a.join ⟨[],.untrusted⟩
-    require (a.within p.tags && t.outcome == outcome && t.grain == normalize ⟨s.keys,false⟩)
+    require (a.within p.tags && t.outcome == outcome)
     for k in s.keys do
       require (!k.isEmpty)
       discard <| t.labels k

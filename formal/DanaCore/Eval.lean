@@ -221,16 +221,22 @@ def runPlans (r : Request) (inputs : Array (Rows × Rows)) :
     | .error e => ⟨bags,.error (e,next)⟩
     | .ok rows => runPlans r inputs qs (bags.push rows) next
 
-def evaluatedPrefix (r : Request) (sources : List SourceResult) : PrefixResult := Id.run do
-  let p := r.program
-  let mut inputs := #[]
-  let mut outcome := bottom
-  for (s,(_,status)) in p.sources.zip sources do
-    outcome := outcome.join s.ty.accepted.outcome
+def gather : List Source → List SourceResult → Label →
+    Except (Code × Label) (List (Rows × Rows) × Label)
+  | [],[],l => .ok ([],l)
+  | s::ss,(_,status)::xs,l => do
+    let next := l.join s.ty.accepted.outcome
     match status with
-    | .error e => return ⟨#[],.error (e,outcome)⟩
-    | .ok rows => inputs := inputs.push rows
-  return runPlans r inputs p.plans #[] outcome
+    | .error e => throw (e,next)
+    | .ok rows =>
+      let (rest,outcome) ← gather ss xs next
+      return (rows::rest,outcome)
+  | _,_,_ => .error (.invalid,bottom)
+
+def evaluatedPrefix (r : Request) (sources : List SourceResult) : PrefixResult :=
+  match gather r.program.sources sources bottom with
+  | .error e => ⟨#[],.error e⟩
+  | .ok (inputs,outcome) => runPlans r inputs.toArray r.program.plans #[] outcome
 
 def materialize (r : Request) (sources : List SourceResult) :
     Except (Code × Label) (Array Rows × Label) :=

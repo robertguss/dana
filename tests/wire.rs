@@ -57,6 +57,9 @@ fn deep_expression() -> Parsed<()> {
     let e = decode::<Expr>(s.as_bytes())?;
     assert_eq!(encode(&e), s.as_bytes());
     expr::check_expr(&e, &[])?;
+    let mut copy = e.clone();
+    expr::annotate(&mut copy, &[])?;
+    assert_eq!(encode(&copy), s.as_bytes());
     assert_eq!(
         dana::oracle::scalar::eval_expr(&e, &[], &[])?.1,
         Payload::Bool(true)
