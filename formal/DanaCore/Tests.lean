@@ -77,7 +77,7 @@ private def verifyWitnesses : Nat → List String → IO Unit
     verifyWitnesses n tail
   | _,_ => throw (IO.userError "Incomplete witness corpus")
 
-#eval verifyWitnesses 41 (witnesses.splitOn "\n")
+#eval verifyWitnesses 47 (witnesses.splitOn "\n")
 
 end DanaCore
 #print axioms DanaCore.admission_rows
@@ -108,3 +108,25 @@ end DanaCore
 #print axioms DanaCore.left_copy_bound
 #print axioms DanaCore.right_copy_bound
 #print axioms DanaCore.graph_induction
+
+namespace DanaCore
+
+private def observedTable : TableTy :=
+  let field := Field.mk "id" ⟨.text,true⟩ ⟨[],.untrusted⟩ ⟨.current,[]⟩ .raw
+  ⟨[field,{field with name := "private", label := ⟨["pii"],.untrusted⟩}],
+   bottom,⟨["health"],.trusted⟩,⟨[],false⟩,bottom⟩
+
+private def observedRows : Rows :=
+  let null := Value.mk ⟨.text,true⟩ .none
+  let text := Value.mk ⟨.text,true⟩ (.text "abc")
+  [[null,text],[text,null],[text,null]]
+
+#eval show IO Unit from do
+    let h := "[UNTRUSTED_TEXT:sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad:len=3]"
+    let masked := "(\"" ++ h ++ "\" \"[REDACTED:pii]\")"
+    unless observeRows (fun _ => h) [] observedTable observedRows ==
+      some [masked,masked,"(((text true) none) \"[REDACTED:pii]\")"] do
+      throw (IO.userError "Observer rendering mismatch")
+
+end DanaCore
+#print axioms DanaCore.join_singleton

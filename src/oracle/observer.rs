@@ -9,34 +9,31 @@ fn handle(bytes: &[u8]) -> String {
         bytes.len()
     )
 }
-pub fn render(
-    t: &TableTy,
-    rows: &Rows,
-    clearance: &TagSet,
-    agent: bool,
-) -> Option<Vec<Vec<String>>> {
+pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
     if !t.1.within(clearance) || !t.4.within(clearance) {
         return None;
     }
     let mut visible = rows
         .iter()
         .map(|row| {
-            t.0.iter()
-                .zip(row)
-                .map(|(f, v)| {
-                    if !f.2.within(clearance) {
-                        return format!("[REDACTED:{}]", f.2.0.join(","));
-                    }
-                    if agent && f.2.1 == Trust::Untrusted {
-                        match &v.1 {
-                            Payload::Text(s) => return handle(s.as_bytes()),
-                            Payload::Bytes(b) => return handle(b),
-                            _ => (),
+            list(
+                t.0.iter()
+                    .zip(row)
+                    .map(|(f, v)| {
+                        if !f.2.within(clearance) {
+                            return quote(&format!("[REDACTED:{}]", f.2.0.join(",")));
                         }
-                    }
-                    v.render()
-                })
-                .collect::<Vec<_>>()
+                        if agent && f.2.1 == Trust::Untrusted {
+                            match &v.1 {
+                                Payload::Text(s) => return quote(&handle(s.as_bytes())),
+                                Payload::Bytes(b) => return quote(&handle(b)),
+                                _ => (),
+                            }
+                        }
+                        v.render()
+                    })
+                    .collect::<Vec<_>>(),
+            )
         })
         .collect::<Vec<_>>();
     if !t.2.within(clearance) {
@@ -59,7 +56,7 @@ pub fn requests(p: &Program, events: &[RequestEvent], clearance: &TagSet) -> Vec
 pub enum Transcript {
     Withheld,
     Failure(Code),
-    Success(Vec<(usize, Vec<Vec<String>>)>, Vec<bool>),
+    Success(Vec<(usize, Vec<String>)>, Vec<bool>),
 }
 
 pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) -> Transcript {

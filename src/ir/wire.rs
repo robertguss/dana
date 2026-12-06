@@ -6,7 +6,7 @@ pub trait Wire: Sized {
     fn read(r: &mut Reader) -> Parsed<Self>;
     fn render(&self) -> String;
 }
-fn list(items: Vec<String>) -> String {
+pub(crate) fn list(items: Vec<String>) -> String {
     format!("({})", items.join(" "))
 }
 macro_rules! atom {($($t:ty),*)=>{$(impl Wire for $t{

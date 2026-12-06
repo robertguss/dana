@@ -1,4 +1,4 @@
-import DanaCore.Grain
+import DanaCore.Projection
 
 namespace DanaCore
 
@@ -125,5 +125,58 @@ theorem right_copy_bound (kind : Kind) (a b : TableTy) (ns) (xs ys : Rows) (y : 
   have bound := unique_matches b a ns y.1 xs (covers_unique shape valid covered)
   simp only [symmetric_match a.names b.names]
   exact Nat.mul_le_mul bound (index_count _ _ _)
+
+end DanaCore
+
+namespace DanaCore
+
+theorem inner_single_right (kind : Kind) (a b : TableTy) (ns) (xs : Rows) (y)
+    (inner : kind.outer = false) (ordinary : kind ≠ .semi ∧ kind ≠ .anti) :
+    (xs.flatMap (joinRow kind a b ns [y])).length =
+      (xs.filter (matchesOn b.names a.names ns y)).length := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.flatMap_cons,List.length_append,ih,join_multiplicity,List.filter_cons,List.filter_cons]
+    rw [symmetric_match a.names b.names]
+    cases kind <;> simp [Kind.outer,copies] at inner ordinary ⊢ <;> split <;> simp [Nat.add_comm]
+
+theorem join_singleton (kind a b ns xs ys g)
+    (leftShape : ∀ x ∈ xs, x.length = a.names.length)
+    (rightShape : ∀ y ∈ ys, y.length = b.names.length)
+    (left : grainHolds a.names a.grain xs) (right : grainHolds b.names b.grain ys)
+    (checked : joinGrain kind a b ns = .ok g) (single : g.singleton) :
+    (xs.flatMap (joinRow kind a b ns ys)).length ≤ 1 := by
+  have fromLeft (small : xs.length ≤ 1)
+      (safe : kind = .semi ∨ kind = .anti ∨ b.grain.covers ns) :
+      (xs.flatMap (joinRow kind a b ns ys)).length ≤ 1 := by
+    match xs with
+    | [] => simp
+    | [x] => simpa using left_copy_bound kind a b ns ys x rightShape right safe
+    | _::_::_ => simp at small
+  unfold joinGrain at checked
+  split at checked
+  · rename_i h
+    cases checked
+    simp at h
+    exact fromLeft (left.1 single) (h.imp_right Or.inl)
+  rename_i ordinary
+  simp at ordinary
+  repeat obtain ⟨_,_,checked⟩ := ok_bind checked
+  cases checked
+  simp at single
+  rcases single with ⟨h,safe⟩|⟨⟨inner,h⟩,safe⟩
+  · exact fromLeft (left.1 h) (.inr (.inr safe))
+  have small := right.1 h
+  match ys with
+  | [] =>
+    cases kind <;> simp [Kind.outer] at inner ordinary
+    all_goals
+      have zero (zs : Rows) : (zs.map (fun _ => (0 : Nat))).sum = 0 := by induction zs <;> simp_all
+      simp [joinRow,joinPartners,Kind.outer,zero]
+  | [y] =>
+    rw [inner_single_right _ _ _ _ _ _ inner ordinary]
+    exact unique_matches _ _ _ _ _ (covers_unique leftShape left safe)
+  | _::_::_ => simp at small
 
 end DanaCore
