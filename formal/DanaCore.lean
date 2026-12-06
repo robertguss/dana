@@ -15,3 +15,4 @@ import DanaCore.Selection
 import DanaCore.Projection
 import DanaCore.ReadSoundness
 import DanaCore.FixtureSoundness
+import DanaCore.Schema

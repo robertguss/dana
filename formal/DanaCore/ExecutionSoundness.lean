@@ -107,42 +107,4 @@ theorem checked_intent {p ctx bags s rows i x}
   rw [same] at valid
   exact ⟨s,by rwa [intent_index made],intent_sound _ _ _ _ valid made⟩
 
-def resultSchema (p : Program) : Result → Prop
-  | .error _ _ => True
-  | .ok bags _ intents _ =>
-    (∀ pair ∈ bags, ∃ q, p.plans[pair.1]? = some q ∧ typedBag q.ty pair.2) ∧
-    (∀ x ∈ intents, intentSchema p x)
-
-theorem execution_schema (r) (checked : check r.program (some r.context) = .ok ()) :
-    resultSchema r.program (execute r).result := by
-  simp only [execute,checked]
-  split
-  · exact True.intro
-  split
-  · exact True.intro
-  rename_i sources prepared
-  have typed := live_prefix_schema r sources checked prepared
-  simp only [finish,materialize]
-  generalize eq : evaluatedPrefix r sources = executed at *
-  obtain ⟨bags,status⟩ := executed
-  cases status with
-  | error e => cases e; exact True.intro
-  | ok l =>
-    simp only [Except.map]
-    split
-    · exact True.intro
-    rename_i intents d ok
-    split
-    · exact True.intro
-    constructor
-    · intro pair mem
-      obtain ⟨⟨rows,i⟩,hm,rfl⟩ := List.mem_map.mp mem
-      have h : bags[i]? = some rows := by
-        simpa using (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hm).2
-      exact typed _ _ h
-    · intro x mem
-      obtain ⟨j,s,rows,found,_,lookup,made⟩ := staged ok x mem
-      simp only [Nat.zero_add] at made
-      exact checked_intent checked typed found lookup made
-
 end DanaCore

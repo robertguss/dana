@@ -123,35 +123,38 @@ theorem optional_index (ty : ScalarTy) (xs : List Payload) (i : Nat)
   | none => rfl
   | some v => exact optional_lift (valid v (List.mem_of_getElem? eq)) (fun _ => rfl)
 
-theorem window_payload (w t k rank xs v) (allowed : Win.allowed t w)
-    (values : ∀ e, w.arg = some e → ∀ x ∈ xs, conforms e.ty x)
-    (run : windowPayload w k rank xs = .ok v) : conforms w.output v := by
+theorem window_payload (w t k rank xs) (allowed : Win.allowed t w)
+    (values : ∀ e, w.arg = some e → ∀ x ∈ xs, conforms e.ty x) :
+    safeResult (conforms w.output) (windowPayload w k rank xs) := by
   cases w <;> simp only [Win.allowed,Win.arg,Bool.and_eq_true,Option.all_some] at allowed <;>
-    simp only [windowPayload,Win.output] at run ⊢
-  case rowNumber => unfold intResult at run; split at run <;> cases run; simp_all [conforms]
-  case rank => unfold intResult at run; split at run <;> cases run; simp_all [conforms]
+    simp only [windowPayload,Win.output]
+  case rowNumber => unfold intResult; split <;> simp_all [safeResult,conforms]
+  case rank => unfold intResult; split <;> simp_all [safeResult,conforms]
   case lag e =>
-    cases run
+    change conforms _ (if k == 0 then .none else (xs.take (k+1))[k-1]?.getD .none)
     split
     · rfl
     · exact optional_index _ _ _ (fun x h => values e rfl x (List.mem_of_mem_take h))
   case lead e =>
-    cases run
     exact optional_index _ _ _ (values e rfl)
   case runningSum e =>
     have checked : (Agg.sum e).checkedType t = .ok (Agg.sum e).output := by
       simp [Agg.checkedType,Agg.arg,allowed.1,allowed.2]
-    apply reduction_value checked run
+    apply reduction_sound _ _ _ _ checked
     intro expr eq x hx
     cases eq
     exact values _ rfl x (List.mem_of_mem_take hx)
   case rollingMean e n =>
     have checked : (Agg.mean e).checkedType t = .ok (Agg.mean e).output := by
       simp [Agg.checkedType,Agg.arg,allowed.1,allowed.2.2]
-    apply reduction_value checked run
+    apply reduction_sound _ _ _ _ checked
     intro expr eq x hx
     cases eq
     exact values _ rfl x (List.mem_of_mem_take (List.mem_of_mem_drop hx))
+
+theorem safe_value {P : α → Prop} {x v} (safe : safeResult P x) (ok : x = .ok v) : P v := by
+  rw [ok] at safe
+  exact safe
 
 theorem window_preserves (j ns orders wins) : preservesSchema (.window j ns orders wins) := by
   intro p i ctx out inputs bags perms macs ys prior check run
@@ -183,7 +186,9 @@ theorem window_preserves (j ns orders wins) : preservesSchema (.window j ns orde
   unfold windowValue at computed
   obtain ⟨payload,reduced,computed⟩ := ok_bind computed
   cases computed
-  refine ⟨rfl,window_payload _ _ _ _ _ _ accepted ?_ reduced⟩
+  refine ⟨rfl,?_⟩
+  apply safe_value _ reduced
+  apply window_payload _ _ _ _ _ accepted
   intro e he
   apply column_typed _ _ _ _ _ _ _ _ _ typed eval _ member he
   · simpa [he] using (Bool.and_eq_true_iff.mp accepted).1

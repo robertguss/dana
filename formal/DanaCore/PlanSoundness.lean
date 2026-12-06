@@ -99,18 +99,23 @@ end DanaCore
 
 namespace DanaCore
 
+theorem eval_fields {p i q t inputs bags perms macs} (fields : t.fields = q.ty.fields) :
+    evalPlan p i ⟨t,q.op⟩ inputs bags perms macs = evalPlan p i q inputs bags perms macs := by
+  obtain ⟨u,op⟩ := q
+  cases t
+  cases u
+  simp only at fields
+  subst_vars
+  cases op <;> rfl
+
 theorem schema_step {p i op ctx t inputs bags perms macs ys}
     (rule : preservesSchema op) (prior : typedParents p i bags)
     (check : inferPlan p i op ctx = .ok t)
     (run : evalPlan p i ⟨t,op⟩ inputs bags perms macs = .ok ys) : typedBag t ys := by
   obtain ⟨unique,u,h,fields⟩ := inferred_raw check
   have same : evalPlan p i ⟨u,op⟩ inputs bags perms macs =
-      evalPlan p i ⟨t,op⟩ inputs bags perms macs := by
-    cases t
-    cases u
-    simp only at fields
-    subst_vars
-    cases op <;> rfl
+      evalPlan p i ⟨t,op⟩ inputs bags perms macs :=
+    eval_fields (q := ⟨t,op⟩) fields.symm
   refine ⟨unique,?_⟩
   unfold rowConforms
   rw [fields]

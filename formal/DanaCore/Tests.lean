@@ -156,3 +156,4 @@ end DanaCore
 #print axioms DanaCore.live_prefix_schema
 #print axioms DanaCore.execution_schema
 #print axioms DanaCore.offline_schema
+#print axioms DanaCore.schema_soundness

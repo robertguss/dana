@@ -77,14 +77,16 @@ def longer (t : TableTy) (cols : List String) (rows : Rows) : Rows :=
   rows.flatMap fun r => cols.map fun c =>
     project t.names keep r ++ [⟨⟨.text,false⟩,.text c⟩] ++ project t.names [c] r
 
-def validatePivot (t : TableTy) (n : String) (keep cols : List String) (rows : Rows) : Except Code Unit := do
-  let mut seen := []
-  for r in rows do
-    let [⟨_,.text c⟩] := project t.names [n] r | throw .pivot
-    let cell := (project t.names keep r,c)
-    if !cols.contains c || seen.contains cell then throw .pivot
-    seen := cell :: seen
-  return ()
+def validatePivot (t : TableTy) (n : String) (keep cols : List String) :
+    Rows → List (List Value × String) → Except Code Unit
+  | [],_ => .ok ()
+  | r::rs,seen =>
+    match project t.names [n] r with
+    | [⟨_,.text c⟩] =>
+      let cell := (project t.names keep r,c)
+      if !cols.contains c || seen.contains cell then .error .pivot
+      else validatePivot t n keep cols rs (cell::seen)
+    | _ => .error .pivot
 
 def spreadCell (t : TableTy) (keep : List String) (n v : String) (rows : Rows)
     (ty : ScalarTy) (k : List Value) (c : String) : Value :=
@@ -96,7 +98,7 @@ def spreadCell (t : TableTy) (keep : List String) (n v : String) (rows : Rows)
 def wider (t : TableTy) (n v : String) (cols : List String) (rows : Rows) : Except Code Rows := do
   let keep := t.names.filter (fun x => x != n && x != v)
   let ty := ScalarTy.mk (← t.lookup v).ty.base true
-  validatePivot t n keep cols rows
+  validatePivot t n keep cols rows []
   let keys := firstPer id (rows.map (project t.names keep))
   return keys.map fun k => k ++ cols.map (spreadCell t keep n v rows ty k)
 
@@ -151,8 +153,7 @@ def maskRows (t : TableTy) (drop : Bool) (cols : Option (List String)) (aggs : L
 
 def suppressionFlags (t : TableTy) (ns : List String) (aggs : List NamedAgg) (rows summary : Rows)
     (k : Nat) (person : String) : Except Code (List (List Bool)) := do
-  let mut flags := []
-  for measure in none :: aggs.map (fun x => some x.2) do
+  (none :: aggs.map (fun x => some x.2)).mapM fun measure => do
     let counts ← summary.mapM fun r => do
       let key := r.take ns.length
       let group := rows.filter (fun x => project t.names ns x == key)
@@ -162,8 +163,7 @@ def suppressionFlags (t : TableTy) (ns : List String) (aggs : List NamedAgg) (ro
         let v := (← evalExpr (t.names.zip x) e).payload
         return match a with | .countIf _ => v == .bool true | _ => v != .none
       return ((contributors.map (project t.names [person])).eraseDups.length,(put key).render)
-    flags := flags ++ [complement k counts]
-  return flags
+    return complement k counts
 
 def suppress (p : Program) (bags : Array Rows) (j k : Nat) (person : String)
     (drop : Bool) (cols : Option (List String)) : Except Code Rows := do
