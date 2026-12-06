@@ -1,0 +1,261 @@
+#![forbid(unsafe_code)]
+
+use crate::ffi::SecretBuf;
+use crate::formats::parquet::ParquetCompression;
+use crate::host::lock::{SchemaLock, parse_lock};
+use crate::host::policy::{Policy, intersect_policies, parse_policy};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub file: PathBuf,
+    pub policy: Policy,
+    pub lock: Option<SchemaLock>,
+    pub root: Option<PathBuf>,
+    pub db_bindings: BTreeMap<String, PathBuf>,
+    pub secret_files: BTreeMap<String, PathBuf>,
+    pub allow_export: bool,
+    pub parquet_compression: ParquetCompression,
+}
+
+fn parse_kv_pair(arg: &str, flag: &str) -> Result<(String, PathBuf), String> {
+    let Some((k, v)) = arg.split_once('=') else {
+        return Err(format!("expected NAME=PATH after {flag}"));
+    };
+    if k.is_empty() || v.is_empty() {
+        return Err(format!("empty name or path after {flag}"));
+    }
+    Ok((k.to_owned(), PathBuf::from(v)))
+}
+
+pub(super) fn collect_env_bindings(prefix: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env::vars() {
+        if let Some(rest) = k.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            out.insert(rest.to_owned(), v);
+        }
+    }
+    out
+}
+
+pub(super) fn lookup_env_binding(
+    env_map: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if let Some(exact) = env_map.get(name) {
+        let upper = name.to_ascii_uppercase();
+        if let Some(up_val) = env_map.get(&upper)
+            && up_val != exact
+        {
+            return Err(format!("conflicting environment bindings for '{name}'"));
+        }
+        return Ok(Some(exact.clone()));
+    }
+    let mut matched: Option<String> = None;
+    for (k, v) in env_map {
+        if k.eq_ignore_ascii_case(name) {
+            if let Some(prev) = &matched
+                && prev != v
+            {
+                return Err(format!("conflicting case-variants in env for '{name}'"));
+            }
+            matched = Some(v.clone());
+        }
+    }
+    Ok(matched)
+}
+
+pub(super) fn collect_env_secrets() -> BTreeMap<String, SecretBuf> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env::vars() {
+        if let Some(rest) = k.strip_prefix("DANA_SECRET_")
+            && !rest.is_empty()
+        {
+            out.insert(rest.to_owned(), SecretBuf::new(v.into_bytes()));
+        }
+    }
+    out
+}
+
+pub(super) fn lookup_env_secret<'a>(
+    env_map: &'a BTreeMap<String, SecretBuf>,
+    name: &str,
+) -> Result<Option<&'a [u8]>, String> {
+    if let Some(exact) = env_map.get(name) {
+        let upper = name.to_ascii_uppercase();
+        if let Some(up_val) = env_map.get(&upper)
+            && up_val.as_bytes() != exact.as_bytes()
+        {
+            return Err(format!("conflicting environment bindings for '{name}'"));
+        }
+        return Ok(Some(exact.as_bytes()));
+    }
+    let mut matched: Option<&'a [u8]> = None;
+    for (k, v) in env_map {
+        if k.eq_ignore_ascii_case(name) {
+            if let Some(prev) = matched
+                && prev != v.as_bytes()
+            {
+                return Err(format!("conflicting case-variants in env for '{name}'"));
+            }
+            matched = Some(v.as_bytes());
+        }
+    }
+    Ok(matched)
+}
+
+pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
+    let mut policy_paths: Vec<PathBuf> = Vec::new();
+    let mut lock_path: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut db_bindings: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut allow_export = false;
+    let mut parquet_compression = ParquetCompression::Zstd;
+    let mut file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--policy" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --policy".to_owned())?;
+                policy_paths.push(PathBuf::from(val));
+            }
+            "--lock" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --lock".to_owned())?;
+                if lock_path.is_some() {
+                    return Err("duplicate --lock flag".into());
+                }
+                lock_path = Some(PathBuf::from(val));
+            }
+            "--root" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --root".to_owned())?;
+                if root.is_some() {
+                    return Err("duplicate --root flag".into());
+                }
+                root = Some(PathBuf::from(val));
+            }
+            "--db" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing NAME=PATH after --db".to_owned())?;
+                let (name, path) = parse_kv_pair(val, "--db")?;
+                if db_bindings.insert(name.clone(), path).is_some() {
+                    return Err(format!("duplicate --db binding for '{name}'"));
+                }
+            }
+            "--secret-file" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing KEY=PATH after --secret-file".to_owned())?;
+                let (key, path) = parse_kv_pair(val, "--secret-file")?;
+                if secret_files.insert(key.clone(), path).is_some() {
+                    return Err(format!("duplicate --secret-file binding for '{key}'"));
+                }
+            }
+            "--allow-export" => {
+                allow_export = true;
+            }
+            "--parquet-compression" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing codec after --parquet-compression".to_owned())?;
+                parquet_compression = ParquetCompression::parse_cli(val)?;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown flag '{arg}' for dana run"));
+            }
+            arg => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument '{arg}'"));
+                }
+                file = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| {
+        "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+    })?;
+
+    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
+    if let Some(env_pol) = env::var_os("DANA_POLICY")
+        && !env_pol.is_empty()
+    {
+        all_policy_paths.extend(env::split_paths(&env_pol));
+    }
+    all_policy_paths.extend(policy_paths);
+
+    if let Some(env_lock) = env::var_os("DANA_LOCK")
+        && !env_lock.is_empty()
+    {
+        let env_lp = PathBuf::from(env_lock);
+        match &lock_path {
+            Some(cli_lp) if cli_lp != &env_lp => {
+                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
+            }
+            None => lock_path = Some(env_lp),
+            _ => {}
+        }
+    }
+
+    if let Some(env_root) = env::var_os("DANA_ROOT")
+        && !env_root.is_empty()
+    {
+        let env_rp = PathBuf::from(env_root);
+        match &root {
+            Some(cli_rp) if cli_rp != &env_rp => {
+                return Err("conflicting --root flag and DANA_ROOT environment variable".into());
+            }
+            None => root = Some(env_rp),
+            _ => {}
+        }
+    }
+
+    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
+    for p in all_policy_paths {
+        let bytes =
+            fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
+        let pol =
+            parse_policy(&bytes).map_err(|e| format!("policy error in {}: {e}", p.display()))?;
+        parsed_policies.push(pol);
+    }
+    let policy = intersect_policies(&parsed_policies);
+
+    let lock = if let Some(lp) = lock_path {
+        let bytes =
+            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
+        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
+    } else {
+        None
+    };
+
+    Ok(RunConfig {
+        file,
+        policy,
+        lock,
+        root,
+        db_bindings,
+        secret_files,
+        allow_export,
+        parquet_compression,
+    })
+}
