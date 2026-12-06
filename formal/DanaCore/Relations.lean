@@ -40,7 +40,7 @@ def joined (kind : Kind) (right : TableTy) (ns : List String) (x : List Value)
 def joinRow (kind : Kind) (left right : TableTy) (ns : List String) (ys : Rows) (x : List Value) : Rows :=
   (joinPartners kind (ys.filter (matchesOn left.names right.names ns x))).map (joined kind right ns x)
 
-def firstPer (key : List Value → List Value) : Rows → Rows
+def firstPer (key : α → List Value) : List α → List α
   | [] => []
   | x::xs => x :: firstPer key (xs.filter (fun y => key y != key x))
 termination_by xs => xs.length

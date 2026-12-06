@@ -19,3 +19,4 @@ import DanaCore.Schema
 import DanaCore.Noninterference
 import DanaCore.JoinKeys
 import DanaCore.KeySoundness
+import DanaCore.Recovery

@@ -5,7 +5,7 @@ namespace DanaCore
 
 def selected (xs ys : List α) := ∃ kept : List α, kept.Sublist xs ∧ kept.Perm ys
 
-theorem first_sublist (key xs) : (firstPer key xs).Sublist xs := by
+theorem first_sublist (key : α → List Value) (xs) : (firstPer key xs).Sublist xs := by
   induction xs using firstPer.induct key with
   | case1 => simp [firstPer]
   | case2 x xs ih =>

@@ -16,7 +16,7 @@ theorem indexed_unique {key rows} (h : keyUnique key rows) (i j : Fin rows.lengt
   · exact Fin.ext eq
   · exact False.elim (distinct j i gt same.symm)
 
-theorem firstPer_subset (key rows) : ∀ x ∈ firstPer key rows, x ∈ rows := by
+theorem firstPer_subset (key : α → List Value) (rows) : ∀ x ∈ firstPer key rows, x ∈ rows := by
   induction rows using firstPer.induct key with
   | case1 => simp [firstPer]
   | case2 x xs ih =>
@@ -27,19 +27,21 @@ theorem firstPer_subset (key rows) : ∀ x ∈ firstPer key rows, x ∈ rows := 
     · exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (ih y tail).1
 
-theorem dedupe_unique (key rows) : keyUnique key (firstPer key rows) := by
+theorem first_keys (key : α → List Value) (rows) : ((firstPer key rows).map key).Nodup := by
   induction rows using firstPer.induct key with
-  | case1 => simp [keyUnique,firstPer]
+  | case1 => simp [firstPer]
   | case2 x xs ih =>
     simp at ih
     rw [firstPer]
-    unfold keyUnique
+    unfold List.Nodup at *
     rw [List.map_cons,List.pairwise_cons]
     refine ⟨?_,ih⟩
     intro k hk
     obtain ⟨y,hy,rfl⟩ := List.mem_map.mp hk
     have diff := (List.mem_filter.mp (firstPer_subset _ _ y hy)).2
     exact (show key y ≠ key x by simpa using diff).symm
+
+theorem dedupe_unique (key rows) : keyUnique key (firstPer key rows) := first_keys key rows
 
 theorem certified_recovery (key rows) (origin : List Value → Nat)
     (cert : ∀ x ∈ rows, ∀ y ∈ rows, origin x = origin y → key x = key y)

@@ -180,3 +180,10 @@ end DanaCore
 #print axioms DanaCore.live_keys
 #print axioms DanaCore.offline_keys
 #print axioms DanaCore.indexed_keys
+#print axioms DanaCore.match_erase
+#print axioms DanaCore.left_mass
+#print axioms DanaCore.right_mass
+#print axioms DanaCore.left_inherited
+#print axioms DanaCore.right_inherited
+#print axioms DanaCore.retained_rows
+#print axioms DanaCore.recovered_mass
