@@ -32,6 +32,9 @@ fn run() -> Result<(), String> {
         return Err(usage());
     };
     let rest: Vec<String> = args.collect();
+    if cmd != "run" && rest.iter().any(|a| a == "--allow-export") {
+        return Err("--allow-export is only accepted by 'dana run'".into());
+    }
     match cmd.as_str() {
         "guide" => {
             if !rest.is_empty() {
@@ -88,12 +91,13 @@ fn run() -> Result<(), String> {
             writeln!(io::stdout(), "ok ({} passed)", summary.passed)
                 .map_err(|e| format!("write error: {e}"))
         }
+        "run" => dana::runtime::run_cli(&rest),
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: dana <check|format|test|fake|guide> [options] [FILE]".into()
+    "usage: dana <check|format|test|fake|guide|run> [options] [FILE]".into()
 }
 
 fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {
