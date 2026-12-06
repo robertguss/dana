@@ -49,7 +49,10 @@ pub fn pre_clearance(program: &Program) -> Parsed<Program> {
         p.2[i].0 = plan::infer(&p, i, &p.2[i].1)?;
     }
     for s in &mut p.3 {
-        s.1.1 = p.2.get(s.2).ok_or(Code::Invalid)?.0.clone()
+        s.1.1 = p.2.get(s.2).ok_or(Code::Invalid)?.0.clone();
+    }
+    for s in &p.3 {
+        integrity::check_sink_shape(&p, s)?;
     }
     check::check_tests(&p)?;
     Ok(p)

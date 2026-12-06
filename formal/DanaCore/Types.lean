@@ -13,6 +13,14 @@ def Label.within (a : Label) (ts : TagSet) := a.tags.all ts.contains
 def identifier (s : String) : Bool :=
   !s.isEmpty && !s.front.isDigit && s.toList.all (fun c => c.isAlphanum || c == '_')
 
+def unicodeSpace (c : Char) : Bool :=
+  let n := c.toNat
+  c.isWhitespace || [11,12,133,160,5760,8232,8233,8239,8287,12288].contains n ||
+    (8192 ≤ n && n ≤ 8202)
+
+def maxTrust (a b : Trust) : Trust :=
+  if a == .trusted && b == .trusted then .trusted else .untrusted
+
 def require (b : Bool) : Except Code Unit := if b then .ok () else .error .invalid
 
 def httpsKeys (c : Context) (a : Adapter) (l : Label) : Except Code (List String) := do
@@ -53,6 +61,45 @@ def Expr.label : Expr → Label | .e _ l .. => l
 def Expr.failure : Expr → Label | .e _ _ f .. => f
 def Expr.grain : Expr → ColGrain | .e _ _ _ g _ => g
 def Expr.literal : Expr → Bool | .e _ _ _ _ (.lit _) => true | _ => false
+
+def exprUnvalidatedFail (e : Expr) : Bool × Trust :=
+  match e with
+  | .e ty _ _ _ term =>
+    match term with
+    | .lit _ | .field _ => (false,.trusted)
+    | .if c a b =>
+      let (cc,tc) := exprUnvalidatedFail c
+      let (ca,ta) := exprUnvalidatedFail a
+      let (cb,tb) := exprUnvalidatedFail b
+      let may := ca || cb
+      (cc || may, maxTrust tc (maxTrust ta (maxTrust tb (if may then c.label.trust else .trusted))))
+    | .un op x =>
+      let (cx,tx) := exprUnvalidatedFail x
+      match op with
+      | .neg => if ty.base == .int then (true,maxTrust tx x.label.trust) else (cx,tx)
+      | _ => (cx,tx)
+    | .bin op x y =>
+      let (cx,tx) := exprUnvalidatedFail x
+      let (cy,ty') := exprUnvalidatedFail y
+      if [Binary.add,.sub,.mul,.div].contains op then
+        (true,maxTrust tx (maxTrust ty' (maxTrust x.label.trust y.label.trust)))
+      else if [Binary.and,.or,.default].contains op then
+        (cx || cy,maxTrust tx (maxTrust ty' (if cy then x.label.trust else .trusted)))
+      else (cx || cy,maxTrust tx ty')
+    | .bucket x _ | .round x _ =>
+      let (_,tx) := exprUnvalidatedFail x
+      (true,maxTrust tx x.label.trust)
+    | .interpolate _ parts =>
+      parts.attach.foldl (fun (accC,accT) pair =>
+        let (c,tr) := exprUnvalidatedFail pair.val.1
+        (accC || c,maxTrust accT tr)) (false,.trusted)
+termination_by sizeOf e
+decreasing_by
+  all_goals simp_wf
+  all_goals first | omega | skip
+  have h := List.sizeOf_lt_of_mem pair.property
+  cases pair with
+  | mk p _ => cases p; simp_all; omega
 
 def worst : Risk → Risk → Risk
   | .nonAdditive,_ | _,.nonAdditive => .nonAdditive

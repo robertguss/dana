@@ -76,11 +76,6 @@ def sourceRows (ctx : Context) (i : Nat) (s : Source) (input : Input) :
     if i != j then none else some ([],admitRows s rows)
   | _,_ => none
 
-def unicodeSpace (c : Char) : Bool :=
-  let n := c.toNat
-  c.isWhitespace || [11,12,133,160,5760,8232,8233,8239,8287,12288].contains n ||
-    (8192 ≤ n && n ≤ 8202)
-
 def hazardous (s : String) : Bool :=
   let stripped := s.dropWhile (fun c => unicodeSpace c || !(cleanToken (String.singleton c)))
   ['\t','\r','\n'].contains s.front || ['=','+','-','@'].contains stripped.toString.front
@@ -106,11 +101,13 @@ def makeIntent (i : Nat) (s : Sink) (rows : Rows) : Except Code Intent := do
 def fixtureTable (t : TableTy) (rows : List (List Expr)) : Except Code Rows :=
   rows.mapM fun r => (r.zip t.fields).mapM fun (e,f) => do return ⟨f.ty,(← evalExpr [] e).payload⟩
 
-def fixtureInput (s : Source) (fake : Fake) (input : Input) : Except Code Unit := do
+def fixtureInput (i : Nat) (s : Source) (fake : Fake) (input : Input) : Except Code Unit := do
   match fake,input with
-  | .rows _ rows,.rowsInput _ records =>
+  | .rows _ rows,.rowsInput j records =>
+    require (i == j)
     require ((← fixtureTable s.ty.accepted rows).map Record.row == records)
-  | .pages _ raw,.pagesInput _ pages => require (raw.length == pages.length)
+  | .pages _ raw,.pagesInput j pages =>
+    require (i == j && raw.length == pages.length)
   | _,_ => throw .invalid
 
 abbrev TestInputs := List RequestEvent × Label × Except Code (List (Rows × Rows))
@@ -127,7 +124,7 @@ def testSources (ctx : Context) (t : Test) : Nat → List Source → List Input 
       match xs with
       | [] => ([],next,.error .invalid)
       | x::tail =>
-        match fixtureInput s fake x with
+        match fixtureInput i s fake x with
         | .error e => ([],next,.error e)
         | .ok () =>
           match sourceRows ctx i s x with

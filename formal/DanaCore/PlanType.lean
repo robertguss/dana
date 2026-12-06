@@ -270,7 +270,7 @@ def releaseType (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Excep
   match op with
   | .shuffle _ => authorize tags t.order {t with order := t.order.clear tags}
   | .declassify _ n _ =>
-    if reason.trimAscii.isEmpty || (ctx.isSome && (c.forbidManual || tags.isEmpty)) then throw .denied
+    if reason.toList.all unicodeSpace || (ctx.isSome && (c.forbidManual || tags.isEmpty)) then throw .denied
     let f ← t.lookup n
     authorize tags f.label {t with fields := t.fields.map fun x =>
       if x.name == n then {x with label := x.label.clear tags} else x}

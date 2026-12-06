@@ -17,7 +17,7 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
         if language == "Rust":
             if not source.startswith("#![forbid(unsafe_code)]"):
                 raise SystemExit(f"Missing unsafe prohibition in {path}")
-            tokens = re.finditer(r'r(#+)".*?"\1|"(?:\\.|[^"\\])*"|//|/\*', source, re.S)
+            tokens = re.finditer(r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"|//|/\*', source, re.S)
             if any(m[0] in {"//", "/*"} for m in tokens):
                 raise SystemExit(f"Review comment in {path}")
         elif re.search(r"--|/-", source):

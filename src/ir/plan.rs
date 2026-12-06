@@ -185,7 +185,8 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
                         rename(n)
                     }
                 }
-                f.3.1.sort_by_cached_key(Wire::render)
+                f.3.1.sort_by_cached_key(Wire::render);
+                f.3.1.dedup()
             }
         }
         Op::Derive(j, assign) => {

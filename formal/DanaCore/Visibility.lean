@@ -31,6 +31,11 @@ def renderVisible (handle : Payload → String) (L : TagSet) : List Field → Li
 def rendered (handle : Payload → String) (L : TagSet) (t : TableTy) (r : List Value) : String :=
   (Sx.seq (renderVisible handle L t.fields (visibleRow L t r))).render
 
+def observeBag (handle : Payload → String) (L : TagSet) (t : TableTy) (rows : Rows) : Option (List String) :=
+  if !t.membership.within L then none else
+    let xs := rows.map (rendered handle L t)
+    some (if t.order.within L then xs else xs.mergeSort)
+
 def observeRows (handle : Payload → String) (L : TagSet) (t : TableTy) (rows : Rows) : Option (List String) :=
   if !t.membership.within L || !t.outcome.within L then none else
     let xs := rows.map (rendered handle L t)
@@ -44,6 +49,23 @@ theorem sorted_bag {a b : List String} (h : a.Perm b) : a.mergeSort = b.mergeSor
   · exact List.pairwise_mergeSort (le := fun x y => decide (x ≤ y))
       (by simp; exact fun _ _ _ => Std.le_trans) (by simp; exact fun _ _ => Std.le_total) b |>.imp (by simp)
   · exact (List.mergeSort_perm _ _).trans (h.trans (List.mergeSort_perm _ _).symm)
+
+theorem observeBag_respects_low (handle L t a b) (same : lowTable L t a b) :
+    observeBag handle L t a = observeBag handle L t b := by
+  unfold observeBag
+  split
+  · rfl
+  · rename_i visible
+    simp at visible
+    specialize same visible
+    let printRow := fun r => (Sx.seq (renderVisible handle L t.fields r)).render
+    have factor (xs : Rows) : xs.map (rendered handle L t) = (xs.map (visibleRow L t)).map printRow := by
+      rw [List.map_map]
+      rfl
+    rw [factor,factor]
+    split at same <;> rename_i h
+    · simp [h,same]
+    · simp only [ite_eq_right h,sorted_bag (same.map printRow)]
 
 theorem observer_respects_low (handle L t a b) (same : lowTable L t a b) :
     observeRows handle L t a = observeRows handle L t b := by

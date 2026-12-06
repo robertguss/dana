@@ -1,5 +1,5 @@
 import DanaCore.Admission
-import DanaCore.Integrity
+import DanaCore.SinkSafety
 
 namespace DanaCore
 

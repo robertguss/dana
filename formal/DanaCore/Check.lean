@@ -84,8 +84,56 @@ def interpretsCells (s : Sink) : Bool :=
   | .file path _ false => delimited path && s.ty.input.fields.any (fun f => f.ty.base == .text)
   | _ => false
 
-def trustedSource (s : Source) : Bool :=
-  s.ty.accepted.all.trust == .trusted && s.ty.accepted.outcome.trust == .trusted
+def labelTrusted (x : Except Code Label) : Bool :=
+  match x with | .ok l => l.trust == .trusted | .error _ => false
+
+def sourceControlTrusted (s : Source) : Bool :=
+  let t := s.ty.accepted
+  match s.ty.adapter with
+  | .db .. =>
+    t.axes.trust == .trusted &&
+    s.keys.all (fun k => labelTrusted (t.labels k)) &&
+    s.columns.all fun c => match c.predicate with
+      | none => true
+      | some e => e.label.trust == .trusted && e.failure.trust == .trusted
+  | _ => t.axes.trust == .trusted
+
+def planControlTrusted (p : Program) (q : Plan) : Bool :=
+  let exprOk := fun (t : TableTy) (e : Expr) =>
+    let (c,tr) := exprUnvalidatedFail e
+    !c || (t.axes.trust == .trusted && tr == .trusted)
+  match q.op with
+  | .where j e => (p.plans[j]?.map fun prev => exprOk prev.ty e).getD false
+  | .derive j xs => (p.plans[j]?.map fun prev => xs.all fun x => exprOk prev.ty x.2).getD false
+  | .summarize j ns aggs =>
+    (p.plans[j]?.map fun prev => aggs.all fun (_,a) => match a with
+      | .min e | .max e => exprOk prev.ty e
+      | _ => prev.ty.axes.trust == .trusted && labelTrusted (prev.ty.labels ns) &&
+          a.arg.all (fun e => e.label.trust == .trusted && (exprUnvalidatedFail e).2 == .trusted)).getD false
+  | .window j ns os ws =>
+    (p.plans[j]?.map fun prev => ws.all fun (_,w) => match w with
+      | .lag e | .lead e => exprOk prev.ty e
+      | _ => prev.ty.axes.trust == .trusted && labelTrusted (prev.ty.labels ns) &&
+          labelTrusted (prev.ty.labels (os.map Order.name)) &&
+          w.arg.all (fun e => e.label.trust == .trusted && (exprUnvalidatedFail e).2 == .trusted)).getD false
+  | .wider j n v _ =>
+    (p.plans[j]?.map fun prev =>
+      let kept := prev.ty.names.filter (fun x => x != n && x != v)
+      prev.ty.axes.trust == .trusted && labelTrusted (prev.ty.labels kept) &&
+      match prev.ty.lookup n with | .ok f => f.label.trust == .trusted | .error _ => false).getD false
+  | .shuffle j => (p.plans[j]?.map fun prev => prev.ty.axes.trust == .trusted).getD false
+  | .pseudonymize j n _ _ =>
+    (p.plans[j]?.map fun prev => prev.ty.axes.trust == .trusted &&
+      match prev.ty.lookup n with | .ok f => f.label.trust == .trusted | .error _ => false).getD false
+  | _ => true
+
+def sinkControlTrusted (s : Sink) : Bool :=
+  match s.ty.destination with
+  | .dbUpsert _ _ keys => s.ty.input.axes.trust == .trusted && labelTrusted (s.ty.input.labels keys)
+  | _ => true
+
+def controlTrusted (p : Program) : Bool :=
+  p.sources.all sourceControlTrusted && p.plans.all (planControlTrusted p) && p.sinks.all sinkControlTrusted
 
 def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit := do
   let t := s.ty.input
@@ -114,7 +162,7 @@ def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Uni
 def checkSink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit :=
   match verifySink p s ctx with
   | .error e => .error e
-  | .ok () => if interpretsCells s && !p.sources.all trustedSource then .error .denied else .ok ()
+  | .ok () => if interpretsCells s && !controlTrusted p then .error .denied else .ok ()
 
 def validTable (t : TableTy) (rows : List (List Expr)) : Bool :=
   rows.all fun r => r.length == t.fields.length && (r.zip t.fields).all fun (e,f) =>

@@ -99,6 +99,19 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
         format!(
             r#"(summarize 0 () (("x" (percentile {literal} 170141183460469231731687303715884105728))))"#
         ),
+        format!(
+            r#"(summarize 0 () (("x" (percentile {literal} -170141183460469231731687303715884105728))))"#
+        ),
+        r#"(derive 0 (("x" (e (date false) (() trusted) (() trusted) (current ()) (lit ((date false) -719163))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (date false) (() trusted) (() trusted) (current ()) (lit ((date false) 2932897))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (timestamp false) (() trusted) (() trusted) (current ()) (lit ((timestamp false) -621355968000000001))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (timestamp false) (() trusted) (() trusted) (current ()) (lit ((timestamp false) 253402300800000000))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "8000000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "7ff0000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "7ff8000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (bytes false) (() trusted) (() trusted) (current ()) (lit ((bytes false) "FF"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (bytes false) (() trusted) (() trusted) (current ()) (lit ((bytes false) "0"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (text false) (() trusted) (() trusted) (current ()) (lit ((text false) "\u0061"))))))"#.to_owned(),
     ] {
         cases.push(format!("{}\n", request.replacen("(read 0 ok)", &op, 1)).into_bytes());
     }
@@ -143,9 +156,14 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
             "formal/.lake/build/bin/danacore",
             env!("CARGO_BIN_EXE_dana-oracle"),
         ] {
-            let out = Command::new(bin).arg("fmt").arg(&path).output()?;
-            assert_eq!(out.status.code(), Some(1));
-            assert_eq!(out.stdout, b"(error 2.0 invalid (() trusted))\n");
+            for cmd in ["fmt", "check", "eval"] {
+                let out = Command::new(bin).arg(cmd).arg(&path).output()?;
+                assert_eq!(out.status.code(), Some(1), "{bin} {cmd}");
+                assert_eq!(
+                    out.stdout, b"(error 2.0 invalid (() trusted))\n",
+                    "{bin} {cmd}"
+                );
+            }
         }
     }
     fs::remove_file(path)

@@ -85,7 +85,12 @@ impl Wire for Agg {
                 Ok(v)
             }
             (true, "percentile") => {
-                let v = Self::Percentile(r.read()?, r.read()?);
+                let expr = r.read()?;
+                let p: i128 = r.read()?;
+                if p == i128::MIN {
+                    return Err(Code::Invalid);
+                }
+                let v = Self::Percentile(expr, p);
                 r.close()?;
                 Ok(v)
             }

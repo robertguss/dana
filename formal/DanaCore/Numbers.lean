@@ -63,20 +63,22 @@ def yearStart (y : Nat) : Int :=
   let n := y-1
   Int.ofNat (365*n+n/4-n/100+n/400) - 719162
 
-def calendar (day : Int) : Nat × Nat × Nat := Id.run do
-  let mut lo := 1
-  let mut hi := 10000
-  for _ in [:14] do
+def calendarYear (day : Int) : Nat → Nat → Nat → Nat
+  | 0,lo,_ => lo
+  | k+1,lo,hi =>
     let mid := (lo+hi)/2
-    if yearStart mid ≤ day then lo := mid else hi := mid
-  let mut d := (day-yearStart lo+1).toNat
+    if yearStart mid ≤ day then calendarYear day k mid hi else calendarYear day k lo mid
+
+def calendarMonth : List Nat → Nat → Nat → Nat × Nat
+  | [],m,d => (m,d)
+  | len::rest,m,d => if d ≤ len then (m,d) else calendarMonth rest (m+1) (d-len)
+
+def calendar (day : Int) : Nat × Nat × Nat :=
+  let lo := calendarYear day 14 1 10000
+  let d := (day-yearStart lo+1).toNat
   let feb := (yearStart (lo+1)-yearStart lo-337).toNat
-  let mut m := 1
-  for len in [31,feb,31,30,31,30,31,31,30,31,30] do
-    if d ≤ len then break
-    d := d-len
-    m := m+1
-  return (lo,m,d)
+  let (m,r) := calendarMonth [31,feb,31,30,31,30,31,31,30,31,30] 1 d
+  (lo,m,r)
 
 def pad (width n : Nat) : String :=
   let s := toString n

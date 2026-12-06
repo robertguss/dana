@@ -35,7 +35,7 @@ def link_target(header):
         raise ValueError("invalid target")
     pairs = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True, errors="strict")
     query = ' '.join(f'({quoted(k)} {quoted(v)})' for k, v in pairs)
-    port = 443 if url.port is None else url.port
+    port = (443 if url.scheme == "https" else 80 if url.scheme == "http" else 0) if url.port is None else url.port
     return f'(link ((link-target {quoted(url.scheme)} {quoted(url.hostname)} {port} {quoted(url.path)} ({query}))))'
 
 

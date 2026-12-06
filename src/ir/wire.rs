@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+const _: () = assert!(usize::BITS == 64);
+
 pub type Parsed<T> = std::result::Result<T, Code>;
 pub trait Wire: Sized {
     fn read(r: &mut Reader) -> Parsed<Self>;

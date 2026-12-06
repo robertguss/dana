@@ -102,7 +102,11 @@ pub fn decode<T: Wire>(bytes: &[u8]) -> Parsed<T> {
     Ok(value)
 }
 pub fn unhex(s: &str) -> Parsed<Vec<u8>> {
-    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2)
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(Code::Invalid);
     }
     (0..s.len())

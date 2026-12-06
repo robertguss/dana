@@ -6,9 +6,13 @@ fn compare(input: &str, check: &str, expected: &str) -> std::io::Result<()> {
 }
 
 fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("dana-diff-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dana-diff-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{:?}", std::thread::current().id()));
+    let path = dir.join("case.sexpr");
     fs::write(&path, input)?;
     for bin in [
         "formal/.lake/build/bin/danacore",
@@ -17,15 +21,23 @@ fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io
         for (cmd, want) in [("fmt", fmt), ("check", check), ("eval", expected)] {
             let out = Command::new(bin).arg(cmd).arg(&path).output()?;
             assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                want,
-                "{bin} {cmd} {input} {:?}",
-                out.stderr
+                out.stdout,
+                want.as_bytes(),
+                "{bin} {cmd} {input} {:?} got {}",
+                out.stderr,
+                String::from_utf8_lossy(&out.stdout)
             );
-            assert_eq!(out.status.success(), !want.starts_with("(error "));
+            let expected_code = if want.starts_with("(error ") { 1 } else { 0 };
+            assert_eq!(
+                out.status.code(),
+                Some(expected_code),
+                "{bin} {cmd} exit status"
+            );
         }
     }
-    fs::remove_file(path)
+    fs::remove_file(&path)?;
+    let _ = fs::remove_dir(&dir);
+    Ok(())
 }
 
 fn request(mode: &str, pages: &str) -> String {
@@ -657,6 +669,10 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
 
 #[path = "differential_lean/coverage.rs"]
 mod coverage;
+#[path = "differential_lean/gaps_ops.rs"]
+mod gaps_ops;
+#[path = "differential_lean/gaps_security.rs"]
+mod gaps_security;
 
 #[test]
 fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn std::error::Error>> {

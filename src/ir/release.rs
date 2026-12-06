@@ -1,44 +1,75 @@
 #![forbid(unsafe_code)]
 use super::{check::*, *};
 
-fn certified(p: &Program, i: usize, n: &str) -> bool {
-    match &p.2[i].1 {
-        Op::Read(j, Arm::Ok) => p.1[*j].2.iter().any(|c| c.0 == n && c.5 && !c.2.1),
-        Op::Rename(j, pairs) => certified(
-            p,
-            *j,
-            pairs.iter().find(|x| x.0 == n).map_or(n, |x| x.1.as_str()),
-        ),
-        Op::Derive(j, assign) => match assign.iter().find(|x| x.0 == n) {
-            Some((_, Expr(_, _, _, _, Term::Field(old)))) => certified(p, *j, old),
-            None => certified(p, *j, n),
-            _ => false,
-        },
-        Op::Where(j, _)
-        | Op::Select(j, _)
-        | Op::Drop(j, _)
-        | Op::Sort(j, _)
-        | Op::Limit(j, _)
-        | Op::Distinct(j)
-        | Op::Dedupe(j, _)
-        | Op::Shuffle(j)
-        | Op::Window(j, ..)
-        | Op::Declassify(j, ..) => certified(p, *j, n),
-        Op::Redact(j, ns) => !ns.iter().any(|x| x == n) && certified(p, *j, n),
-        Op::Pseudonymize(j, x, ..) => x != n && certified(p, *j, n),
-        Op::Join(k, a, b, _) => {
-            if p.2[*a].0.field(n).is_ok() {
-                certified(p, *a, n)
-            } else {
-                !k.outer() && certified(p, *b, n)
+fn certified<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
+    for _ in 0..p.2.len() {
+        let Some(plan) = p.2.get(i) else {
+            return false;
+        };
+        match &plan.1 {
+            Op::Read(j, Arm::Ok) => {
+                return p
+                    .1
+                    .get(*j)
+                    .is_some_and(|s| s.2.iter().any(|c| c.0 == n && c.5 && !c.2.1));
             }
+            Op::Rename(j, pairs) => {
+                if let Some((_, old)) = pairs.iter().find(|x| x.0 == n) {
+                    n = old;
+                }
+                i = *j;
+            }
+            Op::Derive(j, assign) => {
+                if let Some((_, e)) = assign.iter().find(|x| x.0 == n) {
+                    let Term::Field(old) = &e.4 else {
+                        return false;
+                    };
+                    n = old;
+                }
+                i = *j;
+            }
+            Op::Where(j, _)
+            | Op::Select(j, _)
+            | Op::Drop(j, _)
+            | Op::Sort(j, _)
+            | Op::Limit(j, _)
+            | Op::Distinct(j)
+            | Op::Dedupe(j, _)
+            | Op::Shuffle(j)
+            | Op::Window(j, ..)
+            | Op::Declassify(j, ..) => i = *j,
+            Op::Redact(j, ns) => {
+                if ns.iter().any(|x| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Pseudonymize(j, x, ..) => {
+                if x == n {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Join(k, a, b, _) => {
+                if p.2.get(*a).is_some_and(|q| q.0.field(n).is_ok()) {
+                    i = *a;
+                } else if !k.outer() {
+                    i = *b;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-        _ => false,
     }
+    false
 }
 fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
-    loop {
-        let op = &p.2[i].1;
+    for _ in 0..p.2.len() {
+        let Some(plan) = p.2.get(i) else {
+            return false;
+        };
+        let op = &plan.1;
         match op {
             Op::Derive(j, xs) => {
                 if let Some((_, e)) = xs.iter().find(|x| x.0 == n) {
@@ -58,13 +89,20 @@ fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
                 }
                 i = *j;
             }
-            Op::Join(_, a, b, _) => i = if p.2[*a].0.field(n).is_ok() { *a } else { *b },
+            Op::Join(_, a, b, _) => {
+                i = if p.2.get(*a).is_some_and(|q| q.0.field(n).is_ok()) {
+                    *a
+                } else {
+                    *b
+                }
+            }
             _ => match op.parents().as_slice() {
                 [j] => i = *j,
                 _ => return false,
             },
         }
     }
+    false
 }
 
 fn clear(l: &mut Label, tags: &[String]) {
