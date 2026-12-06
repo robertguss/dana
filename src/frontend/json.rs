@@ -282,7 +282,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             let key = self.parse_string()?;
             if !seen.insert(key.clone()) {
-                return Err(format!("duplicate JSON key '{key}'"));
+                return Err("duplicate JSON key in object".into());
             }
             self.skip_ws();
             if self.peek() != Some(b':') {
