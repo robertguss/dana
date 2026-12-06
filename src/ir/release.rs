@@ -16,6 +16,8 @@ fn certified<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
             Op::Rename(j, pairs) => {
                 if let Some((_, old)) = pairs.iter().find(|x| x.0 == n) {
                     n = old;
+                } else if pairs.iter().any(|x| x.1 == n) {
+                    return false;
                 }
                 i = *j;
             }
@@ -28,15 +30,30 @@ fn certified<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
                 }
                 i = *j;
             }
+            Op::Select(j, ns) => {
+                if !ns.iter().any(|x| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Drop(j, ns) => {
+                if ns.iter().any(|x| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Window(j, _, _, ws) => {
+                if ws.iter().any(|(x, _)| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
             Op::Where(j, _)
-            | Op::Select(j, _)
-            | Op::Drop(j, _)
             | Op::Sort(j, _)
             | Op::Limit(j, _)
             | Op::Distinct(j)
             | Op::Dedupe(j, _)
             | Op::Shuffle(j)
-            | Op::Window(j, ..)
             | Op::Declassify(j, ..) => i = *j,
             Op::Redact(j, ns) => {
                 if ns.iter().any(|x| x == n) {
@@ -64,6 +81,78 @@ fn certified<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
     }
     false
 }
+fn decimal_col(p: &Program, fuel: usize, i: usize, n: &str) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    let Some(plan) = p.2.get(i) else {
+        return false;
+    };
+    match &plan.1 {
+        Op::Read(j, Arm::Ok) => {
+            p.1.get(*j)
+                .is_some_and(|s| s.2.iter().any(|c| c.0 == n && c.2.0 == Base::Decimal))
+        }
+        Op::Derive(j, xs) => {
+            if let Some((_, e)) = xs.iter().find(|x| x.0 == n) {
+                decimal_expr(p, fuel - 1, *j, e)
+            } else {
+                decimal_col(p, fuel - 1, *j, n)
+            }
+        }
+        Op::Rename(j, pairs) => {
+            if let Some((_, old)) = pairs.iter().find(|x| x.0 == n) {
+                decimal_col(p, fuel - 1, *j, old)
+            } else if pairs.iter().any(|x| x.1 == n) {
+                false
+            } else {
+                decimal_col(p, fuel - 1, *j, n)
+            }
+        }
+        Op::Select(j, ns) => ns.iter().any(|x| x == n) && decimal_col(p, fuel - 1, *j, n),
+        Op::Drop(j, ns) | Op::Redact(j, ns) => {
+            !ns.iter().any(|x| x == n) && decimal_col(p, fuel - 1, *j, n)
+        }
+        Op::Window(j, _, _, ws) => {
+            !ws.iter().any(|(x, _)| x == n) && decimal_col(p, fuel - 1, *j, n)
+        }
+        Op::Pseudonymize(j, x, ..) => x != n && decimal_col(p, fuel - 1, *j, n),
+        Op::Join(_, a, b, _) => {
+            if p.2.get(*a).is_some_and(|q| q.0.field(n).is_ok()) {
+                decimal_col(p, fuel - 1, *a, n)
+            } else {
+                decimal_col(p, fuel - 1, *b, n)
+            }
+        }
+        Op::Union(a, b) => decimal_col(p, fuel - 1, *a, n) && decimal_col(p, fuel - 1, *b, n),
+        Op::Summarize(j, ns, aggs) => {
+            if ns.iter().any(|x| x == n) {
+                decimal_col(p, fuel - 1, *j, n)
+            } else if let Some((_, agg)) = aggs.iter().find(|x| x.0 == n) {
+                agg.arg().is_some_and(|e| decimal_expr(p, fuel - 1, *j, e))
+            } else {
+                false
+            }
+        }
+        Op::Where(j, _)
+        | Op::Sort(j, _)
+        | Op::Limit(j, _)
+        | Op::Distinct(j)
+        | Op::Dedupe(j, _)
+        | Op::Shuffle(j)
+        | Op::Declassify(j, ..) => decimal_col(p, fuel - 1, *j, n),
+        _ => false,
+    }
+}
+
+fn decimal_expr(p: &Program, fuel: usize, i: usize, e: &Expr) -> bool {
+    match &e.4 {
+        Term::Field(n) => decimal_col(p, fuel, i, n),
+        Term::Un(Unary::Neg, x) | Term::Round(x, _) => decimal_expr(p, fuel, i, x),
+        _ => false,
+    }
+}
+
 fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
     for _ in 0..p.2.len() {
         let Some(plan) = p.2.get(i) else {
@@ -75,7 +164,9 @@ fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
                 if let Some((_, e)) = xs.iter().find(|x| x.0 == n) {
                     match &e.4 {
                         Term::Bucket(_, w) => return *w > 1,
-                        Term::Round(_, scale) => return *scale < 18,
+                        Term::Round(x, scale) => {
+                            return *scale < 18 && decimal_expr(p, p.2.len(), *j, x);
+                        }
                         Term::Un(Unary::Coarsen, _) => return true,
                         Term::Field(old) if old == n => (),
                         _ => return false,
@@ -86,6 +177,32 @@ fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
             Op::Rename(j, pairs) => {
                 if let Some((_, old)) = pairs.iter().find(|x| x.0 == n) {
                     n = old;
+                } else if pairs.iter().any(|x| x.1 == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Select(j, ns) => {
+                if !ns.iter().any(|x| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Drop(j, ns) | Op::Redact(j, ns) => {
+                if ns.iter().any(|x| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Window(j, _, _, ws) => {
+                if ws.iter().any(|(x, _)| x == n) {
+                    return false;
+                }
+                i = *j;
+            }
+            Op::Pseudonymize(j, x, ..) => {
+                if x == n {
+                    return false;
                 }
                 i = *j;
             }
@@ -181,7 +298,11 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
                 None
             };
             for n in coarser {
-                if !ns.contains(n) || t.field(n)?.4 == Gen::Raw || !generalized(p, *base, n) {
+                if cols.is_some()
+                    || !ns.contains(n)
+                    || t.field(n)?.4 == Gen::Raw
+                    || !generalized(p, *base, n)
+                {
                     return Err(Code::Denied);
                 }
                 let f = t.0.iter_mut().find(|f| f.0 == *n).ok_or(Code::Invalid)?;
