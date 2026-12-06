@@ -3,7 +3,7 @@ use super::literal::{parse_date, parse_duration, parse_int_lit, parse_timestamp}
 use crate::ir::{Base, Code, Payload, ScalarTy, Value, unhex};
 use std::collections::BTreeSet;
 
-const MAX_JSON_DEPTH: usize = 256;
+const MAX_JSON_DEPTH: usize = 48;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Json {

@@ -13,8 +13,8 @@ use crate::ir::{
 };
 use std::collections::BTreeMap;
 
-const MAX_EXPR_DEPTH: usize = 512;
-const MAX_EXPR_NODES: usize = 65_536;
+const MAX_EXPR_DEPTH: usize = 40;
+const MAX_EXPR_NODES: usize = 16_384;
 
 pub struct ExprLowerCtx<'a> {
     pub fields: &'a [Field],
@@ -265,79 +265,7 @@ fn lower_res_step(
                 Term::Field(name.clone()),
             ))
         }
-        ExprKind::Call(name, args) => {
-            let f = ctx.fns.get(name).copied().ok_or_else(|| {
-                LowerErr::Diag(Diagnostic::new(
-                    "E0101",
-                    Some(expr.span),
-                    format!("unknown helper '{name}'"),
-                ))
-            })?;
-            if f.params.len() != args.len() {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0101",
-                    Some(expr.span),
-                    format!(
-                        "helper '{name}' expects {} arguments, got {}",
-                        f.params.len(),
-                        args.len()
-                    ),
-                )));
-            }
-            let mut arg_map = BTreeMap::new();
-            for (param, arg) in f.params.iter().zip(args) {
-                let mut val = lower_res(arg, Some(param.ty.0), ctx, budget)?;
-                if val.0.0 != param.ty.0 {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(arg.span),
-                        format!(
-                            "argument '{}' expected {:?}, found {:?}",
-                            param.name.name, param.ty.0, val.0.0
-                        ),
-                    )));
-                }
-                if val.0.1 && !param.ty.1 {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(arg.span),
-                        format!(
-                            "optional argument passed to required parameter '{}'",
-                            param.name.name
-                        ),
-                    )));
-                }
-                if param.ty.1 && !val.0.1 {
-                    val = lift_opt(val);
-                }
-                arg_map.insert(param.name.name.clone(), val);
-            }
-            if budget.modular_fn_check {
-                let payload = if f.ret.1 {
-                    Payload::None
-                } else {
-                    default_payload(f.ret.0)
-                };
-                return Ok(make_expr(f.ret, Term::Lit(Value(f.ret, payload))));
-            }
-            let sub_ctx = ExprLowerCtx {
-                fields: ctx.fields,
-                vars: &arg_map,
-                fns: ctx.fns,
-            };
-            let mut body = lower_res(&f.body, Some(f.ret.0), &sub_ctx, budget)?;
-            if body.0.0 != f.ret.0 || (body.0.1 && !f.ret.1) {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(f.body.span),
-                    format!("helper '{}' return type mismatch", f.name.name),
-                )));
-            }
-            if f.ret.1 && !body.0.1 {
-                body = lift_opt(body);
-            }
-            Ok(body)
-        }
+        ExprKind::Call(name, args) => lower_call(name, args, expr.span, ctx, budget),
         ExprKind::If(c, a, b) => {
             let cond = lower_res(c, Some(Base::Bool), ctx, budget)?;
             if cond.0 != ScalarTy(Base::Bool, false) {
@@ -423,68 +351,7 @@ fn lower_res_step(
                 Term::Un(Unary::ToDecimal, Box::new(x)),
             ))
         }
-        ExprKind::Method(recv, method) => match method {
-            MethodKind::Trim | MethodKind::Lower | MethodKind::Empty => {
-                let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
-                if r.0.0 != Base::Text {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(recv.span),
-                        "method requires Text receiver",
-                    )));
-                }
-                let (op, out_base) = match method {
-                    MethodKind::Trim => (Unary::Trim, Base::Text),
-                    MethodKind::Lower => (Unary::Lower, Base::Text),
-                    _ => (Unary::Empty, Base::Bool),
-                };
-                Ok(make_expr(
-                    ScalarTy(out_base, r.0.1),
-                    Term::Un(op, Box::new(r)),
-                ))
-            }
-            MethodKind::Contains(arg) => {
-                let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
-                if r.0.0 != Base::Text {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(recv.span),
-                        ".contains requires Text receiver",
-                    )));
-                }
-                let sub = lower_res(arg, Some(Base::Text), ctx, budget)?;
-                if sub.0.0 != Base::Text {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(arg.span),
-                        ".contains requires Text argument",
-                    )));
-                }
-                Ok(make_expr(
-                    ScalarTy(Base::Bool, r.0.1 || sub.0.1),
-                    Term::Bin(Binary::Contains, Box::new(r), Box::new(sub)),
-                ))
-            }
-            MethodKind::RoundTo(n) => {
-                let r = lower_res(recv, Some(Base::Decimal), ctx, budget)?;
-                if r.0.0 != Base::Decimal {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(recv.span),
-                        ".round_to requires Decimal receiver",
-                    )));
-                }
-                let scale = parse_usize(&n.raw, Some(n.span))?;
-                if scale > 18 {
-                    return Err(LowerErr::Diag(Diagnostic::new(
-                        "E0102",
-                        Some(n.span),
-                        ".round_to scale must be between 0 and 18",
-                    )));
-                }
-                Ok(make_expr(r.0, Term::Round(Box::new(r), scale)))
-            }
-        },
+        ExprKind::Method(recv, method) => lower_method(recv, method, ctx, budget),
         ExprKind::Un(UnOp::Neg, inner) => {
             let hint =
                 ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal | Base::Float));
@@ -515,6 +382,156 @@ fn lower_res_step(
             Ok(make_expr(x.0, Term::Un(Unary::Not, Box::new(x))))
         }
         ExprKind::Bin(op, a, b) => lower_bin(*op, a, b, expr.span, ctx_base, ctx, budget),
+    }
+}
+
+fn lower_call(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    ctx: &ExprLowerCtx<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let f = ctx.fns.get(name).copied().ok_or_else(|| {
+        LowerErr::Diag(Diagnostic::new(
+            "E0101",
+            Some(span),
+            format!("unknown helper '{name}'"),
+        ))
+    })?;
+    if f.params.len() != args.len() {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0101",
+            Some(span),
+            format!(
+                "helper '{name}' expects {} arguments, got {}",
+                f.params.len(),
+                args.len()
+            ),
+        )));
+    }
+    let mut arg_map = BTreeMap::new();
+    for (param, arg) in f.params.iter().zip(args) {
+        let mut val = lower_res(arg, Some(param.ty.0), ctx, budget)?;
+        if val.0.0 != param.ty.0 {
+            return Err(LowerErr::Diag(Diagnostic::new(
+                "E0102",
+                Some(arg.span),
+                format!(
+                    "argument '{}' expected {:?}, found {:?}",
+                    param.name.name, param.ty.0, val.0.0
+                ),
+            )));
+        }
+        if val.0.1 && !param.ty.1 {
+            return Err(LowerErr::Diag(Diagnostic::new(
+                "E0102",
+                Some(arg.span),
+                format!(
+                    "optional argument passed to required parameter '{}'",
+                    param.name.name
+                ),
+            )));
+        }
+        if param.ty.1 && !val.0.1 {
+            val = lift_opt(val);
+        }
+        arg_map.insert(param.name.name.clone(), val);
+    }
+    if budget.modular_fn_check {
+        let payload = if f.ret.1 {
+            Payload::None
+        } else {
+            default_payload(f.ret.0)
+        };
+        return Ok(make_expr(f.ret, Term::Lit(Value(f.ret, payload))));
+    }
+    let sub_ctx = ExprLowerCtx {
+        fields: ctx.fields,
+        vars: &arg_map,
+        fns: ctx.fns,
+    };
+    let mut body = lower_res(&f.body, Some(f.ret.0), &sub_ctx, budget)?;
+    if body.0.0 != f.ret.0 || (body.0.1 && !f.ret.1) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(f.body.span),
+            format!("helper '{}' return type mismatch", f.name.name),
+        )));
+    }
+    if f.ret.1 && !body.0.1 {
+        body = lift_opt(body);
+    }
+    Ok(body)
+}
+
+fn lower_method(
+    recv: &Expr,
+    method: &MethodKind,
+    ctx: &ExprLowerCtx<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    match method {
+        MethodKind::Trim | MethodKind::Lower | MethodKind::Empty => {
+            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            if r.0.0 != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    "method requires Text receiver",
+                )));
+            }
+            let (op, out_base) = match method {
+                MethodKind::Trim => (Unary::Trim, Base::Text),
+                MethodKind::Lower => (Unary::Lower, Base::Text),
+                _ => (Unary::Empty, Base::Bool),
+            };
+            Ok(make_expr(
+                ScalarTy(out_base, r.0.1),
+                Term::Un(op, Box::new(r)),
+            ))
+        }
+        MethodKind::Contains(arg) => {
+            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            if r.0.0 != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".contains requires Text receiver",
+                )));
+            }
+            let sub = lower_res(arg, Some(Base::Text), ctx, budget)?;
+            if sub.0.0 != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(arg.span),
+                    ".contains requires Text argument",
+                )));
+            }
+            Ok(make_expr(
+                ScalarTy(Base::Bool, r.0.1 || sub.0.1),
+                Term::Bin(Binary::Contains, Box::new(r), Box::new(sub)),
+            ))
+        }
+        MethodKind::RoundTo(n) => {
+            let r = lower_res(recv, Some(Base::Decimal), ctx, budget)?;
+            if r.0.0 != Base::Decimal {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".round_to requires Decimal receiver",
+                )));
+            }
+            let scale = parse_usize(&n.raw, Some(n.span))?;
+            if scale > 18 {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(n.span),
+                    ".round_to scale must be between 0 and 18",
+                )));
+            }
+            Ok(make_expr(r.0, Term::Round(Box::new(r), scale)))
+        }
     }
 }
 

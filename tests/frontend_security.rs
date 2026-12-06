@@ -261,12 +261,20 @@ sink out = stdout from p
         "E0201",
     )?;
     let pseudo_with_test = format!(
-        "{pseudo_src}\ntest \"short secret\" {{\n  fake_db(src, table {{\n    | id |\n    | --- |\n    | 1 |\n  }})\n  fake_secret(\"k\", \"short\")\n  assert true\n}}\n"
+        "{pseudo_src}\ntest \"short secret\" {{\n  fake_db(src, table {{\n    | id |\n    | --- |\n    | 1 |\n  }})\n  fake_secret(\"k\", \"short\")\n  assert table(p) == table {{\n    | id |\n    | --- |\n    | \"1-deadbeef\" |\n  }}\n}}\n"
     );
     let pol_pseudo = parse_policy(b"allow read db Db \"people\" [pii]\nallow secret \"k\"\n")
         .map_err(|e| e.to_string())?;
     let lock_pseudo = parse_lock(simple_lock.as_bytes()).map_err(|e| e.to_string())?;
-    assert!(run_tests(pseudo_with_test.as_bytes(), &pol_pseudo, Some(&lock_pseudo)).is_err());
+    let short_err = run_tests(pseudo_with_test.as_bytes(), &pol_pseudo, Some(&lock_pseudo))
+        .err()
+        .ok_or("expected short secret failure")?;
+    assert_eq!(short_err.code, "E0301");
+    assert!(
+        short_err.message.contains("at least 32 bytes"),
+        "{}",
+        short_err.message
+    );
     Ok(())
 }
 

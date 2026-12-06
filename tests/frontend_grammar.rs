@@ -115,7 +115,14 @@ fn assert_parser_and_formatter(
 #[test]
 fn parser_and_formatter_match_grammar_corpus() -> Result<(), String> {
     let bison_path = PathBuf::from("build/grammar/parse");
+    let require_bison = std::env::var_os("DANA_REQUIRE_BISON").is_some_and(|v| !v.is_empty());
+    if require_bison && !bison_path.exists() {
+        return Err("build/grammar/parse missing while DANA_REQUIRE_BISON is set".into());
+    }
     let bison = bison_path.exists().then_some(bison_path.as_path());
+    if bison.is_none() {
+        eprintln!("note: skipping Bison binary parity check (build/grammar/parse not built)");
+    }
 
     let examples = sorted_dana_files("examples")?;
     assert!(!examples.is_empty());

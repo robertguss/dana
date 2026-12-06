@@ -13,7 +13,7 @@ mod parser_io;
 #[path = "parser_verbs.rs"]
 mod parser_verbs;
 
-pub(crate) const MAX_PARSE_DEPTH: usize = 256;
+pub(crate) const MAX_PARSE_DEPTH: usize = 32;
 
 pub(crate) struct Parser {
     pub(crate) tokens: Vec<Token>,

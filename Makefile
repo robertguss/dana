@@ -33,6 +33,7 @@ oracle: lean-bin
 
 frontend:
 	cargo build --locked --bin dana
+	DANA_REQUIRE_BISON=1 cargo test --locked --test frontend_grammar
 	mkdir -p build
 	./target/debug/dana guide > /dev/null
 	for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
