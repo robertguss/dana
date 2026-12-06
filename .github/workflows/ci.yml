@@ -29,3 +29,15 @@ jobs:
       - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
       - run: rustup component add clippy rustfmt
       - run: make check-phase2
+  phase3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y elan bison libzstd-dev zlib1g-dev libssl-dev pkg-config python3-pyarrow
+      - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
+      - run: rustup component add clippy rustfmt
+      - run: make grammar
+      - run: make formal
+      - run: make oracle
+      - run: make frontend
+      - run: DANA_REQUIRE_PARQUET_INTEROP=1 make check-phase3
