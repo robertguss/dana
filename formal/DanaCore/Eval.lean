@@ -137,24 +137,36 @@ def testSources (ctx : Context) (t : Test) : Nat → List Source → List Input 
             let rest := testSources ctx t (i+1) ss tail next
             (trace ++ rest.1,rest.2.1,rest.2.2.map (rows :: ·))
 
+structure PrefixResult where
+  bags : Array Rows
+  status : Except (Code × Label) Label
+
+def testStep (p : Program) (env : Environment) (inputs : Array (Rows × Rows))
+    (bags : Array Rows) (q : Plan) : Except Code Rows :=
+  match q.op with
+  | .shuffle j => match bags[j]? with | some rows => .ok rows | none => .error .invalid
+  | _ => evalPlan p bags.size q inputs bags env.permutations env.macs
+
+def testPrefix (p : Program) (env : Environment) (inputs : Array (Rows × Rows)) (needed : List Nat) :
+    List Plan → Array Rows → Label → PrefixResult
+  | [],bags,l => ⟨bags,.ok l⟩
+  | q::qs,bags,l =>
+    if !needed.contains bags.size then testPrefix p env inputs needed qs (bags.push []) l else
+    let next := l.join q.ty.outcome
+    match testStep p env inputs bags q with
+    | .error e => ⟨bags,.error (e,next)⟩
+    | .ok rows => testPrefix p env inputs needed qs (bags.push rows) next
+
 def testPlans (p : Program) (t : Test) (env : Environment) (prior : Label)
     (inputs : Array (Rows × Rows)) : Label × Except Code Unit := Id.run do
   let needed := reachable p t
+  if env.permutations.any (fun (_,n,xs) => xs != List.range n) then return (prior,.error .invalid)
+  let run := testPrefix p env inputs needed p.plans #[] prior
   let mut outcome := prior
-  if env.permutations.any (fun (_,n,xs) => xs != List.range n) then return (outcome,.error .invalid)
-  let mut bags := #[]
-  for (q,i) in p.plans.zipIdx do
-    if !needed.contains i then
-      bags := bags.push []
-      continue
-    outcome := outcome.join q.ty.outcome
-    if let .shuffle j := q.op then
-      let some rows := bags[j]? | return (outcome,.error .invalid)
-      bags := bags.push rows
-    else
-      match evalPlan p i q inputs bags env.permutations env.macs with
-      | .error e => return (outcome,.error e)
-      | .ok rows => bags := bags.push rows
+  match run.status with
+  | .error (e,d) => return (d,.error e)
+  | .ok d => outcome := d
+  let bags := run.bags
   for (s,i) in p.sinks.zipIdx do
     if needed.contains s.plan then
       outcome := outcome.join s.ty.input.all
@@ -207,10 +219,6 @@ def stage (bags : Array Rows) : Nat → List Sink → Label → Except (Code × 
         match stage bags (i+1) ss next with
         | .error e => .error e
         | .ok (xs,outcome) => .ok (x::xs,outcome)
-
-structure PrefixResult where
-  bags : Array Rows
-  status : Except (Code × Label) Label
 
 def runPlans (r : Request) (inputs : Array (Rows × Rows)) :
     List Plan → Array Rows → Label → PrefixResult

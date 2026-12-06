@@ -130,3 +130,29 @@ private def observedRows : Rows :=
 
 end DanaCore
 #print axioms DanaCore.join_singleton
+#print axioms DanaCore.schema_step
+#print axioms DanaCore.join_preserves
+#print axioms DanaCore.filter_preserves
+#print axioms DanaCore.limit_preserves
+#print axioms DanaCore.sort_preserves
+#print axioms DanaCore.rename_preserves
+#print axioms DanaCore.distinct_preserves
+#print axioms DanaCore.dedupe_preserves
+#print axioms DanaCore.select_preserves
+#print axioms DanaCore.drop_preserves
+#print axioms DanaCore.union_preserves
+#print axioms DanaCore.redact_preserves
+#print axioms DanaCore.derive_preserves
+#print axioms DanaCore.wider_preserves
+#print axioms DanaCore.longer_preserves
+#print axioms DanaCore.shuffle_preserves
+#print axioms DanaCore.declassify_preserves
+#print axioms DanaCore.pseudo_preserves
+#print axioms DanaCore.groups_preserve
+#print axioms DanaCore.cells_preserve
+#print axioms DanaCore.summary_preserves
+#print axioms DanaCore.window_preserves
+#print axioms DanaCore.checked_step
+#print axioms DanaCore.live_prefix_schema
+#print axioms DanaCore.execution_schema
+#print axioms DanaCore.offline_schema

@@ -52,68 +52,79 @@ def groupKeys (names ns : List String) (rows : Rows) :=
 def partitions (names ns : List String) (rows : Rows) : List (List Value × Rows) :=
   (groupKeys names ns rows).map fun k => (k,rows.filter fun r => project names ns r == k)
 
-def arguments (names : List String) (aggs : List NamedAgg) (r : List Value) : Except Code (List Payload) :=
-  aggs.mapM fun (_,a) => match a.arg with
-    | none => pure (.bool true)
-    | some e => do return (← evalExpr (names.zip r) e).payload
+def argument (names : List String) (r : List Value) : Option Expr → Except Code Payload
+  | none => .ok (.bool true)
+  | some e => do return (← evalExpr (names.zip r) e).payload
 
-def summarize (t out : TableTy) (ns : List String) (aggs : List NamedAgg) (rows : Rows) : Except Code Rows := do
-  let args ← rows.mapM (arguments t.names aggs)
+def arguments (names : List String) (arg : α → Option Expr) (ops : List α) (r : List Value) :=
+  ops.mapM fun x => argument names r (arg x)
+
+def column (args : List (List Payload)) (j : Nat) := args.filterMap (fun vs => vs[j]?)
+
+def summaryValue (args : List (List Payload)) (entry : NamedAgg × Nat) : Except Code Value := do
+  let ((_,a),j) := entry
+  return ⟨a.output,← reduce a a.output.base (column args j)⟩
+
+def summarize (t : TableTy) (ns : List String) (aggs : List NamedAgg) (rows : Rows) : Except Code Rows := do
+  let args ← rows.mapM (arguments t.names (fun x => x.2.arg) aggs)
   let key := project t.names ns
   (partitions t.names ns rows).mapM fun (k,_) => do
     let group := (rows.zip args).filter (fun (r,_) => key r == k)
-    let mut result := k
-    for ((_,a),idx) in aggs.zipIdx do
-      let some f := out.fields[result.length]? | throw .invalid
-      let values := group.filterMap (fun pair => pair.2[idx]?)
-      result := result ++ [⟨f.ty,← reduce a f.ty.base values⟩]
-    return result
+    return k ++ (← aggs.zipIdx.mapM (summaryValue (group.map Prod.snd)))
 
 def longer (t : TableTy) (cols : List String) (rows : Rows) : Rows :=
   let keep := t.names.filter (!cols.contains ·)
   rows.flatMap fun r => cols.map fun c =>
     project t.names keep r ++ [⟨⟨.text,false⟩,.text c⟩] ++ project t.names [c] r
 
-def wider (t : TableTy) (n v : String) (cols : List String) (rows : Rows) : Except Code Rows := do
-  let keep := t.names.filter (fun x => x != n && x != v)
-  let ty := ScalarTy.mk (← t.lookup v).ty.base true
+def validatePivot (t : TableTy) (n : String) (keep cols : List String) (rows : Rows) : Except Code Unit := do
   let mut seen := []
   for r in rows do
     let [⟨_,.text c⟩] := project t.names [n] r | throw .pivot
     let cell := (project t.names keep r,c)
     if !cols.contains c || seen.contains cell then throw .pivot
     seen := cell :: seen
-  let keys := firstPer id (rows.map (project t.names keep))
-  return keys.map fun k => k ++ cols.map fun c =>
-    let found := rows.find? fun r => project t.names keep r == k &&
-      (project t.names [n] r).map Value.payload == [.text c]
-    let value := found.bind (fun r => (project t.names [v] r).head?)
-    ⟨ty,(value.map Value.payload).getD .none⟩
+  return ()
 
-def windowRows (t out : TableTy) (ns : List String) (orders : List Order)
+def spreadCell (t : TableTy) (keep : List String) (n v : String) (rows : Rows)
+    (ty : ScalarTy) (k : List Value) (c : String) : Value :=
+  let found := rows.find? fun r => project t.names keep r == k &&
+    (project t.names [n] r).map Value.payload == [.text c]
+  let value := found.bind (fun r => (project t.names [v] r).head?)
+  ⟨ty,(value.map Value.payload).getD .none⟩
+
+def wider (t : TableTy) (n v : String) (cols : List String) (rows : Rows) : Except Code Rows := do
+  let keep := t.names.filter (fun x => x != n && x != v)
+  let ty := ScalarTy.mk (← t.lookup v).ty.base true
+  validatePivot t n keep cols rows
+  let keys := firstPer id (rows.map (project t.names keep))
+  return keys.map fun k => k ++ cols.map (spreadCell t keep n v rows ty k)
+
+def windowPayload (w : Win) (k rank : Nat) (values : List Payload) : Except Code Payload :=
+  let frame := values.take (k+1)
+  match w with
+  | .rowNumber => intResult (k+1)
+  | .rank => intResult (rank+1)
+  | .lag _ => pure (if k == 0 then .none else frame[k-1]?.getD .none)
+  | .lead _ => pure (values[k+1]?.getD .none)
+  | .runningSum e => reduce (.sum e) w.output.base frame
+  | .rollingMean e n => reduce (.mean e) w.output.base (frame.drop (k+1-n))
+
+def windowValue (args : List (List Payload)) (k rank : Nat) (entry : NamedWin × Nat) : Except Code Value := do
+  let ((_,w),j) := entry
+  return ⟨w.output,← windowPayload w k rank (column args j)⟩
+
+def windowRows (t : TableTy) (ns : List String) (orders : List Order)
     (wins : List NamedWin) (rows : Rows) : Except Code Rows := do
-  let args ← rows.mapM fun r => wins.mapM fun (_,w) => match w.arg with
-    | none => pure Payload.none
-    | some e => do return (← evalExpr (t.names.zip r) e).payload
+  let args ← rows.mapM (arguments t.names (fun x => x.2.arg) wins)
   let key := project t.names ns
   rows.zipIdx.mapM fun (r,i) => do
     let group := rows.zipIdx.filter (fun (x,_) => key x == key r)
     let sorted := group.mergeSort (fun a b => rowOrder t.names a.1 b.1 orders != .gt)
     let k := sorted.findIdx (·.2 == i)
-    let mut result := r
-    for ((_,w),j) in wins.zipIdx do
-      let some f := out.fields[result.length]? | throw .invalid
-      let atRow := fun (idx : Nat) => ((args[idx]?.bind (fun vs => vs[j]?))).getD .none
-      let frame := (sorted.take (k+1)).map (fun x => atRow x.2)
-      let value ← match w with
-        | .rowNumber => intResult (k+1)
-        | .rank => intResult ((sorted.findIdx fun x => rowOrder t.names x.1 r orders == .eq)+1)
-        | .lag _ => pure (if k == 0 then .none else frame[k-1]?.getD .none)
-        | .lead _ => pure ((sorted[k+1]?.map (fun x => atRow x.2)).getD .none)
-        | .runningSum e => reduce (.sum e) f.ty.base frame
-        | .rollingMean e n => reduce (.mean e) f.ty.base (frame.drop (k+1-n))
-      result := result ++ [⟨f.ty,value⟩]
-    return result
+    let rank := sorted.findIdx fun x => rowOrder t.names x.1 r orders == .eq
+    let ordered := sorted.filterMap fun x => args[x.2]?
+    return r ++ (← wins.zipIdx.mapM (windowValue ordered k rank))
 
 def complement (k : Nat) (counts : List (Nat × String)) : List Bool :=
   let failed := counts.filter (fun x => x.1 < k)
@@ -121,12 +132,25 @@ def complement (k : Nat) (counts : List (Nat × String)) : List Bool :=
   let smallest := (survivors.mergeSort (fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 ≤ b.2))).head?
   counts.map fun x => x.1 < k || (failed.length == 1 && some x == smallest)
 
-def suppress (p : Program) (out : TableTy) (bags : Array Rows) (j k : Nat) (person : String)
-    (drop : Bool) (cols : Option (List String)) : Except Code Rows := do
-  let some (.summarize base ns aggs) := p.plans[j]?.map Plan.op | throw .invalid
-  let some t := p.plans[base]?.map Plan.ty | throw .invalid
-  let some rows := bags[base]? | throw .invalid
-  let some summary := bags[j]? | throw .invalid
+def maskedValue (drop : Bool) (cols : Option (List String)) (aggs : List NamedAgg)
+    (hide : String → Bool) (pair : Field × Value) : Value :=
+  let (f,v) := pair
+  if maskable drop cols aggs f.name then
+    ⟨⟨f.ty.base,true⟩,if hide f.name then .none else v.payload⟩
+  else v
+
+def maskRows (t : TableTy) (drop : Bool) (cols : Option (List String)) (aggs : List NamedAgg)
+    (flags : List (List Bool)) (summary : Rows) : Rows :=
+  summary.zipIdx.filterMap fun (r,g) =>
+    let hide := flags.any (fun xs => xs[g]?.getD false)
+    if drop && hide then none else
+    let hidden := fun n => match cols with
+      | none => hide
+      | some _ => (flags[(aggs.map Prod.fst).idxOf n + 1]?.bind (fun xs => xs[g]?)).getD false
+    some ((t.fields.zip r).map (maskedValue drop cols aggs hidden))
+
+def suppressionFlags (t : TableTy) (ns : List String) (aggs : List NamedAgg) (rows summary : Rows)
+    (k : Nat) (person : String) : Except Code (List (List Bool)) := do
   let mut flags := []
   for measure in none :: aggs.map (fun x => some x.2) do
     let counts ← summary.mapM fun r => do
@@ -139,20 +163,17 @@ def suppress (p : Program) (out : TableTy) (bags : Array Rows) (j k : Nat) (pers
         return match a with | .countIf _ => v == .bool true | _ => v != .none
       return ((contributors.map (project t.names [person])).eraseDups.length,(put key).render)
     flags := flags ++ [complement k counts]
-  let mut result := []
-  for (r,g) in summary.zipIdx do
-    let hide := flags.any (fun xs => xs[g]?.getD false)
-    if drop && hide then continue
-    let mut row := r.take ns.length
-    for ((n,_),m) in aggs.zipIdx do
-      let some f := out.fields[row.length]? | throw .invalid
-      let some v := r[row.length]? | throw .invalid
-      let mask := match cols with
-        | none => hide
-        | some cs => cs.contains n && ((flags[m+1]?.bind (fun xs => xs[g]?)).getD false)
-      row := row ++ [⟨f.ty,if !drop && mask then .none else v.payload⟩]
-    result := result ++ [row]
-  return result
+  return flags
+
+def suppress (p : Program) (bags : Array Rows) (j k : Nat) (person : String)
+    (drop : Bool) (cols : Option (List String)) : Except Code Rows := do
+  let some q := p.plans[j]? | throw .invalid
+  let .summarize base ns aggs := q.op | throw .invalid
+  let some t := p.plans[base]?.map Plan.ty | throw .invalid
+  let some rows := bags[base]? | throw .invalid
+  let some summary := bags[j]? | throw .invalid
+  let flags ← suppressionFlags t ns aggs rows summary k person
+  return maskRows q.ty drop cols aggs flags summary
 
 def shuffleRows (i : Nat) (xs : Rows) (perms : List Permutation) : Except Code Rows :=
   match perms.filter (fun (k,n,_) => k == i && n == xs.length) with
@@ -170,6 +191,14 @@ def whereRows (names : List String) (e : Expr) : Rows → Except Code Rows
       match whereRows names e rs with
       | .error code => .error code
       | .ok rest => .ok (if v.payload == .bool true then r::rest else rest)
+
+def pseudonymCell (macs : List MacEntry) (n key : String) (version : Nat)
+    (pair : String × Value) : Except Code Value := do
+  let (field,v) := pair
+  if field != n then return v
+  let [m] := macs.filter (fun m => m.key == key && m.version == version && m.field == n && m.value == v)
+    | throw .invalid
+  return ⟨⟨.text,false⟩,.text (toString version ++ "-" ++ bytesHex m.digest)⟩
 
 def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
     (bags : Array Rows) (perms : List Permutation) (macs : List MacEntry) : Except Code Rows := do
@@ -198,10 +227,10 @@ def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
     return (← rows j).mergeSort fun a b => rowOrder names a b orders != .gt
   | .distinct j => return firstPer id (← rows j)
   | .dedupe j ns => return firstPer (project (← ty j).names ns) (← rows j)
-  | .window j ns os ws => windowRows (← ty j) q.ty ns os ws (← rows j)
+  | .window j ns os ws => windowRows (← ty j) ns os ws (← rows j)
   | .wider j n v cs => wider (← ty j) n v cs (← rows j)
   | .longer j cs _ _ => return longer (← ty j) cs (← rows j)
-  | .summarize j ns aggs => summarize (← ty j) q.ty ns aggs (← rows j)
+  | .summarize j ns aggs => summarize (← ty j) ns aggs (← rows j)
   | .union a b => return (← rows a) ++ (← rows b)
   | .join k a b ns => return (← rows a).flatMap (joinRow k (← ty a) (← ty b) ns (← rows b))
   | .redact j ns =>
@@ -209,15 +238,11 @@ def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
     return (← rows j).map fun r => (names.zip r).map fun (n,v) =>
       if ns.contains n then ⟨⟨.text,false⟩,.text "[REDACTED]"⟩ else v
   | .shuffle j => shuffleRows i (← rows j) perms
-  | .groups j k n mode => suppress p q.ty bags j k n (mode == .drop) none
-  | .cells j k n cols => suppress p q.ty bags j k n false (some cols)
+  | .groups j k n mode => suppress p bags j k n (mode == .drop) none
+  | .cells j k n cols => suppress p bags j k n false (some cols)
   | .declassify j .. => rows j
   | .pseudonymize j n key version =>
     let names := (← ty j).names
-    (← rows j).mapM fun r => (names.zip r).mapM fun (field,v) => do
-      if field != n then return v
-      let [m] := macs.filter (fun m => m.key == key && m.version == version && m.field == n && m.value == v)
-        | throw .invalid
-      return ⟨⟨.text,false⟩,.text (toString version ++ "-" ++ bytesHex m.digest)⟩
+    (← rows j).mapM fun r => (names.zip r).mapM (pseudonymCell macs n key version)
 
 end DanaCore

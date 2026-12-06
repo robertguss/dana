@@ -67,7 +67,7 @@ theorem read_type (p i ctx j arm t s) (src : p.sources[j]? = some s)
     (checked : inferPlan p i (.read j arm) ctx = .ok t) :
     if arm == .ok then t = {s.ty.accepted with grain := normalize s.ty.accepted.grain}
     else ∃ b, s.ty.quarantine = some b ∧ t = {b with grain := normalize b.grain} := by
-  cases arm <;> simp only [inferPlan,src] at checked
+  cases arm <;> simp only [inferPlan,inferRaw,src] at checked
   · obtain ⟨_,_,checked⟩ := ok_bind checked
     rename_i v eq
     cases eq
