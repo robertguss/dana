@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
+pub mod db;
 pub mod ffi;
+pub mod formats;
 pub mod frontend;
 pub mod host;
 pub mod ir;
 pub mod oracle;
+pub mod vm;

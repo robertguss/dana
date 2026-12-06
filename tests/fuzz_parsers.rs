@@ -1,0 +1,362 @@
+#![forbid(unsafe_code)]
+
+use dana::db::sqlite::{stream_sqlite_source, verify_sqlite_table_lock};
+use dana::ffi::{SqliteConn, SqliteOpenMode};
+use dana::formats::StreamSinks;
+use dana::formats::compress::{CompressionKind, StreamDecoder};
+use dana::formats::csv::stream_csv_source;
+use dana::formats::json_io::{stream_json_array_source, stream_jsonl_source};
+use dana::formats::parquet::reader::{read_parquet_batches, read_parquet_metadata};
+use dana::formats::parquet::rle::decode_rle_hybrid;
+use dana::formats::parquet::thrift::CompactReader;
+use dana::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
+use dana::ir::{
+    Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Risk, ScalarTy, Source,
+    SourceTy, TableTy, Trust,
+};
+use dana::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use std::error::Error;
+use std::io::{Cursor, Read};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn gen_bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = (self.next_u64() as usize) % (max_len + 1);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let b = match (self.next_u64() % 12) as u8 {
+                0 => b'"',
+                1 => b',',
+                2 => b'\t',
+                3 => b'\n',
+                4 => b'\r',
+                5 => b'{',
+                6 => b'}',
+                7 => b'[',
+                8 => b']',
+                9 => b'\\',
+                _ => (self.next_u64() & 0xFF) as u8,
+            };
+            out.push(b);
+        }
+        out
+    }
+}
+
+fn fuzz_source(path: &str) -> Source {
+    let cols = vec![
+        IrColumn(
+            "id".into(),
+            "id".into(),
+            ScalarTy(Base::Int, false),
+            Label(vec![], Trust::Untrusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+        IrColumn(
+            "name".into(),
+            "name".into(),
+            ScalarTy(Base::Text, true),
+            Label(vec![], Trust::Untrusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+        IrColumn(
+            "amt".into(),
+            "amt".into(),
+            ScalarTy(Base::Decimal, true),
+            Label(vec![], Trust::Untrusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+    ];
+    let fields: Vec<Field> = cols
+        .iter()
+        .map(|c| {
+            Field(
+                c.0.clone(),
+                c.2,
+                c.3.clone(),
+                ColGrain(c.4, vec![]),
+                Gen::Raw,
+            )
+        })
+        .collect();
+    let ty = TableTy(
+        fields,
+        Label(vec![], Trust::Untrusted),
+        Label(vec![], Trust::Untrusted),
+        Grain(vec![], false),
+        Label(vec![], Trust::Untrusted),
+    );
+    Source(
+        "fuzz".into(),
+        SourceTy(Adapter::File(path.into()), ty, None),
+        cols,
+        vec![],
+    )
+}
+
+#[test]
+fn fuzz_csv_tsv_and_compressed_decoders() -> Result<(), Box<dyn Error>> {
+    let src = fuzz_source("fuzz.csv");
+    let mut rng = Rng(0xDADA_5EED_0001);
+    for iter in 0..1500usize {
+        let mut payload = if iter % 3 == 0 {
+            b"id,name,amt\n".to_vec()
+        } else {
+            b"id\tname\tamt\n".to_vec()
+        };
+        payload.extend_from_slice(&rng.gen_bytes(512));
+        let mut on_ok = |_: ColumnBatch| -> Result<(), String> { Ok(()) };
+        let mut on_bad = |_: ColumnBatch| -> Result<(), String> { Ok(()) };
+        let mut sinks = StreamSinks {
+            collect_ok: true,
+            collect_bad: true,
+            on_ok: &mut on_ok,
+            on_bad: &mut on_bad,
+        };
+        let delim = if iter % 3 == 0 { b',' } else { b'\t' };
+        let _ = stream_csv_source(
+            Cursor::new(&payload),
+            &src,
+            delim,
+            DEFAULT_BATCH_SIZE,
+            &mut sinks,
+        );
+    }
+
+    for kind in [CompressionKind::Gzip, CompressionKind::Zstd] {
+        for _ in 0..600usize {
+            let garbage = rng.gen_bytes(512);
+            if let Ok(mut dec) = StreamDecoder::with_kind(Cursor::new(&garbage), kind) {
+                let mut out = vec![0u8; 4096];
+                let _ = dec.read(&mut out);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fuzz_json_and_jsonl_decoders() -> Result<(), Box<dyn Error>> {
+    let src = fuzz_source("fuzz.json");
+    let mut rng = Rng(0xDADA_5EED_0002);
+    for iter in 0..1500usize {
+        let raw = if iter % 2 == 0 {
+            let mut v = b"[{\"id\":1},".to_vec();
+            v.extend_from_slice(&rng.gen_bytes(512));
+            v
+        } else {
+            rng.gen_bytes(512)
+        };
+        let mut on_ok = |_: ColumnBatch| -> Result<(), String> { Ok(()) };
+        let mut on_bad = |_: ColumnBatch| -> Result<(), String> { Ok(()) };
+        let mut sinks = StreamSinks {
+            collect_ok: true,
+            collect_bad: true,
+            on_ok: &mut on_ok,
+            on_bad: &mut on_bad,
+        };
+        let _ = stream_jsonl_source(Cursor::new(&raw), &src, DEFAULT_BATCH_SIZE, &mut sinks);
+        let _ = stream_json_array_source(Cursor::new(&raw), &src, DEFAULT_BATCH_SIZE, &mut sinks);
+    }
+    Ok(())
+}
+
+#[test]
+fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
+    let mut rng = Rng(0xDADA_5EED_0003);
+    let fields = vec![
+        Field(
+            "id".into(),
+            ScalarTy(Base::Int, false),
+            Label(vec![], Trust::Trusted),
+            ColGrain(Risk::Current, vec![]),
+            Gen::Raw,
+        ),
+        Field(
+            "name".into(),
+            ScalarTy(Base::Text, true),
+            Label(vec![], Trust::Untrusted),
+            ColGrain(Risk::Current, vec![]),
+            Gen::Raw,
+        ),
+    ];
+
+    for _ in 0..1500usize {
+        let mut buf = rng.gen_bytes(512);
+        if rng.next_u64().is_multiple_of(4) && buf.len() >= 12 {
+            let fl = buf.len() - 12;
+            buf[0..4].copy_from_slice(b"PAR1");
+            let len = buf.len();
+            buf[len - 8..len - 4].copy_from_slice(&(fl as u32).to_le_bytes());
+            buf[len - 4..len].copy_from_slice(b"PAR1");
+        }
+        let mut cur = Cursor::new(&buf);
+        let _ = read_parquet_metadata(&mut cur);
+        let _ = read_parquet_batches(&mut cur, &fields, None);
+
+        let mut cr1 = CompactReader::new(&buf);
+        let _ = cr1.read_file_metadata();
+        let mut cr2 = CompactReader::new(&buf);
+        let _ = cr2.read_page_header();
+
+        let bw = (rng.next_u64() % 35) as u8;
+        let count = (rng.next_u64() % 128) as usize;
+        let _ = decode_rle_hybrid(&buf, bw, count);
+    }
+    Ok(())
+}
+
+#[test]
+fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("dana-fuzz-sqlite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let canon = std::fs::canonicalize(&dir)?;
+    let db_path = canon.join("fuzz.sqlite");
+
+    let lock = EntryLock {
+        row: vec!["id".into()],
+        order: vec!["id".into()],
+        keys: vec![vec!["id".into()]],
+        columns: vec![
+            ColLock {
+                name: "id".into(),
+                native_type: NativeType::Bigint,
+                base: Base::Int,
+                nullable: false,
+                tags: vec![],
+                trust_override: None,
+                person_id: false,
+                non_additive: false,
+            },
+            ColLock {
+                name: "amt".into(),
+                native_type: NativeType::Text,
+                base: Base::Decimal,
+                nullable: true,
+                tags: vec![],
+                trust_override: None,
+                person_id: false,
+                non_additive: false,
+            },
+            ColLock {
+                name: "day".into(),
+                native_type: NativeType::Date,
+                base: Base::Date,
+                nullable: true,
+                tags: vec![],
+                trust_override: None,
+                person_id: false,
+                non_additive: false,
+            },
+        ],
+    };
+    let cols = vec![
+        IrColumn(
+            "id".into(),
+            "id".into(),
+            ScalarTy(Base::Int, false),
+            Label(vec![], Trust::Trusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+        IrColumn(
+            "amt".into(),
+            "amt".into(),
+            ScalarTy(Base::Decimal, true),
+            Label(vec![], Trust::Trusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+        IrColumn(
+            "day".into(),
+            "day".into(),
+            ScalarTy(Base::Date, true),
+            Label(vec![], Trust::Trusted),
+            Risk::Current,
+            false,
+            None,
+        ),
+    ];
+    let fields: Vec<Field> = cols
+        .iter()
+        .map(|c| {
+            Field(
+                c.0.clone(),
+                c.2,
+                c.3.clone(),
+                ColGrain(c.4, vec![]),
+                Gen::Raw,
+            )
+        })
+        .collect();
+    let ty = TableTy(
+        fields,
+        Label(vec![], Trust::Trusted),
+        Label(vec![], Trust::Trusted),
+        Grain(vec![vec!["id".into()]], false),
+        Label(vec![], Trust::Trusted),
+    );
+    let source = Source(
+        "fuzz_sql".into(),
+        SourceTy(Adapter::Db("db".into(), "fuzz".into()), ty, None),
+        cols,
+        vec![vec!["id".into()]],
+    );
+
+    {
+        let conn = SqliteConn::open_nofollow(
+            db_path.to_str().ok_or("utf8")?,
+            SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE fuzz (id INTEGER PRIMARY KEY NOT NULL, amt TEXT, day DATE);
+             INSERT INTO fuzz VALUES (1, 'bad_dec', '2026-01-01');
+             INSERT INTO fuzz VALUES (2, 1.5, 'bad-date');",
+        )?;
+        assert!(verify_sqlite_table_lock(&conn, "fuzz", &lock).is_ok());
+    }
+    let err = stream_sqlite_source(
+        &db_path,
+        DbEngine::Sqlite,
+        "fuzz",
+        &lock,
+        &source,
+        &mut |_| Ok(()),
+    );
+    assert!(err.is_err());
+
+    let mut rng = Rng(0xDADA_5EED_0004);
+    for _ in 0..200usize {
+        let corrupt = canon.join("corrupt.sqlite");
+        std::fs::write(&corrupt, rng.gen_bytes(512))?;
+        let _ = stream_sqlite_source(
+            &corrupt,
+            DbEngine::Sqlite,
+            "fuzz",
+            &lock,
+            &source,
+            &mut |_| Ok(()),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&canon);
+    Ok(())
+}
