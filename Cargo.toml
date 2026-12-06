@@ -1,0 +1,22 @@
+[package]
+name = "dana"
+version = "2.0.0-alpha.1"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"

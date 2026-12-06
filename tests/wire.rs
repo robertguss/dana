@@ -1,0 +1,170 @@
+#![forbid(unsafe_code)]
+use dana::ir::*;
+
+#[test]
+fn canonical_program() -> Parsed<()> {
+    let bytes = include_str!("../docs/CORE-IR.md")
+        .lines()
+        .find(|l| l.starts_with("(dana-ir 2.0 "))
+        .ok_or(Code::Invalid)?
+        .to_owned()
+        + "\n";
+    let p = decode::<Program>(bytes.as_bytes())?;
+    assert_eq!(encode(&p), bytes.as_bytes());
+    for bad in [
+        bytes.replace(" 2.0 ", " 2.1 "),
+        bytes.replace(" 2.0 ", "  2.0 "),
+        bytes.replace("\"ferpa\"", "\"pii\""),
+        bytes.replace("\"ferpa\"", "\"z\""),
+        bytes + "\n",
+    ] {
+        assert!(decode::<Program>(bad.as_bytes()).is_err())
+    }
+    Ok(())
+}
+
+#[test]
+fn domains() {
+    for bad in [
+        "((int false) +1)",
+        "((int false) 01)",
+        "((int false) -0)",
+        "((int false) none)",
+        "((float false) \"8000000000000000\")",
+        "((float false) \"7ff0000000000000\")",
+        "((float false) \"7ff8000000000000\")",
+        "((bytes false) \"FF\")",
+        "((date false) -719163)",
+        "((timestamp false) 253402300800000000)",
+        "((decimal false) -170141183460469231731687303715884105728)",
+        "((text false) \"\\u0061\")",
+    ] {
+        assert!(
+            decode::<Value>(format!("{bad}\n").as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(decode::<String>(b"\"\xff\"\n").is_err());
+}
+#[test]
+fn deep_expression() -> Parsed<()> {
+    let h = "(e (bool false) (() trusted) (() trusted) (current ()) ";
+    let mut s = format!("{h}(un not ").repeat(20000);
+    s.push_str(h);
+    s.push_str("(lit ((bool false) true)))");
+    s.push_str(&"))".repeat(20000));
+    s.push('\n');
+    let e = decode::<Expr>(s.as_bytes())?;
+    assert_eq!(encode(&e), s.as_bytes());
+    expr::check_expr(&e, &[])?;
+    let mut copy = e.clone();
+    expr::annotate(&mut copy, &[])?;
+    assert_eq!(encode(&copy), s.as_bytes());
+    assert_eq!(
+        dana::oracle::scalar::eval_expr(&e, &[], &[])?.1,
+        Payload::Bool(true)
+    );
+    s.pop();
+    s.pop();
+    s.push('\n');
+    assert!(decode::<Expr>(s.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn malformed_messages_fail_identically() -> std::io::Result<()> {
+    use std::{fs, process::Command};
+    let p = include_str!("../docs/CORE-IR.md")
+        .lines()
+        .find(|s| s.starts_with("(dana-ir 2.0 "))
+        .ok_or_else(|| std::io::Error::other("missing witness"))?;
+    let path = std::env::temp_dir().join(format!("dana-wire-{}", std::process::id()));
+    let mut cases = vec![
+        vec![0xff, 10],
+        format!("{p}\r\n").into_bytes(),
+        p.as_bytes().to_vec(),
+        format!("{p}\n{p}\n").into_bytes(),
+        format!("{}\n", p.replace("2.0", "2.1")).into_bytes(),
+        format!("{}\n", p.replace("ferpa", "\\u0066erpa")).into_bytes(),
+        format!("{}\n", p.replace("ferpa", "pii")).into_bytes(),
+    ];
+    let request = include_str!("../formal/DanaCore/witnesses.sexpr")
+        .lines()
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing request"))?;
+    let literal =
+        "(e (bool false) (() trusted) (() trusted) (current ()) (lit ((bool false) true)))";
+    for op in [
+        "(limit 0 18446744073709551616)".to_owned(),
+        format!(
+            r#"(summarize 0 () (("x" (percentile {literal} 170141183460469231731687303715884105728))))"#
+        ),
+        format!(
+            r#"(summarize 0 () (("x" (percentile {literal} -170141183460469231731687303715884105728))))"#
+        ),
+        r#"(derive 0 (("x" (e (date false) (() trusted) (() trusted) (current ()) (lit ((date false) -719163))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (date false) (() trusted) (() trusted) (current ()) (lit ((date false) 2932897))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (timestamp false) (() trusted) (() trusted) (current ()) (lit ((timestamp false) -621355968000000001))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (timestamp false) (() trusted) (() trusted) (current ()) (lit ((timestamp false) 253402300800000000))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "8000000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "7ff0000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (float false) (() trusted) (() trusted) (current ()) (lit ((float false) "7ff8000000000000"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (bytes false) (() trusted) (() trusted) (current ()) (lit ((bytes false) "FF"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (bytes false) (() trusted) (() trusted) (current ()) (lit ((bytes false) "0"))))))"#.to_owned(),
+        r#"(derive 0 (("x" (e (text false) (() trusted) (() trusted) (current ()) (lit ((text false) "\u0061"))))))"#.to_owned(),
+    ] {
+        cases.push(format!("{}\n", request.replacen("(read 0 ok)", &op, 1)).into_bytes());
+    }
+    let largest = format!(
+        "{}\n",
+        request.replacen("(read 0 ok)", "(limit 0 18446744073709551615)", 1)
+    );
+    fs::write(&path, &largest)?;
+    for bin in [
+        "formal/.lake/build/bin/danacore",
+        env!("CARGO_BIN_EXE_dana-oracle"),
+    ] {
+        let out = Command::new(bin).arg("fmt").arg(&path).output()?;
+        assert!(out.status.success());
+        assert_eq!(out.stdout, largest.as_bytes());
+    }
+    for (op, value) in [
+        ("rename 0", r#""old""#),
+        ("derive 0", literal),
+        ("summarize 0 ()", "(count)"),
+        ("window 0 () ()", "(rank)"),
+    ] {
+        let pair = format!(r#"("x" {value})"#);
+        let replacement = format!("({op} ({pair} {pair}))");
+        cases.push(format!("{}\n", request.replacen("(read 0 ok)", &replacement, 1)).into_bytes());
+    }
+    cases.push(
+        format!(
+            "{}\n",
+            request.replacen("(read 0 ok)", r#"(rename 0 (("x" "old") ("y" "old")))"#, 1)
+        )
+        .into_bytes(),
+    );
+    for i in (0..p.len()).step_by(7) {
+        let mut malformed = format!("{p}\n").into_bytes();
+        malformed.insert(i, 0xff);
+        cases.push(malformed);
+    }
+    for bytes in cases {
+        fs::write(&path, bytes)?;
+        for bin in [
+            "formal/.lake/build/bin/danacore",
+            env!("CARGO_BIN_EXE_dana-oracle"),
+        ] {
+            for cmd in ["fmt", "check", "eval"] {
+                let out = Command::new(bin).arg(cmd).arg(&path).output()?;
+                assert_eq!(out.status.code(), Some(1), "{bin} {cmd}");
+                assert_eq!(
+                    out.stdout, b"(error 2.0 invalid (() trusted))\n",
+                    "{bin} {cmd}"
+                );
+            }
+        }
+    }
+    fs::remove_file(path)
+}
