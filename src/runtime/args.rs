@@ -15,10 +15,20 @@ pub struct RunConfig {
     pub policy: Policy,
     pub lock: Option<SchemaLock>,
     pub root: Option<PathBuf>,
-    pub db_bindings: BTreeMap<String, PathBuf>,
+    pub db_bindings: BTreeMap<String, String>,
     pub secret_files: BTreeMap<String, PathBuf>,
     pub allow_export: bool,
     pub parquet_compression: ParquetCompression,
+}
+
+fn parse_kv_str(arg: &str, flag: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = arg.split_once('=') else {
+        return Err(format!("expected NAME=VALUE after {flag}"));
+    };
+    if k.is_empty() || v.is_empty() {
+        return Err(format!("empty name or value after {flag}"));
+    }
+    Ok((k.to_owned(), v.to_owned()))
 }
 
 fn parse_kv_pair(arg: &str, flag: &str) -> Result<(String, PathBuf), String> {
@@ -113,7 +123,7 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
-    let mut db_bindings: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut db_bindings: BTreeMap<String, String> = BTreeMap::new();
     let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut allow_export = false;
     let mut parquet_compression = ParquetCompression::Zstd;
@@ -153,9 +163,9 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
                 i += 1;
                 let val = rest
                     .get(i)
-                    .ok_or_else(|| "missing NAME=PATH after --db".to_owned())?;
-                let (name, path) = parse_kv_pair(val, "--db")?;
-                if db_bindings.insert(name.clone(), path).is_some() {
+                    .ok_or_else(|| "missing NAME=PATH_OR_URI after --db".to_owned())?;
+                let (name, spec) = parse_kv_str(val, "--db")?;
+                if db_bindings.insert(name.clone(), spec).is_some() {
                     return Err(format!("duplicate --db binding for '{name}'"));
                 }
             }

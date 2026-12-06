@@ -1,14 +1,14 @@
 # FFI Safety Proofs
 
-Every Rust module outside the four allowlisted leaf FFI modules compiles under `#![forbid(unsafe_code)]` (with `#![deny(unsafe_code)]` and declaration-only contents on the two module tree roots `src/lib.rs` and `src/ffi/mod.rs` because Rust's `E0453` prohibits `#![forbid(unsafe_code)]` on ancestor modules of `#![expect(unsafe_code)]` leaves):
+Every Rust module outside the five allowlisted leaf FFI modules compiles under `#![forbid(unsafe_code)]` (with `#![deny(unsafe_code)]` and declaration-only contents on the two module tree roots `src/lib.rs` and `src/ffi/mod.rs` because Rust's `E0453` prohibits `#![forbid(unsafe_code)]` on ancestor modules of `#![expect(unsafe_code)]` leaves):
 
 - `build.rs` (`#![forbid(unsafe_code)]`)
 - `src/lib.rs` (`#![deny(unsafe_code)]`, module declarations only)
 - `src/ffi/mod.rs` (`#![deny(unsafe_code)]`, module declarations and safe re-exports only)
-- All `src/**` outside `src/ffi/{sqlite,zlib,zstd,crypto}.rs` (`#![forbid(unsafe_code)]`)
+- All `src/**` outside `src/ffi/{sqlite,zlib,zstd,crypto,tls}.rs` (`#![forbid(unsafe_code)]`)
 - All `tests/**` (`#![forbid(unsafe_code)]`)
 
-Only the four allowlisted modules below use `#![expect(unsafe_code, ...)]` and `unsafe` calls against allowlisted native libraries (`third_party/sqlite` 3.54.1 SHA-256-verified static amalgamation, system `zlib`, system `libzstd`, and OpenSSL 3 `libcrypto`).
+Only the five allowlisted modules below use `#![expect(unsafe_code, ...)]` and `unsafe` calls against allowlisted native libraries (`third_party/sqlite` 3.54.1 SHA-256-verified static amalgamation, system `zlib`, system `libzstd`, and OpenSSL 3 `libssl` + `libcrypto`).
 
 ## `src/ffi/crypto.rs`
 
@@ -44,3 +44,15 @@ Only the four allowlisted modules below use `#![expect(unsafe_code, ...)]` and `
 3. `ZstdReader::new` / `read` / `drop`: `dstream` is allocated by `ZSTD_createDStream()`, checked non-null, and freed once in `Drop` via `ZSTD_freeDStream`. `ZSTD_DStreamInSize()` is a pure constant query. `z_in` and `z_out` reference disjoint valid buffers (`self.in_buf` and `out`).
 4. `ZstdWriter::with_level` / `pump_compress` / `drop`: `cstream` is allocated by `ZSTD_createCStream()`, checked non-null, freed on error or once in `Drop` via `ZSTD_freeCStream`. `ZSTD_CStreamOutSize()` is a pure constant query. `z_in` and `z_out` reference disjoint buffers (`input` and `self.out_buf`).
 5. `zstd_compress_block` & `zstd_decompress_block`: `ZSTD_compressBound` is a pure calculation; `ZstdCctxGuard` guarantees `ZSTD_freeCStream` on all paths; `ZSTD_compress2` and `ZSTD_decompress` operate on disjoint slices whose capacities (`out.len() >= bound` / `expected_size`) are verified before the call. `ZSTD_getFrameContentSize` and `ZSTD_findFrameCompressedSize` only read within `[src_ptr, src_ptr + input.len()]`. Decompression enforces `max_output_bytes` and exact `expected_size`.
+
+## `src/ffi/tls.rs`
+
+1. `unsafe extern "C"`: Exact C ABI signatures matching `<openssl/ssl.h>`, `<openssl/err.h>`, and `<openssl/x509v3.h>` in OpenSSL 3 `libssl` and `libcrypto`. Opaque C types (`SslMethod`, `SslCtx`, `Ssl`, `X509VerifyParam`) are zero-sized `#[repr(C)]` markers never dereferenced in Rust.
+2. `clear_openssl_errors` & `drain_openssl_errors`: `ERR_get_error()` pops from OpenSSL's thread-local error queue with no pointers. `ERR_error_string_n` writes a NUL-terminated ASCII string within stack buffer `buf` (`256` bytes), so `CStr::from_ptr(buf.as_ptr())` reads within `buf` up to the NUL terminator.
+3. `ssl_io_error`: Called only with a live non-null `SSL*` owned by the current function or `&mut self`.
+4. `unsafe impl Send for TlsStream` & `unsafe impl Send for TlsServerAcceptor`: `TlsStream` exclusively owns its `SSL*`, optional client `SSL_CTX*`, and underlying `TcpStream` (neither `Clone` nor `Sync`). `TlsServerAcceptor` exclusively owns an immutable configured server `SSL_CTX*` whose internal reference count is atomically updated by OpenSSL on `SSL_new`/`SSL_free`.
+5. `set_min_tls12`: `unsafe fn` requiring a live, uniquely owned `SSL_CTX*`. Queries `SSL_CTRL_GET_MIN_PROTO_VERSION` and, if below `TLS1_2_VERSION` (`0x0303`), enforces `TLS1_2_VERSION` via `SSL_CTRL_SET_MIN_PROTO_VERSION` with null `parg`.
+6. `TlsStream::connect`: `TLS_client_method()` returns a static descriptor; `SSL_CTX_new` is null-checked and freed on any subsequent failure via `SSL_CTX_free(ctx)`. Peer verification uses `SSL_VERIFY_PEER` with either NUL-checked `CString` `ca_cert_path` (`SSL_CTX_load_verify_locations`) or `SSL_CTX_set_default_verify_paths`; `SSL_VERIFY_NONE` is set only when `config.verify_peer` is explicitly false. `SSL_new(ctx)` is null-checked and freed on every error branch. SNI (`SSL_CTRL_SET_TLSEXT_HOSTNAME`) and hostname/IP checks (`SSL_set_hostflags(X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)` + `SSL_set1_host`, or `SSL_get0_param` + `X509_VERIFY_PARAM_set1_ip_asc` for IP literals) pass valid NUL-terminated `CString` pointers that OpenSSL copies before returning. `SSL_set_fd` registers `tcp.as_raw_fd()`, and `tcp` is moved into `TlsStream._tcp` on success so the socket descriptor remains open strictly longer than `self.ssl`.
+7. `TlsStream::read` & `TlsStream::write`: Early-return `0` on empty slices. Length is clamped to `c_int::MAX`. `self.ssl` is live and bound to open `self._tcp`; `buf` points to at least `max_len` valid writable/readable bytes for the duration of `SSL_read`/`SSL_write`.
+8. `TlsStream::drop`: Rust executes `Drop::drop` strictly before dropping struct fields. Thus `SSL_shutdown(self.ssl)` and `SSL_free(self.ssl)` (followed by `SSL_CTX_free(self.owned_ctx)` when non-null) always run while `self._tcp` is still open, and pointers are nulled immediately so each handle is freed at most once.
+9. `TlsServerAcceptor::from_pem_files`, `accept`, & `drop`: `TLS_server_method()` returns a static descriptor; `SSL_CTX_new` is null-checked and freed on every error path. `CString` paths validate no interior NULs before `SSL_CTX_use_certificate_file` and `SSL_CTX_use_PrivateKey_file`. `accept` calls `SSL_new(self.ctx)` (incrementing OpenSSL's internal refcount on `self.ctx`), binds `tcp.as_raw_fd()`, runs `SSL_accept`, and returns a `TlsStream` with `owned_ctx: null_mut()` owning `tcp`. `Drop::drop` releases `self.ctx` once via `SSL_CTX_free`.

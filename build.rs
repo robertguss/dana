@@ -37,10 +37,10 @@ fn run() -> Result<(), String> {
     );
     compile_vendored_sqlite()?;
     link_system_lib(
-        "libcrypto",
-        &["crypto"],
+        "openssl",
+        &["ssl", "crypto"],
         Some("openssl@3"),
-        "/usr/include/openssl/crypto.h",
+        "/usr/include/openssl/ssl.h",
         "libssl-dev / openssl@3",
     );
     Ok(())
