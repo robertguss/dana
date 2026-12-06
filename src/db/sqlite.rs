@@ -27,7 +27,7 @@ struct LiveColInfo {
     hidden: i64,
 }
 
-fn map_sqlite_err(e: SqliteFfiError) -> String {
+pub(crate) fn map_sqlite_err(e: SqliteFfiError) -> String {
     if e.code == SQLITE_AUTH {
         "statement not permitted on read-only SQLite connection".to_owned()
     } else {
@@ -380,7 +380,7 @@ fn read_sqlite_snapshot(
     Ok(())
 }
 
-fn decode_sqlite_cell(
+pub(crate) fn decode_sqlite_cell(
     stmt: &SqliteStmt<'_>,
     col_idx: usize,
     col_name: &str,

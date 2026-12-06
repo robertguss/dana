@@ -155,11 +155,6 @@ impl EphemeralPostgres {
     pub fn uri_verify_full(&self) -> String {
         self.uri_with_host_and_sslmode("localhost", "verify-full")
     }
-
-    #[must_use]
-    pub fn uri_verify_ca(&self) -> String {
-        self.uri_with_host_and_sslmode("127.0.0.1", "verify-ca")
-    }
 }
 
 impl Drop for EphemeralPostgres {

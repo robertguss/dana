@@ -132,7 +132,7 @@ fn postgres_tls_scram_all_nine_types_lock_drift_and_upsert()
     assert!(ip_client.is_tls());
     drop(ip_client);
 
-    let uri_ca = parse_postgres_uri(&pg.uri_verify_ca())?;
+    let uri_ca = parse_postgres_uri(&pg.uri_with_host_and_sslmode("127.0.0.1", "verify-ca"))?;
     let ca_client = PostgresClient::connect(&uri_ca)?;
     assert!(ca_client.is_tls());
     drop(ca_client);

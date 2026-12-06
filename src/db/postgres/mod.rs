@@ -325,6 +325,36 @@ pub fn stream_postgres_source(
     res
 }
 
+pub fn stream_postgres_sql_group(
+    uri: &PostgresUri,
+    locks: &[(&str, &EntryLock)],
+    group: &crate::plan::SqlGroup,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut client = PostgresClient::connect(uri)?;
+    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
+    let res = (|| {
+        for &(table, lock) in locks {
+            client.verify_table_lock(table, lock)?;
+        }
+        client.query_batches(
+            &group.sql,
+            &group.params,
+            &group.sql_col_tys,
+            &mut |batch| {
+                let finalized = crate::plan::window_post::finalize_window_post_batch(
+                    batch,
+                    &group.post_ops,
+                    &group.out_col_tys,
+                )?;
+                on_batch(finalized)
+            },
+        )
+    })();
+    let _ = client.execute("ROLLBACK", &[]);
+    res
+}
+
 fn read_postgres_snapshot(
     client: &mut PostgresClient,
     table: &str,

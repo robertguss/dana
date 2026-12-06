@@ -194,9 +194,17 @@ pub fn execute_live_program(
         })
         .collect();
 
+    let sql_plan = host.sql_plan().cloned();
     let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.1.len()];
     let mut step_done = vec![false; n_steps];
     let mut sink_done = vec![false; p.3.len()];
+    if let Some(ref analysis) = sql_plan {
+        for (i, done) in step_done.iter_mut().enumerate() {
+            if analysis.is_absorbed(i) {
+                *done = true;
+            }
+        }
+    }
 
     let mut ctx = BuildCtx {
         p,
@@ -216,6 +224,13 @@ pub fn execute_live_program(
 
     for i in 0..n_steps {
         if ctx.step_done[i] {
+            continue;
+        }
+        if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
+            let mut downstream = ctx.build_downstream(i)?;
+            let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
+            host.execute_sql_group(group, &mut push)?;
+            downstream.finish()?;
             continue;
         }
         match &p.2[i].1 {
