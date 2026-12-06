@@ -10,11 +10,9 @@ pub mod parquet;
 use crate::frontend::literal::{
     parse_date, parse_decimal_lit, parse_duration, parse_int_lit, parse_timestamp,
 };
-use crate::ir::{
-    Base, Code, Column as IrColumn, Key, Parsed, Payload, ScalarTy, Source, Value, hex, unhex,
-};
-use crate::oracle::scalar::{SCALE, compare, display, eval_expr};
-use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData, DEFAULT_BATCH_SIZE};
+use crate::ir::{Base, Code, Parsed, Payload, ScalarTy, Source, Value, hex, unhex};
+use crate::oracle::scalar::{SCALE, display, eval_expr};
+use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData};
 use compress::CompressionKind;
 use std::collections::{BTreeSet, HashSet};
 
@@ -251,7 +249,22 @@ impl<'a> AdmissionState<'a> {
     }
 }
 
-fn encode_payload_key(p: &Payload, out: &mut Vec<u8>) {
+pub fn encode_batch_key_row(
+    cols: &[Column],
+    key_indices: &[usize],
+    row: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let mut all_non_null = true;
+    for &ci in key_indices {
+        if !encode_col_key(&cols[ci], row, out) {
+            all_non_null = false;
+        }
+    }
+    all_non_null
+}
+
+pub fn encode_payload_key(p: &Payload, out: &mut Vec<u8>) {
     match p {
         Payload::None => out.push(0),
         Payload::Bool(x) => {
@@ -295,10 +308,10 @@ fn encode_payload_key(p: &Payload, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_col_key(col: &Column, row: usize, out: &mut Vec<u8>) {
+pub fn encode_col_key(col: &Column, row: usize, out: &mut Vec<u8>) -> bool {
     if !col.is_valid(row) {
         out.push(0);
-        return;
+        return false;
     }
     match &col.data {
         ColumnData::Bool(v) => {
@@ -342,6 +355,7 @@ fn encode_col_key(col: &Column, row: usize, out: &mut Vec<u8>) {
             out.extend_from_slice(&v[row].to_le_bytes());
         }
     }
+    true
 }
 
 pub fn exact_header_permutation(
@@ -504,16 +518,4 @@ pub fn format_scalar_payload_plain(p: &Payload) -> String {
         Payload::Timestamp(t) => format_timestamp_iso(*t),
         Payload::Duration(d) => format_duration_iso(*d),
     }
-}
-
-pub fn check_unique_keys_in_batches(
-    batches: &[ColumnBatch],
-    source: &Source,
-    keys: &[Key],
-) -> Result<(), String> {
-    let _ = (batches, source, keys);
-    let _ = compare(&Payload::None, &Payload::None);
-    let _ = DEFAULT_BATCH_SIZE;
-    let _ = IrColumn::clone;
-    Ok(())
 }
