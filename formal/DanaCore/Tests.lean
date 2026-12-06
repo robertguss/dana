@@ -173,3 +173,7 @@ namespace DanaCore
     throw (IO.userError "Release projection lost an approved value or disclosed a hidden field")
 
 end DanaCore
+
+#print axioms DanaCore.join_grain
+#print axioms DanaCore.summary_grain
+#print axioms DanaCore.wider_grain
