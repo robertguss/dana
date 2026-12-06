@@ -1,4 +1,4 @@
-import DanaCore.Grain
+import DanaCore.GrainFacts
 import DanaCore.ExpressionSoundness
 
 namespace DanaCore

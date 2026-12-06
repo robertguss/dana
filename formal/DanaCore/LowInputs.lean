@@ -1,4 +1,4 @@
-import DanaCore.Schema
+import DanaCore.Soundness
 import DanaCore.RequestObservation
 
 namespace DanaCore

@@ -1,4 +1,4 @@
-import DanaCore.Confidentiality
+import DanaCore.Visibility
 
 namespace DanaCore
 

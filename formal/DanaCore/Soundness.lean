@@ -1,115 +1,112 @@
-import DanaCore.Eval
+import DanaCore.Failures
 
 namespace DanaCore
 
-def rowConforms (t : TableTy) (r : List Value) : Prop :=
-  r.length = t.fields.length ∧ ∀ pair ∈ t.fields.zip r, pair.2.ty = pair.1.ty ∧ conforms pair.1.ty pair.2.payload
+theorem fixture_row (fs : List Field) (es : List Expr)
+    (size : es.length = fs.length)
+    (valid : ∀ e f, (e,f) ∈ es.zip fs → validExpr [] e ∧ e.ty.base = f.ty.base ∧
+      (e.ty.nullable = false ∨ f.ty.nullable = true)) :
+    safeResult (aligned fs) ((es.zip fs).mapM fun (e,f) => do return ⟨f.ty,(← evalExpr [] e).payload⟩) := by
+  induction es generalizing fs with
+  | nil => cases fs <;> simp at size; exact ⟨rfl,by simp⟩
+  | cons e es ih =>
+    cases fs with
+    | nil => simp at size
+    | cons f fs =>
+      obtain ⟨check,base,nullable⟩ := valid e f List.mem_cons_self
+      have head := expression_sound [] [] (by simp [bindings]) e check
+      rw [List.zip_cons_cons,List.mapM_cons]
+      cases h : evalExpr [] e with
+      | error code =>
+        rw [h] at head
+        simp only [h]
+        exact head
+      | ok v =>
+        have typed := safe_value head h
+        have payload := widen typed.2 base (by grind)
+        simp only [h]
+        refine safeBind (P := fun x => valueAt f.ty x) (show valueAt f.ty ⟨f.ty,v.payload⟩ from ⟨rfl,payload⟩) ?_
+        intro x hx
+        refine safeBind (ih _ (by simpa using size) (fun a b m => valid a b (List.mem_cons_of_mem _ m))) ?_
+        exact fun _ tail => aligned_cons.mpr ⟨hx,tail⟩
 
-def scalarOutcome (t : ScalarTy) : Except Code Payload → Prop
-  | .ok v => conforms t v
-  | .error e => e = .arithmetic ∨ e = .validation
+theorem fixture_table (t rows) (checked : validTable t rows) :
+    safeResult (fun xs => ∀ x ∈ xs, rowConforms t x) (fixtureTable t rows) := by
+  unfold fixtureTable
+  induction rows with
+  | nil => exact fun _ h => False.elim (by contradiction)
+  | cons r rs ih =>
+    simp [validTable] at checked
+    rw [List.mapM_cons]
+    refine safeBind (fixture_row _ _ checked.1.1 (by simpa [and_assoc] using checked.1.2)) ?_
+    intro x hx
+    refine safeBind (ih (by simpa [validTable] using checked.2)) ?_
+    intro xs tail
+    change ∀ y ∈ x::xs, rowConforms t y
+    intro y hy
+    rcases List.mem_cons.mp hy with rfl|h
+    · exact hx
+    · exact tail y h
 
-theorem int_sound (n : Int) (optional : Bool) :
-    scalarOutcome ⟨.int,optional⟩ (intResult n) := by
-  unfold intResult
-  split <;> simp_all [scalarOutcome,conforms]
+def successfulSchema (p : Program) (bags : List (Nat × Rows)) (intents : List Intent) (tests : List Bool) :=
+  bags.map Prod.fst = List.range p.plans.length ∧
+  (∀ pair ∈ bags, ∃ q, p.plans[pair.1]? = some q ∧ typedBag q.ty pair.2) ∧
+  (∀ x ∈ intents, intentSchema p x) ∧ tests = p.tests.map (fun _ => true)
 
-theorem decimal_sound (n : Int) (optional : Bool) :
-    scalarOutcome ⟨.decimal,optional⟩ (decimalResult n) := by
-  unfold decimalResult
-  split <;> simp_all [scalarOutcome,conforms]
+theorem execution_schema (r sources output events intents tests)
+    (checked : check r.program (some r.context) = .ok ())
+    (count : r.tests.length = r.program.tests.length)
+    (prepared : prepareSources r.program r.context r.live = some sources)
+    (success : (execute r).result = .ok output events intents tests) :
+    successfulSchema r.program output intents tests := by
+  simp only [execute,checked,count,bne_self_eq_false,Bool.false_eq_true,↓reduceIte,prepared,finish,materialize] at success
+  cases g : gather r.program.sources sources bottom with
+  | error pair => cases pair; simp [evaluatedPrefix,g,Except.map] at success
+  | ok pair =>
+    obtain ⟨inputs,l⟩ := pair
+    have contract := live_progress _ _ _ _ checked prepared g
+    generalize evaluatedPrefix r sources = run at *
+    obtain ⟨bags,status⟩ := run
+    cases status with
+    | error pair => cases pair; cases success
+    | ok next =>
+      have size : bags.size = r.program.plans.length := by simpa [prefixContract] using contract.2.1
+      simp only [Except.map] at success
+      split at success <;> try contradiction
+      rename_i stagedOk
+      split at success <;> try contradiction
+      cases success
+      refine ⟨?_,?_,?_,rfl⟩
+      · simp [Function.comp_def,List.range_eq_range',size]
+      · intro pair mem
+        obtain ⟨⟨rows,i⟩,hm,rfl⟩ := List.mem_map.mp mem
+        have h : bags[i]? = some rows := by
+          simpa using (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hm).2
+        exact contract.1 _ _ h
+      · intro x mem
+        obtain ⟨j,s,rows,found,_,lookup,made⟩ := staged stagedOk x mem
+        simp only [Nat.zero_add] at made
+        exact checked_intent checked contract.1 found lookup made
 
-theorem float_encoding (bits sign : Nat) (bound : bits < 2047 * 2^52)
-    (signOK : sign = 0 ∨ (sign = 2^63 ∧ bits ≠ 0)) :
-    let b := UInt64.ofNat (sign+bits)
-    b.toNat / 2^52 % 2048 < 2047 ∧ b.toNat ≠ 2^63 := by
-  change ((sign+bits) % 2^64) / 2^52 % 2048 < 2047 ∧ (sign+bits) % 2^64 ≠ 2^63
-  omega
-
-theorem float_sound (a b : Int) (optional : Bool) :
-    scalarOutcome ⟨.float,optional⟩ (floatResult a b) := by
-  unfold floatResult
+theorem schema_soundness (r : Request) (sources : List SourceResult)
+    (checked : check r.program (some r.context) = .ok ())
+    (count : r.tests.length = r.program.tests.length)
+    (prepared : prepareSources r.program r.context r.live = some sources) :
+    (match (execute r).result with
+     | .ok bags _ intents tests => successfulSchema r.program bags intents tests
+     | .error e d => rejection r sources e d) ∧
+    typedBags r.program (evaluatedPrefix r sources).bags ∧
+    (∀ inputs l, gather r.program.sources sources bottom = .ok (inputs,l) →
+      prefixContract r inputs.toArray 0 r.program.plans l (evaluatedPrefix r sources)) ∧
+    (∀ t env inputs, (testSources r.context t 0 r.program.sources env.inputs bottom).2.2 = .ok inputs →
+      typedBags r.program (testPrefix r.program env inputs.toArray (reachable r.program t)
+        r.program.plans #[] (testSources r.context t 0 r.program.sources env.inputs bottom).2.1).bags) ∧
+    (∀ t rows, validTable t rows → safeResult (fun xs => ∀ x ∈ xs, rowConforms t x) (fixtureTable t rows)) ∧
+    (∀ fs row, bindings fs row → ∀ e, validExpr fs e → safeResult (valueAt e.ty) (evalExpr row e)) := by
+  refine ⟨?_,live_prefix_schema _ _ checked prepared,fun _ _ => live_progress _ _ _ _ checked prepared,
+    fun _ _ _ => offline_schema _ _ _ _ _ _ checked,fixture_table,expression_sound⟩
   split
-  · exact Or.inl rfl
-  simp only
-  split
-  · exact Or.inl rfl
-  exact ⟨rfl,float_encoding _ _ (by omega) (by split <;> simp_all)⟩
-
-theorem int_progress (n : Int) (lo : -(2^63) ≤ n) (hi : n < 2^63) :
-    intResult n = .ok (.int n) := by unfold intResult; split <;> simp_all
-
-theorem decimal_progress (n : Int) (bound : n.natAbs < 2^127) :
-    decimalResult n = .ok (.decimal n) := by simp [decimalResult,bound]
-
-theorem present_lift {b v} (h : conforms ⟨b,false⟩ v) : conforms ⟨b,true⟩ v := by
-  cases v <;> simp_all [conforms]
-
-theorem unary_sound {op t out x} (typed : unaryType op t = some out) (input : conforms t x) :
-    scalarOutcome out (unary op x) := by
-  obtain ⟨b,opt⟩ := t
-  unfold unaryType at typed
-  split at typed <;> cases typed
-  all_goals rename_i h
-  all_goals simp only at h
-  all_goals subst b
-  all_goals cases x <;> simp [conforms] at input
-  all_goals simp only [unary]
-  all_goals try simp only [int_sound,float_sound]
-  all_goals try split
-  all_goals simp [scalarOutcome,conforms] <;> try assumption
-
-
-  · simp_all
-  · unfold scale
-    omega
-
-theorem arithmetic_sound {op b a c x y}
-    (arith : op = Binary.add ∨ op = .sub ∨ op = .mul ∨ op = .div)
-    (num : numeric b = true) (hx : conforms ⟨b,a⟩ x) (hy : conforms ⟨b,c⟩ y) :
-    scalarOutcome ⟨b,a || c⟩ (binary op x y) := by
-  have bases : b = .int ∨ b = .decimal ∨ b = .float := by simpa [numeric] using num
-  rcases bases with rfl|rfl|rfl <;> cases x <;> simp [conforms] at hx
-  all_goals cases y <;> simp [conforms] at hy
-  all_goals rcases arith with rfl|rfl|rfl|rfl
-  all_goals simp only [binary,arithmetic,int_sound,decimal_sound,float_sound]
-  all_goals try split
-  all_goals try simp only [int_sound,decimal_sound]
-  all_goals first | exact Or.inl rfl | simp_all [scalarOutcome,conforms]
-
-theorem optional_lift {b a c v} (h : conforms ⟨b,a⟩ v) (lift : a = true → c = true) :
-    conforms ⟨b,c⟩ v := by
-  cases v <;> simp_all [conforms]
-
-theorem binary_sound {op t u out x y} (typed : binaryType op t u = some out)
-    (hx : conforms t x) (hy : conforms u y) :
-    scalarOutcome out (binary op x y) := by
-  obtain ⟨b,a⟩ := t
-  obtain ⟨d,c⟩ := u
-  have eq : b = d := by
-    by_cases h : b = d
-    · exact h
-    · simp [binaryType,h] at typed
-  subst d
-  cases op <;> simp [binaryType] at typed
-  all_goals first | subst out | obtain ⟨h,rfl⟩ := typed
-  case mul | div | add | sub =>
-    exact arithmetic_sound (by simp) (by assumption) hx hy
-  case eq | ne => simp [binary,scalarOutcome,conforms]
-  case default =>
-    cases x <;> simp [binary,scalarOutcome,conforms] at * <;> assumption
-  case lt | le | gt | ge =>
-    unfold binary
-    split <;> simp_all [scalarOutcome,conforms]
-  case and | or =>
-    obtain ⟨rfl,rfl,rfl⟩ := h
-    cases x <;> simp [conforms] at hx
-    cases y <;> simp [conforms] at hy
-    simp [binary,scalarOutcome,conforms]
-  case contains =>
-    subst b
-    cases x <;> simp [conforms] at hx
-    all_goals cases y <;> simp [conforms] at hy
-    all_goals simp_all [binary,scalarOutcome,conforms]
+  · exact execution_schema _ _ _ _ _ _ checked count prepared (by assumption)
+  · exact failure_sound _ _ _ _ checked count prepared (by assumption)
 
 end DanaCore

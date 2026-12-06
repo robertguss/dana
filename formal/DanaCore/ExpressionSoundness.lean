@@ -1,4 +1,4 @@
-import DanaCore.Soundness
+import DanaCore.ScalarSoundness
 
 namespace DanaCore
 

@@ -1,130 +1,127 @@
-import DanaCore.Eval
+import DanaCore.LowInputs
+import DanaCore.Releases
+import DanaCore.Shuffle
 
 namespace DanaCore
 
-def visibleRow (L : TagSet) (t : TableTy) (r : List Value) : List Value :=
-  (t.fields.zip r).filterMap fun (f,v) => if f.label.within L then some v else none
+theorem plans_depend_on_prepared (p ctx tests a b inputs remaining bags l)
+    (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
+    runPlans ⟨p,ctx,a,tests⟩ inputs remaining bags l =
+      runPlans ⟨p,ctx,b,tests⟩ inputs remaining bags l := by
+  induction remaining generalizing bags l with
+  | nil => rfl
+  | cons q qs ih =>
+    simp only [runPlans,perms,macs]
+    split
+    · rfl
+    · exact ih _ _
 
-def lowTable (L : TagSet) (t : TableTy) (a b : Rows) : Prop :=
-  t.membership.within L = true →
-    if t.order.within L then a.map (visibleRow L t) = b.map (visibleRow L t)
-    else (a.map (visibleRow L t)).Perm (b.map (visibleRow L t))
-
-def visibleRequests (L : TagSet) (p : Program) (trace : List RequestEvent) : List RequestEvent :=
-  if L.isEmpty then [] else
-    trace.filter fun e => (p.sources[e.source]?.map fun s => s.ty.accepted.axes.within L).getD false
-
-theorem agent_requests_hidden (p trace) : visibleRequests [] p trace = [] := rfl
-
-def renderVisible (handle : Payload → String) (L : TagSet) : List Field → List Value → List Sx
-  | [],_ => []
-  | f::fs,vs =>
-    if !f.label.within L then
-      .str ("[REDACTED:" ++ String.intercalate "," f.label.tags ++ "]") :: renderVisible handle L fs vs
-    else match vs with
-      | [] => []
-      | v::rest =>
-        let cell := if f.label.trust == .untrusted && (f.ty.base == .text || f.ty.base == .bytes) && v.payload != .none
-          then Sx.str (handle v.payload) else put v
-        cell :: renderVisible handle L fs rest
-
-def rendered (handle : Payload → String) (L : TagSet) (t : TableTy) (r : List Value) : String :=
-  (Sx.seq (renderVisible handle L t.fields (visibleRow L t r))).render
-
-def observeRows (handle : Payload → String) (L : TagSet) (t : TableTy) (rows : Rows) : Option (List String) :=
-  if !t.membership.within L || !t.outcome.within L then none else
-    let xs := rows.map (rendered handle L t)
-    some (if t.order.within L then xs else xs.mergeSort)
-
-theorem sorted_bag {a b : List String} (h : a.Perm b) : a.mergeSort = b.mergeSort := by
-  apply List.Perm.eq_of_pairwise (le := (· ≤ ·))
-  · exact fun _ _ _ _ => Std.le_antisymm
-  · exact List.pairwise_mergeSort (le := fun x y => decide (x ≤ y))
-      (by simp; exact fun _ _ _ => Std.le_trans) (by simp; exact fun _ _ => Std.le_total) a |>.imp (by simp)
-  · exact List.pairwise_mergeSort (le := fun x y => decide (x ≤ y))
-      (by simp; exact fun _ _ _ => Std.le_trans) (by simp; exact fun _ _ => Std.le_total) b |>.imp (by simp)
-  · exact (List.mergeSort_perm _ _).trans (h.trans (List.mergeSort_perm _ _).symm)
-
-theorem observer_respects_low (handle L t a b) (same : lowTable L t a b) :
-    observeRows handle L t a = observeRows handle L t b := by
-  unfold observeRows
+theorem same_prefix (p ctx tests a b sources)
+    (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
+    evaluatedPrefix ⟨p,ctx,a,tests⟩ sources = evaluatedPrefix ⟨p,ctx,b,tests⟩ sources := by
+  simp only [evaluatedPrefix]
   split
   · rfl
-  · rename_i visible
-    simp at visible
-    specialize same visible.1
-    let printRow := fun r => (Sx.seq (renderVisible handle L t.fields r)).render
-    have factor (xs : Rows) : xs.map (rendered handle L t) = (xs.map (visibleRow L t)).map printRow := by
-      rw [List.map_map]
-      rfl
-    rw [factor,factor]
-    split at same <;> rename_i h
-    · simp [h,same]
-    · simp only [ite_eq_right h,sorted_bag (same.map printRow)]
+  · exact plans_depend_on_prepared _ _ _ _ _ _ _ _ _ perms macs
 
-theorem lift_permutation {α β : Type} (f : α → β) {xs ys : List β} (p : xs.Perm ys)
-    (zs : List α) (h : zs.map f = xs) :
-    ∃ ws, zs.Perm ws ∧ ws.map f = ys := by
-  induction p generalizing zs with
-  | nil =>
-    cases zs <;> simp_all
-  | cons x _ ih =>
-    cases zs with
-    | nil => simp at h
-    | cons z zs =>
-      simp only [List.map_cons,List.cons.injEq] at h
-      obtain ⟨ws,perm,eq⟩ := ih zs h.2
-      exact ⟨z::ws,perm.cons z,by simp [eq,h.1]⟩
-  | swap x y tail =>
-    cases zs with
-    | nil => simp at h
-    | cons a rest =>
-      cases rest with
-      | nil => simp at h
-      | cons b rest =>
-        simp only [List.map_cons,List.cons.injEq] at h
-        exact ⟨b::a::rest,.swap b a rest,by simp [h.1,h.2.1,h.2.2]⟩
-  | trans _ _ ih₁ ih₂ =>
-    obtain ⟨mid,p₁,h₁⟩ := ih₁ zs h
-    obtain ⟨out,p₂,h₂⟩ := ih₂ mid h₁
-    exact ⟨out,p₁.trans p₂,h₂⟩
+theorem same_preparation (p ctx tests a b sources)
+    (left : prepareSources p ctx a = some sources) (right : prepareSources p ctx b = some sources)
+    (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
+    execute ⟨p,ctx,a,tests⟩ = execute ⟨p,ctx,b,tests⟩ := by
+  have same := same_prefix p ctx tests a b sources perms macs
+  simp only [execute,left,right,finish,materialize,same]
 
-theorem couple_visible_bags (L t) {a b shuffled : Rows}
-    (same : (a.map (visibleRow L t)).Perm (b.map (visibleRow L t)))
-    (draw : a.Perm shuffled) :
-    ∃ other, b.Perm other ∧ other.map (visibleRow L t) = shuffled.map (visibleRow L t) := by
-  exact lift_permutation _ (same.symm.trans (draw.map _)) b rfl
+theorem observer_noninterference (handle L p ctx tests a b x y)
+    (checked : check p (some ctx) = .ok ())
+    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (same : lowInputs L p.sources a.inputs b.inputs)
+    (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
+    observe handle L p (execute ⟨p,ctx,a,tests⟩) = observe handle L p (execute ⟨p,ctx,b,tests⟩) := by
+  cases visible : (jobOutcome p).within L with
+  | false => exact protected_transcript _ _ _ _ _ _ _ _ _ left right (low_metadata same) visible
+  | true =>
+    have eq := public_preparation _ _ _ _ _ _ _ _ (job_sources checked visible) same left right
+    subst y
+    rw [same_preparation _ _ _ _ _ _ left right perms macs]
+
+abbrev DrawKey := Nat × Nat
+
+def Schedule (keys : List DrawKey) := (key : {k // k ∈ keys}) → draws key.val.2
+
+def permutationsFor {keys} (d : Schedule keys) : List Permutation :=
+  keys.attach.map fun k => (k.val.1,k.val.2,(d k).val)
+
+def sampled (handle L p ctx tests) (env : Environment) {keys} (d : Schedule keys) :=
+  observe handle L p (execute ⟨p,ctx,{env with permutations := permutationsFor d},tests⟩)
+
+def uniformEquivalent {α β : Type} (f g : α → β) :=
+  ∃ forward backward : α → α, (∀ x, backward (forward x) = x) ∧
+    (∀ y, forward (backward y) = y) ∧ ∀ x, f x = g (forward x)
+
+theorem transcript_independence (handle L p ctx tests a b x y)
+    (checked : check p (some ctx) = .ok ())
+    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (same : lowInputs L p.sources a.inputs b.inputs) (macs : a.macs = b.macs) :
+    (a.permutations = b.permutations →
+      observe handle L p (execute ⟨p,ctx,a,tests⟩) = observe handle L p (execute ⟨p,ctx,b,tests⟩)) ∧
+    (∀ keys, uniformEquivalent (sampled handle L p ctx tests a (keys := keys))
+      (sampled handle L p ctx tests b)) := by
+  refine ⟨fun perms => observer_noninterference _ _ _ _ _ _ _ _ _ checked left right same perms macs,?_⟩
+  intro keys
+  refine ⟨id,id,fun _ => rfl,fun _ => rfl,?_⟩
+  intro d
+  exact observer_noninterference handle L p ctx tests
+    {a with permutations := permutationsFor d} {b with permutations := permutationsFor d}
+    x y checked left right same rfl macs
 
 end DanaCore
 
 namespace DanaCore
 
-inductive Transcript where
-  | withheld
-  | failure (code : Code)
-  | success (outputs : List (Nat × List String)) (tests : List Bool)
-  deriving BEq, Repr
+def jointView (handle L r) :=
+  (observe handle L r.program (execute r),releaseViews handle L r)
 
-def observeIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : Intent) :=
-  p.sinks[x.sink]?.bind fun s =>
-    (observeRows handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
-
-def transcript (handle : Payload → String) (L : TagSet) (p : Program) (r : Result) : Transcript :=
-  if !(jobOutcome p).within L then .withheld else
-  match r with
-  | .error code label => if label.within L then .failure code else .withheld
-  | .ok _ _ intents tests => .success (intents.filterMap (observeIntent handle L p)) tests
-
-def observe (handle : Payload → String) (L : TagSet) (p : Program) (run : Execution) :=
-  (visibleRequests L p run.requests,transcript handle L p run.result)
-
-theorem protected_agent_ack (handle p) (hidden : (jobOutcome p).within [] = false) (run : Execution) :
-    observe handle [] p run = ([],Transcript.withheld) := by
-  simp [observe,agent_requests_hidden,transcript,hidden]
-
-theorem intent_respects_low (handle L) (p : Program) (i : Nat) (s : Sink) (a b : Rows) (lookup : p.sinks[i]? = some s)
-    (same : lowTable L s.ty.input a b) :
-    observeIntent handle L p ⟨i,a⟩ = observeIntent handle L p ⟨i,b⟩ := by
-  simp [observeIntent,lookup,observer_respects_low handle L _ _ _ same]
+theorem confidentiality (handle L p ctx tests a b x y)
+    (checked : check p (some ctx) = .ok ())
+    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (same : lowInputs L p.sources a.inputs b.inputs) (macs : a.macs = b.macs) :
+    (a.permutations = b.permutations →
+      releaseTrace L ⟨p,ctx,a,tests⟩ = releaseTrace L ⟨p,ctx,b,tests⟩ →
+      jointView handle L ⟨p,ctx,a,tests⟩ = jointView handle L ⟨p,ctx,b,tests⟩) ∧
+    (∀ keys, uniformEquivalent (sampled handle L p ctx tests a (keys := keys))
+      (sampled handle L p ctx tests b)) ∧
+    (∀ keys, uniformEquivalent
+        (fun d : Schedule keys => releaseTrace L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
+        (fun d : Schedule keys => releaseTrace L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩) →
+      uniformEquivalent
+        (fun d : Schedule keys => jointView handle L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
+        (fun d : Schedule keys => jointView handle L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)) := by
+  obtain ⟨fixed,uniform⟩ := transcript_independence handle L p ctx tests a b x y checked left right same macs
+  refine ⟨?_,uniform,?_⟩
+  · intro perms released
+    unfold jointView
+    rw [fixed perms,release_rendering,release_rendering,released]
+  intro keys released
+  cases visible : (jobOutcome p).within L with
+  | false =>
+    obtain ⟨f,g,inv,rev,paired⟩ := released
+    refine ⟨f,g,inv,rev,fun d => ?_⟩
+    have obs := protected_transcript handle L p ctx tests
+      {a with permutations := permutationsFor d} {b with permutations := permutationsFor (f d)}
+      x y left right (low_metadata same) visible
+    have eq := paired d
+    dsimp only [jointView] at eq ⊢
+    rw [obs,release_rendering,release_rendering,eq]
+  | true =>
+    have eq := public_preparation _ _ _ _ _ _ _ _ (job_sources checked visible) same left right
+    subst y
+    refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
+    let a' := {a with permutations := permutationsFor d}
+    let b' := {b with permutations := permutationsFor d}
+    have obs := observer_noninterference handle L p ctx tests a' b' x x checked left right same rfl macs
+    have trace := same_releases L p ctx tests a' b' x left right (same_prefix _ _ _ _ _ _ rfl macs)
+    change jointView handle L ⟨p,ctx,a',tests⟩ = jointView handle L ⟨p,ctx,b',tests⟩
+    unfold jointView
+    rw [obs,release_rendering,release_rendering,trace]
 
 end DanaCore
