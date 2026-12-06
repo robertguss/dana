@@ -3,7 +3,7 @@ pub mod pagination;
 pub mod plan;
 use crate::ir::{check::*, *};
 
-mod admission;
+pub mod admission;
 use admission::admit;
 pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) -> Result {
     events.clear();
@@ -87,6 +87,32 @@ pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) 
     }
     Result::Ok(bags, events.clone(), intents, vec![true; p.4.len()])
 }
+
+pub fn eval_tests(
+    p: &Program,
+    c: &Context,
+    tests: Vec<Environment>,
+    events: &mut Vec<RequestEvent>,
+) -> Result {
+    events.clear();
+    if let Err(code) = check(p, Some(c)) {
+        return Result::Error(code, bottom());
+    }
+    if tests.len() != p.4.len() {
+        return Result::Error(Code::Invalid, bottom());
+    }
+    let mut outcome = bottom();
+    for (t, env) in p.4.iter().zip(tests) {
+        let mut label = bottom();
+        let res = fixtures::run(p, c, t, env, events, &mut label);
+        outcome = outcome.join(&label);
+        if let Err(code) = res {
+            return Result::Error(code, outcome);
+        }
+    }
+    Result::Ok(vec![], events.clone(), vec![], vec![true; p.4.len()])
+}
+
 pub mod aggregate;
 mod fixtures;
 pub mod observer;
