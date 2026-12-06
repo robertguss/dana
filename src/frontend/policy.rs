@@ -139,14 +139,14 @@ pub fn check_and_finalize(
         }
 
         match &s.1.0 {
-            Destination::DbUpsert(conn, table, keys) => {
-                check_db_upsert_lock(p, s.2, conn, table, keys, &s.1.1, &outcome, lock, span)?;
+            Destination::DbUpsert(..) => {
+                check_db_upsert_lock(p, s, &outcome, lock, span)?;
             }
             Destination::File(path, _, _) => {
                 if let Some(lk) = lock
                     && let Some(dest_lock) = lk.lookup_file(path)
                 {
-                    check_locked_file_sink(p, s.2, path, &s.1.1, &outcome, dest_lock, span)?;
+                    check_locked_file_sink(p, s, path, &outcome, dest_lock, span)?;
                 }
             }
             Destination::Stdout => {}
@@ -185,18 +185,18 @@ pub fn check_and_finalize(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_db_upsert_lock(
     program: &Program,
-    plan_idx: usize,
-    conn: &str,
-    table: &str,
-    keys: &[String],
-    input: &crate::ir::TableTy,
+    sink: &crate::ir::Sink,
     outcome: &Label,
     lock: Option<&SchemaLock>,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
+    let Destination::DbUpsert(conn, table, keys) = &sink.1.0 else {
+        return Ok(());
+    };
+    let input = &sink.1.1;
+    let plan_idx = sink.2;
     let Some(lock) = lock else {
         return Err(Diagnostic::new(
             "E0203",
@@ -270,13 +270,14 @@ fn check_db_upsert_lock(
 
 fn check_locked_file_sink(
     program: &Program,
-    plan_idx: usize,
+    sink: &crate::ir::Sink,
     path: &str,
-    input: &crate::ir::TableTy,
     outcome: &Label,
     dest_lock: &EntryLock,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
+    let input = &sink.1.1;
+    let plan_idx = sink.2;
     let mut all_lock_row = dest_lock.row.clone();
     let mut all_lock_order = dest_lock.order.clone();
     for c in &dest_lock.columns {

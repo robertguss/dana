@@ -6,8 +6,8 @@ use super::{
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
     ir::{
-        Adapter, Agg, Approval, Context, Destination, Digest, Domain, Expr, Field, Op, Program,
-        Term, Win, Wire, approval, expr::annotate, hex, integrity::delimited, plan, sha256::sha256,
+        Adapter, Agg, Context, Destination, Digest, Expr, Field, Op, Program, Term, Win, Wire,
+        approval, expr::annotate, hex, integrity::delimited, plan, sha256::sha256,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,7 +396,7 @@ pub fn check_and_clear(
                 format!("allow release for current plan digest has unmatched reason '{reason}'"),
             ));
         }
-        if &ar.exercised_tags != &ar.grant.tags || &ar.exercised_coarser != &ar.grant.coarser {
+        if ar.exercised_tags != ar.grant.tags || ar.exercised_coarser != ar.grant.coarser {
             let err_diag = match &ar.first_op {
                 Some(op) => release_err_diag(op, ar.first_span, &digest_hex),
                 None => Diagnostic::new("E0201", ar.first_span, "plan clearance check failed"),

@@ -189,26 +189,23 @@ pub(crate) fn check_flow_scope(
                     }
                 }
             }
-            VerbKind::Pseudonymize { key, .. } => {
-                if !has_no_controls(key) {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(verb.span),
-                        "pseudonymize secret key name cannot be empty or contain control characters",
-                    ));
-                }
+            VerbKind::Pseudonymize { key, .. } if !has_no_controls(key) => {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(verb.span),
+                    "pseudonymize secret key name cannot be empty or contain control characters",
+                ));
             }
-            VerbKind::Declassify { reason, .. } => {
+            VerbKind::Declassify { reason, .. }
                 if reason
                     .chars()
-                    .any(|c| c.is_control() || is_forbidden_scalar(c))
-                {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        Some(verb.span),
-                        "declassify reason cannot contain control characters",
-                    ));
-                }
+                    .any(|c| c.is_control() || is_forbidden_scalar(c)) =>
+            {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    Some(verb.span),
+                    "declassify reason cannot contain control characters",
+                ));
             }
             _ => (),
         }

@@ -37,23 +37,46 @@ pub fn build_test_envs(
             }
         }
         for &plan_idx in &needed {
-            if let Op::Pseudonymize(_, _, key, _) = &p.2[plan_idx].1 {
-                let Some(val) = secret_map.get(key) else {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        test_span,
-                        format!("missing fake_secret for pseudonymize key '{key}'"),
-                    ));
-                };
-                if val.len() < 32 {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        test_span,
-                        format!(
-                            "fake_secret for pseudonymize key '{key}' must be at least 32 bytes"
-                        ),
-                    ));
+            match &p.2[plan_idx].1 {
+                Op::Pseudonymize(_, _, key, _) => {
+                    let Some(val) = secret_map.get(key) else {
+                        return Err(Diagnostic::new(
+                            "E0301",
+                            test_span,
+                            format!("missing fake_secret for pseudonymize key '{key}'"),
+                        ));
+                    };
+                    if val.len() < 32 {
+                        return Err(Diagnostic::new(
+                            "E0301",
+                            test_span,
+                            format!(
+                                "fake_secret for pseudonymize key '{key}' must be at least 32 bytes"
+                            ),
+                        ));
+                    }
                 }
+                Op::Read(j, _) => {
+                    if let Adapter::Https(_, _, Some(cred), _, _) = &p.1[*j].1.0 {
+                        let Some(val) = secret_map.get(cred) else {
+                            return Err(Diagnostic::new(
+                                "E0301",
+                                test_span,
+                                format!("missing fake_secret for https credential '{cred}'"),
+                            ));
+                        };
+                        if !crate::host::has_no_controls(val) {
+                            return Err(Diagnostic::new(
+                                "E0301",
+                                test_span,
+                                format!(
+                                    "fake_secret for https bearer credential '{cred}' cannot be empty or contain control characters"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -73,29 +96,34 @@ pub fn build_test_envs(
             match fake {
                 Fake::Rows(_, expr_rows) => {
                     let mut recs = Vec::with_capacity(expr_rows.len());
+                    let mut eval_failed = false;
                     for r in expr_rows {
                         let mut vals = Vec::with_capacity(r.len());
                         for (e, f) in r.iter().zip(&s.1.1.0) {
-                            let val = eval_expr(e, &[], &[]).map_err(|c| {
-                                Diagnostic::new(
-                                    "E0301",
-                                    test_span,
-                                    format!(
-                                        "fixture expression evaluation failed ({})",
-                                        crate::ir::Wire::render(&c)
-                                    ),
-                                )
-                            })?;
-                            vals.push(Value(f.1, val.1));
+                            match eval_expr(e, &[], &[]) {
+                                Ok(val) => vals.push(Value(f.1, val.1)),
+                                Err(_) => {
+                                    eval_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if eval_failed {
+                            break;
                         }
                         recs.push(Record::Row(vals));
                     }
-                    if let Ok(adm) = admit(s, recs.clone().into_iter()) {
-                        admitted_inputs[s_idx] = adm;
-                    } else {
+                    if eval_failed {
                         runtime_ok = false;
+                        inputs.push(Input::RowsInput(s_idx, Vec::new()));
+                    } else {
+                        if let Ok(adm) = admit(s, recs.clone().into_iter()) {
+                            admitted_inputs[s_idx] = adm;
+                        } else {
+                            runtime_ok = false;
+                        }
+                        inputs.push(Input::RowsInput(s_idx, recs));
                     }
-                    inputs.push(Input::RowsInput(s_idx, recs));
                 }
                 Fake::Pages(_, raw_pages) => {
                     let mut pages = Vec::with_capacity(raw_pages.len());
@@ -156,6 +184,8 @@ pub fn build_test_envs(
                 );
             }
         }
+        perms.sort_by_cached_key(crate::ir::Wire::render);
+        macs.sort_by_cached_key(crate::ir::Wire::render);
         envs.push(Environment(inputs, perms, macs));
     }
     Ok(envs)
@@ -327,24 +357,149 @@ pub fn frame_https_page(
 }
 
 pub fn parse_link_header(header: &str) -> PageMeta {
-    let trimmed = header.trim();
-    let Some(rest) = trimmed.strip_prefix('<') else {
-        return PageMeta::MalformedMeta;
-    };
-    let Some((url, after)) = rest.split_once('>') else {
-        return PageMeta::MalformedMeta;
-    };
-    if url.is_empty() || url.contains('<') || url.chars().any(char::is_whitespace) {
+    if header
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
         return PageMeta::MalformedMeta;
     }
-    let after_semi = after.trim_start();
-    let Some(rel_part) = after_semi.strip_prefix(';') else {
+    let Some(items) = split_unquoted_unangled(header, b',') else {
         return PageMeta::MalformedMeta;
     };
-    let rel = rel_part.trim();
-    if rel != "rel=\"next\"" && rel != "rel=next" {
+    if items.is_empty() || items.iter().all(|s| s.trim().is_empty()) {
         return PageMeta::MalformedMeta;
     }
+    let mut next_urls: Vec<&str> = Vec::new();
+    for raw_item in items {
+        let item = raw_item.trim_matches(|c| c == ' ' || c == '\t');
+        let Some(rest) = item.strip_prefix('<') else {
+            return PageMeta::MalformedMeta;
+        };
+        let Some((url, after)) = rest.split_once('>') else {
+            return PageMeta::MalformedMeta;
+        };
+        if url.is_empty() || url.contains('<') || url.chars().any(char::is_whitespace) {
+            return PageMeta::MalformedMeta;
+        }
+        let Some(params) = split_unquoted_unangled(after, b';') else {
+            return PageMeta::MalformedMeta;
+        };
+        if params.len() < 2 || !params[0].trim_matches(|c| c == ' ' || c == '\t').is_empty() {
+            return PageMeta::MalformedMeta;
+        }
+        let mut is_next = false;
+        let mut saw_rel = false;
+        for raw_param in &params[1..] {
+            let p = raw_param.trim_matches(|c| c == ' ' || c == '\t');
+            let Some((k_raw, v_raw)) = p.split_once('=') else {
+                return PageMeta::MalformedMeta;
+            };
+            let key = k_raw
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .to_ascii_lowercase();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*'))
+            {
+                return PageMeta::MalformedMeta;
+            }
+            let val_trimmed = v_raw.trim_matches(|c| c == ' ' || c == '\t');
+            let val = if let Some(inner) = val_trimmed.strip_prefix("\"") {
+                let Some(unq) = unquote_header_param(inner) else {
+                    return PageMeta::MalformedMeta;
+                };
+                unq
+            } else {
+                if val_trimmed.is_empty()
+                    || val_trimmed.contains("\"")
+                    || val_trimmed.chars().any(char::is_whitespace)
+                {
+                    return PageMeta::MalformedMeta;
+                }
+                val_trimmed.to_owned()
+            };
+            if key == "rel" && !saw_rel {
+                saw_rel = true;
+                if val
+                    .split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("next"))
+                {
+                    is_next = true;
+                }
+            }
+        }
+        if is_next {
+            next_urls.push(url);
+        }
+    }
+
+    match next_urls.as_slice() {
+        [] => PageMeta::Link(None),
+        [url] => parse_link_url(url),
+        _ => PageMeta::MalformedMeta,
+    }
+}
+
+fn split_unquoted_unangled(s: &str, sep: u8) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_angle = false;
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if in_quote {
+            if ch == b'\\' {
+                i += 2;
+                continue;
+            }
+            if ch == 0x22 {
+                in_quote = false;
+            }
+        } else if in_angle {
+            if ch == b'>' {
+                in_angle = false;
+            } else if ch == b'<' {
+                return None;
+            }
+        } else if ch == b'<' {
+            in_angle = true;
+        } else if ch == 0x22 {
+            in_quote = true;
+        } else if ch == sep {
+            out.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if in_angle || in_quote {
+        return None;
+    }
+    out.push(&s[start..]);
+    Some(out)
+}
+
+fn unquote_header_param(inner: &str) -> Option<String> {
+    let b = inner.as_bytes();
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\x22' {
+            return (idx + 1 == b.len()).then_some(out);
+        }
+        if ch == '\\' {
+            let (_, esc) = chars.next()?;
+            out.push(esc);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_link_url(url: &str) -> PageMeta {
     if url.contains('#') || has_bad_percent(url) {
         return PageMeta::MalformedMeta;
     }
@@ -356,6 +511,7 @@ pub fn parse_link_header(header: &str) -> PageMeta {
         return PageMeta::MalformedMeta;
     }
     let (auth_and_path, query_opt) = match after_scheme.split_once('?') {
+        Some((_, "")) => return PageMeta::MalformedMeta,
         Some((ap, q)) => (ap, Some(q)),
         None => (after_scheme, None),
     };
@@ -387,7 +543,7 @@ pub fn parse_link_header(header: &str) -> PageMeta {
         return PageMeta::MalformedMeta;
     }
     let query = match query_opt {
-        None | Some("") => Vec::new(),
+        None => Vec::new(),
         Some(q) => {
             let Ok(pairs) = parse_query_strict(q) else {
                 return PageMeta::MalformedMeta;
@@ -432,10 +588,6 @@ fn percent_decode(s: &str) -> Result<String, ()> {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'+' => {
-                bytes.push(b' ');
-                i += 1;
-            }
             b'%' => {
                 if i + 2 >= b.len() {
                     return Err(());

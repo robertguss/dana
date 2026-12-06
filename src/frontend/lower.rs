@@ -288,17 +288,7 @@ pub fn lower_pre_clearance(
         state.annotate_source_constraints(i)?;
     }
 
-    lower_sources::check_parameterized_templates(
-        src_text,
-        &pipelines,
-        &schemas,
-        &fns,
-        &state.program.0,
-        &state.program.1,
-        &source_idx_map,
-        &state.source_schema_decls,
-        policy,
-    )?;
+    lower_sources::check_parameterized_templates(&state, policy)?;
 
     for (t_idx, test) in state.program.4.iter().enumerate() {
         lower_sources::validate_test_bindings(&state.program, test, state.meta.test_spans[t_idx])?;

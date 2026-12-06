@@ -111,22 +111,16 @@ pub(super) fn check_unused_schema_constraints(
 }
 
 pub(super) fn check_parameterized_templates<'a>(
-    src_text: &str,
-    pipelines: &BTreeMap<String, &'a PipelineDecl>,
-    schemas: &BTreeMap<String, &'a SchemaDecl>,
-    fns: &BTreeMap<String, &'a FnDecl>,
-    tags: &[String],
-    base_sources: &[Source],
-    source_idx_map: &BTreeMap<String, usize>,
-    base_source_schemas: &[&'a SchemaDecl],
+    base: &LowerState<'a>,
     policy: &Policy,
 ) -> Result<(), Diagnostic> {
-    for p in pipelines.values() {
+    let base_sources = &base.program.1;
+    for p in base.pipelines.values() {
         if p.params.is_empty() {
             continue;
         }
         let mut sources = base_sources.to_vec();
-        let mut source_schema_decls = base_source_schemas.to_vec();
+        let mut source_schema_decls = base.source_schema_decls.clone();
         let mut template_params = BTreeMap::new();
         let mut plans = Vec::new();
         let mut read_cache = BTreeMap::new();
@@ -134,9 +128,13 @@ pub(super) fn check_parameterized_templates<'a>(
 
         for (i, param) in p.params.iter().enumerate() {
             let s_idx = base_sources.len() + i;
-            let schema = schemas.get(&param.schema.name).copied().ok_or_else(|| {
-                Diagnostic::new("E0101", Some(param.schema.span), "unknown schema")
-            })?;
+            let schema = base
+                .schemas
+                .get(&param.schema.name)
+                .copied()
+                .ok_or_else(|| {
+                    Diagnostic::new("E0101", Some(param.schema.span), "unknown schema")
+                })?;
             let ir_src = build_template_source(&param.name.name, schema)?;
             let plan_ty = ir_src.1.1.clone();
             sources.push(ir_src);
@@ -148,8 +146,14 @@ pub(super) fn check_parameterized_templates<'a>(
         }
 
         let mut scratch = LowerState {
-            src_text,
-            program: Program(tags.to_vec(), sources, plans, Vec::new(), Vec::new()),
+            src_text: base.src_text,
+            program: Program(
+                base.program.0.clone(),
+                sources,
+                plans,
+                Vec::new(),
+                Vec::new(),
+            ),
             meta: PlanMeta {
                 plan_spans,
                 source_spans: Vec::new(),
@@ -158,10 +162,10 @@ pub(super) fn check_parameterized_templates<'a>(
                 risk_causes: BTreeMap::new(),
                 sink_dest_spans: Vec::new(),
             },
-            schemas,
-            fns,
-            pipelines,
-            source_idx_map,
+            schemas: base.schemas,
+            fns: base.fns,
+            pipelines: base.pipelines,
+            source_idx_map: base.source_idx_map,
             source_schema_decls,
             read_cache,
             decl_cache: BTreeMap::new(),
