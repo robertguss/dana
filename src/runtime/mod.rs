@@ -2,6 +2,9 @@
 
 mod args;
 mod db_session;
+pub mod explain;
+pub mod infer_schema;
+pub mod schema_sync;
 pub mod sinks;
 
 pub use args::{RunConfig, parse_run_args};

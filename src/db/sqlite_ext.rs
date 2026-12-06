@@ -1,16 +1,176 @@
 #![forbid(unsafe_code)]
 
-use crate::db::SqlParam;
 use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err, verify_sqlite_table_lock};
+use crate::db::{SqlParam, quote_sql_ident};
 use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp_iso};
-use crate::host::lock::EntryLock;
-use crate::ir::{Payload, Value};
+use crate::host::lock::{EntryLock, NativeType};
+use crate::ir::{Payload, Value, quote};
 use crate::plan::SqlGroup;
 use crate::plan::window_post::finalize_window_post_batch;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
 use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct SqliteIntrospectedColumn {
+    pub name: String,
+    pub declared_type: String,
+    pub native_type: Option<NativeType>,
+    pub nullable: bool,
+    pub hidden: i64,
+    pub pk: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SqliteIntrospectedTable {
+    pub name: String,
+    pub columns: Vec<SqliteIntrospectedColumn>,
+    pub unique_keys: Vec<Vec<String>>,
+}
+
+pub fn introspect_sqlite_tables(db_path: &Path) -> Result<Vec<SqliteIntrospectedTable>, String> {
+    let (resolved, _) = resolve_host_sqlite_path(db_path)?;
+    let conn =
+        SqliteConn::open_nofollow(&resolved, SqliteOpenMode::ReadOnly).map_err(map_sqlite_err)?;
+    conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
+        .map_err(map_sqlite_err)?;
+    let res = introspect_sqlite_in_tx(&conn);
+    let _ = conn.execute_batch("ROLLBACK;");
+    res
+}
+
+fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTable>, String> {
+    let mut table_names = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM main.sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name",
+            )
+            .map_err(map_sqlite_err)?;
+        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+            table_names.push(stmt.column_text(0).map_err(map_sqlite_err)?);
+        }
+    }
+
+    let mut tables = Vec::with_capacity(table_names.len());
+    for tname in table_names {
+        let quoted_table = quote_sql_ident(&tname)?;
+        let mut columns = Vec::new();
+        {
+            let pragma = format!("PRAGMA main.table_xinfo({quoted_table})");
+            let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let name = stmt.column_text(1).map_err(map_sqlite_err)?;
+                let declared_type = stmt.column_text(2).map_err(map_sqlite_err)?;
+                let notnull = stmt.column_int64(3) != 0;
+                let pk = stmt.column_int64(5);
+                let hidden = stmt.column_int64(6);
+                let native_type = map_sqlite_declared_type(&declared_type);
+                columns.push(SqliteIntrospectedColumn {
+                    name,
+                    declared_type,
+                    native_type,
+                    nullable: !notnull,
+                    hidden,
+                    pk,
+                });
+            }
+        }
+
+        let mut unique_keys: Vec<Vec<String>> = Vec::new();
+        let pk_cols: Vec<String> = columns
+            .iter()
+            .filter(|c| c.pk > 0)
+            .map(|c| c.name.clone())
+            .collect();
+        if !pk_cols.is_empty()
+            && pk_cols
+                .iter()
+                .all(|cn| columns.iter().any(|c| c.name == *cn && !c.nullable))
+        {
+            let mut sorted = pk_cols;
+            sorted.sort_by_key(|c| quote(c));
+            sorted.dedup();
+            unique_keys.push(sorted);
+        }
+
+        let mut idx_names = Vec::new();
+        {
+            let pragma = format!("PRAGMA main.index_list({quoted_table})");
+            let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
+                let unique = stmt.column_int64(2) != 0;
+                let partial = stmt.column_int64(4) != 0;
+                if unique && !partial {
+                    idx_names.push(idx_name);
+                }
+            }
+        }
+        for idx_name in idx_names {
+            let quoted_idx = quote_sql_ident(&idx_name)?;
+            let pragma = format!("PRAGMA main.index_info({quoted_idx})");
+            let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+            let mut cols = Vec::new();
+            let mut valid = true;
+            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let cid = stmt.column_int64(1);
+                if cid < 0 {
+                    valid = false;
+                    break;
+                }
+                let cname = stmt.column_text(2).map_err(map_sqlite_err)?;
+                if columns.iter().any(|c| c.name == cname && c.nullable) {
+                    valid = false;
+                    break;
+                }
+                cols.push(cname);
+            }
+            if valid && !cols.is_empty() {
+                cols.sort_by_key(|c| quote(c));
+                cols.dedup();
+                if !unique_keys.contains(&cols) {
+                    unique_keys.push(cols);
+                }
+            }
+        }
+
+        tables.push(SqliteIntrospectedTable {
+            name: tname,
+            columns,
+            unique_keys,
+        });
+    }
+    Ok(tables)
+}
+
+#[must_use]
+pub fn map_sqlite_declared_type(declared: &str) -> Option<NativeType> {
+    let base = declared
+        .split('(')
+        .next()
+        .unwrap_or(declared)
+        .trim()
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "BIGINT" => Some(NativeType::Bigint),
+        "INT" | "INTEGER" | "TINYINT" | "SMALLINT" | "MEDIUMINT" => Some(NativeType::Integer),
+        "DURATION_US" | "DURATION" => Some(NativeType::DurationUs),
+        "BOOLEAN" | "BOOL" => Some(NativeType::Boolean),
+        "DOUBLE" | "DOUBLE PRECISION" => Some(NativeType::Double),
+        "REAL" | "FLOAT" => Some(NativeType::Real),
+        "TEXT" | "CLOB" | "VARCHAR" | "CHARACTER VARYING" | "CHAR" | "CHARACTER" => {
+            Some(NativeType::Text)
+        }
+        "BLOB" => Some(NativeType::Blob),
+        "DATE" => Some(NativeType::Date),
+        "TIMESTAMPTZ" | "TIMESTAMP" | "DATETIME" => Some(NativeType::Timestamptz),
+        _ => None,
+    }
+}
 
 pub fn stream_sqlite_sql_group(
     db_path: &Path,
