@@ -1,11 +1,20 @@
 #![forbid(unsafe_code)]
 
+#[path = "codec_interop/external_parquet.rs"]
+mod external_parquet;
+
 use dana::db::sqlite::{SqliteUpsertTx, stream_sqlite_source, verify_sqlite_table_lock};
-use dana::formats::StreamSinks;
 use dana::formats::compress::{CompressionKind, StreamDecoder, StreamEncoder};
 use dana::formats::csv::stream_csv_source;
 use dana::formats::csv_write::{write_csv_batch, write_csv_header};
-use dana::formats::parse_decimal_strict;
+use dana::formats::parquet::ParquetCompression;
+use dana::formats::parquet::reader::{
+    read_parquet_batches, read_parquet_metadata, stream_parquet_source,
+};
+use dana::formats::parquet::rle::{bit_width_for_max, decode_rle_hybrid, encode_rle_hybrid};
+use dana::formats::parquet::stats::RowGroupPred;
+use dana::formats::parquet::writer::ParquetWriter;
+use dana::formats::{StreamSinks, parse_decimal_strict};
 use dana::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Payload, Risk, ScalarTy,
@@ -537,5 +546,182 @@ INSERT INTO items VALUES
         out_txt.lines().collect::<Vec<_>>(),
         vec!["1|-2.500000000000000001", "2|99.125"]
     );
+    Ok(())
+}
+
+#[test]
+fn parquet_rle_hybrid_all_bitwidths_0_to_32() -> Result<(), Box<dyn Error>> {
+    for bw in 0u8..=32u8 {
+        let mask = if bw == 32 {
+            u32::MAX
+        } else if bw == 0 {
+            0
+        } else {
+            (1u32 << bw) - 1
+        };
+        let mut vals = Vec::new();
+        vals.extend(std::iter::repeat_n(0u32, 11));
+        for i in 0..23u32 {
+            let v = if bw == 0 {
+                0
+            } else {
+                (i.wrapping_mul(0x9E37_79B9).wrapping_add(bw as u32)) & mask
+            };
+            vals.push(v);
+        }
+        vals.extend(std::iter::repeat_n(mask, 9));
+        vals.push(0);
+        let mut buf = Vec::new();
+        encode_rle_hybrid(&vals, bw, &mut buf)?;
+        let (decoded, consumed) = decode_rle_hybrid(&buf, bw, vals.len())?;
+        assert_eq!(consumed, buf.len(), "bw={bw}");
+        assert_eq!(decoded, vals, "bw={bw}");
+    }
+    assert_eq!(bit_width_for_max(0), 0);
+    assert_eq!(bit_width_for_max(1), 1);
+    assert_eq!(bit_width_for_max(u32::MAX), 32);
+    assert!(encode_rle_hybrid(&[1], 0, &mut Vec::new()).is_err());
+    assert!(encode_rle_hybrid(&[16], 4, &mut Vec::new()).is_err());
+    Ok(())
+}
+
+fn build_all_nine_types_batch() -> (Vec<Field>, Vec<ColumnBatch>) {
+    let fields = vec![
+        plain_field("c_int", Base::Int, false, Trust::Trusted),
+        plain_field("c_dec", Base::Decimal, true, Trust::Trusted),
+        plain_field("c_flt", Base::Float, true, Trust::Trusted),
+        plain_field("c_bool", Base::Bool, true, Trust::Trusted),
+        plain_field("c_txt", Base::Text, true, Trust::Untrusted),
+        plain_field("c_bin", Base::Bytes, true, Trust::Untrusted),
+        plain_field("c_date", Base::Date, true, Trust::Trusted),
+        plain_field("c_ts", Base::Timestamp, true, Trust::Trusted),
+        plain_field("c_dur", Base::Duration, true, Trust::Trusted),
+    ];
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
+
+    let mut b1 = BatchBuilder::new(tys.clone(), 4);
+    b1.push_payloads(&[
+        Payload::Int(10),
+        Payload::Decimal(-12 * SCALE - 345_000_000_000_000_000),
+        Payload::Float(0),
+        Payload::Bool(true),
+        Payload::Text("alpha".into()),
+        Payload::Bytes(vec![0x00, 0xFF, 0x41]),
+        Payload::Date(20_000),
+        Payload::Timestamp(1_700_000_000_123_456),
+        Payload::Duration(9_000_000),
+    ]);
+    b1.push_payloads(&[
+        Payload::Int(20),
+        Payload::None,
+        Payload::None,
+        Payload::None,
+        Payload::None,
+        Payload::None,
+        Payload::None,
+        Payload::None,
+        Payload::None,
+    ]);
+    let mut b2 = BatchBuilder::new(tys, 4);
+    b2.push_payloads(&[
+        Payload::Int(100),
+        Payload::Decimal(42 * SCALE + 500_000_000_000_000_000),
+        Payload::Float((-3.25f64).to_bits()),
+        Payload::Bool(false),
+        Payload::Text("beta".into()),
+        Payload::Bytes(vec![]),
+        Payload::Date(-5),
+        Payload::Timestamp(-1_000_000),
+        Payload::Duration(-250_000),
+    ]);
+    let mut out = Vec::new();
+    if let Some(x) = b1.flush() {
+        out.push(x);
+    }
+    if let Some(x) = b2.flush() {
+        out.push(x);
+    }
+    (fields, out)
+}
+
+#[test]
+fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::create("dana-codec-parquet")?;
+    let (fields, batches) = build_all_nine_types_batch();
+
+    for codec in [
+        ParquetCompression::Uncompressed,
+        ParquetCompression::Gzip,
+        ParquetCompression::Zstd,
+    ] {
+        let p = tmp.path().join(format!("dana_{codec:?}.parquet"));
+        let file = fs::File::create(&p)?;
+        let mut pw = ParquetWriter::new(file, fields.clone(), codec)?;
+        pw.write_batch(&batches[0])?;
+        pw.flush_row_group()?;
+        pw.write_batch(&batches[1])?;
+        pw.finish()?;
+
+        let mut rf = fs::File::open(&p)?;
+        let info = read_parquet_metadata(&mut rf)?;
+        assert_eq!(info.meta.row_groups.len(), 2);
+        assert!(info.duration_cols.contains("c_dur"));
+
+        let all_read = read_parquet_batches(&mut rf, &fields, None)?;
+        assert_eq!(batches_to_rows(&all_read), batches_to_rows(&batches));
+
+        let pred = RowGroupPred::Ge("c_int".into(), Payload::Int(50));
+        let pruned = read_parquet_batches(&mut rf, &fields, Some(&pred))?;
+        let pruned_rows = batches_to_rows(&pruned);
+        assert_eq!(pruned_rows.len(), 1);
+        assert_eq!(pruned_rows[0][0].1, Payload::Int(100));
+
+        let src_cols: Vec<IrColumn> = fields
+            .iter()
+            .map(|f| make_col(&f.0, &f.0, f.1.0, f.1.1))
+            .collect();
+        let src = make_file_source("p", "p.parquet", src_cols, vec![]);
+        let mut proj_batches = Vec::new();
+        let mut bad_batches = Vec::new();
+        let mut on_ok = |b: ColumnBatch| -> Result<(), String> {
+            proj_batches.push(b);
+            Ok(())
+        };
+        let mut on_bad = |b: ColumnBatch| -> Result<(), String> {
+            bad_batches.push(b);
+            Ok(())
+        };
+        let mut sinks = StreamSinks {
+            collect_ok: true,
+            collect_bad: false,
+            on_ok: &mut on_ok,
+            on_bad: &mut on_bad,
+        };
+        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), Some(&pred), &mut sinks)?;
+        let proj_rows = batches_to_rows(&proj_batches);
+        assert_eq!(proj_rows.len(), 1);
+        assert_eq!(proj_rows[0][0].1, Payload::Int(100));
+        assert_eq!(proj_rows[0][1].1, Payload::Text("beta".into()));
+    }
+
+    external_parquet::verify_parquet_all_null_ne_and_projected_quarantine(tmp.path())?;
+
+    let has_duckdb = Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_pyarrow = external_parquet::has_pyarrow();
+    if has_duckdb {
+        external_parquet::verify_duckdb_parquet_interop(tmp.path(), &fields)?;
+    }
+    if has_pyarrow {
+        external_parquet::verify_pyarrow_parquet_interop(tmp.path(), &fields)?;
+    }
+    if !has_duckdb
+        && !has_pyarrow
+        && std::env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1")
+    {
+        return Err("DANA_REQUIRE_PARQUET_INTEROP=1 but neither duckdb nor pyarrow found".into());
+    }
     Ok(())
 }
