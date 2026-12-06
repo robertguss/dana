@@ -6,6 +6,9 @@ use dana::formats::StreamSinks;
 use dana::formats::compress::{CompressionKind, StreamDecoder};
 use dana::formats::csv::stream_csv_source;
 use dana::formats::json_io::{stream_json_array_source, stream_jsonl_source};
+use dana::formats::parquet::reader::{read_parquet_batches, read_parquet_metadata};
+use dana::formats::parquet::rle::decode_rle_hybrid;
+use dana::formats::parquet::thrift::CompactReader;
 use dana::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Risk, ScalarTy, Source,
@@ -211,6 +214,51 @@ fn fuzz_json_and_jsonl_decoders() -> Result<(), Box<dyn Error>> {
     .err()
     .ok_or("trailing whitespace line must fail")?;
     assert!(trailing_ws_err.contains("violates one-object-per-line framing"));
+    Ok(())
+}
+
+#[test]
+fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
+    let mut rng = Rng(0xDADA_5EED_0003);
+    let fields = vec![
+        Field(
+            "id".into(),
+            ScalarTy(Base::Int, false),
+            Label(vec![], Trust::Trusted),
+            ColGrain(Risk::Current, vec![]),
+            Gen::Raw,
+        ),
+        Field(
+            "name".into(),
+            ScalarTy(Base::Text, true),
+            Label(vec![], Trust::Untrusted),
+            ColGrain(Risk::Current, vec![]),
+            Gen::Raw,
+        ),
+    ];
+
+    for _ in 0..1500usize {
+        let mut buf = rng.gen_bytes(512);
+        if rng.next_u64().is_multiple_of(4) && buf.len() >= 12 {
+            let fl = buf.len() - 12;
+            buf[0..4].copy_from_slice(b"PAR1");
+            let len = buf.len();
+            buf[len - 8..len - 4].copy_from_slice(&(fl as u32).to_le_bytes());
+            buf[len - 4..len].copy_from_slice(b"PAR1");
+        }
+        let mut cur = Cursor::new(&buf);
+        let _ = read_parquet_metadata(&mut cur);
+        let _ = read_parquet_batches(&mut cur, &fields, None);
+
+        let mut cr1 = CompactReader::new(&buf);
+        let _ = cr1.read_file_metadata();
+        let mut cr2 = CompactReader::new(&buf);
+        let _ = cr2.read_page_header();
+
+        let bw = (rng.next_u64() % 35) as u8;
+        let count = (rng.next_u64() % 128) as usize;
+        let _ = decode_rle_hybrid(&buf, bw, count);
+    }
     Ok(())
 }
 

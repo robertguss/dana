@@ -5,6 +5,7 @@ pub mod csv;
 pub mod csv_write;
 pub mod fs_safe;
 pub mod json_io;
+pub mod parquet;
 
 use crate::frontend::literal::{
     parse_date, parse_decimal_lit, parse_duration, parse_int_lit, parse_timestamp,
@@ -96,6 +97,8 @@ impl ExactKeySet {
 
 pub struct AdmissionState<'a> {
     source: &'a Source,
+    projected_cols: Option<Vec<usize>>,
+    proj_buf: Vec<Payload>,
     key_indices: Vec<Vec<usize>>,
     seen_keys: Vec<ExactKeySet>,
     ok_builder: BatchBuilder,
@@ -108,7 +111,22 @@ pub struct AdmissionState<'a> {
 impl<'a> AdmissionState<'a> {
     #[must_use]
     pub fn new(source: &'a Source, collect_ok: bool, collect_bad: bool, batch_size: usize) -> Self {
-        let ok_tys: Vec<ScalarTy> = source.2.iter().map(|c| c.2).collect();
+        Self::with_projection(source, None, collect_ok, collect_bad, batch_size)
+    }
+
+    #[must_use]
+    pub fn with_projection(
+        source: &'a Source,
+        projected_cols: Option<&[usize]>,
+        collect_ok: bool,
+        collect_bad: bool,
+        batch_size: usize,
+    ) -> Self {
+        let ok_tys: Vec<ScalarTy> = match projected_cols {
+            Some(cols) => cols.iter().map(|&ci| source.2[ci].2).collect(),
+            None => source.2.iter().map(|c| c.2).collect(),
+        };
+        let proj_buf = vec![Payload::None; projected_cols.map_or(0, <[usize]>::len)];
         let bad_tys = vec![
             ScalarTy(Base::Int, false),
             ScalarTy(Base::Text, false),
@@ -127,6 +145,8 @@ impl<'a> AdmissionState<'a> {
         let eval_row: Vec<Value> = source.2.iter().map(|c| Value(c.2, Payload::None)).collect();
         Self {
             source,
+            projected_cols: projected_cols.map(<[usize]>::to_vec),
+            proj_buf,
             key_indices,
             seen_keys: (0..n_keys).map(|_| ExactKeySet::new()).collect(),
             ok_builder: BatchBuilder::new(ok_tys, batch_size),
@@ -197,7 +217,14 @@ impl<'a> AdmissionState<'a> {
             }
         }
         if self.collect_ok {
-            self.ok_builder.push_payloads(payloads);
+            if let Some(cols) = &self.projected_cols {
+                for (dst, &ci) in self.proj_buf.iter_mut().zip(cols) {
+                    *dst = payloads[ci].clone();
+                }
+                self.ok_builder.push_payloads(&self.proj_buf);
+            } else {
+                self.ok_builder.push_payloads(payloads);
+            }
             if self.ok_builder.is_full()
                 && let Some(batch) = self.ok_builder.flush()
             {
