@@ -6,6 +6,16 @@ const DAY_MICROS: i64 = 86_400_000_000;
 const SCALE_U128: u128 = 1_000_000_000_000_000_000;
 
 pub fn parse_usize(raw: &str, span: Option<Span>) -> Result<usize, Diagnostic> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(Diagnostic::new(
+            "E0102",
+            span,
+            "invalid non-negative integer constant",
+        ));
+    }
     raw.parse::<usize>()
         .map_err(|_| Diagnostic::new("E0102", span, "integer constant out of range"))
 }
@@ -285,6 +295,13 @@ pub fn parse_duration(s: &str, span: Option<Span>) -> Result<i64, Diagnostic> {
     };
     if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Diagnostic::new("E0102", span, "invalid Duration seconds"));
+    }
+    if secs_str.len() > 1 && secs_str.starts_with('0') {
+        return Err(Diagnostic::new(
+            "E0102",
+            span,
+            "leading zero in Duration seconds",
+        ));
     }
     let secs = secs_str
         .parse::<u128>()

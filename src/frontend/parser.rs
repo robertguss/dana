@@ -13,13 +13,28 @@ mod parser_io;
 #[path = "parser_verbs.rs"]
 mod parser_verbs;
 
+pub(crate) const MAX_PARSE_DEPTH: usize = 256;
+
 pub(crate) struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
+    pub(crate) depth: usize,
 }
 
-pub fn parse(tokens: Vec<Token>) -> Result<Program, Diagnostic> {
-    let mut p = Parser { tokens, pos: 0 };
+pub fn parse(mut tokens: Vec<Token>) -> Result<Program, Diagnostic> {
+    if tokens.last().is_none_or(|t| t.kind != TokenKind::Eof) {
+        let end = tokens.last().map_or(0, |t| t.span.end);
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(end, end),
+            lexeme: String::new(),
+        });
+    }
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_program()
 }
 
@@ -229,9 +244,11 @@ impl Parser {
                 return Err(self.err("expected field name"));
             };
             self.expect(&TokenKind::Colon, "':'")?;
-            let ty = self.parse_type()?;
+            let (ty, mut f_end) = self.parse_type_spanned()?;
             let alias = if self.eat(&TokenKind::From) {
-                Some(self.expect_str()?.0)
+                let (s, sp) = self.expect_str()?;
+                f_end = sp;
+                Some(s)
             } else {
                 None
             };
@@ -240,17 +257,18 @@ impl Parser {
                 while self.eat(&TokenKind::Comma) {
                     tags.push(self.expect_name()?);
                 }
-                self.expect(&TokenKind::RBracket, "']'")?;
+                f_end = self.expect(&TokenKind::RBracket, "']'")?.span;
                 tags
             } else {
                 Vec::new()
             };
             let constraint = if self.eat(&TokenKind::Where) {
-                Some(self.parse_expr()?)
+                let e = self.parse_expr()?;
+                f_end = e.span;
+                Some(e)
             } else {
                 None
             };
-            let f_end = constraint.as_ref().map_or(f_name.span, |e| e.span);
             fields.push(SchemaField {
                 span: f_name.span.join(f_end),
                 name: f_name,
@@ -273,6 +291,10 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<ScalarTy, Diagnostic> {
+        Ok(self.parse_type_spanned()?.0)
+    }
+
+    fn parse_type_spanned(&mut self) -> Result<(ScalarTy, Span), Diagnostic> {
         let base = match self.cur().kind {
             TokenKind::TyInt => Base::Int,
             TokenKind::TyDecimal => Base::Decimal,
@@ -285,9 +307,14 @@ impl Parser {
             TokenKind::TyDuration => Base::Duration,
             _ => return Err(self.err("expected scalar type")),
         };
-        self.advance();
-        let nullable = self.eat(&TokenKind::Question);
-        Ok(ScalarTy(base, nullable))
+        let mut end = self.advance().span;
+        let nullable = if self.at(&TokenKind::Question) {
+            end = self.advance().span;
+            true
+        } else {
+            false
+        };
+        Ok((ScalarTy(base, nullable), end))
     }
 
     pub(crate) fn parse_opt_allows(&mut self) -> Result<Option<Vec<Ident>>, Diagnostic> {
@@ -498,6 +525,16 @@ impl Parser {
     }
 
     pub(crate) fn parse_ref(&mut self) -> Result<TableRef, Diagnostic> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err("pipeline call nesting exceeds maximum depth"));
+        }
+        self.depth += 1;
+        let res = self.parse_ref_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_ref_inner(&mut self) -> Result<TableRef, Diagnostic> {
         let name = self.expect_name()?;
         if self.eat(&TokenKind::Dot) {
             let (arm, end) = match self.cur().kind {

@@ -1,10 +1,20 @@
 #![forbid(unsafe_code)]
-use super::Parser;
+use super::{MAX_PARSE_DEPTH, Parser};
 use crate::frontend::{Diagnostic, ast::*, lexer::TokenKind};
 use crate::ir::Base;
 
 impl Parser {
     pub(crate) fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err("expression nesting exceeds maximum depth"));
+        }
+        self.depth += 1;
+        let res = self.parse_expr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
         let left = self.parse_disj()?;
         if self.eat(&TokenKind::Coalesce) {
             let right = self.parse_expr()?;
@@ -112,7 +122,13 @@ impl Parser {
                 span,
             })
         } else if self.eat(&TokenKind::Not) {
-            let operand = self.parse_unary()?;
+            if self.depth >= MAX_PARSE_DEPTH {
+                return Err(self.err("expression nesting exceeds maximum depth"));
+            }
+            self.depth += 1;
+            let operand = self.parse_unary();
+            self.depth -= 1;
+            let operand = operand?;
             let span = start.join(operand.span);
             Ok(Expr {
                 kind: ExprKind::Un(UnOp::Not, Box::new(operand)),

@@ -186,6 +186,15 @@ fn is_letter(b: u8) -> bool {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
+    for (idx, ch) in src.char_indices() {
+        if crate::host::is_forbidden_scalar(ch) {
+            return Err(Diagnostic::new(
+                "E0001",
+                Some(Span::new(idx, idx)),
+                format!("invalid UTF-8 or forbidden Unicode scalar at byte {idx}"),
+            ));
+        }
+    }
     let bytes = src.as_bytes();
     let mut pos = 0usize;
     let mut depth = 0usize;

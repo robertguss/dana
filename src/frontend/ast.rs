@@ -179,6 +179,20 @@ pub enum TableRef {
     Call(Ident, Vec<TableRef>, Span),
 }
 
+impl Drop for TableRef {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        if let Self::Call(_, args, _) = self {
+            stack.append(args);
+        }
+        while let Some(mut node) = stack.pop() {
+            if let Self::Call(_, args, _) = &mut node {
+                stack.append(args);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderSpec {
     pub desc: bool,
@@ -269,6 +283,59 @@ pub enum WinSpec {
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn take(e: &mut Expr) -> Expr {
+            std::mem::replace(
+                e,
+                Expr {
+                    kind: ExprKind::Lit(Lit::None),
+                    span: Span::new(0, 0),
+                },
+            )
+        }
+        let mut stack = Vec::new();
+        let root = std::mem::replace(&mut self.kind, ExprKind::Lit(Lit::None));
+        let mut cur = Some(root);
+        while let Some(kind) = cur.take().or_else(|| {
+            stack
+                .pop()
+                .map(|mut e: Expr| std::mem::replace(&mut e.kind, ExprKind::Lit(Lit::None)))
+        }) {
+            match kind {
+                ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Field(_) => {}
+                ExprKind::Call(_, mut args) => stack.append(&mut args),
+                ExprKind::Paren(mut x)
+                | ExprKind::Bucket(mut x, _)
+                | ExprKind::Coarsen(mut x)
+                | ExprKind::ValidateToken(mut x)
+                | ExprKind::ToDecimal(mut x)
+                | ExprKind::Un(_, mut x) => stack.push(take(&mut x)),
+                ExprKind::If(mut c, mut a, mut b) => {
+                    stack.push(take(&mut c));
+                    stack.push(take(&mut a));
+                    stack.push(take(&mut b));
+                }
+                ExprKind::Interpolate(_, mut parts) => {
+                    for (mut x, _) in parts.drain(..) {
+                        stack.push(take(&mut x));
+                    }
+                }
+                ExprKind::Method(mut x, mut m) => {
+                    stack.push(take(&mut x));
+                    if let MethodKind::Contains(arg) = &mut m {
+                        stack.push(take(arg));
+                    }
+                }
+                ExprKind::Bin(_, mut a, mut b) => {
+                    stack.push(take(&mut a));
+                    stack.push(take(&mut b));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
