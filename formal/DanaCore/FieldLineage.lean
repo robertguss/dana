@@ -2,12 +2,33 @@ import DanaCore.MatchedLineage
 
 namespace DanaCore
 
+def agrees (names key : List String) (x y : IndexedRow) :=
+  ∀ n ∈ key, (names.zip x.1).lookup n = (names.zip y.1).lookup n
+
+structure Anchored (b : AnnotatedBag) (domain : Nat) (n : String) (key : List String) : Prop where
+  source : ∀ x ∈ b.rows.zipIdx, ∀ u ∈ b.deps n x, u.domain = domain
+  single : ∀ x ∈ b.rows.zipIdx, ∀ u, (b.deps n x).count u ≤ 1
+  stable : ∀ x ∈ b.rows.zipIdx, ∀ y ∈ b.rows.zipIdx, ∀ u, u ∈ b.deps n x → u ∈ b.deps n y →
+    agrees b.ty.names key x y
+
 def recoverySound (p : Program) (i : Nat) (b : AnnotatedBag) :=
-  ∀ fuel n key f, b.ty.fields.find? (·.name == n) = some f → recoverable p fuel i n key →
-    (∀ r ∈ b.rows.zipIdx, ∀ u ∈ b.deps n r, ∃ o ∈ f.grain.origins, o.plan = u.domain) ∧
-    ∀ u, determined u (b.deps n) (project b.ty.names key ∘ Prod.fst) b.rows.zipIdx
+  ∀ d fuel n key, certifiedPath p d fuel i n key → Anchored b d n key
+
+theorem Anchored.determinant {b d n key} (h : Anchored b d n key) (u) :
+    determined u (b.deps n) (project b.ty.names key ∘ Prod.fst) b.rows.zipIdx := by
+  by_cases present : ∃ x ∈ b.rows.zipIdx, u ∈ b.deps n x
+  · obtain ⟨x,hx,hu⟩ := present
+    refine ⟨project b.ty.names key x.1,?_⟩
+    intro y hy
+    by_cases mem : u ∈ b.deps n y
+    · have pos := List.count_pos_iff.mpr mem
+      have bound := h.single y hy u
+      exact .inr ⟨by omega,project_congr key (h.stable y hy x hx u mem hu)⟩
+    exact .inl (List.count_eq_zero_of_not_mem mem)
+  exact ⟨[],fun x hx => .inl (List.count_eq_zero_of_not_mem (fun hu => present ⟨x,hx,hu⟩))⟩
 
 structure ValidBag (p : Program) (i : Nat) (b : AnnotatedBag) : Prop where
+  plan : ∃ q, p.plans[i]? = some q ∧ q.ty = b.ty
   keys : keyBag b.ty b.rows
   good : b.good
   recover : recoverySound p i b
@@ -23,8 +44,17 @@ theorem found_field {t : TableTy} (unique : t.names.Nodup) {f} (mem : f ∈ t.fi
 theorem recovered_carries {p i b} (valid : ValidBag p i b) {f key}
     (mem : f ∈ b.ty.fields) (cert : recoverable p p.plans.length i f.name key) :
     carries f.grain (retainedIndices (project b.ty.names key) b.rows) (b.deps f.name) := by
-  obtain ⟨support,det⟩ := valid.recover _ _ _ _ (found_field valid.keys.1.1 mem) cert
-  exact ⟨fun x h => support x (firstPer_subset _ _ _ h),fun u => recovered_mass _ _ _ _ (det u)⟩
+  obtain ⟨q,plan,ty⟩ := valid.plan
+  unfold recoverable at cert
+  simp only [plan,Option.bind_some,ty,found_field valid.keys.1.1 mem] at cert
+  cases h : f.grain.origins.head? with
+  | none => rw [h] at cert; contradiction
+  | some o =>
+    rw [h] at cert
+    have anchor := valid.recover o.plan _ _ _ cert
+    refine ⟨?_,fun u => recovered_mass _ _ _ _ (anchor.determinant u)⟩
+    intro x hx u hu
+    exact ⟨o,List.mem_of_mem_head? h,(anchor.source x (firstPer_subset _ _ _ hx) u hu).symm⟩
 
 theorem read_lineage {p ctx i t j arm s} (checked : check p ctx = .ok ())
     (plan : p.plans[i]? = some ⟨t,.read j arm⟩) (src : p.sources[j]? = some s)

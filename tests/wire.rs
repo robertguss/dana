@@ -94,6 +94,27 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("missing request"))?;
     let literal =
         "(e (bool false) (() trusted) (() trusted) (current ()) (lit ((bool false) true)))";
+    for op in [
+        "(limit 0 18446744073709551616)".to_owned(),
+        format!(
+            r#"(summarize 0 () (("x" (percentile {literal} 170141183460469231731687303715884105728))))"#
+        ),
+    ] {
+        cases.push(format!("{}\n", request.replacen("(read 0 ok)", &op, 1)).into_bytes());
+    }
+    let largest = format!(
+        "{}\n",
+        request.replacen("(read 0 ok)", "(limit 0 18446744073709551615)", 1)
+    );
+    fs::write(&path, &largest)?;
+    for bin in [
+        "formal/.lake/build/bin/danacore",
+        env!("CARGO_BIN_EXE_dana-oracle"),
+    ] {
+        let out = Command::new(bin).arg("fmt").arg(&path).output()?;
+        assert!(out.status.success());
+        assert_eq!(out.stdout, largest.as_bytes());
+    }
     for (op, value) in [
         ("rename 0", r#""old""#),
         ("derive 0", literal),

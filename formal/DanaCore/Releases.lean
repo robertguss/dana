@@ -75,3 +75,15 @@ theorem release_rendering (handle L r) :
   split <;> simp [renderDisclosure,h,rendered,Function.comp_def] <;> rfl
 
 end DanaCore
+
+namespace DanaCore
+
+theorem same_releases (L p ctx tests a b sources)
+    (left : prepareSources p ctx a = some sources) (right : prepareSources p ctx b = some sources)
+    (same : evaluatedPrefix ⟨p,ctx,a,tests⟩ sources = evaluatedPrefix ⟨p,ctx,b,tests⟩ sources) :
+    releaseTrace L ⟨p,ctx,a,tests⟩ = releaseTrace L ⟨p,ctx,b,tests⟩ := by
+  simp only [releaseTrace,releaseSites,left,right]
+  split <;> try rfl
+  cases check p (some ctx) <;> simp [same]
+
+end DanaCore

@@ -197,3 +197,4 @@ end DanaCore
 #print axioms DanaCore.join_current
 #print axioms DanaCore.dedupe_current
 #print axioms DanaCore.suppression_current
+#print axioms DanaCore.grain_soundness

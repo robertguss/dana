@@ -439,7 +439,7 @@ instance : Wire Agg where
     | .seq [.atom "stddev", x0] => do return .stddev (← get x0)
     | .seq [.atom "variance", x0] => do return .variance (← get x0)
     | .seq [.atom "median", x0] => do return .median (← get x0)
-    | .seq [.atom "percentile", x0, x1] => do return .percentile (← get x0) (← get x1)
+    | .seq [.atom "percentile", x0, x1] => do return .percentile (← get x0) (← bounded x1 (-(2^127)) (2^127-1))
     | _ => none
 
 instance : Wire Win where

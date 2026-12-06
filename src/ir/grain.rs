@@ -48,64 +48,78 @@ pub fn retain(t: &mut TableTy, names: &[String]) {
     }
 }
 
-pub fn recoverable(p: &Program, i: usize, n: &str, key: &[String]) -> bool {
-    let q = &p.2[i];
-    let Ok(f) = q.0.field(n) else { return false };
-    let Some(first) = f.3.1.first() else {
-        return false;
-    };
-    if !f.3.1.iter().all(|o| o.0 == first.0)
-        || !f
-            .3
-            .1
-            .iter()
-            .any(|o| o.1.len() == key.len() && key.iter().all(|k| o.1.contains(k)))
-    {
-        return false;
-    }
-    match &q.1 {
-        Op::Read(j, Arm::Ok) => p.1[*j]
-            .3
-            .iter()
-            .any(|k| k.len() == key.len() && key.iter().all(|n| k.contains(n))),
-        Op::Rename(j, pairs) => {
-            let old = |x: &str| {
-                pairs
-                    .iter()
-                    .find(|a| a.0 == x)
-                    .map_or_else(|| x.to_owned(), |a| a.1.clone())
-            };
-            recoverable(
-                p,
-                *j,
-                &old(n),
-                &key.iter().map(|x| old(x)).collect::<Vec<_>>(),
-            )
+pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> bool {
+    let mut n = name.to_owned();
+    let mut key = names.to_vec();
+    let mut domain = None;
+    for _ in 0..p.2.len() {
+        let Some(q) = p.2.get(i) else { return false };
+        let Ok(f) = q.0.field(&n) else { return false };
+        let Some(first) = f.3.1.first() else {
+            return false;
+        };
+        let origin = *domain.get_or_insert(first.0);
+        let same = |k: &[String]| k.len() == key.len() && key.iter().all(|x| k.contains(x));
+        if key.is_empty()
+            || key.iter().any(|x| q.0.field(x).is_err())
+            || !f.3.1.iter().all(|o| o.0 == origin)
+            || !f.3.1.iter().any(|o| same(&o.1))
+        {
+            return false;
         }
-        Op::Join(kind, a, b, ns) => {
-            if ns.iter().any(|x| x == n) && !matches!(kind, Kind::Semi | Kind::Anti) {
-                return false;
+        i = match &q.1 {
+            Op::Read(j, Arm::Ok) => {
+                return i == origin && p.1.get(*j).is_some_and(|s| s.3.iter().any(|k| same(k)));
             }
-            recoverable(p, if p.2[*a].0.field(n).is_ok() { *a } else { *b }, n, key)
-        }
-        Op::Derive(j, xs) => match xs.iter().find(|a| a.0 == n) {
-            Some((_, Expr(_, _, _, _, Term::Field(old)))) => recoverable(p, *j, old, key),
-            None => recoverable(p, *j, n, key),
-            _ => false,
-        },
-        Op::Where(j, _)
-        | Op::Select(j, _)
-        | Op::Drop(j, _)
-        | Op::Sort(j, _)
-        | Op::Limit(j, _)
-        | Op::Distinct(j)
-        | Op::Dedupe(j, _)
-        | Op::Shuffle(j)
-        | Op::Redact(j, _)
-        | Op::Window(j, ..)
-        | Op::Declassify(j, ..)
-        | Op::Pseudonymize(j, ..)
-        | Op::Longer(j, ..) => recoverable(p, *j, n, key),
-        _ => false,
+            Op::Rename(j, pairs) => {
+                for x in std::iter::once(&mut n).chain(&mut key) {
+                    if let Some((_, old)) = pairs.iter().find(|pair| pair.0 == *x) {
+                        x.clone_from(old);
+                    }
+                }
+                *j
+            }
+            Op::Join(kind, a, b, ns) => {
+                if ns.contains(&n) && !matches!(kind, Kind::Semi | Kind::Anti) {
+                    return false;
+                }
+                if p.2.get(*a).is_some_and(|q| q.0.field(&n).is_ok()) {
+                    *a
+                } else {
+                    *b
+                }
+            }
+            Op::Derive(j, xs) => {
+                for (k, e) in xs {
+                    if key.contains(k) && !matches!(&e.4,Term::Field(old) if old == k) {
+                        return false;
+                    }
+                }
+                if let Some((_, e)) = xs.iter().find(|a| a.0 == n) {
+                    let Term::Field(old) = &e.4 else { return false };
+                    n = old.clone();
+                }
+                *j
+            }
+            Op::Redact(j, ns) if !ns.contains(&n) && !key.iter().any(|x| ns.contains(x)) => *j,
+            Op::Pseudonymize(j, m, ..) if !key.contains(m) => *j,
+            Op::Longer(j, cols, name, value)
+                if n != *name && n != *value && !key.iter().any(|x| cols.contains(x)) =>
+            {
+                *j
+            }
+            Op::Where(j, _)
+            | Op::Select(j, _)
+            | Op::Drop(j, _)
+            | Op::Sort(j, _)
+            | Op::Limit(j, _)
+            | Op::Distinct(j)
+            | Op::Dedupe(j, _)
+            | Op::Shuffle(j)
+            | Op::Window(j, ..)
+            | Op::Declassify(j, ..) => *j,
+            _ => return false,
+        };
     }
+    false
 }

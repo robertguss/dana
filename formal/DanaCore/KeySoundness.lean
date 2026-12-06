@@ -83,9 +83,14 @@ theorem live_keys (r sources)
   subst i
   exact checked_keys _ _ _ _ _ _ _ _ checked admitted prior inferred run
 
+def fixtureDraws (env : Environment) (i : Nat) (q : Plan) (rows : Rows) :=
+  match q.op with
+  | .shuffle _ => [(i,rows.length,List.range rows.length)]
+  | _ => env.permutations
+
 theorem test_execution {p env inputs bags q rows}
     (run : testStep p env inputs bags q = .ok rows) :
-    ∃ perms, evalPlan p bags.size q inputs bags perms env.macs = .ok rows := by
+    evalPlan p bags.size q inputs bags (fixtureDraws env bags.size q rows) env.macs = .ok rows := by
   obtain ⟨t,op⟩ := q
   unfold testStep at run
   split at run
@@ -93,13 +98,13 @@ theorem test_execution {p env inputs bags q rows}
     change op = .shuffle j at eq
     subst op
     cases h : bags[j]? <;> rw [h] at run <;> cases run
-    refine ⟨[(bags.size,rows.length,List.range rows.length)],?_⟩
     have sorted : (List.range rows.length).mergeSort = List.range rows.length :=
       sorted_draw ⟨_,List.Perm.refl _⟩
     simp only [evalPlan,h]
     change shuffleRows bags.size rows _ = _
-    simp [shuffleRows,sorted,range_lookup]
-  · exact ⟨_,run⟩
+    simp [fixtureDraws,shuffleRows,sorted,range_lookup]
+  · rename_i other
+    simpa only [fixtureDraws,other] using run
 
 theorem offline_keys (p ctx t env l inputs)
     (checked : check p (some ctx) = .ok ())
@@ -113,7 +118,7 @@ theorem offline_keys (p ctx t env l inputs)
   · intro i q h
     exact ⟨⟨(inferred_raw h).1,by simp⟩,by simp [grainHolds,keyUnique]⟩
   · intro bags q rows prior inferred run
-    obtain ⟨_,ok⟩ := test_execution run
+    have ok := test_execution run
     exact checked_keys _ _ _ _ _ _ _ _ checked admitted prior inferred ok
   · simp [bagsSatisfy]
   · simp

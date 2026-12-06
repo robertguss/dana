@@ -66,7 +66,12 @@ def decode [Wire α] (s : String) : Option α := do
   return x
 
 instance : Wire String := ⟨.str, fun | .str s => some s | _ => none⟩
-instance : Wire Nat := ⟨fun n => .atom (toString n), fun | .atom s => s.toNat? | _ => none⟩
+instance : Wire Nat := ⟨fun n => .atom (toString n), fun
+  | .atom s => do
+    let n ← s.toNat?
+    guard (n < 2^64)
+    return n
+  | _ => none⟩
 instance : Wire Int := ⟨fun n => .atom (toString n), fun | .atom s => s.toInt? | _ => none⟩
 instance : Wire Bool := ⟨fun b => .atom (toString b), fun
   | .atom "true" => some true | .atom "false" => some false | _ => none⟩

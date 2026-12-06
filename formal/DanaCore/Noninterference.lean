@@ -16,15 +16,19 @@ theorem plans_depend_on_prepared (p ctx tests a b inputs remaining bags l)
     · rfl
     · exact ih _ _
 
+theorem same_prefix (p ctx tests a b sources)
+    (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
+    evaluatedPrefix ⟨p,ctx,a,tests⟩ sources = evaluatedPrefix ⟨p,ctx,b,tests⟩ sources := by
+  simp only [evaluatedPrefix]
+  split
+  · rfl
+  · exact plans_depend_on_prepared _ _ _ _ _ _ _ _ _ perms macs
+
 theorem same_preparation (p ctx tests a b sources)
     (left : prepareSources p ctx a = some sources) (right : prepareSources p ctx b = some sources)
     (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
     execute ⟨p,ctx,a,tests⟩ = execute ⟨p,ctx,b,tests⟩ := by
-  have same : evaluatedPrefix ⟨p,ctx,a,tests⟩ sources = evaluatedPrefix ⟨p,ctx,b,tests⟩ sources := by
-    simp only [evaluatedPrefix]
-    split
-    · rfl
-    · exact plans_depend_on_prepared _ _ _ _ _ _ _ _ _ perms macs
+  have same := same_prefix p ctx tests a b sources perms macs
   simp only [execute,left,right,finish,materialize,same]
 
 theorem observer_noninterference (handle L p ctx tests a b x y)
@@ -86,9 +90,9 @@ theorem confidentiality (handle L p ctx tests a b x y)
       jointView handle L ⟨p,ctx,a,tests⟩ = jointView handle L ⟨p,ctx,b,tests⟩) ∧
     (∀ keys, uniformEquivalent (sampled handle L p ctx tests a (keys := keys))
       (sampled handle L p ctx tests b)) ∧
-    (∀ keys, (∀ d : Schedule keys,
-        releaseTrace L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ =
-        releaseTrace L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩) →
+    (∀ keys, uniformEquivalent
+        (fun d : Schedule keys => releaseTrace L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
+        (fun d : Schedule keys => releaseTrace L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩) →
       uniformEquivalent
         (fun d : Schedule keys => jointView handle L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
         (fun d : Schedule keys => jointView handle L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)) := by
@@ -98,12 +102,26 @@ theorem confidentiality (handle L p ctx tests a b x y)
     unfold jointView
     rw [fixed perms,release_rendering,release_rendering,released]
   intro keys released
-  refine ⟨id,id,fun _ => rfl,fun _ => rfl,?_⟩
-  intro d
-  have obs := observer_noninterference handle L p ctx tests
-    {a with permutations := permutationsFor d} {b with permutations := permutationsFor d}
-    x y checked left right same rfl macs
-  dsimp only [id,jointView]
-  rw [obs,release_rendering,release_rendering,released d]
+  cases visible : (jobOutcome p).within L with
+  | false =>
+    obtain ⟨f,g,inv,rev,paired⟩ := released
+    refine ⟨f,g,inv,rev,fun d => ?_⟩
+    have obs := protected_transcript handle L p ctx tests
+      {a with permutations := permutationsFor d} {b with permutations := permutationsFor (f d)}
+      x y left right (low_metadata same) visible
+    have eq := paired d
+    dsimp only [jointView] at eq ⊢
+    rw [obs,release_rendering,release_rendering,eq]
+  | true =>
+    have eq := public_preparation _ _ _ _ _ _ _ _ (job_sources checked visible) same left right
+    subst y
+    refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
+    let a' := {a with permutations := permutationsFor d}
+    let b' := {b with permutations := permutationsFor d}
+    have obs := observer_noninterference handle L p ctx tests a' b' x x checked left right same rfl macs
+    have trace := same_releases L p ctx tests a' b' x left right (same_prefix _ _ _ _ _ _ rfl macs)
+    change jointView handle L ⟨p,ctx,a',tests⟩ = jointView handle L ⟨p,ctx,b',tests⟩
+    unfold jointView
+    rw [obs,release_rendering,release_rendering,trace]
 
 end DanaCore

@@ -178,6 +178,27 @@ theorem assigned_name {t i xs n f} (ok : assignedField t i xs n = .ok f) : f.nam
     · split at ok
       cases ok; rfl
 
+theorem derived_lookup {t i xs fs x updates n}
+    (typed : rowConforms t x)
+    (valid : ∀ z ∈ xs, validExpr t.fields z.2 = true)
+    (fields : (t.names ++ (xs.map Prod.fst).filter (!t.names.contains ·)).mapM (assignedField t i xs) = .ok fs)
+    (values : xs.mapM (updateValue (t.names.zip x)) = .ok updates)
+    (hn : n ∈ t.names) (intact : ((xs.lookup n).map (identityAssignment n)).getD true) :
+    ((fs.map Field.name).zip ((fs.map Field.name).filterMap (fun k => (updates ++ t.names.zip x).lookup k))).lookup n =
+      (t.names.zip x).lookup n := by
+  have names := mapped_projection fields id Field.name (fun _ _ _ h => assigned_name h)
+  rw [List.map_id] at names
+  have present : ∀ a ∈ fs.map Field.name, ∃ v, (updates ++ t.names.zip x).lookup a = some v := by
+    intro a ha
+    obtain ⟨f,hf,rfl⟩ := List.mem_map.mp ha
+    obtain ⟨m,_,field⟩ := mapped_ok fields f hf
+    obtain ⟨v,hv,_⟩ := assigned_value _ _ _ _ _ _ _ typed
+      valid values field
+    exact ⟨v,hv⟩
+  have found : n ∈ fs.map Field.name := by rw [names]; exact List.mem_append_left _ hn
+  exact (rebuilt_lookup _ _ present n found).trans
+    (unchanged_update (aligned_bindings typed) valid values intact)
+
 theorem derive_keys (j assignments) : preservesKeys (.derive j assignments) := by
   intro p i ctx t inputs bags perms macs ys _ prior _ check run
   simp only [inferRaw] at check
@@ -195,18 +216,7 @@ theorem derive_keys (j assignments) : preservesKeys (.derive j assignments) := b
   intro x hx y eval n mem
   obtain ⟨updates,values,eval⟩ := ok_bind eval
   cases eval
-  have names := mapped_projection fields id Field.name (fun _ _ _ h => assigned_name h)
-  rw [List.map_id] at names
-  have present : ∀ a ∈ fs.map Field.name, ∃ v, (updates ++ q.ty.names.zip x).lookup a = some v := by
-    intro a ha
-    obtain ⟨f,hf,rfl⟩ := List.mem_map.mp ha
-    obtain ⟨m,_,field⟩ := mapped_ok fields f hf
-    obtain ⟨v,hv,_⟩ := assigned_value _ _ _ _ _ _ _ (tx.2 x hx)
-      (fun z hz => valid.2.2 z.1 z.2 hz) values field
-    exact ⟨v,hv⟩
   obtain ⟨hn,intact⟩ := List.mem_filter.mp mem
-  have found : n ∈ fs.map Field.name := by rw [names]; exact List.mem_append_left _ hn
-  exact (rebuilt_lookup _ _ present n found).trans
-    (unchanged_update (aligned_bindings (tx.2 x hx)) (fun z hz => valid.2.2 z.1 z.2 hz) values intact)
+  exact derived_lookup (tx.2 x hx) (fun z hz => valid.2.2 z.1 z.2 hz) fields values hn intact
 
 end DanaCore

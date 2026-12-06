@@ -284,41 +284,62 @@ def releaseType (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Excep
   | .cells _ k person cols => suppressionType p q c tags coarser k person false (some cols)
   | _ => throw .invalid
 
-def recoverable (p : Program) : Nat → Nat → String → List String → Bool
+def identityAssignment (n : String) : Expr → Bool
+  | .e _ _ _ _ (.field m) => m == n
+  | _ => false
+
+def sameKey (key k : List String) := k.length == key.length && subsetNames key k
+
+def recoveryParent (p : Program) (n : String) (key : List String) : Op → Option (Nat × String × List String)
+  | .rename j pairs =>
+    let old := fun x => (pairs.lookup x).getD x
+    some (j,old n,key.map old)
+  | .join kind a b ns =>
+    if ns.contains n && kind != .semi && kind != .anti then none else
+    let left := (p.plans[a]?.map (fun plan => plan.ty.names.contains n)).getD false
+    some (if left then a else b,n,key)
+  | .derive j xs =>
+    if key.all (fun k => ((xs.lookup k).map (identityAssignment k)).getD true) then
+      match xs.lookup n with
+      | none => some (j,n,key)
+      | some (.e _ _ _ _ (.field old)) => some (j,old,key)
+      | _ => none
+    else none
+  | .redact j ns => if ns.contains n || key.any ns.contains then none else some (j,n,key)
+  | .pseudonymize j m .. => if key.contains m then none else some (j,n,key)
+  | .longer j cols name value =>
+    if n == name || n == value || key.any cols.contains then none else some (j,n,key)
+  | .where j .. | .select j .. | .drop j .. | .sort j .. | .limit j ..
+  | .distinct j | .dedupe j .. | .shuffle j | .window j .. | .declassify j .. => some (j,n,key)
+  | _ => none
+
+def certifiedPath (p : Program) (domain : Nat) : Nat → Nat → String → List String → Bool
   | 0,_,_,_ => false
-  | fuel+1,i,n,key => Id.run do
-    let some q := p.plans[i]? | return false
-    let some f := q.ty.fields.find? (·.name == n) | return false
-    let some first := f.grain.origins.head? | return false
-    let same := fun k => k.length == key.length && subsetNames key k
-    unless f.grain.origins.all (·.plan == first.plan) && f.grain.origins.any (same ·.determinant) do return false
-    let recur := recoverable p fuel
-    match q.op with
-    | .read j .ok => return (p.sources[j]?.map (fun s => s.keys.any same)).getD false
-    | .rename j pairs =>
-      let old := fun x => ((pairs.find? (·.1 == x)).map Prod.snd).getD x
-      return recur j (old n) (key.map old)
-    | .join kind a b ns =>
-      if ns.contains n && kind != .semi && kind != .anti then return false
-      let left := (p.plans[a]?.map (fun plan => plan.ty.names.contains n)).getD false
-      return recur (if left then a else b) n key
-    | .derive j xs => return match xs.lookup n with
-      | none => recur j n key
-      | some (.e _ _ _ _ (.field old)) => recur j old key
-      | _ => false
-    | .where j .. | .select j .. | .drop j .. | .sort j .. | .limit j .. | .distinct j
-    | .dedupe j .. | .shuffle j | .redact j .. | .window j .. | .declassify j ..
-    | .pseudonymize j .. | .longer j .. => return recur j n key
-    | _ => return false
+  | fuel+1,i,n,key =>
+    match p.plans[i]? with
+    | none => false
+    | some q =>
+      match q.ty.fields.find? (·.name == n) with
+      | none => false
+      | some f =>
+        !key.isEmpty && subsetNames key q.ty.names &&
+        f.grain.origins.all (·.plan == domain) && f.grain.origins.any (sameKey key ·.determinant) &&
+        match q.op with
+        | .read j .ok => introIndex p j .ok == some domain &&
+            (p.sources[j]?.map (fun s => s.keys.any (sameKey key))).getD false
+        | op => match recoveryParent p n key op with
+          | none => false
+          | some (j,m,k) => certifiedPath p domain fuel j m k
+
+def recoverable (p : Program) (fuel i : Nat) (n : String) (key : List String) :=
+  match p.plans[i]?.bind (fun q => (q.ty.fields.find? (·.name == n)).bind (·.grain.origins.head?)) with
+  | none => false
+  | some first => certifiedPath p first.plan fuel i n key
 
 def unionField (pair : Field × Field) : Except Code Field := do
   let (f,g) := pair
   require (f.ty == g.ty)
   return {f with label := f.label.join g.label,grain := (f.grain.merge g.grain).fan,gen := .raw}
-
-def identityAssignment (n : String) : Expr → Bool
-  | .e _ _ _ _ (.field m) => m == n
-  | _ => false
 
 def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : Except Code Field := do
   match xs.lookup n with
