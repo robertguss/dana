@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{check::require, expr::annotate, sha256::sha256, *};
+use super::{expr::annotate, sha256::sha256, *};
 
 fn expressions(op: &mut Op) -> Vec<&mut Expr> {
     match op {
@@ -32,6 +32,10 @@ fn expressions(op: &mut Op) -> Vec<&mut Expr> {
     }
 }
 pub fn pre_clearance(program: &Program) -> Parsed<Program> {
+    check::check_header(program, None)?;
+    for (i, s) in program.1.iter().enumerate() {
+        source::source(program, i, s, None)?
+    }
     let mut p = program.clone();
     for i in 0..p.2.len() {
         let (prev, current) = p.2.split_at_mut(i);
@@ -47,10 +51,7 @@ pub fn pre_clearance(program: &Program) -> Parsed<Program> {
     for s in &mut p.3 {
         s.1.1 = p.2.get(s.2).ok_or(Code::Invalid)?.0.clone()
     }
-    for (i, s) in p.1.iter().enumerate() {
-        source::source(&p, i, s, None)?
-    }
-    require(p.0.iter().all(|n| check::identifier(n)))?;
+    check::check_tests(&p)?;
     Ok(p)
 }
 pub fn approval_digest(program: &Program) -> Parsed<Digest> {

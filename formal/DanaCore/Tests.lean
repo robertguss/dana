@@ -68,10 +68,11 @@ private def witnesses := include_str "witnesses.sexpr"
 
 private def verifyWitnesses : Nat → List String → IO Unit
   | 0, [""] => pure ()
-  | n+1, input :: expected :: tail => do
+  | n+1, input :: requests :: expected :: tail => do
     let some r := decode (α := Request) (input ++ "\n")
       | throw (IO.userError s!"Invalid witness with {n} remaining")
-    unless encode (eval r).2 == expected ++ "\n" do
+    let run := execute r
+    unless encode run.requests == requests ++ "\n" && encode run.result == expected ++ "\n" do
       throw (IO.userError s!"Unexpected execution with {n} remaining")
     verifyWitnesses n tail
   | _,_ => throw (IO.userError "Incomplete witness corpus")
@@ -85,3 +86,19 @@ end DanaCore
 
 #print axioms DanaCore.right_multiplicity
 #print axioms DanaCore.indexed_join
+#print axioms DanaCore.protected_transcript
+#print axioms DanaCore.checked_admission
+#print axioms DanaCore.reduction_sound
+#print axioms DanaCore.partitions_erase
+#print axioms DanaCore.summary_contributors
+#print axioms DanaCore.row_count_bound
+#print axioms DanaCore.row_expression
+#print axioms DanaCore.intent_sound
+#print axioms DanaCore.no_release
+#print axioms DanaCore.release_authorized
+#print axioms DanaCore.checked_derivation
+#print axioms DanaCore.shuffle_result
+#print axioms DanaCore.coupled_execution
+#print axioms DanaCore.selection_preservation
+#print axioms DanaCore.joined_rows
+#print axioms DanaCore.join_schema

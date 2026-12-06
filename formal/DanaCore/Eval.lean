@@ -18,7 +18,8 @@ def constraintFailure (row : List (String × Value)) : List Column → Except Co
 
 def classify (s : Source) : Record → Except Code (Sum Rejection (List Value))
   | .invalid n k =>
-    if k == "shape" then .ok (.inl (n,.shape))
+    if !n.isEmpty && !s.ty.accepted.names.contains n then .error .invalid
+    else if k == "shape" then .ok (.inl (n,.shape))
     else if k == "decode" then .ok (.inl (n,.decode)) else .error .invalid
   | .row vs =>
     if vs.length != s.columns.length then .ok (.inl ("",.shape))
@@ -207,23 +208,34 @@ def stage (bags : Array Rows) : Nat → List Sink → Label → Except (Code × 
         | .error e => .error e
         | .ok (xs,outcome) => .ok (x::xs,outcome)
 
-def materialize (r : Request) (sources : List SourceResult) :
-    Except (Code × Label) (Array Rows × Label) := Id.run do
+structure PrefixResult where
+  bags : Array Rows
+  status : Except (Code × Label) Label
+
+def runPlans (r : Request) (inputs : Array (Rows × Rows)) :
+    List Plan → Array Rows → Label → PrefixResult
+  | [],bags,l => ⟨bags,.ok l⟩
+  | q::qs,bags,l =>
+    let next := l.join q.ty.outcome
+    match evalPlan r.program bags.size q inputs bags r.live.permutations r.live.macs with
+    | .error e => ⟨bags,.error (e,next)⟩
+    | .ok rows => runPlans r inputs qs (bags.push rows) next
+
+def evaluatedPrefix (r : Request) (sources : List SourceResult) : PrefixResult := Id.run do
   let p := r.program
   let mut inputs := #[]
   let mut outcome := bottom
   for (s,(_,status)) in p.sources.zip sources do
     outcome := outcome.join s.ty.accepted.outcome
     match status with
-    | .error e => return .error (e,outcome)
+    | .error e => return ⟨#[],.error (e,outcome)⟩
     | .ok rows => inputs := inputs.push rows
-  let mut bags := #[]
-  for (q,i) in p.plans.zipIdx do
-    outcome := outcome.join q.ty.outcome
-    match evalPlan p i q inputs bags r.live.permutations r.live.macs with
-    | .error code => return .error (code,outcome)
-    | .ok rows => bags := bags.push rows
-  return .ok (bags,outcome)
+  return runPlans r inputs p.plans #[] outcome
+
+def materialize (r : Request) (sources : List SourceResult) :
+    Except (Code × Label) (Array Rows × Label) :=
+  let evaluated := evaluatedPrefix r sources
+  evaluated.status.map (evaluated.bags,·)
 
 def testStatus : Label → List TestResult → Option (Code × Label)
   | _,[] => none

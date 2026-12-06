@@ -406,7 +406,12 @@ impl Wire for Result {
         match (grouped, r.atom()?.as_str()) {
             (true, "ok") => {
                 r.tag("2.0")?;
-                let v = Self::Ok(r.read()?, r.read()?, r.read()?, r.read()?);
+                let bags: Vec<Bag> = r.read()?;
+                let events = r.read()?;
+                let intents: Vec<Intent> = r.read()?;
+                unique(bags.iter().map(|x| x.0))?;
+                unique(intents.iter().map(|x| x.0))?;
+                let v = Self::Ok(bags, events, intents, r.read()?);
                 r.close()?;
                 Ok(v)
             }

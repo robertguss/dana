@@ -44,7 +44,7 @@ pub fn https_keys<'a>(ctx: &'a Context, adapter: &Adapter, label: &Label) -> Par
     }
     Ok(keys)
 }
-fn grant_identity(g: &Grant) -> Grant {
+pub(crate) fn grant_identity(g: &Grant) -> Grant {
     match g {
         Grant::AllowRead(t, _) => Grant::AllowRead(t.clone(), vec![]),
         Grant::AllowWrite(t, _) => Grant::AllowWrite(t.clone(), vec![]),
@@ -55,7 +55,7 @@ fn grant_identity(g: &Grant) -> Grant {
         Grant::AllowSecret(_) => g.clone(),
     }
 }
-pub fn check(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
+pub(crate) fn check_header(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
     require(
         ["ferpa", "financial", "health", "pii", "secret"]
             .iter()
@@ -84,7 +84,11 @@ pub fn check(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
                 && c.5.iter().all(|a| c.4.iter().any(|b| b.0 == a.0)),
         )?
     }
-    numbering(p)?;
+    numbering(p)
+}
+
+pub fn check(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
+    check_header(p, ctx)?;
     for (i, s) in p.1.iter().enumerate() {
         super::source::source(p, i, s, ctx)?
     }
@@ -94,6 +98,10 @@ pub fn check(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
     for s in &p.3 {
         super::integrity::sink(p, s, ctx)?
     }
+    check_tests(p)
+}
+
+pub(crate) fn check_tests(p: &Program) -> Parsed<()> {
     require(unique(p.4.iter().map(|t| &t.0)))?;
     for t in &p.4 {
         super::fixtures::validate(p, t)?

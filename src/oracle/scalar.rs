@@ -173,59 +173,99 @@ fn binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
         _ => return Err(Code::Invalid),
     })
 }
+fn bucket(x: Payload, width: usize) -> Parsed<Payload> {
+    match x {
+        Payload::None => Ok(Payload::None),
+        Payload::Int(i) if width > 0 => {
+            let w = width as i128;
+            Ok(Payload::Int(
+                (i128::from(i).div_euclid(w) * w)
+                    .try_into()
+                    .map_err(|_| Code::Arithmetic)?,
+            ))
+        }
+        _ => Err(Code::Invalid),
+    }
+}
+
+fn round(x: Payload, n: usize) -> Parsed<Payload> {
+    match x {
+        Payload::None => Ok(Payload::None),
+        Payload::Decimal(i) if n <= 18 => {
+            let unit = BigInt::from(10i128.pow(18 - n as u32));
+            Ok(Payload::Decimal(
+                BigInt::from(i).round_div(&unit)?.mul(&unit).coefficient()?,
+            ))
+        }
+        _ => Err(Code::Invalid),
+    }
+}
+
 pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
-    let eval = |x: &Expr| eval_expr(x, fields, row).map(|v| v.1);
-    let p = match &e.4 {
-        Term::Lit(v) => v.1.clone(),
-        Term::Field(n) => row
-            .get(fields.iter().position(|f| f.0 == *n).ok_or(Code::Invalid)?)
-            .ok_or(Code::Invalid)?
-            .1
-            .clone(),
-        Term::If(c, a, b) => match eval(c)? {
-            Payload::Bool(true) => eval(a)?,
-            Payload::Bool(false) => eval(b)?,
-            _ => return Err(Code::Invalid),
-        },
-        Term::Un(op, x) => unary(*op, eval(x)?)?,
-        Term::Bin(op, x, y) => {
-            let a = eval(x)?;
-            match (op, &a) {
-                (Binary::And, Payload::Bool(false)) | (Binary::Or, Payload::Bool(true)) => a,
-                (Binary::Default, p) if *p != Payload::None => a,
-                _ => binary(*op, a, eval(y)?)?,
+    enum Step<'a> {
+        Visit(&'a Expr),
+        Choose(&'a Expr, &'a Expr),
+        Unary(Unary),
+        Right(Binary, &'a Expr),
+        Combine(Binary, Payload),
+        Append(String, &'a [Suffix]),
+        Bucket(usize),
+        Round(usize),
+    }
+    let mut steps = vec![Step::Visit(e)];
+    let mut value = Payload::None;
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Visit(x) => match &x.4 {
+                Term::Lit(v) => value = v.1.clone(),
+                Term::Field(n) => {
+                    value = row
+                        .get(fields.iter().position(|f| f.0 == *n).ok_or(Code::Invalid)?)
+                        .ok_or(Code::Invalid)?
+                        .1
+                        .clone()
+                }
+                Term::If(c, a, b) => steps.extend([Step::Choose(a, b), Step::Visit(c)]),
+                Term::Un(op, a) => steps.extend([Step::Unary(*op), Step::Visit(a)]),
+                Term::Bin(op, a, b) => steps.extend([Step::Right(*op, b), Step::Visit(a)]),
+                Term::Interpolate(s, parts) => match parts.first() {
+                    None => value = Payload::Text(s.clone()),
+                    Some((x, _)) => steps.extend([Step::Append(s.clone(), parts), Step::Visit(x)]),
+                },
+                Term::Bucket(a, w) => steps.extend([Step::Bucket(*w), Step::Visit(a)]),
+                Term::Round(a, n) => steps.extend([Step::Round(*n), Step::Visit(a)]),
+            },
+            Step::Choose(a, b) => {
+                let Payload::Bool(test) = value else {
+                    return Err(Code::Invalid);
+                };
+                steps.push(Step::Visit(if test { a } else { b }));
             }
+            Step::Unary(op) => value = unary(op, value)?,
+            Step::Right(op, b) => match (op, &value) {
+                (Binary::And, Payload::Bool(false)) | (Binary::Or, Payload::Bool(true)) => (),
+                (Binary::Default, p) if *p != Payload::None => (),
+                _ => steps.extend([
+                    Step::Combine(op, std::mem::replace(&mut value, Payload::None)),
+                    Step::Visit(b),
+                ]),
+            },
+            Step::Combine(op, a) => value = binary(op, a, value)?,
+            Step::Append(mut s, parts) => {
+                let ((_, suffix), tail) = parts.split_first().ok_or(Code::Invalid)?;
+                s.push_str(&display(&value));
+                s.push_str(suffix);
+                if let Some((next, _)) = tail.first() {
+                    steps.extend([Step::Append(s, tail), Step::Visit(next)]);
+                } else {
+                    value = Payload::Text(s);
+                }
+            }
+            Step::Bucket(w) => value = bucket(value, w)?,
+            Step::Round(n) => value = round(value, n)?,
         }
-        Term::Interpolate(s, parts) => {
-            let mut result = s.clone();
-            for (x, z) in parts {
-                result.push_str(&display(&eval(x)?));
-                result.push_str(z)
-            }
-            Payload::Text(result)
-        }
-        Term::Bucket(x, w) => match eval(x)? {
-            Payload::None => Payload::None,
-            Payload::Int(i) if *w > 0 => {
-                let w = *w as i128;
-                Payload::Int(
-                    (i128::from(i).div_euclid(w) * w)
-                        .try_into()
-                        .map_err(|_| Code::Arithmetic)?,
-                )
-            }
-            _ => return Err(Code::Invalid),
-        },
-        Term::Round(x, n) => match eval(x)? {
-            Payload::None => Payload::None,
-            Payload::Decimal(i) if *n <= 18 => {
-                let unit = BigInt::from(10i128.pow(18 - *n as u32));
-                Payload::Decimal(BigInt::from(i).round_div(&unit)?.mul(&unit).coefficient()?)
-            }
-            _ => return Err(Code::Invalid),
-        },
-    };
-    Ok(Value(e.0, p))
+    }
+    Ok(Value(e.0, value))
 }
 #[test]
 fn calendar_edges() {

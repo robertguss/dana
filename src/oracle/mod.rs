@@ -6,11 +6,22 @@ use crate::ir::{check::*, *};
 mod admission;
 use admission::admit;
 pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) -> Result {
+    events.clear();
     if let Err(code) = check(&p, Some(&c)) {
         return Result::Error(code, bottom());
     }
     if env.0.len() != p.1.len() || tests.len() != p.4.len() {
         return Result::Error(Code::Invalid, bottom());
+    }
+    for (i, (s, input)) in p.1.iter().zip(&env.0).enumerate() {
+        let index = match (&s.1.0, input) {
+            (Adapter::Https(..), Input::PagesInput(j, _))
+            | (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(j, _)) => *j,
+            _ => return Result::Error(Code::Invalid, bottom()),
+        };
+        if index != i {
+            return Result::Error(Code::Invalid, bottom());
+        }
     }
     let mut inputs = vec![];
     let mut failure = None;
@@ -18,7 +29,7 @@ pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) 
     for (i, (s, input)) in p.1.iter().zip(env.0).enumerate() {
         outcome = outcome.join(&s.1.1.4);
         let rows = match (&s.1.0, input) {
-            (Adapter::Https(h, path, _, mode, _), Input::PagesInput(j, pages)) if i == j => {
+            (Adapter::Https(h, path, _, mode, _), Input::PagesInput(_, pages)) => {
                 let keys = match https_keys(&c, &s.1.0, &s.1.1.4) {
                     Ok(k) => k,
                     Err(e) => return Result::Error(e, bottom()),
@@ -26,7 +37,7 @@ pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) 
                 pagination::paginate(i, h, path, mode, keys, pages.iter().map(|p| &p.1), events)
                     .and_then(|()| admit(s, pages.into_iter().flat_map(|p| p.0)))
             }
-            (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(j, records)) if i == j => {
+            (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(_, records)) => {
                 admit(s, records.into_iter())
             }
             _ => return Result::Error(Code::Invalid, bottom()),

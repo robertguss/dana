@@ -457,7 +457,9 @@ fn conflicting_host_grants() -> TestResult {
         tags.push("pii".into());
     }
     r.1.3.push(extra);
-    parity(&r, Result::Error(Code::Invalid, bottom()))
+    let invalid = "(error 2.0 invalid (() trusted))\n";
+    compare_modes(&String::from_utf8(encode(&r))?, invalid, invalid, invalid)?;
+    Ok(())
 }
 
 #[test]

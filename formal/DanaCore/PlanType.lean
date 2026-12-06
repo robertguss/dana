@@ -29,33 +29,45 @@ def retain (t : TableTy) (ns : List String) : TableTy :=
     {f with grain := {f.grain with origins := orderedOrigins (f.grain.origins.map keep)}}
   {t with fields,grain := {t.grain with keys := t.grain.keys.filter (subsetNames · ns)}}
 
+def leftJoinField (b : TableTy) (ns : List String) (left right : Bool) (f : Field) : Field :=
+  let g := if right then f.grain else f.grain.fan
+  if ns.contains f.name then
+    match b.lookup f.name with
+    | .error _ => f
+    | .ok other =>
+      let merged := g.merge other.grain
+      {f with label := f.label.join other.label,grain := if left then merged else merged.fan}
+  else {f with grain := g}
+
+def rightJoinField (outer left : Bool) (d : Label) (f : Field) : Field :=
+  {f with grain := if left then f.grain else f.grain.fan,ty := ⟨f.ty.base,outer || f.ty.nullable⟩, label := if outer then f.label.join d else f.label}
+
+def joinFields (kind : Kind) (a b : TableTy) (ns : List String) (d : Label) :=
+  if kind == .semi || kind == .anti then a.fields else
+  a.fields.map (leftJoinField b ns (a.grain.covers ns) (b.grain.covers ns)) ++
+    (b.fields.filter fun f => !ns.contains f.name).map (rightJoinField kind.outer (a.grain.covers ns) d)
+
+def joinGrain (kind : Kind) (a b : TableTy) (ns : List String) : Except Code Grain :=
+  if kind == .semi || kind == .anti then pure a.grain else do
+    let left := a.grain.covers ns
+    let right := b.grain.covers ns
+    require (match kind with
+      | .one | .leftOne => left && right
+      | .many | .leftMany => left
+      | _ => right)
+    let rest := b.fields.filter fun f => !ns.contains f.name
+    require (rest.all fun f => !a.names.contains f.name)
+    let keys := (if right then a.grain.keys else []) ++ (if left && !kind.outer then b.grain.keys else []) ++
+      a.grain.keys.flatMap (fun l => b.grain.keys.map (l ++ ·))
+    pure (Grain.mk keys ((a.grain.singleton && right) || (!kind.outer && b.grain.singleton && left)))
+
 def joinType (kind : Kind) (a b : TableTy) (ns : List String) : Except Code TableTy := do
   require (!ns.isEmpty)
   let d := ((a.axes.join b.axes).join (← a.labels ns)).join (← b.labels ns)
   for n in ns do require ((← a.lookup n).ty == (← b.lookup n).ty)
   let t := {(a.both d) with outcome := a.outcome.join b.outcome}
-  if kind == .semi || kind == .anti then return t
-  let left := a.grain.covers ns
-  let right := b.grain.covers ns
-  require (match kind with
-    | .one | .leftOne => left && right
-    | .many | .leftMany => left
-    | _ => right)
-  let mut fields := []
-  for f in a.fields do
-    let g := if right then f.grain else f.grain.fan
-    if ns.contains f.name then
-      let other ← b.lookup f.name
-      let merged := g.merge other.grain
-      fields := fields ++ [{f with label := f.label.join other.label,grain := if left then merged else merged.fan}]
-    else fields := fields ++ [{f with grain := g}]
-  for f in b.fields do
-    unless ns.contains f.name do
-      require (!a.names.contains f.name)
-      fields := fields ++ [{f with grain := if left then f.grain else f.grain.fan, ty := ⟨f.ty.base,kind.outer || f.ty.nullable⟩, label := if kind.outer then f.label.join d else f.label}]
-  let keys := (if right then a.grain.keys else []) ++ (if left && !kind.outer then b.grain.keys else []) ++
-    a.grain.keys.flatMap (fun l => b.grain.keys.map (l ++ ·))
-  return {t with fields,grain := ⟨keys,(a.grain.singleton && right) || (!kind.outer && b.grain.singleton && left)⟩}
+  let grain ← joinGrain kind a b ns
+  return {t with fields := joinFields kind a b ns d, grain}
 
 def summaryType (t : TableTy) (j : Nat) (ns : List String) (aggs : List NamedAgg) : Except Code TableTy := do
   require (!aggs.isEmpty)

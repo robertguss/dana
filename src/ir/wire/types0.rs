@@ -77,6 +77,7 @@ impl Wire for TableTy {
         r.open()?;
         let v = Self(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
         r.close()?;
+        unique(v.0.iter().map(|f| &f.0))?;
         Ok(v)
     }
     fn render(&self) -> String {
@@ -118,6 +119,9 @@ impl Wire for Program {
         r.tag("2.0")?;
         let v = Self(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
         r.close()?;
+        unique(v.1.iter().map(|s| &s.0))?;
+        unique(v.3.iter().map(|s| &s.0))?;
+        unique(v.4.iter().map(|t| &t.0))?;
         Ok(v)
     }
     fn render(&self) -> String {
@@ -137,6 +141,9 @@ impl Wire for Source {
         r.open()?;
         let v = Self(r.read()?, r.read()?, r.read()?, r.read()?);
         r.close()?;
+        unique(v.2.iter().map(|c| &c.0))?;
+        unique(v.2.iter().map(|c| &c.1))?;
+        unique(v.3.iter())?;
         Ok(v)
     }
     fn render(&self) -> String {
@@ -144,7 +151,7 @@ impl Wire for Source {
             self.0.render(),
             self.1.render(),
             self.2.render(),
-            keys(&self.3),
+            list(self.3.iter().map(|k| set(k)).collect()),
         ])
     }
 }
@@ -203,6 +210,10 @@ impl Wire for Test {
         r.open()?;
         let v = Self(r.read()?, r.read()?, r.read()?);
         r.close()?;
+        unique(v.1.iter().map(|f| match f {
+            Fake::Secret(k, _) => Err(k),
+            Fake::Rows(i, _) | Fake::Pages(i, _) => Ok(i),
+        }))?;
         Ok(v)
     }
     fn render(&self) -> String {
@@ -276,6 +287,7 @@ impl Wire for Context {
         r.close()?;
         unique(v.4.iter().map(|x| x.0))?;
         unique(v.5.iter().map(|x| x.0))?;
+        unique(v.3.iter().map(check::grant_identity))?;
         Ok(v)
     }
     fn render(&self) -> String {

@@ -68,7 +68,8 @@ pub fn source(p: &Program, i: usize, s: &Source, ctx: Option<&Context>) -> Parse
         require(e.0 == ScalarTy(Base::Bool, false))?
     }
     if db {
-        require(bad.is_none())?
+        let ordering = keys.first().cloned().unwrap_or_else(|| t.names());
+        require(bad.is_none() && t.2.join(&t.labels(&ordering)?) == t.2)?
     } else {
         let b = bad.as_ref().ok_or(Code::Invalid)?;
         let q = ["line", "column", "error_kind"]

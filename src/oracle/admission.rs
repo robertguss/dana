@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 fn classify(s: &Source, r: Record) -> Parsed<std::result::Result<Vec<Value>, (String, Code)>> {
     let v = match r {
         Record::Invalid(n, k) => {
+            if !n.is_empty() && !s.2.iter().any(|c| c.0 == n) {
+                return Err(Code::Invalid);
+            }
             return Ok(Err((
                 n,
                 match k.as_str() {

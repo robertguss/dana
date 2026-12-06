@@ -222,7 +222,10 @@ instance : Wire TableTy where
   put
     | ⟨x0, x1, x2, x3, x4⟩ => .seq [put x0, put x1, put x2, put x3, put x4]
   get
-    | .seq [x0, x1, x2, x3, x4] => do return ⟨(← get x0), (← get x1), (← get x2), (← get x3), (← get x4)⟩
+    | .seq [x0, x1, x2, x3, x4] => do
+      let v : TableTy := ⟨(← get x0), (← get x1), (← get x2), (← get x3), (← get x4)⟩
+      guard (v.fields.map Field.name).Nodup
+      return v
     | _ => none
 
 instance : Wire Pages where
@@ -386,9 +389,14 @@ instance : Wire Column where
 
 instance : Wire Source where
   put
-    | ⟨x0, x1, x2, x3⟩ => .seq [put x0, put x1, put x2, ordered (x3.map putSet)]
+    | ⟨x0, x1, x2, x3⟩ => .seq [put x0, put x1, put x2, .seq (x3.map putSet)]
   get
-    | .seq [x0, x1, x2, x3] => do return ⟨(← get x0), (← get x1), (← get x2), (← get x3)⟩
+    | .seq [x0, x1, x2, x3] => do
+      let v : Source := ⟨(← get x0), (← get x1), (← get x2), (← get x3)⟩
+      guard (v.columns.map Column.name).Nodup
+      guard (v.columns.map Column.raw).Nodup
+      guard v.keys.Nodup
+      return v
     | _ => none
 
 instance : Wire Sink where
@@ -451,6 +459,11 @@ instance : Wire Win where
     | .seq [.atom "rolling-mean", x0, x1] => do return .rollingMean (← get x0) (← get x1)
     | _ => none
 
+def getBindings [Wire α] (x : Sx) : Option (List (String × α)) := do
+  let xs : List (String × α) ← get x
+  guard (xs.map Prod.fst).Nodup
+  return xs
+
 instance : Wire Op where
   put
     | .read x0 x1 => .seq [.atom "read", put x0, put x1]
@@ -480,16 +493,19 @@ instance : Wire Op where
     | .seq [.atom "where", x0, x1] => do return .«where» (← get x0) (← get x1)
     | .seq [.atom "select", x0, x1] => do return .select (← get x0) (← get x1)
     | .seq [.atom "drop", x0, x1] => do return .drop (← get x0) (← get x1)
-    | .seq [.atom "rename", x0, x1] => do return .rename (← get x0) (← get x1)
-    | .seq [.atom "derive", x0, x1] => do return .derive (← get x0) (← get x1)
+    | .seq [.atom "rename", x0, x1] => do
+      let pairs : List (String × String) ← getBindings x1
+      guard (pairs.map Prod.snd).Nodup
+      return .rename (← get x0) pairs
+    | .seq [.atom "derive", x0, x1] => do return .derive (← get x0) (← getBindings x1)
     | .seq [.atom "sort", x0, x1] => do return .«sort» (← get x0) (← get x1)
     | .seq [.atom "limit", x0, x1] => do return .limit (← get x0) (← get x1)
     | .seq [.atom "distinct", x0] => do return .distinct (← get x0)
     | .seq [.atom "dedupe", x0, x1] => do return .dedupe (← get x0) (← get x1)
     | .seq [.atom "join", x0, x1, x2, x3] => do return .join (← get x0) (← get x1) (← get x2) (← get x3)
     | .seq [.atom "union", x0, x1] => do return .union (← get x0) (← get x1)
-    | .seq [.atom "summarize", x0, x1, x2] => do return .summarize (← get x0) (← get x1) (← get x2)
-    | .seq [.atom "window", x0, x1, x2, x3] => do return .window (← get x0) (← get x1) (← get x2) (← get x3)
+    | .seq [.atom "summarize", x0, x1, x2] => do return .summarize (← get x0) (← get x1) (← getBindings x2)
+    | .seq [.atom "window", x0, x1, x2, x3] => do return .window (← get x0) (← get x1) (← get x2) (← getBindings x3)
     | .seq [.atom "wider", x0, x1, x2, x3] => do return .wider (← get x0) (← get x1) (← get x2) (← get x3)
     | .seq [.atom "longer", x0, x1, x2, x3] => do return .longer (← get x0) (← get x1) (← get x2) (← get x3)
     | .seq [.atom "redact", x0, x1] => do return .redact (← get x0) (← get x1)
@@ -531,14 +547,22 @@ instance : Wire Test where
   put
     | ⟨x0, x1, x2⟩ => .seq [put x0, put x1, put x2]
   get
-    | .seq [x0, x1, x2] => do return ⟨(← get x0), (← get x1), (← get x2)⟩
+    | .seq [x0, x1, x2] => do
+      let v : Test := ⟨(← get x0), (← get x1), (← get x2)⟩
+      guard (v.fakes.map fun | .secret k _ => Sum.inl k | .rows i _ | .pages i _ => Sum.inr i).Nodup
+      return v
     | _ => none
 
 instance : Wire Program where
   put
     | ⟨x0, x1, x2, x3, x4⟩ => .seq [.atom "dana-ir", .atom "2.0", putSet x0, put x1, put x2, put x3, put x4]
   get
-    | .seq [.atom "dana-ir", .atom "2.0", x0, x1, x2, x3, x4] => do return ⟨(← get x0), (← get x1), (← get x2), (← get x3), (← get x4)⟩
+    | .seq [.atom "dana-ir", .atom "2.0", x0, x1, x2, x3, x4] => do
+      let v : Program := ⟨(← get x0), (← get x1), (← get x2), (← get x3), (← get x4)⟩
+      guard (v.sources.map Source.name).Nodup
+      guard (v.sinks.map Sink.name).Nodup
+      guard (v.tests.map Test.title).Nodup
+      return v
     | _ => none
 
 instance : Wire Target where
@@ -565,6 +589,13 @@ instance : Wire Grant where
     | .seq [.atom "allow-secret", x0] => do return .allowSecret (← get x0)
     | _ => none
 
+def grantIdentity : Grant → Grant
+  | .allowRead x _ => .allowRead x []
+  | .allowWrite x _ => .allowWrite x []
+  | .allowExport x _ => .allowExport x []
+  | .allowHttps h p k _ _ => .allowHttps h p k [] []
+  | .allowSecret k => .allowSecret k
+
 instance : Wire Context where
   put
     | ⟨x0, x1, x2, x3, x4, x5⟩ => .seq [put x0, put x1, put x2, putSet x3,
@@ -573,6 +604,7 @@ instance : Wire Context where
   get
     | .seq [x0, x1, x2, x3, x4, x5] => do
       let c := Context.mk (← get x0) (← get x1) (← get x2) (← get x3) (← get x4) (← get x5)
+      guard (c.grants.map grantIdentity).Nodup
       guard (c.approvals.map Prod.fst).Nodup
       guard (c.coarser.map Prod.fst).Nodup
       return c
@@ -641,7 +673,12 @@ instance : Wire Result where
     | .ok x0 x1 x2 x3 => .seq [.atom "ok", .atom "2.0", put x0, put x1, put x2, put x3]
     | .error x0 x1 => .seq [.atom "error", .atom "2.0", put x0, put x1]
   get
-    | .seq [.atom "ok", .atom "2.0", x0, x1, x2, x3] => do return .ok (← get x0) (← get x1) (← get x2) (← get x3)
+    | .seq [.atom "ok", .atom "2.0", x0, x1, x2, x3] => do
+      let bags : List Bag ← get x0
+      let intents : List Intent ← get x2
+      guard (bags.map Prod.fst).Nodup
+      guard (intents.map Intent.sink).Nodup
+      return .ok bags (← get x1) intents (← get x3)
     | .seq [.atom "error", .atom "2.0", x0, x1] => do return .error (← get x0) (← get x1)
     | _ => none
 

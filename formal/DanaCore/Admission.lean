@@ -137,8 +137,7 @@ def columnRow (cs : List Column) (vs : List Value) : Prop :=
 
 theorem classified_row (s r vs) (ok : classify s r = .ok (.inr vs)) : columnRow s.columns vs := by
   cases r with
-  | invalid => simp only [classify] at ok; split at ok <;> simp_all
-               split at ok <;> cases ok
+  | invalid => rw [classify] at ok; repeat first | split at ok | cases ok
   | row xs =>
     rw [classify] at ok
     split at ok

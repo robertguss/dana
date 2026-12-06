@@ -20,3 +20,4 @@ jobs:
       - run: rustup component add clippy rustfmt
       - run: make formal
       - run: make oracle
+        if: always()

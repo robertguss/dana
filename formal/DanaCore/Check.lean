@@ -1,46 +1,54 @@
 import DanaCore.PlanType
 namespace DanaCore
 
-def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit := do
-  let t := s.ty.accepted
-  require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
-  let db := match s.ty.adapter with | .db .. => true | _ => false
-  let a := t.all
-  let mut outcome := a
-  if let .https host path _ mode _ := s.ty.adapter then
-    require (!host.isEmpty && path.startsWith "/" && match mode with
-      | .single _ => true
-      | .pageNumber _ size _ _ cap => size > 0 && cap > 0
-      | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
-    outcome := a.join ⟨[],.untrusted⟩
-  require (a.within p.tags && t.outcome == outcome && t.grain == normalize ⟨s.keys,false⟩)
-  for k in s.keys do
-    require (!k.isEmpty)
-    discard <| t.labels k
-    for n in k do require (!(← t.lookup n).ty.nullable)
-  let origins := (introIndex p i .ok).toList.flatMap fun j => (if t.grain.keys.isEmpty then [[]] else t.grain.keys).map (Origin.mk j)
-  let fields ← s.columns.mapM fun col => do
-    require (identifier col.name && (db || (col.label.join t.membership == t.membership &&
-      col.label.join t.order == t.order)) && col.risk != .fannedOut && (!col.person || !col.ty.nullable))
-    return Field.mk col.name col.ty col.label ⟨col.risk,origins⟩ .raw
-  require (fields == t.fields)
-  for col in s.columns do
-    if let some e := col.predicate then require (validExpr fields e && e.ty == ⟨.bool,false⟩)
-  if db then require s.ty.quarantine.isNone
-  else
+def declaredFields (p : Program) (i : Nat) (s : Source) :=
+  let keys := s.ty.accepted.grain.keys
+  let origins := (introIndex p i .ok).toList.flatMap fun j => (if keys.isEmpty then [[]] else keys).map (Origin.mk j)
+  s.columns.map fun col => Field.mk col.name col.ty col.label ⟨col.risk,origins⟩ .raw
+
+def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
+  match s.ty.adapter with
+  | .db .. => none
+  | _ =>
+    let t := s.ty.accepted
     let q := ["line","column","error_kind"].map fun n =>
-      Field.mk n ⟨if n == "line" then .int else .text,false⟩ a
+      Field.mk n ⟨if n == "line" then .int else .text,false⟩ t.all
         ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,["line"]⟩)⟩ .raw
-    require (s.ty.quarantine == some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,outcome⟩)
-  if let some c := ctx then
-    let target := match s.ty.adapter with
-      | .db d n => some (Target.db d n)
-      | .file path => some (Target.file path)
-      | .https .. => none
-    match target with
-    | none => discard <| httpsKeys c s.ty.adapter outcome
-    | some x =>
-      unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw .denied
+    some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,t.outcome⟩
+
+def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit :=
+  if s.ty.accepted.fields != declaredFields p i s || s.ty.quarantine != declaredQuarantine p i s then .error .invalid
+  else do
+    let t := s.ty.accepted
+    require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
+    let db := match s.ty.adapter with | .db .. => true | _ => false
+    let a := t.all
+    let mut outcome := a
+    if let .https host path _ mode _ := s.ty.adapter then
+      require (!host.isEmpty && path.startsWith "/" && match mode with
+        | .single _ => true
+        | .pageNumber _ size _ _ cap => size > 0 && cap > 0
+        | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
+      outcome := a.join ⟨[],.untrusted⟩
+    require (a.within p.tags && t.outcome == outcome && t.grain == normalize ⟨s.keys,false⟩)
+    for k in s.keys do
+      require (!k.isEmpty)
+      discard <| t.labels k
+      for n in k do require (!(← t.lookup n).ty.nullable)
+    if db then require (t.order.join (← t.labels (s.keys.headD t.names)) == t.order)
+    for col in s.columns do
+      require (identifier col.name && (db || (col.label.join t.membership == t.membership &&
+        col.label.join t.order == t.order)) && col.risk != .fannedOut && (!col.person || !col.ty.nullable))
+      if let some e := col.predicate then require (validExpr t.fields e && e.ty == ⟨.bool,false⟩)
+    if let some c := ctx then
+      let target := match s.ty.adapter with
+        | .db d n => some (Target.db d n)
+        | .file path => some (Target.file path)
+        | .https .. => none
+      match target with
+      | none => discard <| httpsKeys c s.ty.adapter outcome
+      | some x =>
+        unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw .denied
 
 def delimited (path : String) : Bool :=
   [".csv",".tsv"].any fun ext => ["",".gz",".zst"].any fun suffix => path.endsWith (ext ++ suffix)
@@ -157,14 +165,13 @@ def numbering (p : Program) : Except Code Unit := do
   let reads := p.plans.filterMap fun q => match q.op with | .read j a => some (j,a) | _ => none
   require reads.Nodup
 
-def grantIdentity : Grant → Grant
-  | .allowRead x _ => .allowRead x []
-  | .allowWrite x _ => .allowWrite x []
-  | .allowExport x _ => .allowExport x []
-  | .allowHttps h p k _ _ => .allowHttps h p k [] []
-  | .allowSecret k => .allowSecret k
+def checkEach (f : α → Except Code Unit) : List α → Except Code Unit
+  | [] => .ok ()
+  | a::xs => match f a with
+    | .error e => .error e
+    | .ok () => checkEach f xs
 
-def checkGraph (p : Program) (ctx : Option Context) : Except Code Unit := do
+def checkHeader (p : Program) (ctx : Option Context) : Except Code Unit := do
   require (["ferpa","financial","health","pii","secret"].all p.tags.contains &&
     p.tags.all (fun n => identifier n && n != "untrusted") &&
     (p.sources.map Source.name).Nodup && (p.sinks.map Sink.name).Nodup)
@@ -173,19 +180,23 @@ def checkGraph (p : Program) (ctx : Option Context) : Except Code Unit := do
     require (c.approvals.all fun a => (p.plans[a.1]?.bind fun q => releasePoint q.op).isSome)
     require (c.coarser.all fun d => c.approvals.any (·.1 == d.1))
   numbering p
-  for (s,i) in p.sources.zipIdx do checkSource p i s ctx
-  for (q,i) in p.plans.zipIdx do
-    require (q.ty == (← inferPlan p i q.op ctx))
+
+def checkPlan (p : Program) (ctx : Option Context) (entry : Plan × Nat) : Except Code Unit :=
+  match inferPlan p entry.2 entry.1.op ctx with
+  | .error e => .error e
+  | .ok ty => require (entry.1.ty == ty)
+
+def checkGraph (p : Program) (ctx : Option Context) : Except Code Unit :=
+  match checkHeader p ctx with
+  | .error e => .error e
+  | .ok () =>
+    match checkEach (fun pair => checkSource p pair.2 pair.1 ctx) p.sources.zipIdx with
+    | .error e => .error e
+    | .ok () => checkEach (checkPlan p ctx) p.plans.zipIdx
 
 def checkTests (p : Program) : Except Code Unit := do
   require (p.tests.map Test.title).Nodup
   for t in p.tests do checkTest p t
-
-def checkEach (f : α → Except Code Unit) : List α → Except Code Unit
-  | [] => .ok ()
-  | a::xs => match f a with
-    | .error e => .error e
-    | .ok () => checkEach f xs
 
 def check (p : Program) (ctx : Option Context) : Except Code Unit :=
   match checkGraph p ctx with

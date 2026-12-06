@@ -391,6 +391,12 @@ impl Wire for Destination {
         }
     }
 }
+fn bindings<T: Wire>(r: &mut Reader) -> Parsed<Vec<(String, T)>> {
+    let xs: Vec<(String, T)> = r.read()?;
+    unique(xs.iter().map(|x| &x.0))?;
+    Ok(xs)
+}
+
 impl Wire for Op {
     fn read(r: &mut Reader) -> Parsed<Self> {
         let grouped = r.peek() == Some(&Token::Open);
@@ -419,12 +425,15 @@ impl Wire for Op {
                 Ok(v)
             }
             (true, "rename") => {
-                let v = Self::Rename(r.read()?, r.read()?);
+                let i = r.read()?;
+                let pairs = bindings(r)?;
+                unique(pairs.iter().map(|x| &x.1))?;
+                let v = Self::Rename(i, pairs);
                 r.close()?;
                 Ok(v)
             }
             (true, "derive") => {
-                let v = Self::Derive(r.read()?, r.read()?);
+                let v = Self::Derive(r.read()?, bindings(r)?);
                 r.close()?;
                 Ok(v)
             }
@@ -459,12 +468,12 @@ impl Wire for Op {
                 Ok(v)
             }
             (true, "summarize") => {
-                let v = Self::Summarize(r.read()?, r.read()?, r.read()?);
+                let v = Self::Summarize(r.read()?, r.read()?, bindings(r)?);
                 r.close()?;
                 Ok(v)
             }
             (true, "window") => {
-                let v = Self::Window(r.read()?, r.read()?, r.read()?, r.read()?);
+                let v = Self::Window(r.read()?, r.read()?, r.read()?, bindings(r)?);
                 r.close()?;
                 Ok(v)
             }

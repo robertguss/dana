@@ -2,6 +2,10 @@
 use std::{fs, process::Command};
 
 fn compare(input: &str, check: &str, expected: &str) -> std::io::Result<()> {
+    compare_modes(input, input, check, expected)
+}
+
+fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io::Result<()> {
     let dir = std::env::temp_dir().join(format!("dana-diff-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{:?}", std::thread::current().id()));
@@ -10,7 +14,7 @@ fn compare(input: &str, check: &str, expected: &str) -> std::io::Result<()> {
         "formal/.lake/build/bin/danacore",
         env!("CARGO_BIN_EXE_dana-oracle"),
     ] {
-        for (cmd, want) in [("fmt", input), ("check", check), ("eval", expected)] {
+        for (cmd, want) in [("fmt", fmt), ("check", check), ("eval", expected)] {
             let out = Command::new(bin).arg(cmd).arg(&path).output()?;
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
@@ -653,3 +657,70 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
 
 #[path = "differential_lean/coverage.rs"]
 mod coverage;
+
+#[test]
+fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use dana::ir::*;
+    let mut r = base_request()?;
+    let l = check::bottom();
+    let keys = vec![vec!["z".to_owned()], vec!["a".to_owned()]];
+    let mut grain = Grain(keys.clone(), false);
+    grain.normalize();
+    let origins = grain
+        .0
+        .iter()
+        .map(|k| Origin(0, k.clone()))
+        .collect::<Vec<_>>();
+    let ty = ScalarTy(Base::Int, false);
+    let names = ["z", "a"];
+    let fields = names
+        .map(|n| {
+            Field(
+                n.into(),
+                ty,
+                l.clone(),
+                ColGrain(Risk::Current, origins.clone()),
+                Gen::Raw,
+            )
+        })
+        .to_vec();
+    let columns = names
+        .map(|n| {
+            Column(
+                n.into(),
+                n.into(),
+                ty,
+                l.clone(),
+                Risk::Current,
+                false,
+                None,
+            )
+        })
+        .to_vec();
+    let t = TableTy(fields, l.clone(), l.clone(), grain, l);
+    r.0.1 = vec![Source(
+        "s".into(),
+        SourceTy(Adapter::Db("db".into(), "items".into()), t.clone(), None),
+        columns,
+        keys,
+    )];
+    r.0.2 = vec![Plan(t, Op::Read(0, Arm::Ok))];
+    r.1.3 = vec![Grant::AllowRead(
+        Target::Db("db".into(), "items".into()),
+        vec![],
+    )];
+    let row = |z, a| vec![Value(ty, Payload::Int(z)), Value(ty, Payload::Int(a))];
+    r.2.0 = vec![Input::RowsInput(
+        0,
+        vec![Record::Row(row(2, 1)), Record::Row(row(1, 2))],
+    )];
+    parity(
+        &r,
+        Result::Ok(
+            vec![(0, vec![row(1, 2), row(2, 1)])],
+            vec![],
+            vec![],
+            vec![],
+        ),
+    )
+}

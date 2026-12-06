@@ -27,7 +27,7 @@ def quoted(s):
 def link_target(header):
     if header is None:
         return "(link ())"
-    matches = re.fullmatch(r'<([^<>\s]+)>\s*;\s*rel="?(next)"?', header)
+    matches = re.fullmatch(r'<([^<>\s]+)>\s*;\s*rel=(?:"next"|next)', header)
     if not matches or re.search(r'%(?![0-9a-fA-F]{2})', matches[1]):
         raise ValueError("invalid Link")
     url = urlsplit(matches[1])

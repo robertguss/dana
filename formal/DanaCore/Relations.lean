@@ -46,10 +46,11 @@ def firstPer (key : List Value → List Value) : Rows → Rows
 termination_by xs => xs.length
 decreasing_by simp_wf; exact Nat.lt_succ_of_le (List.length_filter_le _ _)
 
+def groupKeys (names ns : List String) (rows : Rows) :=
+  if ns.isEmpty then [[]] else firstPer id (rows.map (project names ns))
+
 def partitions (names ns : List String) (rows : Rows) : List (List Value × Rows) :=
-  let key := project names ns
-  let keys := if ns.isEmpty then [[]] else (rows.map key).eraseDups
-  keys.map fun k => (k,rows.filter fun r => key r == k)
+  (groupKeys names ns rows).map fun k => (k,rows.filter fun r => project names ns r == k)
 
 def arguments (names : List String) (aggs : List NamedAgg) (r : List Value) : Except Code (List Payload) :=
   aggs.mapM fun (_,a) => match a.arg with
@@ -82,7 +83,7 @@ def wider (t : TableTy) (n v : String) (cols : List String) (rows : Rows) : Exce
     let cell := (project t.names keep r,c)
     if !cols.contains c || seen.contains cell then throw .pivot
     seen := cell :: seen
-  let keys := (rows.map (project t.names keep)).eraseDups
+  let keys := firstPer id (rows.map (project t.names keep))
   return keys.map fun k => k ++ cols.map fun c =>
     let found := rows.find? fun r => project t.names keep r == k &&
       (project t.names [n] r).map Value.payload == [.text c]
@@ -153,6 +154,23 @@ def suppress (p : Program) (out : TableTy) (bags : Array Rows) (j k : Nat) (pers
     result := result ++ [row]
   return result
 
+def shuffleRows (i : Nat) (xs : Rows) (perms : List Permutation) : Except Code Rows :=
+  match perms.filter (fun (k,n,_) => k == i && n == xs.length) with
+  | [(_,_,perm)] =>
+    if perm.mergeSort == List.range xs.length then .ok (perm.filterMap (fun k => xs[k]?))
+    else .error .invalid
+  | _ => .error .invalid
+
+def whereRows (names : List String) (e : Expr) : Rows → Except Code Rows
+  | [] => .ok []
+  | r::rs =>
+    match evalExpr (names.zip r) e with
+    | .error code => .error code
+    | .ok v =>
+      match whereRows names e rs with
+      | .error code => .error code
+      | .ok rest => .ok (if v.payload == .bool true then r::rest else rest)
+
 def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
     (bags : Array Rows) (perms : List Permutation) (macs : List MacEntry) : Except Code Rows := do
   let rows := fun (j : Nat) => match bags[j]? with
@@ -168,7 +186,7 @@ def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
   | .limit j n => return (← rows j).take n
   | .where j e =>
     let names := (← ty j).names
-    (← rows j).filterM fun r => do return (← evalExpr (names.zip r) e).payload == .bool true
+    whereRows names e (← rows j)
   | .derive j assignments =>
     let names := (← ty j).names
     (← rows j).mapM fun r => do
@@ -190,11 +208,7 @@ def evalPlan (p : Program) (i : Nat) (q : Plan) (inputs : Array (Rows × Rows))
     let names := (← ty j).names
     return (← rows j).map fun r => (names.zip r).map fun (n,v) =>
       if ns.contains n then ⟨⟨.text,false⟩,.text "[REDACTED]"⟩ else v
-  | .shuffle j =>
-    let xs ← rows j
-    let [(_,_,perm)] := perms.filter (fun (k,n,_) => k == i && n == xs.length) | throw .invalid
-    require (perm.mergeSort == List.range xs.length)
-    return perm.filterMap (fun k => xs[k]?)
+  | .shuffle j => shuffleRows i (← rows j) perms
   | .groups j k n mode => suppress p q.ty bags j k n (mode == .drop) none
   | .cells j k n cols => suppress p q.ty bags j k n false (some cols)
   | .declassify j .. => rows j
