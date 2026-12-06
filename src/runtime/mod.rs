@@ -2,6 +2,7 @@
 
 mod args;
 mod db_session;
+pub mod dry_run;
 pub mod explain;
 pub mod infer_schema;
 pub mod schema_sync;

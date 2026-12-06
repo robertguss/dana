@@ -90,6 +90,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("write error: {e}"))
         }
         "run" => dana::runtime::run_cli(&rest),
+        "dry-run" => dana::runtime::dry_run::dry_run_cli(&rest),
         "explain" => dana::runtime::explain::explain_cli(&rest),
         "schema-sync" => dana::runtime::schema_sync::schema_sync_cli(&rest),
         "infer-schema" => dana::runtime::infer_schema::infer_schema_cli(&rest),
@@ -98,7 +99,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: dana <check|format|test|fake|guide|run|explain|schema-sync|infer-schema> [options] [FILE]".into()
+    "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema> [options] [FILE]".into()
 }
 
 fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {
