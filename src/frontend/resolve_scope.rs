@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 use super::ResolveCtx;
-use crate::frontend::{Diagnostic, ast::*};
+use crate::{
+    frontend::{Diagnostic, ast::*},
+    host::{has_no_controls, is_forbidden_scalar},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum FieldScope<'a> {
@@ -86,11 +89,11 @@ pub(crate) fn check_test(ctx: &ResolveCtx<'_>, t: &TestDecl) -> Result<(), Diagn
                 }
             }
             FakeSpec::Secret(key, _, sp) => {
-                if key.is_empty() {
+                if !has_no_controls(key) {
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(*sp),
-                        "fake_secret key name cannot be empty",
+                        "fake_secret key name cannot be empty or contain control characters",
                     ));
                 }
                 if !seen_secrets.insert(key.clone()) {
@@ -184,6 +187,27 @@ pub(crate) fn check_flow_scope(
                             check_expr_scope(ctx, e, &empty, FieldScope::Row)?
                         }
                     }
+                }
+            }
+            VerbKind::Pseudonymize { key, .. } => {
+                if !has_no_controls(key) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(verb.span),
+                        "pseudonymize secret key name cannot be empty or contain control characters",
+                    ));
+                }
+            }
+            VerbKind::Declassify { reason, .. } => {
+                if reason
+                    .chars()
+                    .any(|c| c.is_control() || is_forbidden_scalar(c))
+                {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        Some(verb.span),
+                        "declassify reason cannot contain control characters",
+                    ));
                 }
             }
             _ => (),

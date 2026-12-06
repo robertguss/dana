@@ -75,8 +75,8 @@ fn run() -> Result<(), String> {
                 let txt = std::str::from_utf8(&bytes).ok();
                 d.render(txt)
             })?;
-            let _ = writeln!(io::stdout(), "ok (digest: {})", dana::ir::hex(&unit.digest));
-            Ok(())
+            writeln!(io::stdout(), "ok (digest: {})", dana::ir::hex(&unit.digest))
+                .map_err(|e| format!("write error: {e}"))
         }
         "test" => {
             let (file, policy, lock) = parse_host_args(&rest, "test")?;
@@ -85,8 +85,8 @@ fn run() -> Result<(), String> {
                 let txt = std::str::from_utf8(&bytes).ok();
                 d.render(txt)
             })?;
-            let _ = writeln!(io::stdout(), "ok ({} passed)", summary.passed);
-            Ok(())
+            writeln!(io::stdout(), "ok ({} passed)", summary.passed)
+                .map_err(|e| format!("write error: {e}"))
         }
         _ => Err(usage()),
     }
@@ -186,21 +186,29 @@ fn parse_host_args(
     let file =
         file.ok_or_else(|| format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] FILE"))?;
 
-    if policy_paths.is_empty()
-        && let Some(env_pol) = env::var_os("DANA_POLICY")
+    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
+    if let Some(env_pol) = env::var_os("DANA_POLICY")
         && !env_pol.is_empty()
     {
-        policy_paths.extend(env::split_paths(&env_pol));
+        all_policy_paths.extend(env::split_paths(&env_pol));
     }
-    if lock_path.is_none()
-        && let Some(env_lock) = env::var_os("DANA_LOCK")
+    all_policy_paths.extend(policy_paths);
+
+    if let Some(env_lock) = env::var_os("DANA_LOCK")
         && !env_lock.is_empty()
     {
-        lock_path = Some(PathBuf::from(env_lock));
+        let env_lp = PathBuf::from(env_lock);
+        match &lock_path {
+            Some(cli_lp) if cli_lp != &env_lp => {
+                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
+            }
+            None => lock_path = Some(env_lp),
+            _ => {}
+        }
     }
 
-    let mut parsed_policies = Vec::with_capacity(policy_paths.len());
-    for p in policy_paths {
+    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
+    for p in all_policy_paths {
         let bytes =
             fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
         let pol =

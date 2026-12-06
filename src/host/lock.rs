@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{
-    HostError, Scanner, is_valid_https_host, is_valid_https_path, is_valid_rel_path,
-    validate_source_utf8,
+    HostError, Scanner, has_no_controls, is_supported_file_path, is_valid_https_host,
+    is_valid_https_path, validate_source_utf8,
 };
 use crate::ir::{Base, Trust, Wire, quote};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,9 +12,42 @@ pub enum DbEngine {
     Sqlite,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeType {
+    Bigint,
+    Integer,
+    Numeric,
+    Double,
+    Real,
+    Boolean,
+    Text,
+    Blob,
+    Bytea,
+    Date,
+    Timestamptz,
+    DurationUs,
+}
+
+impl NativeType {
+    pub fn base(self) -> Base {
+        match self {
+            Self::Bigint | Self::Integer => Base::Int,
+            Self::Numeric => Base::Decimal,
+            Self::Double | Self::Real => Base::Float,
+            Self::Boolean => Base::Bool,
+            Self::Text => Base::Text,
+            Self::Blob | Self::Bytea => Base::Bytes,
+            Self::Date => Base::Date,
+            Self::Timestamptz => Base::Timestamp,
+            Self::DurationUs => Base::Duration,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColLock {
     pub name: String,
+    pub native_type: NativeType,
     pub base: Base,
     pub nullable: bool,
     pub tags: Vec<String>,
@@ -134,8 +167,8 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                     let _ = s.read_ident()?;
                     need_space(&mut s)?;
                     let tbl_name = s.read_string()?;
-                    if tbl_name.is_empty() {
-                        return Err(HostError::new(s.line, "table name cannot be empty"));
+                    if !has_no_controls(&tbl_name) {
+                        return Err(HostError::new(s.line, "invalid table name in lock"));
                     }
                     if let Some(prev) = &prev_table
                         && quote(prev) >= quote(&tbl_name)
@@ -146,7 +179,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                         ));
                     }
                     prev_table = Some(tbl_name.clone());
-                    let entry = parse_entry_block(&mut s)?;
+                    let entry = parse_entry_block(&mut s, Some(engine))?;
                     tables.insert(tbl_name, entry);
                 }
                 if tables.is_empty() {
@@ -167,8 +200,11 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 section_stage = 1;
                 need_space(&mut s)?;
                 let path = s.read_string()?;
-                if !is_valid_rel_path(&path) {
-                    return Err(HostError::new(s.line, "invalid relative file path in lock"));
+                if !is_supported_file_path(&path) {
+                    return Err(HostError::new(
+                        s.line,
+                        "invalid or unsupported relative file path in lock",
+                    ));
                 }
                 if let Some(prev) = &prev_file
                     && quote(prev) >= quote(&path)
@@ -179,7 +215,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                     ));
                 }
                 prev_file = Some(path.clone());
-                let entry = parse_entry_block(&mut s)?;
+                let entry = parse_entry_block(&mut s, None)?;
                 lock.files.insert(path, entry);
             }
             "https" => {
@@ -203,7 +239,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                     ));
                 }
                 prev_https = Some((host.clone(), path.clone()));
-                let entry = parse_entry_block(&mut s)?;
+                let entry = parse_entry_block(&mut s, None)?;
                 lock.https.insert((host, path), entry);
             }
             other => {
@@ -236,7 +272,10 @@ fn need_space(s: &mut Scanner<'_>) -> Result<(), HostError> {
     }
 }
 
-fn parse_entry_block(s: &mut Scanner<'_>) -> Result<EntryLock, HostError> {
+fn parse_entry_block(
+    s: &mut Scanner<'_>,
+    engine: Option<DbEngine>,
+) -> Result<EntryLock, HostError> {
     s.skip_ws();
     s.expect_byte(b'{')?;
     s.skip_ws();
@@ -267,35 +306,52 @@ fn parse_entry_block(s: &mut Scanner<'_>) -> Result<EntryLock, HostError> {
         if s.eat_byte(b'}') {
             break;
         }
-        let ident = s.read_ident()?;
-        if ident == "key" && {
-            let mut look = Scanner::new(s.rest(), s.line);
-            look.skip_ws();
-            look.peek_byte() == Some(b'(')
-        } {
-            in_keys = true;
-            s.skip_ws();
-            let key = parse_key_tuple(s, &columns)?;
-            let rendered = key.render();
-            if let Some(prev) = &prev_key_wire
-                && prev >= &rendered
-            {
+        let col_name = if s.peek_byte() == Some(b'"') {
+            let raw = s.read_string()?;
+            if !has_no_controls(&raw) {
                 return Err(HostError::new(
                     s.line,
-                    "key tuples must be strictly sorted by encoded name sequence",
+                    "column name cannot be empty or contain control characters",
                 ));
             }
-            prev_key_wire = Some(rendered);
-            keys.push(key);
-            continue;
-        }
-        if in_keys {
-            return Err(HostError::new(
-                s.line,
-                "column declarations cannot follow key tuples",
-            ));
-        }
-        let col_name = ident.to_owned();
+            if in_keys {
+                return Err(HostError::new(
+                    s.line,
+                    "column declarations cannot follow key tuples",
+                ));
+            }
+            raw
+        } else {
+            let ident = s.read_ident()?;
+            if ident == "key" && {
+                let mut look = Scanner::new(s.rest(), s.line);
+                look.skip_ws();
+                look.peek_byte() == Some(b'(')
+            } {
+                in_keys = true;
+                s.skip_ws();
+                let key = parse_key_tuple(s, &columns)?;
+                let rendered = key.render();
+                if let Some(prev) = &prev_key_wire
+                    && prev >= &rendered
+                {
+                    return Err(HostError::new(
+                        s.line,
+                        "key tuples must be strictly sorted by encoded name sequence",
+                    ));
+                }
+                prev_key_wire = Some(rendered);
+                keys.push(key);
+                continue;
+            }
+            if in_keys {
+                return Err(HostError::new(
+                    s.line,
+                    "column declarations cannot follow key tuples",
+                ));
+            }
+            ident.to_owned()
+        };
         if !seen_cols.insert(col_name.clone()) {
             return Err(HostError::new(
                 s.line,
@@ -305,11 +361,11 @@ fn parse_entry_block(s: &mut Scanner<'_>) -> Result<EntryLock, HostError> {
         s.skip_ws();
         s.expect_byte(b':')?;
         s.skip_ws();
-        let base = parse_native_type(s)?;
+        let native_type = parse_native_type(s, engine)?;
         s.skip_hspace();
         let nullable = s.eat_byte(b'?');
         s.skip_ws();
-        let col = parse_col_attrs(s, col_name, base, nullable)?;
+        let col = parse_col_attrs(s, col_name, native_type, nullable)?;
         columns.push(col);
     }
 
@@ -368,31 +424,56 @@ fn parse_sorted_tag_list(s: &mut Scanner<'_>) -> Result<Vec<String>, HostError> 
     }
 }
 
-fn parse_native_type(s: &mut Scanner<'_>) -> Result<Base, HostError> {
+fn parse_native_type(
+    s: &mut Scanner<'_>,
+    engine: Option<DbEngine>,
+) -> Result<NativeType, HostError> {
     let ty = s.read_ident()?;
-    match ty {
-        "bigint" | "integer" => Ok(Base::Int),
-        "numeric" => Ok(Base::Decimal),
-        "double" | "real" => Ok(Base::Float),
-        "boolean" => Ok(Base::Bool),
-        "text" => Ok(Base::Text),
-        "blob" | "bytea" => Ok(Base::Bytes),
-        "date" => Ok(Base::Date),
-        "timestamptz" => Ok(Base::Timestamp),
-        "duration_us" => Ok(Base::Duration),
-        _ => Err(HostError::new(
-            s.line,
-            format!("unknown native lock type '{ty}'"),
-        )),
+    let nt = match ty {
+        "bigint" => NativeType::Bigint,
+        "integer" => NativeType::Integer,
+        "numeric" => NativeType::Numeric,
+        "double" => NativeType::Double,
+        "real" => NativeType::Real,
+        "boolean" => NativeType::Boolean,
+        "text" => NativeType::Text,
+        "blob" => NativeType::Blob,
+        "bytea" => NativeType::Bytea,
+        "date" => NativeType::Date,
+        "timestamptz" => NativeType::Timestamptz,
+        "duration_us" => NativeType::DurationUs,
+        _ => {
+            return Err(HostError::new(
+                s.line,
+                format!("unknown native lock type '{ty}'"),
+            ));
+        }
+    };
+    match (engine, nt) {
+        (Some(DbEngine::Postgres), NativeType::Blob) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'blob' is not valid in postgres lock entry (use 'bytea')",
+            ));
+        }
+        (Some(DbEngine::Sqlite), NativeType::Bytea) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'bytea' is not valid in sqlite lock entry (use 'blob')",
+            ));
+        }
+        _ => {}
     }
+    Ok(nt)
 }
 
 fn parse_col_attrs(
     s: &mut Scanner<'_>,
     name: String,
-    base: Base,
+    native_type: NativeType,
     nullable: bool,
 ) -> Result<ColLock, HostError> {
+    let base = native_type.base();
     s.expect_byte(b'[')?;
     s.skip_ws();
     let mut tags: Vec<String> = Vec::new();
@@ -479,6 +560,7 @@ fn parse_col_attrs(
 
     Ok(ColLock {
         name,
+        native_type,
         base,
         nullable,
         tags,
@@ -495,7 +577,11 @@ fn parse_key_tuple(s: &mut Scanner<'_>, columns: &[ColLock]) -> Result<Vec<Strin
     loop {
         s.skip_ws();
         s.expect_byte(b'.')?;
-        let name = s.read_ident()?.to_owned();
+        let name = if s.peek_byte() == Some(b'"') {
+            s.read_string()?
+        } else {
+            s.read_ident()?.to_owned()
+        };
         let Some(col) = columns.iter().find(|c| c.name == name) else {
             return Err(HostError::new(
                 s.line,

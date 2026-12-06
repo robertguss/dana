@@ -70,7 +70,13 @@ fn examples_check_test_format_fake_and_match_lean_parity() -> Result<(), String>
         assert_eq!(summary.protected, expect_protected, "{path}");
 
         let live = live_env_for(&unit.program, &unit.test_envs[0])?;
-        let req = unit.to_request(live);
+        let req_no_export = unit.to_request(live.clone(), false);
+        assert_eq!(
+            check(&req_no_export.0, Some(&req_no_export.1)).is_err(),
+            expect_protected,
+            "{path} export gate"
+        );
+        let req = unit.to_request(live, true);
         let wire_bytes = encode(&req);
         let wire_path = temp_dir.join(Path::new(path).file_name().ok_or("bad example filename")?);
         fs::write(&wire_path, &wire_bytes).map_err(|e| e.to_string())?;

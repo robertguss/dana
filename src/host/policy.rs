@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{
-    HostError, Scanner, is_ident, is_valid_digest_hex, is_valid_https_host, is_valid_https_path,
-    is_valid_rel_path, validate_source_utf8,
+    HostError, Scanner, has_no_controls, is_ident, is_supported_file_path, is_valid_digest_hex,
+    is_valid_https_host, is_valid_https_path, validate_source_utf8,
 };
 use crate::ir::{Grant, Target};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,15 +114,18 @@ pub fn intersect_policies(policies: &[Policy]) -> Policy {
             .releases
             .iter()
             .filter_map(|(k, v)| {
-                p.releases.get(k).map(|o| {
-                    (
-                        k.clone(),
-                        ReleaseGrant {
-                            coarser: v.coarser.intersection(&o.coarser).cloned().collect(),
-                            tags: v.tags.intersection(&o.tags).cloned().collect(),
-                        },
-                    )
-                })
+                let o = p.releases.get(k)?;
+                let tags: BTreeSet<String> = v.tags.intersection(&o.tags).cloned().collect();
+                if tags.is_empty() && !v.tags.is_empty() && !o.tags.is_empty() {
+                    return None;
+                }
+                Some((
+                    k.clone(),
+                    ReleaseGrant {
+                        coarser: v.coarser.intersection(&o.coarser).cloned().collect(),
+                        tags,
+                    },
+                ))
             })
             .collect();
     }
@@ -254,8 +257,8 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
             need_hspace(s)?;
             let cred = if s.peek_byte() == Some(b'"') {
                 let c = s.read_string()?;
-                if c.is_empty() {
-                    return Err(HostError::new(s.line, "empty credential name in policy"));
+                if !has_no_controls(&c) {
+                    return Err(HostError::new(s.line, "invalid credential name in policy"));
                 }
                 Some(c)
             } else if s.read_ident()? == "none" {
@@ -296,8 +299,11 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
             }
             need_hspace(s)?;
             let reason = s.read_string()?;
-            if reason.trim().is_empty() {
-                return Err(HostError::new(s.line, "release reason cannot be blank"));
+            if !has_no_controls(&reason) || reason.trim().is_empty() {
+                return Err(HostError::new(
+                    s.line,
+                    "release reason cannot be blank or contain control characters",
+                ));
             }
             need_hspace(s)?;
             let mut coarser = BTreeSet::new();
@@ -324,8 +330,8 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
         }
         "secret" => {
             let name = s.read_string()?;
-            if name.is_empty() {
-                return Err(HostError::new(s.line, "secret name cannot be empty"));
+            if !has_no_controls(&name) {
+                return Err(HostError::new(s.line, "invalid secret name in policy"));
             }
             if !policy.secrets.insert(name) {
                 return Err(HostError::new(s.line, "duplicate allow secret directive"));
@@ -347,10 +353,10 @@ fn parse_target(s: &mut Scanner<'_>) -> Result<Target, HostError> {
     match kind {
         "file" => {
             let path = s.read_string()?;
-            if !is_valid_rel_path(&path) {
+            if !is_supported_file_path(&path) {
                 return Err(HostError::new(
                     s.line,
-                    "invalid relative file path in policy",
+                    "invalid or unsupported relative file path in policy",
                 ));
             }
             Ok(Target::File(path))
@@ -362,8 +368,8 @@ fn parse_target(s: &mut Scanner<'_>) -> Result<Target, HostError> {
             }
             need_hspace(s)?;
             let table = s.read_string()?;
-            if table.is_empty() {
-                return Err(HostError::new(s.line, "empty table name in policy"));
+            if !has_no_controls(&table) {
+                return Err(HostError::new(s.line, "invalid table name in policy"));
             }
             Ok(Target::Db(conn, table))
         }
@@ -397,8 +403,11 @@ fn parse_string_list(
 ) -> Result<BTreeSet<String>, HostError> {
     parse_bracket_list(s, allow_empty, |sc| {
         let v = sc.read_string()?;
-        if v.is_empty() {
-            return Err(HostError::new(sc.line, "empty string item in policy list"));
+        if !has_no_controls(&v) {
+            return Err(HostError::new(
+                sc.line,
+                "invalid string item in policy list",
+            ));
         }
         Ok(v)
     })

@@ -8,7 +8,7 @@ grammar:
 	python3 grammar/check.py
 
 clean:
-	rm -rf build/grammar
+	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
 
 .PHONY: lean-bin formal oracle frontend check-phase1 check-phase2
 lean-bin:
@@ -27,19 +27,23 @@ formal: lean-bin
 oracle: lean-bin
 	python3 tests/audit_sources.py
 	cargo fmt --all -- --check
-	cargo clippy --all-targets -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-	cargo test --all-targets
+	cargo clippy --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+	cargo test --locked --all-targets
 
 frontend:
-	cargo build --bin dana
+	cargo build --locked --bin dana
+	mkdir -p build
 	./target/debug/dana guide > /dev/null
 	for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
 		./target/debug/dana check "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
 		./target/debug/dana test "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
-		./target/debug/dana format "$$f" > /dev/null; \
+		./target/debug/dana format "$$f" > build/fmt1.dana; \
+		./target/debug/dana format build/fmt1.dana > build/fmt2.dana; \
+		cmp build/fmt1.dana build/fmt2.dana; \
 		./target/debug/dana fake "$$f" --rows 2 --seed 7 > /dev/null; \
 	done
+	rm -f build/fmt1.dana build/fmt2.dana
 
 check-phase1: grammar formal oracle
 

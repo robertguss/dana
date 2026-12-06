@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 use super::{Diagnostic, Span, ast::*, literal::parse_pos_usize};
-use crate::host::{is_valid_https_host, is_valid_https_path, is_valid_rel_path};
+use crate::host::{
+    has_no_controls, is_supported_file_path, is_valid_https_host, is_valid_https_path,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "resolve_scope.rs"]
@@ -204,6 +206,16 @@ fn check_schema(ctx: &ResolveCtx<'_>, s: &SchemaDecl) -> Result<(), Diagnostic> 
             ));
         }
         let raw = f.alias.as_deref().unwrap_or(&f.name.name).to_owned();
+        if !has_no_controls(&raw) {
+            return Err(Diagnostic::new(
+                "E0101",
+                Some(f.span),
+                format!(
+                    "invalid raw column alias on field '{}' in schema '{}'",
+                    f.name.name, s.name.name
+                ),
+            ));
+        }
         if !raws.insert(raw.clone()) {
             return Err(Diagnostic::new(
                 "E0101",
@@ -318,20 +330,20 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
     }
     match &s.input {
         InputSpec::Db { table, span, .. } => {
-            if table.is_empty() {
+            if !has_no_controls(table) {
                 return Err(Diagnostic::new(
                     "E0101",
                     Some(*span),
-                    "database table name cannot be empty",
+                    "database table name cannot be empty or contain control characters",
                 ));
             }
         }
         InputSpec::File { path, span } => {
-            if !is_valid_rel_path(path) {
+            if !is_supported_file_path(path) {
                 return Err(Diagnostic::new(
                     "E0203",
                     Some(*span),
-                    "invalid relative file path in source",
+                    "invalid or unsupported relative file path in source",
                 ));
             }
         }
@@ -358,20 +370,20 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                 ));
             }
             if let Some(sec) = auth_secret
-                && sec.is_empty()
+                && !has_no_controls(sec)
             {
                 return Err(Diagnostic::new(
                     "E0203",
                     Some(*span),
-                    "secret name cannot be empty",
+                    "secret name cannot be empty or contain control characters",
                 ));
             }
             match paginate {
-                PagesSpec::Single { items, .. } if items.is_empty() => {
+                PagesSpec::Single { items, .. } if !has_no_controls(items) => {
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(*span),
-                        "items key cannot be empty",
+                        "items key cannot be empty or contain control characters",
                     ));
                 }
                 PagesSpec::PageNumber {
@@ -384,11 +396,14 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                 } => {
                     parse_pos_usize(&per_page.raw, Some(per_page.span))?;
                     parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if param.is_empty() || items.is_empty() || has_more.is_empty() {
+                    if !has_no_controls(param)
+                        || !has_no_controls(items)
+                        || !has_no_controls(has_more)
+                    {
                         return Err(Diagnostic::new(
                             "E0101",
                             Some(*span),
-                            "pagination field name cannot be empty",
+                            "pagination field name cannot be empty or contain control characters",
                         ));
                     }
                 }
@@ -400,11 +415,12 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                     ..
                 } => {
                     parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if param.is_empty() || items.is_empty() || next.is_empty() {
+                    if !has_no_controls(param) || !has_no_controls(items) || !has_no_controls(next)
+                    {
                         return Err(Diagnostic::new(
                             "E0101",
                             Some(*span),
-                            "pagination field name cannot be empty",
+                            "pagination field name cannot be empty or contain control characters",
                         ));
                     }
                 }
@@ -412,11 +428,11 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                     items, max_pages, ..
                 } => {
                     parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if items.is_empty() {
+                    if !has_no_controls(items) {
                         return Err(Diagnostic::new(
                             "E0101",
                             Some(*span),
-                            "items key cannot be empty",
+                            "items key cannot be empty or contain control characters",
                         ));
                     }
                 }
@@ -480,11 +496,11 @@ fn check_sink(ctx: &ResolveCtx<'_>, s: &SinkDecl) -> Result<(), Diagnostic> {
         DestSpec::File {
             path, allows, span, ..
         } => {
-            if !is_valid_rel_path(path) {
+            if !is_supported_file_path(path) {
                 return Err(Diagnostic::new(
                     "E0202",
                     Some(*span),
-                    "invalid relative sink file path",
+                    "invalid or unsupported relative sink file path",
                 ));
             }
             if let Some(tags) = allows {
@@ -497,11 +513,11 @@ fn check_sink(ctx: &ResolveCtx<'_>, s: &SinkDecl) -> Result<(), Diagnostic> {
             span,
             ..
         } => {
-            if table.is_empty() {
+            if !has_no_controls(table) {
                 return Err(Diagnostic::new(
                     "E0101",
                     Some(*span),
-                    "destination table name cannot be empty",
+                    "destination table name cannot be empty or contain control characters",
                 ));
             }
             if let Some(tags) = allows {

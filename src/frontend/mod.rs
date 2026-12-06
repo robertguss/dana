@@ -70,9 +70,11 @@ impl Diagnostic {
             }
             _ => String::new(),
         };
-        let mut out = format!("error[{}]: {}{}", self.code, loc, self.message);
+        let msg = crate::host::sanitize_display(&self.message);
+        let mut out = format!("error[{}]: {}{msg}", self.code, loc);
         if let Some(hint) = &self.hint {
-            out.push_str(&format!("\nhint: {hint}"));
+            let clean_hint = crate::host::sanitize_display(hint);
+            out.push_str(&format!("\nhint: {clean_hint}"));
         }
         out
     }
@@ -105,13 +107,10 @@ pub struct CheckedUnit {
 }
 
 impl CheckedUnit {
-    pub fn to_request(&self, live_env: Environment) -> Request {
-        Request(
-            self.program.clone(),
-            self.context.clone(),
-            live_env,
-            self.test_envs.clone(),
-        )
+    pub fn to_request(&self, live_env: Environment, allow_export: bool) -> Request {
+        let mut ctx = self.context.clone();
+        ctx.2 = allow_export;
+        Request(self.program.clone(), ctx, live_env, self.test_envs.clone())
     }
 }
 

@@ -21,10 +21,11 @@ impl HostError {
 
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let clean = sanitize_display(&self.message);
         if self.line == 0 {
-            write!(f, "{}", self.message)
+            write!(f, "{clean}")
         } else {
-            write!(f, "line {}: {}", self.line, self.message)
+            write!(f, "line {}: {clean}", self.line)
         }
     }
 }
@@ -78,27 +79,130 @@ pub fn is_ident(s: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+pub fn has_no_controls(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_control() || is_forbidden_scalar(c))
+}
+
+pub fn sanitize_display(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_forbidden_scalar(c) => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn is_valid_rel_path(path: &str) -> bool {
-    !path.is_empty()
+    has_no_controls(path)
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
 }
 
+pub fn is_supported_file_path(path: &str) -> bool {
+    const EXTS: [&str; 9] = [
+        ".csv.gz", ".tsv.gz", ".csv.zst", ".tsv.zst", ".parquet", ".jsonl", ".json", ".csv", ".tsv",
+    ];
+    if !is_valid_rel_path(path) {
+        return false;
+    }
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    EXTS.iter()
+        .find_map(|ext| leaf.strip_suffix(ext))
+        .is_some_and(|stem| !stem.is_empty())
+}
+
 pub fn is_valid_https_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host
-            .bytes()
-            .any(|b| b <= 32 || matches!(b, b'/' | b'?' | b'#' | b':' | b'@' | b'\\'))
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    !tld.bytes().all(|b| b.is_ascii_digit())
+        && !matches!(tld, "localhost" | "local" | "internal" | "invalid")
+}
+
+fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    let h = match hi {
+        b'0'..=b'9' => hi - b'0',
+        b'a'..=b'f' => hi - b'a' + 10,
+        b'A'..=b'F' => hi - b'A' + 10,
+        _ => return None,
+    };
+    let l = match lo {
+        b'0'..=b'9' => lo - b'0',
+        b'a'..=b'f' => lo - b'a' + 10,
+        b'A'..=b'F' => lo - b'A' + 10,
+        _ => return None,
+    };
+    Some((h << 4) | l)
 }
 
 pub fn is_valid_https_path(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.contains('\\')
-        && !path
-            .bytes()
-            .any(|b| b <= 32 || matches!(b, b'?' | b'#' | b'@'))
-        && !path.split('/').any(|seg| seg == "..")
+    if !path.starts_with('/') {
+        return false;
+    }
+    if !path
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'\\' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+    if path == "/" {
+        return true;
+    }
+    for seg in path[1..].split('/') {
+        if matches!(seg, "" | "." | "..") {
+            return false;
+        }
+        let sb = seg.as_bytes();
+        let mut decoded = Vec::with_capacity(sb.len());
+        let mut i = 0;
+        while i < sb.len() {
+            if sb[i] == b'%' {
+                if i + 2 >= sb.len() {
+                    return false;
+                }
+                let Some(byte) = decode_hex_pair(sb[i + 1], sb[i + 2]) else {
+                    return false;
+                };
+                if byte <= 0x20 || byte == 0x7F || matches!(byte, b'/' | b'\\') {
+                    return false;
+                }
+                decoded.push(byte);
+                i += 3;
+            } else {
+                decoded.push(sb[i]);
+                i += 1;
+            }
+        }
+        if decoded.as_slice() == b"." || decoded.as_slice() == b".." {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn is_valid_digest_hex(s: &str) -> bool {

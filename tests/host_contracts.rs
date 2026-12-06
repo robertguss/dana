@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use dana::host::{
-    lock::{DbEngine, parse_lock},
+    lock::{DbEngine, NativeType, parse_lock},
     policy::{Policy, intersect_policies, parse_policy},
 };
 use dana::ir::{Base, Target, Trust};
@@ -64,6 +64,7 @@ fn example_policy_and_lock_parse_accurately() -> Result<(), String> {
     assert_eq!(students.order, vec!["ferpa", "pii"]);
     assert_eq!(students.keys, vec![vec!["student_id"]]);
     let sid = students.col("student_id").ok_or("missing student_id")?;
+    assert_eq!(sid.native_type, NativeType::Bigint);
     assert_eq!(sid.base, Base::Int);
     assert!(!sid.nullable);
     assert!(sid.person_id);
@@ -155,6 +156,17 @@ allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     assert_eq!(rel.tags, set(&["ferpa"]));
 
     assert_eq!(intersect_policies(&[]), Policy::default());
+
+    let pa = parse_policy(
+        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"suppression\" [pii]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let pb = parse_policy(
+        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"suppression\" [ferpa]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let disjoint = intersect_policies(&[pa, pb]);
+    assert!(disjoint.releases.is_empty());
     Ok(())
 }
 
@@ -164,7 +176,7 @@ fn policy_parser_rejects_malformed_and_duplicate_directives() {
     let dup_rel = format!(
         "allow release \"{digest}\" \"audit\" [pii]\nallow release \"{digest}\" \"audit\" [ferpa]\n"
     );
-    let cases: [&[u8]; 16] = [
+    let cases: &[&[u8]] = &[
         b"min_group_size 0\n",
         b"min_group_size 5\nmin_group_size 6\n",
         b"forbid manual_declassify\nforbid manual_declassify\n",
@@ -181,6 +193,15 @@ fn policy_parser_rejects_malformed_and_duplicate_directives() {
         dup_rel.as_bytes(),
         b"allow write stdout []\n",
         b"\xef\xbb\xbfmin_group_size 5\n",
+        b"allow read file \"raw.exe\" []\n",
+        b"allow read file \"report.CSV\" []\n",
+        b"allow read file \"evil\\nname.csv\" []\n",
+        b"allow https \"169.254.169.254\" \"/latest\" none []\n",
+        b"allow https \"localhost\" \"/v1\" none []\n",
+        b"allow https \"API.EXAMPLE.ORG\" \"/v1\" none []\n",
+        b"allow https \"api.example.org\" \"/v1/%2e%2e/admin\" none []\n",
+        b"allow https \"api.example.org\" \"//v1\" none []\n",
+        b"allow secret \"bad\\nkey\"\n",
     ];
     for case in cases {
         assert!(
@@ -192,8 +213,8 @@ fn policy_parser_rejects_malformed_and_duplicate_directives() {
 }
 
 #[test]
-fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() {
-    let cases: [&[u8]; 13] = [
+fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() -> Result<(), String> {
+    let cases: &[&[u8]] = &[
         b"database B postgres\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\ndatabase A postgres\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
         b"database A postgres\ntable \"b\" {\n  row []\n  order []\n  id: bigint []\n}\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
         b"file \"a.csv\" {\n  row []\n  order []\n  id: bigint []\n}\ndatabase A postgres\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
@@ -207,6 +228,11 @@ fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() {
         b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: bigint []\n  key(.missing)\n}\n",
         b"file \"../escape.csv\" {\n  row []\n  order []\n  a: bigint []\n}\n",
         b"file \"a.csv\" {\n  row []\n  order []\n  a: varchar []\n}\n",
+        b"file \"raw.exe\" {\n  row []\n  order []\n  a: bigint []\n}\n",
+        b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: blob []\n}\n",
+        b"database A sqlite\ntable \"t\" {\n  row []\n  order []\n  a: bytea []\n}\n",
+        b"https \"127.0.0.1\" \"/v1\" {\n  row []\n  order []\n  a: bigint []\n}\n",
+        b"https \"api.example.org\" \"/v1/%2e%2e/x\" {\n  row []\n  order []\n  a: bigint []\n}\n",
     ];
     for case in cases {
         assert!(
@@ -230,6 +256,30 @@ table \"t\" {
   key(.id)
 }
 ";
-    let parsed = parse_lock(ok_lock).map_err(|e| e.to_string());
-    assert!(parsed.is_ok(), "expected valid lock: {parsed:?}");
+    let parsed = parse_lock(ok_lock).map_err(|e| e.to_string())?;
+    assert_eq!(
+        parsed
+            .lookup_db("Alpha", "t")
+            .and_then(|t| t.col("id"))
+            .map(|c| c.native_type),
+        Some(NativeType::Integer)
+    );
+
+    let quoted_col_lock = b"\
+file \"payroll.csv\" {
+  row []
+  order []
+  \"Employee ID\": bigint [pii, person_id]
+  \"Gross Pay\": numeric ? [financial]
+  key(.\"Employee ID\")
+}
+";
+    let qp = parse_lock(quoted_col_lock).map_err(|e| e.to_string())?;
+    let pay = qp.lookup_file("payroll.csv").ok_or("missing payroll.csv")?;
+    assert_eq!(pay.keys, vec![vec!["Employee ID"]]);
+    assert_eq!(
+        pay.col("Gross Pay").map(|c| (c.base, c.nullable)),
+        Some((Base::Decimal, true))
+    );
+    Ok(())
 }
