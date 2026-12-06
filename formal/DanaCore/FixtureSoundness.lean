@@ -40,9 +40,9 @@ theorem fixture_admission (ctx t i ss xs l inputs)
       cases ok
       exact framed_cons (.inr (source_admitted _ _ _ _ _ _ source)) (ih _ _ _ _ eq)
 
-theorem typed_push {p bags q rows} (prior : typedBags p bags)
-    (lookup : p.plans[bags.size]? = some q) (typed : typedBag q.ty rows) :
-    typedBags p (bags.push rows) := by
+theorem invariant_push {p bags q rows inv} (prior : bagsSatisfy p bags inv)
+    (lookup : p.plans[bags.size]? = some q) (typed : inv bags.size q rows) :
+    bagsSatisfy p (bags.push rows) inv := by
   intro i xs found
   by_cases lt : i < bags.size
   · rw [Array.getElem?_push_lt lt] at found
@@ -54,6 +54,10 @@ theorem typed_push {p bags q rows} (prior : typedBags p bags)
   simp at found
   subst xs
   exact ⟨q,lookup,typed⟩
+
+theorem typed_push {p bags q rows} (prior : typedBags p bags)
+    (lookup : p.plans[bags.size]? = some q) (typed : typedBag q.ty rows) :
+    typedBags p (bags.push rows) := invariant_push prior lookup typed
 
 theorem fixture_step (p ctx env inputs bags q rows)
     (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
@@ -72,10 +76,14 @@ theorem fixture_step (p ctx env inputs bags q rows)
     exact ⟨unique,fun x hx => aligned_relabel (typed x hx) (by rw [fields,types])⟩
   · exact checked_step _ _ _ _ _ _ _ _ _ checked admitted parents inferred run
 
-theorem fixture_prefix (p ctx env inputs needed remaining bags l)
-    (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
-    (prior : typedBags p bags) (suffix : p.plans.drop bags.size = remaining) :
-    typedBags p (testPrefix p env inputs needed remaining bags l).bags := by
+theorem fixture_induction (p ctx env inputs needed remaining bags l inv)
+    (checked : check p ctx = .ok ())
+    (empty : ∀ i q, inferPlan p i q.op ctx = .ok q.ty → inv i q [])
+    (step : ∀ bags q rows, bagsSatisfy p bags inv →
+      inferPlan p bags.size q.op ctx = .ok q.ty →
+      testStep p env inputs bags q = .ok rows → inv bags.size q rows)
+    (prior : bagsSatisfy p bags inv) (suffix : p.plans.drop bags.size = remaining) :
+    bagsSatisfy p (testPrefix p env inputs needed remaining bags l).bags inv := by
   induction remaining generalizing bags l with
   | nil => exact prior
   | cons q qs ih =>
@@ -89,13 +97,21 @@ theorem fixture_prefix (p ctx env inputs needed remaining bags l)
       rfl
     rw [testPrefix]
     split
-    · exact ih _ _ (typed_push prior lookup ⟨(inferred_raw inferred).1,by simp⟩) (by simpa using tail)
+    · exact ih _ _ (invariant_push prior lookup (empty _ _ inferred)) (by simpa using tail)
     simp only
     split
     · exact prior
     rename_i rows ok
-    exact ih _ _ (typed_push prior lookup (fixture_step _ _ _ _ _ _ _ checked admitted prior inferred ok))
+    exact ih _ _ (invariant_push prior lookup (step _ _ _ prior inferred ok))
       (by simpa using tail)
+
+theorem fixture_prefix (p ctx env inputs needed remaining bags l)
+    (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
+    (prior : typedBags p bags) (suffix : p.plans.drop bags.size = remaining) :
+    typedBags p (testPrefix p env inputs needed remaining bags l).bags := by
+  exact fixture_induction _ _ _ _ _ _ _ _ _ checked
+    (fun _ _ h => ⟨(inferred_raw h).1,by simp⟩)
+    (fun _ _ _ => fixture_step _ _ _ _ _ _ _ checked admitted) prior suffix
 
 theorem offline_schema (p ctx t env l inputs)
     (checked : check p (some ctx) = .ok ())

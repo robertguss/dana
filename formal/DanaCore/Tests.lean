@@ -177,3 +177,6 @@ end DanaCore
 #print axioms DanaCore.join_grain
 #print axioms DanaCore.summary_grain
 #print axioms DanaCore.wider_grain
+#print axioms DanaCore.live_keys
+#print axioms DanaCore.offline_keys
+#print axioms DanaCore.indexed_keys

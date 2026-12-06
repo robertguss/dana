@@ -6,11 +6,11 @@ def admittedInputs (p : Program) (inputs : Array (Rows × Rows)) :=
   ∀ (j : Nat) pair, inputs[j]? = some pair →
     pair = ([],[]) ∨ ∃ s records, p.sources[j]? = some s ∧ admitRows s records = .ok pair
 
-theorem read_schema (p ctx i t j arm inputs bags perms macs rows)
+theorem read_sound (p ctx i t j arm inputs bags perms macs rows)
     (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
     (inferred : inferPlan p i (.read j arm) ctx = .ok t)
-    (run : evalPlan p i ⟨t,.read j arm⟩ inputs bags perms macs = .ok rows) : typedBag t rows := by
-  refine ⟨(inferred_raw inferred).1,?_⟩
+    (run : evalPlan p i ⟨t,.read j arm⟩ inputs bags perms macs = .ok rows) :
+    (∀ x ∈ rows, rowConforms t x) ∧ grainHolds t.names t.grain rows := by
   simp only [evalPlan] at run
   cases input : inputs[j]? with
   | none => rw [input] at run; cases run
@@ -19,17 +19,8 @@ theorem read_schema (p ctx i t j arm inputs bags perms macs rows)
     rw [input] at run
     cases run
     rcases admitted j _ input with empty|⟨s,records,src,ok⟩
-    · cases empty; simp
-    have member : (s,j) ∈ p.sources.zipIdx := by
-      simp [List.mem_zipIdx_iff_le_and_getElem?_sub,src]
-    obtain ⟨accepted,rejected⟩ := checked_admission checked member ok
-    have ty := read_type p i ctx j arm t s src inferred
-    split at ty <;> rename_i cond
-    · rw [ite_eq_left cond,ty]
-      exact accepted
-    · obtain ⟨b,h,eq⟩ := ty
-      rw [ite_eq_right cond,eq]
-      exact rejected b h
+    · cases empty; simp [grainHolds,keyUnique]
+    exact admitted_read checked src ok inferred
 
 theorem checked_step (p ctx i q inputs bags perms macs rows)
     (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
@@ -38,7 +29,7 @@ theorem checked_step (p ctx i q inputs bags perms macs rows)
     (run : evalPlan p i q inputs bags perms macs = .ok rows) : typedBag q.ty rows := by
   obtain ⟨t,op⟩ := q
   cases op
-  case read => exact read_schema _ _ _ _ _ _ _ _ _ _ _ checked admitted inferred run
+  case read => exact ⟨(inferred_raw inferred).1,(read_sound _ _ _ _ _ _ _ _ _ _ _ checked admitted inferred run).1⟩
   all_goals refine schema_step ?_ prior inferred run
   case «where» => apply filter_preserves
   case select => apply select_preserves

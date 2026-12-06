@@ -317,7 +317,8 @@ def unionField (pair : Field × Field) : Except Code Field := do
   return {f with label := f.label.join g.label,grain := (f.grain.merge g.grain).fan,gen := .raw}
 
 def identityAssignment (n : String) : Expr → Bool
-  | .e _ _ _ _ term => term == .field n
+  | .e _ _ _ _ (.field m) => m == n
+  | _ => false
 
 def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : Except Code Field := do
   match xs.lookup n with
