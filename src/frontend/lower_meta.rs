@@ -103,18 +103,6 @@ impl<'a> LowerState<'a> {
                 let right_ty = &self.program.2[*b].0;
                 let l_cov = left_ty.3.covers(on);
                 let r_cov = right_ty.3.covers(on);
-                let left_hint = left_ty.3.0.first().filter(|k| !k.is_empty()).map(|k| {
-                    k.iter()
-                        .map(|c| format!(".{c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                });
-                let right_hint = right_ty.3.0.first().filter(|k| !k.is_empty()).map(|k| {
-                    k.iter()
-                        .map(|c| format!(".{c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                });
                 let v_name = join_kw(*kind);
                 for f in &ty.0 {
                     if f.3.0 == Risk::Current {
@@ -137,9 +125,36 @@ impl<'a> LowerState<'a> {
                         updates.push((f.0.clone(), c.clone()));
                     } else {
                         let dedupe_hint = if in_left && !r_cov {
-                            left_hint.clone()
+                            left_ty
+                                .3
+                                .0
+                                .iter()
+                                .find(|k| {
+                                    !k.is_empty()
+                                        && crate::ir::grain::recoverable(&self.program, *a, &f.0, k)
+                                })
+                                .map(|k| {
+                                    k.iter()
+                                        .map(|c| format!(".{c}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
                         } else if in_right && !l_cov {
-                            right_hint.clone()
+                            right_ty
+                                .3
+                                .0
+                                .iter()
+                                .find(|k| {
+                                    !k.is_empty()
+                                        && !kind.outer()
+                                        && crate::ir::grain::recoverable(&self.program, *b, &f.0, k)
+                                })
+                                .map(|k| {
+                                    k.iter()
+                                        .map(|c| format!(".{c}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
                         } else {
                             None
                         };

@@ -7,10 +7,10 @@ use super::{
     types::{ExprLowerCtx, check_all_fns, check_expr_ty},
 };
 use crate::{
-    host::lock::SchemaLock,
+    host::{lock::SchemaLock, policy::Policy},
     ir::{
         Arm, Assertion, Base, Destination, Fake, Field, Op, Origin, Plan, Program, Risk, ScalarTy,
-        Sink, SinkTy, TableTy, Test,
+        Sink, SinkTy, TableTy, Test, Wire,
     },
 };
 use std::collections::BTreeMap;
@@ -37,10 +37,13 @@ pub struct LoweredProgram {
     pub resolved_fakes: Vec<Vec<usize>>,
 }
 
+const MAX_PLAN_NODES: usize = 16_384;
+
 pub fn lower_pre_clearance(
     src_text: &str,
     ast: &super::ast::Program,
     resolved: &ResolvedProgram,
+    policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<LoweredProgram, Diagnostic> {
     let mut schemas = BTreeMap::new();
@@ -70,6 +73,7 @@ pub fn lower_pre_clearance(
 
     check_all_fns(&fns)?;
     lower_sources::check_unused_schema_constraints(&schemas, &fns)?;
+    lower_sources::precheck_source_grants(&source_decls, policy)?;
 
     let has_db_sink = sink_decls
         .iter()
@@ -101,10 +105,14 @@ pub fn lower_pre_clearance(
         source_schema_decls.push(schema);
     }
 
+    let mut canonical_tags = resolved.tags.clone();
+    canonical_tags.sort_by_cached_key(Wire::render);
+    canonical_tags.dedup();
+
     let mut state = LowerState {
         src_text,
         program: Program(
-            resolved.tags.clone(),
+            canonical_tags,
             ir_sources,
             Vec::new(),
             Vec::new(),
@@ -125,12 +133,14 @@ pub fn lower_pre_clearance(
         source_schema_decls,
         read_cache: BTreeMap::new(),
         decl_cache: BTreeMap::new(),
+        template_params: BTreeMap::new(),
+        call_frames: Vec::new(),
     };
 
     for sink_decl in &sink_decls {
-        let plan_idx = state.lower_flow(&sink_decl.flow, &BTreeMap::new())?;
+        let plan_idx = state.lower_flow(&sink_decl.flow, None)?;
         let plan_ty = state.program.2[plan_idx].0.clone();
-        let (dest, allows, dest_span) = match &sink_decl.dest {
+        let (dest, mut allows, dest_span) = match &sink_decl.dest {
             DestSpec::Stdout { span } => (Destination::Stdout, Vec::new(), *span),
             DestSpec::File {
                 path,
@@ -189,6 +199,8 @@ pub fn lower_pre_clearance(
                 )
             }
         };
+        allows.sort_by_cached_key(Wire::render);
+        allows.dedup();
         state.program.3.push(Sink(
             sink_decl.name.name.clone(),
             SinkTy(dest, plan_ty, allows),
@@ -205,7 +217,9 @@ pub fn lower_pre_clearance(
         for f in &t.fakes {
             match f {
                 FakeSpec::Db(src, tbl, _) | FakeSpec::File(src, tbl, _) => {
-                    let s_idx = source_idx_map[&src.name];
+                    let s_idx = source_idx_map.get(&src.name).copied().ok_or_else(|| {
+                        Diagnostic::new("E0101", Some(src.span), "unknown source")
+                    })?;
                     let rows = lower_sources::lower_table_cells(
                         tbl,
                         &state.program.1[s_idx].1.1,
@@ -216,7 +230,9 @@ pub fn lower_pre_clearance(
                     fake_sources.push(s_idx);
                 }
                 FakeSpec::Https(src, pages, _) => {
-                    let s_idx = source_idx_map[&src.name];
+                    let s_idx = source_idx_map.get(&src.name).copied().ok_or_else(|| {
+                        Diagnostic::new("E0101", Some(src.span), "unknown source")
+                    })?;
                     fakes.push(Fake::Pages(s_idx, pages.clone()));
                     fake_sources.push(s_idx);
                 }
@@ -240,7 +256,7 @@ pub fn lower_pre_clearance(
                     assertions.push(Assertion::Assert(ir_e));
                 }
                 AssertionSpec::TableEq(r, tbl, _) => {
-                    let plan_idx = state.lower_ref(r, &BTreeMap::new())?;
+                    let plan_idx = state.lower_ref(r, None)?;
                     let target_ty = &state.program.2[plan_idx].0;
                     let rows =
                         lower_sources::lower_table_cells(tbl, target_ty, &fns, &BTreeMap::new())?;
@@ -256,18 +272,17 @@ pub fn lower_pre_clearance(
         resolved_fakes.push(fake_sources);
     }
 
+    state.drain_unused_call_args()?;
+
     for &idx in &resolved.closed_pipelines {
         if let Decl::Pipeline(p) = &ast.decls[idx]
-            && !state
-                .decl_cache
-                .contains_key(&(p.name.name.clone(), Vec::new()))
+            && !state.decl_cache.contains_key(&p.name.name)
         {
-            let plan_idx = state.lower_flow(&p.flow, &BTreeMap::new())?;
-            state
-                .decl_cache
-                .insert((p.name.name.clone(), Vec::new()), plan_idx);
+            let plan_idx = state.lower_flow(&p.flow, None)?;
+            state.decl_cache.insert(p.name.name.clone(), plan_idx);
         }
     }
+    state.drain_unused_call_args()?;
 
     for i in 0..state.program.1.len() {
         state.annotate_source_constraints(i)?;
@@ -279,6 +294,10 @@ pub fn lower_pre_clearance(
         &schemas,
         &fns,
         &state.program.0,
+        &state.program.1,
+        &source_idx_map,
+        &state.source_schema_decls,
+        policy,
     )?;
 
     for (t_idx, test) in state.program.4.iter().enumerate() {
@@ -292,6 +311,13 @@ pub fn lower_pre_clearance(
     })
 }
 
+pub(crate) struct CallFrame<'a> {
+    pub(crate) pipe: &'a PipelineDecl,
+    pub(crate) args: &'a [TableRef],
+    pub(crate) parent: Option<usize>,
+    pub(crate) resolved: Vec<Option<usize>>,
+}
+
 pub(crate) struct LowerState<'a> {
     pub(crate) src_text: &'a str,
     pub(crate) program: Program,
@@ -302,7 +328,9 @@ pub(crate) struct LowerState<'a> {
     pub(crate) source_idx_map: &'a BTreeMap<String, usize>,
     pub(crate) source_schema_decls: Vec<&'a SchemaDecl>,
     pub(crate) read_cache: BTreeMap<(usize, Arm), usize>,
-    pub(crate) decl_cache: BTreeMap<(String, Vec<usize>), usize>,
+    pub(crate) decl_cache: BTreeMap<String, usize>,
+    pub(crate) template_params: BTreeMap<String, usize>,
+    pub(crate) call_frames: Vec<CallFrame<'a>>,
 }
 
 impl<'a> LowerState<'a> {
@@ -357,32 +385,89 @@ impl<'a> LowerState<'a> {
         Ok(())
     }
 
+    pub(crate) fn ensure_plan_budget(&self, span: Span) -> Result<(), Diagnostic> {
+        if self.program.2.len() >= MAX_PLAN_NODES {
+            return Err(Diagnostic::new(
+                "E0102",
+                Some(span),
+                "pipeline plan graph exceeds maximum node limit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_unused_call_args(&mut self) -> Result<(), Diagnostic> {
+        let mut fid = 0;
+        while fid < self.call_frames.len() {
+            let param_len = self.call_frames[fid].pipe.params.len();
+            for p_idx in 0..param_len {
+                if self.call_frames[fid].resolved[p_idx].is_none() {
+                    let _ = self.resolve_frame_param(fid, p_idx)?;
+                }
+            }
+            fid += 1;
+        }
+        Ok(())
+    }
+
+    fn resolve_frame_param(&mut self, fid: usize, p_idx: usize) -> Result<usize, Diagnostic> {
+        if let Some(idx) = self.call_frames[fid].resolved[p_idx] {
+            return Ok(idx);
+        }
+        let arg_ref = &self.call_frames[fid].args[p_idx];
+        let parent_frame = self.call_frames[fid].parent;
+        let schema_id = &self.call_frames[fid].pipe.params[p_idx].schema;
+        let schema = self
+            .schemas
+            .get(&schema_id.name)
+            .copied()
+            .ok_or_else(|| Diagnostic::new("E0101", Some(schema_id.span), "unknown schema"))?;
+        let arg_idx = self.lower_ref(arg_ref, parent_frame)?;
+        check_pipeline_arg_matches_schema(
+            &self.program.2[arg_idx].0,
+            schema,
+            super::parser::ref_span(arg_ref),
+        )?;
+        self.call_frames[fid].resolved[p_idx] = Some(arg_idx);
+        Ok(arg_idx)
+    }
+
     pub(crate) fn lower_flow(
         &mut self,
-        flow: &Flow,
-        param_env: &BTreeMap<String, usize>,
+        flow: &'a Flow,
+        frame: Option<usize>,
     ) -> Result<usize, Diagnostic> {
-        let mut cur = self.lower_ref(&flow.head, param_env)?;
+        let mut cur = self.lower_ref(&flow.head, frame)?;
         for verb in &flow.verbs {
-            cur = self.lower_verb(cur, verb, param_env)?;
+            cur = self.lower_verb(cur, verb, frame)?;
         }
         Ok(cur)
     }
 
     pub(crate) fn lower_ref(
         &mut self,
-        r: &TableRef,
-        param_env: &BTreeMap<String, usize>,
+        r: &'a TableRef,
+        frame: Option<usize>,
     ) -> Result<usize, Diagnostic> {
         match r {
             TableRef::Name(id) => {
-                if let Some(&plan_idx) = param_env.get(&id.name) {
+                if let Some(fid) = frame {
+                    if let Some(p_idx) = self.call_frames[fid]
+                        .pipe
+                        .params
+                        .iter()
+                        .position(|p| p.name.name == id.name)
+                    {
+                        return self.resolve_frame_param(fid, p_idx);
+                    }
+                } else if let Some(&plan_idx) = self.template_params.get(&id.name) {
                     return Ok(plan_idx);
                 }
                 if let Some(&src_idx) = self.source_idx_map.get(&id.name) {
                     if let Some(&plan_idx) = self.read_cache.get(&(src_idx, Arm::Ok)) {
                         return Ok(plan_idx);
                     }
+                    self.ensure_plan_budget(id.span)?;
                     let plan_idx = self.program.2.len();
                     let ty = self.program.1[src_idx].1.1.clone();
                     self.program.2.push(Plan(ty, Op::Read(src_idx, Arm::Ok)));
@@ -399,20 +484,26 @@ impl<'a> LowerState<'a> {
                     }
                     return Ok(plan_idx);
                 }
-                if let Some(&plan_idx) = self.decl_cache.get(&(id.name.clone(), Vec::new())) {
+                if let Some(&plan_idx) = self.decl_cache.get(&id.name) {
                     return Ok(plan_idx);
                 }
-                let pipe = self.pipelines[&id.name];
-                let plan_idx = self.lower_flow(&pipe.flow, &BTreeMap::new())?;
-                self.decl_cache
-                    .insert((id.name.clone(), Vec::new()), plan_idx);
+                let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
+                    Diagnostic::new("E0101", Some(id.span), "unknown pipeline reference")
+                })?;
+                let plan_idx = self.lower_flow(&pipe.flow, None)?;
+                self.decl_cache.insert(id.name.clone(), plan_idx);
                 Ok(plan_idx)
             }
             TableRef::Arm(id, arm, sp) => {
-                let src_idx = self.source_idx_map[&id.name];
+                let src_idx = self
+                    .source_idx_map
+                    .get(&id.name)
+                    .copied()
+                    .ok_or_else(|| Diagnostic::new("E0101", Some(id.span), "unknown source"))?;
                 if let Some(&plan_idx) = self.read_cache.get(&(src_idx, *arm)) {
                     return Ok(plan_idx);
                 }
+                self.ensure_plan_budget(*sp)?;
                 let plan_idx = self.program.2.len();
                 let ty = match arm {
                     Arm::Ok => self.program.1[src_idx].1.1.clone(),
@@ -439,32 +530,17 @@ impl<'a> LowerState<'a> {
                 Ok(plan_idx)
             }
             TableRef::Call(id, args, sp) => {
-                let pipe = self.pipelines[&id.name];
-                let mut arg_indices = Vec::with_capacity(args.len());
-                for (arg_ref, param) in args.iter().zip(&pipe.params) {
-                    let arg_idx = self.lower_ref(arg_ref, param_env)?;
-                    let schema = self.schemas[&param.schema.name];
-                    check_pipeline_arg_matches_schema(
-                        &self.program.2[arg_idx].0,
-                        schema,
-                        super::parser::ref_span(arg_ref),
-                    )?;
-                    arg_indices.push(arg_idx);
-                }
-                if let Some(&plan_idx) =
-                    self.decl_cache.get(&(id.name.clone(), arg_indices.clone()))
-                {
-                    return Ok(plan_idx);
-                }
-                let mut sub_env = BTreeMap::new();
-                for (param, &arg_idx) in pipe.params.iter().zip(&arg_indices) {
-                    sub_env.insert(param.name.name.clone(), arg_idx);
-                }
-                let plan_idx = self.lower_flow(&pipe.flow, &sub_env)?;
-                self.decl_cache
-                    .insert((id.name.clone(), arg_indices), plan_idx);
-                let _ = sp;
-                Ok(plan_idx)
+                let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
+                    Diagnostic::new("E0101", Some(*sp), "unknown parameterized pipeline")
+                })?;
+                let fid = self.call_frames.len();
+                self.call_frames.push(CallFrame {
+                    pipe,
+                    args,
+                    parent: frame,
+                    resolved: vec![None; args.len()],
+                });
+                self.lower_flow(&pipe.flow, Some(fid))
             }
         }
     }

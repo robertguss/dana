@@ -148,7 +148,7 @@ pub fn check_source(
     let text = decode_source(bytes)?;
     let ast = parser::parse(lexer::lex(text)?)?;
     let resolved = resolve::resolve(&ast)?;
-    let pre = lower::lower_pre_clearance(text, &ast, &resolved, lock)?;
+    let pre = lower::lower_pre_clearance(text, &ast, &resolved, policy, lock)?;
     let mut checked = privacy::check_and_clear(pre, policy, lock)?;
     integrity::check(&checked, policy)?;
     grain::check(&checked.program, &checked.meta)?;

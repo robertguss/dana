@@ -20,8 +20,8 @@ impl<'a> LowerState<'a> {
     pub(crate) fn lower_verb(
         &mut self,
         parent: usize,
-        verb: &Verb,
-        param_env: &BTreeMap<String, usize>,
+        verb: &'a Verb,
+        frame: Option<usize>,
     ) -> Result<usize, Diagnostic> {
         let span = verb.span;
         let op = match &verb.kind {
@@ -138,7 +138,7 @@ impl<'a> LowerState<'a> {
                 Op::Dedupe(parent, names)
             }
             VerbKind::Join(kind, right_ref, on_cols) => {
-                let right = self.lower_ref(right_ref, param_env)?;
+                let right = self.lower_ref(right_ref, frame)?;
                 let left_ty = &self.program.2[parent].0;
                 let right_ty = &self.program.2[right].0;
                 let on = check_cols_unique(left_ty, on_cols)?;
@@ -209,7 +209,7 @@ impl<'a> LowerState<'a> {
                 Op::Join(*kind, parent, right, on)
             }
             VerbKind::Union(right_ref) => {
-                let right = self.lower_ref(right_ref, param_env)?;
+                let right = self.lower_ref(right_ref, frame)?;
                 let left_ty = &self.program.2[parent].0;
                 let right_ty = &self.program.2[right].0;
                 if left_ty.names() != right_ty.names() {
@@ -643,6 +643,7 @@ impl<'a> LowerState<'a> {
             }
         };
 
+        self.ensure_plan_budget(span)?;
         let new_idx = self.program.2.len();
         let ty = plan::infer(&self.program, new_idx, &op)
             .map_err(|_| Diagnostic::new("E0102", Some(span), "invalid pipeline step"))?;

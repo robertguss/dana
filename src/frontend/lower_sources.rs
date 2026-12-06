@@ -4,16 +4,78 @@ use crate::{
     frontend::{
         Diagnostic, Span,
         ast::*,
+        grain,
         literal::parse_pos_usize,
         types::{ExprLowerCtx, check_expr_ty},
     },
-    host::lock::{EntryLock, SchemaLock},
+    host::{
+        lock::{EntryLock, SchemaLock},
+        policy::Policy,
+    },
     ir::{
         Adapter, Arm, Base, ColGrain, Column, Field, Gen, Grain, Label, Op, Pages, Plan, Program,
-        Risk, ScalarTy, Source, SourceTy, TableTy, Test, Trust,
+        Risk, ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+fn sort_wire_set(xs: &mut Vec<String>) {
+    xs.sort_by_cached_key(Wire::render);
+    xs.dedup();
+}
+
+pub(super) fn precheck_source_grants(
+    source_decls: &[&SourceDecl],
+    policy: &Policy,
+) -> Result<(), Diagnostic> {
+    for s in source_decls {
+        match &s.input {
+            InputSpec::Db { conn, table, .. } => {
+                let target = Target::Db(conn.name.clone(), table.clone());
+                if !policy.read.contains_key(&target) {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        Some(s.span),
+                        format!(
+                            "missing or insufficient allow read grant for db {} \"{table}\"",
+                            conn.name
+                        ),
+                    ));
+                }
+            }
+            InputSpec::File { path, .. } => {
+                let target = Target::File(path.clone());
+                if !policy.read.contains_key(&target) {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        Some(s.span),
+                        format!("missing or insufficient allow read grant for file \"{path}\""),
+                    ));
+                }
+            }
+            InputSpec::Https {
+                host,
+                path,
+                auth_secret,
+                ..
+            } => {
+                let key = (host.clone(), path.clone(), auth_secret.clone());
+                if !policy.https.contains_key(&key) {
+                    let msg = match auth_secret {
+                        Some(c) => format!(
+                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" with credential \"{c}\""
+                        ),
+                        None => format!(
+                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" none"
+                        ),
+                    };
+                    return Err(Diagnostic::new("E0203", Some(s.span), msg));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn check_unused_schema_constraints(
     schemas: &BTreeMap<String, &SchemaDecl>,
@@ -48,35 +110,41 @@ pub(super) fn check_unused_schema_constraints(
     Ok(())
 }
 
-pub(super) fn check_parameterized_templates(
+pub(super) fn check_parameterized_templates<'a>(
     src_text: &str,
-    pipelines: &BTreeMap<String, &PipelineDecl>,
-    schemas: &BTreeMap<String, &SchemaDecl>,
-    fns: &BTreeMap<String, &FnDecl>,
+    pipelines: &BTreeMap<String, &'a PipelineDecl>,
+    schemas: &BTreeMap<String, &'a SchemaDecl>,
+    fns: &BTreeMap<String, &'a FnDecl>,
     tags: &[String],
+    base_sources: &[Source],
+    source_idx_map: &BTreeMap<String, usize>,
+    base_source_schemas: &[&'a SchemaDecl],
+    policy: &Policy,
 ) -> Result<(), Diagnostic> {
     for p in pipelines.values() {
         if p.params.is_empty() {
             continue;
         }
-        let mut sources = Vec::new();
-        let source_idx_map = BTreeMap::new();
-        let mut source_schema_decls = Vec::new();
-        let mut param_env = BTreeMap::new();
+        let mut sources = base_sources.to_vec();
+        let mut source_schema_decls = base_source_schemas.to_vec();
+        let mut template_params = BTreeMap::new();
         let mut plans = Vec::new();
         let mut read_cache = BTreeMap::new();
         let mut plan_spans = Vec::new();
 
         for (i, param) in p.params.iter().enumerate() {
-            let schema = schemas[&param.schema.name];
+            let s_idx = base_sources.len() + i;
+            let schema = schemas.get(&param.schema.name).copied().ok_or_else(|| {
+                Diagnostic::new("E0101", Some(param.schema.span), "unknown schema")
+            })?;
             let ir_src = build_template_source(&param.name.name, schema)?;
             let plan_ty = ir_src.1.1.clone();
             sources.push(ir_src);
             source_schema_decls.push(schema);
-            plans.push(Plan(plan_ty, Op::Read(i, Arm::Ok)));
+            plans.push(Plan(plan_ty, Op::Read(s_idx, Arm::Ok)));
             plan_spans.push(param.span);
-            read_cache.insert((i, Arm::Ok), i);
-            param_env.insert(param.name.name.clone(), i);
+            read_cache.insert((s_idx, Arm::Ok), i);
+            template_params.insert(param.name.name.clone(), i);
         }
 
         let mut scratch = LowerState {
@@ -93,15 +161,52 @@ pub(super) fn check_parameterized_templates(
             schemas,
             fns,
             pipelines,
-            source_idx_map: &source_idx_map,
+            source_idx_map,
             source_schema_decls,
             read_cache,
             decl_cache: BTreeMap::new(),
+            template_params,
+            call_frames: Vec::new(),
         };
-        for (i, _) in p.params.iter().enumerate() {
-            scratch.stamp_source_ok_origins(i, i)?;
+        for i in 0..p.params.len() {
+            let s_idx = base_sources.len() + i;
+            scratch.stamp_source_ok_origins(s_idx, i)?;
         }
-        scratch.lower_flow(&p.flow, &param_env)?;
+        scratch.lower_flow(&p.flow, None)?;
+        scratch.drain_unused_call_args()?;
+        grain::check(&scratch.program, &scratch.meta)?;
+        for (idx, plan_node) in scratch.program.2.iter().enumerate().skip(p.params.len()) {
+            let span = scratch.meta.plan_spans.get(idx).copied();
+            match &plan_node.1 {
+                Op::Groups(_, k, _, _) | Op::Cells(_, k, _, _) if *k < policy.min_group_size => {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        span,
+                        format!(
+                            "suppression threshold {k} is below policy min_group_size {}",
+                            policy.min_group_size
+                        ),
+                    ));
+                }
+                Op::Declassify(..) if policy.forbid_manual_declassify => {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        span,
+                        "manual declassify is forbidden by host policy",
+                    ));
+                }
+                Op::Pseudonymize(_, _, key, _) if !policy.secrets.contains(key) => {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        span,
+                        format!(
+                            "pseudonymize key '{key}' is not authorized by allow secret in policy"
+                        ),
+                    ));
+                }
+                _ => (),
+            }
+        }
     }
     Ok(())
 }
@@ -207,20 +312,26 @@ pub(super) fn build_template_source(name: &str, schema: &SchemaDecl) -> Result<S
                 tags.insert(lbl.name.clone());
             }
         }
+        let mut tag_vec: Vec<String> = tags.into_iter().collect();
+        sort_wire_set(&mut tag_vec);
         columns.push(Column(
             f.name.name.clone(),
             raw,
             f.ty,
-            Label(tags.into_iter().collect(), trust),
+            Label(tag_vec, trust),
             Risk::Current,
-            false,
+            !f.ty.1,
             None,
         ));
     }
     let keys: Vec<Vec<String>> = schema
         .keys
         .iter()
-        .map(|(k, _)| k.iter().map(|i| i.name.clone()).collect())
+        .map(|(k, _)| {
+            let mut tuple: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
+            sort_wire_set(&mut tuple);
+            tuple
+        })
         .collect();
     let mut grain = Grain(keys.clone(), false);
     grain.normalize();
@@ -276,6 +387,9 @@ pub(super) fn build_source(
         }
     }
 
+    let is_db = matches!(s.input, InputSpec::Db { .. });
+    let is_https = matches!(s.input, InputSpec::Https { .. });
+
     let mut columns = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
         let raw = f.alias.as_deref().unwrap_or(&f.name.name).to_owned();
@@ -289,7 +403,10 @@ pub(super) fn build_source(
                 ),
             ));
         };
-        if f.ty.0 != col_lock.base || (f.ty.1 && !col_lock.nullable) {
+        if f.ty.0 != col_lock.base
+            || (is_db && f.ty.1 != col_lock.nullable)
+            || (!is_db && f.ty.1 && !col_lock.nullable)
+        {
             return Err(Diagnostic::new(
                 "E0203",
                 Some(f.span),
@@ -315,23 +432,54 @@ pub(super) fn build_source(
         } else {
             Risk::Current
         };
+        let mut tag_vec: Vec<String> = tags.into_iter().collect();
+        sort_wire_set(&mut tag_vec);
         columns.push(Column(
             f.name.name.clone(),
             raw,
             f.ty,
-            Label(tags.into_iter().collect(), trust),
+            Label(tag_vec, trust),
             risk,
             col_lock.person_id,
             None,
         ));
     }
 
-    let keys: Vec<Vec<String>> = schema
+    let logical_of =
+        |raw: &str| -> Option<String> { columns.iter().find(|c| c.1 == raw).map(|c| c.0.clone()) };
+    let mut locked_logical_keys: Vec<Vec<String>> = Vec::with_capacity(lock.keys.len());
+    for lk in &lock.keys {
+        let mut tuple = Vec::with_capacity(lk.len());
+        let mut all_valid = true;
+        for raw in lk {
+            if let Some(log) = logical_of(raw)
+                && columns.iter().any(|c| c.0 == log && !c.2.1)
+            {
+                tuple.push(log);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid && !tuple.is_empty() {
+            sort_wire_set(&mut tuple);
+            if !locked_logical_keys.contains(&tuple) {
+                locked_logical_keys.push(tuple);
+            }
+        }
+    }
+
+    let schema_keys: Vec<Vec<String>> = schema
         .keys
         .iter()
-        .map(|(k, _)| k.iter().map(|i| i.name.clone()).collect())
+        .map(|(k, _)| {
+            let mut tuple: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
+            sort_wire_set(&mut tuple);
+            tuple
+        })
         .collect();
-    if matches!(s.input, InputSpec::Db { .. }) {
+
+    if is_db {
         let raw_of = |logical: &str| -> Option<String> {
             columns.iter().find(|c| c.0 == logical).map(|c| c.1.clone())
         };
@@ -356,6 +504,31 @@ pub(super) fn build_source(
         }
     }
 
+    let mut keys = Vec::new();
+    if is_db {
+        for k in &locked_logical_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        for k in &schema_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    } else {
+        for k in &schema_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        for k in &locked_logical_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+
     let mut grain = Grain(keys.clone(), false);
     grain.normalize();
     let fields: Vec<Field> = columns
@@ -371,10 +544,12 @@ pub(super) fn build_source(
         })
         .collect();
 
-    let row_floor = Label(lock.row.clone(), Trust::Trusted);
-    let order_floor = Label(lock.order.clone(), Trust::Trusted);
-    let is_db = matches!(s.input, InputSpec::Db { .. });
-    let is_https = matches!(s.input, InputSpec::Https { .. });
+    let mut row_tags = lock.row.clone();
+    sort_wire_set(&mut row_tags);
+    let mut order_tags = lock.order.clone();
+    sort_wire_set(&mut order_tags);
+    let row_floor = Label(row_tags, Trust::Trusted);
+    let order_floor = Label(order_tags, Trust::Trusted);
 
     let mut ok_ty = if is_db {
         let mut t = TableTy(
@@ -485,9 +660,10 @@ pub(super) fn build_source(
                     Pages::LinkHeader(items.clone(), parse_pos_usize(&max_pages.raw, Some(*span))?)
                 }
             };
-            let allows_tags = allows
+            let mut allows_tags = allows
                 .as_ref()
                 .map_or_else(Vec::new, |xs| xs.iter().map(|i| i.name.clone()).collect());
+            sort_wire_set(&mut allows_tags);
             Adapter::Https(
                 host.clone(),
                 path.clone(),
