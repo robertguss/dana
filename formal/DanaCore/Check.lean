@@ -1,0 +1,198 @@
+import DanaCore.PlanType
+namespace DanaCore
+
+def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit := do
+  let t := s.ty.accepted
+  require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
+  let db := match s.ty.adapter with | .db .. => true | _ => false
+  let a := t.all
+  let mut outcome := a
+  if let .https host path _ mode _ := s.ty.adapter then
+    require (!host.isEmpty && path.startsWith "/" && match mode with
+      | .single _ => true
+      | .pageNumber _ size _ _ cap => size > 0 && cap > 0
+      | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
+    outcome := a.join ⟨[],.untrusted⟩
+  require (a.within p.tags && t.outcome == outcome && t.grain == normalize ⟨s.keys,false⟩)
+  for k in s.keys do
+    require (!k.isEmpty)
+    discard <| t.labels k
+    for n in k do require (!(← t.lookup n).ty.nullable)
+  let origins := (introIndex p i .ok).toList.flatMap fun j => (if t.grain.keys.isEmpty then [[]] else t.grain.keys).map (Origin.mk j)
+  let fields ← s.columns.mapM fun col => do
+    require (identifier col.name && (db || (col.label.join t.membership == t.membership &&
+      col.label.join t.order == t.order)) && col.risk != .fannedOut && (!col.person || !col.ty.nullable))
+    return Field.mk col.name col.ty col.label ⟨col.risk,origins⟩ .raw
+  require (fields == t.fields)
+  for col in s.columns do
+    if let some e := col.predicate then require (validExpr fields e && e.ty == ⟨.bool,false⟩)
+  if db then require s.ty.quarantine.isNone
+  else
+    let q := ["line","column","error_kind"].map fun n =>
+      Field.mk n ⟨if n == "line" then .int else .text,false⟩ a
+        ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,["line"]⟩)⟩ .raw
+    require (s.ty.quarantine == some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,outcome⟩)
+  if let some c := ctx then
+    let target := match s.ty.adapter with
+      | .db d n => some (Target.db d n)
+      | .file path => some (Target.file path)
+      | .https .. => none
+    match target with
+    | none => discard <| httpsKeys c s.ty.adapter outcome
+    | some x =>
+      unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw .denied
+
+def delimited (path : String) : Bool :=
+  [".csv",".tsv"].any fun ext => ["",".gz",".zst"].any fun suffix => path.endsWith (ext ++ suffix)
+
+def reachable (p : Program) (t : Test) : List Nat := Id.run do
+  let mut needed := t.assertions.filterMap fun | .equal j _ => some j | _ => none
+  for (q,i) in p.plans.zipIdx.reverse do
+    if needed.contains i then needed := q.op.parents ++ needed
+  return needed.eraseDups
+
+def jobOutcome (p : Program) : Label := Id.run do
+  let mut l := p.plans.foldl (fun l q => l.join q.ty.outcome)
+    (p.sources.foldl (fun l s => l.join s.ty.accepted.outcome) bottom)
+  for s in p.sinks do
+    if let .dbUpsert .. := s.ty.destination then l := l.join s.ty.input.all
+  for t in p.tests do
+    let needed := reachable p t
+    for s in p.sinks do
+      if needed.contains s.plan then l := l.join s.ty.input.all
+    for a in t.assertions do
+      match a with
+      | .assert e => l := (l.join e.label).join e.failure
+      | .equal j _ => if let some q := p.plans[j]? then l := l.join q.ty.all
+  return l
+
+def interpretsCells (s : Sink) : Bool :=
+  match s.ty.destination with
+  | .file path _ false => delimited path && s.ty.input.fields.any (fun f => f.ty.base == .text)
+  | _ => false
+
+def trustedSource (s : Source) : Bool :=
+  s.ty.accepted.all.trust == .trusted && s.ty.accepted.outcome.trust == .trusted
+
+def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit := do
+  let t := s.ty.input
+  require (identifier s.name && p.plans[s.plan]?.map Plan.ty == some t && subsetNames s.ty.allows p.tags)
+  let l := t.all.join (jobOutcome p)
+  if s.ty.destination == .stdout then return ← require s.ty.allows.isEmpty
+  let (target,protectedDest) ← (match s.ty.destination with
+    | .stdout => throw .invalid
+    | .file path priv sanitize => do
+      require (!(path.splitOn "/").any (fun n => ["",".",".."].contains n) && (!sanitize || delimited path))
+      if delimited path && !sanitize && t.fields.any (fun f => f.ty.base == .text && (f.label.trust == .untrusted || t.axes.trust == .untrusted)) then
+        throw .denied
+      pure (Target.file path,priv)
+    | .dbUpsert db table keys => do
+      require (!keys.isEmpty)
+      discard <| t.labels keys
+      for n in keys do require (!(← t.lookup n).ty.nullable)
+      pure (Target.db db table,true))
+  if !l.within s.ty.allows || (!l.tags.isEmpty && !protectedDest) then throw .denied
+  if let some c := ctx then
+    unless c.grants.any (fun | .allowWrite x ts => x == target && l.within ts | _ => false) do throw .denied
+    if !l.tags.isEmpty || !c.approvals.isEmpty then
+      unless c.exportEnabled && protectedDest &&
+        c.grants.any (fun | .allowExport x ts => x == target && l.within ts | _ => false) do throw .denied
+
+def checkSink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit :=
+  match verifySink p s ctx with
+  | .error e => .error e
+  | .ok () => if interpretsCells s && !p.sources.all trustedSource then .error .denied else .ok ()
+
+def validTable (t : TableTy) (rows : List (List Expr)) : Bool :=
+  rows.all fun r => r.length == t.fields.length && (r.zip t.fields).all fun (e,f) =>
+    validExpr [] e && e.ty.base == f.ty.base && (!e.ty.nullable || f.ty.nullable)
+
+def checkTest (p : Program) (t : Test) : Except Code Unit := do
+  require (!t.assertions.isEmpty)
+  for a in t.assertions do
+    match a with
+    | .assert e => require (e.ty == ⟨.bool,false⟩ && validExpr [] e)
+    | .equal j rows =>
+      let some q := p.plans[j]? | throw .invalid
+      require (validTable q.ty rows)
+  let mut sources := []
+  let mut secrets := []
+  for i in reachable p t do
+    let some q := p.plans[i]? | throw .invalid
+    match q.op with
+    | .read j _ =>
+      sources := sources.insert j
+      let some s := p.sources[j]? | throw .invalid
+      if let .https _ _ (some key) .. := s.ty.adapter then secrets := secrets.insert key
+    | .pseudonymize _ _ key _ => secrets := secrets.insert key
+    | _ => pure ()
+  for fake in t.fakes do
+    match fake with
+    | .secret key _ =>
+      require (secrets.contains key)
+      secrets := secrets.erase key
+    | .rows j _ | .pages j _ =>
+      require (sources.contains j)
+      sources := sources.erase j
+      let some s := p.sources[j]? | throw .invalid
+      match fake,s.ty.adapter with
+      | .pages _ pages,.https .. => require (!pages.isEmpty)
+      | .rows _ rows,.db .. | .rows _ rows,.file _ => require (validTable s.ty.accepted rows)
+      | _,_ => throw .invalid
+  require (sources.isEmpty && secrets.isEmpty)
+
+def numberVisit (p : Program) : Nat → Nat → Nat → Except Code Nat
+  | 0,_,_ => .error .invalid
+  | fuel+1,next,i => do
+    if i < next then return next
+    let some q := p.plans[i]? | throw .invalid
+    let n ← q.op.parents.foldlM (numberVisit p fuel) next
+    require (n == i)
+    return n+1
+
+def numbering (p : Program) : Except Code Unit := do
+  let roots := p.sinks.map Sink.plan ++ p.tests.flatMap (fun t =>
+    t.assertions.filterMap fun | .equal j _ => some j | _ => none)
+  discard <| roots.foldlM (numberVisit p (p.plans.length+1)) 0
+  let reads := p.plans.filterMap fun q => match q.op with | .read j a => some (j,a) | _ => none
+  require reads.Nodup
+
+def grantIdentity : Grant → Grant
+  | .allowRead x _ => .allowRead x []
+  | .allowWrite x _ => .allowWrite x []
+  | .allowExport x _ => .allowExport x []
+  | .allowHttps h p k _ _ => .allowHttps h p k [] []
+  | .allowSecret k => .allowSecret k
+
+def checkGraph (p : Program) (ctx : Option Context) : Except Code Unit := do
+  require (["ferpa","financial","health","pii","secret"].all p.tags.contains &&
+    p.tags.all (fun n => identifier n && n != "untrusted") &&
+    (p.sources.map Source.name).Nodup && (p.sinks.map Sink.name).Nodup)
+  if let some c := ctx then
+    require ((c.grants.map grantIdentity).Nodup && c.minimum ≥ 5 && (c.approvals.map Prod.fst).Nodup && (c.coarser.map Prod.fst).Nodup)
+    require (c.approvals.all fun a => (p.plans[a.1]?.bind fun q => releasePoint q.op).isSome)
+    require (c.coarser.all fun d => c.approvals.any (·.1 == d.1))
+  numbering p
+  for (s,i) in p.sources.zipIdx do checkSource p i s ctx
+  for (q,i) in p.plans.zipIdx do
+    require (q.ty == (← inferPlan p i q.op ctx))
+
+def checkTests (p : Program) : Except Code Unit := do
+  require (p.tests.map Test.title).Nodup
+  for t in p.tests do checkTest p t
+
+def checkEach (f : α → Except Code Unit) : List α → Except Code Unit
+  | [] => .ok ()
+  | a::xs => match f a with
+    | .error e => .error e
+    | .ok () => checkEach f xs
+
+def check (p : Program) (ctx : Option Context) : Except Code Unit :=
+  match checkGraph p ctx with
+  | .error e => .error e
+  | .ok () =>
+    match checkEach (fun s => checkSink p s ctx) p.sinks with
+    | .error e => .error e
+    | .ok () => checkTests p
+
+end DanaCore

@@ -1,4 +1,4 @@
-name: Grammar
+name: Dana
 on: [push, pull_request]
 permissions:
   contents: read
@@ -11,3 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make grammar CC=${{ matrix.cc }}
+  phase1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y elan
+      - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
+      - run: rustup component add clippy rustfmt
+      - run: make formal
+      - run: make oracle
