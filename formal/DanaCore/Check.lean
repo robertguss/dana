@@ -16,6 +16,11 @@ def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
         ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,["line"]⟩)⟩ .raw
     some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,t.outcome⟩
 
+def admissionOutcome (s : Source) :=
+  match s.ty.adapter with
+  | .https .. => s.ty.accepted.all.join ⟨[],.untrusted⟩
+  | _ => s.ty.accepted.all
+
 def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit :=
   if s.ty.accepted.fields != declaredFields p i s || s.ty.quarantine != declaredQuarantine p i s ||
       s.ty.accepted.grain != normalize ⟨s.keys,false⟩ then .error .invalid
@@ -24,14 +29,13 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
     require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
     let db := match s.ty.adapter with | .db .. => true | _ => false
     let a := t.all
-    let mut outcome := a
+    let outcome := admissionOutcome s
+    require (a.within p.tags && t.outcome == outcome)
     if let .https host path _ mode _ := s.ty.adapter then
       require (!host.isEmpty && path.startsWith "/" && match mode with
         | .single _ => true
         | .pageNumber _ size _ _ cap => size > 0 && cap > 0
         | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
-      outcome := a.join ⟨[],.untrusted⟩
-    require (a.within p.tags && t.outcome == outcome)
     for k in s.keys do
       require (!k.isEmpty)
       discard <| t.labels k
@@ -60,20 +64,20 @@ def reachable (p : Program) (t : Test) : List Nat := Id.run do
     if needed.contains i then needed := q.op.parents ++ needed
   return needed.eraseDups
 
-def jobOutcome (p : Program) : Label := Id.run do
-  let mut l := p.plans.foldl (fun l q => l.join q.ty.outcome)
-    (p.sources.foldl (fun l s => l.join s.ty.accepted.outcome) bottom)
-  for s in p.sinks do
-    if let .dbUpsert .. := s.ty.destination then l := l.join s.ty.input.all
-  for t in p.tests do
-    let needed := reachable p t
-    for s in p.sinks do
-      if needed.contains s.plan then l := l.join s.ty.input.all
-    for a in t.assertions do
-      match a with
-      | .assert e => l := (l.join e.label).join e.failure
-      | .equal j _ => if let some q := p.plans[j]? then l := l.join q.ty.all
-  return l
+def testLabels (p : Program) (t : Test) : List Label :=
+  let needed := reachable p t
+  let sinks := p.sinks.filterMap fun s => if needed.contains s.plan then some s.ty.input.all else none
+  sinks ++ t.assertions.flatMap fun
+    | .assert e => [e.label,e.failure]
+    | .equal j _ => (p.plans[j]?.map fun q => q.ty.all).toList
+
+def jobOutcome (p : Program) : Label :=
+  let sinks := p.sinks.filterMap fun s => match s.ty.destination with
+    | .dbUpsert .. => some s.ty.input.all
+    | _ => none
+  let labels := p.sources.map (fun s => s.ty.accepted.outcome) ++
+    p.plans.map (fun q => q.ty.outcome) ++ sinks ++ p.tests.flatMap (testLabels p)
+  labels.foldl Label.join bottom
 
 def interpretsCells (s : Sink) : Bool :=
   match s.ty.destination with

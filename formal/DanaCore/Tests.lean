@@ -77,7 +77,7 @@ private def verifyWitnesses : Nat → List String → IO Unit
     verifyWitnesses n tail
   | _,_ => throw (IO.userError "Incomplete witness corpus")
 
-#eval verifyWitnesses 47 (witnesses.splitOn "\n")
+#eval verifyWitnesses 50 (witnesses.splitOn "\n")
 
 end DanaCore
 #print axioms DanaCore.admission_rows
@@ -157,3 +157,19 @@ end DanaCore
 #print axioms DanaCore.execution_schema
 #print axioms DanaCore.offline_schema
 #print axioms DanaCore.schema_soundness
+#print axioms DanaCore.confidentiality
+#print axioms DanaCore.release_rendering
+#print axioms DanaCore.observer_noninterference
+
+namespace DanaCore
+
+#eval show IO Unit from do
+  let cases := (witnesses.splitOn "\n").filter (·.contains "(declassify 0 \"released\"")
+  let [a,b,c] := cases.filterMap (fun s => decode (α := Request) (s ++ "\n"))
+    | throw (IO.userError "Expected three approved requests")
+  let view := releaseViews (fun _ => "") []
+  let expected := [(1,["(((int false) 1) ((int false) 2) \"[REDACTED:health]\")"])]
+  unless view a == expected && view b == expected && view c != expected do
+    throw (IO.userError "Release projection lost an approved value or disclosed a hidden field")
+
+end DanaCore
