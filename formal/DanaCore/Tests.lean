@@ -190,3 +190,10 @@ end DanaCore
 #print axioms DanaCore.current_operands
 #print axioms DanaCore.operand_mass
 #print axioms DanaCore.expression_current
+#print axioms DanaCore.group_bound
+#print axioms DanaCore.frame_bound
+#print axioms DanaCore.exact_selection
+#print axioms DanaCore.summary_current
+#print axioms DanaCore.join_current
+#print axioms DanaCore.dedupe_current
+#print axioms DanaCore.suppression_current

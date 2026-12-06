@@ -116,13 +116,16 @@ def windowValue (args : List (List Payload)) (k rank : Nat) (entry : NamedWin ×
   let ((_,w),j) := entry
   return ⟨w.output,← windowPayload w k rank (column args j)⟩
 
+def windowOrder (t : TableTy) (ns : List String) (orders : List Order) (rows : Rows) (r : List Value) :=
+  let key := project t.names ns
+  let group := rows.zipIdx.filter (fun (x,_) => key x == key r)
+  group.mergeSort (fun a b => rowOrder t.names a.1 b.1 orders != .gt)
+
 def windowRows (t : TableTy) (ns : List String) (orders : List Order)
     (wins : List NamedWin) (rows : Rows) : Except Code Rows := do
   let args ← rows.mapM (arguments t.names (fun x => x.2.arg) wins)
-  let key := project t.names ns
   rows.zipIdx.mapM fun (r,i) => do
-    let group := rows.zipIdx.filter (fun (x,_) => key x == key r)
-    let sorted := group.mergeSort (fun a b => rowOrder t.names a.1 b.1 orders != .gt)
+    let sorted := windowOrder t ns orders rows r
     let k := sorted.findIdx (·.2 == i)
     let rank := sorted.findIdx fun x => rowOrder t.names x.1 r orders == .eq
     let ordered := sorted.filterMap fun x => args[x.2]?
@@ -151,6 +154,9 @@ def maskRows (t : TableTy) (drop : Bool) (cols : Option (List String)) (aggs : L
       | some _ => (flags[(aggs.map Prod.fst).idxOf n + 1]?.bind (fun xs => xs[g]?)).getD false
     some ((t.fields.zip r).map (maskedValue drop cols aggs hidden))
 
+def contributesValue (a : Agg) (v : Payload) : Bool :=
+  match a with | .countIf _ => v == .bool true | _ => v != .none
+
 def suppressionFlags (t : TableTy) (ns : List String) (aggs : List NamedAgg) (rows summary : Rows)
     (k : Nat) (person : String) : Except Code (List (List Bool)) := do
   (none :: aggs.map (fun x => some x.2)).mapM fun measure => do
@@ -161,7 +167,7 @@ def suppressionFlags (t : TableTy) (ns : List String) (aggs : List NamedAgg) (ro
         let some a := measure | return true
         let some e := a.arg | return true
         let v := (← evalExpr (t.names.zip x) e).payload
-        return match a with | .countIf _ => v == .bool true | _ => v != .none
+        return contributesValue a v
       return ((contributors.map (project t.names [person])).eraseDups.length,(put key).render)
     return complement k counts
 
