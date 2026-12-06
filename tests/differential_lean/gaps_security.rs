@@ -440,6 +440,8 @@ fn validate_token_discharge_and_unsanitized_csv_control() -> TestResult {
         sl,
     )];
     parity(&r_low, Result::Error(Code::Denied, bottom()))?;
+    r_low.0.3[0].1.0 = Destination::File("OUT.CSV.GZ".into(), false, false);
+    parity(&r_low, Result::Error(Code::Denied, bottom()))?;
 
     let mut r_arith = make_base()?;
     let div = ann(

@@ -184,7 +184,94 @@ fn coarsened_rounded_and_mode_drop() -> TestResult {
         .4
         .push((gi, "suppression".into(), vec!["pii".into()]));
     r_id.1.5.push((gi, vec!["amt18".into()]));
-    parity(&r_id, Result::Error(Code::Denied, bottom()))
+    parity(&r_id, Result::Error(Code::Denied, bottom()))?;
+
+    let mut r_int_dec = r_id.clone();
+    r_int_dec.0.2.truncate(1);
+    r_int_dec.1.4.clear();
+    r_int_dec.1.5.clear();
+    let td = ann(
+        closed(
+            Base::Decimal,
+            Term::Round(
+                Box::new(closed(
+                    Base::Decimal,
+                    Term::Un(Unary::ToDecimal, Box::new(field(&r_int_dec.0.2[0].0.0[0]))),
+                )),
+                0,
+            ),
+        ),
+        &r_int_dec.0.2[0].0.0,
+    );
+    let d_td = append(&mut r_int_dec.0, Op::Derive(0, vec![("exact".into(), td)]))
+        .map_err(|_| "derive")?;
+    let s_td = append(
+        &mut r_int_dec.0,
+        Op::Summarize(d_td, vec!["exact".into()], vec![("n".into(), Agg::Count)]),
+    )
+    .map_err(|_| "summarize")?;
+    let mut g_td = r_int_dec.0.2[s_td].0.clone();
+    g_td.0[0].2.0.clear();
+    g_td.0[1].2.0.clear();
+    g_td.1.0.clear();
+    let gi_td = r_int_dec.0.2.len();
+    r_int_dec
+        .0
+        .2
+        .push(Plan(g_td, Op::Groups(s_td, 5, "person".into(), Mode::Drop)));
+    r_int_dec
+        .1
+        .4
+        .push((gi_td, "suppression".into(), vec!["pii".into()]));
+    r_int_dec.1.5.push((gi_td, vec!["exact".into()]));
+    parity(&r_int_dec, Result::Error(Code::Denied, bottom()))?;
+
+    let mut r_cells = r.clone();
+    r_cells.0.2.pop();
+    r_cells.1.4.clear();
+    r_cells.1.5.clear();
+    let mut c_ty = r_cells.0.2[sm].0.clone();
+    c_ty.0[0].2.0.clear();
+    c_ty.0[2].1.1 = true;
+    c_ty.0[2].2.0.clear();
+    let ci = r_cells.0.2.len();
+    r_cells.0.2.push(Plan(
+        c_ty,
+        Op::Cells(sm, 5, "person".into(), vec!["n".into()]),
+    ));
+    r_cells
+        .1
+        .4
+        .push((ci, "suppression".into(), vec!["pii".into()]));
+    r_cells.1.5.push((ci, vec!["mo".into()]));
+    parity(&r_cells, Result::Error(Code::Denied, bottom()))?;
+
+    let mut r_shadow = r_id.clone();
+    r_shadow.0.2.truncate(1);
+    r_shadow.1.4.clear();
+    r_shadow.1.5.clear();
+    let dr = append(&mut r_shadow.0, Op::Drop(0, vec!["person".into()])).map_err(|_| "drop")?;
+    let wn = append(
+        &mut r_shadow.0,
+        Op::Window(
+            dr,
+            vec![],
+            vec![Order::Asc("amt".into())],
+            vec![("person".into(), Win::RowNumber)],
+        ),
+    )
+    .map_err(|_| "window")?;
+    let sw = append(
+        &mut r_shadow.0,
+        Op::Summarize(wn, vec![], vec![("n".into(), Agg::Count)]),
+    )
+    .map_err(|_| "summarize")?;
+    let shadow_ty = r_shadow.0.2[sw].0.clone();
+    r_shadow.0.2.push(Plan(
+        shadow_ty,
+        Op::Groups(sw, 5, "person".into(), Mode::Drop),
+    ));
+    parity(&r_shadow, Result::Error(Code::Invalid, bottom()))
 }
 
 #[test]

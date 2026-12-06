@@ -2,10 +2,11 @@
 use super::{check::*, *};
 
 pub fn delimited(path: &str) -> bool {
-    let p = path
+    let lower = path.to_ascii_lowercase();
+    let p = lower
         .strip_suffix(".gz")
-        .or_else(|| path.strip_suffix(".zst"))
-        .unwrap_or(path);
+        .or_else(|| lower.strip_suffix(".zst"))
+        .unwrap_or(&lower);
     p.ends_with(".csv") || p.ends_with(".tsv")
 }
 fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {

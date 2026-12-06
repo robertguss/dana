@@ -1,0 +1,506 @@
+#![forbid(unsafe_code)]
+use super::ResolveCtx;
+use crate::{
+    frontend::{Diagnostic, ast::*},
+    host::{has_no_controls, is_forbidden_scalar},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) enum FieldScope<'a> {
+    None,
+    Exact(&'a BTreeSet<String>),
+    Row,
+}
+
+pub(crate) fn check_test(ctx: &ResolveCtx<'_>, t: &TestDecl) -> Result<(), Diagnostic> {
+    let mut seen_sources = BTreeSet::new();
+    let mut seen_secrets = BTreeSet::new();
+    for fake in &t.fakes {
+        match fake {
+            FakeSpec::Db(src, tbl, sp) => {
+                let Some(s) = ctx.get_source(&src.name) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(src.span),
+                        format!("unknown source '{}'", src.name),
+                    ));
+                };
+                if !matches!(s.input, InputSpec::Db { .. }) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("fake_db requires db source, got '{}'", src.name),
+                    ));
+                }
+                if !seen_sources.insert(src.name.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("duplicate fake binding for source '{}'", src.name),
+                    ));
+                }
+                check_table_lit(ctx, tbl)?;
+            }
+            FakeSpec::File(src, tbl, sp) => {
+                let Some(s) = ctx.get_source(&src.name) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(src.span),
+                        format!("unknown source '{}'", src.name),
+                    ));
+                };
+                if !matches!(s.input, InputSpec::File { .. }) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("fake_file requires file source, got '{}'", src.name),
+                    ));
+                }
+                if !seen_sources.insert(src.name.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("duplicate fake binding for source '{}'", src.name),
+                    ));
+                }
+                check_table_lit(ctx, tbl)?;
+            }
+            FakeSpec::Https(src, _, sp) => {
+                let Some(s) = ctx.get_source(&src.name) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(src.span),
+                        format!("unknown source '{}'", src.name),
+                    ));
+                };
+                if !matches!(s.input, InputSpec::Https { .. }) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("fake_https requires https source, got '{}'", src.name),
+                    ));
+                }
+                if !seen_sources.insert(src.name.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("duplicate fake binding for source '{}'", src.name),
+                    ));
+                }
+            }
+            FakeSpec::Secret(key, _, sp) => {
+                if !has_no_controls(key) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        "fake_secret key name cannot be empty or contain control characters",
+                    ));
+                }
+                if !seen_secrets.insert(key.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(*sp),
+                        format!("duplicate fake_secret for '{key}'"),
+                    ));
+                }
+            }
+        }
+    }
+    let empty = BTreeSet::new();
+    for a in &t.assertions {
+        match a {
+            AssertionSpec::Bool(e, _) => {
+                check_expr_scope(ctx, e, &empty, FieldScope::Exact(&empty))?;
+            }
+            AssertionSpec::TableEq(r, tbl, _) => {
+                check_ref_scope(ctx, r, &empty)?;
+                check_table_lit(ctx, tbl)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_table_lit(ctx: &ResolveCtx<'_>, tbl: &TableLit) -> Result<(), Diagnostic> {
+    let mut headers = BTreeSet::new();
+    for h in &tbl.headers {
+        if !headers.insert(h.name.clone()) {
+            return Err(Diagnostic::new(
+                "E0101",
+                Some(h.span),
+                format!("duplicate column '{}' in table literal", h.name),
+            ));
+        }
+    }
+    let empty = BTreeSet::new();
+    for row in &tbl.rows {
+        for cell in row {
+            check_expr_scope(ctx, cell, &empty, FieldScope::Exact(&empty))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_flow_scope(
+    ctx: &ResolveCtx<'_>,
+    flow: &Flow,
+    params: &BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    let empty = BTreeSet::new();
+    check_ref_scope(ctx, &flow.head, params)?;
+    for verb in &flow.verbs {
+        match &verb.kind {
+            VerbKind::Where(e) => check_expr_scope(ctx, e, &empty, FieldScope::Row)?,
+            VerbKind::Derive(binds) => {
+                for (_, e) in binds {
+                    check_expr_scope(ctx, e, &empty, FieldScope::Row)?;
+                }
+            }
+            VerbKind::Join(_, r, _) | VerbKind::Union(r) => check_ref_scope(ctx, r, params)?,
+            VerbKind::Summarize(_, aggs) => {
+                for (_, a) in aggs {
+                    match a {
+                        AggSpec::Count => (),
+                        AggSpec::CountDistinct(e)
+                        | AggSpec::CountIf(e)
+                        | AggSpec::Sum(e)
+                        | AggSpec::Mean(e)
+                        | AggSpec::Stddev(e)
+                        | AggSpec::Variance(e)
+                        | AggSpec::Min(e)
+                        | AggSpec::Max(e)
+                        | AggSpec::Median(e)
+                        | AggSpec::Percentile(e, _) => {
+                            check_expr_scope(ctx, e, &empty, FieldScope::Row)?
+                        }
+                    }
+                }
+            }
+            VerbKind::Window(_, _, wins) => {
+                for (_, w) in wins {
+                    match w {
+                        WinSpec::RowNumber | WinSpec::Rank => (),
+                        WinSpec::Lag(e)
+                        | WinSpec::Lead(e)
+                        | WinSpec::RunningSum(e)
+                        | WinSpec::RollingMean(e, _) => {
+                            check_expr_scope(ctx, e, &empty, FieldScope::Row)?
+                        }
+                    }
+                }
+            }
+            VerbKind::Pseudonymize { key, .. } if !has_no_controls(key) => {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(verb.span),
+                    "pseudonymize secret key name cannot be empty or contain control characters",
+                ));
+            }
+            VerbKind::Declassify { reason, .. }
+                if reason
+                    .chars()
+                    .any(|c| c.is_control() || is_forbidden_scalar(c)) =>
+            {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    Some(verb.span),
+                    "declassify reason cannot contain control characters",
+                ));
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_ref_scope(
+    ctx: &ResolveCtx<'_>,
+    r: &TableRef,
+    params: &BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    match r {
+        TableRef::Name(id) => {
+            if params.contains(&id.name) {
+                return Ok(());
+            }
+            if let Some(src) = ctx.get_source(&id.name) {
+                if !matches!(src.input, InputSpec::Db { .. }) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(id.span),
+                        format!("file/https source '{}' requires '.ok' or '.bad'", id.name),
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(p) = ctx.get_pipeline(&id.name) {
+                if !p.params.is_empty() {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(id.span),
+                        format!("parameterized pipeline '{}' requires arguments", id.name),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(Diagnostic::new(
+                "E0101",
+                Some(id.span),
+                format!("unknown table reference '{}'", id.name),
+            ))
+        }
+        TableRef::Arm(id, _, sp) => {
+            let Some(src) = ctx.get_source(&id.name) else {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(*sp),
+                    format!(
+                        "'.ok'/'.bad' arm requires file or https source, got '{}'",
+                        id.name
+                    ),
+                ));
+            };
+            if matches!(src.input, InputSpec::Db { .. }) {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(*sp),
+                    format!(
+                        "database source '{}' yields a table directly without '.ok'/'.bad'",
+                        id.name
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        TableRef::Call(id, args, sp) => {
+            let Some(p) = ctx.get_pipeline(&id.name) else {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(id.span),
+                    format!("unknown parameterized pipeline '{}'", id.name),
+                ));
+            };
+            if p.params.is_empty() {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(*sp),
+                    format!("pipeline '{}' takes no parameters", id.name),
+                ));
+            }
+            if p.params.len() != args.len() {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(*sp),
+                    format!(
+                        "pipeline '{}' expects {} argument(s), got {}",
+                        id.name,
+                        p.params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            for arg in args {
+                check_ref_scope(ctx, arg, params)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn check_expr_scope(
+    ctx: &ResolveCtx<'_>,
+    expr: &Expr,
+    vars: &BTreeSet<String>,
+    fields: FieldScope<'_>,
+) -> Result<(), Diagnostic> {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match &e.kind {
+            ExprKind::Lit(_) => (),
+            ExprKind::Var(n) => {
+                if !vars.contains(n) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(e.span),
+                        format!("unknown variable '{n}'"),
+                    ));
+                }
+            }
+            ExprKind::Field(n) => match fields {
+                FieldScope::None => {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(e.span),
+                        format!("column selector '.{n}' is not allowed in scalar helper"),
+                    ));
+                }
+                FieldScope::Exact(allowed) if !allowed.contains(n) => {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(e.span),
+                        format!("unknown column '.{n}' in scope"),
+                    ));
+                }
+                FieldScope::Exact(_) | FieldScope::Row => (),
+            },
+            ExprKind::Call(n, args) => {
+                let Some(f) = ctx.get_fn(n) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(e.span),
+                        format!("unknown helper function '{n}'"),
+                    ));
+                };
+                if f.params.len() != args.len() {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(e.span),
+                        format!(
+                            "helper '{n}' expects {} argument(s), got {}",
+                            f.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                stack.extend(args);
+            }
+            ExprKind::Paren(x)
+            | ExprKind::Bucket(x, _)
+            | ExprKind::Coarsen(x)
+            | ExprKind::ValidateToken(x)
+            | ExprKind::ToDecimal(x)
+            | ExprKind::Un(_, x) => stack.push(x),
+            ExprKind::Method(x, m) => {
+                stack.push(x);
+                if let MethodKind::Contains(arg) = m {
+                    stack.push(arg);
+                }
+            }
+            ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),
+            ExprKind::Interpolate(_, parts) => {
+                for (x, _) in parts {
+                    stack.push(x);
+                }
+            }
+            ExprKind::Bin(_, a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_fn_cycles(ctx: &ResolveCtx<'_>) -> Result<(), Diagnostic> {
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    for name in ctx.fn_map.keys() {
+        dfs_fn(ctx, name, &mut state)?;
+    }
+    Ok(())
+}
+
+fn dfs_fn<'a>(
+    ctx: &ResolveCtx<'a>,
+    name: &'a str,
+    state: &mut BTreeMap<&'a str, u8>,
+) -> Result<(), Diagnostic> {
+    match state.get(name).copied() {
+        Some(2) => return Ok(()),
+        Some(1) => {
+            let span = ctx.get_fn(name).map(|f| f.name.span);
+            return Err(Diagnostic::new(
+                "E0101",
+                span,
+                format!("cyclic call involving helper function '{name}'"),
+            ));
+        }
+        _ => (),
+    }
+    state.insert(name, 1);
+    if let Some(f) = ctx.get_fn(name) {
+        let mut stack = vec![&f.body];
+        while let Some(e) = stack.pop() {
+            match &e.kind {
+                ExprKind::Call(callee, args) => {
+                    dfs_fn(ctx, callee, state)?;
+                    stack.extend(args);
+                }
+                ExprKind::Paren(x)
+                | ExprKind::Bucket(x, _)
+                | ExprKind::Coarsen(x)
+                | ExprKind::ValidateToken(x)
+                | ExprKind::ToDecimal(x)
+                | ExprKind::Un(_, x) => stack.push(x),
+                ExprKind::Method(x, m) => {
+                    stack.push(x);
+                    if let MethodKind::Contains(arg) = m {
+                        stack.push(arg);
+                    }
+                }
+                ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),
+                ExprKind::Interpolate(_, parts) => {
+                    for (x, _) in parts {
+                        stack.push(x);
+                    }
+                }
+                ExprKind::Bin(_, a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+                ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Field(_) => (),
+            }
+        }
+    }
+    state.insert(name, 2);
+    Ok(())
+}
+
+pub(crate) fn check_pipeline_cycles(ctx: &ResolveCtx<'_>) -> Result<(), Diagnostic> {
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    for name in ctx.pipeline_map.keys() {
+        dfs_pipeline(ctx, name, &mut state)?;
+    }
+    Ok(())
+}
+
+fn dfs_pipeline<'a>(
+    ctx: &ResolveCtx<'a>,
+    name: &'a str,
+    state: &mut BTreeMap<&'a str, u8>,
+) -> Result<(), Diagnostic> {
+    match state.get(name).copied() {
+        Some(2) => return Ok(()),
+        Some(1) => {
+            let span = ctx.get_pipeline(name).map(|p| p.name.span);
+            return Err(Diagnostic::new(
+                "E0101",
+                span,
+                format!("cyclic dependency involving pipeline '{name}'"),
+            ));
+        }
+        _ => (),
+    }
+    state.insert(name, 1);
+    if let Some(p) = ctx.get_pipeline(name) {
+        let params: BTreeSet<String> = p.params.iter().map(|x| x.name.name.clone()).collect();
+        let mut refs = vec![&p.flow.head];
+        for v in &p.flow.verbs {
+            match &v.kind {
+                VerbKind::Join(_, r, _) | VerbKind::Union(r) => refs.push(r),
+                _ => (),
+            }
+        }
+        while let Some(r) = refs.pop() {
+            match r {
+                TableRef::Name(id) => {
+                    if !params.contains(&id.name) && ctx.pipeline_map.contains_key(&id.name) {
+                        dfs_pipeline(ctx, &id.name, state)?;
+                    }
+                }
+                TableRef::Call(id, args, _) => {
+                    if ctx.pipeline_map.contains_key(&id.name) {
+                        dfs_pipeline(ctx, &id.name, state)?;
+                    }
+                    refs.extend(args);
+                }
+                TableRef::Arm(..) => (),
+            }
+        }
+    }
+    state.insert(name, 2);
+    Ok(())
+}

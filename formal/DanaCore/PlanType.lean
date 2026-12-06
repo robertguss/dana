@@ -159,14 +159,19 @@ def certified (p : Program) : Nat → Nat → String → Bool
     match p.plans[i]?.map Plan.op with
     | some (.read j .ok) => (p.sources[j]?.map fun s =>
         s.columns.any (fun c => c.name == n && c.person && !c.ty.nullable)).getD false
-    | some (.rename j pairs) => recur j (((pairs.find? (·.1 == n)).map Prod.snd).getD n)
+    | some (.rename j pairs) => match pairs.find? (·.1 == n) with
+      | some (_,old) => recur j old
+      | none => !pairs.any (·.2 == n) && recur j n
     | some (.derive j xs) => match xs.lookup n with
       | none => recur j n
       | some (.e _ _ _ _ (.field old)) => recur j old
       | _ => false
-    | some (.where j _) | some (.select j _) | some (.drop j _) | some (.sort j _)
+    | some (.select j ns) => ns.contains n && recur j n
+    | some (.drop j ns) => !ns.contains n && recur j n
+    | some (.window j _ _ ws) => !ws.any (·.1 == n) && recur j n
+    | some (.where j _) | some (.sort j _)
     | some (.limit j _) | some (.distinct j) | some (.dedupe j _) | some (.shuffle j)
-    | some (.window j ..) | some (.declassify j ..) => recur j n
+    | some (.declassify j ..) => recur j n
     | some (.redact j ns) => !ns.contains n && recur j n
     | some (.pseudonymize j x ..) => x != n && recur j n
     | some (.join k a b _) =>
@@ -182,6 +187,41 @@ def Op.parents : Op → List Nat
   | .window j .. | .wider j .. | .longer j .. | .redact j .. | .pseudonymize j ..
   | .groups j .. | .cells j .. | .shuffle j | .declassify j .. => [j]
 
+mutual
+def decimalCol (p : Program) : Nat → Nat → String → Bool
+  | 0,_,_ => false
+  | fuel+1,i,n =>
+    match p.plans[i]?.map Plan.op with
+    | some (.read j .ok) => (p.sources[j]?.map fun s =>
+        s.columns.any (fun c => c.name == n && c.ty.base == .decimal)).getD false
+    | some (.derive j xs) => match xs.lookup n with
+      | some e => decimalExpr p fuel j e
+      | none => decimalCol p fuel j n
+    | some (.rename j pairs) => match pairs.lookup n with
+      | some old => decimalCol p fuel j old
+      | none => !pairs.any (·.2 == n) && decimalCol p fuel j n
+    | some (.select j ns) => ns.contains n && decimalCol p fuel j n
+    | some (.drop j ns) | some (.redact j ns) => !ns.contains n && decimalCol p fuel j n
+    | some (.window j _ _ ws) => !ws.any (·.1 == n) && decimalCol p fuel j n
+    | some (.pseudonymize j x ..) => x != n && decimalCol p fuel j n
+    | some (.join _ a b _) =>
+      if (p.plans[a]?.map (fun q => q.ty.names.contains n)).getD false then decimalCol p fuel a n else decimalCol p fuel b n
+    | some (.union a b) => decimalCol p fuel a n && decimalCol p fuel b n
+    | some (.summarize j ns aggs) =>
+      if ns.contains n then decimalCol p fuel j n
+      else match aggs.lookup n with
+        | some agg => (agg.arg.map (decimalExpr p fuel j)).getD false
+        | none => false
+    | some (.where j _) | some (.sort j _) | some (.limit j _) | some (.distinct j)
+    | some (.dedupe j _) | some (.shuffle j) | some (.declassify j ..) => decimalCol p fuel j n
+    | _ => false
+
+def decimalExpr (p : Program) (fuel i : Nat) : Expr → Bool
+  | .e _ _ _ _ (.field n) => decimalCol p fuel i n
+  | .e _ _ _ _ (.un .neg x) | .e _ _ _ _ (.round x _) => decimalExpr p fuel i x
+  | _ => false
+end
+
 def generalized (p : Program) : Nat → Nat → String → Bool
   | 0,_,_ => false
   | fuel+1,i,n =>
@@ -191,10 +231,16 @@ def generalized (p : Program) : Nat → Nat → String → Bool
       | none => recur j n
       | some (.e _ _ _ _ (.field old)) => old == n && recur j n
       | some (.e _ _ _ _ (.bucket _ w)) => w > 1
-      | some (.e _ _ _ _ (.round _ scale)) => scale < 18
+      | some (.e _ _ _ _ (.round x scale)) => scale < 18 && decimalExpr p p.plans.length j x
       | some (.e _ _ _ _ (.un .coarsen _)) => true
       | _ => false
-    | some (.rename j pairs) => recur j ((pairs.lookup n).getD n)
+    | some (.rename j pairs) => match pairs.lookup n with
+      | some old => recur j old
+      | none => !pairs.any (·.2 == n) && recur j n
+    | some (.select j ns) => ns.contains n && recur j n
+    | some (.drop j ns) | some (.redact j ns) => !ns.contains n && recur j n
+    | some (.window j _ _ ws) => !ws.any (·.1 == n) && recur j n
+    | some (.pseudonymize j x ..) => x != n && recur j n
     | some (.join _ a b _) =>
       if (p.plans[a]?.map (fun q => q.ty.names.contains n)).getD false then recur a n else recur b n
     | some op => match op.parents with | [j] => recur j n | _ => false
@@ -239,7 +285,7 @@ def suppressionType (p : Program) (q : Plan) (c : Context) (tags coarser : TagSe
     require (!names.isEmpty && subsetNames names (aggs.map Prod.fst))
     discard <| t.labels names
   for n in coarser do
-    if !ns.contains n || (← t.lookup n).gen == .raw || !generalized p p.plans.length base n then throw .denied
+    if cols.isSome || !ns.contains n || (← t.lookup n).gen == .raw || !generalized p p.plans.length base n then throw .denied
   let d := t.all.join input.all
   let changes := t.fields.map (suppressedField drop cols aggs coarser tags d)
   let eligible := changes.foldl (fun l pair => l.join pair.2) bottom

@@ -61,6 +61,27 @@ pub fn sha256(bytes: &[u8]) -> Digest {
     digest
 }
 
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Digest {
+    let mut k0 = [0u8; 64];
+    if key.len() > 64 {
+        k0[..32].copy_from_slice(&sha256(key));
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in k0 {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in k0 {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
 #[test]
 fn published_vectors() {
     assert_eq!(
@@ -70,5 +91,16 @@ fn published_vectors() {
     assert_eq!(
         super::hex(&sha256(&vec![b'a'; 1_000_000])),
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+    assert_eq!(
+        super::hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    assert_eq!(
+        super::hex(&hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
     );
 }

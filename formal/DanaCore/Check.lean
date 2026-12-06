@@ -55,8 +55,12 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
       | some x =>
         unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw .denied
 
+def asciiLower (s : String) : String :=
+  s.map fun c => if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
+
 def delimited (path : String) : Bool :=
-  [".csv",".tsv"].any fun ext => ["",".gz",".zst"].any fun suffix => path.endsWith (ext ++ suffix)
+  let lower := asciiLower path
+  [".csv",".tsv"].any fun ext => ["",".gz",".zst"].any fun suffix => lower.endsWith (ext ++ suffix)
 
 def reachable (p : Program) (t : Test) : List Nat := Id.run do
   let mut needed := t.assertions.filterMap fun | .equal j _ => some j | _ => none
