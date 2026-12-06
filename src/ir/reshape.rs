@@ -80,7 +80,7 @@ pub fn wider(t: &TableTy, name: &str, value: &str, cols: &[String]) -> Parsed<Ta
     grain::retain(&mut out, &ns);
     Ok(out)
 }
-pub fn longer(t: &TableTy, cols: &[String], name: &str, value: &str) -> Parsed<TableTy> {
+pub fn longer(t: &TableTy, i: usize, cols: &[String], name: &str, value: &str) -> Parsed<TableTy> {
     let first = t.field(cols.first().ok_or(Code::Invalid)?)?;
     let mut g = first.3.clone();
     g.0 = Risk::NonAdditive;
@@ -99,7 +99,7 @@ pub fn longer(t: &TableTy, cols: &[String], name: &str, value: &str) -> Parsed<T
         name.into(),
         ScalarTy(Base::Text, false),
         bottom(),
-        ColGrain(Risk::Current, vec![]),
+        ColGrain(Risk::Current, vec![Origin(i, vec![])]),
         Gen::Raw,
     ));
     out.0

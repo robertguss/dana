@@ -669,3 +669,69 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
     }
     parity(&r, Result::Error(Code::Denied, bottom()))
 }
+
+#[test]
+fn overlapping_origins() -> TestResult {
+    for input in [include_str!("alias.eval"), include_str!("overlap.eval")] {
+        let invalid = "(error 2.0 invalid (() trusted))\n";
+        compare(input, invalid, invalid)?;
+        let mut r = decode::<Request>(input.as_bytes()).map_err(|_| "fixture")?;
+        let Plan(_, Op::Summarize(_, _, _)) = r.0.2.pop().ok_or("missing reduction")? else {
+            return Err("summary".into());
+        };
+        let Plan(_, Op::Derive(j, mut assignments)) = r.0.2.pop().ok_or("missing conditional")?
+        else {
+            return Err("derive".into());
+        };
+        let e = &mut assignments[0].1;
+        expr::annotate(e, &r.0.2[j].0.0).map_err(|_| "conditional")?;
+        assert_eq!(e.3.0, Risk::NonAdditive);
+        let picked = append(&mut r.0, Op::Derive(j, assignments)).map_err(|_| "materialization")?;
+        let result = dana::oracle::eval(r.clone(), &mut vec![]);
+        assert!(matches!(result, Result::Ok(..)));
+        parity(&r, result)?;
+        let x = field(r.0.2[picked].0.0.last().ok_or("picked field")?);
+        let reductions = |e: Expr| {
+            [
+                Op::Summarize(picked, vec![], vec![("total".into(), Agg::Sum(e.clone()))]),
+                Op::Window(
+                    picked,
+                    vec![],
+                    vec![Order::Asc("id".into())],
+                    vec![("total".into(), Win::RunningSum(e))],
+                ),
+            ]
+        };
+        let mut shadow = r.0.clone();
+        let f = shadow.2[picked].0.0.last_mut().ok_or("picked field")?;
+        f.3.0 = Risk::Current;
+        let control = reductions(field(f));
+        for (op, allowed) in reductions(x).into_iter().zip(control) {
+            assert_eq!(plan::infer(&r.0, r.0.2.len(), &op), Err(Code::Invalid));
+            let ty = plan::infer(&shadow, shadow.2.len(), &allowed).map_err(|_| "control")?;
+            let mut rejected = r.clone();
+            rejected.0.2.push(Plan(ty, op));
+            parity(&rejected, Result::Error(Code::Invalid, bottom()))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn operand_domains_ignore_determinant_spelling() -> TestResult {
+    let r = base_request()?;
+    let mut a = r.0.2[0].0.0[0].clone();
+    a.3.1 = vec![
+        Origin(0, vec!["id".into()]),
+        Origin(0, vec!["alternate".into()]),
+    ];
+    let mut b = a.clone();
+    b.0 = "other".into();
+    for (domain, risk) in [(0, Risk::NonAdditive), (1, Risk::Current)] {
+        b.3.1 = vec![Origin(domain, vec![])];
+        let mut e = bin(Binary::Add, field(&a), field(&b));
+        expr::annotate(&mut e, &[a.clone(), b.clone()]).map_err(|_| "annotation")?;
+        assert_eq!(e.3.0, risk);
+    }
+    Ok(())
+}

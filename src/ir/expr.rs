@@ -37,6 +37,13 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         label = label.join(&x.1);
         failure = failure.join(&x.2);
         risk = risk.max(x.3.0);
+        if x.3
+            .1
+            .iter()
+            .any(|o| origins.iter().any(|prior: &Origin| prior.0 == o.0))
+        {
+            risk = Risk::NonAdditive;
+        }
         origins.extend_from_slice(&x.3.1);
         Ok(x.0)
     };

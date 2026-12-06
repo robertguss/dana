@@ -139,14 +139,14 @@ def widerType (t : TableTy) (n v : String) (cols : List String) : Except Code Ta
     cols.map (fun c => Field.mk c ⟨value.ty.base,true⟩ (value.label.join d) value.grain .raw)
   return retain ⟨fields,d,d,⟨[ns],ns.isEmpty⟩,t.outcome.join d⟩ ns
 
-def longerType (t : TableTy) (cols : List String) (n v : String) : Except Code TableTy := do
+def longerType (t : TableTy) (i : Nat) (cols : List String) (n v : String) : Except Code TableTy := do
   let some c := cols.head? | throw .invalid
   let first ← t.lookup c
   let stacked ← cols.mapM t.lookup
   require (stacked.all (fun f => f.ty == first.ty))
   let g := stacked.foldl (fun g f => g.merge f.grain) {first.grain with risk := Risk.nonAdditive}
   let kept := (t.fields.filter (fun f => !cols.contains f.name)).map fun f => {f with grain := f.grain.fan}
-  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,[]⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
+  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,[⟨i,[]⟩]⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
   let out := retain {t with fields} (kept.map Field.name)
   return {out with grain := ⟨out.grain.keys.map (· ++ [n]),out.grain.singleton && cols.length == 1⟩}
 
@@ -356,7 +356,7 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
     return b
   | .window j ns os ws => do windowType (← prior j) i ns os ws
   | .wider j n v cs => do widerType (← prior j) n v cs
-  | .longer j cs n v => do longerType (← prior j) cs n v
+  | .longer j cs n v => do longerType (← prior j) i cs n v
   | .summarize j ns aggs => do summaryType (← prior j) j ns aggs
   | .join k a b ns => do joinType k (← prior a) (← prior b) ns
   | .union a b => do

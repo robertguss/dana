@@ -94,7 +94,7 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
         }
         Op::Window(j, n, o, w) => reshape::window(get(*j)?, i, n, o, w)?,
         Op::Wider(j, n, v, c) => reshape::wider(get(*j)?, n, v, c)?,
-        Op::Longer(j, c, n, v) => reshape::longer(get(*j)?, c, n, v)?,
+        Op::Longer(j, c, n, v) => reshape::longer(get(*j)?, i, c, n, v)?,
         Op::Summarize(j, ns, aggs) => aggregate::summary(get(*j)?, *j, ns, aggs)?,
         Op::Join(k, a, b, n) => join(*k, get(*a)?, get(*b)?, n)?,
         Op::Union(a, b) => {

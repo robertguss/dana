@@ -70,13 +70,20 @@ def termType (fields : List Field) : Term → Option ScalarTy
   | .bucket x w => if x.ty.base == .int && w > 0 then some x.ty else none
   | .round x n => if x.ty.base == .decimal && n ≤ 18 then some x.ty else none
 
+def operandRisk : List Expr → Risk
+  | [] => .current
+  | e :: rest =>
+    if e.grain.origins.any (fun o => rest.any fun x => x.grain.origins.any (·.plan == o.plan)) then
+      .nonAdditive
+    else worst e.grain.risk (operandRisk rest)
+
 def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : List Expr) :
     Label × Label × ColGrain := Id.run do
   if let .field n := term then
     if let some f := fields.find? (·.name == n) then return (f.label,bottom,f.grain)
   let l := children.foldl (fun a x => a.join x.label) bottom
   let f := children.foldl (fun a x => a.join x.failure) bottom
-  let risk := children.foldl (fun a x => worst a x.grain.risk) Risk.current
+  let risk := operandRisk children
   let origins := (children.flatMap (·.grain.origins)).eraseDups.mergeSort (fun a b => encode a ≤ encode b)
   let g := ColGrain.mk risk origins
   match term with

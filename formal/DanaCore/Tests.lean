@@ -187,3 +187,6 @@ end DanaCore
 #print axioms DanaCore.right_inherited
 #print axioms DanaCore.retained_rows
 #print axioms DanaCore.recovered_mass
+#print axioms DanaCore.current_operands
+#print axioms DanaCore.operand_mass
+#print axioms DanaCore.expression_current
