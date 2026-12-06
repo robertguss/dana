@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
-use super::{Diagnostic, privacy::CheckedProgram};
+use super::{
+    Diagnostic,
+    privacy::{CheckedProgram, is_certified_person_id},
+};
 use crate::{
-    host::{lock::SchemaLock, policy::Policy},
+    host::{
+        lock::{EntryLock, SchemaLock},
+        policy::Policy,
+    },
     ir::{
-        Adapter, Destination, Grant, Target,
+        Adapter, Destination, Grant, Label, Program, Risk, Target,
         check::{check as ir_check, https_keys},
         integrity::job_outcome,
     },
@@ -69,16 +75,51 @@ pub fn check_and_finalize(
         }
     }
 
+    let source_files: BTreeSet<&str> =
+        p.1.iter()
+            .filter_map(|s| match &s.1.0 {
+                Adapter::File(path) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+    let mut seen_sink_targets: BTreeSet<Target> = BTreeSet::new();
+
     let outcome = job_outcome(p);
     for (idx, s) in p.3.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
         let l = s.1.1.all().join(&outcome);
         let (target, private) = match &s.1.0 {
             Destination::Stdout => continue,
-            Destination::File(path, priv_flag, _) => (Target::File(path.clone()), *priv_flag),
-            Destination::DbUpsert(conn, table, keys) => {
-                check_db_upsert_lock(conn, table, keys, &s.1.1, lock, span)?;
-                (Target::Db(conn.clone(), table.clone()), true)
+            Destination::File(path, priv_flag, _) => {
+                if source_files.contains(path.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        span,
+                        format!(
+                            "file sink '{path}' overlaps declared file source (cannot overwrite or alias input)"
+                        ),
+                    ));
+                }
+                let tgt = Target::File(path.clone());
+                if !seen_sink_targets.insert(tgt.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        span,
+                        format!("duplicate file sink destination '{path}'"),
+                    ));
+                }
+                (tgt, *priv_flag)
+            }
+            Destination::DbUpsert(conn, table, _) => {
+                let tgt = Target::Db(conn.clone(), table.clone());
+                if !seen_sink_targets.insert(tgt.clone()) {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        span,
+                        format!("duplicate db_upsert destination {conn}.\"{table}\""),
+                    ));
+                }
+                (tgt, true)
             }
         };
 
@@ -96,6 +137,21 @@ pub fn check_and_finalize(
                 ),
             ));
         }
+
+        match &s.1.0 {
+            Destination::DbUpsert(conn, table, keys) => {
+                check_db_upsert_lock(p, s.2, conn, table, keys, &s.1.1, &outcome, lock, span)?;
+            }
+            Destination::File(path, _, _) => {
+                if let Some(lk) = lock
+                    && let Some(dest_lock) = lk.lookup_file(path)
+                {
+                    check_locked_file_sink(p, s.2, path, &s.1.1, &outcome, dest_lock, span)?;
+                }
+            }
+            Destination::Stdout => {}
+        }
+
         if !l.0.is_empty() || !ctx.4.is_empty() {
             let export_ok = private
                 && ctx.2
@@ -129,11 +185,15 @@ pub fn check_and_finalize(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_db_upsert_lock(
+    program: &Program,
+    plan_idx: usize,
     conn: &str,
     table: &str,
     keys: &[String],
     input: &crate::ir::TableTy,
+    outcome: &Label,
     lock: Option<&SchemaLock>,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
@@ -167,12 +227,12 @@ fn check_db_upsert_lock(
         ));
     }
 
-    if !input.1.within(&dest_lock.row) {
+    if !input.1.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
             format!(
-                "db_upsert input membership tags exceed {conn}.\"{table}\" row floor in schema.lock"
+                "db_upsert input/outcome membership tags exceed {conn}.\"{table}\" row floor in schema.lock"
             ),
         ));
     }
@@ -188,7 +248,7 @@ fn check_db_upsert_lock(
             order_floor.extend(c.tags.iter().cloned());
         }
     }
-    if !input.2.within(&order_floor) {
+    if !input.2.join(outcome).within(&order_floor) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -198,13 +258,72 @@ fn check_db_upsert_lock(
         ));
     }
 
+    check_persisted_columns(
+        program,
+        plan_idx,
+        &format!("{conn}.\"{table}\""),
+        input,
+        dest_lock,
+        span,
+    )
+}
+
+fn check_locked_file_sink(
+    program: &Program,
+    plan_idx: usize,
+    path: &str,
+    input: &crate::ir::TableTy,
+    outcome: &Label,
+    dest_lock: &EntryLock,
+    span: Option<super::Span>,
+) -> Result<(), Diagnostic> {
+    let mut all_lock_row = dest_lock.row.clone();
+    let mut all_lock_order = dest_lock.order.clone();
+    for c in &dest_lock.columns {
+        all_lock_row.extend(c.tags.iter().cloned());
+        all_lock_order.extend(c.tags.iter().cloned());
+    }
+    if !input.1.join(outcome).within(&all_lock_row) {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "file sink '{path}' membership/outcome tags exceed locked file floor (cannot relabel)"
+            ),
+        ));
+    }
+    if !input.2.join(outcome).within(&all_lock_order) {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!("file sink '{path}' order tags exceed locked file floor (cannot relabel)"),
+        ));
+    }
+    check_persisted_columns(
+        program,
+        plan_idx,
+        &format!("file '{path}'"),
+        input,
+        dest_lock,
+        span,
+    )
+}
+
+fn check_persisted_columns(
+    program: &Program,
+    plan_idx: usize,
+    target_desc: &str,
+    input: &crate::ir::TableTy,
+    dest_lock: &EntryLock,
+    span: Option<super::Span>,
+) -> Result<(), Diagnostic> {
     for f in &input.0 {
         let Some(col_lock) = dest_lock.col(&f.0) else {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
-                    "db_upsert column '{}' does not exist in {conn}.\"{table}\" lock",
+                    "persisted column '{}' does not exist in {target_desc} lock",
                     f.0
                 ),
             ));
@@ -214,7 +333,7 @@ fn check_db_upsert_lock(
                 "E0203",
                 span,
                 format!(
-                    "db_upsert column '{}' type/nullability is incompatible with schema.lock",
+                    "persisted column '{}' type/nullability is incompatible with schema.lock",
                     f.0
                 ),
             ));
@@ -224,7 +343,7 @@ fn check_db_upsert_lock(
                 "E0203",
                 span,
                 format!(
-                    "db_upsert column '{}' confidentiality tags exceed destination lock floor (cannot relabel)",
+                    "persisted column '{}' confidentiality tags exceed destination lock floor (cannot relabel)",
                     f.0
                 ),
             ));
@@ -234,7 +353,27 @@ fn check_db_upsert_lock(
                 "E0203",
                 span,
                 format!(
-                    "db_upsert column '{}' cannot write untrusted values into trusted locked column",
+                    "persisted column '{}' cannot write untrusted values into trusted locked column",
+                    f.0
+                ),
+            ));
+        }
+        if col_lock.person_id && !is_certified_person_id(program, plan_idx, &f.0) {
+            return Err(Diagnostic::new(
+                "E0203",
+                span,
+                format!(
+                    "persisted column '{}' is marked person_id in schema.lock but input is not a certified person_id",
+                    f.0
+                ),
+            ));
+        }
+        if !col_lock.non_additive && f.3.0 != Risk::Current {
+            return Err(Diagnostic::new(
+                "E0203",
+                span,
+                format!(
+                    "persisted column '{}' cannot write non-current measure into additive locked column",
                     f.0
                 ),
             ));
@@ -247,7 +386,7 @@ fn check_db_upsert_lock(
                 "E0203",
                 span,
                 format!(
-                    "db_upsert is missing required column '{}' of {conn}.\"{table}\"",
+                    "persisted output is missing required column '{}' of {target_desc}",
                     col_lock.name
                 ),
             ));

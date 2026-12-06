@@ -161,16 +161,19 @@ pub fn emit_e0205(
             format!("first non-additive step was {reason} {}", line_hint(Some(src_text), span)),
             "avoid combining same-origin measures or variable products/ratios before repetition-sensitive aggregation".to_owned(),
         ),
-        None => {
-            let kind = match grain.0 {
-                Risk::FannedOut => "fanned-out",
-                _ => "non-additive",
-            };
-            (
-                format!("input dependency has {kind} grain"),
+        None => match grain.0 {
+            Risk::FannedOut => (
+                "input dependency has fanned-out grain".to_owned(),
                 "aggregate before expanding joins/unions, dedupe on a certified unique key, or carry sums and counts separately".to_owned(),
-            )
-        }
+            ),
+            _ => {
+                let reason = explain_non_additive_expr(expr);
+                (
+                    format!("expression has {reason}"),
+                    "avoid combining same-origin measures or variable products/ratios before repetition-sensitive aggregation".to_owned(),
+                )
+            }
+        },
     };
     Diagnostic::new(
         "E0205",

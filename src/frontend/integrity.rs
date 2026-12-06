@@ -18,15 +18,6 @@ pub fn check(checked: &CheckedProgram, _policy: &Policy) -> Result<(), Diagnosti
         let l = t.all().join(&outcome);
 
         if let Destination::File(path, private, sanitize) = &s.1.0 {
-            if *sanitize && !delimited(path) {
-                return Err(Diagnostic::new(
-                    "E0202",
-                    dest_span.or(span),
-                    format!(
-                        "sanitize_formulas: true is only valid on delimited CSV/TSV files, got '{path}'"
-                    ),
-                ));
-            }
             if delimited(path)
                 && !*sanitize
                 && t.0
