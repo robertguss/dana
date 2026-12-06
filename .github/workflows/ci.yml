@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y elan
+      - run: sudo apt-get update && sudo apt-get install -y elan libzstd-dev zlib1g-dev libssl-dev pkg-config
       - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
       - run: rustup component add clippy rustfmt
       - run: make formal
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y elan bison
+      - run: sudo apt-get update && sudo apt-get install -y elan bison libzstd-dev zlib1g-dev libssl-dev pkg-config
       - run: cd formal && elan toolchain install "$(cat lean-toolchain)"
       - run: rustup component add clippy rustfmt
       - run: make check-phase2

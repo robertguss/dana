@@ -10,7 +10,8 @@ edition = "2024"
 [build-dependencies]
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

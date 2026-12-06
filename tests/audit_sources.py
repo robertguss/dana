@@ -1,9 +1,22 @@
 from pathlib import Path
+import hashlib
 import io
 import re
 import tokenize
 
-rust = sorted([*Path("src").rglob("*.rs"), *Path("tests").rglob("*.rs")])
+FFI_ALLOWLIST = {
+    Path("src/ffi/sqlite.rs"),
+    Path("src/ffi/zlib.rs"),
+    Path("src/ffi/zstd.rs"),
+    Path("src/ffi/crypto.rs"),
+}
+
+MOD_TREE_ROOTS = {
+    Path("src/lib.rs"),
+    Path("src/ffi/mod.rs"),
+}
+
+rust = sorted([Path("build.rs"), *Path("src").rglob("*.rs"), *Path("tests").rglob("*.rs")])
 lean = sorted(p for p in Path("formal").rglob("*.lean") if ".lake" not in p.parts)
 for language, paths in [("Rust", rust), ("Lean", lean)]:
     total = 0
@@ -15,19 +28,56 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
         if lines > 800:
             raise SystemExit(f"Too many lines in {path}")
         if language == "Rust":
-            if not source.startswith("#![forbid(unsafe_code)]"):
-                raise SystemExit(f"Missing unsafe prohibition in {path}")
+            if path in FFI_ALLOWLIST:
+                if not source.startswith("#![expect(\n    unsafe_code,"):
+                    raise SystemExit(f"Allowlisted FFI file missing #![expect(unsafe_code, ...)]: {path}")
+                if len(re.findall(r"#!?\[expect\b", source)) != 1:
+                    raise SystemExit(f"Extra #[expect] attribute in {path}")
+            elif path in MOD_TREE_ROOTS:
+                if not source.startswith("#![deny(unsafe_code)]"):
+                    raise SystemExit(f"Module root must start with #![deny(unsafe_code)]: {path}")
+                if re.search(r"\b(fn|struct|enum|impl|trait|static|const)\b", source):
+                    raise SystemExit(f"Module root must declare modules/re-exports only: {path}")
+                if re.search(r"\bunsafe\b", source):
+                    raise SystemExit(f"Unexpected unsafe token in {path}")
+                if re.search(r"#!?\[expect\b", source):
+                    raise SystemExit(f"Unexpected #[expect] attribute in {path}")
+            else:
+                if not source.startswith("#![forbid(unsafe_code)]"):
+                    raise SystemExit(f"Missing unsafe prohibition in {path}")
+                if re.search(r"#!?\[expect\b", source):
+                    raise SystemExit(f"Unexpected #[expect] attribute in {path}")
             tokens = re.finditer(r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"|//|/\*', source, re.S)
             if any(m[0] in {"//", "/*"} for m in tokens):
                 raise SystemExit(f"Review comment in {path}")
         elif re.search(r"--|/-", source):
             raise SystemExit(f"Review comment in {path}")
     print(language, total)
+
 for path in Path("tests").rglob("*.py"):
     tokens = tokenize.generate_tokens(io.StringIO(path.read_text()).readline)
     if any(t.type == tokenize.COMMENT for t in tokens):
         raise SystemExit(f"Review comment in {path}")
+
 for path in [Path("Cargo.toml"), Path("formal/lakefile.toml"), Path("Makefile"), Path(".github/workflows/ci.yml")]:
     if re.search(r"(^|\s)#", path.read_text()):
         raise SystemExit(f"Review comment in {path}")
-print("Source size and comment checks passed")
+
+sums_path = Path("third_party/sqlite/SHA256SUMS")
+if not sums_path.is_file():
+    raise SystemExit("Missing third_party/sqlite/SHA256SUMS")
+expected = {}
+for line in sums_path.read_text().splitlines():
+    stripped = line.strip()
+    if not stripped:
+        continue
+    digest, name = stripped.split()
+    expected[name] = digest.lower()
+for name in ["sqlite3.c", "sqlite3.h"]:
+    if name not in expected:
+        raise SystemExit(f"Missing {name} in {sums_path}")
+    actual = hashlib.sha256(Path("third_party/sqlite", name).read_bytes()).hexdigest()
+    if actual != expected[name]:
+        raise SystemExit(f"SHA-256 mismatch for third_party/sqlite/{name}")
+
+print("Source size, FFI boundary, SHA-256, and comment checks passed")
