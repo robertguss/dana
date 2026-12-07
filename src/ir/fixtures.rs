@@ -30,7 +30,7 @@ impl Op {
     }
 }
 pub fn reachable(p: &Program, t: &Test) -> BTreeSet<usize> {
-    let mut needed =
+    let roots =
         t.2.iter()
             .filter_map(|a| {
                 if let Assertion::Equal(j, _) = a {
@@ -40,6 +40,14 @@ pub fn reachable(p: &Program, t: &Test) -> BTreeSet<usize> {
                 }
             })
             .collect::<BTreeSet<_>>();
+    ancestors(p, roots)
+}
+
+pub(crate) fn sink_steps(p: &Program) -> BTreeSet<usize> {
+    ancestors(p, p.3.iter().map(|sink| sink.2).collect())
+}
+
+fn ancestors(p: &Program, mut needed: BTreeSet<usize>) -> BTreeSet<usize> {
     for i in (0..p.2.len()).rev() {
         if needed.contains(&i) {
             needed.extend(p.2[i].1.parents())

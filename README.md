@@ -11,7 +11,7 @@ pipeline totals = receipts.ok |> summarize(total: sum(.amount))
 sink report = stdout from totals
 ```
 
-CLI surface: `check`, `run`, `dry-run`, `explain`, `test`, `format`, `schema-sync`, `infer-schema`, `fake`, `guide`, and `dana mcp`.
+CLI surface: `check`, `run`, `dry-run`, `explain`, `test`, `format`, `schema-sync`, `infer-schema`, `guide`, and `dana mcp`.
 
 Verify locally with `make grammar`, `make formal`, `make oracle`, `make frontend`, `make check-phase3`, `make check-phase4`, and `make check-phase5`. See the [grammar checks](grammar/README.md), [three complete pipelines](examples/), [FFI safety proofs](docs/FFI-SAFETY.md), and [guide-only AI evaluation](docs/EVAL-PHASE5.md).
 

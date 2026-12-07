@@ -11,32 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SQLITE_ROLLING_WINDOW: usize = 999_999_999;
 
-fn op_deps(op: &Op) -> Vec<usize> {
-    match op {
-        Op::Read(..) => Vec::new(),
-        Op::Join(_, a, b, _) | Op::Union(a, b) => vec![*a, *b],
-        Op::Where(j, _)
-        | Op::Select(j, _)
-        | Op::Drop(j, _)
-        | Op::Rename(j, _)
-        | Op::Derive(j, _)
-        | Op::Sort(j, _)
-        | Op::Limit(j, _)
-        | Op::Distinct(j)
-        | Op::Dedupe(j, _)
-        | Op::Summarize(j, _, _)
-        | Op::Window(j, _, _, _)
-        | Op::Wider(j, _, _, _)
-        | Op::Longer(j, _, _, _)
-        | Op::Redact(j, _)
-        | Op::Pseudonymize(j, _, _, _)
-        | Op::Groups(j, _, _, _)
-        | Op::Cells(j, _, _, _)
-        | Op::Shuffle(j)
-        | Op::Declassify(j, _, _) => vec![*j],
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Candidate {
     db_conn: String,
@@ -53,7 +27,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
     let mut unique_consumers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut suppressed_summaries: BTreeSet<usize> = BTreeSet::new();
     for (pi, plan) in program.2.iter().enumerate() {
-        for dep in op_deps(&plan.1) {
+        for dep in plan.1.parents() {
             unique_consumers[dep].insert(pi);
         }
         if let Op::Groups(j, ..) | Op::Cells(j, ..) = &plan.1 {

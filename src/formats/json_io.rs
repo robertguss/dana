@@ -354,7 +354,7 @@ fn push_json_row(out: &mut String, fields: &[Field], batch: &ColumnBatch, row: u
         if ci > 0 {
             out.push(',');
         }
-        push_json_string(out, &field.0);
+        json::write_string(out, &field.0, false);
         out.push(':');
         push_json_cell(out, col, row);
     }
@@ -381,42 +381,22 @@ fn push_json_cell(out: &mut String, col: &Column, row: usize) {
         }
         ColumnData::Text { .. } => {
             if let Some(s) = col.data.text_at(row) {
-                push_json_string(out, s);
+                json::write_string(out, s, false);
             }
         }
         ColumnData::Bytes { .. } => {
             if let Some(bs) = col.data.bytes_at(row) {
-                push_json_string(out, &hex(bs));
+                json::write_string(out, &hex(bs), false);
             }
         }
         ColumnData::Date(v) => {
-            push_json_string(out, &format_date_iso(v[row]));
+            json::write_string(out, &format_date_iso(v[row]), false);
         }
         ColumnData::Timestamp(v) => {
-            push_json_string(out, &format_timestamp_iso(v[row]));
+            json::write_string(out, &format_timestamp_iso(v[row]), false);
         }
         ColumnData::Duration(v) => {
-            push_json_string(out, &format_duration_iso(v[row]));
+            json::write_string(out, &format_duration_iso(v[row]), false);
         }
     }
-}
-
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }

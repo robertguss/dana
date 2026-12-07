@@ -71,7 +71,7 @@ pub(crate) fn write_mode_0600(path: &Path, content: &[u8]) -> Result<(), String>
 }
 
 #[test]
-fn stdio_handshake_exact_six_tools_and_escalation_denials() -> Result<(), String> {
+fn stdio_handshake_exact_five_tools_and_escalation_denials() -> Result<(), String> {
     let dir = temp_dir("handshake")?;
     let ws = dir.join("workspace");
     let data_root = dir.join("data");
@@ -133,7 +133,7 @@ test "basic" {
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test","arguments":{"file":"expenses.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{"file":"expenses.dana","rows":2,"seed":7}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"guide","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"schema_sync","arguments":{"file":"expenses.dana"}}}"#,
@@ -186,10 +186,7 @@ test "basic" {
     assert!(!test_err);
     assert_eq!(test_txt, "ok (1 passed)");
 
-    let (fake_txt, fake_err) = extract_tool_text(&resps[7])?;
-    assert!(!fake_err);
-    assert!(fake_txt.contains("table {"));
-
+    assert!(resps[7].obj_get("error").is_some());
     let (guide_txt, guide_err) = extract_tool_text(&resps[8])?;
     assert!(!guide_err);
     assert!(guide_txt.contains("# Dana v2 language reference"));

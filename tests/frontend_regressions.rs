@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use dana::frontend::{
-    check_source, fake_source, format_source, json, lexer, literal, parse_source, parser, run_tests,
+    check_source, format_source, json, lexer, literal, parse_source, parser, run_tests,
 };
 use dana::host::{lock::parse_lock, policy::parse_policy};
 use dana::ir::{Request, Wire, decode, encode, hex};
@@ -573,7 +573,7 @@ test \"composite key sort matches wire\" {
     let sum_comp = run_tests(comp_src.as_bytes(), &comp_pol, Some(&comp_lk))
         .map_err(|d| d.render(Some(comp_src)))?;
     assert_eq!(sum_comp.passed, 1);
-    let comp_req = comp_u.to_request(comp_u.test_envs[0].clone(), false);
+    let comp_req = comp_u.to_request(comp_u.fixture_environments()[0].clone(), false);
     let decoded_req: Request =
         decode(&encode(&comp_req)).map_err(|c| format!("decode failed: {c:?}"))?;
     assert_eq!(decoded_req, comp_req);
@@ -618,28 +618,7 @@ sink o = stdout from t
 }
 
 #[test]
-fn fake_generator_and_diagnostic_regressions() -> Result<(), String> {
-    let schema_only = "\
-schema Event {
-  d: Date
-  ts: Timestamp
-  b: Bytes
-  key(.d)
-  key(.ts)
-  key(.b)
-}
-";
-    let fake_out = fake_source(schema_only.as_bytes(), 70, 9).map_err(|d| d.render(None))?;
-    let mut full_schema_only = schema_only.to_owned();
-    full_schema_only.push_str(&fake_out);
-    let empty_pol = parse_policy(b"").map_err(|e| e.to_string())?;
-    let s_sum = run_tests(full_schema_only.as_bytes(), &empty_pol, None)
-        .map_err(|d| d.render(Some(&full_schema_only)))?;
-    assert_eq!(s_sum.passed, 1);
-
-    let bool_key = "schema B { flag: Bool key(.flag) }\n";
-    assert!(fake_source(bool_key.as_bytes(), 3, 1).is_err());
-
+fn protected_fixture_diagnostics_and_sink_regressions() -> Result<(), String> {
     let pii_div = "\
 schema S { x: Int [pii] }
 source src = file(\"s.csv\") as S

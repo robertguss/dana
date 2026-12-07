@@ -22,7 +22,6 @@ struct CompiledAgg {
 enum AggAcc {
     Count(usize),
     CountIf(usize),
-    CountDistinct(ExactKeySet),
     Min(Option<Payload>),
     Max(Option<Payload>),
     Samples {
@@ -54,11 +53,11 @@ enum AggAcc {
 }
 
 impl AggAcc {
-    fn new(spec: &CompiledAgg) -> Self {
-        match &spec.agg {
+    fn new(spec: &CompiledAgg) -> Parsed<Self> {
+        Ok(match &spec.agg {
             Agg::Count => Self::Count(0),
             Agg::CountIf(_) => Self::CountIf(0),
-            Agg::CountDistinct(_) => Self::CountDistinct(ExactKeySet::new()),
+            Agg::CountDistinct(_) => return Err(Code::Invalid),
             Agg::Min(_) => Self::Min(None),
             Agg::Max(_) => Self::Max(None),
             Agg::Median(_) | Agg::Percentile(..) => Self::Samples {
@@ -108,7 +107,7 @@ impl AggAcc {
                 squares: BigInt::from(0),
                 need_squares: true,
             },
-        }
+        })
     }
 
     fn push(&mut self, p: &Payload) -> Parsed<()> {
@@ -124,9 +123,6 @@ impl AggAcc {
                 if *p == Payload::Bool(true) {
                     *n += 1;
                 }
-            }
-            Self::CountDistinct(set) => {
-                let _ = set.insert_payloads(std::iter::once(p));
             }
             Self::Min(cur) => {
                 let replace = cur.as_ref().is_none_or(|c| compare(p, c) == Ordering::Less);
@@ -215,11 +211,6 @@ impl AggAcc {
         match self {
             Self::Count(n) | Self::CountIf(n) => {
                 Ok(Payload::Int(n.try_into().map_err(|_| Code::Arithmetic)?))
-            }
-            Self::CountDistinct(mut set) => {
-                let n = std::mem::take(&mut set);
-                let _ = n;
-                Err(Code::Invalid)
             }
             Self::Min(v) | Self::Max(v) => Ok(v.unwrap_or(Payload::None)),
             Self::Samples { agg, base, vals } => reduce(&agg, base, vals),
@@ -427,12 +418,12 @@ impl HashAggregateState {
             batch_size: batch_size.max(1),
         };
         if key_names.is_empty() {
-            state.push_new_group(Vec::new(), &[]);
+            state.push_new_group(Vec::new(), &[])?;
         }
         Ok(state)
     }
 
-    fn push_new_group(&mut self, keys: Vec<Payload>, key_bytes: &[u8]) -> usize {
+    fn push_new_group(&mut self, keys: Vec<Payload>, key_bytes: &[u8]) -> Parsed<usize> {
         let idx = self.group_keys.len();
         if !key_bytes.is_empty() || self.key_indices.is_empty() {
             self.group_map.insert(key_bytes.into(), idx);
@@ -443,12 +434,12 @@ impl HashAggregateState {
             .iter()
             .map(|c| {
                 if matches!(c.agg, Agg::CountDistinct(_)) {
-                    AccBox::Distinct(DistinctCounter::new())
+                    Ok(AccBox::Distinct(DistinctCounter::new()))
                 } else {
-                    AccBox::Std(AggAcc::new(c))
+                    AggAcc::new(c).map(AccBox::Std)
                 }
             })
-            .collect();
+            .collect::<Parsed<_>>()?;
         self.group_accs.push(accs);
         if !self.tracked_people.is_empty() {
             let per_person = (0..self.tracked_people.len())
@@ -460,7 +451,7 @@ impl HashAggregateState {
                 .collect();
             self.group_people.push(per_person);
         }
-        idx
+        Ok(idx)
     }
 
     pub fn push_batch(&mut self, batch: &ColumnBatch) -> Parsed<()> {
@@ -480,7 +471,7 @@ impl HashAggregateState {
                         .map(|&ci| batch.cols[ci].get_payload(r))
                         .collect();
                     let kb = self.scratch.clone();
-                    self.push_new_group(keys, &kb)
+                    self.push_new_group(keys, &kb)?
                 }
             };
 

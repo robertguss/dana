@@ -167,9 +167,7 @@ fn keys(xs: &[Key]) -> String {
     list(v)
 }
 mod expr;
-mod types0;
-mod types1;
-mod types2;
+mod types;
 fn ordered(mut xs: Vec<String>) -> String {
     xs.sort();
     xs.dedup();

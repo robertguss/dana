@@ -7,7 +7,7 @@ use crate::ir::{Base, Code, Field, MacEntry, ScalarTy, TableTy, Value, Wire, hex
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};
-use crate::vm::rel::{RightJoinIndex, col_indices, col_pos, eval_longer_batch};
+use crate::vm::rel::{col_indices, col_pos, eval_longer_batch};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -49,75 +49,13 @@ impl From<String> for VmError {
 }
 
 pub enum MacLookup<'a> {
-    Table(&'a [MacEntry]),
+    Table(Rc<[MacEntry]>),
     Secrets(&'a BTreeMap<String, Rc<SecretBuf>>),
 }
 
 pub trait BatchConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError>;
     fn finish(&mut self) -> Result<(), VmError>;
-}
-
-pub struct SharedConsumer {
-    inner: Rc<RefCell<Box<dyn BatchConsumer>>>,
-}
-
-impl SharedConsumer {
-    #[must_use]
-    pub fn new(consumer: Box<dyn BatchConsumer>) -> Self {
-        Self {
-            inner: Rc::new(RefCell::new(consumer)),
-        }
-    }
-
-    #[must_use]
-    pub fn clone_handle(&self) -> Self {
-        Self {
-            inner: Rc::clone(&self.inner),
-        }
-    }
-}
-
-pub struct SharedConsumerRef {
-    pub handle: SharedConsumer,
-    pub finish_on_drop: bool,
-}
-
-impl BatchConsumer for SharedConsumerRef {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        self.handle.inner.borrow_mut().push(batch)
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        if self.finish_on_drop {
-            self.handle.inner.borrow_mut().finish()?;
-        }
-        Ok(())
-    }
-}
-
-pub struct CollectConsumer {
-    pub batches: Rc<RefCell<Vec<ColumnBatch>>>,
-}
-
-impl CollectConsumer {
-    #[must_use]
-    pub fn new(batches: Rc<RefCell<Vec<ColumnBatch>>>) -> Self {
-        Self { batches }
-    }
-}
-
-impl BatchConsumer for CollectConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        if !batch.is_empty() {
-            self.batches.borrow_mut().push(batch);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        Ok(())
-    }
 }
 
 pub struct TeeConsumer {
@@ -352,7 +290,7 @@ pub struct PseudonymizeConsumer {
     out_ty: ScalarTy,
     key_name: String,
     version: usize,
-    macs: Option<Vec<MacEntry>>,
+    macs: Option<Rc<[MacEntry]>>,
     secret: Option<Rc<SecretBuf>>,
     next: Box<dyn BatchConsumer>,
 }
@@ -364,7 +302,7 @@ impl PseudonymizeConsumer {
         col_name: &str,
         key_name: String,
         version: usize,
-        macs: Vec<MacEntry>,
+        macs: Rc<[MacEntry]>,
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
@@ -540,31 +478,6 @@ impl BatchConsumer for DedupeConsumer {
         if let Some(rem) = self.builder.flush() {
             self.next.push(rem)?;
         }
-        self.next.finish()
-    }
-}
-
-pub struct JoinLeftStreamConsumer {
-    index: RightJoinIndex,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl JoinLeftStreamConsumer {
-    #[must_use]
-    pub fn new(index: RightJoinIndex, next: Box<dyn BatchConsumer>) -> Self {
-        Self { index, next }
-    }
-}
-
-impl BatchConsumer for JoinLeftStreamConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        for b in self.index.probe(&[batch])? {
-            self.next.push(b)?;
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
         self.next.finish()
     }
 }

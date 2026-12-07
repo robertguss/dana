@@ -131,15 +131,7 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         vec![],
         vec![],
     );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            exp_unit.program,
-            exp_unit.context,
-            exp_env,
-            exp_unit.test_envs,
-        ),
-    )?;
+    assert_three_way(lean_bin, &exp_unit.to_request(exp_env, exp_unit.context.2))?;
 
     let enr_unit = check_source(
         &fs::read("examples/enrollment_report.dana")?,
@@ -169,15 +161,7 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         vec![],
         vec![],
     );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            enr_unit.program,
-            enr_unit.context,
-            enr_env,
-            enr_unit.test_envs,
-        ),
-    )?;
+    assert_three_way(lean_bin, &enr_unit.to_request(enr_env, enr_unit.context.2))?;
 
     let reg_unit = check_source(
         &fs::read("examples/registrar_sync.dana")?,
@@ -215,15 +199,7 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         vec![],
         vec![],
     );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            reg_unit.program,
-            reg_unit.context,
-            reg_env,
-            reg_unit.test_envs,
-        ),
-    )?;
+    assert_three_way(lean_bin, &reg_unit.to_request(reg_env, reg_unit.context.2))?;
     Ok(())
 }
 
@@ -359,10 +335,7 @@ sink o = stdout from p
             vec![],
         )
     };
-    assert_three_way(
-        lean_bin,
-        &Request(u_val.program, u_val.context, val_env, u_val.test_envs),
-    )?;
+    assert_three_way(lean_bin, &u_val.to_request(val_env, u_val.context.2))?;
 
     let dec_min_code = br#"
 schema R { tok: Text amt: Decimal }
@@ -393,10 +366,7 @@ sink o = stdout from p
             vec![],
         )
     };
-    assert_three_way(
-        lean_bin,
-        &Request(u_dec.program, u_dec.context, dec_env, u_dec.test_envs),
-    )?;
+    assert_three_way(lean_bin, &u_dec.to_request(dec_env, u_dec.context.2))?;
 
     let ex_pol = parse_policy(&fs::read("examples/dana.policy")?).map_err(|e| e.to_string())?;
     let ex_lock = parse_lock(&fs::read("examples/schema.lock")?).map_err(|e| e.to_string())?;
@@ -408,9 +378,7 @@ sink o = stdout from p
     .map_err(|d| d.render(None))?;
     assert_three_way(
         lean_bin,
-        &Request(
-            reg_unit.program,
-            reg_unit.context,
+        &reg_unit.to_request(
             Environment(
                 vec![
                     Input::RowsInput(0, vec![Record::Invalid("email".into(), "decode".into())]),
@@ -419,7 +387,7 @@ sink o = stdout from p
                 vec![],
                 vec![],
             ),
-            reg_unit.test_envs,
+            reg_unit.context.2,
         ),
     )?;
 
@@ -446,11 +414,9 @@ test "failing_assertion" {
     u_ass.context.2 = true;
     assert_three_way(
         lean_bin,
-        &Request(
-            u_ass.program,
-            u_ass.context,
+        &u_ass.to_request(
             Environment(vec![Input::RowsInput(0, vec![])], vec![], vec![]),
-            u_ass.test_envs,
+            u_ass.context.2,
         ),
     )?;
     Ok(())
@@ -605,10 +571,7 @@ sink out_j = file("joined.csv") from joined
         vec![],
         macs,
     );
-    assert_three_way(
-        lean_bin,
-        &Request(unit.program, unit.context, env, unit.test_envs),
-    )?;
+    assert_three_way(lean_bin, &unit.to_request(env, unit.context.2))?;
     test_reshape_suppress_shuffle_union_three_way(lean_bin)
 }
 
@@ -715,15 +678,7 @@ sink g_out = stdout from grp_masked
         vec![perm],
         vec![],
     );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            unit.program.clone(),
-            unit.context.clone(),
-            env,
-            unit.test_envs.clone(),
-        ),
-    )?;
+    assert_three_way(lean_bin, &unit.to_request(env, unit.context.2))?;
 
     let dup_melt = vec![row(1, "A", "k1", 10, 20), row(1, "A", "k1", 30, 40)];
     let pivot_err_env = Environment(
@@ -731,9 +686,6 @@ sink g_out = stdout from grp_masked
         vec![(shuffle_idx, 0, vec![])],
         vec![],
     );
-    assert_three_way(
-        lean_bin,
-        &Request(unit.program, unit.context, pivot_err_env, unit.test_envs),
-    )?;
+    assert_three_way(lean_bin, &unit.to_request(pivot_err_env, unit.context.2))?;
     Ok(())
 }

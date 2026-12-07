@@ -42,7 +42,6 @@ frontend:
 		./target/debug/dana format "$$f" > build/fmt1.dana; \
 		./target/debug/dana format build/fmt1.dana > build/fmt2.dana; \
 		cmp build/fmt1.dana build/fmt2.dana; \
-		./target/debug/dana fake "$$f" --rows 2 --seed 7 > /dev/null; \
 	done
 	rm -f build/fmt1.dana build/fmt2.dana
 

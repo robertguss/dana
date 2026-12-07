@@ -645,15 +645,7 @@ fn encode_json_str_array(items: &[String]) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
+        crate::frontend::json::write_string(&mut out, s, false);
     }
     out.push(']');
     out

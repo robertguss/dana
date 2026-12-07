@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 use dana::{
-    frontend::{check_source, fake_source, format_source, run_tests},
-    host::{lock::SchemaLock, policy::Policy},
-    runtime::load_host_policy_and_lock,
+    frontend::{check_source, format_source, run_tests},
+    runtime::parse_source_args,
 };
 use std::{
     env, fs,
@@ -62,19 +61,8 @@ fn run() -> Result<(), String> {
                 .write_all(formatted.as_bytes())
                 .map_err(|e| format!("write error: {e}"))
         }
-        "fake" => {
-            let (file, rows, seed) = parse_fake_args(&rest)?;
-            let bytes = fs::read(&file).map_err(|e| format!("failed to read file: {e}"))?;
-            let out = fake_source(&bytes, rows, seed).map_err(|d| {
-                let txt = std::str::from_utf8(&bytes).ok();
-                d.render(txt)
-            })?;
-            io::stdout()
-                .write_all(out.as_bytes())
-                .map_err(|e| format!("write error: {e}"))
-        }
         "check" => {
-            let (file, policy, lock) = parse_host_args(&rest, "check")?;
+            let (file, policy, lock) = parse_source_args(&rest, "check")?;
             let bytes = fs::read(&file).map_err(|e| format!("failed to read file: {e}"))?;
             let unit = check_source(&bytes, &policy, lock.as_ref()).map_err(|d| {
                 let txt = std::str::from_utf8(&bytes).ok();
@@ -84,7 +72,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("write error: {e}"))
         }
         "test" => {
-            let (file, policy, lock) = parse_host_args(&rest, "test")?;
+            let (file, policy, lock) = parse_source_args(&rest, "test")?;
             let bytes = fs::read(&file).map_err(|e| format!("failed to read file: {e}"))?;
             let summary = run_tests(&bytes, &policy, lock.as_ref()).map_err(|d| {
                 let txt = std::str::from_utf8(&bytes).ok();
@@ -104,7 +92,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]".into()
+    "usage: dana <check|format|test|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]".into()
 }
 
 fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {
@@ -112,91 +100,4 @@ fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {
         return Err(format!("usage: dana {cmd} FILE"));
     }
     Ok(PathBuf::from(&rest[0]))
-}
-
-fn parse_fake_args(rest: &[String]) -> Result<(PathBuf, usize, u64), String> {
-    let mut rows = 3usize;
-    let mut seed = 1u64;
-    let mut file: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--rows" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing value for --rows".to_owned())?;
-                rows = val
-                    .parse::<usize>()
-                    .map_err(|_| "invalid --rows count".to_owned())?;
-            }
-            "--seed" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing value for --seed".to_owned())?;
-                seed = val
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --seed value".to_owned())?;
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}' for dana fake"));
-            }
-            arg => {
-                if file.is_some() {
-                    return Err("unexpected extra file argument for dana fake".into());
-                }
-                file = Some(PathBuf::from(arg));
-            }
-        }
-        i += 1;
-    }
-    let f = file.ok_or_else(|| "usage: dana fake [--rows N] [--seed N] FILE".to_owned())?;
-    Ok((f, rows, seed))
-}
-
-fn parse_host_args(
-    rest: &[String],
-    cmd: &str,
-) -> Result<(PathBuf, Policy, Option<SchemaLock>), String> {
-    let mut policy_paths: Vec<PathBuf> = Vec::new();
-    let mut lock_path: Option<PathBuf> = None;
-    let mut file: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
-                policy_paths.push(PathBuf::from(val));
-            }
-            "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}' for dana {cmd}"));
-            }
-            arg => {
-                if file.is_some() {
-                    return Err(format!("unexpected extra argument '{arg}'"));
-                }
-                file = Some(PathBuf::from(arg));
-            }
-        }
-        i += 1;
-    }
-    let file =
-        file.ok_or_else(|| format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] FILE"))?;
-
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
-    Ok((file, maybe_policy.unwrap_or_default(), lock))
 }

@@ -334,25 +334,19 @@ fn jsonrpc_protocol_hardening_notifications_params_ids_and_recovery() -> Result<
             r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
             &long_id,
             r#"[]"#,
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":0}}}"#,
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":1001}}}"#,
-            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":1.5}}}"#,
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","seed":-1}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"guide","arguments":{"x":1}}}"#,
             &long_method,
         ],
     )?;
 
-    assert_eq!(resps.len(), 13);
+    assert_eq!(resps.len(), 9);
     for (idx, r) in resps.iter().enumerate() {
         assert!(
             r.obj_get("error").is_some(),
             "request {idx} must error: {r:?}"
         );
     }
-    let Some(Json::String(long_err)) = resps[12]
-        .obj_get("error")
-        .and_then(|e| e.obj_get("message"))
+    let Some(Json::String(long_err)) = resps[8].obj_get("error").and_then(|e| e.obj_get("message"))
     else {
         return Err("missing error message for long method".into());
     };

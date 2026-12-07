@@ -221,12 +221,19 @@ pub(super) fn validate_test_bindings(p: &Program, t: &Test, span: Span) -> Resul
                     ));
                 }
             }
-            crate::ir::Fake::Secret(k, _) => {
+            crate::ir::Fake::Secret(k, value) => {
                 if !secrets.remove(k.as_str()) {
                     return Err(Diagnostic::new(
                         "E0301",
                         Some(span),
                         format!("unused fake_secret for '{k}'"),
+                    ));
+                }
+                if value.len() < 32 {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        Some(span),
+                        format!("fake_secret for pseudonymize key '{k}' must be at least 32 bytes"),
                     ));
                 }
             }

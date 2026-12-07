@@ -1,100 +1,49 @@
 #![forbid(unsafe_code)]
-use super::{Diagnostic, ast::Program as AstProgram};
-use crate::{
-    ir::{
-        Bag, Environment, Fake, Input, MacEntry, Op, Permutation, Program, Record, Value, fixtures,
-        quote, sha256::hmac_sha256,
-    },
-    oracle::{admission::admit, plan, scalar::eval_expr},
+use crate::ir::{
+    Bag, Environment, Fake, Input, MacEntry, Op, Permutation, Program, Record, Value, fixtures,
+    quote, sha256::hmac_sha256,
 };
+use crate::oracle::{admission::admit, fixtures::table, plan};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn build_test_envs(ast: &AstProgram, p: &Program) -> Result<Vec<Environment>, Diagnostic> {
+pub(super) fn build_test_envs(p: &Program) -> Vec<Environment> {
     let mut envs = Vec::with_capacity(p.4.len());
-    for (t_idx, test) in p.4.iter().enumerate() {
-        let test_span = ast
-            .decls
+    for test in &p.4 {
+        let needed = fixtures::reachable(p, test);
+        let secret_map = test
+            .1
             .iter()
-            .filter_map(|d| match d {
-                super::ast::Decl::Test(t) => Some(t.span),
+            .filter_map(|f| match f {
+                Fake::Secret(key, value) => Some((key.as_str(), value.as_str())),
                 _ => None,
             })
-            .nth(t_idx);
-        let needed = fixtures::reachable(p, test);
-        let mut secret_map = BTreeMap::new();
-        for f in &test.1 {
-            if let Fake::Secret(k, v) = f {
-                secret_map.insert(k.clone(), v.clone());
-            }
-        }
-        for &plan_idx in &needed {
-            if let Op::Pseudonymize(_, _, key, _) = &p.2[plan_idx].1 {
-                let Some(val) = secret_map.get(key) else {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        test_span,
-                        format!("missing fake_secret for pseudonymize key '{key}'"),
-                    ));
-                };
-                if val.len() < 32 {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        test_span,
-                        format!(
-                            "fake_secret for pseudonymize key '{key}' must be at least 32 bytes"
-                        ),
-                    ));
-                }
-            }
-        }
-
+            .collect::<BTreeMap<_, _>>();
         let mut inputs = Vec::new();
-        let mut admitted_inputs: Vec<[Vec<Vec<Value>>; 2]> =
-            vec![[Vec::new(), Vec::new()]; p.1.len()];
+        let mut admitted_inputs = vec![[Vec::new(), Vec::new()]; p.1.len()];
         let mut runtime_ok = true;
-
-        for (s_idx, s) in p.1.iter().enumerate() {
-            let Some(fake) = test
-                .1
-                .iter()
-                .find(|f| matches!(f, Fake::Rows(j, _) if *j == s_idx))
-            else {
+        for (index, source) in p.1.iter().enumerate() {
+            let Some(rows) = test.1.iter().find_map(|f| match f {
+                Fake::Rows(i, rows) if *i == index => Some(rows),
+                _ => None,
+            }) else {
                 continue;
             };
-            match fake {
-                Fake::Rows(_, expr_rows) => {
-                    let mut recs = Vec::with_capacity(expr_rows.len());
-                    let mut eval_failed = false;
-                    for r in expr_rows {
-                        let mut vals = Vec::with_capacity(r.len());
-                        for (e, f) in r.iter().zip(&s.1.1.0) {
-                            match eval_expr(e, &[], &[]) {
-                                Ok(val) => vals.push(Value(f.1, val.1)),
-                                Err(_) => {
-                                    eval_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if eval_failed {
-                            break;
-                        }
-                        recs.push(Record::Row(vals));
+            let rows = table(rows, &source.1.1)
+                .map(|rows| rows.into_iter().map(Record::Row).collect::<Vec<_>>());
+            let records = match rows {
+                Ok(records) => {
+                    match admit(source, records.iter().cloned()) {
+                        Ok(rows) => admitted_inputs[index] = rows,
+                        Err(_) => runtime_ok = false,
                     }
-                    if eval_failed {
-                        runtime_ok = false;
-                        inputs.push(Input::RowsInput(s_idx, Vec::new()));
-                    } else {
-                        if let Ok(adm) = admit(s, recs.clone().into_iter()) {
-                            admitted_inputs[s_idx] = adm;
-                        } else {
-                            runtime_ok = false;
-                        }
-                        inputs.push(Input::RowsInput(s_idx, recs));
-                    }
+                    records
                 }
-                Fake::Secret(..) => (),
-            }
+                Err(_) => {
+                    runtime_ok = false;
+                    vec![]
+                }
+            };
+            inputs.push(Input::RowsInput(index, records));
         }
 
         let mut perms: Vec<Permutation> = Vec::new();
@@ -118,14 +67,14 @@ pub fn build_test_envs(ast: &AstProgram, p: &Program) -> Result<Vec<Environment>
         macs.sort_by_cached_key(crate::ir::Wire::render);
         envs.push(Environment(inputs, perms, macs));
     }
-    Ok(envs)
+    envs
 }
 
 fn precompute_aux(
     p: &Program,
     needed: &BTreeSet<usize>,
     inputs: &[[Vec<Vec<Value>>; 2]],
-    secrets: &BTreeMap<String, String>,
+    secrets: &BTreeMap<&str, &str>,
     perms: &mut Vec<Permutation>,
     macs: &mut Vec<MacEntry>,
 ) {
@@ -147,7 +96,7 @@ fn precompute_aux(
                 let Some(col_idx) = p.2[*j].0.0.iter().position(|f| f.0 == *field_name) else {
                     return;
                 };
-                let Some(secret_val) = secrets.get(key_name) else {
+                let Some(secret_val) = secrets.get(key_name.as_str()) else {
                     return;
                 };
                 for r in &bags[*j].1 {

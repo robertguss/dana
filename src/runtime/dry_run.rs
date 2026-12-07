@@ -17,19 +17,17 @@ use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::runtime::args::{RunConfig, parse_dry_run_args};
 use crate::runtime::db_session::DbReadSessions;
 use crate::runtime::preflight::{
-    check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
-    read_file_source, resolve_db_bindings, validate_supported_adapters,
+    PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 const MAX_PREVIEW_ROWS: usize = 50;
@@ -199,71 +197,11 @@ fn prepare_dry_run_host<'a>(
     ctx: &'a Context,
     is_protected: bool,
 ) -> Result<DryRunHost<'a>, String> {
-    let resources = collect_program_resources(program, cfg)?;
-
-    let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-
-    let secrets = load_runtime_secrets(
-        cfg,
-        &resources.need_pseudonym_secrets,
-        &mut read_ids,
-        &mut read_paths,
-    )?;
-    let db_resolved = resolve_db_bindings(
-        cfg,
-        &resources.db_names,
-        &mut read_ids,
-        &mut read_paths,
-        &mut db_file_ids,
-    )?;
-
-    let fs_host = match &cfg.root {
-        Some(root_dir) => Some(HostFs::new(root_dir)?),
-        None if resources.has_file_source => {
-            return Err("file sources require --root DIR or DANA_ROOT environment variable".into());
-        }
-        None => None,
-    };
-
-    let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    for src in &program.1 {
-        if let Adapter::File(rel) = &src.1.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
-            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
-            if db_file_ids.contains(&id) {
-                return Err(format!(
-                    "source file '{rel}' overlaps a host SQLite database"
-                ));
-            }
-            read_ids.insert(id);
-            read_paths.insert(path);
-            source_file_ids.insert(id);
-        }
-    }
-
-    if let Some(ref host) = fs_host {
-        let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-        for sink in &program.3 {
-            if let Destination::File(rel, ..) = &sink.1.0
-                && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
-            {
-                if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
-                    return Err(format!(
-                        "file sink '{rel}' overlaps a source, SQLite database, or secret file"
-                    ));
-                }
-                if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
-                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
-                }
-            }
-        }
-    }
-    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
+    let PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
+    } = prepare_resources(program, cfg, true)?;
 
     let sink_diff_allowed: Vec<bool> = program
         .3

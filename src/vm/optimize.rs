@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use crate::ir::{Arm, Expr, Op, Order, Program, Sink, Source, Term};
-use crate::vm::plan_exec::op_deps;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
@@ -75,7 +74,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
             }
         };
         if need_all_upstream[pi] {
-            for dep in op_deps(&p.2[pi].1) {
+            for dep in p.2[pi].1.parents() {
                 need_all_upstream[dep] = true;
                 mark_all(dep, &mut demand);
             }
@@ -94,7 +93,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
                 }
             }
             op if matches!(op, Op::Drop(..) | Op::Limit(..) | Op::Declassify(..)) => {
-                let parent = op_deps(op)[0];
+                let parent = op.parents()[0];
                 demand[parent].extend(needed);
             }
             Op::Distinct(parent) => {
@@ -163,7 +162,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
                 }
             }
             op => {
-                for dep in op_deps(op) {
+                for dep in op.parents() {
                     need_all_upstream[dep] = true;
                     mark_all(dep, &mut demand);
                 }

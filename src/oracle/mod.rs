@@ -68,29 +68,10 @@ pub fn eval(Request(p, c, env, tests): Request) -> Result {
     Result::Ok(bags, intents, vec![true; p.4.len()])
 }
 
-pub fn eval_tests(p: &Program, c: &Context, tests: Vec<Environment>) -> Result {
-    if let Err(code) = check(p, Some(c)) {
-        return Result::Error(code, bottom());
-    }
-    if tests.len() != p.4.len() {
-        return Result::Error(Code::Invalid, bottom());
-    }
-    let mut outcome = bottom();
-    for (t, env) in p.4.iter().zip(tests) {
-        let mut label = bottom();
-        let res = fixtures::run(p, t, env, &mut label);
-        outcome = outcome.join(&label);
-        if let Err(code) = res {
-            return Result::Error(code, outcome);
-        }
-    }
-    Result::Ok(vec![], vec![], vec![true; p.4.len()])
-}
-
 pub mod aggregate;
-mod fixtures;
+pub(crate) mod fixtures;
 pub mod observer;
 pub mod reshape;
 pub mod scalar;
-mod sink;
+pub(crate) mod sink;
 pub mod suppress;

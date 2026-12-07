@@ -11,6 +11,7 @@ use crate::formats::json_io::{stream_json_array_source, stream_jsonl_source};
 use crate::formats::parquet::reader::stream_parquet_source;
 use crate::formats::{FileFormat, StreamSinks, detect_file_format};
 use crate::host::lock::DbEngine;
+use crate::ir::fixtures::sink_steps;
 use crate::ir::{Adapter, Destination, Op, Program, Source};
 use crate::runtime::args::{
     RunConfig, collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret,
@@ -23,11 +24,20 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-pub(super) struct ProgramResources {
-    pub(super) db_names: BTreeSet<String>,
-    pub(super) need_pseudonym_secrets: BTreeSet<String>,
-    pub(super) has_file_source: bool,
-    pub(super) has_file_sink: bool,
+pub(super) struct PreparedResources {
+    pub(super) fs_host: Option<HostFs>,
+    pub(super) db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    pub(super) secrets: BTreeMap<String, Rc<SecretBuf>>,
+}
+
+fn live_sources(program: &Program, active: &BTreeSet<usize>) -> BTreeSet<usize> {
+    active
+        .iter()
+        .filter_map(|&step| match program.2[step].1 {
+            Op::Read(source, _) => Some(source),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn validate_supported_adapters(
@@ -58,7 +68,8 @@ pub(super) fn validate_supported_adapters(
         }
         Ok(())
     };
-    for src in &program.1 {
+    for i in live_sources(program, &sink_steps(program)) {
+        let src = &program.1[i];
         match &src.1.0 {
             Adapter::Db(conn, table) => {
                 check_db(conn, table, &format!("database source '{conn}.{table}'"))?;
@@ -82,75 +93,144 @@ pub(super) fn validate_supported_adapters(
     Ok(())
 }
 
-pub(super) fn collect_program_resources(
+pub(super) fn prepare_resources(
     program: &Program,
     cfg: &RunConfig,
-) -> Result<ProgramResources, String> {
-    let mut db_names: BTreeSet<String> = BTreeSet::new();
-    let mut need_pseudonym_secrets: BTreeSet<String> = BTreeSet::new();
+    preview: bool,
+) -> Result<PreparedResources, String> {
+    let active = sink_steps(program);
+    let sources = live_sources(program, &active);
+    let mut db_names = BTreeSet::new();
     let mut has_file_source = false;
     let mut has_file_sink = false;
-
-    for src in &program.1 {
-        match &src.1.0 {
-            Adapter::Db(conn, table) => {
-                let lock = cfg.lock.as_ref().ok_or_else(|| {
-                    format!("database source '{conn}.{table}' requires schema.lock")
-                })?;
-                let sec = lock
-                    .databases
-                    .get(conn)
-                    .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-                if !sec.tables.contains_key(table) {
-                    return Err(format!("table '{conn}.{table}' missing from schema.lock"));
-                }
+    for &index in &sources {
+        match &program.1[index].1.0 {
+            Adapter::Db(conn, _) => {
                 db_names.insert(conn.clone());
             }
-            Adapter::File(rel) => {
-                has_file_source = true;
-                let _ = detect_file_format(rel)?;
-            }
+            Adapter::File(_) => has_file_source = true,
         }
     }
-
     for sink in &program.3 {
         match &sink.1.0 {
-            Destination::Stdout => {}
-            Destination::File(rel, ..) => {
-                has_file_sink = true;
-                let _ = detect_file_format(rel)?;
-            }
-            Destination::DbUpsert(conn, table, _) => {
-                let lock = cfg.lock.as_ref().ok_or_else(|| {
-                    format!("db_upsert target '{conn}.{table}' requires schema.lock")
-                })?;
-                let sec = lock
-                    .databases
-                    .get(conn)
-                    .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-                if !sec.tables.contains_key(table) {
-                    return Err(format!("table '{conn}.{table}' missing from schema.lock"));
-                }
+            Destination::DbUpsert(conn, ..) => {
                 db_names.insert(conn.clone());
             }
+            Destination::File(..) => has_file_sink = true,
+            Destination::Stdout => {}
+        }
+    }
+    let need_pseudonym_secrets = active
+        .iter()
+        .filter_map(|&step| match &program.2[step].1 {
+            Op::Pseudonymize(_, _, key, _) => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+
+    let secrets =
+        load_runtime_secrets(cfg, &need_pseudonym_secrets, &mut read_ids, &mut read_paths)?;
+    let db_resolved = resolve_db_bindings(
+        cfg,
+        &db_names,
+        &mut read_ids,
+        &mut read_paths,
+        &mut db_file_ids,
+    )?;
+
+    let fs_host = match &cfg.root {
+        Some(root_dir) => Some(HostFs::new(root_dir)?),
+        None if has_file_source || (!preview && has_file_sink) => {
+            let required = if preview {
+                "file sources"
+            } else {
+                "file sources and sinks"
+            };
+            return Err(format!(
+                "{required} require --root DIR or DANA_ROOT environment variable"
+            ));
+        }
+        None => None,
+    };
+
+    let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    for index in sources {
+        let src = &program.1[index];
+        if let Adapter::File(rel) = &src.1.0 {
+            let host = fs_host
+                .as_ref()
+                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
+            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
+            if db_file_ids.contains(&id) {
+                return Err(format!(
+                    "source file '{rel}' overlaps a host SQLite database"
+                ));
+            }
+            read_ids.insert(id);
+            read_paths.insert(path);
+            source_file_ids.insert(id);
         }
     }
 
-    for plan in &program.2 {
-        if let Op::Pseudonymize(_, _, key, _) = &plan.1 {
-            need_pseudonym_secrets.insert(key.clone());
+    if preview {
+        if let Some(ref host) = fs_host {
+            let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+            for sink in &program.3 {
+                if let Destination::File(rel, ..) = &sink.1.0
+                    && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
+                {
+                    if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
+                        return Err(format!(
+                            "file sink '{rel}' overlaps a source, SQLite database, or secret file"
+                        ));
+                    }
+                    if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
+                        return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                    }
+                }
+            }
+        }
+    } else {
+        let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+        for sink in &program.3 {
+            if let Destination::File(rel, private, _) = &sink.1.0 {
+                let host = fs_host
+                    .as_ref()
+                    .ok_or_else(|| "missing --root directory for file sink".to_owned())?;
+                let (dest_path, maybe_id) = host.resolve_write_target(rel, *private)?;
+                if read_paths.contains(&dest_path)
+                    || maybe_id.is_some_and(|id| read_ids.contains(&id))
+                {
+                    return Err(format!(
+                        "file sink '{rel}' overlaps a source, SQLite database, or secret file"
+                    ));
+                }
+                if !write_paths.insert(dest_path) {
+                    return Err(format!("multiple file sinks target the same path '{rel}'"));
+                }
+                if let Some(id) = maybe_id
+                    && !write_ids.insert(id)
+                {
+                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                }
+            }
         }
     }
-
-    Ok(ProgramResources {
-        db_names,
-        need_pseudonym_secrets,
-        has_file_source,
-        has_file_sink,
+    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
+    Ok(PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
     })
 }
 
-pub(super) fn load_runtime_secrets(
+fn load_runtime_secrets(
     cfg: &RunConfig,
     need_pseudonym_secrets: &BTreeSet<String>,
     read_ids: &mut BTreeSet<FileIdentity>,
@@ -189,7 +269,7 @@ pub(super) fn load_runtime_secrets(
     Ok(secrets)
 }
 
-pub(super) fn resolve_db_bindings(
+fn resolve_db_bindings(
     cfg: &RunConfig,
     db_names: &BTreeSet<String>,
     read_ids: &mut BTreeSet<FileIdentity>,
@@ -283,7 +363,7 @@ pub(super) fn resolve_db_bindings(
     Ok(db_resolved)
 }
 
-pub(super) fn check_db_upsert_target_aliases(
+fn check_db_upsert_target_aliases(
     program: &Program,
     db_resolved: &BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     source_file_ids: &BTreeSet<FileIdentity>,

@@ -64,82 +64,62 @@ fn parse_kv_pair(arg: &str, flag: &str) -> Result<(String, PathBuf), String> {
     Ok((k.to_owned(), PathBuf::from(v)))
 }
 
-pub(super) fn collect_env_bindings(prefix: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in env::vars() {
-        if let Some(rest) = k.strip_prefix(prefix)
-            && !rest.is_empty()
-        {
-            out.insert(rest.to_owned(), v);
-        }
-    }
-    out
+fn collect_prefixed<T>(prefix: &str, value: impl Fn(String) -> T) -> BTreeMap<String, T> {
+    env::vars()
+        .filter_map(|(key, raw)| {
+            let name = key.strip_prefix(prefix).filter(|name| !name.is_empty())?;
+            Some((name.to_owned(), value(raw)))
+        })
+        .collect()
 }
 
-pub(super) fn lookup_env_binding(
-    env_map: &BTreeMap<String, String>,
-    name: &str,
-) -> Result<Option<String>, String> {
-    if let Some(exact) = env_map.get(name) {
-        let upper = name.to_ascii_uppercase();
-        if let Some(up_val) = env_map.get(&upper)
-            && up_val != exact
-        {
-            return Err(format!("conflicting environment bindings for '{name}'"));
-        }
-        return Ok(Some(exact.clone()));
-    }
-    let mut matched: Option<String> = None;
-    for (k, v) in env_map {
-        if k.eq_ignore_ascii_case(name) {
-            if let Some(prev) = &matched
-                && prev != v
-            {
-                return Err(format!("conflicting case-variants in env for '{name}'"));
-            }
-            matched = Some(v.clone());
-        }
-    }
-    Ok(matched)
+pub(super) fn collect_env_bindings(prefix: &str) -> BTreeMap<String, String> {
+    collect_prefixed(prefix, |value| value)
 }
 
 pub(super) fn collect_env_secrets() -> BTreeMap<String, SecretBuf> {
-    let mut out = BTreeMap::new();
-    for (k, v) in env::vars() {
-        if let Some(rest) = k.strip_prefix("DANA_SECRET_")
-            && !rest.is_empty()
-        {
-            out.insert(rest.to_owned(), SecretBuf::new(v.into_bytes()));
-        }
-    }
-    out
+    collect_prefixed("DANA_SECRET_", |value| SecretBuf::new(value.into_bytes()))
 }
 
-pub(super) fn lookup_env_secret<'a>(
-    env_map: &'a BTreeMap<String, SecretBuf>,
+fn lookup_prefixed<'a, T>(
+    values: &'a BTreeMap<String, T>,
     name: &str,
-) -> Result<Option<&'a [u8]>, String> {
-    if let Some(exact) = env_map.get(name) {
+    bytes: impl Fn(&T) -> &[u8],
+) -> Result<Option<&'a T>, String> {
+    if let Some(exact) = values.get(name) {
         let upper = name.to_ascii_uppercase();
-        if let Some(up_val) = env_map.get(&upper)
-            && up_val.as_bytes() != exact.as_bytes()
+        if values
+            .get(&upper)
+            .is_some_and(|other| bytes(other) != bytes(exact))
         {
             return Err(format!("conflicting environment bindings for '{name}'"));
         }
-        return Ok(Some(exact.as_bytes()));
+        return Ok(Some(exact));
     }
-    let mut matched: Option<&'a [u8]> = None;
-    for (k, v) in env_map {
-        if k.eq_ignore_ascii_case(name) {
-            if let Some(prev) = matched
-                && prev != v.as_bytes()
-            {
+    let mut matched = None;
+    for (key, value) in values {
+        if key.eq_ignore_ascii_case(name) {
+            if matched.is_some_and(|prior| bytes(prior) != bytes(value)) {
                 return Err(format!("conflicting case-variants in env for '{name}'"));
             }
-            matched = Some(v.as_bytes());
+            matched = Some(value);
         }
     }
     Ok(matched)
+}
+
+pub(super) fn lookup_env_binding(
+    values: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    Ok(lookup_prefixed(values, name, String::as_bytes)?.cloned())
+}
+
+pub(super) fn lookup_env_secret<'a>(
+    values: &'a BTreeMap<String, SecretBuf>,
+    name: &str,
+) -> Result<Option<&'a [u8]>, String> {
+    Ok(lookup_prefixed(values, name, SecretBuf::as_bytes)?.map(SecretBuf::as_bytes))
 }
 
 pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
@@ -257,18 +237,7 @@ fn parse_exec_args(
     let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
     let policy = maybe_policy.unwrap_or_default();
 
-    if let Some(env_root) = env::var_os("DANA_ROOT")
-        && !env_root.is_empty()
-    {
-        let env_rp = PathBuf::from(env_root);
-        match &root {
-            Some(cli_rp) if cli_rp != &env_rp => {
-                return Err("conflicting --root flag and DANA_ROOT environment variable".into());
-            }
-            None => root = Some(env_rp),
-            _ => {}
-        }
-    }
+    let root = effective_root(root)?;
 
     Ok(RunConfig {
         file,
@@ -284,8 +253,16 @@ fn parse_exec_args(
 
 pub fn load_host_policy_and_lock(
     cli_policy_paths: &[PathBuf],
-    mut lock_path: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
 ) -> Result<(Option<Policy>, Option<SchemaLock>), String> {
+    let (all_policy_paths, lock_path) = effective_metadata_paths(cli_policy_paths, lock_path)?;
+    load_metadata(&all_policy_paths, lock_path.as_deref())
+}
+
+pub(crate) fn effective_metadata_paths(
+    cli_policy_paths: &[PathBuf],
+    mut lock_path: Option<PathBuf>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
     let mut all_policy_paths: Vec<PathBuf> = Vec::new();
     if let Some(env_pol) = env::var_os("DANA_POLICY")
         && !env_pol.is_empty()
@@ -307,11 +284,18 @@ pub fn load_host_policy_and_lock(
         }
     }
 
+    Ok((all_policy_paths, lock_path))
+}
+
+pub(crate) fn load_metadata(
+    all_policy_paths: &[PathBuf],
+    lock_path: Option<&std::path::Path>,
+) -> Result<(Option<Policy>, Option<SchemaLock>), String> {
     let policy = if !all_policy_paths.is_empty() {
         let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
         for p in all_policy_paths {
             let bytes =
-                fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
+                fs::read(p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
             let pol = parse_policy(&bytes)
                 .map_err(|e| format!("policy error in {}: {e}", p.display()))?;
             parsed_policies.push(pol);
@@ -323,11 +307,75 @@ pub fn load_host_policy_and_lock(
 
     let lock = if let Some(lp) = lock_path {
         let bytes =
-            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
+            fs::read(lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
         Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
     } else {
         None
     };
 
     Ok((policy, lock))
+}
+
+pub fn parse_source_args(
+    rest: &[String],
+    cmd: &str,
+) -> Result<(PathBuf, Policy, Option<SchemaLock>), String> {
+    let mut policy_paths: Vec<PathBuf> = Vec::new();
+    let mut lock_path: Option<PathBuf> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--policy" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --policy".to_owned())?;
+                policy_paths.push(PathBuf::from(val));
+            }
+            "--lock" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --lock".to_owned())?;
+                if lock_path.is_some() {
+                    return Err("duplicate --lock flag".into());
+                }
+                lock_path = Some(PathBuf::from(val));
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{}' for dana {cmd}",
+                    sanitize_display(arg)
+                ));
+            }
+            arg => {
+                if file.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument '{}'",
+                        sanitize_display(arg)
+                    ));
+                }
+                file = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+    let file =
+        file.ok_or_else(|| format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] FILE"))?;
+
+    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    Ok((file, maybe_policy.unwrap_or_default(), lock))
+}
+
+pub(crate) fn effective_root(root: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let env_root = env::var_os("DANA_ROOT")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    if let (Some(cli), Some(env)) = (&root, &env_root)
+        && cli != env
+    {
+        return Err("conflicting --root flag and DANA_ROOT environment variable".into());
+    }
+    Ok(root.or(env_root))
 }

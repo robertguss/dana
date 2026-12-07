@@ -171,7 +171,6 @@ Use `dana COMMAND FILE` unless specified. Failures exit nonzero. All rendering f
 | format | Print deterministic equivalent source, idempotently. |
 | schema-sync | Propose lock from approved catalog, require independent human installation. |
 | infer-schema | Propose schema from authorized metadata without samples or lowering floors. |
-| fake | Generate deterministic synthetic fixtures from schema only. |
 | guide | No file. Print embedded reference. |
 
-`dana mcp` is a separate stdio interface to check, explain, dry-run, test, fake and guide only. Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.
+`dana mcp` is a separate stdio interface to check, explain, dry-run, test and guide only. Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.

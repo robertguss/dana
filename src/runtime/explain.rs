@@ -7,70 +7,19 @@ use crate::host::sanitize_display;
 use crate::ir::integrity::job_outcome;
 use crate::ir::{Adapter, Destination, Field, Label, Op, Program, Risk, Trust, hex};
 use crate::plan::{StepDecision, analyze_program};
-use crate::runtime::args::load_host_policy_and_lock;
+use crate::runtime::args::parse_source_args;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
 
 pub fn explain_cli(rest: &[String]) -> Result<(), String> {
-    let (file, policy, lock) = parse_explain_args(rest)?;
+    let (file, policy, lock) = parse_source_args(rest, "explain")?;
     let bytes =
         fs::read(&file).map_err(|e| format!("failed to read file {}: {e}", file.display()))?;
     let out = explain_source(&bytes, &policy, lock.as_ref())?;
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(|e| format!("write error: {e}"))
-}
-
-fn parse_explain_args(rest: &[String]) -> Result<(PathBuf, Policy, Option<SchemaLock>), String> {
-    let mut policy_paths: Vec<PathBuf> = Vec::new();
-    let mut lock_path: Option<PathBuf> = None;
-    let mut file: Option<PathBuf> = None;
-
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
-                policy_paths.push(PathBuf::from(val));
-            }
-            "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{}' for dana explain",
-                    sanitize_display(arg)
-                ));
-            }
-            arg => {
-                if file.is_some() {
-                    return Err(format!(
-                        "unexpected extra argument '{}'",
-                        sanitize_display(arg)
-                    ));
-                }
-                file = Some(PathBuf::from(arg));
-            }
-        }
-        i += 1;
-    }
-    let file =
-        file.ok_or_else(|| "usage: dana explain [--policy PATH]... [--lock PATH] FILE".to_owned())?;
-
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
-    Ok((file, maybe_policy.unwrap_or_default(), lock))
 }
 
 pub fn explain_source(

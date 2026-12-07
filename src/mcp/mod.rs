@@ -10,7 +10,7 @@ use crate::host::lock::SchemaLock;
 use crate::host::policy::Policy;
 use crate::host::{is_valid_rel_path, sanitize_display};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
-use crate::runtime::load_host_policy_and_lock;
+use crate::runtime::args::{effective_metadata_paths, effective_root, load_metadata};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -253,42 +253,11 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
         "usage: dana mcp --workspace DIR [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]...".to_owned()
     })?;
 
-    if let Some(env_root) = env::var_os("DANA_ROOT")
-        && !env_root.is_empty()
-    {
-        let env_rp = PathBuf::from(env_root);
-        match &root {
-            Some(cli_rp) if cli_rp != &env_rp => {
-                return Err("conflicting --root flag and DANA_ROOT environment variable".into());
-            }
-            None => root = Some(env_rp),
-            _ => {}
-        }
-    }
-
-    let mut effective_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        effective_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    effective_policy_paths.extend(policy_paths.iter().cloned());
-
-    let mut effective_lock_path = lock_path.clone();
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &effective_lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => effective_lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    let root = effective_root(root)?;
+    let (effective_policy_paths, effective_lock_path) =
+        effective_metadata_paths(&policy_paths, lock_path)?;
+    let (maybe_policy, lock) =
+        load_metadata(&effective_policy_paths, effective_lock_path.as_deref())?;
     let policy = maybe_policy.unwrap_or_default();
 
     McpConfig::build(HostBindings {

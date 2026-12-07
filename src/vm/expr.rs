@@ -3,7 +3,7 @@
 use crate::ir::bigint::BigInt;
 use crate::ir::{Base, Binary, Code, Expr, Field, Parsed, Payload, ScalarTy, Term, Unary};
 use crate::oracle::scalar::{SCALE, compare, display, float};
-use crate::vm::batch::{Column, ColumnBatch, ColumnBuilder, ColumnData};
+use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 
 #[derive(Clone, Debug)]
 pub struct CompiledExpr {
@@ -89,16 +89,6 @@ pub fn expr_can_error(e: &Expr) -> bool {
 
 pub fn eval_expr_row(e: &CompiledExpr, batch: &ColumnBatch, row: usize) -> Parsed<Payload> {
     eval_term_row(&e.root, batch, row)
-}
-
-pub fn eval_expr_column(e: &Expr, fields: &[Field], batch: &ColumnBatch) -> Parsed<Column> {
-    let ce = compile_expr(e, fields)?;
-    let mut b = ColumnBuilder::new(ce.ty, batch.len);
-    for r in 0..batch.len {
-        let p = eval_term_row(&ce.root, batch, r)?;
-        b.push_payload(&p);
-    }
-    Ok(b.finish())
 }
 
 pub fn eval_filter_mask(e: &Expr, fields: &[Field], batch: &ColumnBatch) -> Parsed<Vec<bool>> {

@@ -10,7 +10,6 @@ pub use catalog::{PgIntrospectedColumn, PgIntrospectedTable};
 
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
-use crate::host::lock::EntryLock;
 use crate::ir::{Base, Payload, ScalarTy, Source, Value};
 use crate::oracle::scalar::eval_expr;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
@@ -309,38 +308,6 @@ impl PostgresClient {
     }
 }
 
-pub fn stream_postgres_source(
-    uri: &PostgresUri,
-    table: &str,
-    lock: &EntryLock,
-    source: &Source,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut client = PostgresClient::connect(uri)?;
-    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
-    let res = read_postgres_snapshot(&mut client, table, lock, source, on_batch);
-    let _ = client.execute("ROLLBACK", &[]);
-    res
-}
-
-pub fn stream_postgres_sql_group(
-    uri: &PostgresUri,
-    locks: &[(&str, &EntryLock)],
-    group: &crate::plan::SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut client = PostgresClient::connect(uri)?;
-    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
-    let res = (|| {
-        for &(table, lock) in locks {
-            client.verify_table_lock(table, lock)?;
-        }
-        query_postgres_sql_group_in_tx(&mut client, group, on_batch)
-    })();
-    let _ = client.execute("ROLLBACK", &[]);
-    res
-}
-
 pub(crate) fn query_postgres_sql_group_in_tx(
     client: &mut PostgresClient,
     group: &crate::plan::SqlGroup,
@@ -359,17 +326,6 @@ pub(crate) fn query_postgres_sql_group_in_tx(
             on_batch(finalized)
         },
     )
-}
-
-fn read_postgres_snapshot(
-    client: &mut PostgresClient,
-    table: &str,
-    lock: &EntryLock,
-    source: &Source,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    client.verify_table_lock(table, lock)?;
-    query_postgres_source_in_tx(client, table, source, on_batch)
 }
 
 pub(crate) fn query_postgres_source_in_tx(

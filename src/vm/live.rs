@@ -1,17 +1,14 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::SecretBuf;
-use crate::ir::{Adapter, Arm, Code, Op, Program, TableTy};
+use crate::ir::fixtures::sink_steps;
+use crate::ir::{Adapter, Arm, Code, MacEntry, Op, Program, TableTy};
 use crate::plan::PlanAnalysis;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
-use crate::vm::plan_exec::{
-    LiveHost, LiveSinkWriter, SourceCallbacks, build_step_consumer, op_deps,
-};
-use crate::vm::rel::{
-    RightJoinIndex, col_indices, col_pos, eval_shuffle_live, eval_sort, eval_wider, eval_window,
-};
+use crate::vm::plan_exec::{LiveHost, LiveSinkWriter, SourceCallbacks, build_step_consumer};
+use crate::vm::rel::{RightJoinIndex, col_indices, col_pos, eval_sort, eval_wider, eval_window};
 use crate::vm::stream::{
     BatchConsumer, MacLookup, ProjectConsumer, SummarizeConsumer, TeeConsumer, VmError,
     push_batches_through,
@@ -108,6 +105,7 @@ pub fn execute_live_program(
     batch_size: usize,
 ) -> Result<(), VmError> {
     let n_steps = p.2.len();
+    let active = sink_steps(p);
     let opts: Vec<ParquetScanOpt> = (0..p.1.len())
         .map(|si| {
             if matches!(p.1[si].1.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
@@ -121,8 +119,11 @@ pub fn execute_live_program(
 
     let eff_tys = compute_effective_tys(p, &opts);
     let mut secrets: BTreeMap<String, Rc<SecretBuf>> = BTreeMap::new();
-    for plan in &p.2 {
-        if let Op::Pseudonymize(_, _, key, _) = &plan.1
+    let macs = host.macs();
+    for &step in &active {
+        let plan = &p.2[step];
+        if macs.is_none()
+            && let Op::Pseudonymize(_, _, key, _) = &plan.1
             && !secrets.contains_key(key)
         {
             let s = host
@@ -141,8 +142,8 @@ pub fn execute_live_program(
     }
 
     let mut step_consumers: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
-    for (pi, plan) in p.2.iter().enumerate() {
-        for dep in op_deps(&plan.1) {
+    for &pi in &active {
+        for dep in p.2[pi].1.parents() {
             step_consumers[dep].push(pi);
         }
     }
@@ -154,7 +155,8 @@ pub fn execute_live_program(
     let sql_plan = host.sql_plan().cloned();
 
     let mut must_mat = vec![false; n_steps];
-    for (pi, plan) in p.2.iter().enumerate() {
+    for &pi in &active {
+        let plan = &p.2[pi];
         if sql_plan
             .as_ref()
             .is_some_and(|a| a.is_absorbed(pi) || a.group_for_root(pi).is_some())
@@ -179,12 +181,16 @@ pub fn execute_live_program(
         let ok_steps: Vec<usize> =
             p.2.iter()
                 .enumerate()
-                .filter_map(|(pi, pl)| (pl.1 == Op::Read(si, Arm::Ok)).then_some(pi))
+                .filter_map(|(pi, pl)| {
+                    (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Ok)).then_some(pi)
+                })
                 .collect();
         let bad_steps: Vec<usize> =
             p.2.iter()
                 .enumerate()
-                .filter_map(|(pi, pl)| (pl.1 == Op::Read(si, Arm::Bad)).then_some(pi))
+                .filter_map(|(pi, pl)| {
+                    (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Bad)).then_some(pi)
+                })
                 .collect();
         if ok_steps.len() > 1 {
             for &pi in &ok_steps {
@@ -207,7 +213,7 @@ pub fn execute_live_program(
         }
     }
 
-    let needed_people = collect_needed_people(p, &eff_tys)?;
+    let needed_people = collect_needed_people(p, &eff_tys, &active)?;
     let mat_slots: Vec<BatchSlot> = (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
     let summary_slots: Vec<Option<Rc<RefCell<Option<SummaryResult>>>>> = (0..n_steps)
         .map(|i| {
@@ -232,6 +238,7 @@ pub fn execute_live_program(
         p,
         eff_tys: &eff_tys,
         secrets: &secrets,
+        macs,
         sql_plan: sql_plan.as_ref(),
         step_consumers: &step_consumers,
         step_sinks: &step_sinks,
@@ -245,7 +252,7 @@ pub fn execute_live_program(
         batch_size,
     };
 
-    for i in 0..n_steps {
+    for &i in &active {
         if ctx.step_done[i] {
             continue;
         }
@@ -262,16 +269,22 @@ pub fn execute_live_program(
                 if read_done[*src_idx][usize::from(is_bad)] {
                     continue;
                 }
-                let ok_steps: Vec<usize> =
-                    p.2.iter()
-                        .enumerate()
-                        .filter_map(|(pi, pl)| (pl.1 == Op::Read(*src_idx, Arm::Ok)).then_some(pi))
-                        .collect();
-                let bad_steps: Vec<usize> =
-                    p.2.iter()
-                        .enumerate()
-                        .filter_map(|(pi, pl)| (pl.1 == Op::Read(*src_idx, Arm::Bad)).then_some(pi))
-                        .collect();
+                let ok_steps: Vec<usize> = p
+                    .2
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, pl)| {
+                        (active.contains(&pi) && pl.1 == Op::Read(*src_idx, Arm::Ok)).then_some(pi)
+                    })
+                    .collect();
+                let bad_steps: Vec<usize> = p
+                    .2
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, pl)| {
+                        (active.contains(&pi) && pl.1 == Op::Read(*src_idx, Arm::Bad)).then_some(pi)
+                    })
+                    .collect();
 
                 let ok_slot_collect = Rc::new(RefCell::new(None));
                 let bad_slot_collect = Rc::new(RefCell::new(None));
@@ -393,8 +406,7 @@ pub fn execute_live_program(
             }
             Op::Shuffle(j) => {
                 let up = ctx.input_batches(*j, i)?;
-                let out =
-                    eval_shuffle_live(&up, &eff_tys[*j], batch_size).map_err(VmError::Host)?;
+                let out = host.shuffle(i, &up, &eff_tys[*j], batch_size)?;
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Window(j, names, orders, wins) => {
@@ -449,14 +461,14 @@ pub fn execute_live_program(
                 dispatch_batches(i, combined, &mut ctx)?;
             }
             op if is_stream_unary(op) => {
-                let parent = op_deps(op)[0];
+                let parent = op.parents()[0];
                 let up = ctx.input_batches(parent, i)?;
                 let next = ctx.build_downstream(i)?;
                 let consumer = build_step_consumer(
                     op,
                     &eff_tys[parent],
                     &eff_tys[i],
-                    MacLookup::Secrets(&secrets),
+                    ctx.mac_lookup(),
                     batch_size,
                     next,
                 )?;
@@ -479,6 +491,7 @@ struct BuildCtx<'a> {
     p: &'a Program,
     eff_tys: &'a [TableTy],
     secrets: &'a BTreeMap<String, Rc<SecretBuf>>,
+    macs: Option<Rc<[MacEntry]>>,
     sql_plan: Option<&'a PlanAnalysis>,
     step_consumers: &'a [Vec<usize>],
     step_sinks: &'a [Vec<usize>],
@@ -541,7 +554,14 @@ fn dispatch_batches(
     Ok(())
 }
 
-impl<'a> BuildCtx<'a> {
+impl BuildCtx<'_> {
+    fn mac_lookup(&self) -> MacLookup<'_> {
+        match &self.macs {
+            Some(macs) => MacLookup::Table(Rc::clone(macs)),
+            None => MacLookup::Secrets(self.secrets),
+        }
+    }
+
     fn has_batch_consumer(&self, step: usize, except: Option<usize>) -> bool {
         self.step_consumers[step].iter().copied().any(|next| {
             Some(next) != except
@@ -597,7 +617,7 @@ impl<'a> BuildCtx<'a> {
                         next_op,
                         &self.eff_tys[step],
                         &self.eff_tys[next_pi],
-                        MacLookup::Secrets(self.secrets),
+                        self.mac_lookup(),
                         self.batch_size,
                         inner,
                     )?;
@@ -680,10 +700,11 @@ fn collect_downstream(start: usize, consumers: &[Vec<usize>], out: &mut BTreeSet
 fn collect_needed_people(
     p: &Program,
     eff_tys: &[TableTy],
+    active: &BTreeSet<usize>,
 ) -> Result<BTreeMap<usize, BTreeSet<usize>>, VmError> {
     let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for plan in &p.2 {
-        match &plan.1 {
+    for &step in active {
+        match &p.2[step].1 {
             Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
                 if let Some(Op::Summarize(base, _, _)) = p.2.get(*j).map(|pl| &pl.1) {
                     let ci = col_pos(&eff_tys[*base], person)?;

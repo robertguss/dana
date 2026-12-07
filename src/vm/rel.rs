@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::os_random_bytes;
-use crate::formats::{ExactKeySet, encode_batch_key_row, encode_col_key};
+use crate::formats::{encode_batch_key_row, encode_col_key};
 use crate::ir::{Code, Field, Kind, NamedWin, Order, Parsed, Payload, ScalarTy, TableTy, Win};
 use crate::oracle::scalar::compare;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
@@ -164,38 +164,6 @@ fn random_usize_below(bound: usize) -> Result<usize, String> {
             return Ok((val % bound_u64) as usize);
         }
     }
-}
-
-pub fn eval_distinct_dedupe(
-    batches: &[ColumnBatch],
-    in_ty: &TableTy,
-    key_cols: Option<&[String]>,
-    batch_size: usize,
-) -> Parsed<Vec<ColumnBatch>> {
-    let key_idx: Vec<usize> = match key_cols {
-        Some(ns) => col_indices(in_ty, ns)?,
-        None => (0..in_ty.0.len()).collect(),
-    };
-    let tys: Vec<ScalarTy> = in_ty.0.iter().map(|f| f.1).collect();
-    let mut bb = BatchBuilder::new(tys, batch_size.max(1));
-    let mut out = Vec::new();
-    let mut seen = ExactKeySet::new();
-    for b in batches {
-        for r in 0..b.len {
-            if seen.insert_batch_row(&b.cols, &key_idx, r) {
-                bb.push_batch_row(b, r);
-                if bb.is_full()
-                    && let Some(full) = bb.flush()
-                {
-                    out.push(full);
-                }
-            }
-        }
-    }
-    if let Some(rem) = bb.flush() {
-        out.push(rem);
-    }
-    Ok(out)
 }
 
 pub struct RightJoinIndex {

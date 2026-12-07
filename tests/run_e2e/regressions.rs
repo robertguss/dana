@@ -278,3 +278,83 @@ fn parquet_rename_union_and_scrubbed_duplicate_json_key_e2e() -> Result<(), Box<
     assert!(!bad_err.contains("TOP_SECRET_DUP_KEY"), "err={bad_err}");
     Ok(())
 }
+
+#[test]
+fn run_and_preview_ignore_test_only_sources() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = super::TempDir::new("test_only_source")?;
+    std::fs::write(
+        dir.path.join("job.dana"),
+        br#"
+schema Item { amount: Int }
+source live = file("live.csv") as Item
+source fixture_only = file("fixture_only.jsonl") as Item
+pipeline fixture_rows = fixture_only.ok |> derive(amount: .amount + 1)
+sink output = stdout from live.ok
+test "fixture only" {
+  fake_file(fixture_only, table { | amount | | --- | | 2 | })
+  assert table(fixture_rows) == table { | amount | | --- | | 3 | }
+}
+"#,
+    )?;
+    std::fs::write(dir.path.join("live.csv"), "amount\n1\n")?;
+    std::fs::write(
+        dir.path.join("dana.policy"),
+        "allow read file \"live.csv\" []\nallow read file \"fixture_only.jsonl\" []\n",
+    )?;
+    std::fs::write(
+        dir.path.join("schema.lock"),
+        "file \"fixture_only.jsonl\" {\n  row []\n  order []\n  amount: bigint []\n}\nfile \"live.csv\" {\n  row []\n  order []\n  amount: bigint []\n}\n",
+    )?;
+
+    let run = super::run_cmd(
+        &[
+            "run",
+            "--root",
+            ".",
+            "--policy",
+            "dana.policy",
+            "--lock",
+            "schema.lock",
+            "job.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert_eq!(
+        super::assert_ok(&run, "live job")?,
+        "== output ==\namount\n1\n"
+    );
+    let preview = super::run_cmd(
+        &[
+            "dry-run",
+            "--root",
+            ".",
+            "--policy",
+            "dana.policy",
+            "--lock",
+            "schema.lock",
+            "job.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    let preview = super::assert_ok(&preview, "preview of live job")?;
+    assert!(preview.contains("1"), "{preview}");
+    let offline = super::run_cmd(
+        &[
+            "test",
+            "--policy",
+            "dana.policy",
+            "--lock",
+            "schema.lock",
+            "job.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert_eq!(
+        super::assert_ok(&offline, "offline fixture")?,
+        "ok (1 passed)\n"
+    );
+    Ok(())
+}

@@ -31,6 +31,60 @@ fn ensure_lean_bin() -> Result<PathBuf, Box<dyn Error>> {
     Err("missing formal/.lake/build/bin/danacore; run `make lean-bin` first".into())
 }
 
+fn live_fixture_result(
+    Request(program, context, env, tests): &Request,
+    batch_size: usize,
+) -> Parsed<(Vec<Bag>, Vec<Intent>, Vec<bool>)> {
+    use vm::fixtures::{
+        FixtureBindings, collect_fixture_outputs, fixture_intent, observation_sink, run_fixture,
+    };
+    check::check(program, Some(context))?;
+    if env.0.len() != program.1.len() || tests.len() != program.4.len() {
+        return Err(Code::Invalid);
+    }
+
+    let inputs = program
+        .1
+        .iter()
+        .zip(&env.0)
+        .enumerate()
+        .map(|(i, (source, Input::RowsInput(index, rows)))| {
+            if i != *index {
+                return Err(Code::Invalid);
+            }
+            oracle::admission::admit(source, rows.iter().cloned()).map(Some)
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+
+    let mut observed = program.clone();
+    observed
+        .3
+        .extend((0..program.2.len()).map(|step| observation_sink(program, step)));
+    let mut outputs = collect_fixture_outputs(
+        &observed,
+        &inputs,
+        FixtureBindings::Replay(env),
+        batch_size,
+        false,
+    )?;
+    let bags = outputs
+        .split_off(program.3.len())
+        .into_iter()
+        .enumerate()
+        .collect();
+    let intents = program
+        .3
+        .iter()
+        .zip(&outputs)
+        .enumerate()
+        .map(|(i, (s, rows))| fixture_intent(i, s, rows))
+        .collect::<Parsed<Vec<_>>>()?;
+    for (test, env) in program.4.iter().zip(tests) {
+        run_fixture(program, test, Some(env), batch_size)?;
+    }
+    Ok((bags, intents, vec![true; tests.len()]))
+}
+
 pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box<dyn Error>> {
     let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
@@ -48,30 +102,31 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
     let o_res = oracle::eval(req.clone());
     let o_wire = String::from_utf8(encode(&o_res))?;
 
-    let v_res = vm::eval(req.clone());
-    let v_wire = String::from_utf8(encode(&v_res))?;
-
-    let v3_res = vm::eval_with_batch_size(req.clone(), 3);
-    let v3_wire = String::from_utf8(encode(&v3_res))?;
-
     assert_eq!(
         lean_stdout,
         o_wire,
         "Lean != Oracle on request:\n{}",
         req.render()
     );
-    assert_eq!(
-        o_wire,
-        v_wire,
-        "Oracle != VM(2048) on request:\n{}",
-        req.render()
-    );
-    assert_eq!(
-        o_wire,
-        v3_wire,
-        "Oracle != VM(3) on request:\n{}",
-        req.render()
-    );
+    for batch_size in [2048, 3] {
+        let outcome = live_fixture_result(req, batch_size);
+        match (&o_res, outcome) {
+            (dana::ir::Result::Ok(..), Ok((bags, intents, tests))) => {
+                assert_eq!(
+                    encode(&dana::ir::Result::Ok(bags, intents, tests)),
+                    o_wire.as_bytes()
+                );
+            }
+            (dana::ir::Result::Error(expected, _), Err(actual)) => assert_eq!(*expected, actual),
+            _ => {
+                return Err(format!(
+                    "VM({batch_size}) disagrees with the oracle for {}",
+                    req.render()
+                )
+                .into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -463,29 +518,18 @@ sink out_f = file(\"out.parquet\") from q
         .collect();
     assert_eq!(batches_to_rows(&proj_b), projected_all);
 
-    let o_res = oracle::eval(Request(
-        unit.program.clone(),
-        unit.context.clone(),
-        Environment(vec![Input::RowsInput(0, all_recs)], vec![], vec![]),
-        unit.test_envs.clone(),
-    ));
-    let v_res = vm::eval(Request(
-        unit.program,
-        unit.context,
-        Environment(
-            vec![Input::RowsInput(
-                0,
-                batches_to_rows(&full_b)
-                    .into_iter()
-                    .map(Record::Row)
-                    .collect(),
-            )],
-            vec![],
-            vec![],
+    let records = batches_to_rows(&full_b)
+        .into_iter()
+        .map(Record::Row)
+        .collect();
+    assert_eq!(all_recs, records);
+    assert_three_way(
+        &ensure_lean_bin()?,
+        &unit.to_request(
+            Environment(vec![Input::RowsInput(0, records)], vec![], vec![]),
+            unit.context.2,
         ),
-        unit.test_envs,
-    ));
-    assert_eq!(o_res.render(), v_res.render());
+    )?;
     verify_live_vm_parquet_rename_union_and_fanout(&buf, &src_fields)?;
     Ok(())
 }

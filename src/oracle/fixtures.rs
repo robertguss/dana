@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{plan::Rows, *};
 use crate::ir::fixtures::reachable;
-fn table(rows: &[Vec<Expr>], t: &TableTy) -> Parsed<Rows> {
+pub(crate) fn table(rows: &[Vec<Expr>], t: &TableTy) -> Parsed<Rows> {
     rows.iter()
         .map(|r| {
             r.iter()

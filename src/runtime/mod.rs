@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod args;
+pub(crate) mod args;
 mod db_session;
 pub mod dry_run;
 pub mod explain;
@@ -9,7 +9,9 @@ mod preflight;
 pub mod schema_sync;
 pub mod sinks;
 
-pub use args::{RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args};
+pub use args::{
+    RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args, parse_source_args,
+};
 
 use crate::db::DbBinding;
 use crate::ffi::SecretBuf;
@@ -29,15 +31,13 @@ use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use db_session::DbReadSessions;
 use preflight::{
-    check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
-    read_file_source, resolve_db_bindings, validate_supported_adapters,
+    PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 pub fn run_cli(rest: &[String]) -> Result<(), String> {
@@ -113,87 +113,16 @@ fn prepare_runtime_env<'a>(
     is_protected: bool,
     enable_pushdown: bool,
 ) -> Result<PreflightEnv<'a>, String> {
-    let resources = collect_program_resources(program, cfg)?;
-    let has_file_io = resources.has_file_source || resources.has_file_sink;
-
-    let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-
-    let secrets = load_runtime_secrets(
-        cfg,
-        &resources.need_pseudonym_secrets,
-        &mut read_ids,
-        &mut read_paths,
-    )?;
-    let db_resolved = resolve_db_bindings(
-        cfg,
-        &resources.db_names,
-        &mut read_ids,
-        &mut read_paths,
-        &mut db_file_ids,
-    )?;
-
-    let fs_host = match &cfg.root {
-        Some(root_dir) => Some(HostFs::new(root_dir)?),
-        None if has_file_io => {
-            return Err(
-                "file sources and sinks require --root DIR or DANA_ROOT environment variable"
-                    .into(),
-            );
-        }
-        None => None,
-    };
-
-    let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    for src in &program.1 {
-        if let Adapter::File(rel) = &src.1.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
-            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
-            if db_file_ids.contains(&id) {
-                return Err(format!(
-                    "source file '{rel}' overlaps a host SQLite database"
-                ));
-            }
-            read_ids.insert(id);
-            read_paths.insert(path);
-            source_file_ids.insert(id);
-        }
-    }
-
-    let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    for sink in &program.3 {
-        if let Destination::File(rel, private, _) = &sink.1.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file sink".to_owned())?;
-            let (dest_path, maybe_id) = host.resolve_write_target(rel, *private)?;
-            if read_paths.contains(&dest_path) || maybe_id.is_some_and(|id| read_ids.contains(&id))
-            {
-                return Err(format!(
-                    "file sink '{rel}' overlaps a source, SQLite database, or secret file"
-                ));
-            }
-            if !write_paths.insert(dest_path) {
-                return Err(format!("multiple file sinks target the same path '{rel}'"));
-            }
-            if let Some(id) = maybe_id
-                && !write_ids.insert(id)
-            {
-                return Err(format!("multiple file sinks alias the same file '{rel}'"));
-            }
-        }
-    }
-    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
+    let PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
+    } = prepare_resources(program, cfg, false)?;
 
     let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
     let pending = Rc::new(RefCell::new(PendingCommits::new(program.3.len())));
     Ok(PreflightEnv {
         program,
-
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
