@@ -645,13 +645,23 @@ fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
             }
             Op::Where(j, _)
             | Op::Limit(j, _)
-            | Op::Redact(j, _)
-            | Op::Pseudonymize(j, ..)
-            | Op::Declassify(j, _, _)
             | Op::Distinct(j)
             | Op::Dedupe(j, _)
             | Op::Sort(j, _)
             | Op::Shuffle(j) => out[*j].clone(),
+            Op::Redact(j, _) | Op::Pseudonymize(j, ..) | Op::Declassify(j, _, _) => {
+                let mut t = out[*j].clone();
+                for f in &mut t.0 {
+                    if let Some(pf) = plan.0.0.iter().find(|pf| pf.0 == f.0) {
+                        *f = pf.clone();
+                    }
+                }
+                t.1 = plan.0.1.clone();
+                t.2 = plan.0.2.clone();
+                t.3 = plan.0.3.clone();
+                t.4 = plan.0.4.clone();
+                t
+            }
             Op::Rename(j, pairs) => {
                 let mut t = out[*j].clone();
                 for f in &mut t.0 {
