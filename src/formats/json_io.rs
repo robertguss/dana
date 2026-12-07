@@ -154,7 +154,7 @@ where
     admit.finish(sinks.on_ok, sinks.on_bad)
 }
 
-fn process_json_record<FOk, FBad>(
+pub(crate) fn process_json_record<FOk, FBad>(
     rec_line: usize,
     val: &Json,
     source: &Source,
