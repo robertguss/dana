@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use crate::db::DbBinding;
+use crate::db::postgres::upsert::PostgresUpsertTx;
 use crate::db::sqlite::SqliteUpsertTx;
 use crate::formats::compress::{CompressionKind, StreamEncoder};
 use crate::formats::csv_write::{push_csv_field, write_csv_batch, write_csv_header};
@@ -11,7 +13,7 @@ use crate::formats::{
     FileFormat, detect_file_format, format_date_iso, format_decimal_canonical, format_duration_iso,
     format_float_canonical, format_timestamp_iso,
 };
-use crate::host::lock::{DbEngine, EntryLock};
+use crate::host::lock::EntryLock;
 use crate::host::sanitize_display;
 use crate::ir::sha256::sha256;
 use crate::ir::{Destination, Field, Sink, Trust, hex};
@@ -35,6 +37,7 @@ pub enum CommittedEffect {
         private: bool,
     },
     Sqlite(SqliteUpsertTx),
+    Postgres(PostgresUpsertTx),
     Stdout(String),
 }
 
@@ -96,6 +99,12 @@ impl PendingCommits {
                     self.created_tmps.retain(|p| p != &tmp_path);
                 }
                 CommittedEffect::Sqlite(tx) => {
+                    if let Err(e) = tx.commit() {
+                        self.rollback_and_cleanup();
+                        return Err(e);
+                    }
+                }
+                CommittedEffect::Postgres(tx) => {
                     if let Err(e) = tx.commit() {
                         self.rollback_and_cleanup();
                         return Err(e);
@@ -195,6 +204,9 @@ enum SinkTargetWriter {
     Sqlite {
         tx: Option<SqliteUpsertTx>,
     },
+    Postgres {
+        tx: Option<PostgresUpsertTx>,
+    },
     Stdout {
         sink_name: String,
         fields: Vec<Field>,
@@ -223,7 +235,7 @@ impl RuntimeSinkWriter {
     pub fn open(
         sink_idx: usize,
         sink: &Sink,
-        db_resolved: Option<(&Path, DbEngine, &EntryLock)>,
+        db_resolved: Option<(&DbBinding, &EntryLock)>,
         ctx: &SinkOpenCtx<'_>,
     ) -> Result<Self, VmError> {
         let fields = sink.1.1.0.clone();
@@ -245,12 +257,28 @@ impl RuntimeSinkWriter {
                 .map_err(VmError::Host)?
             }
             Destination::DbUpsert(_, table, keys) => {
-                let (db_path, engine, lock) = db_resolved.ok_or_else(|| {
+                let (binding, lock) = db_resolved.ok_or_else(|| {
                     VmError::Host(format!("missing host database binding for '{table}'"))
                 })?;
-                let tx = SqliteUpsertTx::begin(db_path, engine, table, lock, &fields, keys)
-                    .map_err(VmError::Host)?;
-                SinkTargetWriter::Sqlite { tx: Some(tx) }
+                match binding {
+                    DbBinding::SqlitePath(db_path) => {
+                        let tx = SqliteUpsertTx::begin(
+                            db_path,
+                            crate::host::lock::DbEngine::Sqlite,
+                            table,
+                            lock,
+                            &fields,
+                            keys,
+                        )
+                        .map_err(VmError::Host)?;
+                        SinkTargetWriter::Sqlite { tx: Some(tx) }
+                    }
+                    DbBinding::PostgresUri(uri) => {
+                        let tx = PostgresUpsertTx::begin(uri, table, lock, &fields, keys)
+                            .map_err(VmError::Host)?;
+                        SinkTargetWriter::Postgres { tx: Some(tx) }
+                    }
+                }
             }
         };
         Ok(Self {
@@ -402,6 +430,18 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     }
                 })
             }
+            SinkTargetWriter::Postgres { tx } => {
+                let active = tx
+                    .as_mut()
+                    .ok_or_else(|| VmError::Host("PostgreSQL sink already closed".into()))?;
+                active.write_batch(batch).map_err(|e| {
+                    if e == "duplicate key in db_upsert input" {
+                        VmError::Code(crate::ir::Code::Duplicate)
+                    } else {
+                        VmError::Host(e)
+                    }
+                })
+            }
             SinkTargetWriter::Stdout {
                 fields,
                 hide_rows,
@@ -463,6 +503,12 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     .take()
                     .ok_or_else(|| VmError::Host("SQLite sink already finalized".into()))?;
                 CommittedEffect::Sqlite(active)
+            }
+            SinkTargetWriter::Postgres { tx } => {
+                let active = tx
+                    .take()
+                    .ok_or_else(|| VmError::Host("PostgreSQL sink already finalized".into()))?;
+                CommittedEffect::Postgres(active)
             }
             SinkTargetWriter::Stdout {
                 sink_name,

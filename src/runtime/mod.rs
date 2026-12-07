@@ -6,7 +6,9 @@ pub mod sinks;
 pub use args::{RunConfig, parse_run_args};
 use args::{collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret};
 
+use crate::db::postgres::stream_postgres_source;
 use crate::db::sqlite::stream_sqlite_source;
+use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri};
 use crate::ffi::SecretBuf;
 use crate::formats::compress::StreamDecoder;
 use crate::formats::csv::stream_csv_source;
@@ -70,7 +72,7 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
     if is_protected && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
-    validate_supported_adapters(&unit.program, cfg.lock.as_ref())?;
+    validate_supported_adapters(&unit.program, cfg)?;
     let res = execute_checked(cfg, &unit.program, is_protected);
     match res {
         Ok(out) => Ok(out),
@@ -88,53 +90,51 @@ struct PreflightEnv<'a> {
     program: &'a Program,
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
-    db_resolved: BTreeMap<String, (PathBuf, DbEngine, FileIdentity)>,
+    db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     parquet_compression: ParquetCompression,
     is_protected: bool,
     pending: Rc<RefCell<PendingCommits>>,
 }
 
-fn validate_supported_adapters(program: &Program, lock: Option<&SchemaLock>) -> Result<(), String> {
+fn validate_supported_adapters(program: &Program, cfg: &RunConfig) -> Result<(), String> {
+    let lock = cfg.lock.as_ref();
+    let env_dbs = collect_env_bindings("DANA_DB_");
+    let check_db = |conn: &str, label: &str| -> Result<(), String> {
+        let lock = lock.ok_or_else(|| format!("{label} requires schema.lock"))?;
+        let sec = lock
+            .databases
+            .get(conn)
+            .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
+        let has_cli = cfg.db_bindings.contains_key(conn);
+        let has_env = lookup_env_binding(&env_dbs, conn)?.is_some();
+        if !has_cli && !has_env {
+            let kind = match sec.engine {
+                DbEngine::Sqlite => "SQLite path",
+                DbEngine::Postgres => "PostgreSQL URI",
+            };
+            return Err(format!(
+                "missing host {kind} for database '{conn}' (pass --db {conn}=... or set DANA_DB_{conn})"
+            ));
+        }
+        Ok(())
+    };
     for src in &program.1 {
         match &src.1.0 {
             Adapter::Https(host, path, ..) => {
                 return Err(format!(
-                    "live HTTPS source '{host}{path}' is unsupported in Phase 3 (deferred to Phase 5)"
+                    "live HTTPS source '{host}{path}' is unsupported in Phase 4 (deferred to Phase 5)"
                 ));
             }
             Adapter::Db(conn, table) => {
-                let lock = lock.ok_or_else(|| {
-                    format!("database source '{conn}.{table}' requires schema.lock")
-                })?;
-                let sec = lock
-                    .databases
-                    .get(conn)
-                    .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-                if sec.engine != DbEngine::Sqlite {
-                    return Err(format!(
-                        "database source '{conn}.{table}' uses {:?} which is unsupported in Phase 3 (only sqlite is supported)",
-                        sec.engine
-                    ));
-                }
+                check_db(conn, &format!("database source '{conn}.{table}'"))?;
             }
             Adapter::File(_) => {}
         }
     }
     for sink in &program.3 {
         if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
-            let lock = lock
-                .ok_or_else(|| format!("db_upsert target '{conn}.{table}' requires schema.lock"))?;
-            let sec = lock
-                .databases
-                .get(conn)
-                .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-            if sec.engine != DbEngine::Sqlite {
-                return Err(format!(
-                    "db_upsert target '{conn}.{table}' uses {:?} which is unsupported in Phase 3 (only sqlite is supported)",
-                    sec.engine
-                ));
-            }
+            check_db(conn, &format!("db_upsert target '{conn}.{table}'"))?;
         }
     }
     Ok(())
@@ -156,7 +156,7 @@ fn prepare_runtime_env<'a>(
         match &src.1.0 {
             Adapter::Https(host, path, ..) => {
                 return Err(format!(
-                    "live HTTPS source '{host}{path}' is unsupported in Phase 3 (deferred to Phase 5)"
+                    "live HTTPS source '{host}{path}' is unsupported in Phase 4 (deferred to Phase 5)"
                 ));
             }
             Adapter::Db(conn, table) => {
@@ -167,12 +167,6 @@ fn prepare_runtime_env<'a>(
                     .databases
                     .get(conn)
                     .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-                if sec.engine != DbEngine::Sqlite {
-                    return Err(format!(
-                        "database source '{conn}.{table}' uses {:?} which is unsupported in Phase 3 (only sqlite is supported)",
-                        sec.engine
-                    ));
-                }
                 if !sec.tables.contains_key(table) {
                     return Err(format!("table '{conn}.{table}' missing from schema.lock"));
                 }
@@ -200,12 +194,6 @@ fn prepare_runtime_env<'a>(
                     .databases
                     .get(conn)
                     .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-                if sec.engine != DbEngine::Sqlite {
-                    return Err(format!(
-                        "db_upsert target '{conn}.{table}' uses {:?} which is unsupported in Phase 3 (only sqlite is supported)",
-                        sec.engine
-                    ));
-                }
                 if !sec.tables.contains_key(table) {
                     return Err(format!("table '{conn}.{table}' missing from schema.lock"));
                 }
@@ -253,39 +241,82 @@ fn prepare_runtime_env<'a>(
         }
     }
 
-    let mut db_resolved: BTreeMap<String, (PathBuf, DbEngine, FileIdentity)> = BTreeMap::new();
+    let mut db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)> = BTreeMap::new();
     let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
     for conn in &db_names {
-        let cli_p = cfg.db_bindings.get(conn);
-        let env_p = lookup_env_binding(&env_dbs, conn)?.map(PathBuf::from);
-        let raw_path = match (cli_p, env_p) {
-            (Some(c), Some(e)) => {
-                let c_res = resolve_host_sqlite_path(c)?.0;
-                let e_res = resolve_host_sqlite_path(&e)?.0;
-                if c_res != e_res {
+        let engine = cfg
+            .lock
+            .as_ref()
+            .and_then(|l| l.databases.get(conn))
+            .map(|d| d.engine)
+            .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
+        let cli_spec = cfg.db_bindings.get(conn);
+        let env_spec = lookup_env_binding(&env_dbs, conn)?;
+        match engine {
+            DbEngine::Sqlite => {
+                if cli_spec.is_some_and(|c| is_postgres_uri(c))
+                    || env_spec.as_deref().is_some_and(is_postgres_uri)
+                {
                     return Err(format!(
-                        "conflicting --db and DANA_DB_* binding for '{conn}'"
+                        "database '{conn}' is locked as sqlite but bound to a PostgreSQL URI"
                     ));
                 }
-                c.clone()
+                let raw_path = match (cli_spec, env_spec) {
+                    (Some(c), Some(e)) => {
+                        let c_res = resolve_host_sqlite_path(&PathBuf::from(c))?.0;
+                        let e_res = resolve_host_sqlite_path(&PathBuf::from(&e))?.0;
+                        if c_res != e_res {
+                            return Err(format!(
+                                "conflicting --db and DANA_DB_* binding for '{conn}'"
+                            ));
+                        }
+                        PathBuf::from(c)
+                    }
+                    (Some(c), None) => PathBuf::from(c),
+                    (None, Some(e)) => PathBuf::from(e),
+                    (None, None) => {
+                        return Err(format!(
+                            "missing host SQLite path for database '{conn}' (pass --db {conn}=PATH or set DANA_DB_{conn})"
+                        ));
+                    }
+                };
+                let (resolved_str, id) = resolve_host_sqlite_path(&raw_path)?;
+                if read_ids.contains(&id) {
+                    return Err(format!("SQLite database '{conn}' overlaps a secret file"));
+                }
+                let pb = PathBuf::from(resolved_str);
+                read_ids.insert(id);
+                read_paths.insert(pb.clone());
+                db_file_ids.insert(id);
+                db_resolved.insert(conn.clone(), (DbBinding::SqlitePath(pb), Some(id)));
             }
-            (Some(c), None) => c.clone(),
-            (None, Some(e)) => e,
-            (None, None) => {
-                return Err(format!(
-                    "missing host SQLite path for database '{conn}' (pass --db {conn}=PATH or set DANA_DB_{conn})"
-                ));
+            DbEngine::Postgres => {
+                let uri = match (cli_spec, env_spec) {
+                    (Some(c), Some(e)) => {
+                        let cu = parse_postgres_uri(c)?;
+                        let eu = parse_postgres_uri(&e)?;
+                        if cu != eu {
+                            return Err(format!(
+                                "conflicting --db and DANA_DB_* binding for '{conn}'"
+                            ));
+                        }
+                        cu
+                    }
+                    (Some(c), None) => parse_postgres_uri(c)?,
+                    (None, Some(e)) => parse_postgres_uri(&e)?,
+                    (None, None) => {
+                        return Err(format!(
+                            "missing host PostgreSQL URI for database '{conn}' (pass --db {conn}=postgres://... or set DANA_DB_{conn})"
+                        ));
+                    }
+                };
+                if let Some((ref pw_path, pw_id)) = uri.password_file_identity {
+                    read_ids.insert(pw_id);
+                    read_paths.insert(pw_path.clone());
+                }
+                db_resolved.insert(conn.clone(), (DbBinding::PostgresUri(uri), None));
             }
-        };
-        let (resolved_str, id) = resolve_host_sqlite_path(&raw_path)?;
-        if read_ids.contains(&id) {
-            return Err(format!("SQLite database '{conn}' overlaps a secret file"));
         }
-        let pb = PathBuf::from(resolved_str);
-        read_ids.insert(id);
-        read_paths.insert(pb.clone());
-        db_file_ids.insert(id);
-        db_resolved.insert(conn.clone(), (pb, DbEngine::Sqlite, id));
     }
 
     let fs_host = match &cfg.root {
@@ -318,6 +349,9 @@ fn prepare_runtime_env<'a>(
 
     let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut write_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
+    let mut write_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
+        BTreeSet::new();
     for sink in &program.3 {
         match &sink.1.0 {
             Destination::File(rel, private, _) => {
@@ -341,11 +375,47 @@ fn prepare_runtime_env<'a>(
                     return Err(format!("multiple file sinks alias the same file '{rel}'"));
                 }
             }
-            Destination::DbUpsert(conn, ..) => {
-                if let Some((_, _, id)) = db_resolved.get(conn)
-                    && source_file_ids.contains(id)
-                {
-                    return Err(format!("db_upsert target '{conn}' overlaps a file source"));
+            Destination::DbUpsert(conn, table, _) => {
+                if let Some((binding, maybe_id)) = db_resolved.get(conn) {
+                    match (binding, maybe_id) {
+                        (DbBinding::SqlitePath(_), Some(id)) => {
+                            if source_file_ids.contains(id) {
+                                return Err(format!(
+                                    "db_upsert target '{conn}' overlaps a file source"
+                                ));
+                            }
+                            if !write_sqlite_targets.insert((*id, table.clone())) {
+                                return Err(format!(
+                                    "multiple db_upsert sinks target the same SQLite table '{table}'"
+                                ));
+                            }
+                        }
+                        (DbBinding::PostgresUri(uri), _) => {
+                            let (norm_schema, norm_name) =
+                                match crate::db::split_pg_table_ref(table) {
+                                    (Some(s), t) => (Some(s.to_owned()), t.to_owned()),
+                                    (None, t) => (
+                                        uri.search_path
+                                            .clone()
+                                            .or_else(|| Some("public".to_owned())),
+                                        t.to_owned(),
+                                    ),
+                                };
+                            let target = (
+                                uri.host.to_ascii_lowercase(),
+                                uri.port,
+                                uri.database.clone(),
+                                norm_schema,
+                                norm_name,
+                            );
+                            if !write_pg_targets.insert(target) {
+                                return Err(format!(
+                                    "multiple db_upsert sinks target the same PostgreSQL table '{table}'"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Destination::Stdout => {}
@@ -438,7 +508,7 @@ impl LiveHost for PreflightEnv<'_> {
                 read_file_source(host, rel, source, opt, &mut sinks)
             }
             Adapter::Db(conn, table) => {
-                let Some((db_path, engine, _)) = self.db_resolved.get(conn) else {
+                let Some((binding, _)) = self.db_resolved.get(conn) else {
                     return Err(VmError::Host(format!("missing DB binding for '{conn}'")));
                 };
                 let Some(entry_lock) = self.lock.and_then(|l| l.lookup_db(conn, table)) else {
@@ -446,10 +516,22 @@ impl LiveHost for PreflightEnv<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                stream_sqlite_source(db_path, *engine, table, entry_lock, source, sinks.on_ok)
+                match binding {
+                    DbBinding::SqlitePath(db_path) => stream_sqlite_source(
+                        db_path,
+                        DbEngine::Sqlite,
+                        table,
+                        entry_lock,
+                        source,
+                        sinks.on_ok,
+                    ),
+                    DbBinding::PostgresUri(uri) => {
+                        stream_postgres_source(uri, table, entry_lock, source, sinks.on_ok)
+                    }
+                }
             }
             Adapter::Https(host, path, ..) => Err(format!(
-                "live HTTPS source '{host}{path}' is unsupported in Phase 3"
+                "live HTTPS source '{host}{path}' is unsupported in Phase 4"
             )),
         };
 
@@ -465,9 +547,9 @@ impl LiveHost for PreflightEnv<'_> {
             .3
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
-        let db_resolved: Option<(&std::path::Path, DbEngine, &EntryLock)> =
+        let db_resolved: Option<(&DbBinding, &EntryLock)> =
             if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
-                let (db_path, engine, _) = self
+                let (binding, _) = self
                     .db_resolved
                     .get(conn)
                     .ok_or_else(|| VmError::Host(format!("missing DB binding for '{conn}'")))?;
@@ -477,7 +559,7 @@ impl LiveHost for PreflightEnv<'_> {
                     .ok_or_else(|| {
                         VmError::Host(format!("missing schema.lock entry for '{conn}.{table}'"))
                     })?;
-                Some((db_path.as_path(), *engine, lock))
+                Some((binding, lock))
             } else {
                 None
             };

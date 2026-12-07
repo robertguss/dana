@@ -9,6 +9,7 @@ FFI_ALLOWLIST = {
     Path("src/ffi/zlib.rs"),
     Path("src/ffi/zstd.rs"),
     Path("src/ffi/crypto.rs"),
+    Path("src/ffi/tls.rs"),
 }
 
 MOD_TREE_ROOTS = {
