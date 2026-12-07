@@ -12,13 +12,14 @@ use crate::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
     Value,
 };
+use crate::net::https::HttpsRuntimeOptions;
 use crate::oracle::observer::render as observer_render;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::runtime::args::{RunConfig, parse_dry_run_args};
 use crate::runtime::db_session::DbReadSessions;
 use crate::runtime::preflight::{
     check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
-    read_file_source, resolve_db_bindings, validate_supported_adapters,
+    read_file_source, read_https_source, resolve_db_bindings, validate_supported_adapters,
 };
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
@@ -51,6 +52,13 @@ pub fn dry_run_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
+    dry_run_with_config_with_https(cfg, &HttpsRuntimeOptions::default())
+}
+
+pub fn dry_run_with_config_with_https(
+    cfg: &RunConfig,
+    https_opts: &HttpsRuntimeOptions,
+) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
@@ -65,8 +73,9 @@ pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
     validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
     let is_protected =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
-    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, is_protected)
-        .map_err(|m| sanitize_display(&m))?;
+    let mut host =
+        prepare_dry_run_host(cfg, &unit.program, &unit.context, is_protected, https_opts)
+            .map_err(|m| sanitize_display(&m))?;
 
     let exec_res = execute_dry_run_live(&mut host, &unit.program, &unit.context, is_protected);
     if is_protected {
@@ -87,10 +96,12 @@ struct CollectedSink {
 
 struct DryRunHost<'a> {
     program: &'a Program,
+    context: &'a Context,
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
     db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
+    https_opts: &'a HttpsRuntimeOptions,
     plan_analysis: PlanAnalysis,
     db_sessions: DbReadSessions,
     is_protected: bool,
@@ -189,8 +200,9 @@ fn is_public_upsert_diff_allowed(
 fn prepare_dry_run_host<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
-    ctx: &Context,
+    ctx: &'a Context,
     is_protected: bool,
+    https_opts: &'a HttpsRuntimeOptions,
 ) -> Result<DryRunHost<'a>, String> {
     let resources = collect_program_resources(program, cfg)?;
 
@@ -198,8 +210,13 @@ fn prepare_dry_run_host<'a>(
     let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
 
-    let secrets =
-        load_runtime_secrets(cfg, &resources.need_secrets, &mut read_ids, &mut read_paths)?;
+    let secrets = load_runtime_secrets(
+        cfg,
+        &resources.need_pseudonym_secrets,
+        &resources.need_https_secrets,
+        &mut read_ids,
+        &mut read_paths,
+    )?;
     let db_resolved = resolve_db_bindings(
         cfg,
         &resources.db_names,
@@ -276,10 +293,12 @@ fn prepare_dry_run_host<'a>(
     ));
     Ok(DryRunHost {
         program,
+        context: ctx,
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
         secrets,
+        https_opts,
         plan_analysis,
         db_sessions: DbReadSessions::default(),
         is_protected,
@@ -485,7 +504,7 @@ fn compute_readonly_upsert_diff(
 impl LiveHost for DryRunHost<'_> {
     fn read_source(
         &self,
-        _source_idx: usize,
+        source_idx: usize,
         source: &Source,
         opt: &ParquetScanOpt,
         callbacks: SourceCallbacks<'_>,
@@ -543,9 +562,14 @@ impl LiveHost for DryRunHost<'_> {
                 self.db_sessions
                     .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
             }
-            Adapter::Https(host, path, ..) => Err(format!(
-                "live HTTPS source '{host}{path}' is unsupported in Phase 4"
-            )),
+            Adapter::Https(..) => read_https_source(
+                source_idx,
+                source,
+                self.context,
+                &self.secrets,
+                self.https_opts,
+                &mut sinks,
+            ),
         };
 
         match res {

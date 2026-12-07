@@ -5,6 +5,7 @@ pub mod formats;
 pub mod frontend;
 pub mod host;
 pub mod ir;
+pub mod net;
 pub mod oracle;
 pub mod plan;
 pub mod runtime;
