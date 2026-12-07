@@ -37,26 +37,27 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 
 ## 3. Execution Metadata & Published Results
 
-*Status: Pre-registered on post-review `main` prior to executing the live post-review verification run.*
+*Status: Completed after pre-registration commit `3d6191c` on post-review `main` with zero modifications to `dana guide` (`docs/REFERENCE.md`, `docs/PRIVACY.md`), zero task edits, and zero retries.*
 
-- **Pre-registration `dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`
-- **Harness:** `eval/phase5_guide_eval.py` (`eval/phase5_task_model.py`, `eval/phase5_tasks_a.py`, `eval/phase5_tasks_b.py`)
-- **Model:** *Pending pre-registered run*
-- **Date (UTC):** *Pending pre-registered run*
+- **Pre-registration commit:** `3d6191c`
+- **`dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`
+- **Harness:** `python3 -B eval/phase5_guide_eval.py --dana-bin ./target/release/dana --run-live --model gemini-4-neon-high`
+- **Model:** `gemini-4-neon-high` (Gemini 4 Neon High)
+- **Date (UTC):** `2026-12-07T12:40:28Z`
 - **Pre-registered threshold:** `>= 10 / 12` (`>= 83.3%`)
-- **Published first-attempt score (numerator / denominator):** *Pending*
+- **Published first-attempt score (numerator / denominator):** **`12 / 12` (`100.0%`)** — **MEETS THRESHOLD**
 
 | Task | Lines | Check | Format Idempotent | Test | IR Constructs | Result | Notes |
 |---|---:|---|---|---|---|---|---|
-| `T01` | — | — | — | — | — | PENDING | — |
-| `T02` | — | — | — | — | — | PENDING | — |
-| `T03` | — | — | — | — | — | PENDING | — |
-| `T04` | — | — | — | — | — | PENDING | — |
-| `T05` | — | — | — | — | — | PENDING | — |
-| `T06` | — | — | — | — | — | PENDING | — |
-| `T07` | — | — | — | — | — | PENDING | — |
-| `T08` | — | — | — | — | — | PENDING | — |
-| `T09` | — | — | — | — | — | PENDING | — |
-| `T10` | — | — | — | — | — | PENDING | — |
-| `T11` | — | — | — | — | — | PENDING | — |
-| `T12` | — | — | — | — | — | PENDING | — |
+| `T01` | 42 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T02` | 43 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T03` | 47 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T04` | 39 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T05` | 50 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T06` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T07` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T08` | 33 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T09` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T10` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T11` | 48 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+| `T12` | 31 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
