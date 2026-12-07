@@ -6,7 +6,7 @@ use crate::{
         ast::*,
         grain,
         literal::parse_pos_usize,
-        types::{ExprLowerCtx, check_expr_ty},
+        types::{ExprLowerCtx, IrBudget, check_expr_ty},
     },
     host::{
         lock::{EntryLock, SchemaLock},
@@ -80,6 +80,7 @@ pub(super) fn precheck_source_grants(
 pub(super) fn check_unused_schema_constraints(
     schemas: &BTreeMap<String, &SchemaDecl>,
     fns: &BTreeMap<String, &FnDecl>,
+    ir_budget: &IrBudget,
 ) -> Result<(), Diagnostic> {
     let empty_vars = BTreeMap::new();
     for s in schemas.values() {
@@ -100,6 +101,7 @@ pub(super) fn check_unused_schema_constraints(
             fields: &fields,
             vars: &empty_vars,
             fns,
+            ir_budget,
         };
         for f in &s.fields {
             if let Some(cond) = &f.constraint {
@@ -164,6 +166,7 @@ pub(super) fn check_parameterized_templates<'a>(
             },
             schemas: base.schemas,
             fns: base.fns,
+            ir_budget: base.ir_budget,
             pipelines: base.pipelines,
             source_idx_map: base.source_idx_map,
             source_schema_decls,
@@ -690,7 +693,7 @@ pub(super) fn lower_table_cells(
     tbl: &TableLit,
     expected_ty: &TableTy,
     fns: &BTreeMap<String, &FnDecl>,
-    vars: &BTreeMap<String, crate::ir::Expr>,
+    ir_budget: &IrBudget,
 ) -> Result<Vec<Vec<crate::ir::Expr>>, Diagnostic> {
     if tbl.headers.len() != expected_ty.0.len() {
         return Err(Diagnostic::new(
@@ -729,10 +732,12 @@ pub(super) fn lower_table_cells(
         .collect::<Result<Vec<_>, _>>()?;
 
     let empty_fields: Vec<Field> = Vec::new();
+    let empty_vars = BTreeMap::new();
     let ctx = ExprLowerCtx {
         fields: &empty_fields,
-        vars,
+        vars: &empty_vars,
         fns,
+        ir_budget,
     };
     let mut rows = Vec::with_capacity(tbl.rows.len());
     for row in &tbl.rows {

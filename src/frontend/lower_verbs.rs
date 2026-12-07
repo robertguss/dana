@@ -32,6 +32,7 @@ impl<'a> LowerState<'a> {
                     fields: &pt.0,
                     vars: &vars,
                     fns: self.fns,
+                    ir_budget: self.ir_budget,
                 };
                 let ir_e = lower_expr(e, Some(Base::Bool), &ctx)?;
                 if ir_e.0 != ScalarTy(Base::Bool, false) {
@@ -100,6 +101,7 @@ impl<'a> LowerState<'a> {
                     fields: &pt.0,
                     vars: &vars,
                     fns: self.fns,
+                    ir_budget: self.ir_budget,
                 };
                 let mut ir_binds = Vec::with_capacity(binds.len());
                 for (name, e) in binds {
@@ -243,6 +245,7 @@ impl<'a> LowerState<'a> {
                     fields: &pt.0,
                     vars: &vars,
                     fns: self.fns,
+                    ir_budget: self.ir_budget,
                 };
                 let mut ir_aggs = Vec::with_capacity(aggs.len());
                 for (name, agg_spec) in aggs {
@@ -365,6 +368,7 @@ impl<'a> LowerState<'a> {
                     fields: &pt.0,
                     vars: &vars,
                     fns: self.fns,
+                    ir_budget: self.ir_budget,
                 };
                 let mut ir_wins = Vec::with_capacity(wins.len());
                 for (name, w_spec) in wins {

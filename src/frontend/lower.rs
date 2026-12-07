@@ -4,7 +4,7 @@ use super::{
     ast::*,
     grain::RiskCause,
     resolve::ResolvedProgram,
-    types::{ExprLowerCtx, check_all_fns, check_expr_ty},
+    types::{ExprLowerCtx, IrBudget, check_all_fns, check_expr_ty},
 };
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
@@ -71,8 +71,9 @@ pub fn lower_pre_clearance(
         }
     }
 
-    check_all_fns(&fns)?;
-    lower_sources::check_unused_schema_constraints(&schemas, &fns)?;
+    let ir_budget = IrBudget::default();
+    check_all_fns(&fns, &ir_budget)?;
+    lower_sources::check_unused_schema_constraints(&schemas, &fns, &ir_budget)?;
     lower_sources::precheck_source_grants(&source_decls, policy)?;
 
     let has_db_sink = sink_decls
@@ -128,6 +129,7 @@ pub fn lower_pre_clearance(
         },
         schemas: &schemas,
         fns: &fns,
+        ir_budget: &ir_budget,
         pipelines: &pipelines,
         source_idx_map: &source_idx_map,
         source_schema_decls,
@@ -224,7 +226,7 @@ pub fn lower_pre_clearance(
                         tbl,
                         &state.program.1[s_idx].1.1,
                         &fns,
-                        &BTreeMap::new(),
+                        &ir_budget,
                     )?;
                     fakes.push(Fake::Rows(s_idx, rows));
                     fake_sources.push(s_idx);
@@ -248,6 +250,7 @@ pub fn lower_pre_clearance(
             fields: &empty_fields,
             vars: &empty_vars,
             fns: &fns,
+            ir_budget: &ir_budget,
         };
         for a in &t.assertions {
             match a {
@@ -258,8 +261,7 @@ pub fn lower_pre_clearance(
                 AssertionSpec::TableEq(r, tbl, _) => {
                     let plan_idx = state.lower_ref(r, None)?;
                     let target_ty = &state.program.2[plan_idx].0;
-                    let rows =
-                        lower_sources::lower_table_cells(tbl, target_ty, &fns, &BTreeMap::new())?;
+                    let rows = lower_sources::lower_table_cells(tbl, target_ty, &fns, &ir_budget)?;
                     assertions.push(Assertion::Equal(plan_idx, rows));
                 }
             }
@@ -314,6 +316,7 @@ pub(crate) struct LowerState<'a> {
     pub(crate) meta: PlanMeta,
     pub(crate) schemas: &'a BTreeMap<String, &'a SchemaDecl>,
     pub(crate) fns: &'a BTreeMap<String, &'a FnDecl>,
+    pub(crate) ir_budget: &'a IrBudget,
     pub(crate) pipelines: &'a BTreeMap<String, &'a PipelineDecl>,
     pub(crate) source_idx_map: &'a BTreeMap<String, usize>,
     pub(crate) source_schema_decls: Vec<&'a SchemaDecl>,
@@ -365,6 +368,7 @@ impl<'a> LowerState<'a> {
             fields: &fields,
             vars: &empty_vars,
             fns: self.fns,
+            ir_budget: self.ir_budget,
         };
         for (col_idx, sf) in schema.fields.iter().enumerate() {
             if let Some(cond) = &sf.constraint {
@@ -383,7 +387,7 @@ impl<'a> LowerState<'a> {
                 "pipeline plan graph exceeds maximum node limit",
             ));
         }
-        Ok(())
+        self.ir_budget.charge(1, span)
     }
 
     pub(crate) fn drain_unused_call_args(&mut self) -> Result<(), Diagnostic> {

@@ -13,6 +13,7 @@ use resolve_scope::{
 };
 
 pub const BUILTIN_TAGS: [&str; 5] = ["ferpa", "financial", "health", "pii", "secret"];
+const MAX_DECLARATIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclKind {
@@ -36,6 +37,13 @@ pub struct ResolvedProgram {
 }
 
 pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
+    if program.decls.len() > MAX_DECLARATIONS {
+        return Err(Diagnostic::new(
+            "E0101",
+            None,
+            format!("program exceeds maximum declaration count ({MAX_DECLARATIONS})"),
+        ));
+    }
     let mut tags: BTreeSet<String> = BUILTIN_TAGS.iter().map(|s| (*s).to_owned()).collect();
     let mut decls = BTreeMap::new();
     let mut decl_spans: BTreeMap<String, Span> = BTreeMap::new();

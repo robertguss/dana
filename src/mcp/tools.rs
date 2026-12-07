@@ -3,9 +3,11 @@
 use crate::formats::parquet::ParquetCompression;
 use crate::frontend::json::Json;
 use crate::frontend::{check_source, fake_source, run_tests};
+use crate::host::{lock::SchemaLock, policy::Policy};
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::{scrub_error, scrub_text};
 use crate::mcp::rpc::{MAX_RPC_LINE_BYTES, truncate_ident};
+use crate::mcp::worker::CompileTool;
 use crate::runtime::RunConfig;
 use crate::runtime::dry_run::dry_run_source_with_config_with_https;
 use crate::runtime::explain::explain_source;
@@ -52,26 +54,14 @@ pub fn tool_definitions() -> Json {
 
 pub fn call_tool(cfg: &McpConfig, name: &str, args: &Json) -> Result<Json, (i64, String)> {
     match name {
-        "check" => {
-            let file_rel = parse_file_only_arg(args)?;
-            let res = run_check(cfg, file_rel);
-            Ok(tool_result(cfg, res, true))
-        }
-        "explain" => {
-            let file_rel = parse_file_only_arg(args)?;
-            let res = run_explain(cfg, file_rel);
-            Ok(tool_result(cfg, res, true))
-        }
+        "check" => run_compile_tool(cfg, CompileTool::Check, args),
+        "explain" => run_compile_tool(cfg, CompileTool::Explain, args),
         "dry_run" => {
             let file_rel = parse_file_only_arg(args)?;
             let res = run_dry_run(cfg, file_rel);
             Ok(tool_result(cfg, res, true))
         }
-        "test" => {
-            let file_rel = parse_file_only_arg(args)?;
-            let res = run_test(cfg, file_rel);
-            Ok(tool_result(cfg, res, true))
-        }
+        "test" => run_compile_tool(cfg, CompileTool::Test, args),
         "fake" => {
             let (file_rel, rows, seed) = parse_fake_args(args)?;
             let res = run_fake(cfg, file_rel, rows, seed);
@@ -92,18 +82,44 @@ pub fn call_tool(cfg: &McpConfig, name: &str, args: &Json) -> Result<Json, (i64,
     }
 }
 
-fn run_check(cfg: &McpConfig, rel: &str) -> Result<String, String> {
-    let (_, bytes) = cfg.read_workspace_dana(rel)?;
-    let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
-        let txt = std::str::from_utf8(&bytes).ok();
-        d.render(txt)
-    })?;
-    Ok(format!("ok (digest: {})", crate::ir::hex(&unit.digest)))
+fn run_compile_tool(
+    cfg: &McpConfig,
+    tool: CompileTool,
+    args: &Json,
+) -> Result<Json, (i64, String)> {
+    let file_rel = parse_file_only_arg(args)?;
+    let bytes = match cfg.read_workspace_dana(file_rel) {
+        Ok((_, bytes)) => bytes,
+        Err(err) => return Ok(tool_result(cfg, Err(err), true)),
+    };
+    let result = if let Some(worker) = &cfg.worker {
+        worker
+            .run(tool, &bytes)
+            .map_err(|err| (-32603, err.message().into()))?
+    } else {
+        compile_source(tool, &bytes, &cfg.policy, cfg.lock.as_ref())
+    };
+    Ok(tool_result(cfg, result, true))
 }
 
-fn run_explain(cfg: &McpConfig, rel: &str) -> Result<String, String> {
-    let (_, bytes) = cfg.read_workspace_dana(rel)?;
-    explain_source(&bytes, &cfg.policy, cfg.lock.as_ref())
+pub(super) fn compile_source(
+    tool: CompileTool,
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<String, String> {
+    let render = |d: crate::frontend::Diagnostic| d.render(std::str::from_utf8(bytes).ok());
+    match tool {
+        CompileTool::Check => {
+            let unit = check_source(bytes, policy, lock).map_err(render)?;
+            Ok(format!("ok (digest: {})", crate::ir::hex(&unit.digest)))
+        }
+        CompileTool::Explain => explain_source(bytes, policy, lock),
+        CompileTool::Test => {
+            let summary = run_tests(bytes, policy, lock).map_err(render)?;
+            Ok(format!("ok ({} passed)", summary.passed))
+        }
+    }
 }
 
 fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
@@ -119,15 +135,6 @@ fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
         parquet_compression: ParquetCompression::Zstd,
     };
     dry_run_source_with_config_with_https(&bytes, &run_cfg, &cfg.https_opts)
-}
-
-fn run_test(cfg: &McpConfig, rel: &str) -> Result<String, String> {
-    let (_, bytes) = cfg.read_workspace_dana(rel)?;
-    let summary = run_tests(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
-        let txt = std::str::from_utf8(&bytes).ok();
-        d.render(txt)
-    })?;
-    Ok(format!("ok ({} passed)", summary.passed))
 }
 
 fn run_fake(cfg: &McpConfig, rel: &str, rows: usize, seed: u64) -> Result<String, String> {

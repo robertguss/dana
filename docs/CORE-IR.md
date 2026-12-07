@@ -135,3 +135,25 @@ Write Γ ⊢ P : T for successful independent checking under fixed policy, `sche
 4. **Semantic grain soundness.** For each successful subplan with evaluated bag Q of indexed occurrences, every inferred key K satisfies ∀i,j∈Q, Qᵢ[K]=Qⱼ[K] ⇒ i=j. Singleton implies |Q|≤1. Equip each measure dependency with the multiset of contributing base occurrence IDs, preserving IDs across aliases and copies. Fresh row counts use the counted occurrence domain explicitly. For each accepted repetition-sensitive reduction, each actual group or window frame G and each additive origin domain d, let m(d,u,G)=Σᵢ∈G multiplicity(u, lineageᵈ(i)) over contributing nonabsent inputs. Prove ∀u, m(d,u,G)≤1, including recursively combined additive totals. Current certifies this bound over its eligible input bag. FannedOut and NonAdditive supply no such reduction permission. In the join induction a left occurrence contributes exactly its matching right multiplicity (max with one on left extension), symmetrically on matched right, and zero or one on existence filters. Use uniqueness to bound this number, prove partition disjointness, padding exclusion and dedupe recovery on evaluated witnesses. Never replace duplicate lineage with a set before counting. This proves absence of the specified accidental repetition, without claiming business correctness.
 
 Interpretation includes static broker requests and validated page transitions. Data-dependent row batches, private commit status and bound values are data slots only when the adapter cannot reinterpret them. Reject an effect when unvalidated control can select an interpreting request. Trusted approval, adapter isolation and honest validation implementations are explicit premises. Lean does not certify scheduling, machine termination, timing, cryptography, file/wire parsing or OS effects. Differential tests and fuzzing must cover those interfaces where applicable.
+
+## Compiler resource bounds
+
+The resolver limits a program to 4,096 top-level declarations and walks the helper
+and pipeline dependency graphs with explicit stacks. During lowering, expanded
+helper arguments carry their node counts. Inlining charges the cost of constructing
+and copying expression nodes before allocation. The expression budget is 16,384
+nodes and the shared lowering budget is 262,144 nodes, including work on discarded
+arguments and template checks. Both syntactic and expanded expression depth are
+bounded at 40. These are conservative work limits.
+
+The `dana mcp` CLI runs `check`, `explain` and `test` in a fresh worker for each
+request. The broker opens the workspace file and sends its bytes along with the
+policy and lock snapshots read at startup, capped at 16 MiB combined. The worker takes no data paths or
+credential bindings and starts with an empty environment. Its launcher requires
+a system shell that supports the virtual-memory limit, set to 512 MiB. The broker
+enforces a five-second wall-clock limit and caps the worker response at 4 MiB.
+Worker failures return a fixed JSON-RPC error. The broker retains its normal
+response filtering for successful exchanges and authoring diagnostics.
+
+These worker bounds cover the three offline CLI broker tools. The in-process
+library interface and live `dry_run` do their own work in the caller's process.

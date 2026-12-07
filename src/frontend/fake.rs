@@ -8,7 +8,7 @@ use super::{
         parse_timestamp,
     },
     resolve,
-    types::{ExprLowerCtx, check_expr_ty},
+    types::{ExprLowerCtx, IrBudget, check_expr_ty},
 };
 use crate::{
     ir::{
@@ -88,13 +88,14 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
     }
 
     let mut rng = Rng::new(seed);
+    let ir_budget = IrBudget::default();
     let mut out = String::new();
     let _ = writeln!(out, "test {} {{", fmt_str(&title));
 
     if sources.is_empty() {
         let mut emitted = false;
         for schema in schemas.values() {
-            let gen_rows = synthesize_schema_rows(schema, &fns, rows, &mut rng)?;
+            let gen_rows = synthesize_schema_rows(schema, &fns, rows, &mut rng, &ir_budget)?;
             for r in &gen_rows {
                 for cell in r {
                     let _ = writeln!(out, "  assert {} == {}", cell.dana, cell.dana);
@@ -129,7 +130,7 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
                 ),
             )
         })?;
-        let gen_rows = synthesize_schema_rows(schema, &fns, rows, &mut rng)?;
+        let gen_rows = synthesize_schema_rows(schema, &fns, rows, &mut rng, &ir_budget)?;
         let headers: Vec<&str> = schema.fields.iter().map(|f| f.name.name.as_str()).collect();
 
         match &src.input {
@@ -249,6 +250,7 @@ fn synthesize_schema_rows(
     fns: &BTreeMap<String, &FnDecl>,
     rows: usize,
     rng: &mut Rng,
+    ir_budget: &IrBudget,
 ) -> Result<Vec<Vec<CellOut>>, Diagnostic> {
     for (k, sp) in &schema.keys {
         if k.len() == 1
@@ -287,6 +289,7 @@ fn synthesize_schema_rows(
         fields: &ir_fields,
         vars: &empty_vars,
         fns,
+        ir_budget,
     };
     let mut constraints: Vec<(usize, IrExpr)> = Vec::new();
     let mut text_hints: Vec<Vec<String>> = vec![Vec::new(); schema.fields.len()];

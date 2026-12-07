@@ -11,21 +11,100 @@ use crate::ir::{
     Base, Binary, ColGrain, Expr as IrExpr, Field, Label, Payload, Risk, ScalarTy, Term, Trust,
     Unary, Value, expr::annotate,
 };
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 const MAX_EXPR_DEPTH: usize = 40;
 const MAX_EXPR_NODES: usize = 16_384;
+const MAX_PROGRAM_IR_NODES: usize = 262_144;
+
+#[derive(Default)]
+pub struct IrBudget(Cell<usize>);
+
+impl IrBudget {
+    pub(crate) fn charge(&self, cost: usize, span: Span) -> Result<(), Diagnostic> {
+        let nodes = self
+            .0
+            .get()
+            .checked_add(cost)
+            .filter(|&n| n <= MAX_PROGRAM_IR_NODES)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "E0102",
+                    Some(span),
+                    "program exceeds maximum IR node budget",
+                )
+            })?;
+        self.0.set(nodes);
+        Ok(())
+    }
+}
+
+pub struct LoweredArg {
+    expr: IrExpr,
+    nodes: usize,
+}
+
+impl LoweredArg {
+    fn new(expr: IrExpr, span: Span) -> Result<Self, Diagnostic> {
+        let nodes = expanded_size(&expr, span)?;
+        Ok(Self { expr, nodes })
+    }
+}
 
 pub struct ExprLowerCtx<'a> {
     pub fields: &'a [Field],
-    pub vars: &'a BTreeMap<String, IrExpr>,
+    pub vars: &'a BTreeMap<String, LoweredArg>,
     pub fns: &'a BTreeMap<String, &'a FnDecl>,
+    pub ir_budget: &'a IrBudget,
 }
 
 struct LowerBudget {
     depth: usize,
     nodes: usize,
     modular_fn_check: bool,
+}
+
+impl LowerBudget {
+    fn charge(&mut self, program: &IrBudget, cost: usize, span: Span) -> Result<(), Diagnostic> {
+        let nodes = self
+            .nodes
+            .checked_add(cost)
+            .filter(|&n| n <= MAX_EXPR_NODES)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "E0102",
+                    Some(span),
+                    "inlined expression exceeds maximum static complexity budget",
+                )
+            })?;
+        program.charge(cost, span)?;
+        self.nodes = nodes;
+        Ok(())
+    }
+}
+
+fn expanded_size(expr: &IrExpr, span: Span) -> Result<usize, Diagnostic> {
+    let mut nodes = 0;
+    let mut pending = vec![(expr, 1)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Diagnostic::new(
+                "E0102",
+                Some(span),
+                "expanded expression exceeds maximum static depth",
+            ));
+        }
+        nodes += 1;
+        let next = depth + 1;
+        match &node.4 {
+            Term::Lit(_) | Term::Field(_) => (),
+            Term::If(c, a, b) => pending.extend([(c.as_ref(), next), (a, next), (b, next)]),
+            Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => pending.push((a, next)),
+            Term::Bin(_, a, b) => pending.extend([(a.as_ref(), next), (b, next)]),
+            Term::Interpolate(_, parts) => pending.extend(parts.iter().map(|p| (&p.0, next))),
+        }
+    }
+    Ok(nodes)
 }
 
 fn bottom_label() -> Label {
@@ -61,7 +140,10 @@ pub fn lift_opt(e: IrExpr) -> IrExpr {
     )
 }
 
-pub fn check_all_fns(fns: &BTreeMap<String, &FnDecl>) -> Result<(), Diagnostic> {
+pub fn check_all_fns(
+    fns: &BTreeMap<String, &FnDecl>,
+    ir_budget: &IrBudget,
+) -> Result<(), Diagnostic> {
     let empty_fields: Vec<Field> = Vec::new();
     for f in fns.values() {
         let mut vars = BTreeMap::new();
@@ -77,12 +159,14 @@ pub fn check_all_fns(fns: &BTreeMap<String, &FnDecl>) -> Result<(), Diagnostic> 
                     },
                 )),
             );
-            vars.insert(p.name.name.clone(), dummy);
+            ir_budget.charge(1, p.name.span)?;
+            vars.insert(p.name.name.clone(), LoweredArg::new(dummy, p.name.span)?);
         }
         let ctx = ExprLowerCtx {
             fields: &empty_fields,
             vars: &vars,
             fns,
+            ir_budget,
         };
         let mut budget = LowerBudget {
             depth: 0,
@@ -203,7 +287,9 @@ fn lower_expr_inner(
         nodes: 0,
         modular_fn_check: false,
     };
-    lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)
+    let lowered = lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)?;
+    expanded_size(&lowered, expr.span)?;
+    Ok(lowered)
 }
 
 fn lower_res(
@@ -219,14 +305,7 @@ fn lower_res(
             "expression exceeds maximum static depth",
         )));
     }
-    budget.nodes += 1;
-    if budget.nodes > MAX_EXPR_NODES {
-        return Err(LowerErr::Diag(Diagnostic::new(
-            "E0102",
-            Some(expr.span),
-            "inlined expression exceeds maximum static complexity budget",
-        )));
-    }
+    budget.charge(ctx.ir_budget, 1, expr.span)?;
     budget.depth += 1;
     let res = lower_res_step(expr, ctx_base, ctx, budget);
     budget.depth -= 1;
@@ -242,13 +321,17 @@ fn lower_res_step(
     match &expr.kind {
         ExprKind::Paren(inner) => lower_res(inner, ctx_base, ctx, budget),
         ExprKind::Lit(lit) => lower_lit(lit, false, expr.span, ctx_base),
-        ExprKind::Var(name) => ctx.vars.get(name).cloned().ok_or_else(|| {
-            LowerErr::Diag(Diagnostic::new(
-                "E0101",
-                Some(expr.span),
-                format!("unbound variable '{name}'"),
-            ))
-        }),
+        ExprKind::Var(name) => {
+            let arg = ctx.vars.get(name).ok_or_else(|| {
+                Diagnostic::new(
+                    "E0101",
+                    Some(expr.span),
+                    format!("unbound variable '{name}'"),
+                )
+            })?;
+            budget.charge(ctx.ir_budget, arg.nodes - 1, expr.span)?;
+            Ok(arg.expr.clone())
+        }
         ExprKind::Field(name) => {
             let f = ctx.fields.iter().find(|f| f.0 == *name).ok_or_else(|| {
                 LowerErr::Diag(Diagnostic::new(
@@ -434,9 +517,10 @@ fn lower_call(
             )));
         }
         if param.ty.1 && !val.0.1 {
+            budget.charge(ctx.ir_budget, 3, arg.span)?;
             val = lift_opt(val);
         }
-        arg_map.insert(param.name.name.clone(), val);
+        arg_map.insert(param.name.name.clone(), LoweredArg::new(val, arg.span)?);
     }
     if budget.modular_fn_check {
         let payload = if f.ret.1 {
@@ -450,6 +534,7 @@ fn lower_call(
         fields: ctx.fields,
         vars: &arg_map,
         fns: ctx.fns,
+        ir_budget: ctx.ir_budget,
     };
     let mut body = lower_res(&f.body, Some(f.ret.0), &sub_ctx, budget)?;
     if body.0.0 != f.ret.0 || (body.0.1 && !f.ret.1) {
@@ -460,6 +545,7 @@ fn lower_call(
         )));
     }
     if f.ret.1 && !body.0.1 {
+        budget.charge(ctx.ir_budget, 3, span)?;
         body = lift_opt(body);
     }
     Ok(body)
@@ -695,3 +781,7 @@ fn lower_bin(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "types_budget_tests.rs"]
+mod tests;
