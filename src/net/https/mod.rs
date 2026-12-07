@@ -4,6 +4,7 @@ mod http1;
 pub mod link;
 pub mod paginate;
 pub mod ssrf;
+mod wire;
 
 pub use paginate::{HttpsFetchContext, HttpsFetchStats, stream_https_source};
 

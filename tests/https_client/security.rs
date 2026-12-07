@@ -37,6 +37,7 @@ fn ssrf_blocks_all_private_and_non_global_ips() -> Result<(), String> {
         "172.31.255.254",
         "192.0.0.1",
         "192.0.2.1",
+        "192.88.99.1",
         "192.168.0.1",
         "198.18.0.1",
         "198.19.255.254",
@@ -57,9 +58,12 @@ fn ssrf_blocks_all_private_and_non_global_ips() -> Result<(), String> {
         "fec0::1",
         "ff02::1",
         "2001:db8::1",
+        "2001:1::1",
         "2001:2::1",
+        "2001:3::1",
         "2001::1",
         "2002:0a00:0001::1",
+        "3fff::1",
     ];
     for raw in blocked {
         let ip: IpAddr = raw.parse().map_err(|_| format!("bad test ip {raw}"))?;

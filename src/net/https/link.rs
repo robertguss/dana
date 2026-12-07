@@ -33,7 +33,10 @@ pub fn parse_link_headers(headers: &[&str]) -> PageMeta {
             let Some((url, after)) = rest.split_once('>') else {
                 return PageMeta::MalformedMeta;
             };
-            if url.is_empty() || url.contains('<') || url.chars().any(char::is_whitespace) {
+            if url.is_empty()
+                || url.contains('<')
+                || !url.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            {
                 return PageMeta::MalformedMeta;
             }
             let Some(params) = split_unquoted_unangled(after, b';') else {
@@ -128,37 +131,35 @@ pub fn build_request_target(path: &str, query: &[(String, String)]) -> String {
 }
 
 fn split_unquoted_unangled(s: &str, sep: u8) -> Option<Vec<&str>> {
-    let b = s.as_bytes();
+    let sep_ch = sep as char;
     let mut out = Vec::new();
     let mut start = 0;
     let mut in_angle = false;
     let mut in_quote = false;
-    let mut i = 0;
-    while i < b.len() {
-        let ch = b[i];
+    let mut chars = s.char_indices();
+    while let Some((i, ch)) = chars.next() {
         if in_quote {
-            if ch == b'\\' {
-                i += 2;
+            if ch == '\\' {
+                chars.next()?;
                 continue;
             }
-            if ch == 0x22 {
+            if ch == '"' {
                 in_quote = false;
             }
         } else if in_angle {
-            if ch == b'>' {
+            if ch == '>' {
                 in_angle = false;
-            } else if ch == b'<' {
+            } else if ch == '<' {
                 return None;
             }
-        } else if ch == b'<' {
+        } else if ch == '<' {
             in_angle = true;
-        } else if ch == 0x22 {
+        } else if ch == '"' {
             in_quote = true;
-        } else if ch == sep {
+        } else if ch == sep_ch {
             out.push(&s[start..i]);
             start = i + 1;
         }
-        i += 1;
     }
     if in_angle || in_quote {
         return None;
@@ -210,10 +211,19 @@ fn parse_link_url(url: &str) -> PageMeta {
     }
     let (host_raw, port) = match authority.rsplit_once(':') {
         Some((h, p_str)) => {
-            let Ok(p) = p_str.parse::<u64>() else {
+            if p_str.is_empty()
+                || !p_str.bytes().all(|b| b.is_ascii_digit())
+                || (p_str.len() > 1 && p_str.starts_with('0'))
+            {
+                return PageMeta::MalformedMeta;
+            }
+            let Ok(p) = p_str.parse::<u16>() else {
                 return PageMeta::MalformedMeta;
             };
-            (h, p)
+            if p == 0 {
+                return PageMeta::MalformedMeta;
+            }
+            (h, u64::from(p))
         }
         None => (
             authority,
@@ -263,6 +273,9 @@ fn parse_query_strict(q: &str) -> Result<Vec<(String, String)>, ()> {
             return Err(());
         }
         let (k_raw, v_raw) = seg.split_once('=').ok_or(())?;
+        if k_raw.is_empty() {
+            return Err(());
+        }
         out.push((percent_decode(k_raw)?, percent_decode(v_raw)?));
     }
     Ok(out)

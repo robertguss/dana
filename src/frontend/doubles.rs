@@ -66,12 +66,12 @@ pub fn build_test_envs(
                                 format!("missing fake_secret for https credential '{cred}'"),
                             ));
                         };
-                        if !crate::host::has_no_controls(val) {
+                        if crate::net::https::ssrf::validate_bearer_token(val.as_bytes()).is_err() {
                             return Err(Diagnostic::new(
                                 "E0301",
                                 test_span,
                                 format!(
-                                    "fake_secret for https bearer credential '{cred}' cannot be empty or contain control characters"
+                                    "fake_secret for https bearer credential '{cred}' must be non-empty printable ASCII without spaces or control characters"
                                 ),
                             ));
                         }

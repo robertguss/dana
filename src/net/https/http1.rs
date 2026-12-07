@@ -1,18 +1,42 @@
 #![forbid(unsafe_code)]
 
+use crate::ffi::SecretBuf;
 use crate::ffi::tls::{TlsClientConfig, TlsStream};
 use crate::ffi::zlib::gzip_decompress_block;
-use crate::ffi::{SecretBuf, cleanse};
+use crate::host::is_valid_https_host;
 use crate::net::https::ssrf::validate_bearer_token;
+use crate::net::https::wire::{
+    BodyFraming, ContentEncoding, parse_chunk_size_line, parse_response_headers,
+    validate_trailer_line,
+};
 use crate::net::https::{HttpsLimits, HttpsTargetPin};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+const MAX_REQUEST_TARGET_BYTES: usize = 8192;
+
 #[derive(Debug)]
 pub(super) struct HttpResponse {
     pub(super) body: Vec<u8>,
     pub(super) link_headers: Vec<String>,
+}
+
+enum IoFailure {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl IoFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Fatal(m) => m,
+        }
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
 }
 
 struct BufferedTls {
@@ -32,12 +56,15 @@ impl BufferedTls {
         }
     }
 
-    fn set_io_timeouts(&self, dur: Duration) -> io::Result<()> {
-        self.stream.set_read_timeout(Some(dur))?;
-        self.stream.set_write_timeout(Some(dur))
+    fn has_buffered_bytes(&self) -> bool {
+        self.pos < self.len
     }
 
-    fn read_byte(&mut self, deadline: Instant, io_timeout: Duration) -> Result<Option<u8>, String> {
+    fn read_byte(
+        &mut self,
+        deadline: Instant,
+        io_timeout: Duration,
+    ) -> Result<Option<u8>, IoFailure> {
         if self.pos < self.len {
             let b = self.buf[self.pos];
             self.pos += 1;
@@ -57,7 +84,7 @@ impl BufferedTls {
         out: &mut [u8],
         deadline: Instant,
         io_timeout: Duration,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, IoFailure> {
         if self.pos < self.len {
             let avail = self.len - self.pos;
             let take = avail.min(out.len());
@@ -65,43 +92,41 @@ impl BufferedTls {
             self.pos += take;
             return Ok(take);
         }
-        let rem = remaining_io_timeout(deadline, io_timeout)?;
+        let rem = remaining_io_timeout(deadline, io_timeout).map_err(IoFailure::Fatal)?;
         self.stream
             .set_read_timeout(Some(rem))
-            .map_err(|_| "failed to set HTTPS read timeout".to_owned())?;
+            .map_err(|_| IoFailure::Fatal("failed to set HTTPS read timeout".to_owned()))?;
         self.stream
             .read(out)
-            .map_err(|e| map_io_err("HTTPS read failed", &e))
+            .map_err(|e| classify_io_err("HTTPS read failed", &e))
     }
 
-    fn refill(&mut self, deadline: Instant, io_timeout: Duration) -> Result<usize, String> {
-        let rem = remaining_io_timeout(deadline, io_timeout)?;
+    fn refill(&mut self, deadline: Instant, io_timeout: Duration) -> Result<usize, IoFailure> {
+        let rem = remaining_io_timeout(deadline, io_timeout).map_err(IoFailure::Fatal)?;
         self.stream
             .set_read_timeout(Some(rem))
-            .map_err(|_| "failed to set HTTPS read timeout".to_owned())?;
+            .map_err(|_| IoFailure::Fatal("failed to set HTTPS read timeout".to_owned()))?;
         let n = self
             .stream
             .read(&mut self.buf)
-            .map_err(|e| map_io_err("HTTPS read failed", &e))?;
+            .map_err(|e| classify_io_err("HTTPS read failed", &e))?;
         self.pos = 0;
         self.len = n;
         Ok(n)
     }
 
-    fn write_all_clean(
+    fn write_all(
         &mut self,
-        buf: &mut [u8],
+        buf: &[u8],
         deadline: Instant,
         io_timeout: Duration,
-    ) -> Result<(), String> {
-        let rem = remaining_io_timeout(deadline, io_timeout)?;
-        let res = self
-            .stream
+    ) -> Result<(), IoFailure> {
+        let rem = remaining_io_timeout(deadline, io_timeout).map_err(IoFailure::Fatal)?;
+        self.stream
             .set_write_timeout(Some(rem))
             .and_then(|()| self.stream.write_all(buf))
-            .and_then(|()| self.stream.flush());
-        cleanse(buf);
-        res.map_err(|e| map_io_err("HTTPS write failed", &e))
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| classify_io_err("HTTPS write failed", &e))
     }
 }
 
@@ -114,7 +139,6 @@ pub(super) struct Http1Client<'a> {
     conn: Option<BufferedTls>,
     total_wire_bytes: usize,
     total_decoded_bytes: usize,
-    requests_sent: usize,
     connections_opened: usize,
 }
 
@@ -125,6 +149,9 @@ impl<'a> Http1Client<'a> {
         limits: &'a HttpsLimits,
         bearer_secret: Option<&'a SecretBuf>,
     ) -> Result<Self, String> {
+        if !is_valid_https_host(host) {
+            return Err("invalid or forbidden HTTPS host".into());
+        }
         if let Some(sec) = bearer_secret {
             let _ = validate_bearer_token(sec.as_bytes())?;
         }
@@ -140,7 +167,6 @@ impl<'a> Http1Client<'a> {
             conn: None,
             total_wire_bytes: 0,
             total_decoded_bytes: 0,
-            requests_sent: 0,
             connections_opened: 0,
         })
     }
@@ -151,6 +177,7 @@ impl<'a> Http1Client<'a> {
 
     pub(super) fn get(&mut self, request_target: &str) -> Result<HttpResponse, String> {
         if request_target.is_empty()
+            || request_target.len() > MAX_REQUEST_TARGET_BYTES
             || !request_target.starts_with('/')
             || request_target
                 .bytes()
@@ -165,23 +192,20 @@ impl<'a> Http1Client<'a> {
                 self.conn = Some(c);
                 reused = false;
             }
-            let mut req_bytes = self.build_get_request(request_target)?;
+            let req_bytes = self.build_get_request(request_target)?;
             let write_res = match self.conn.as_mut() {
-                Some(c) => c.write_all_clean(&mut req_bytes, self.deadline, self.limits.io_timeout),
-                None => {
-                    cleanse(&mut req_bytes);
-                    Err("HTTPS connection missing".into())
-                }
+                Some(c) => c.write_all(req_bytes.as_bytes(), self.deadline, self.limits.io_timeout),
+                None => Err(IoFailure::Fatal("HTTPS connection missing".into())),
             };
+            drop(req_bytes);
             if let Err(err) = write_res {
                 self.conn = None;
-                if reused {
+                if reused && err.is_retryable() {
                     reused = false;
                     continue;
                 }
-                return Err(err);
+                return Err(err.into_message());
             }
-            self.requests_sent = self.requests_sent.saturating_add(1);
             match self.read_response(reused) {
                 Ok(resp) => return Ok(resp),
                 Err(ReadAttemptErr::RetryFreshConnection) if reused => {
@@ -217,12 +241,13 @@ impl<'a> Http1Client<'a> {
     fn connect_single_addr(&self, addr: SocketAddr) -> Result<BufferedTls, String> {
         let rem = remaining_io_timeout(self.deadline, self.limits.connect_timeout)?;
         let tcp = TcpStream::connect_timeout(&addr, rem)
-            .map_err(|e| map_io_err("HTTPS TCP connect failed", &e))?;
+            .map_err(|e| classify_io_err("HTTPS TCP connect failed", &e).into_message())?;
         let _ = tcp.set_nodelay(true);
-        let io_rem = remaining_io_timeout(self.deadline, self.limits.io_timeout)?;
-        tcp.set_read_timeout(Some(io_rem))
+        let hs_cap = self.limits.connect_timeout.min(self.limits.io_timeout);
+        let hs_rem = remaining_io_timeout(self.deadline, hs_cap)?;
+        tcp.set_read_timeout(Some(hs_rem))
             .map_err(|_| "failed to configure HTTPS socket timeout".to_owned())?;
-        tcp.set_write_timeout(Some(io_rem))
+        tcp.set_write_timeout(Some(hs_rem))
             .map_err(|_| "failed to configure HTTPS socket timeout".to_owned())?;
         let tls_cfg = TlsClientConfig {
             verify_peer: true,
@@ -230,31 +255,37 @@ impl<'a> Http1Client<'a> {
             ca_cert_path: self.pin.ca_cert_path.clone(),
         };
         let tls = TlsStream::connect(tcp, self.host, &tls_cfg)
-            .map_err(|e| map_io_err("HTTPS TLS handshake failed", &e))?;
-        let buffered = BufferedTls::new(tls);
-        buffered
-            .set_io_timeouts(io_rem)
-            .map_err(|_| "failed to configure HTTPS TLS timeouts".to_owned())?;
-        Ok(buffered)
+            .map_err(|e| classify_io_err("HTTPS TLS handshake failed", &e).into_message())?;
+        Ok(BufferedTls::new(tls))
     }
 
-    fn build_get_request(&self, target: &str) -> Result<Vec<u8>, String> {
-        let mut req = Vec::with_capacity(256);
+    fn build_get_request(&self, target: &str) -> Result<SecretBuf, String> {
+        const FIXED_HEADERS: &[u8] = b"\r\nUser-Agent: dana/2.0\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n";
+        let token = match self.bearer_secret {
+            Some(sec) => Some(validate_bearer_token(sec.as_bytes())?),
+            None => None,
+        };
+        let auth_len = token.map_or(0, |t| "Authorization: Bearer ".len() + t.len() + 2);
+        let exact_cap = "GET ".len()
+            + target.len()
+            + " HTTP/1.1\r\nHost: ".len()
+            + self.host.len()
+            + FIXED_HEADERS.len()
+            + auth_len
+            + 2;
+        let mut req = Vec::with_capacity(exact_cap);
         req.extend_from_slice(b"GET ");
         req.extend_from_slice(target.as_bytes());
         req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         req.extend_from_slice(self.host.as_bytes());
-        req.extend_from_slice(
-            b"\r\nUser-Agent: dana/2.0\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n",
-        );
-        if let Some(sec) = self.bearer_secret {
-            let token = validate_bearer_token(sec.as_bytes())?;
+        req.extend_from_slice(FIXED_HEADERS);
+        if let Some(tok) = token {
             req.extend_from_slice(b"Authorization: Bearer ");
-            req.extend_from_slice(token.as_bytes());
+            req.extend_from_slice(tok.as_bytes());
             req.extend_from_slice(b"\r\n");
         }
         req.extend_from_slice(b"\r\n");
-        Ok(req)
+        Ok(SecretBuf::new(req))
     }
 
     fn charge_wire_bytes(&mut self, n: usize) -> Result<(), String> {
@@ -279,6 +310,15 @@ impl<'a> Http1Client<'a> {
             }
             BodyFraming::CloseDelimited => self.read_eof_body().map_err(ReadAttemptErr::Fatal)?,
         };
+        if self
+            .conn
+            .as_ref()
+            .is_some_and(BufferedTls::has_buffered_bytes)
+        {
+            return Err(ReadAttemptErr::Fatal(
+                "unexpected trailing bytes after HTTPS response body".into(),
+            ));
+        }
         if !meta.keep_alive {
             self.conn = None;
         }
@@ -341,11 +381,11 @@ impl<'a> Http1Client<'a> {
                         "HTTPS server closed connection while reading headers".into(),
                     ));
                 }
-                Err(msg) => {
-                    if out.is_empty() && reused {
+                Err(err) => {
+                    if out.is_empty() && reused && err.is_retryable() {
                         return Err(ReadAttemptErr::RetryFreshConnection);
                     }
-                    return Err(ReadAttemptErr::Fatal(msg));
+                    return Err(ReadAttemptErr::Fatal(err.into_message()));
                 }
             };
             if out.len() >= max_hdr {
@@ -370,13 +410,17 @@ impl<'a> Http1Client<'a> {
                 let Some(c) = self.conn.as_mut() else {
                     return Err("HTTPS connection missing".into());
                 };
-                c.read_byte(deadline, io_timeout)?
+                c.read_byte(deadline, io_timeout)
+                    .map_err(IoFailure::into_message)?
                     .ok_or_else(|| "unexpected EOF in HTTPS chunked response".to_owned())?
             };
             self.charge_wire_bytes(1)?;
             line.push(b);
             if line.ends_with(b"\r\n") {
                 line.truncate(line.len() - 2);
+                if line.contains(&b'\r') {
+                    return Err("malformed bare CR in HTTPS chunked response".into());
+                }
                 return Ok(line);
             }
             if b == b'\n' {
@@ -399,7 +443,8 @@ impl<'a> Http1Client<'a> {
                 let Some(c) = self.conn.as_mut() else {
                     return Err("HTTPS connection missing".into());
                 };
-                c.read_chunk(&mut tmp[..want], deadline, io_timeout)?
+                c.read_chunk(&mut tmp[..want], deadline, io_timeout)
+                    .map_err(IoFailure::into_message)?
             };
             if n == 0 {
                 return Err("unexpected EOF in HTTPS response body".into());
@@ -415,7 +460,11 @@ impl<'a> Http1Client<'a> {
         if len > self.limits.max_page_bytes {
             return Err("HTTPS response body exceeded per-page byte limit".into());
         }
-        if self.total_wire_bytes.saturating_add(len) > self.limits.max_total_bytes {
+        let next_wire = self
+            .total_wire_bytes
+            .checked_add(len)
+            .ok_or_else(|| "HTTPS total byte budget exceeded".to_owned())?;
+        if next_wire > self.limits.max_total_bytes {
             return Err("HTTPS total byte budget exceeded".into());
         }
         let mut body = Vec::with_capacity(len.min(64 * 1024));
@@ -433,13 +482,18 @@ impl<'a> Http1Client<'a> {
                 let Some(c) = self.conn.as_mut() else {
                     return Err("HTTPS connection missing".into());
                 };
-                c.read_chunk(&mut tmp, deadline, io_timeout)?
+                c.read_chunk(&mut tmp, deadline, io_timeout)
+                    .map_err(IoFailure::into_message)?
             };
             if n == 0 {
                 break;
             }
             self.charge_wire_bytes(n)?;
-            if body.len().saturating_add(n) > self.limits.max_page_bytes {
+            let next_len = body
+                .len()
+                .checked_add(n)
+                .ok_or_else(|| "HTTPS response body exceeded per-page byte limit".to_owned())?;
+            if next_len > self.limits.max_page_bytes {
                 return Err("HTTPS response body exceeded per-page byte limit".into());
             }
             body.extend_from_slice(&tmp[..n]);
@@ -451,26 +505,7 @@ impl<'a> Http1Client<'a> {
         let mut body = Vec::new();
         loop {
             let size_line = self.read_crlf_line(1024)?;
-            let size_str = std::str::from_utf8(&size_line)
-                .map_err(|_| "invalid UTF-8 in HTTPS chunk size".to_owned())?;
-            let hex_part = match size_str.split_once(';') {
-                Some((h, ext)) => {
-                    if ext.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-                        return Err("invalid control byte in HTTPS chunk extension".into());
-                    }
-                    h
-                }
-                None => size_str,
-            };
-            let hex_trimmed = hex_part.trim_matches(|c| c == ' ' || c == '\t');
-            if hex_trimmed.is_empty()
-                || hex_trimmed.len() > 16
-                || !hex_trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err("malformed HTTPS chunk size".into());
-            }
-            let chunk_size = usize::from_str_radix(hex_trimmed, 16)
-                .map_err(|_| "HTTPS chunk size overflow".to_owned())?;
+            let chunk_size = parse_chunk_size_line(&size_line)?;
             if chunk_size == 0 {
                 let mut trailer_bytes = 0usize;
                 loop {
@@ -478,15 +513,30 @@ impl<'a> Http1Client<'a> {
                     if line.is_empty() {
                         break;
                     }
-                    trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                    validate_trailer_line(&line)?;
+                    trailer_bytes = trailer_bytes
+                        .checked_add(line.len() + 2)
+                        .ok_or_else(|| "HTTPS chunked trailers exceeded header limit".to_owned())?;
                     if trailer_bytes > self.limits.max_header_bytes {
                         return Err("HTTPS chunked trailers exceeded header limit".into());
                     }
                 }
                 return Ok(body);
             }
-            if body.len().saturating_add(chunk_size) > self.limits.max_page_bytes {
+            let next_body_len = body
+                .len()
+                .checked_add(chunk_size)
+                .ok_or_else(|| "HTTPS chunked body exceeded per-page byte limit".to_owned())?;
+            if next_body_len > self.limits.max_page_bytes {
                 return Err("HTTPS chunked body exceeded per-page byte limit".into());
+            }
+            let next_wire = self
+                .total_wire_bytes
+                .checked_add(chunk_size)
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| "HTTPS total byte budget exceeded".to_owned())?;
+            if next_wire > self.limits.max_total_bytes {
+                return Err("HTTPS total byte budget exceeded".into());
             }
             self.read_exact_body(&mut body, chunk_size)?;
             let mut crlf = Vec::with_capacity(2);
@@ -503,192 +553,6 @@ enum ReadAttemptErr {
     Fatal(String),
 }
 
-enum BodyFraming {
-    Chunked,
-    ContentLength(usize),
-    CloseDelimited,
-}
-
-enum ContentEncoding {
-    Identity,
-    Gzip,
-}
-
-struct ParsedHeaders {
-    framing: BodyFraming,
-    encoding: ContentEncoding,
-    keep_alive: bool,
-    link_headers: Vec<String>,
-}
-
-fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, String> {
-    let trimmed = raw
-        .strip_suffix(b"\r\n\r\n")
-        .ok_or_else(|| "incomplete HTTPS header block".to_owned())?;
-    let text =
-        std::str::from_utf8(trimmed).map_err(|_| "non-UTF-8 HTTPS response headers".to_owned())?;
-    let mut lines = text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "missing HTTPS status line".to_owned())?;
-    if status_line.contains('\r') || status_line.contains('\n') {
-        return Err("malformed line ending in HTTPS status line".into());
-    }
-    let (http_ver, status_code) = parse_status_line(status_line)?;
-    if (300..=399).contains(&status_code) {
-        return Err(format!(
-            "HTTPS redirects are forbidden (status {status_code})"
-        ));
-    }
-    if status_code != 200 {
-        return Err(format!(
-            "HTTPS server returned non-200 status ({status_code})"
-        ));
-    }
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    let mut encoding = ContentEncoding::Identity;
-    let mut saw_content_encoding = false;
-    let mut connection_close = http_ver == HttpVer::Http10;
-    let mut link_headers = Vec::new();
-
-    for line in lines {
-        if line.is_empty() || line.contains('\r') || line.contains('\n') {
-            return Err("malformed HTTPS header line".into());
-        }
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return Err("obsolete header folding is forbidden in HTTPS response".into());
-        }
-        if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-            return Err("control character in HTTPS response header".into());
-        }
-        let Some((name_raw, val_raw)) = line.split_once(':') else {
-            return Err("malformed HTTPS header without colon".into());
-        };
-        if name_raw.is_empty() || !name_raw.bytes().all(is_http_token_byte) {
-            return Err("invalid HTTPS response header name".into());
-        }
-        let name = name_raw.to_ascii_lowercase();
-        let val = val_raw.trim_matches(|c| c == ' ' || c == '\t');
-        match name.as_str() {
-            "content-length" => {
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("invalid Content-Length header".into());
-                }
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| "Content-Length overflow".to_owned())?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    return Err("conflicting Content-Length headers".into());
-                }
-                content_length = Some(parsed);
-            }
-            "transfer-encoding" => {
-                if is_chunked || !val.eq_ignore_ascii_case("chunked") {
-                    return Err("unsupported Transfer-Encoding in HTTPS response".into());
-                }
-                is_chunked = true;
-            }
-            "content-encoding" => {
-                if saw_content_encoding {
-                    return Err("multiple Content-Encoding headers are unsupported".into());
-                }
-                saw_content_encoding = true;
-                if val.eq_ignore_ascii_case("gzip") {
-                    encoding = ContentEncoding::Gzip;
-                } else if val.eq_ignore_ascii_case("identity") || val.is_empty() {
-                    encoding = ContentEncoding::Identity;
-                } else {
-                    return Err("unsupported Content-Encoding in HTTPS response".into());
-                }
-            }
-            "connection" => {
-                for tok in val.split(',') {
-                    let t = tok.trim();
-                    if t.eq_ignore_ascii_case("close") {
-                        connection_close = true;
-                    }
-                }
-            }
-            "link" => {
-                link_headers.push(val.to_owned());
-            }
-            _ => {}
-        }
-    }
-
-    if is_chunked && content_length.is_some() {
-        return Err("conflicting Transfer-Encoding and Content-Length headers".into());
-    }
-
-    let (framing, keep_alive) = if is_chunked {
-        (BodyFraming::Chunked, !connection_close)
-    } else if let Some(len) = content_length {
-        (BodyFraming::ContentLength(len), !connection_close)
-    } else {
-        (BodyFraming::CloseDelimited, false)
-    };
-
-    Ok(ParsedHeaders {
-        framing,
-        encoding,
-        keep_alive,
-        link_headers,
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HttpVer {
-    Http10,
-    Http11,
-}
-
-fn parse_status_line(line: &str) -> Result<(HttpVer, u16), String> {
-    let mut parts = line.splitn(3, ' ');
-    let ver_str = parts
-        .next()
-        .ok_or_else(|| "missing HTTP version".to_owned())?;
-    let code_str = parts
-        .next()
-        .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    let ver = match ver_str {
-        "HTTP/1.1" => HttpVer::Http11,
-        "HTTP/1.0" => HttpVer::Http10,
-        _ => return Err("unsupported HTTP response version".into()),
-    };
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid HTTP status code".into());
-    }
-    let code = code_str
-        .parse::<u16>()
-        .map_err(|_| "invalid HTTP status code".to_owned())?;
-    Ok((ver, code))
-}
-
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
 fn remaining_io_timeout(deadline: Instant, cap: Duration) -> Result<Duration, String> {
     let now = Instant::now();
     if now >= deadline {
@@ -702,12 +566,23 @@ fn remaining_io_timeout(deadline: Instant, cap: Duration) -> Result<Duration, St
     Ok(bounded)
 }
 
-fn map_io_err(context: &str, err: &io::Error) -> String {
+fn classify_io_err(context: &str, err: &io::Error) -> IoFailure {
     if matches!(
         err.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     ) {
-        return "HTTPS timeout or wall-clock budget exceeded".into();
+        return IoFailure::Fatal("HTTPS timeout or wall-clock budget exceeded".into());
     }
-    format!("{context}: {}", err.kind())
+    let msg = format!("{context}: {}", err.kind());
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    ) {
+        IoFailure::Retryable(msg)
+    } else {
+        IoFailure::Fatal(msg)
+    }
 }

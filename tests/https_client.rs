@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod https_client {
+    pub mod adversarial;
     pub mod security;
     pub mod server;
 }

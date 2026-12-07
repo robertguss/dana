@@ -61,6 +61,9 @@ fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 2 {
         return false;
     }
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
     if a == 192 && b == 168 {
         return false;
     }
@@ -103,16 +106,13 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
     if s[0] == 0x2001 && s[1] == 0x0DB8 {
         return false;
     }
-    if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000 {
-        return false;
-    }
-    if s[0] == 0x2001 && s[1] == 0x0000 {
-        return false;
-    }
-    if s[0] == 0x2001 && ((s[1] & 0xFFF0) == 0x0010 || (s[1] & 0xFFF0) == 0x0020) {
+    if s[0] == 0x2001 && (s[1] & 0xFE00) == 0x0000 {
         return false;
     }
     if s[0] == 0x2002 {
+        return false;
+    }
+    if s[0] == 0x3FFF && (s[1] & 0xF000) == 0x0000 {
         return false;
     }
     true

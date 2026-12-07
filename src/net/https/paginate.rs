@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::SecretBuf;
+use crate::formats::json_io::process_json_record;
 use crate::formats::{AdmissionState, StreamSinks};
 use crate::frontend::json::{self, Json};
 use crate::ir::{Adapter, PageMeta, Pages, Payload, RequestEvent, Source};
@@ -69,6 +70,9 @@ where
     let (cap, mut query, items_key) = match mode {
         Pages::Single(items) => (1usize, Vec::new(), items.as_str()),
         Pages::PageNumber(param, size, items, _, cap) => {
+            if *size == 0 {
+                return Err("invalid zero per_page size".into());
+            }
             (*cap, numbered_query(param, *size, 1), items.as_str())
         }
         Pages::Cursor(_, items, _, cap) | Pages::LinkHeader(items, cap) => {
@@ -114,7 +118,7 @@ where
 
         for item in items {
             rec_line += 1;
-            process_https_item(
+            let _ = process_json_record(
                 rec_line,
                 item,
                 source,
@@ -182,43 +186,4 @@ fn extract_page_meta(mode: &Pages, body: &Json, link_headers: &[String]) -> Page
             parse_link_headers(&refs)
         }
     }
-}
-
-fn process_https_item<FOk, FBad>(
-    rec_line: usize,
-    item: &Json,
-    source: &Source,
-    expected_raw: &BTreeSet<&str>,
-    payloads: &mut [Payload],
-    admit: &mut AdmissionState<'_>,
-    sinks: &mut StreamSinks<'_, FOk, FBad>,
-) -> Result<(), String>
-where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
-    FBad: FnMut(ColumnBatch) -> Result<(), String>,
-{
-    let Json::Object(pairs) = item else {
-        admit.push_shape_error(rec_line, sinks.on_bad)?;
-        return Ok(());
-    };
-    let actual_keys: BTreeSet<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-    if &actual_keys != expected_raw {
-        admit.push_shape_error(rec_line, sinks.on_bad)?;
-        return Ok(());
-    }
-    for (ci, col) in source.2.iter().enumerate() {
-        let Some((_, jv)) = pairs.iter().find(|(k, _)| *k == col.1) else {
-            admit.push_decode_error(rec_line, &col.0, sinks.on_bad)?;
-            return Ok(());
-        };
-        match json::decode_scalar(jv, col.2) {
-            Ok(v) => payloads[ci] = v.1,
-            Err(_) => {
-                admit.push_decode_error(rec_line, &col.0, sinks.on_bad)?;
-                return Ok(());
-            }
-        }
-    }
-    let _ = admit.admit_decoded_row(rec_line, payloads, sinks.on_ok, sinks.on_bad)?;
-    Ok(())
 }
