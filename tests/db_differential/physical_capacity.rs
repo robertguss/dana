@@ -93,22 +93,37 @@ fn postgres_capacity_is_locked_and_verified_before_writing() -> Result<(), Box<d
         let fields: Vec<_> = entry
             .columns
             .iter()
-            .map(|col| {
-                Field(
-                    col.name.clone(),
-                    ScalarTy(col.base, false),
-                    Label(Vec::new(), Trust::Trusted),
-                    ColGrain(Risk::Current, Vec::new()),
-                    Gen::Raw,
-                )
+            .map(|col| Field {
+                name: col.name.clone(),
+                ty: ScalarTy {
+                    base: col.base,
+                    nullable: false,
+                },
+                label: Label {
+                    tags: Vec::new(),
+                    trust: Trust::Trusted,
+                },
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: Vec::new(),
+                },
+                generation: Gen::Raw,
             })
             .collect();
         let keys = vec!["id".into()];
         let tx = PostgresUpsertTx::begin(&uri, table, entry, &fields, &keys);
         if supported {
             let mut tx = tx?;
-            let mut builder =
-                BatchBuilder::new(vec![ScalarTy(Base::Int, false), ScalarTy(base, false)], 1);
+            let mut builder = BatchBuilder::new(
+                vec![
+                    ScalarTy::required(Base::Int),
+                    ScalarTy {
+                        base,
+                        nullable: false,
+                    },
+                ],
+                1,
+            );
             builder.push_payloads(&[Payload::Int(1), payload.clone()]);
             tx.write_batch(&builder.flush().ok_or("missing test batch")?)?;
             tx.commit()?;

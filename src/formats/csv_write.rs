@@ -64,7 +64,7 @@ pub fn write_csv_header<W: Write>(
         if i > 0 {
             line.push(delim);
         }
-        push_csv_field(&mut line, &f.0, delimiter, true);
+        push_csv_field(&mut line, &f.name, delimiter, true);
     }
     line.push('\n');
     writer.write_all(line.as_bytes())
@@ -85,7 +85,14 @@ pub fn write_csv_batch<W: Write>(
             if ci > 0 {
                 line.push(delim);
             }
-            push_col_cell(&mut line, col, row, field.2.1, delimiter, sanitize_formulas);
+            push_col_cell(
+                &mut line,
+                col,
+                row,
+                field.label.trust,
+                delimiter,
+                sanitize_formulas,
+            );
         }
         line.push('\n');
         writer.write_all(line.as_bytes())?;

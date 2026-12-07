@@ -230,7 +230,7 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
         plain_field("id", Base::Int, true, Trust::Trusted),
         plain_field("req_txt", Base::Text, true, Trust::Untrusted),
     ];
-    let tys: Vec<ScalarTy> = file_fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = file_fields.iter().map(|f| f.ty).collect();
 
     let mut rg1 = BatchBuilder::new(tys.clone(), 4);
     rg1.push_payloads(&[Payload::Int(1), Payload::None]);

@@ -238,8 +238,8 @@ impl RuntimeSinkWriter {
         db_resolved: Option<(&DbBinding, &EntryLock)>,
         ctx: &SinkOpenCtx<'_>,
     ) -> Result<Self, VmError> {
-        let fields = sink.1.1.0.clone();
-        let inner = match &sink.1.0 {
+        let fields = sink.ty.1.fields.clone();
+        let inner = match &sink.ty.0 {
             Destination::Stdout => open_stdout_writer(sink, fields, ctx.is_protected),
             Destination::File(rel, private, sanitize) => {
                 let host = ctx
@@ -290,14 +290,15 @@ impl RuntimeSinkWriter {
 }
 
 fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, is_protected: bool) -> SinkTargetWriter {
-    let table_ty = &sink.1.1;
+    let table_ty = &sink.ty.1;
     let empty_tags = Vec::new();
-    let hide_rows =
-        is_protected || !table_ty.1.within(&empty_tags) || !table_ty.4.within(&empty_tags);
-    let sort_rows = !table_ty.2.within(&empty_tags);
+    let hide_rows = is_protected
+        || !table_ty.membership.within(&empty_tags)
+        || !table_ty.outcome.within(&empty_tags);
+    let sort_rows = !table_ty.order.within(&empty_tags);
     let mut buf = String::new();
     if !is_protected {
-        let _ = writeln!(buf, "== {} ==", sink.0);
+        let _ = writeln!(buf, "== {} ==", sink.name);
         if hide_rows {
             buf.push_str("[WITHHELD]\n");
         } else {
@@ -310,7 +311,7 @@ fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, is_protected: bool) -> Si
         }
     }
     SinkTargetWriter::Stdout {
-        sink_name: sink.0.clone(),
+        sink_name: sink.name.clone(),
         fields,
         hide_rows,
         sort_rows,
@@ -571,8 +572,8 @@ fn finalize_file_encoder(enc: FileEncoderState) -> Result<File, String> {
 
 fn push_observer_csv_cell(out: &mut String, col: &Column, row: usize, field: &Field) {
     let empty_tags = Vec::new();
-    if !field.2.within(&empty_tags) {
-        let mut tags = field.2.0.clone();
+    if !field.label.within(&empty_tags) {
+        let mut tags = field.label.tags.clone();
         tags.sort();
         tags.dedup();
         let redacted = format!("[REDACTED:{}]", tags.join(","));
@@ -582,7 +583,7 @@ fn push_observer_csv_cell(out: &mut String, col: &Column, row: usize, field: &Fi
     if !col.is_valid(row) {
         return;
     }
-    if field.2.1 == Trust::Untrusted {
+    if field.label.trust == Trust::Untrusted {
         match &col.data {
             ColumnData::Text { .. } => {
                 let s = col.data.text_at(row).unwrap_or("");

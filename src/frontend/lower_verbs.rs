@@ -26,15 +26,15 @@ impl<'a> LowerState<'a> {
         let span = verb.span;
         let op = match &verb.kind {
             VerbKind::Where(e) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let vars = BTreeMap::new();
                 let ctx = ExprLowerCtx {
-                    fields: &pt.0,
+                    fields: &pt.fields,
                     vars: &vars,
                     fns: self.fns,
                 };
                 let ir_e = lower_expr(e, Some(Base::Bool), &ctx)?;
-                if ir_e.0 != ScalarTy(Base::Bool, false) {
+                if ir_e.ty != (ScalarTy::required(Base::Bool)) {
                     return Err(Diagnostic::new(
                         "E0102",
                         Some(e.span),
@@ -44,13 +44,13 @@ impl<'a> LowerState<'a> {
                 Op::Where(parent, ir_e)
             }
             VerbKind::Select(cols) => {
-                let names = check_cols_unique(&self.program.2[parent].0, cols)?;
+                let names = check_cols_unique(&self.program.plans[parent].0, cols)?;
                 Op::Select(parent, names)
             }
             VerbKind::Drop(cols) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let names = check_cols_unique(pt, cols)?;
-                if names.len() >= pt.0.len() {
+                if names.len() >= pt.fields.len() {
                     return Err(Diagnostic::new(
                         "E0102",
                         Some(span),
@@ -60,7 +60,7 @@ impl<'a> LowerState<'a> {
                 Op::Drop(parent, names)
             }
             VerbKind::Rename(pairs) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let mut olds = Vec::with_capacity(pairs.len());
                 let mut news = BTreeSet::new();
                 let mut ir_pairs = Vec::with_capacity(pairs.len());
@@ -77,11 +77,11 @@ impl<'a> LowerState<'a> {
                 }
                 check_cols_unique(pt, &olds)?;
                 let mut out_names = BTreeSet::new();
-                for f in &pt.0 {
+                for f in &pt.fields {
                     let next = ir_pairs
                         .iter()
-                        .find(|(_, o)| *o == f.0)
-                        .map_or(f.0.as_str(), |(n, _)| n.as_str());
+                        .find(|(_, o)| *o == f.name)
+                        .map_or(f.name.as_str(), |(n, _)| n.as_str());
                     if !out_names.insert(next) {
                         return Err(Diagnostic::new(
                             "E0101",
@@ -93,11 +93,11 @@ impl<'a> LowerState<'a> {
                 Op::Rename(parent, ir_pairs)
             }
             VerbKind::Derive(binds) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let mut seen = BTreeSet::new();
                 let vars = BTreeMap::new();
                 let ctx = ExprLowerCtx {
-                    fields: &pt.0,
+                    fields: &pt.fields,
                     vars: &vars,
                     fns: self.fns,
                 };
@@ -116,7 +116,7 @@ impl<'a> LowerState<'a> {
                 Op::Derive(parent, ir_binds)
             }
             VerbKind::Sort(orders) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let cols: Vec<Ident> = orders.iter().map(|o| o.col.clone()).collect();
                 check_cols_unique(pt, &cols)?;
                 let ir_orders = orders
@@ -134,13 +134,13 @@ impl<'a> LowerState<'a> {
             VerbKind::Limit(n) => Op::Limit(parent, parse_usize(&n.raw, Some(n.span))?),
             VerbKind::Distinct => Op::Distinct(parent),
             VerbKind::DedupeBy(cols) => {
-                let names = check_cols_unique(&self.program.2[parent].0, cols)?;
+                let names = check_cols_unique(&self.program.plans[parent].0, cols)?;
                 Op::Dedupe(parent, names)
             }
             VerbKind::Join(kind, right_ref, on_cols) => {
                 let right = self.lower_ref(right_ref, frame)?;
-                let left_ty = &self.program.2[parent].0;
-                let right_ty = &self.program.2[right].0;
+                let left_ty = &self.program.plans[parent].0;
+                let right_ty = &self.program.plans[right].0;
                 let on = check_cols_unique(left_ty, on_cols)?;
                 check_cols_unique(right_ty, on_cols)?;
                 for k in &on {
@@ -158,35 +158,35 @@ impl<'a> LowerState<'a> {
                             format!("unknown right join key '.{k}'"),
                         )
                     })?;
-                    if lf.1 != rf.1 {
+                    if lf.ty != rf.ty {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(span),
                             format!(
                                 "join key '.{k}' type mismatch: {:?}{} vs {:?}{}",
-                                lf.1.0,
-                                if lf.1.1 { "?" } else { "" },
-                                rf.1.0,
-                                if rf.1.1 { "?" } else { "" }
+                                lf.ty.base,
+                                if lf.ty.nullable { "?" } else { "" },
+                                rf.ty.base,
+                                if rf.ty.nullable { "?" } else { "" }
                             ),
                         ));
                     }
                 }
                 if !matches!(kind, Kind::Semi | Kind::Anti) {
-                    for g in &right_ty.0 {
-                        if !on.contains(&g.0) && left_ty.field(&g.0).is_ok() {
+                    for g in &right_ty.fields {
+                        if !on.contains(&g.name) && left_ty.field(&g.name).is_ok() {
                             return Err(Diagnostic::new(
                                 "E0101",
                                 Some(span),
                                 format!(
                                     "join column collision on non-key column '.{}'; rename it before joining",
-                                    g.0
+                                    g.name
                                 ),
                             ));
                         }
                     }
-                    let l_ok = left_ty.3.covers(&on);
-                    let r_ok = right_ty.3.covers(&on);
+                    let l_ok = left_ty.grain.covers(&on);
+                    let r_ok = right_ty.grain.covers(&on);
                     let ok = match kind {
                         Kind::One | Kind::LeftOne => l_ok && r_ok,
                         Kind::Many | Kind::LeftMany => l_ok,
@@ -210,8 +210,8 @@ impl<'a> LowerState<'a> {
             }
             VerbKind::Union(right_ref) => {
                 let right = self.lower_ref(right_ref, frame)?;
-                let left_ty = &self.program.2[parent].0;
-                let right_ty = &self.program.2[right].0;
+                let left_ty = &self.program.plans[parent].0;
+                let right_ty = &self.program.plans[right].0;
                 if left_ty.names() != right_ty.names() {
                     return Err(Diagnostic::new(
                         "E0102",
@@ -219,19 +219,19 @@ impl<'a> LowerState<'a> {
                         "union inputs must have identical ordered column names",
                     ));
                 }
-                for (lf, rf) in left_ty.0.iter().zip(&right_ty.0) {
-                    if lf.1 != rf.1 {
+                for (lf, rf) in left_ty.fields.iter().zip(&right_ty.fields) {
+                    if lf.ty != rf.ty {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(span),
-                            format!("union column '.{}' type mismatch", lf.0),
+                            format!("union column '.{}' type mismatch", lf.name),
                         ));
                     }
                 }
                 Op::Union(parent, right)
             }
             VerbKind::Summarize(groups, aggs) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let group_names = if groups.is_empty() {
                     Vec::new()
                 } else {
@@ -240,7 +240,7 @@ impl<'a> LowerState<'a> {
                 let mut agg_names = BTreeSet::new();
                 let vars = BTreeMap::new();
                 let ctx = ExprLowerCtx {
-                    fields: &pt.0,
+                    fields: &pt.fields,
                     vars: &vars,
                     fns: self.fns,
                 };
@@ -269,7 +269,7 @@ impl<'a> LowerState<'a> {
                         ),
                         AggSpec::CountIf(e) => {
                             let ir_e = lower_expr(e, Some(Base::Bool), &ctx)?;
-                            if ir_e.0.0 != Base::Bool {
+                            if ir_e.ty.base != Base::Bool {
                                 return Err(Diagnostic::new(
                                     "E0102",
                                     Some(e.span),
@@ -286,7 +286,7 @@ impl<'a> LowerState<'a> {
                         | AggSpec::Variance(e)
                         | AggSpec::Median(e) => {
                             let ir_e = lower_expr(e, None, &ctx)?;
-                            if !matches!(ir_e.0.0, Base::Int | Base::Decimal | Base::Float) {
+                            if !matches!(ir_e.ty.base, Base::Int | Base::Decimal | Base::Float) {
                                 return Err(Diagnostic::new(
                                     "E0102",
                                     Some(e.span),
@@ -304,7 +304,7 @@ impl<'a> LowerState<'a> {
                         }
                         AggSpec::Percentile(e, p) => {
                             let ir_e = lower_expr(e, None, &ctx)?;
-                            if !matches!(ir_e.0.0, Base::Int | Base::Decimal | Base::Float) {
+                            if !matches!(ir_e.ty.base, Base::Int | Base::Decimal | Base::Float) {
                                 return Err(Diagnostic::new(
                                     "E0102",
                                     Some(e.span),
@@ -324,7 +324,7 @@ impl<'a> LowerState<'a> {
                     };
                     if let Some(arg) = ir_agg.arg()
                         && !matches!(ir_agg, Agg::Min(_) | Agg::Max(_) | Agg::CountDistinct(_))
-                        && arg.3.0 != Risk::Current
+                        && arg.grain.risk != Risk::Current
                     {
                         return Err(emit_e0205(
                             self.src_text,
@@ -332,7 +332,7 @@ impl<'a> LowerState<'a> {
                             agg_name,
                             parent,
                             arg,
-                            &arg.3,
+                            &arg.grain,
                             &self.meta.risk_causes,
                         ));
                     }
@@ -341,7 +341,7 @@ impl<'a> LowerState<'a> {
                 Op::Summarize(parent, group_names, ir_aggs)
             }
             VerbKind::Window(part, orders, wins) => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let part_names = if part.is_empty() {
                     Vec::new()
                 } else {
@@ -362,7 +362,7 @@ impl<'a> LowerState<'a> {
                 let mut win_names = BTreeSet::new();
                 let vars = BTreeMap::new();
                 let ctx = ExprLowerCtx {
-                    fields: &pt.0,
+                    fields: &pt.fields,
                     vars: &vars,
                     fns: self.fns,
                 };
@@ -392,21 +392,21 @@ impl<'a> LowerState<'a> {
                         WinSpec::Lead(e) => (Win::Lead(lower_expr(e, None, &ctx)?), e.span, "lead"),
                         WinSpec::RunningSum(e) => {
                             let ir_e = lower_expr(e, None, &ctx)?;
-                            if !matches!(ir_e.0.0, Base::Int | Base::Decimal | Base::Float) {
+                            if !matches!(ir_e.ty.base, Base::Int | Base::Decimal | Base::Float) {
                                 return Err(Diagnostic::new(
                                     "E0102",
                                     Some(e.span),
                                     "running_sum requires numeric expression",
                                 ));
                             }
-                            if ir_e.3.0 != Risk::Current {
+                            if ir_e.grain.risk != Risk::Current {
                                 return Err(emit_e0205(
                                     self.src_text,
                                     e.span,
                                     "running_sum",
                                     parent,
                                     &ir_e,
-                                    &ir_e.3,
+                                    &ir_e.grain,
                                     &self.meta.risk_causes,
                                 ));
                             }
@@ -415,21 +415,21 @@ impl<'a> LowerState<'a> {
                         WinSpec::RollingMean(e, n) => {
                             let count = parse_pos_usize(&n.raw, Some(n.span))?;
                             let ir_e = lower_expr(e, None, &ctx)?;
-                            if !matches!(ir_e.0.0, Base::Int | Base::Decimal | Base::Float) {
+                            if !matches!(ir_e.ty.base, Base::Int | Base::Decimal | Base::Float) {
                                 return Err(Diagnostic::new(
                                     "E0102",
                                     Some(e.span),
                                     "rolling_mean requires numeric expression",
                                 ));
                             }
-                            if ir_e.3.0 != Risk::Current {
+                            if ir_e.grain.risk != Risk::Current {
                                 return Err(emit_e0205(
                                     self.src_text,
                                     e.span,
                                     "rolling_mean",
                                     parent,
                                     &ir_e,
-                                    &ir_e.3,
+                                    &ir_e.grain,
                                     &self.meta.risk_causes,
                                 ));
                             }
@@ -446,7 +446,7 @@ impl<'a> LowerState<'a> {
                 values,
                 columns,
             } => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let nf = pt.field(&names.name).map_err(|_| {
                     Diagnostic::new(
                         "E0101",
@@ -468,7 +468,7 @@ impl<'a> LowerState<'a> {
                         "pivot_wider names and values columns must be distinct",
                     ));
                 }
-                if nf.1 != ScalarTy(Base::Text, false) {
+                if nf.ty != (ScalarTy::required(Base::Text)) {
                     return Err(Diagnostic::new(
                         "E0102",
                         Some(names.span),
@@ -486,9 +486,9 @@ impl<'a> LowerState<'a> {
                         ));
                     }
                     if pt
-                        .0
+                        .fields
                         .iter()
-                        .any(|f| f.0 == c.name && f.0 != names.name && f.0 != values.name)
+                        .any(|f| f.name == c.name && f.name != names.name && f.name != values.name)
                     {
                         return Err(Diagnostic::new(
                             "E0101",
@@ -508,19 +508,19 @@ impl<'a> LowerState<'a> {
                 names,
                 values,
             } => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let col_names = check_cols_unique(pt, cols)?;
                 let first_ty = pt
                     .field(&col_names[0])
                     .map_err(|_| {
                         Diagnostic::new("E0101", Some(span), "unknown column in pivot_longer")
                     })?
-                    .1;
+                    .ty;
                 for c in &col_names {
                     let f = pt.field(c).map_err(|_| {
                         Diagnostic::new("E0101", Some(span), "unknown column in pivot_longer")
                     })?;
-                    if f.1 != first_ty {
+                    if f.ty != first_ty {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(span),
@@ -537,9 +537,9 @@ impl<'a> LowerState<'a> {
                 }
                 for out_name in [&names.name, &values.name] {
                     if pt
-                        .0
+                        .fields
                         .iter()
-                        .any(|f| f.0 == *out_name && !col_names.contains(&f.0))
+                        .any(|f| f.name == *out_name && !col_names.contains(&f.name))
                     {
                         return Err(Diagnostic::new(
                             "E0101",
@@ -553,11 +553,11 @@ impl<'a> LowerState<'a> {
                 Op::Longer(parent, col_names, names.name.clone(), values.name.clone())
             }
             VerbKind::Redact(cols) => {
-                let names = check_cols_unique(&self.program.2[parent].0, cols)?;
+                let names = check_cols_unique(&self.program.plans[parent].0, cols)?;
                 Op::Redact(parent, names)
             }
             VerbKind::Pseudonymize { col, key, version } => {
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let f = pt.field(&col.name).map_err(|_| {
                     Diagnostic::new(
                         "E0101",
@@ -565,7 +565,7 @@ impl<'a> LowerState<'a> {
                         format!("unknown column '.{}'", col.name),
                     )
                 })?;
-                if f.1.1 || !matches!(f.1.0, Base::Text | Base::Bytes | Base::Int) {
+                if f.ty.nullable || !matches!(f.ty.base, Base::Text | Base::Bytes | Base::Int) {
                     return Err(Diagnostic::new(
                         "E0102",
                         Some(col.span),
@@ -608,7 +608,7 @@ impl<'a> LowerState<'a> {
                     span,
                     "suppress_small_cells",
                 )?;
-                let pt = &self.program.2[parent].0;
+                let pt = &self.program.plans[parent].0;
                 let col_names = check_cols_unique(pt, columns)?;
                 for c in &col_names {
                     if !aggs.iter().any(|(a, _)| a == c) {
@@ -625,7 +625,7 @@ impl<'a> LowerState<'a> {
             }
             VerbKind::Shuffle => Op::Shuffle(parent),
             VerbKind::Declassify { col, reason } => {
-                if self.program.2[parent].0.field(&col.name).is_err() {
+                if self.program.plans[parent].0.field(&col.name).is_err() {
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(col.span),
@@ -644,11 +644,11 @@ impl<'a> LowerState<'a> {
         };
 
         self.ensure_plan_budget(span)?;
-        let new_idx = self.program.2.len();
+        let new_idx = self.program.plans.len();
         let ty = plan::infer(&self.program, new_idx, &op)
             .map_err(|_| Diagnostic::new("E0102", Some(span), "invalid pipeline step"))?;
         self.record_risk_causes(new_idx, &op, &ty, span);
-        self.program.2.push(Plan(ty, op));
+        self.program.plans.push(Plan(ty, op));
         self.meta.plan_spans.push(span);
         Ok(new_idx)
     }

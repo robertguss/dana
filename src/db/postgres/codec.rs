@@ -166,7 +166,7 @@ pub fn decode_pg_cell(
     ty: ScalarTy,
 ) -> Result<Payload, String> {
     let Some(bytes) = raw else {
-        return if ty.1 {
+        return if ty.nullable {
             Ok(Payload::None)
         } else {
             Err(format!(
@@ -175,9 +175,9 @@ pub fn decode_pg_cell(
         };
     };
     if format_code == 1 {
-        decode_pg_binary(type_oid, bytes, col_name, ty.0)
+        decode_pg_binary(type_oid, bytes, col_name, ty.base)
     } else {
-        decode_pg_text(type_oid, bytes, col_name, ty.0)
+        decode_pg_text(type_oid, bytes, col_name, ty.base)
     }
 }
 

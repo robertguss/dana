@@ -24,35 +24,41 @@ impl Agg {
     }
     pub fn ty(&self, t: &TableTy) -> Parsed<ScalarTy> {
         let Some(e) = self.arg() else {
-            return Ok(ScalarTy(Base::Int, false));
+            return Ok(ScalarTy::required(Base::Int));
         };
-        check_expr(e, &t.0)?;
+        check_expr(e, &t.fields)?;
         if !matches!(self, Self::Min(_) | Self::Max(_) | Self::CountDistinct(_)) {
-            require(e.3.0 == Risk::Current)?
+            require(e.grain.risk == Risk::Current)?
         }
         if let Self::Percentile(_, p) = self {
             require((0..=1_000_000_000_000_000_000).contains(p))?
         }
         Ok(match self {
             Self::CountIf(_) => {
-                require(e.0.0 == Base::Bool)?;
-                ScalarTy(Base::Int, false)
+                require(e.ty.base == Base::Bool)?;
+                ScalarTy::required(Base::Int)
             }
-            Self::CountDistinct(_) => ScalarTy(Base::Int, false),
-            Self::Min(_) | Self::Max(_) => ScalarTy(e.0.0, true),
+            Self::CountDistinct(_) => ScalarTy::required(Base::Int),
+            Self::Min(_) | Self::Max(_) => ScalarTy {
+                base: e.ty.base,
+                nullable: true,
+            },
             _ => {
-                require(matches!(e.0.0, Base::Int | Base::Decimal | Base::Float))?;
+                require(matches!(e.ty.base, Base::Int | Base::Decimal | Base::Float))?;
                 if matches!(self, Self::Sum(_)) {
-                    ScalarTy(e.0.0, false)
+                    ScalarTy {
+                        base: e.ty.base,
+                        nullable: false,
+                    }
                 } else {
-                    ScalarTy(
-                        if e.0.0 == Base::Float {
+                    ScalarTy {
+                        base: if e.ty.base == Base::Float {
                             Base::Float
                         } else {
                             Base::Decimal
                         },
-                        true,
-                    )
+                        nullable: true,
+                    }
                 }
             }
         })
@@ -63,38 +69,53 @@ pub fn summary(t: &TableTy, j: usize, ns: &[String], aggs: &[NamedAgg]) -> Parse
     let d = t.axes().join(&t.labels(ns)?);
     let axes = if ns.is_empty() { bottom() } else { d.clone() };
     let mut fields = vec![];
-    let mut outcome = t.4.clone();
+    let mut outcome = t.outcome.clone();
     for n in ns {
         let mut f = t.field(n)?.clone();
-        f.2 = f.2.join(&d);
+        f.label = f.label.join(&d);
         fields.push(f)
     }
     for (n, a) in aggs {
         let ty = a.ty(t)?;
         let mut label = d.clone();
-        let mut grain = ColGrain(Risk::Current, vec![Origin(j, vec![])]);
+        let mut grain = ColGrain {
+            risk: Risk::Current,
+            origins: vec![Origin {
+                plan: j,
+                determinant: vec![],
+            }],
+        };
         if let Some(e) = a.arg() {
-            label = label.join(&e.1);
-            outcome = outcome.join(&e.2);
-            if !e.3.1.is_empty() {
-                grain = e.3.clone()
+            label = label.join(&e.label);
+            outcome = outcome.join(&e.failure);
+            if !e.grain.origins.is_empty() {
+                grain = e.grain.clone()
             }
         }
         if !matches!(a, Agg::Sum(_) | Agg::Count) {
-            grain.0 = Risk::NonAdditive
+            grain.risk = Risk::NonAdditive
         }
         if !matches!(a, Agg::Min(_) | Agg::Max(_)) {
             outcome = outcome.join(&label)
         }
-        fields.push(Field(n.clone(), ty, label, grain, Gen::Raw))
+        fields.push(Field {
+            name: n.clone(),
+            ty,
+            label,
+            grain,
+            generation: Gen::Raw,
+        })
     }
-    let mut out = TableTy(
+    let mut out = TableTy {
         fields,
-        axes.clone(),
-        axes,
-        Grain(vec![ns.to_vec()], ns.is_empty()),
+        membership: axes.clone(),
+        order: axes,
+        grain: Grain {
+            keys: vec![ns.to_vec()],
+            singleton: ns.is_empty(),
+        },
         outcome,
-    );
+    };
     grain::retain(&mut out, ns);
     Ok(out)
 }

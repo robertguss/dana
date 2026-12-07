@@ -11,7 +11,27 @@ pub type Domain = (usize, Vec<String>);
 pub type Bag = (usize, Vec<Vec<Value>>);
 pub type Digest = [u8; 32];
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
-pub struct ScalarTy(pub Base, pub bool);
+pub struct ScalarTy {
+    pub base: Base,
+    pub nullable: bool,
+}
+
+impl ScalarTy {
+    pub const fn required(base: Base) -> Self {
+        Self {
+            base,
+            nullable: false,
+        }
+    }
+
+    pub const fn optional(base: Base) -> Self {
+        Self {
+            base,
+            nullable: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Value(pub ScalarTy, pub Payload);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,69 +48,112 @@ pub enum Payload {
     Duration(i64),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Label(pub TagSet, pub Trust);
+pub struct Label {
+    pub tags: TagSet,
+    pub trust: Trust,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Grain(pub Vec<Key>, pub bool);
+pub struct Grain {
+    pub keys: Vec<Key>,
+    pub singleton: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Origin(pub usize, pub Vec<String>);
+pub struct Origin {
+    pub plan: usize,
+    pub determinant: Vec<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ColGrain(pub Risk, pub Vec<Origin>);
+pub struct ColGrain {
+    pub risk: Risk,
+    pub origins: Vec<Origin>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Field(pub String, pub ScalarTy, pub Label, pub ColGrain, pub Gen);
+pub struct Field {
+    pub name: String,
+    pub ty: ScalarTy,
+    pub label: Label,
+    pub grain: ColGrain,
+    pub generation: Gen,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TableTy(pub Vec<Field>, pub Label, pub Label, pub Grain, pub Label);
+pub struct TableTy {
+    pub fields: Vec<Field>,
+    pub membership: Label,
+    pub order: Label,
+    pub grain: Grain,
+    pub outcome: Label,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourceTy(pub Adapter, pub TableTy, pub Option<TableTy>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SinkTy(pub Destination, pub TableTy, pub TagSet);
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Expr(pub ScalarTy, pub Label, pub Label, pub ColGrain, pub Term);
+pub struct Expr {
+    pub ty: ScalarTy,
+    pub label: Label,
+    pub failure: Label,
+    pub grain: ColGrain,
+    pub term: Term,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Program(
-    pub TagSet,
-    pub Vec<Source>,
-    pub Vec<Plan>,
-    pub Vec<Sink>,
-    pub Vec<Test>,
-);
+pub struct Program {
+    pub tags: TagSet,
+    pub sources: Vec<Source>,
+    pub plans: Vec<Plan>,
+    pub sinks: Vec<Sink>,
+    pub tests: Vec<Test>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Source(pub String, pub SourceTy, pub Vec<Column>, pub Vec<Key>);
+pub struct Source {
+    pub name: String,
+    pub ty: SourceTy,
+    pub columns: Vec<Column>,
+    pub keys: Vec<Key>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Column(
-    pub String,
-    pub String,
-    pub ScalarTy,
-    pub Label,
-    pub Risk,
-    pub bool,
-    pub Option<Expr>,
-);
+pub struct Column {
+    pub name: String,
+    pub raw: String,
+    pub ty: ScalarTy,
+    pub label: Label,
+    pub risk: Risk,
+    pub person: bool,
+    pub predicate: Option<Expr>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Sink(pub String, pub SinkTy, pub usize);
+pub struct Sink {
+    pub name: String,
+    pub ty: SinkTy,
+    pub plan: usize,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Plan(pub TableTy, pub Op);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Test(pub String, pub Vec<Fake>, pub Vec<Assertion>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Request(
-    pub Program,
-    pub Context,
-    pub Environment,
-    pub Vec<Environment>,
-);
+pub struct Request {
+    pub program: Program,
+    pub context: Context,
+    pub live: Environment,
+    pub tests: Vec<Environment>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Environment(pub Vec<Input>, pub Vec<Permutation>, pub Vec<MacEntry>);
+pub struct Environment {
+    pub inputs: Vec<Input>,
+    pub permutations: Vec<Permutation>,
+    pub macs: Vec<MacEntry>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MacEntry(pub String, pub usize, pub String, pub Value, pub Digest);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Context(
-    pub usize,
-    pub bool,
-    pub bool,
-    pub Vec<Grant>,
-    pub Vec<Approval>,
-    pub Vec<Domain>,
-);
+pub struct Context {
+    pub minimum: usize,
+    pub forbid_manual: bool,
+    pub export_enabled: bool,
+    pub grants: Vec<Grant>,
+    pub approvals: Vec<Approval>,
+    pub coarser: Vec<Domain>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Intent(pub usize, pub Vec<Vec<Value>>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]

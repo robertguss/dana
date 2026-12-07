@@ -40,7 +40,7 @@ impl<W: Write> ParquetWriter<W> {
         writer.write_all(b"PAR1")?;
         let builders = fields
             .iter()
-            .map(|f| ColumnBuilder::new(f.1, ROW_GROUP_MAX_ROWS.min(4096)))
+            .map(|f| ColumnBuilder::new(f.ty, ROW_GROUP_MAX_ROWS.min(4096)))
             .collect();
         Ok(Self {
             writer,
@@ -85,7 +85,7 @@ impl<W: Write> ParquetWriter<W> {
         let fresh = self
             .fields
             .iter()
-            .map(|f| ColumnBuilder::new(f.1, ROW_GROUP_MAX_ROWS.min(4096)))
+            .map(|f| ColumnBuilder::new(f.ty, ROW_GROUP_MAX_ROWS.min(4096)))
             .collect();
         let finished = std::mem::replace(&mut self.builders, fresh);
         let cols: Vec<Column> = finished.into_iter().map(ColumnBuilder::finish).collect();
@@ -127,9 +127,9 @@ impl<W: Write> ParquetWriter<W> {
         field: &Field,
         num_rows: i64,
     ) -> io::Result<ColumnChunk> {
-        let physical_type = physical_type_for_base(field.1.0);
+        let physical_type = physical_type_for_base(field.ty.base);
         let statistics = compute_column_statistics(col);
-        let optional = field.1.1;
+        let optional = field.ty.nullable;
 
         let mut def_prefix = Vec::new();
         if optional {
@@ -206,7 +206,7 @@ impl<W: Write> ParquetWriter<W> {
                 meta_data: Some(ColumnMetaData {
                     physical_type,
                     encodings,
-                    path_in_schema: vec![field.0.clone()],
+                    path_in_schema: vec![field.name.clone()],
                     codec: self.compression.to_codec(),
                     num_values: num_rows,
                     total_uncompressed_size,
@@ -234,7 +234,7 @@ impl<W: Write> ParquetWriter<W> {
                 meta_data: Some(ColumnMetaData {
                     physical_type,
                     encodings,
-                    path_in_schema: vec![field.0.clone()],
+                    path_in_schema: vec![field.name.clone()],
                     codec: self.compression.to_codec(),
                     num_values: num_rows,
                     total_uncompressed_size,
@@ -296,8 +296,8 @@ impl<W: Write> ParquetWriter<W> {
         });
         let mut duration_cols = Vec::new();
         for f in &self.fields {
-            if f.1.0 == Base::Duration {
-                duration_cols.push(f.0.clone());
+            if f.ty.base == Base::Duration {
+                duration_cols.push(f.name.clone());
             }
             schema.push(schema_element_for_field(f));
         }
@@ -376,16 +376,16 @@ fn physical_type_for_base(base: Base) -> PhysicalType {
 }
 
 fn schema_element_for_field(f: &Field) -> SchemaElement {
-    let rep = Some(if f.1.1 {
+    let rep = Some(if f.ty.nullable {
         Repetition::Optional
     } else {
         Repetition::Required
     });
-    match f.1.0 {
+    match f.ty.base {
         Base::Int => SchemaElement {
             physical_type: Some(PhysicalType::Int64),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             logical_type: Some(LogicalType::Int {
                 bit_width: 64,
                 is_signed: true,
@@ -396,7 +396,7 @@ fn schema_element_for_field(f: &Field) -> SchemaElement {
             physical_type: Some(PhysicalType::FixedLenByteArray),
             type_length: Some(16),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             converted_type: Some(5),
             scale: Some(18),
             precision: Some(38),
@@ -409,19 +409,19 @@ fn schema_element_for_field(f: &Field) -> SchemaElement {
         Base::Float => SchemaElement {
             physical_type: Some(PhysicalType::Double),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             ..SchemaElement::default()
         },
         Base::Bool => SchemaElement {
             physical_type: Some(PhysicalType::Boolean),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             ..SchemaElement::default()
         },
         Base::Text => SchemaElement {
             physical_type: Some(PhysicalType::ByteArray),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             converted_type: Some(0),
             logical_type: Some(LogicalType::String),
             ..SchemaElement::default()
@@ -429,13 +429,13 @@ fn schema_element_for_field(f: &Field) -> SchemaElement {
         Base::Bytes => SchemaElement {
             physical_type: Some(PhysicalType::ByteArray),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             ..SchemaElement::default()
         },
         Base::Date => SchemaElement {
             physical_type: Some(PhysicalType::Int32),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             converted_type: Some(6),
             logical_type: Some(LogicalType::Date),
             ..SchemaElement::default()
@@ -443,7 +443,7 @@ fn schema_element_for_field(f: &Field) -> SchemaElement {
         Base::Timestamp => SchemaElement {
             physical_type: Some(PhysicalType::Int64),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             converted_type: Some(10),
             logical_type: Some(LogicalType::Timestamp {
                 is_adjusted_to_utc: true,
@@ -454,7 +454,7 @@ fn schema_element_for_field(f: &Field) -> SchemaElement {
         Base::Duration => SchemaElement {
             physical_type: Some(PhysicalType::Int64),
             repetition_type: rep,
-            name: f.0.clone(),
+            name: f.name.clone(),
             logical_type: Some(LogicalType::Int {
                 bit_width: 64,
                 is_signed: true,

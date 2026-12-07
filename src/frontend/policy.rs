@@ -1,82 +1,41 @@
 #![forbid(unsafe_code)]
 use super::{
     Diagnostic,
-    privacy::{CheckedProgram, is_certified_person_id},
+    privacy::{CheckedProgram, plan_diagnostic},
 };
 use crate::{
-    host::{
-        lock::{EntryLock, SchemaLock},
-        policy::Policy,
-    },
+    host::lock::{EntryLock, SchemaLock},
     ir::{
-        Adapter, Destination, Grant, Label, Program, Risk, Target, check::check as ir_check,
+        Adapter, Destination, Label, Program, Risk, Target, Wire,
+        check::{CheckErr, NodeId},
+        hex,
         integrity::job_outcome,
+        release::is_certified_person_id,
     },
 };
 use std::collections::BTreeSet;
 
-pub fn check_and_finalize(
-    checked: &mut CheckedProgram,
-    policy: &Policy,
+pub fn verify_destination_locks(
+    checked: &CheckedProgram,
     lock: Option<&SchemaLock>,
 ) -> Result<(), Diagnostic> {
     let p = &checked.program;
-    let ctx = &checked.context;
-
-    for (idx, s) in p.1.iter().enumerate() {
-        let span = checked.meta.source_spans.get(idx).copied();
-        match &s.1.0 {
-            Adapter::File(path) => {
-                let target = Target::File(path.clone());
-                let needed = s.1.1.all();
-                let ok = ctx
-                    .3
-                    .iter()
-                    .any(|g| matches!(g, Grant::AllowRead(t, tags) if *t == target && needed.within(tags)));
-                if !ok {
-                    return Err(Diagnostic::new(
-                        "E0203",
-                        span,
-                        format!("missing or insufficient allow read grant for file \"{path}\""),
-                    ));
-                }
-            }
-            Adapter::Db(conn, table) => {
-                let target = Target::Db(conn.clone(), table.clone());
-                let needed = s.1.1.all();
-                let ok = ctx
-                    .3
-                    .iter()
-                    .any(|g| matches!(g, Grant::AllowRead(t, tags) if *t == target && needed.within(tags)));
-                if !ok {
-                    return Err(Diagnostic::new(
-                        "E0203",
-                        span,
-                        format!(
-                            "missing or insufficient allow read grant for db {conn} \"{table}\""
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-
-    let source_files: BTreeSet<&str> =
-        p.1.iter()
-            .filter_map(|s| match &s.1.0 {
-                Adapter::File(path) => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
+    let source_files: BTreeSet<&str> = p
+        .sources
+        .iter()
+        .filter_map(|s| match &s.ty.0 {
+            Adapter::File(path) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut seen_sink_targets: BTreeSet<Target> = BTreeSet::new();
 
     let outcome = job_outcome(p);
-    for (idx, s) in p.3.iter().enumerate() {
+    for (idx, s) in p.sinks.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
-        let l = s.1.1.all().join(&outcome);
-        let (target, private) = match &s.1.0 {
+        match &s.ty.0 {
             Destination::Stdout => continue,
-            Destination::File(path, priv_flag, _) => {
+            Destination::File(path, ..) => {
                 if source_files.contains(path.as_str()) {
                     return Err(Diagnostic::new(
                         "E0203",
@@ -94,7 +53,6 @@ pub fn check_and_finalize(
                         format!("duplicate file sink destination '{path}'"),
                     ));
                 }
-                (tgt, *priv_flag)
             }
             Destination::DbUpsert(conn, table, _) => {
                 let tgt = Target::Db(conn.clone(), table.clone());
@@ -105,26 +63,10 @@ pub fn check_and_finalize(
                         format!("duplicate db_upsert destination {conn}.\"{table}\""),
                     ));
                 }
-                (tgt, true)
             }
-        };
-
-        let write_ok = ctx
-            .3
-            .iter()
-            .any(|g| matches!(g, Grant::AllowWrite(t, tags) if *t == target && l.within(tags)));
-        if !write_ok {
-            return Err(Diagnostic::new(
-                "E0203",
-                span,
-                format!(
-                    "missing or insufficient allow write grant for sink '{}'",
-                    s.0
-                ),
-            ));
         }
 
-        match &s.1.0 {
+        match &s.ty.0 {
             Destination::DbUpsert(..) => {
                 check_db_upsert_lock(p, s, &outcome, lock, span)?;
             }
@@ -137,38 +79,109 @@ pub fn check_and_finalize(
             }
             Destination::Stdout => {}
         }
+    }
+    Ok(())
+}
 
-        if !l.0.is_empty() || !ctx.4.is_empty() {
-            let export_ok = private
-                && ctx.2
-                && ctx.3.iter().any(
-                    |g| matches!(g, Grant::AllowExport(t, tags) if *t == target && l.within(tags)),
-                );
-            if !export_ok {
-                return Err(Diagnostic::new(
+pub(super) fn check_diagnostic(
+    checked: &CheckedProgram,
+    node: NodeId,
+    err: CheckErr,
+) -> Diagnostic {
+    let p = &checked.program;
+    let meta = &checked.meta;
+    let core = |span| {
+        Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "Core IR verification rejected program ({})",
+                err.clone().code().render()
+            ),
+        )
+    };
+    match node {
+        NodeId::Program => core(None),
+        NodeId::Source(i) => {
+            let span = meta.source_spans.get(i).copied();
+            let source = &p.sources[i];
+            match err {
+                CheckErr::ReadDenied => {
+                    let target = match &source.ty.0 {
+                        Adapter::File(path) => format!("file \"{path}\""),
+                        Adapter::Db(conn, table) => format!("db {conn} \"{table}\""),
+                    };
+                    Diagnostic::new(
+                        "E0203",
+                        span,
+                        format!("missing or insufficient allow read grant for {target}"),
+                    )
+                }
+                CheckErr::UndeclaredSourceTag(ref tag) => Diagnostic::new(
                     "E0203",
                     span,
                     format!(
-                        "missing allow export grant or private: true for protected sink '{}'",
-                        s.0
+                        "source '{}' carries schema.lock tag '{tag}' not declared in program",
+                        source.name
                     ),
-                ));
+                )
+                .with_hint(format!("declare 'tag {tag}' at top level")),
+                _ => core(span),
+            }
+        }
+        NodeId::Plan(i) => plan_diagnostic(
+            &p.plans[i].1,
+            meta.plan_spans.get(i).copied(),
+            &checked.context,
+            &hex(&checked.digest),
+            Some(&err),
+        ),
+        NodeId::Test(i) => Diagnostic::new(
+            "E0301",
+            meta.test_spans.get(i).copied(),
+            "invalid offline fixture bindings or assertions",
+        ),
+        NodeId::Sink(i) => {
+            let sink = &p.sinks[i];
+            let span = meta
+                .sink_dest_spans
+                .get(i)
+                .or_else(|| meta.sink_spans.get(i))
+                .copied();
+            match (err.clone(), &sink.ty.0) {
+                (CheckErr::FormulaFormat, Destination::File(path, ..)) => Diagnostic::new(
+                    "E0202", span, format!("sanitize_formulas: true is only valid on delimited CSV/TSV files, got '{path}'"),
+                ),
+                (CheckErr::UntrustedText, Destination::File(path, ..)) => Diagnostic::new(
+                    "E0202", span, format!("unsanitized delimited sink '{path}' cannot write untrusted Text values"),
+                ).with_hint("set sanitize_formulas: true on the sink or discharge scalar tokens with validate_token(...)"),
+                (CheckErr::UntrustedControl, Destination::File(path, ..)) => Diagnostic::new(
+                    "E0202", span, format!("unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"),
+                ).with_hint("add sanitize_formulas: true on the delimited file sink"),
+                (CheckErr::PrivateRequired, Destination::File(path, ..)) => Diagnostic::new(
+                    "E0201", span, format!("protected file sink '{path}' requires private: true"),
+                ),
+                (CheckErr::SinkAllows, _) => Diagnostic::new(
+                    "E0201", span, format!("sink '{}' output tags exceed its allows list", sink.name),
+                ).with_hint(format!("current plan digest is {}", hex(&checked.digest))),
+                (CheckErr::WriteDenied, _) => Diagnostic::new(
+                    "E0203", span, format!("missing or insufficient allow write grant for sink '{}'", sink.name),
+                ),
+                (CheckErr::ExportDenied, _) => Diagnostic::new(
+                    "E0203", span, format!("missing allow export grant or private: true for protected sink '{}'", sink.name),
+                ),
+                (CheckErr::UpsertGrain, Destination::DbUpsert(conn, table, keys)) => {
+                    let key_str = keys.iter().map(|k| format!(".{k}")).collect::<Vec<_>>().join(", ");
+                    Diagnostic::new(
+                        "E0204",
+                        meta.sink_spans.get(i).copied(),
+                        format!("db_upsert into {conn}.\"{table}\" requires input grain covering key({key_str})"),
+                    ).with_hint(format!("ensure upstream keys survive or apply dedupe_by({key_str}) before db_upsert"))
+                }
+                _ => core(span),
             }
         }
     }
-
-    let _ = policy;
-    ir_check(&checked.program, Some(&checked.context)).map_err(|code| {
-        Diagnostic::new(
-            "E0203",
-            None,
-            format!(
-                "Core IR verification rejected program ({})",
-                crate::ir::Wire::render(&code)
-            ),
-        )
-    })?;
-    Ok(())
 }
 
 fn check_db_upsert_lock(
@@ -178,11 +191,11 @@ fn check_db_upsert_lock(
     lock: Option<&SchemaLock>,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
-    let Destination::DbUpsert(conn, table, keys) = &sink.1.0 else {
+    let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 else {
         return Ok(());
     };
-    let input = &sink.1.1;
-    let plan_idx = sink.2;
+    let input = &sink.ty.1;
+    let plan_idx = sink.plan;
     let Some(lock) = lock else {
         return Err(Diagnostic::new(
             "E0203",
@@ -213,7 +226,7 @@ fn check_db_upsert_lock(
         ));
     }
 
-    if !input.1.join(outcome).within(&dest_lock.row) {
+    if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -234,7 +247,7 @@ fn check_db_upsert_lock(
             order_floor.extend(c.tags.iter().cloned());
         }
     }
-    if !input.2.join(outcome).within(&order_floor) {
+    if !input.order.join(outcome).within(&order_floor) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -262,15 +275,15 @@ fn check_locked_file_sink(
     dest_lock: &EntryLock,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
-    let input = &sink.1.1;
-    let plan_idx = sink.2;
+    let input = &sink.ty.1;
+    let plan_idx = sink.plan;
     let mut all_lock_row = dest_lock.row.clone();
     let mut all_lock_order = dest_lock.order.clone();
     for c in &dest_lock.columns {
         all_lock_row.extend(c.tags.iter().cloned());
         all_lock_order.extend(c.tags.iter().cloned());
     }
-    if !input.1.join(outcome).within(&all_lock_row) {
+    if !input.membership.join(outcome).within(&all_lock_row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -279,7 +292,7 @@ fn check_locked_file_sink(
             ),
         ));
     }
-    if !input.2.join(outcome).within(&all_lock_order) {
+    if !input.order.join(outcome).within(&all_lock_order) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -304,64 +317,64 @@ fn check_persisted_columns(
     dest_lock: &EntryLock,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
-    for f in &input.0 {
-        let Some(col_lock) = dest_lock.col(&f.0) else {
+    for f in &input.fields {
+        let Some(col_lock) = dest_lock.col(&f.name) else {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' does not exist in {target_desc} lock",
-                    f.0
+                    f.name
                 ),
             ));
         };
-        if f.1.0 != col_lock.base || (f.1.1 && !col_lock.nullable) {
+        if f.ty.base != col_lock.base || (f.ty.nullable && !col_lock.nullable) {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' type/nullability is incompatible with schema.lock",
-                    f.0
+                    f.name
                 ),
             ));
         }
-        if !f.2.within(&col_lock.tags) {
+        if !f.label.within(&col_lock.tags) {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' confidentiality tags exceed destination lock floor (cannot relabel)",
-                    f.0
+                    f.name
                 ),
             ));
         }
-        if f.2.1 > col_lock.effective_trust() {
+        if f.label.trust > col_lock.effective_trust() {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' cannot write untrusted values into trusted locked column",
-                    f.0
+                    f.name
                 ),
             ));
         }
-        if col_lock.person_id && !is_certified_person_id(program, plan_idx, &f.0) {
+        if col_lock.person_id && !is_certified_person_id(program, plan_idx, &f.name) {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' is marked person_id in schema.lock but input is not a certified person_id",
-                    f.0
+                    f.name
                 ),
             ));
         }
-        if !col_lock.non_additive && f.3.0 != Risk::Current {
+        if !col_lock.non_additive && f.grain.risk != Risk::Current {
             return Err(Diagnostic::new(
                 "E0203",
                 span,
                 format!(
                     "persisted column '{}' cannot write non-current measure into additive locked column",
-                    f.0
+                    f.name
                 ),
             ));
         }

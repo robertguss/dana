@@ -11,7 +11,7 @@ use dana::db::{SqlParam, parse_postgres_uri};
 use dana::ffi::{TlsClientConfig, TlsStream};
 use dana::host::lock::parse_lock;
 use dana::host::policy::parse_policy;
-use dana::ir::{Base, ColGrain, Field, Gen, Label, Payload, Risk, ScalarTy, Trust};
+use dana::ir::{Base, ColGrain, Field, Gen, Payload, Risk, ScalarTy};
 use dana::runtime::{RunConfig, run_with_config};
 use dana::vm::batch::BatchBuilder;
 use std::collections::BTreeMap;
@@ -205,16 +205,16 @@ fn postgres_tls_scram_all_nine_types_lock_drift_and_upsert()
     )?;
 
     let tys = vec![
-        ScalarTy(Base::Int, false),
-        ScalarTy(Base::Decimal, false),
-        ScalarTy(Base::Float, false),
-        ScalarTy(Base::Bool, false),
-        ScalarTy(Base::Text, false),
-        ScalarTy(Base::Bytes, false),
-        ScalarTy(Base::Date, false),
-        ScalarTy(Base::Timestamp, false),
-        ScalarTy(Base::Duration, false),
-        ScalarTy(Base::Text, true),
+        ScalarTy::required(Base::Int),
+        ScalarTy::required(Base::Decimal),
+        ScalarTy::required(Base::Float),
+        ScalarTy::required(Base::Bool),
+        ScalarTy::required(Base::Text),
+        ScalarTy::required(Base::Bytes),
+        ScalarTy::required(Base::Date),
+        ScalarTy::required(Base::Timestamp),
+        ScalarTy::required(Base::Duration),
+        ScalarTy::optional(Base::Text),
     ];
     let mut batches = Vec::new();
     client.query_batches(
@@ -404,21 +404,22 @@ table "comp_items" {
     let comp_entry = comp_lock
         .lookup_db("Store", "comp_items")
         .ok_or("missing lock")?;
-    let field = |name: &str| {
-        Field(
-            name.to_owned(),
-            ScalarTy(Base::Int, false),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        )
+    let field = |name: &str| Field {
+        name: name.to_owned(),
+        ty: ScalarTy::required(Base::Int),
+        label: dana::ir::check::bottom(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
+        generation: Gen::Raw,
     };
     let fields = vec![field("tenant_id"), field("item_id"), field("qty")];
     let keys = vec!["tenant_id".to_owned(), "item_id".to_owned()];
 
     {
         let mut tx = PostgresUpsertTx::begin(&uri_full, "comp_items", comp_entry, &fields, &keys)?;
-        let mut bb = BatchBuilder::new(vec![ScalarTy(Base::Int, false); 3], 16);
+        let mut bb = BatchBuilder::new(vec![ScalarTy::required(Base::Int); 3], 16);
         bb.push_payloads(&[Payload::Int(1), Payload::Int(10), Payload::Int(5)]);
         bb.push_payloads(&[Payload::Int(1), Payload::Int(20), Payload::Int(8)]);
         if let Some(batch) = bb.flush() {
@@ -429,7 +430,7 @@ table "comp_items" {
 
     {
         let mut tx = PostgresUpsertTx::begin(&uri_full, "comp_items", comp_entry, &fields, &keys)?;
-        let mut bb = BatchBuilder::new(vec![ScalarTy(Base::Int, false); 3], 16);
+        let mut bb = BatchBuilder::new(vec![ScalarTy::required(Base::Int); 3], 16);
         bb.push_payloads(&[Payload::Int(1), Payload::Int(10), Payload::Int(99)]);
         bb.push_payloads(&[Payload::Int(1), Payload::Int(10), Payload::Int(100)]);
         if let Some(batch) = bb.flush() {
@@ -443,7 +444,7 @@ table "comp_items" {
 
     {
         let mut tx = PostgresUpsertTx::begin(&uri_full, "comp_items", comp_entry, &fields, &keys)?;
-        let mut bb = BatchBuilder::new(vec![ScalarTy(Base::Int, false); 3], 16);
+        let mut bb = BatchBuilder::new(vec![ScalarTy::required(Base::Int); 3], 16);
         bb.push_payloads(&[Payload::Int(1), Payload::Int(10), Payload::Int(50)]);
         bb.push_payloads(&[Payload::Int(2), Payload::Int(10), Payload::Int(7)]);
         if let Some(batch) = bb.flush() {
@@ -456,7 +457,7 @@ table "comp_items" {
     client.query_batches(
         "SELECT tenant_id, item_id, qty FROM comp_items ORDER BY tenant_id, item_id",
         &[],
-        &[ScalarTy(Base::Int, false); 3],
+        &[ScalarTy::required(Base::Int); 3],
         &mut |batch| {
             for r in 0..batch.len {
                 verify_rows.push((
@@ -512,7 +513,7 @@ allow write db Store "comp_items" []
     client.query_batches(
         "SELECT tenant_id, item_id, qty FROM comp_items ORDER BY tenant_id, item_id",
         &[],
-        &[ScalarTy(Base::Int, false); 3],
+        &[ScalarTy::required(Base::Int); 3],
         &mut |batch| {
             for r in 0..batch.len {
                 after_rows.push((
@@ -553,13 +554,19 @@ table "dur_tbl" {
         .ok_or("missing lock")?;
     let dur_fields = vec![
         field("id"),
-        Field(
-            "span".to_owned(),
-            ScalarTy(Base::Duration, false),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
+        Field {
+            name: "span".to_owned(),
+            ty: ScalarTy {
+                base: Base::Duration,
+                nullable: false,
+            },
+            label: dana::ir::check::bottom(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
     ];
     {
         let mut tx = PostgresUpsertTx::begin(
@@ -570,7 +577,10 @@ table "dur_tbl" {
             &["id".to_owned()],
         )?;
         let mut bb = BatchBuilder::new(
-            vec![ScalarTy(Base::Int, false), ScalarTy(Base::Duration, false)],
+            vec![
+                ScalarTy::required(Base::Int),
+                ScalarTy::required(Base::Duration),
+            ],
             8,
         );
         bb.push_payloads(&[Payload::Int(1), Payload::Duration(-90_500_250)]);
@@ -583,7 +593,10 @@ table "dur_tbl" {
     client.query_batches(
         "SELECT id, span FROM dur_tbl",
         &[],
-        &[ScalarTy(Base::Int, false), ScalarTy(Base::Duration, false)],
+        &[
+            ScalarTy::required(Base::Int),
+            ScalarTy::required(Base::Duration),
+        ],
         &mut |batch| {
             for r in 0..batch.len {
                 dur_out.push((batch.cols[0].get_payload(r), batch.cols[1].get_payload(r)));
@@ -601,7 +614,7 @@ table "dur_tbl" {
             .query_batches(
                 "SELECT '1 mon'::interval",
                 &[],
-                &[ScalarTy(Base::Duration, false)],
+                &[ScalarTy::required(Base::Duration)],
                 &mut |_| Ok(())
             )
             .is_err()
@@ -611,7 +624,7 @@ table "dur_tbl" {
             .query_batches(
                 "SELECT '1e100000'::numeric",
                 &[],
-                &[ScalarTy(Base::Decimal, false)],
+                &[ScalarTy::required(Base::Decimal)],
                 &mut |_| Ok(())
             )
             .is_err()
@@ -621,7 +634,7 @@ table "dur_tbl" {
             .query_batches(
                 "SELECT 'NaN'::numeric",
                 &[],
-                &[ScalarTy(Base::Decimal, false)],
+                &[ScalarTy::required(Base::Decimal)],
                 &mut |_| Ok(())
             )
             .is_err()
@@ -631,7 +644,7 @@ table "dur_tbl" {
             .query_batches(
                 "CREATE TEMP TABLE no_data_chk (x INT)",
                 &[],
-                &[ScalarTy(Base::Int, false)],
+                &[ScalarTy::required(Base::Int)],
                 &mut |_| Ok(())
             )
             .is_err()

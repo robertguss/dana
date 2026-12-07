@@ -38,12 +38,12 @@ macro_rules! wire_enum {
 }
 
 macro_rules! wire_tuple {
-    ($ty:ident [$($tag:literal),*] ($($field:tt $(: $read:ident)? $(=> $write:ident)?),+) $(, |$value:ident| $validate:block)?) => {
+    ($ty:ident $shape:ident [$($tag:literal),*] ($($field:tt $(: $read:ident)? $(=> $write:ident)?),+) $(, |$value:ident| $validate:block)?) => {
         impl Wire for $ty {
             fn read(r: &mut Reader) -> Parsed<Self> {
                 r.open()?;
                 $(r.tag($tag)?;)*
-                let value = Self($(wire_value!(@read r $field $($read)?)),+);
+                let value = wire_tuple!(@new $shape r; $($field $(: $read)?),+);
                 r.close()?;
                 $(let $value = &value; $validate)*
                 Ok(value)
@@ -53,6 +53,12 @@ macro_rules! wire_tuple {
                 list(vec![$($tag.into(),)* $(wire_value!(@render &self.$field $($write)?)),+])
             }
         }
+    };
+    (@new tuple $r:ident; $($field:tt $(: $read:ident)?),+) => {
+        Self($(wire_value!(@read $r $field $($read)?)),+)
+    };
+    (@new record $r:ident; $($field:ident $(: $read:ident)?),+) => {
+        Self { $($field: wire_value!(@read $r $field $($read)?)),+ }
     };
 }
 
@@ -89,116 +95,121 @@ fn percentile_value(r: &mut Reader) -> Parsed<i128> {
     Ok(value)
 }
 
-wire_tuple!(ScalarTy [] (0, 1));
-wire_tuple!(Label [] (0 => set, 1));
-wire_tuple!(Grain [] (0 => keys, 1));
-wire_tuple!(Origin [] (0, 1));
-wire_tuple!(ColGrain [] (0, 1 => set));
-wire_tuple!(Field [] (0, 1, 2, 3, 4));
-wire_tuple!(TableTy [] (0, 1, 2, 3, 4), |v| {
-    unique(v.0.iter().map(|f| &f.0))?;
+wire_tuple!(ScalarTy record [] (base, nullable));
+wire_tuple!(Label record [] (tags => set, trust));
+wire_tuple!(Grain record [] (keys => keys, singleton));
+wire_tuple!(Origin record [] (plan, determinant));
+wire_tuple!(ColGrain record [] (risk, origins => set));
+wire_tuple!(Field record [] (name, ty, label, grain, generation));
+wire_tuple!(TableTy record [] (fields, membership, order, grain, outcome), |v| {
+    unique(v.fields.iter().map(|f| &f.name))?;
 });
-wire_tuple!(SourceTy [] (0, 1, 2));
-wire_tuple!(SinkTy [] (0, 1, 2 => set));
-wire_tuple!(Program ["dana-ir", "2.0"] (0 => set, 1, 2, 3, 4), |v| {
-    unique(v.1.iter().map(|s| &s.0))?;
-    unique(v.3.iter().map(|s| &s.0))?;
-    unique(v.4.iter().map(|t| &t.0))?;
+wire_tuple!(SourceTy tuple [] (0, 1, 2));
+wire_tuple!(SinkTy tuple [] (0, 1, 2 => set));
+wire_tuple!(Program record ["dana-ir", "2.0"] (tags => set, sources, plans, sinks, tests), |v| {
+    unique(v.sources.iter().map(|s| &s.name))?;
+    unique(v.sinks.iter().map(|s| &s.name))?;
+    unique(v.tests.iter().map(|t| &t.0))?;
 });
 impl Wire for Source {
     fn read(r: &mut Reader) -> Parsed<Self> {
         r.open()?;
-        let v = Self(r.read()?, r.read()?, r.read()?, r.read()?);
+        let v = Self {
+            name: r.read()?,
+            ty: r.read()?,
+            columns: r.read()?,
+            keys: r.read()?,
+        };
         r.close()?;
-        unique(v.2.iter().map(|c| &c.0))?;
-        unique(v.2.iter().map(|c| &c.1))?;
-        unique(v.3.iter())?;
+        unique(v.columns.iter().map(|c| &c.name))?;
+        unique(v.columns.iter().map(|c| &c.raw))?;
+        unique(v.keys.iter())?;
         Ok(v)
     }
     fn render(&self) -> String {
         list(vec![
-            self.0.render(),
-            self.1.render(),
-            self.2.render(),
-            list(self.3.iter().map(|k| set(k)).collect()),
+            self.name.render(),
+            self.ty.render(),
+            self.columns.render(),
+            list(self.keys.iter().map(|k| set(k)).collect()),
         ])
     }
 }
 impl Wire for Column {
     fn read(r: &mut Reader) -> Parsed<Self> {
         r.open()?;
-        let v = Self(
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-        );
+        let v = Self {
+            name: r.read()?,
+            raw: r.read()?,
+            ty: r.read()?,
+            label: r.read()?,
+            risk: r.read()?,
+            person: r.read()?,
+            predicate: r.read()?,
+        };
         r.close()?;
         Ok(v)
     }
     fn render(&self) -> String {
         list(vec![
-            self.0.render(),
-            self.1.render(),
-            self.2.render(),
-            self.3.render(),
-            self.4.render(),
-            self.5.render(),
-            self.6.render(),
+            self.name.render(),
+            self.raw.render(),
+            self.ty.render(),
+            self.label.render(),
+            self.risk.render(),
+            self.person.render(),
+            self.predicate.render(),
         ])
     }
 }
-wire_tuple!(Sink [] (0, 1, 2));
-wire_tuple!(Plan["p"](0, 1));
-wire_tuple!(Test [] (0, 1, 2), |v| {
+wire_tuple!(Sink record [] (name, ty, plan));
+wire_tuple!(Plan tuple ["p"](0, 1));
+wire_tuple!(Test tuple [] (0, 1, 2), |v| {
     unique(v.1.iter().map(|f| match f {
         Fake::Secret(k, _) => Err(k),
         Fake::Rows(i, _) => Ok(i),
     }))?;
 });
-wire_tuple!(Request ["eval", "2.0"] (0, 1, 2, 3));
-wire_tuple!(Environment [] (0, 1 => set, 2 => set), |v| {
-    unique(v.0.iter().map(|x| match x {
+wire_tuple!(Request record ["eval", "2.0"] (program, context, live, tests));
+wire_tuple!(Environment record [] (inputs, permutations => set, macs => set), |v| {
+    unique(v.inputs.iter().map(|x| match x {
         Input::RowsInput(i, _) => i,
     }))?;
-    unique(v.1.iter().map(|x| (x.0, x.1)))?;
-    unique(v.2.iter().map(|x| (&x.0, x.1, &x.2, &x.3)))?;
+    unique(v.permutations.iter().map(|x| (x.0, x.1)))?;
+    unique(v.macs.iter().map(|x| (&x.0, x.1, &x.2, &x.3)))?;
 });
-wire_tuple!(MacEntry [] (0, 1, 2, 3, 4));
+wire_tuple!(MacEntry tuple [] (0, 1, 2, 3, 4));
 impl Wire for Context {
     fn read(r: &mut Reader) -> Parsed<Self> {
         r.open()?;
-        let v = Self(
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-            r.read()?,
-        );
+        let v = Self {
+            minimum: r.read()?,
+            forbid_manual: r.read()?,
+            export_enabled: r.read()?,
+            grants: r.read()?,
+            approvals: r.read()?,
+            coarser: r.read()?,
+        };
         r.close()?;
-        unique(v.4.iter().map(|x| x.0))?;
-        unique(v.5.iter().map(|x| x.0))?;
-        unique(v.3.iter().map(check::grant_identity))?;
+        unique(v.approvals.iter().map(|x| x.0))?;
+        unique(v.coarser.iter().map(|x| x.0))?;
+        unique(v.grants.iter().map(check::grant_identity))?;
         Ok(v)
     }
     fn render(&self) -> String {
         list(vec![
-            self.0.render(),
-            self.1.render(),
-            self.2.render(),
-            set(&self.3),
+            self.minimum.render(),
+            self.forbid_manual.render(),
+            self.export_enabled.render(),
+            set(&self.grants),
             ordered(
-                self.4
+                self.approvals
                     .iter()
                     .map(|(i, r, ts)| list(vec![i.render(), r.render(), set(ts)]))
                     .collect(),
             ),
             ordered(
-                self.5
+                self.coarser
                     .iter()
                     .map(|(i, ns)| list(vec![i.render(), set(ns)]))
                     .collect(),
@@ -206,7 +217,7 @@ impl Wire for Context {
         ])
     }
 }
-wire_tuple!(Intent [] (0, 1));
+wire_tuple!(Intent tuple [] (0, 1));
 wire_enum!(Base {
     atom "int" => Int,
     atom "decimal" => Decimal,

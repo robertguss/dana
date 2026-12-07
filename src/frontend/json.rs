@@ -307,13 +307,13 @@ impl<'a> JsonParser<'a> {
 
 pub fn decode_scalar(val: &Json, ty: ScalarTy) -> Result<Value, Code> {
     if matches!(val, Json::Null) {
-        return if ty.1 {
+        return if ty.nullable {
             Ok(Value(ty, Payload::None))
         } else {
             Err(Code::Decode)
         };
     }
-    let payload = match (ty.0, val) {
+    let payload = match (ty.base, val) {
         (Base::Int, Json::Number(raw)) => {
             if raw.contains(['.', 'e', 'E']) {
                 return Err(Code::Decode);

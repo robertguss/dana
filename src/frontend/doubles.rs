@@ -7,8 +7,8 @@ use crate::oracle::{admission::admit, fixtures::table, plan};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn build_test_envs(p: &Program) -> Vec<Environment> {
-    let mut envs = Vec::with_capacity(p.4.len());
-    for test in &p.4 {
+    let mut envs = Vec::with_capacity(p.tests.len());
+    for test in &p.tests {
         let needed = fixtures::reachable(p, test);
         let secret_map = test
             .1
@@ -19,16 +19,16 @@ pub(super) fn build_test_envs(p: &Program) -> Vec<Environment> {
             })
             .collect::<BTreeMap<_, _>>();
         let mut inputs = Vec::new();
-        let mut admitted_inputs = vec![[Vec::new(), Vec::new()]; p.1.len()];
+        let mut admitted_inputs = vec![[Vec::new(), Vec::new()]; p.sources.len()];
         let mut runtime_ok = true;
-        for (index, source) in p.1.iter().enumerate() {
+        for (index, source) in p.sources.iter().enumerate() {
             let Some(rows) = test.1.iter().find_map(|f| match f {
                 Fake::Rows(i, rows) if *i == index => Some(rows),
                 _ => None,
             }) else {
                 continue;
             };
-            let rows = table(rows, &source.1.1)
+            let rows = table(rows, &source.ty.1)
                 .map(|rows| rows.into_iter().map(Record::Row).collect::<Vec<_>>());
             let records = match rows {
                 Ok(records) => {
@@ -51,7 +51,7 @@ pub(super) fn build_test_envs(p: &Program) -> Vec<Environment> {
         if runtime_ok {
             let needs_aux = needed
                 .iter()
-                .any(|&i| matches!(p.2[i].1, Op::Shuffle(_) | Op::Pseudonymize(..)));
+                .any(|&i| matches!(p.plans[i].1, Op::Shuffle(_) | Op::Pseudonymize(..)));
             if needs_aux {
                 precompute_aux(
                     p,
@@ -65,7 +65,11 @@ pub(super) fn build_test_envs(p: &Program) -> Vec<Environment> {
         }
         perms.sort_by_cached_key(crate::ir::Wire::render);
         macs.sort_by_cached_key(crate::ir::Wire::render);
-        envs.push(Environment(inputs, perms, macs));
+        envs.push(Environment {
+            inputs,
+            permutations: perms,
+            macs,
+        });
     }
     envs
 }
@@ -78,8 +82,8 @@ fn precompute_aux(
     perms: &mut Vec<Permutation>,
     macs: &mut Vec<MacEntry>,
 ) {
-    let mut bags: Vec<Bag> = Vec::with_capacity(p.2.len());
-    for (i, q) in p.2.iter().enumerate() {
+    let mut bags: Vec<Bag> = Vec::with_capacity(p.plans.len());
+    for (i, q) in p.plans.iter().enumerate() {
         if !needed.contains(&i) {
             bags.push((i, Vec::new()));
             continue;
@@ -93,7 +97,12 @@ fn precompute_aux(
                 bags.push((i, bags[*j].1.clone()));
             }
             Op::Pseudonymize(j, field_name, key_name, version) => {
-                let Some(col_idx) = p.2[*j].0.0.iter().position(|f| f.0 == *field_name) else {
+                let Some(col_idx) = p.plans[*j]
+                    .0
+                    .fields
+                    .iter()
+                    .position(|f| f.name == *field_name)
+                else {
                     return;
                 };
                 let Some(secret_val) = secrets.get(key_name.as_str()) else {

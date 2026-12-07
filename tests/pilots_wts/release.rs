@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 fn expected_pseudonym(key: &[u8], student_id: i64) -> String {
-    let val = Value(ScalarTy(Base::Int, false), Payload::Int(student_id));
+    let val = Value(ScalarTy::required(Base::Int), Payload::Int(student_id));
     let preimage = format!("(pseudonym 1 \"student_id\" {})\n", val.render());
     let digest = hmac_sha256(key, preimage.as_bytes());
     format!("1-{}", dana::ir::hex(&digest))
@@ -103,12 +103,24 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
     let checked = check_source(dana_src.as_bytes(), &full_policy, Some(&lock))
         .map_err(|d| d.render(Some(dana_src)))?;
     assert_eq!(dana::ir::hex(&checked.digest), digest);
-    let published_plan = &checked.program.2[checked.program.3[0].2];
-    assert!(published_plan.0.1.0.is_empty());
-    assert!(published_plan.0.2.0.is_empty());
-    assert!(published_plan.0.0.iter().all(|f| f.2.0.is_empty()));
-    let pseudo_plan = &checked.program.2[checked.program.3[1].2];
-    assert!(!pseudo_plan.0.0[0].2.0.iter().any(|t| t == "pii"));
+    let published_plan = &checked.program.plans[checked.program.sinks[0].plan];
+    assert!(published_plan.0.membership.tags.is_empty());
+    assert!(published_plan.0.order.tags.is_empty());
+    assert!(
+        published_plan
+            .0
+            .fields
+            .iter()
+            .all(|f| f.label.tags.is_empty())
+    );
+    let pseudo_plan = &checked.program.plans[checked.program.sinks[1].plan];
+    assert!(
+        !pseudo_plan.0.fields[0]
+            .label
+            .tags
+            .iter()
+            .any(|t| t == "pii")
+    );
 
     let dir = TempDir::new("release-pilot")?;
     let ws = dir.path().join("ws");

@@ -162,7 +162,7 @@ impl PostgresClient {
                 fields
                     .iter()
                     .zip(tys)
-                    .map(|(f, ty)| i16::from(pg_binary_supported(f.type_oid, ty.0)))
+                    .map(|(f, ty)| i16::from(pg_binary_supported(f.type_oid, ty.base)))
                     .collect()
             } else {
                 Vec::new()
@@ -336,23 +336,23 @@ pub(crate) fn query_postgres_source_in_tx(
 ) -> Result<(), String> {
     let quoted_table = quote_pg_table_ref(table)?;
     let select_cols: Vec<String> = source
-        .2
+        .columns
         .iter()
-        .map(|c| quote_sql_ident(&c.1))
+        .map(|c| quote_sql_ident(&c.raw))
         .collect::<Result<Vec<_>, _>>()?;
 
     let key_logical = source
-        .3
+        .keys
         .first()
         .cloned()
-        .unwrap_or_else(|| source.2.iter().map(|c| c.0.clone()).collect());
+        .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
     let key_col_indices: Vec<usize> = key_logical
         .iter()
         .map(|name| {
             source
-                .2
+                .columns
                 .iter()
-                .position(|c| c.0 == *name)
+                .position(|c| c.name == *name)
                 .ok_or_else(|| format!("missing key column '{name}'"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -360,8 +360,8 @@ pub(crate) fn query_postgres_source_in_tx(
     let order_parts: Vec<String> = key_col_indices
         .iter()
         .map(|&ci| {
-            let q = quote_sql_ident(&source.2[ci].1)?;
-            if source.2[ci].2.0 == Base::Text {
+            let q = quote_sql_ident(&source.columns[ci].raw)?;
+            if source.columns[ci].ty.base == Base::Text {
                 Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
             } else {
                 Ok(format!("{q} ASC NULLS LAST"))
@@ -379,19 +379,24 @@ pub(crate) fn query_postgres_source_in_tx(
         )
     };
 
-    let tys: Vec<ScalarTy> = source.2.iter().map(|c| c.2).collect();
+    let tys: Vec<ScalarTy> = source.columns.iter().map(|c| c.ty).collect();
     let all_key_indices: Vec<Vec<usize>> = source
-        .3
+        .keys
         .iter()
         .map(|k| {
             k.iter()
-                .filter_map(|name| source.2.iter().position(|c| c.0 == *name))
+                .filter_map(|name| source.columns.iter().position(|c| c.name == *name))
                 .collect()
         })
         .collect();
-    let mut seen_keys: Vec<ExactKeySet> = (0..source.3.len()).map(|_| ExactKeySet::new()).collect();
-    let mut row_vals: Vec<Value> = source.2.iter().map(|c| Value(c.2, Payload::None)).collect();
-    let mut row_payloads = vec![Payload::None; source.2.len()];
+    let mut seen_keys: Vec<ExactKeySet> =
+        (0..source.keys.len()).map(|_| ExactKeySet::new()).collect();
+    let mut row_vals: Vec<Value> = source
+        .columns
+        .iter()
+        .map(|c| Value(c.ty, Payload::None))
+        .collect();
+    let mut row_payloads = vec![Payload::None; source.columns.len()];
     let mut bb = BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE);
     let mut checked = false;
 
@@ -400,23 +405,29 @@ pub(crate) fn query_postgres_source_in_tx(
             validate_pg_result_schema(fields, &tys)?;
             checked = true;
         }
-        if raw_cells.len() != source.2.len() {
+        if raw_cells.len() != source.columns.len() {
             return Err("PostgreSQL DataRow column count mismatch".into());
         }
-        for (ci, ((field, raw), col)) in fields.iter().zip(raw_cells).zip(&source.2).enumerate() {
-            let payload = decode_pg_cell(field.type_oid, field.format_code, *raw, &col.1, col.2)?;
+        for (ci, ((field, raw), col)) in fields
+            .iter()
+            .zip(raw_cells)
+            .zip(&source.columns)
+            .enumerate()
+        {
+            let payload =
+                decode_pg_cell(field.type_oid, field.format_code, *raw, &col.raw, col.ty)?;
             row_vals[ci].1 = payload.clone();
             if !row_vals[ci].valid() {
                 return Err(format!(
                     "PostgreSQL column '{table}.{}' value out of Dana domain",
-                    col.1
+                    col.raw
                 ));
             }
             row_payloads[ci] = payload;
         }
-        for col in &source.2 {
-            if let Some(cond) = &col.6 {
-                let res = eval_expr(cond, &source.1.1.0, &row_vals).map_err(|code| {
+        for col in &source.columns {
+            if let Some(cond) = &col.predicate {
+                let res = eval_expr(cond, &source.ty.1.fields, &row_vals).map_err(|code| {
                     format!(
                         "PostgreSQL constraint evaluation failed on '{table}': {}",
                         crate::ir::Wire::render(&code)
@@ -425,7 +436,7 @@ pub(crate) fn query_postgres_source_in_tx(
                 if res.1 != Payload::Bool(true) {
                     return Err(format!(
                         "PostgreSQL source '{table}' violated schema constraint on '{}'",
-                        col.0
+                        col.name
                     ));
                 }
             }
@@ -465,10 +476,10 @@ pub(crate) fn validate_pg_result_schema(
         ));
     }
     for (field, ty) in fields.iter().zip(expected) {
-        if !oid_compatible_with_base(field.type_oid, ty.0) {
+        if !oid_compatible_with_base(field.type_oid, ty.base) {
             return Err(format!(
                 "PostgreSQL column '{}' OID {} incompatible with Dana type {:?}",
-                field.name, field.type_oid, ty.0
+                field.name, field.type_oid, ty.base
             ));
         }
     }

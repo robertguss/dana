@@ -3,7 +3,6 @@ pub mod ast;
 mod doubles;
 pub mod format;
 pub mod grain;
-pub mod integrity;
 pub mod json;
 pub mod lexer;
 pub mod literal;
@@ -111,13 +110,13 @@ impl CheckedUnit {
 
     pub fn to_request(&self, live_env: Environment, allow_export: bool) -> Request {
         let mut ctx = self.context.clone();
-        ctx.2 = allow_export;
-        Request(
-            self.program.clone(),
-            ctx,
-            live_env,
-            self.fixture_environments(),
-        )
+        ctx.export_enabled = allow_export;
+        Request {
+            program: self.program.clone(),
+            context: ctx,
+            live: live_env,
+            tests: self.fixture_environments(),
+        }
     }
 }
 
@@ -151,10 +150,10 @@ pub fn check_source(
     let ast = parser::parse(lexer::lex(text)?)?;
     let resolved = resolve::resolve(&ast)?;
     let pre = lower::lower_pre_clearance(text, &ast, &resolved, policy, lock)?;
-    let mut checked = privacy::check_and_clear(pre, policy, lock)?;
-    integrity::check(&checked, policy)?;
-    grain::check(&checked.program, &checked.meta)?;
-    policy::check_and_finalize(&mut checked, policy, lock)?;
+    let checked = privacy::apply_releases(pre, policy)?;
+    crate::ir::check::check_detailed(&checked.program, Some(&checked.context))
+        .map_err(|(node, err)| policy::check_diagnostic(&checked, node, err))?;
+    policy::verify_destination_locks(&checked, lock)?;
     Ok(CheckedUnit {
         program: checked.program,
         context: checked.context,
@@ -170,7 +169,7 @@ pub fn run_tests(
     let unit = check_source(bytes, policy, lock)?;
     let p = &unit.program;
     let protected = !crate::ir::integrity::job_outcome(p).within(&vec![]);
-    for test in &p.4 {
+    for test in &p.tests {
         crate::vm::fixtures::run_fixture(p, test, None, crate::vm::batch::DEFAULT_BATCH_SIZE)
             .map_err(|code| {
                 let message = if protected {
@@ -182,7 +181,7 @@ pub fn run_tests(
             })?;
     }
     Ok(TestSummary {
-        passed: p.4.len(),
+        passed: p.tests.len(),
         protected,
     })
 }

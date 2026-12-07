@@ -34,7 +34,6 @@ pub struct PlanMeta {
 pub struct LoweredProgram {
     pub program: Program,
     pub meta: PlanMeta,
-    pub resolved_fakes: Vec<Vec<usize>>,
 }
 
 const MAX_PLAN_NODES: usize = 16_384;
@@ -72,7 +71,7 @@ pub fn lower_pre_clearance(
     }
 
     check_all_fns(&fns)?;
-    lower_sources::check_unused_schema_constraints(&schemas, &fns)?;
+    lower_sources::check_unused_schema_constraints(&schemas, &source_decls, &fns)?;
     lower_sources::precheck_source_grants(&source_decls, policy)?;
 
     let has_db_sink = sink_decls
@@ -111,13 +110,13 @@ pub fn lower_pre_clearance(
 
     let mut state = LowerState {
         src_text,
-        program: Program(
-            canonical_tags,
-            ir_sources,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ),
+        program: Program {
+            tags: canonical_tags,
+            sources: ir_sources,
+            plans: Vec::new(),
+            sinks: Vec::new(),
+            tests: Vec::new(),
+        },
         meta: PlanMeta {
             plan_spans: Vec::new(),
             source_spans,
@@ -139,7 +138,7 @@ pub fn lower_pre_clearance(
 
     for sink_decl in &sink_decls {
         let plan_idx = state.lower_flow(&sink_decl.flow, None)?;
-        let plan_ty = state.program.2[plan_idx].0.clone();
+        let plan_ty = state.program.plans[plan_idx].0.clone();
         let (dest, mut allows, dest_span) = match &sink_decl.dest {
             DestSpec::Stdout { span } => (Destination::Stdout, Vec::new(), *span),
             DestSpec::File {
@@ -182,7 +181,7 @@ pub fn lower_pre_clearance(
                             format!("unknown key column '.{}' in db_upsert input", k.name),
                         ));
                     };
-                    if f.1.1 {
+                    if f.ty.nullable {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(k.span),
@@ -201,19 +200,17 @@ pub fn lower_pre_clearance(
         };
         allows.sort_by_cached_key(Wire::render);
         allows.dedup();
-        state.program.3.push(Sink(
-            sink_decl.name.name.clone(),
-            SinkTy(dest, plan_ty, allows),
-            plan_idx,
-        ));
+        state.program.sinks.push(Sink {
+            name: sink_decl.name.name.clone(),
+            ty: SinkTy(dest, plan_ty, allows),
+            plan: plan_idx,
+        });
         state.meta.sink_spans.push(sink_decl.span);
         state.meta.sink_dest_spans.push(dest_span);
     }
 
-    let mut resolved_fakes = Vec::with_capacity(test_decls.len());
     for t in &test_decls {
         let mut fakes = Vec::with_capacity(t.fakes.len());
-        let mut fake_sources = Vec::new();
         for f in &t.fakes {
             match f {
                 FakeSpec::Db(src, tbl, _) | FakeSpec::File(src, tbl, _) => {
@@ -222,12 +219,11 @@ pub fn lower_pre_clearance(
                     })?;
                     let rows = lower_sources::lower_table_cells(
                         tbl,
-                        &state.program.1[s_idx].1.1,
+                        &state.program.sources[s_idx].ty.1,
                         &fns,
                         &BTreeMap::new(),
                     )?;
                     fakes.push(Fake::Rows(s_idx, rows));
-                    fake_sources.push(s_idx);
                 }
                 FakeSpec::Secret(key, val, _) => {
                     fakes.push(Fake::Secret(key.clone(), val.clone()));
@@ -245,12 +241,12 @@ pub fn lower_pre_clearance(
         for a in &t.assertions {
             match a {
                 AssertionSpec::Bool(e, _) => {
-                    let ir_e = check_expr_ty(e, ScalarTy(Base::Bool, false), &expr_ctx)?;
+                    let ir_e = check_expr_ty(e, ScalarTy::required(Base::Bool), &expr_ctx)?;
                     assertions.push(Assertion::Assert(ir_e));
                 }
                 AssertionSpec::TableEq(r, tbl, _) => {
                     let plan_idx = state.lower_ref(r, None)?;
-                    let target_ty = &state.program.2[plan_idx].0;
+                    let target_ty = &state.program.plans[plan_idx].0;
                     let rows =
                         lower_sources::lower_table_cells(tbl, target_ty, &fns, &BTreeMap::new())?;
                     assertions.push(Assertion::Equal(plan_idx, rows));
@@ -259,10 +255,9 @@ pub fn lower_pre_clearance(
         }
         state
             .program
-            .4
+            .tests
             .push(Test(t.title.clone(), fakes, assertions));
         state.meta.test_spans.push(t.span);
-        resolved_fakes.push(fake_sources);
     }
 
     state.drain_unused_call_args()?;
@@ -277,20 +272,19 @@ pub fn lower_pre_clearance(
     }
     state.drain_unused_call_args()?;
 
-    for i in 0..state.program.1.len() {
+    for i in 0..state.program.sources.len() {
         state.annotate_source_constraints(i)?;
     }
 
     lower_sources::check_parameterized_templates(&state, policy)?;
 
-    for (t_idx, test) in state.program.4.iter().enumerate() {
-        lower_sources::validate_test_bindings(&state.program, test, state.meta.test_spans[t_idx])?;
+    for (t_idx, test) in state.program.tests.iter().enumerate() {
+        lower_sources::validate_fake_secret_lengths(test, state.meta.test_spans[t_idx])?;
     }
 
     Ok(LoweredProgram {
         program: state.program,
         meta: state.meta,
-        resolved_fakes,
     })
 }
 
@@ -322,37 +316,46 @@ impl<'a> LowerState<'a> {
         src_idx: usize,
         plan_idx: usize,
     ) -> Result<(), Diagnostic> {
-        let s = &mut self.program.1[src_idx];
-        let grain = &s.1.1.3;
-        let origins = if grain.0.is_empty() {
-            vec![Origin(plan_idx, Vec::new())]
+        let s = &mut self.program.sources[src_idx];
+        let grain = &s.ty.1.grain;
+        let origins = if grain.keys.is_empty() {
+            vec![Origin {
+                plan: plan_idx,
+                determinant: Vec::new(),
+            }]
         } else {
             grain
-                .0
+                .keys
                 .iter()
-                .map(|k| Origin(plan_idx, k.clone()))
+                .map(|k| Origin {
+                    plan: plan_idx,
+                    determinant: k.clone(),
+                })
                 .collect()
         };
-        for f in &mut s.1.1.0 {
-            f.3.1 = origins.clone();
+        for f in &mut s.ty.1.fields {
+            f.grain.origins = origins.clone();
         }
-        self.program.2[plan_idx].0 = s.1.1.clone();
+        self.program.plans[plan_idx].0 = s.ty.1.clone();
         self.annotate_source_constraints(src_idx)
     }
 
     pub(crate) fn stamp_source_bad_origins(&mut self, src_idx: usize, plan_idx: usize) {
-        let s = &mut self.program.1[src_idx];
-        if let Some(bad) = &mut s.1.2 {
-            for f in &mut bad.0 {
-                f.3.1 = vec![Origin(plan_idx, vec!["line".into()])];
+        let s = &mut self.program.sources[src_idx];
+        if let Some(bad) = &mut s.ty.2 {
+            for f in &mut bad.fields {
+                f.grain.origins = vec![Origin {
+                    plan: plan_idx,
+                    determinant: vec!["line".into()],
+                }];
             }
-            self.program.2[plan_idx].0 = bad.clone();
+            self.program.plans[plan_idx].0 = bad.clone();
         }
     }
 
     pub(crate) fn annotate_source_constraints(&mut self, src_idx: usize) -> Result<(), Diagnostic> {
         let schema = self.source_schema_decls[src_idx];
-        let fields = self.program.1[src_idx].1.1.0.clone();
+        let fields = self.program.sources[src_idx].ty.1.fields.clone();
         let empty_vars = BTreeMap::new();
         let ctx = ExprLowerCtx {
             fields: &fields,
@@ -361,15 +364,15 @@ impl<'a> LowerState<'a> {
         };
         for (col_idx, sf) in schema.fields.iter().enumerate() {
             if let Some(cond) = &sf.constraint {
-                let ir_cond = check_expr_ty(cond, ScalarTy(Base::Bool, false), &ctx)?;
-                self.program.1[src_idx].2[col_idx].6 = Some(ir_cond);
+                let ir_cond = check_expr_ty(cond, ScalarTy::required(Base::Bool), &ctx)?;
+                self.program.sources[src_idx].columns[col_idx].predicate = Some(ir_cond);
             }
         }
         Ok(())
     }
 
     pub(crate) fn ensure_plan_budget(&self, span: Span) -> Result<(), Diagnostic> {
-        if self.program.2.len() >= MAX_PLAN_NODES {
+        if self.program.plans.len() >= MAX_PLAN_NODES {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(span),
@@ -407,7 +410,7 @@ impl<'a> LowerState<'a> {
             .ok_or_else(|| Diagnostic::new("E0101", Some(schema_id.span), "unknown schema"))?;
         let arg_idx = self.lower_ref(arg_ref, parent_frame)?;
         check_pipeline_arg_matches_schema(
-            &self.program.2[arg_idx].0,
+            &self.program.plans[arg_idx].0,
             schema,
             super::parser::ref_span(arg_ref),
         )?;
@@ -451,17 +454,21 @@ impl<'a> LowerState<'a> {
                         return Ok(plan_idx);
                     }
                     self.ensure_plan_budget(id.span)?;
-                    let plan_idx = self.program.2.len();
-                    let ty = self.program.1[src_idx].1.1.clone();
-                    self.program.2.push(Plan(ty, Op::Read(src_idx, Arm::Ok)));
+                    let plan_idx = self.program.plans.len();
+                    let ty = self.program.sources[src_idx].ty.1.clone();
+                    self.program
+                        .plans
+                        .push(Plan(ty, Op::Read(src_idx, Arm::Ok)));
                     self.meta.plan_spans.push(id.span);
                     self.read_cache.insert((src_idx, Arm::Ok), plan_idx);
                     self.stamp_source_ok_origins(src_idx, plan_idx)?;
-                    for col in &self.program.1[src_idx].2 {
-                        if col.4 == Risk::NonAdditive {
+                    for col in &self.program.sources[src_idx].columns {
+                        if col.risk == Risk::NonAdditive {
                             self.meta.risk_causes.insert(
-                                (plan_idx, col.0.clone()),
-                                RiskCause::LockNonAdditive { col: col.0.clone() },
+                                (plan_idx, col.name.clone()),
+                                RiskCause::LockNonAdditive {
+                                    col: col.name.clone(),
+                                },
                             );
                         }
                     }
@@ -487,23 +494,25 @@ impl<'a> LowerState<'a> {
                     return Ok(plan_idx);
                 }
                 self.ensure_plan_budget(*sp)?;
-                let plan_idx = self.program.2.len();
+                let plan_idx = self.program.plans.len();
                 let ty = match arm {
-                    Arm::Ok => self.program.1[src_idx].1.1.clone(),
-                    Arm::Bad => self.program.1[src_idx].1.2.clone().ok_or_else(|| {
+                    Arm::Ok => self.program.sources[src_idx].ty.1.clone(),
+                    Arm::Bad => self.program.sources[src_idx].ty.2.clone().ok_or_else(|| {
                         Diagnostic::new("E0101", Some(*sp), "no quarantine arm on source")
                     })?,
                 };
-                self.program.2.push(Plan(ty, Op::Read(src_idx, *arm)));
+                self.program.plans.push(Plan(ty, Op::Read(src_idx, *arm)));
                 self.meta.plan_spans.push(*sp);
                 self.read_cache.insert((src_idx, *arm), plan_idx);
                 if *arm == Arm::Ok {
                     self.stamp_source_ok_origins(src_idx, plan_idx)?;
-                    for col in &self.program.1[src_idx].2 {
-                        if col.4 == Risk::NonAdditive {
+                    for col in &self.program.sources[src_idx].columns {
+                        if col.risk == Risk::NonAdditive {
                             self.meta.risk_causes.insert(
-                                (plan_idx, col.0.clone()),
-                                RiskCause::LockNonAdditive { col: col.0.clone() },
+                                (plan_idx, col.name.clone()),
+                                RiskCause::LockNonAdditive {
+                                    col: col.name.clone(),
+                                },
                             );
                         }
                     }
@@ -534,33 +543,33 @@ fn check_pipeline_arg_matches_schema(
     schema: &SchemaDecl,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    if actual.0.len() != schema.fields.len() {
+    if actual.fields.len() != schema.fields.len() {
         return Err(Diagnostic::new(
             "E0102",
             Some(span),
             format!(
                 "pipeline argument has {} columns, expected schema '{}' with {}",
-                actual.0.len(),
+                actual.fields.len(),
                 schema.name.name,
                 schema.fields.len()
             ),
         ));
     }
-    for (f, sf) in actual.0.iter().zip(&schema.fields) {
-        if f.0 != sf.name.name || f.1 != sf.ty {
+    for (f, sf) in actual.fields.iter().zip(&schema.fields) {
+        if f.name != sf.name.name || f.ty != sf.ty {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(span),
                 format!(
                     "pipeline argument column '{}' does not match schema '{}' field '{}'",
-                    f.0, schema.name.name, sf.name.name
+                    f.name, schema.name.name, sf.name.name
                 ),
             ));
         }
     }
     for (k, _) in &schema.keys {
         let key_names: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
-        if !actual.3.covers(&key_names) {
+        if !actual.grain.covers(&key_names) {
             return Err(Diagnostic::new(
                 "E0204",
                 Some(span),

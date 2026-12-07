@@ -33,7 +33,7 @@ pub(super) struct PreparedResources {
 fn live_sources(program: &Program, active: &BTreeSet<usize>) -> BTreeSet<usize> {
     active
         .iter()
-        .filter_map(|&step| match program.2[step].1 {
+        .filter_map(|&step| match program.plans[step].1 {
             Op::Read(source, _) => Some(source),
             _ => None,
         })
@@ -69,8 +69,8 @@ pub(super) fn validate_supported_adapters(
         Ok(())
     };
     for i in live_sources(program, &sink_steps(program)) {
-        let src = &program.1[i];
-        match &src.1.0 {
+        let src = &program.sources[i];
+        match &src.ty.0 {
             Adapter::Db(conn, table) => {
                 check_db(conn, table, &format!("database source '{conn}.{table}'"))?;
             }
@@ -79,8 +79,8 @@ pub(super) fn validate_supported_adapters(
             }
         }
     }
-    for sink in &program.3 {
-        match &sink.1.0 {
+    for sink in &program.sinks {
+        match &sink.ty.0 {
             Destination::DbUpsert(conn, table, _) => {
                 check_db(conn, table, &format!("db_upsert target '{conn}.{table}'"))?;
             }
@@ -104,15 +104,15 @@ pub(super) fn prepare_resources(
     let mut has_file_source = false;
     let mut has_file_sink = false;
     for &index in &sources {
-        match &program.1[index].1.0 {
+        match &program.sources[index].ty.0 {
             Adapter::Db(conn, _) => {
                 db_names.insert(conn.clone());
             }
             Adapter::File(_) => has_file_source = true,
         }
     }
-    for sink in &program.3 {
-        match &sink.1.0 {
+    for sink in &program.sinks {
+        match &sink.ty.0 {
             Destination::DbUpsert(conn, ..) => {
                 db_names.insert(conn.clone());
             }
@@ -122,7 +122,7 @@ pub(super) fn prepare_resources(
     }
     let need_pseudonym_secrets = active
         .iter()
-        .filter_map(|&step| match &program.2[step].1 {
+        .filter_map(|&step| match &program.plans[step].1 {
             Op::Pseudonymize(_, _, key, _) => Some(key.clone()),
             _ => None,
         })
@@ -159,8 +159,8 @@ pub(super) fn prepare_resources(
 
     let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
     for index in sources {
-        let src = &program.1[index];
-        if let Adapter::File(rel) = &src.1.0 {
+        let src = &program.sources[index];
+        if let Adapter::File(rel) = &src.ty.0 {
             let host = fs_host
                 .as_ref()
                 .ok_or_else(|| "missing --root directory for file source".to_owned())?;
@@ -180,8 +180,8 @@ pub(super) fn prepare_resources(
         if let Some(ref host) = fs_host {
             let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
             let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-            for sink in &program.3 {
-                if let Destination::File(rel, ..) = &sink.1.0
+            for sink in &program.sinks {
+                if let Destination::File(rel, ..) = &sink.ty.0
                     && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
                 {
                     if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
@@ -198,8 +198,8 @@ pub(super) fn prepare_resources(
     } else {
         let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-        for sink in &program.3 {
-            if let Destination::File(rel, private, _) = &sink.1.0 {
+        for sink in &program.sinks {
+            if let Destination::File(rel, private, _) = &sink.ty.0 {
                 let host = fs_host
                     .as_ref()
                     .ok_or_else(|| "missing --root directory for file sink".to_owned())?;
@@ -371,8 +371,8 @@ fn check_db_upsert_target_aliases(
     let mut write_sqlite_targets = BTreeSet::new();
     let mut write_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
         BTreeSet::new();
-    for sink in &program.3 {
-        if let Destination::DbUpsert(conn, table, _) = &sink.1.0
+    for sink in &program.sinks {
+        if let Destination::DbUpsert(conn, table, _) = &sink.ty.0
             && let Some((binding, maybe_id)) = db_resolved.get(conn)
         {
             match (binding, maybe_id) {

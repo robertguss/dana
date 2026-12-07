@@ -27,59 +27,83 @@ use std::io::BufReader;
 use std::path::PathBuf;
 
 fn enrollment_verify_source() -> Source {
-    Source(
-        "verify".into(),
-        SourceTy(
+    Source {
+        name: "verify".into(),
+        ty: SourceTy(
             Adapter::File("reports/enrollment.parquet".into()),
-            TableTy(
-                vec![],
-                Label(vec![], Trust::Trusted),
-                Label(vec![], Trust::Trusted),
-                Grain(vec![], false),
-                Label(vec![], Trust::Trusted),
-            ),
+            TableTy {
+                fields: vec![],
+                membership: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                order: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                grain: Grain {
+                    keys: vec![],
+                    singleton: false,
+                },
+                outcome: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+            },
             None,
         ),
-        vec![
-            Column(
-                "program".into(),
-                "program".into(),
-                ScalarTy(Base::Text, false),
-                Label(vec![], Trust::Untrusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "headcount".into(),
-                "headcount".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "credits".into(),
-                "credits".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "rank".into(),
-                "rank".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
+        columns: vec![
+            Column {
+                name: "program".into(),
+                raw: "program".into(),
+                ty: ScalarTy::required(Base::Text),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Untrusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "headcount".into(),
+                raw: "headcount".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "credits".into(),
+                raw: "credits".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "rank".into(),
+                raw: "rank".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
         ],
-        vec![],
-    )
+        keys: vec![],
+    }
 }
 
 #[test]
@@ -350,7 +374,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         assert_no_host_paths(&format!("exp-mcp-{tool}"), &txt, &host_paths);
         if tool == "dry_run" {
             let expected_total = Value(
-                ScalarTy(Base::Decimal, false),
+                ScalarTy::required(Base::Decimal),
                 Payload::Decimal(300_000_000_000_000_000),
             )
             .render();

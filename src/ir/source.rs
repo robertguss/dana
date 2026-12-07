@@ -2,85 +2,130 @@
 use super::{check::*, expr::check_expr, *};
 use std::collections::BTreeSet;
 
-pub fn source(p: &Program, i: usize, s: &Source, ctx: Option<&Context>) -> Parsed<()> {
-    let Source(name, SourceTy(adapter, t, bad), cols, keys) = s;
+pub fn source(
+    p: &Program,
+    i: usize,
+    s: &Source,
+    ctx: Option<&Context>,
+) -> std::result::Result<(), CheckErr> {
+    let Source {
+        name,
+        ty: SourceTy(adapter, t, bad),
+        columns: cols,
+        keys,
+    } = s;
     require(
         identifier(name)
             && !cols.is_empty()
-            && cols.iter().map(|c| &c.0).collect::<BTreeSet<_>>().len() == cols.len()
-            && cols.iter().map(|c| &c.1).collect::<BTreeSet<_>>().len() == cols.len(),
+            && cols.iter().map(|c| &c.name).collect::<BTreeSet<_>>().len() == cols.len()
+            && cols.iter().map(|c| &c.raw).collect::<BTreeSet<_>>().len() == cols.len(),
     )?;
     let db = matches!(adapter, Adapter::Db(..));
     let a = t.all();
-    require(a.within(&p.0) && t.4 == a)?;
-    let intro = |arm| p.2.iter().position(|q| q.1 == Op::Read(i, arm));
-    let mut grain = Grain(keys.clone(), false);
+    if let Some(tag) = a.tags.iter().find(|tag| !p.tags.contains(tag)) {
+        return Err(CheckErr::UndeclaredSourceTag(tag.clone()));
+    }
+    require(t.outcome == a)?;
+    let intro = |arm| p.plans.iter().position(|q| q.1 == Op::Read(i, arm));
+    let mut grain = Grain {
+        keys: keys.clone(),
+        singleton: false,
+    };
     grain.normalize();
-    require(t.3 == grain)?;
+    require(t.grain == grain)?;
     for key in keys {
         require(!key.is_empty())?;
         t.labels(key)?;
         for n in key {
-            require(!t.field(n)?.1.1)?
+            require(!t.field(n)?.ty.nullable)?
         }
     }
     let origins = match intro(Arm::Ok) {
         None => vec![],
-        Some(j) if grain.0.is_empty() => vec![Origin(j, vec![])],
-        Some(j) => grain.0.iter().map(|k| Origin(j, k.clone())).collect(),
+        Some(j) if grain.keys.is_empty() => vec![Origin {
+            plan: j,
+            determinant: vec![],
+        }],
+        Some(j) => grain
+            .keys
+            .iter()
+            .map(|k| Origin {
+                plan: j,
+                determinant: k.clone(),
+            })
+            .collect(),
     };
     let mut fields = vec![];
-    for Column(n, _, ty, l, r, person, _) in cols {
+    for Column {
+        name: n,
+        raw: _,
+        ty,
+        label: l,
+        risk: r,
+        person,
+        predicate: _,
+    } in cols
+    {
         require(
             identifier(n)
-                && (db || l.join(&t.1) == t.1 && l.join(&t.2) == t.2)
+                && (db || l.join(&t.membership) == t.membership && l.join(&t.order) == t.order)
                 && *r != Risk::FannedOut
-                && (!person || !ty.1),
+                && (!person || !ty.nullable),
         )?;
-        fields.push(Field(
-            n.clone(),
-            *ty,
-            l.clone(),
-            ColGrain(*r, origins.clone()),
-            Gen::Raw,
-        ));
+        fields.push(Field {
+            name: n.clone(),
+            ty: *ty,
+            label: l.clone(),
+            grain: ColGrain {
+                risk: *r,
+                origins: origins.clone(),
+            },
+            generation: Gen::Raw,
+        });
     }
-    require(fields == t.0)?;
-    for e in cols.iter().filter_map(|c| c.6.as_ref()) {
+    require(fields == t.fields)?;
+    for e in cols.iter().filter_map(|c| c.predicate.as_ref()) {
         check_expr(e, &fields)?;
-        require(e.0 == ScalarTy(Base::Bool, false))?
+        require(e.ty == ScalarTy::required(Base::Bool))?
     }
     if db {
         let ordering = keys.first().cloned().unwrap_or_else(|| t.names());
-        require(bad.is_none() && t.2.join(&t.labels(&ordering)?) == t.2)?
+        require(bad.is_none() && t.order.join(&t.labels(&ordering)?) == t.order)?
     } else {
         let b = bad.as_ref().ok_or(Code::Invalid)?;
         let q = ["line", "column", "error_kind"]
             .into_iter()
-            .map(|n| {
-                Field(
-                    n.into(),
-                    ScalarTy(if n == "line" { Base::Int } else { Base::Text }, false),
-                    a.clone(),
-                    ColGrain(
-                        Risk::Current,
-                        intro(Arm::Bad)
-                            .map(|j| Origin(j, vec!["line".into()]))
-                            .into_iter()
-                            .collect(),
-                    ),
-                    Gen::Raw,
-                )
+            .map(|n| Field {
+                name: n.into(),
+                ty: ScalarTy {
+                    base: if n == "line" { Base::Int } else { Base::Text },
+                    nullable: false,
+                },
+                label: a.clone(),
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: intro(Arm::Bad)
+                        .map(|j| Origin {
+                            plan: j,
+                            determinant: vec!["line".into()],
+                        })
+                        .into_iter()
+                        .collect(),
+                },
+                generation: Gen::Raw,
             })
             .collect();
         require(
-            *b == TableTy(
-                q,
-                t.1.clone(),
-                t.2.clone(),
-                Grain(vec![vec!["line".into()]], false),
-                a.clone(),
-            ),
+            *b == TableTy {
+                fields: q,
+                membership: t.membership.clone(),
+                order: t.order.clone(),
+                grain: Grain {
+                    keys: vec![vec!["line".into()]],
+                    singleton: false,
+                },
+                outcome: a.clone(),
+            },
         )?;
     }
     if let Some(c) = ctx {
@@ -89,11 +134,11 @@ pub fn source(p: &Program, i: usize, s: &Source, ctx: Option<&Context>) -> Parse
             Adapter::Db(db, table) => Target::Db(db.clone(), table.clone()),
         };
         if !c
-            .3
+            .grants
             .iter()
             .any(|g| matches!(g,Grant::AllowRead(x,tags) if *x==target&&a.within(tags)))
         {
-            return Err(Code::Denied);
+            return Err(CheckErr::ReadDenied);
         }
     }
     Ok(())

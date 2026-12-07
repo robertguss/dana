@@ -17,7 +17,7 @@ fn run() -> Parsed<Vec<u8>> {
             .or_else(|_| decode::<Result>(&bytes).map(|x| encode(&x))),
         Some("check") => {
             if let Ok(r) = decode::<Request>(&bytes) {
-                check(&r.0, Some(&r.1))?
+                check(&r.program, Some(&r.context))?
             } else {
                 check(&decode(&bytes)?, None)?
             }

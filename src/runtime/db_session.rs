@@ -203,17 +203,20 @@ impl DbReadSessions {
     ) -> Result<Vec<Vec<Payload>>, String> {
         let cols_quoted: Vec<String> = fields
             .iter()
-            .map(|f| quote_sql_ident(&f.0))
+            .map(|f| quote_sql_ident(&f.name))
             .collect::<Result<Vec<_>, _>>()?;
         let mut tys: Vec<ScalarTy> = Vec::with_capacity(fields.len());
         for f in fields {
-            let col_lock = lock.col(&f.0).ok_or_else(|| {
+            let col_lock = lock.col(&f.name).ok_or_else(|| {
                 format!(
                     "column '{}' missing from schema.lock for '{conn_name}.{table}'",
-                    f.0
+                    f.name
                 )
             })?;
-            tys.push(ScalarTy(col_lock.base, col_lock.nullable));
+            tys.push(ScalarTy {
+                base: col_lock.base,
+                nullable: col_lock.nullable,
+            });
         }
 
         let mut guard = self
@@ -232,11 +235,11 @@ impl DbReadSessions {
                 while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
                     let mut row = Vec::with_capacity(tys.len());
                     for (ci, (f, &ty)) in fields.iter().zip(&tys).enumerate() {
-                        let p = decode_sqlite_cell(&stmt, ci, &f.0, ty)?;
+                        let p = decode_sqlite_cell(&stmt, ci, &f.name, ty)?;
                         if !Value(ty, p.clone()).valid() {
                             return Err(format!(
                                 "SQLite column '{table}.{}' value out of Dana domain",
-                                f.0
+                                f.name
                             ));
                         }
                         row.push(p);

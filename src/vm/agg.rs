@@ -62,10 +62,10 @@ impl AggAcc {
             Agg::Max(_) => Self::Max(None),
             Agg::Median(_) | Agg::Percentile(..) => Self::Samples {
                 agg: spec.agg.clone(),
-                base: spec.out_ty.0,
+                base: spec.out_ty.base,
                 vals: Vec::new(),
             },
-            Agg::Sum(_) => match spec.out_ty.0 {
+            Agg::Sum(_) => match spec.out_ty.base {
                 Base::Int => Self::SumInt(0),
                 Base::Decimal => Self::SumDec(Some(0), BigInt::from(0)),
                 Base::Float => Self::Moments {
@@ -82,17 +82,17 @@ impl AggAcc {
                 Base::Int => Self::MeanInt {
                     count: 0,
                     raw_sum: 0,
-                    out_base: spec.out_ty.0,
+                    out_base: spec.out_ty.base,
                 },
                 Base::Decimal => Self::MeanDec {
                     count: 0,
                     small_sum: Some(0),
                     big_sum: BigInt::from(0),
-                    out_base: spec.out_ty.0,
+                    out_base: spec.out_ty.base,
                 },
                 _ => Self::Moments {
                     agg: spec.agg.clone(),
-                    out_base: spec.out_ty.0,
+                    out_base: spec.out_ty.base,
                     count: 0,
                     sum: BigInt::from(0),
                     squares: BigInt::from(0),
@@ -101,7 +101,7 @@ impl AggAcc {
             },
             Agg::Variance(_) | Agg::Stddev(_) => Self::Moments {
                 agg: spec.agg.clone(),
-                out_base: spec.out_ty.0,
+                out_base: spec.out_ty.base,
                 count: 0,
                 sum: BigInt::from(0),
                 squares: BigInt::from(0),
@@ -380,27 +380,30 @@ impl HashAggregateState {
         let mut key_tys = Vec::with_capacity(key_names.len());
         for name in key_names {
             let idx = in_ty
-                .0
+                .fields
                 .iter()
-                .position(|f| f.0 == *name)
+                .position(|f| f.name == *name)
                 .ok_or(Code::Invalid)?;
             key_indices.push(idx);
-            key_tys.push(in_ty.0[idx].1);
+            key_tys.push(in_ty.fields[idx].ty);
         }
 
         let mut compiled_aggs = Vec::with_capacity(aggs.len());
         for (m, (_, a)) in aggs.iter().enumerate() {
             let arg = match a.arg() {
-                Some(e) => Some(compile_expr(e, &in_ty.0)?),
+                Some(e) => Some(compile_expr(e, &in_ty.fields)?),
                 None => None,
             };
-            let arg_base = arg.as_ref().map_or(Base::Bool, |c| c.ty.0);
-            let out_f = out_ty.0.get(key_names.len() + m).ok_or(Code::Invalid)?;
+            let arg_base = arg.as_ref().map_or(Base::Bool, |c| c.ty.base);
+            let out_f = out_ty
+                .fields
+                .get(key_names.len() + m)
+                .ok_or(Code::Invalid)?;
             compiled_aggs.push(CompiledAgg {
                 agg: a.clone(),
                 arg,
                 arg_base,
-                out_ty: out_f.1,
+                out_ty: out_f.ty,
             });
         }
 
@@ -521,7 +524,7 @@ impl HashAggregateState {
     }
 
     pub fn finish(self) -> Parsed<SummaryResult> {
-        let out_tys: Vec<ScalarTy> = self.out_ty.0.iter().map(|f| f.1).collect();
+        let out_tys: Vec<ScalarTy> = self.out_ty.fields.iter().map(|f| f.ty).collect();
         let mut bb = BatchBuilder::new(out_tys, self.batch_size);
         let mut batches = Vec::new();
         let track_keys = !self.tracked_people.is_empty();
@@ -610,9 +613,9 @@ pub fn eval_suppress(
         _ => return Err(Code::Invalid),
     };
     let person_idx = in_ty
-        .0
+        .fields
         .iter()
-        .position(|f| f.0 == *person)
+        .position(|f| f.name == *person)
         .ok_or(Code::Invalid)?;
     let counts = summary
         .person_counts
@@ -625,12 +628,12 @@ pub fn eval_suppress(
         .map(|c| hidden_mask(c, &summary.keys_rendered, k))
         .collect();
 
-    let out_tys: Vec<ScalarTy> = out_ty.0.iter().map(|f| f.1).collect();
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
     let mut bb = BatchBuilder::new(out_tys, batch_size.max(1));
     let mut out_batches = Vec::new();
 
     let mut g = 0usize;
-    let mut row_buf = Vec::with_capacity(out_ty.0.len());
+    let mut row_buf = Vec::with_capacity(out_ty.fields.len());
     for batch in &summary.batches {
         for r in 0..batch.len {
             let hide = flags.iter().any(|f| f[g]);

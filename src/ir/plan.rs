@@ -9,63 +9,66 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
         .join(&a.labels(n)?)
         .join(&b.labels(n)?);
     for k in n {
-        require(a.field(k)?.1 == b.field(k)?.1)?
+        require(a.field(k)?.ty == b.field(k)?.ty)?
     }
     let mut t = a.clone();
     t.axes_to(d.clone());
-    t.4 = a.4.join(&b.4);
+    t.outcome = a.outcome.join(&b.outcome);
     if matches!(kind, Kind::Semi | Kind::Anti) {
         return Ok(t);
     }
-    let (left, right) = (a.3.covers(n), b.3.covers(n));
+    let (left, right) = (a.grain.covers(n), b.grain.covers(n));
     require(match kind {
         Kind::One | Kind::LeftOne => left && right,
         Kind::Many | Kind::LeftMany => left,
         _ => right,
     })?;
-    for f in &mut t.0 {
+    for f in &mut t.fields {
         if !right {
-            f.3.fan()
+            f.grain.fan()
         }
-        if n.contains(&f.0) {
-            let g = b.field(&f.0)?;
-            f.2 = f.2.join(&g.2);
-            f.3.merge(&g.3);
+        if n.contains(&f.name) {
+            let g = b.field(&f.name)?;
+            f.label = f.label.join(&g.label);
+            f.grain.merge(&g.grain);
             if !left {
-                f.3.fan()
+                f.grain.fan()
             }
         }
     }
-    for g in &b.0 {
-        if n.contains(&g.0) {
+    for g in &b.fields {
+        if n.contains(&g.name) {
             continue;
         }
-        require(a.field(&g.0).is_err())?;
+        require(a.field(&g.name).is_err())?;
         let mut f = g.clone();
         if !left {
-            f.3.fan()
+            f.grain.fan()
         }
         if kind.outer() {
-            f.1.1 = true;
-            f.2 = f.2.join(&d)
+            f.ty.nullable = true;
+            f.label = f.label.join(&d)
         }
-        t.0.push(f)
+        t.fields.push(f)
     }
     let mut keys = vec![];
     if right {
-        keys.extend_from_slice(&a.3.0)
+        keys.extend_from_slice(&a.grain.keys)
     }
     if left && !kind.outer() {
-        keys.extend_from_slice(&b.3.0)
+        keys.extend_from_slice(&b.grain.keys)
     }
-    for l in &a.3.0 {
-        for r in &b.3.0 {
+    for l in &a.grain.keys {
+        for r in &b.grain.keys {
             let mut k = l.clone();
             k.extend_from_slice(r);
             keys.push(k)
         }
     }
-    t.3 = Grain(keys, (a.3.1 && right) || (!kind.outer() && b.3.1 && left));
+    t.grain = Grain {
+        keys,
+        singleton: (a.grain.singleton && right) || (!kind.outer() && b.grain.singleton && left),
+    };
     Ok(t)
 }
 
@@ -74,7 +77,8 @@ pub fn infer(p: &Program, i: usize, op: &Op) -> Parsed<TableTy> {
 }
 pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed<TableTy> {
     let get = |j: usize| {
-        p.2.get(..i)
+        p.plans
+            .get(..i)
             .and_then(|xs| xs.get(j))
             .map(|q| &q.0)
             .ok_or(Code::Invalid)
@@ -86,7 +90,7 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
         | Op::Declassify(..)
         | Op::Shuffle(_) => return release::transfer(p, i, op, ctx),
         Op::Read(j, arm) => {
-            let s = &p.1.get(*j).ok_or(Code::Invalid)?.1;
+            let s = &p.sources.get(*j).ok_or(Code::Invalid)?.ty;
             match arm {
                 Arm::Ok => s.1.clone(),
                 Arm::Bad => s.2.clone().ok_or(Code::Invalid)?,
@@ -101,17 +105,20 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
             let mut t = get(*a)?.clone();
             let u = get(*b)?;
             require(t.names() == u.names())?;
-            for (f, g) in t.0.iter_mut().zip(&u.0) {
-                require(f.1 == g.1)?;
-                f.2 = f.2.join(&g.2);
-                f.3.merge(&g.3);
-                f.3.fan();
-                f.4 = Gen::Raw
+            for (f, g) in t.fields.iter_mut().zip(&u.fields) {
+                require(f.ty == g.ty)?;
+                f.label = f.label.join(&g.label);
+                f.grain.merge(&g.grain);
+                f.grain.fan();
+                f.generation = Gen::Raw
             }
-            t.2 = t.axes().join(&u.axes());
-            t.1 = t.1.join(&u.1);
-            t.4 = t.4.join(&u.4);
-            t.3 = Grain(vec![], false);
+            t.order = t.axes().join(&u.axes());
+            t.membership = t.membership.join(&u.membership);
+            t.outcome = t.outcome.join(&u.outcome);
+            t.grain = Grain {
+                keys: vec![],
+                singleton: false,
+            };
             t
         }
         Op::Where(j, _)
@@ -127,33 +134,39 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
     };
     match op {
         Op::Where(_, e) => {
-            check_expr(e, &t.0)?;
-            require(e.0 == ScalarTy(Base::Bool, false))?;
-            t.4 = t.4.join(&e.2);
-            t.1 = t.1.join(&e.1);
-            t.2 = t.axes()
+            check_expr(e, &t.fields)?;
+            require(e.ty == ScalarTy::required(Base::Bool))?;
+            t.outcome = t.outcome.join(&e.failure);
+            t.membership = t.membership.join(&e.label);
+            t.order = t.axes()
         }
         Op::Select(_, ns) | Op::Drop(_, ns) | Op::Redact(_, ns) => {
             require(!ns.is_empty())?;
             t.labels(ns)?;
             match op {
                 Op::Select(..) => {
-                    t.0 = ns
+                    t.fields = ns
                         .iter()
                         .map(|n| t.field(n).cloned())
                         .collect::<Parsed<_>>()?
                 }
-                Op::Drop(..) => t.0.retain(|f| !ns.contains(&f.0)),
+                Op::Drop(..) => t.fields.retain(|f| !ns.contains(&f.name)),
                 _ => {
-                    for f in &mut t.0 {
-                        if ns.contains(&f.0) {
-                            *f = Field(
-                                f.0.clone(),
-                                ScalarTy(Base::Text, false),
-                                bottom(),
-                                ColGrain(Risk::Current, vec![Origin(i, vec![])]),
-                                Gen::Raw,
-                            )
+                    for f in &mut t.fields {
+                        if ns.contains(&f.name) {
+                            *f = Field {
+                                name: f.name.clone(),
+                                ty: ScalarTy::required(Base::Text),
+                                label: bottom(),
+                                grain: ColGrain {
+                                    risk: Risk::Current,
+                                    origins: vec![Origin {
+                                        plan: i,
+                                        determinant: vec![],
+                                    }],
+                                },
+                                generation: Gen::Raw,
+                            }
                         }
                     }
                 }
@@ -173,20 +186,20 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
                     *n = new.clone()
                 }
             };
-            for k in &mut t.3.0 {
+            for k in &mut t.grain.keys {
                 for n in k {
                     rename(n)
                 }
             }
-            for f in &mut t.0 {
-                rename(&mut f.0);
-                for o in &mut f.3.1 {
-                    for n in &mut o.1 {
+            for f in &mut t.fields {
+                rename(&mut f.name);
+                for o in &mut f.grain.origins {
+                    for n in &mut o.determinant {
                         rename(n)
                     }
                 }
-                f.3.1.sort_by_cached_key(Wire::render);
-                f.3.1.dedup()
+                f.grain.origins.sort_by_cached_key(Wire::render);
+                f.grain.origins.dedup()
             }
         }
         Op::Derive(j, assign) => {
@@ -195,40 +208,49 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
             let mut intact = original.names();
             for (pos, (n, e)) in assign.iter().enumerate() {
                 require(!assign[..pos].iter().any(|x| x.0 == *n))?;
-                check_expr(e, &original.0)?;
-                t.4 = t.4.join(&e.2);
-                if matches!(&e.4,Term::Field(x) if x==n) {
+                check_expr(e, &original.fields)?;
+                t.outcome = t.outcome.join(&e.failure);
+                if matches!(&e.term,Term::Field(x) if x==n) {
                     continue;
                 }
                 intact.retain(|x| x != n);
-                let generation = match e.4 {
+                let generation = match e.term {
                     Term::Bucket(..) => Gen::Bucketed,
                     Term::Round(..) => Gen::Rounded,
                     Term::Un(Unary::Coarsen, _) => Gen::Coarsened,
                     _ => Gen::Raw,
                 };
-                let mut g = e.3.clone();
-                if g.1.is_empty() {
-                    g.1.push(Origin(i, vec![]))
+                let mut g = e.grain.clone();
+                if g.origins.is_empty() {
+                    g.origins.push(Origin {
+                        plan: i,
+                        determinant: vec![],
+                    })
                 }
-                let f = Field(n.clone(), e.0, e.1.clone(), g, generation);
-                if let Some(old) = t.0.iter_mut().find(|x| x.0 == *n) {
+                let f = Field {
+                    name: n.clone(),
+                    ty: e.ty,
+                    label: e.label.clone(),
+                    grain: g,
+                    generation,
+                };
+                if let Some(old) = t.fields.iter_mut().find(|x| x.name == *n) {
                     *old = f
                 } else {
-                    t.0.push(f)
+                    t.fields.push(f)
                 }
             }
             grain::retain(&mut t, &intact)
         }
         Op::Sort(_, orders) => {
             require(!orders.is_empty())?;
-            t.2 = t
+            t.order = t
                 .axes()
                 .join(&t.labels(&orders.iter().map(|o| o.name().clone()).collect::<Vec<_>>())?)
         }
         Op::Limit(_, n) => {
             t.axes_to(t.axes());
-            t.3.1 |= *n <= 1
+            t.grain.singleton |= *n <= 1
         }
         Op::Distinct(_) | Op::Dedupe(..) => {
             let ns = if let Op::Dedupe(_, ns) = op {
@@ -239,18 +261,18 @@ pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Pars
             require(!ns.is_empty())?;
             t.axes_to(t.axes().join(&t.labels(&ns)?));
             if let Op::Dedupe(j, _) = op {
-                for f in &mut t.0 {
-                    if f.3.0 == Risk::FannedOut && grain::recoverable(p, *j, &f.0, &ns) {
-                        f.3.0 = Risk::Current
+                for f in &mut t.fields {
+                    if f.grain.risk == Risk::FannedOut && grain::recoverable(p, *j, &f.name, &ns) {
+                        f.grain.risk = Risk::Current
                     }
                 }
             }
-            t.3.0.push(ns)
+            t.grain.keys.push(ns)
         }
         _ => (),
     }
-    require(!t.0.is_empty() && t.0.iter().all(|f| identifier(&f.0)))?;
+    require(!t.fields.is_empty() && t.fields.iter().all(|f| identifier(&f.name)))?;
     t.labels(&t.names())?;
-    t.3.normalize();
+    t.grain.normalize();
     Ok(t)
 }

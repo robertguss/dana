@@ -132,7 +132,11 @@ where
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let info = read_parquet_metadata(reader)?;
-    let expected: Vec<(&str, Base)> = source.2.iter().map(|c| (c.1.as_str(), c.2.0)).collect();
+    let expected: Vec<(&str, Base)> = source
+        .columns
+        .iter()
+        .map(|c| (c.raw.as_str(), c.ty.base))
+        .collect();
     let specs = build_leaf_specs(&info, &expected)?;
 
     let mut admit = AdmissionState::with_projection(
@@ -183,9 +187,12 @@ pub fn read_parquet_batches<R: Read + Seek>(
     predicate: Option<&RowGroupPred>,
 ) -> Result<Vec<ColumnBatch>, String> {
     let info = read_parquet_metadata(reader)?;
-    let expected: Vec<(&str, Base)> = fields.iter().map(|f| (f.0.as_str(), f.1.0)).collect();
+    let expected: Vec<(&str, Base)> = fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.base))
+        .collect();
     let specs = build_leaf_specs(&info, &expected)?;
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
     let mut batches = Vec::new();
 
     for rg in &info.meta.row_groups {
@@ -226,9 +233,9 @@ pub fn read_parquet_batches<R: Read + Seek>(
         for _ in 0..rg_rows {
             for (ci, f) in fields.iter().enumerate() {
                 let p = col_iters[ci].next().unwrap_or(Payload::None);
-                let v = crate::ir::Value(f.1, p.clone());
+                let v = crate::ir::Value(f.ty, p.clone());
                 if !v.valid() {
-                    return Err(format!("invalid scalar payload in column '{}'", f.0));
+                    return Err(format!("invalid scalar payload in column '{}'", f.name));
                 }
                 row_buf[ci] = p;
             }

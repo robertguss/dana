@@ -12,7 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub(crate) fn col_pos(t: &TableTy, name: &str) -> Parsed<usize> {
-    t.0.iter().position(|f| f.0 == name).ok_or(Code::Invalid)
+    t.fields
+        .iter()
+        .position(|f| f.name == name)
+        .ok_or(Code::Invalid)
 }
 
 pub(crate) fn col_indices(t: &TableTy, names: &[String]) -> Parsed<Vec<usize>> {
@@ -62,7 +65,7 @@ pub fn eval_sort(
         Ordering::Equal
     });
 
-    emit_reordered(batches, &in_ty.0, &flat_refs, batch_size)
+    emit_reordered(batches, &in_ty.fields, &flat_refs, batch_size)
 }
 
 fn cmp_col_cells(col_a: &Column, ra: usize, col_b: &Column, rb: usize, desc: bool) -> Ordering {
@@ -85,7 +88,7 @@ fn emit_reordered(
     refs: &[(usize, usize)],
     batch_size: usize,
 ) -> Parsed<Vec<ColumnBatch>> {
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
     let mut bb = BatchBuilder::new(tys, batch_size.max(1));
     let mut out = Vec::new();
     for &(bi, r) in refs {
@@ -130,7 +133,7 @@ pub fn eval_shuffle_checked(
         *slot = true;
         refs.push(flat_map[p]);
     }
-    emit_reordered(batches, &in_ty.0, &refs, batch_size)
+    emit_reordered(batches, &in_ty.fields, &refs, batch_size)
 }
 
 pub fn eval_shuffle_live(
@@ -149,7 +152,7 @@ pub fn eval_shuffle_live(
         let j = random_usize_below(i + 1)?;
         refs.swap(i, j);
     }
-    emit_reordered(batches, &in_ty.0, &refs, batch_size)
+    emit_reordered(batches, &in_ty.fields, &refs, batch_size)
         .map_err(|code| format!("shuffle failed: {}", crate::ir::Wire::render(&code)))
 }
 
@@ -190,7 +193,7 @@ impl RightJoinIndex {
         let right_batches = right_batches.into();
         let l_idx = col_indices(left_ty, key_names)?;
         let r_idx = col_indices(right_ty, key_names)?;
-        let r_rest: Vec<usize> = (0..right_ty.0.len())
+        let r_rest: Vec<usize> = (0..right_ty.fields.len())
             .filter(|j| !r_idx.contains(j))
             .collect();
 
@@ -207,7 +210,7 @@ impl RightJoinIndex {
                 }
             }
         }
-        let out_tys = out_ty.0.iter().map(|f| f.1).collect();
+        let out_tys = out_ty.fields.iter().map(|f| f.ty).collect();
         Ok(Self {
             kind,
             right_batches,
@@ -215,7 +218,7 @@ impl RightJoinIndex {
             r_rest,
             r_map,
             out_tys,
-            left_len: left_ty.0.len(),
+            left_len: left_ty.fields.len(),
             batch_size: batch_size.max(1),
         })
     }
@@ -301,7 +304,9 @@ pub fn eval_wider(
 ) -> Parsed<Vec<ColumnBatch>> {
     let a = col_pos(in_ty, name_col)?;
     let b = col_pos(in_ty, val_col)?;
-    let keep: Vec<usize> = (0..in_ty.0.len()).filter(|&i| i != a && i != b).collect();
+    let keep: Vec<usize> = (0..in_ty.fields.len())
+        .filter(|&i| i != a && i != b)
+        .collect();
 
     let mut group_map: HashMap<Box<[u8]>, usize> = HashMap::new();
     let mut rows_out: Vec<Vec<Payload>> = Vec::new();
@@ -339,7 +344,7 @@ pub fn eval_wider(
         }
     }
 
-    let out_tys: Vec<ScalarTy> = out_ty.0.iter().map(|f| f.1).collect();
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
     let mut bb = BatchBuilder::new(out_tys, batch_size.max(1));
     let mut out = Vec::new();
     for r in rows_out {
@@ -363,8 +368,10 @@ pub fn eval_longer_batch(
     melt_cols: &[String],
 ) -> Parsed<Vec<ColumnBatch>> {
     let idx = col_indices(in_ty, melt_cols)?;
-    let keep: Vec<usize> = (0..in_ty.0.len()).filter(|i| !idx.contains(i)).collect();
-    let out_tys: Vec<ScalarTy> = out_ty.0.iter().map(|f| f.1).collect();
+    let keep: Vec<usize> = (0..in_ty.fields.len())
+        .filter(|i| !idx.contains(i))
+        .collect();
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
     let mut bb = BatchBuilder::new(out_tys, (batch.len * melt_cols.len()).max(1));
     let mut out = Vec::new();
     let mut row_buf = Vec::with_capacity(keep.len() + 2);
@@ -413,7 +420,7 @@ pub fn eval_window(
     let compiled_args: Vec<Option<_>> = wins
         .iter()
         .map(|(_, w)| match w.arg() {
-            Some(e) => Ok(Some(compile_expr(e, &in_ty.0)?)),
+            Some(e) => Ok(Some(compile_expr(e, &in_ty.fields)?)),
             None => Ok(None),
         })
         .collect::<Parsed<Vec<_>>>()?;
@@ -479,7 +486,7 @@ pub fn eval_window(
             .iter()
             .map(|(_, win)| match win {
                 Win::RunningSum(e) | Win::RollingMean(e, _) => {
-                    Ok(Some((WindowSum::new(e.0.0)?, 0usize)))
+                    Ok(Some((WindowSum::new(e.ty.base)?, 0usize)))
                 }
                 _ => Ok(None),
             })
@@ -531,10 +538,10 @@ pub fn eval_window(
         }
     }
 
-    let out_tys: Vec<ScalarTy> = out_ty.0.iter().map(|f| f.1).collect();
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
     let mut bb = BatchBuilder::new(out_tys, batch_size.max(1));
     let mut out = Vec::new();
-    let mut row_buf = Vec::with_capacity(out_ty.0.len());
+    let mut row_buf = Vec::with_capacity(out_ty.fields.len());
     for (flat_i, &(bi, r)) in flat_refs.iter().enumerate() {
         row_buf.clear();
         for col in &batches[bi].cols {

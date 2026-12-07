@@ -44,23 +44,23 @@ pub fn reachable(p: &Program, t: &Test) -> BTreeSet<usize> {
 }
 
 pub(crate) fn sink_steps(p: &Program) -> BTreeSet<usize> {
-    ancestors(p, p.3.iter().map(|sink| sink.2).collect())
+    ancestors(p, p.sinks.iter().map(|sink| sink.plan).collect())
 }
 
 fn ancestors(p: &Program, mut needed: BTreeSet<usize>) -> BTreeSet<usize> {
-    for i in (0..p.2.len()).rev() {
+    for i in (0..p.plans.len()).rev() {
         if needed.contains(&i) {
-            needed.extend(p.2[i].1.parents())
+            needed.extend(p.plans[i].1.parents())
         }
     }
     needed
 }
 fn table(rows: &[Vec<Expr>], ty: &TableTy) -> Parsed<()> {
     for r in rows {
-        require(r.len() == ty.0.len())?;
-        for (e, f) in r.iter().zip(&ty.0) {
+        require(r.len() == ty.fields.len())?;
+        for (e, f) in r.iter().zip(&ty.fields) {
             check_expr(e, &[])?;
-            require(e.0.0 == f.1.0 && (!e.0.1 || f.1.1))?
+            require(e.ty.base == f.ty.base && (!e.ty.nullable || f.ty.nullable))?
         }
     }
     Ok(())
@@ -71,15 +71,15 @@ pub fn validate(p: &Program, t: &Test) -> Parsed<()> {
         match a {
             Assertion::Assert(e) => {
                 check_expr(e, &[])?;
-                require(e.0 == ScalarTy(Base::Bool, false))?
+                require(e.ty == ScalarTy::required(Base::Bool))?
             }
-            Assertion::Equal(j, rows) => table(rows, &p.2.get(*j).ok_or(Code::Invalid)?.0)?,
+            Assertion::Equal(j, rows) => table(rows, &p.plans.get(*j).ok_or(Code::Invalid)?.0)?,
         }
     }
     let mut sources = BTreeSet::new();
     let mut secrets = BTreeSet::new();
     for i in reachable(p, t) {
-        match &p.2[i].1 {
+        match &p.plans[i].1 {
             Op::Read(j, _) => {
                 sources.insert(*j);
             }
@@ -93,7 +93,7 @@ pub fn validate(p: &Program, t: &Test) -> Parsed<()> {
         match f {
             Fake::Rows(j, rows) => {
                 require(sources.remove(j))?;
-                table(rows, &p.1[*j].1.1)?
+                table(rows, &p.sources[*j].ty.1)?
             }
             Fake::Secret(key, _) => require(secrets.remove(key))?,
         }

@@ -33,28 +33,28 @@ fn expressions(op: &mut Op) -> Vec<&mut Expr> {
 }
 pub fn pre_clearance(program: &Program) -> Parsed<Program> {
     check::check_header(program, None)?;
-    for (i, s) in program.1.iter().enumerate() {
-        source::source(program, i, s, None)?
+    for (i, s) in program.sources.iter().enumerate() {
+        source::source(program, i, s, None).map_err(check::CheckErr::code)?
     }
     let mut p = program.clone();
-    for i in 0..p.2.len() {
-        let (prev, current) = p.2.split_at_mut(i);
+    for i in 0..p.plans.len() {
+        let (prev, current) = p.plans.split_at_mut(i);
         let op = &mut current[0].1;
         if let Some(&j) = op.parents().first() {
-            let fields = &prev.get(j).ok_or(Code::Invalid)?.0.0;
+            let fields = &prev.get(j).ok_or(Code::Invalid)?.0.fields;
             for e in expressions(op) {
                 annotate(e, fields)?
             }
         }
-        p.2[i].0 = plan::infer(&p, i, &p.2[i].1)?;
+        p.plans[i].0 = plan::infer(&p, i, &p.plans[i].1)?;
     }
-    for s in &mut p.3 {
-        s.1.1 = p.2.get(s.2).ok_or(Code::Invalid)?.0.clone();
+    for s in &mut p.sinks {
+        s.ty.1 = p.plans.get(s.plan).ok_or(Code::Invalid)?.0.clone();
     }
-    for s in &p.3 {
-        integrity::check_sink_shape(&p, s)?;
+    for s in &p.sinks {
+        integrity::check_sink_shape(&p, s).map_err(check::CheckErr::code)?;
     }
-    check::check_tests(&p)?;
+    check::check_tests(&p).map_err(|(_, err)| err.code())?;
     Ok(p)
 }
 pub fn approval_digest(program: &Program) -> Parsed<Digest> {

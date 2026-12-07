@@ -21,9 +21,8 @@ use crate::formats::parquet::ParquetCompression;
 use crate::frontend::check_source;
 use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
-use crate::ir::check::check as ir_check;
 use crate::ir::integrity::job_outcome;
-use crate::ir::{Adapter, Destination, Program, Source, Wire};
+use crate::ir::{Adapter, Destination, Program, Source};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
@@ -63,20 +62,8 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
         d.render(txt)
     })?;
 
-    let mut live_ctx = unit.context.clone();
-    live_ctx.2 = cfg.allow_export;
-    if let Err(code) = ir_check(&unit.program, Some(&live_ctx)) {
-        if code == crate::ir::Code::Denied {
-            return Err(
-                "export denied: regulated output requires --allow-export and matching export grant"
-                    .into(),
-            );
-        }
-        return Err(format!("IR verification failed: {}", Wire::render(&code)));
-    }
-
     let is_protected =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
     if is_protected && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
@@ -120,7 +107,7 @@ fn prepare_runtime_env<'a>(
     } = prepare_resources(program, cfg, false)?;
 
     let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
-    let pending = Rc::new(RefCell::new(PendingCommits::new(program.3.len())));
+    let pending = Rc::new(RefCell::new(PendingCommits::new(program.sinks.len())));
     Ok(PreflightEnv {
         program,
         fs_host,
@@ -200,7 +187,7 @@ impl LiveHost for PreflightEnv<'_> {
             on_bad: &mut forward_bad,
         };
 
-        let res = match &source.1.0 {
+        let res = match &source.ty.0 {
             Adapter::File(rel) => {
                 let host = self
                     .fs_host
@@ -231,11 +218,11 @@ impl LiveHost for PreflightEnv<'_> {
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError> {
         let sink = self
             .program
-            .3
+            .sinks
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
         let db_resolved: Option<(&DbBinding, &EntryLock)> =
-            if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
+            if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
                 let (binding, _) = self
                     .db_resolved
                     .get(conn)
@@ -306,7 +293,7 @@ impl LiveHost for PreflightEnv<'_> {
         let res = self.db_sessions.execute_sql_group(
             binding,
             &locks,
-            &self.program.1,
+            &self.program.sources,
             group,
             &mut forward,
         );

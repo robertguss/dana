@@ -69,7 +69,7 @@ pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<Strin
 
     validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
     let is_protected =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
     let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, is_protected)
         .map_err(|m| sanitize_display(&m))?;
 
@@ -165,7 +165,7 @@ impl LiveSinkWriter for DryRunSinkWriter {
 
 fn has_allow_read_db(ctx: &Context, conn: &str, table: &str) -> bool {
     let target = Target::Db(conn.to_owned(), table.to_owned());
-    ctx.3
+    ctx.grants
         .iter()
         .any(|g| matches!(g, Grant::AllowRead(t, _) if *t == target))
 }
@@ -185,10 +185,10 @@ fn is_public_upsert_diff_allowed(
         && entry_lock.row.is_empty()
         && entry_lock.order.is_empty()
         && entry_lock.columns.iter().all(|c| c.tags.is_empty())
-        && sink.1.1.0.iter().all(|f| f.2.within(&empty))
-        && sink.1.1.1.within(&empty)
-        && sink.1.1.2.within(&empty)
-        && sink.1.1.4.within(&empty)
+        && sink.ty.1.fields.iter().all(|f| f.label.within(&empty))
+        && sink.ty.1.membership.within(&empty)
+        && sink.ty.1.order.within(&empty)
+        && sink.ty.1.outcome.within(&empty)
 }
 
 fn prepare_dry_run_host<'a>(
@@ -204,12 +204,12 @@ fn prepare_dry_run_host<'a>(
     } = prepare_resources(program, cfg, true)?;
 
     let sink_diff_allowed: Vec<bool> = program
-        .3
+        .sinks
         .iter()
         .map(|sink| {
             if is_protected {
                 false
-            } else if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
+            } else if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
                 is_public_upsert_diff_allowed(ctx, cfg.lock.as_ref(), sink, conn, table)
             } else {
                 false
@@ -219,7 +219,7 @@ fn prepare_dry_run_host<'a>(
 
     let plan_analysis = analyze_program(program, cfg.lock.as_ref());
     let collected = Rc::new(RefCell::new(
-        (0..program.3.len())
+        (0..program.sinks.len())
             .map(|_| CollectedSink::default())
             .collect(),
     ));
@@ -251,11 +251,11 @@ fn execute_dry_run_live(
     let empty_clearance = Vec::new();
     let collected_ref = host.collected.borrow();
     let mut out = String::new();
-    for (si, sink) in program.3.iter().enumerate() {
+    for (si, sink) in program.sinks.iter().enumerate() {
         let slot = &collected_ref[si];
         let full_rows =
             (!slot.diff_batches.is_empty()).then(|| batches_to_rows(&slot.diff_batches));
-        let diff = if let Destination::DbUpsert(conn, table, keys) = &sink.1.0 {
+        let diff = if let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 {
             let (binding, _) = host
                 .db_resolved
                 .get(conn)
@@ -317,23 +317,23 @@ fn render_sink_preview_bounded(
     diff: Option<&DryRunUpsertDiff>,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "== {} ==", sanitize_display(&sink.0));
+    let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
     let owned_rows = rows.to_vec();
-    let Some(rendered_rows) = observer_render(&sink.1.1, &owned_rows, clearance, true) else {
+    let Some(rendered_rows) = observer_render(&sink.ty.1, &owned_rows, clearance, true) else {
         out.push_str("[WITHHELD]\n");
         return out;
     };
-    let diff_allowed = sink.1.1.0.iter().all(|f| f.2.within(clearance))
-        && sink.1.1.1.within(clearance)
-        && sink.1.1.2.within(clearance)
-        && sink.1.1.4.within(clearance);
+    let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
+        && sink.ty.1.membership.within(clearance)
+        && sink.ty.1.order.within(clearance)
+        && sink.ty.1.outcome.within(clearance);
     if diff_allowed && let Some(d) = diff {
         let _ = writeln!(
             out,
             "diff: inserts={} updates={} unchanged={}",
             d.inserts, d.updates, d.unchanged
         );
-    } else if matches!(sink.1.0, Destination::DbUpsert(..)) {
+    } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
         out.push_str("diff: [WITHHELD]\n");
     }
     let display_total = total_rows.max(rendered_rows.len());
@@ -367,13 +367,13 @@ fn compute_readonly_upsert_diff(
         .lock
         .and_then(|l| l.lookup_db(conn, table))
         .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
-    let fields = &sink.1.1.0;
+    let fields = &sink.ty.1.fields;
     let key_indices: Vec<usize> = keys
         .iter()
         .map(|k| {
             fields
                 .iter()
-                .position(|f| f.0 == *k)
+                .position(|f| f.name == *k)
                 .ok_or_else(|| format!("db_upsert key '{k}' missing from sink"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -472,7 +472,7 @@ impl LiveHost for DryRunHost<'_> {
             on_bad: &mut forward_bad,
         };
 
-        let res = match &source.1.0 {
+        let res = match &source.ty.0 {
             Adapter::File(rel) => {
                 let host = self
                     .fs_host
@@ -503,25 +503,27 @@ impl LiveHost for DryRunHost<'_> {
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError> {
         let sink = self
             .program
-            .3
+            .sinks
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
-        let key_indices =
-            if let Destination::DbUpsert(_, _, keys) = &sink.1.0 {
-                let idxs =
-                    keys.iter()
-                        .map(|k| {
-                            sink.1.1.0.iter().position(|f| f.0 == *k).ok_or_else(|| {
-                                VmError::Host(format!("db_upsert key '{k}' missing"))
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                Some(idxs)
-            } else {
-                None
-            };
+        let key_indices = if let Destination::DbUpsert(_, _, keys) = &sink.ty.0 {
+            let idxs = keys
+                .iter()
+                .map(|k| {
+                    sink.ty
+                        .1
+                        .fields
+                        .iter()
+                        .position(|f| f.name == *k)
+                        .ok_or_else(|| VmError::Host(format!("db_upsert key '{k}' missing")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(idxs)
+        } else {
+            None
+        };
         let empty = Vec::new();
-        let collect_all_for_sort = !self.is_protected && !sink.1.1.2.within(&empty);
+        let collect_all_for_sort = !self.is_protected && !sink.ty.1.order.within(&empty);
         let collect_diff_batches = !self.is_protected && self.sink_diff_allowed[sink_idx];
         Ok(Box::new(DryRunSinkWriter {
             sink_idx,
@@ -583,7 +585,7 @@ impl LiveHost for DryRunHost<'_> {
         let res = self.db_sessions.execute_sql_group(
             binding,
             &locks,
-            &self.program.1,
+            &self.program.sources,
             group,
             &mut forward,
         );

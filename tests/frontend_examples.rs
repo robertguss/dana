@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn live_env_for(program: &dana::ir::Program, sample: &Environment) -> Result<Environment, String> {
-    let mut inputs = Vec::with_capacity(program.1.len());
-    for idx in 0..program.1.len() {
-        let found = sample.0.iter().find(|inp| match inp {
+    let mut inputs = Vec::with_capacity(program.sources.len());
+    for idx in 0..program.sources.len() {
+        let found = sample.inputs.iter().find(|inp| match inp {
             Input::RowsInput(j, _) => *j == idx,
         });
         let entry = match found {
@@ -19,7 +19,11 @@ fn live_env_for(program: &dana::ir::Program, sample: &Environment) -> Result<Env
         };
         inputs.push(entry);
     }
-    Ok(Environment(inputs, sample.1.clone(), sample.2.clone()))
+    Ok(Environment {
+        inputs,
+        permutations: sample.permutations.clone(),
+        macs: sample.macs.clone(),
+    })
 }
 
 #[test]
@@ -64,7 +68,7 @@ fn examples_check_test_format_and_match_lean_parity() -> Result<(), String> {
         let live = live_env_for(&unit.program, &unit.fixture_environments()[0])?;
         let req_no_export = unit.to_request(live.clone(), false);
         assert_eq!(
-            check(&req_no_export.0, Some(&req_no_export.1)).is_err(),
+            check(&req_no_export.program, Some(&req_no_export.context)).is_err(),
             expect_protected,
             "{path} export gate"
         );

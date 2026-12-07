@@ -56,8 +56,8 @@ where
 {
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
-    let expected_raw: BTreeSet<&str> = source.2.iter().map(|c| c.1.as_str()).collect();
-    let mut payloads = vec![Payload::None; source.2.len()];
+    let expected_raw: BTreeSet<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
+    let mut payloads = vec![Payload::None; source.columns.len()];
     let mut line_buf = Vec::with_capacity(512);
     let mut rec_line = 0usize;
 
@@ -111,8 +111,8 @@ where
     scanner.skip_ws()?;
 
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
-    let expected_raw: BTreeSet<&str> = source.2.iter().map(|c| c.1.as_str()).collect();
-    let mut payloads = vec![Payload::None; source.2.len()];
+    let expected_raw: BTreeSet<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
+    let mut payloads = vec![Payload::None; source.columns.len()];
 
     if scanner.peek_byte()? == Some(b']') {
         let _ = scanner.next_byte()?;
@@ -176,15 +176,15 @@ where
         admit.push_shape_error(rec_line, sinks.on_bad)?;
         return Ok(RowOutcome::Bad);
     }
-    for (ci, col) in source.2.iter().enumerate() {
-        let Some((_, jv)) = pairs.iter().find(|(k, _)| *k == col.1) else {
-            admit.push_decode_error(rec_line, &col.0, sinks.on_bad)?;
+    for (ci, col) in source.columns.iter().enumerate() {
+        let Some((_, jv)) = pairs.iter().find(|(k, _)| *k == col.raw) else {
+            admit.push_decode_error(rec_line, &col.name, sinks.on_bad)?;
             return Ok(RowOutcome::Bad);
         };
-        match json::decode_scalar(jv, col.2) {
+        match json::decode_scalar(jv, col.ty) {
             Ok(v) => payloads[ci] = v.1,
             Err(_) => {
-                admit.push_decode_error(rec_line, &col.0, sinks.on_bad)?;
+                admit.push_decode_error(rec_line, &col.name, sinks.on_bad)?;
                 return Ok(RowOutcome::Bad);
             }
         }
@@ -354,7 +354,7 @@ fn push_json_row(out: &mut String, fields: &[Field], batch: &ColumnBatch, row: u
         if ci > 0 {
             out.push(',');
         }
-        json::write_string(out, &field.0, false);
+        json::write_string(out, &field.name, false);
         out.push(':');
         push_json_cell(out, col, row);
     }

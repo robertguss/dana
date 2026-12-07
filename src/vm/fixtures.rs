@@ -54,13 +54,13 @@ impl LiveHost for FixtureHost<'_> {
             return Err(Code::Invalid.into());
         };
         if let Some(push) = callbacks.on_ok {
-            for batch in ColumnBatch::from_rows(&source.1.1.0, ok, self.batch_size) {
+            for batch in ColumnBatch::from_rows(&source.ty.1.fields, ok, self.batch_size) {
                 push(batch)?;
             }
         }
         if let Some(push) = callbacks.on_bad {
-            let ty = source.1.2.as_ref().ok_or(Code::Invalid)?;
-            for batch in ColumnBatch::from_rows(&ty.0, bad, self.batch_size) {
+            let ty = source.ty.2.as_ref().ok_or(Code::Invalid)?;
+            for batch in ColumnBatch::from_rows(&ty.fields, bad, self.batch_size) {
                 push(batch)?;
             }
         }
@@ -86,7 +86,7 @@ impl LiveHost for FixtureHost<'_> {
     fn macs(&self) -> Option<Rc<[MacEntry]>> {
         match self.bindings {
             FixtureBindings::Local(_) => None,
-            FixtureBindings::Replay(env) => Some(Rc::from(env.2.as_slice())),
+            FixtureBindings::Replay(env) => Some(Rc::from(env.macs.as_slice())),
         }
     }
 
@@ -104,7 +104,10 @@ impl LiveHost for FixtureHost<'_> {
             return Err(Code::Invalid.into());
         };
         let len = batches.iter().map(|batch| batch.len).sum::<usize>();
-        let mut schedules = env.1.iter().filter(|(i, n, _)| *i == step && *n == len);
+        let mut schedules = env
+            .permutations
+            .iter()
+            .filter(|(i, n, _)| *i == step && *n == len);
         let (_, _, permutation) = schedules.next().ok_or(Code::Invalid)?;
         if schedules.next().is_some() {
             return Err(Code::Invalid.into());
@@ -122,7 +125,7 @@ pub fn collect_fixture_outputs(
 ) -> Parsed<Vec<Rows>> {
     let mut host = FixtureHost {
         inputs,
-        outputs: p.3.iter().map(|_| Rc::default()).collect(),
+        outputs: p.sinks.iter().map(|_| Rc::default()).collect(),
         bindings,
         batch_size,
         test_mode,
@@ -132,11 +135,11 @@ pub fn collect_fixture_outputs(
 }
 
 pub fn observation_sink(p: &Program, step: usize) -> Sink {
-    Sink(
-        String::new(),
-        SinkTy(Destination::Stdout, p.2[step].0.clone(), vec![]),
-        step,
-    )
+    Sink {
+        name: String::new(),
+        ty: SinkTy(Destination::Stdout, p.plans[step].0.clone(), vec![]),
+        plan: step,
+    }
 }
 
 pub use crate::oracle::sink::intent as fixture_intent;
@@ -147,16 +150,16 @@ pub fn run_fixture(
     replay: Option<&Environment>,
     batch_size: usize,
 ) -> Parsed<()> {
-    let mut inputs = vec![None; p.1.len()];
-    let mut supplied = replay.map(|env| env.0.iter());
-    for (index, source) in p.1.iter().enumerate() {
+    let mut inputs = vec![None; p.sources.len()];
+    let mut supplied = replay.map(|env| env.inputs.iter());
+    for (index, source) in p.sources.iter().enumerate() {
         let Some(expr_rows) = test.1.iter().find_map(|fake| match fake {
             Fake::Rows(i, rows) if *i == index => Some(rows),
             _ => None,
         }) else {
             continue;
         };
-        let records: Vec<_> = table(expr_rows, &source.1.1)?
+        let records: Vec<_> = table(expr_rows, &source.ty.1)?
             .into_iter()
             .map(Record::Row)
             .collect();
@@ -172,7 +175,7 @@ pub fn run_fixture(
     }
     if supplied.is_some_and(|mut records| records.next().is_some())
         || replay.is_some_and(|env| {
-            env.1
+            env.permutations
                 .iter()
                 .any(|(_, n, rows)| !rows.iter().copied().eq(0..*n))
         })
@@ -181,19 +184,31 @@ pub fn run_fixture(
     }
 
     let needed = reachable(p, test);
-    let mut fixture = Program(p.0.clone(), p.1.clone(), p.2.clone(), vec![], vec![]);
-    let sinks = p.3.iter().filter(|s| needed.contains(&s.2));
-    fixture.3.extend(sinks.cloned());
-    let sink_count = fixture.3.len();
+    let mut fixture = Program {
+        tags: p.tags.clone(),
+        sources: p.sources.clone(),
+        plans: p.plans.clone(),
+        sinks: vec![],
+        tests: vec![],
+    };
+    let sinks = p.sinks.iter().filter(|s| needed.contains(&s.plan));
+    fixture.sinks.extend(sinks.cloned());
+    let sink_count = fixture.sinks.len();
     fixture
-        .3
+        .sinks
         .extend(test.2.iter().filter_map(|assertion| match assertion {
             Assertion::Equal(step, _) => Some(observation_sink(p, *step)),
             Assertion::Assert(_) => None,
         }));
     let bindings = replay.map_or(FixtureBindings::Local(&test.1), FixtureBindings::Replay);
     let outputs = collect_fixture_outputs(&fixture, &inputs, bindings, batch_size, true)?;
-    for (idx, (sink, rows)) in fixture.3.iter().zip(&outputs).take(sink_count).enumerate() {
+    for (idx, (sink, rows)) in fixture
+        .sinks
+        .iter()
+        .zip(&outputs)
+        .take(sink_count)
+        .enumerate()
+    {
         intent(idx, sink, rows)?;
     }
 
@@ -202,7 +217,7 @@ pub fn run_fixture(
         let passed = match assertion {
             Assertion::Assert(e) => eval_expr(e, &[], &[])?.1 == Payload::Bool(true),
             Assertion::Equal(step, rows) => {
-                observed.next().ok_or(Code::Invalid)? == &table(rows, &p.2[*step].0)?
+                observed.next().ok_or(Code::Invalid)? == &table(rows, &p.plans[*step].0)?
             }
         };
         if !passed {

@@ -404,7 +404,7 @@ fn format_table_lit(tbl: &TableLit, indent: usize, out: &mut String) {
 }
 
 fn fmt_ty(ty: ScalarTy) -> String {
-    let b = match ty.0 {
+    let b = match ty.base {
         Base::Int => "Int",
         Base::Decimal => "Decimal",
         Base::Float => "Float",
@@ -415,7 +415,11 @@ fn fmt_ty(ty: ScalarTy) -> String {
         Base::Timestamp => "Timestamp",
         Base::Duration => "Duration",
     };
-    if ty.1 { format!("{b}?") } else { b.into() }
+    if ty.nullable {
+        format!("{b}?")
+    } else {
+        b.into()
+    }
 }
 
 fn fmt_idents(xs: &[Ident]) -> String {

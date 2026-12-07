@@ -13,15 +13,18 @@ fn fixture() -> Parsed<Request> {
 
 #[test]
 fn filter_before_sorting_or_hashing() -> Parsed<()> {
-    let mut t = fixture()?.0.1.remove(0).1.1;
-    let ty = ScalarTy(Base::Text, true);
-    t.0[0].1 = ty;
-    t.0[0].2 = Label(vec![], Trust::Untrusted);
-    t.2.0 = vec!["health".into()];
-    let mut private = t.0[0].clone();
-    private.0 = "private".into();
-    private.2.0 = vec!["pii".into()];
-    t.0.push(private);
+    let mut t = fixture()?.program.sources.remove(0).ty.1;
+    let ty = ScalarTy::optional(Base::Text);
+    t.fields[0].ty = ty;
+    t.fields[0].label = Label {
+        tags: vec![],
+        trust: Trust::Untrusted,
+    };
+    t.order.tags = vec!["health".into()];
+    let mut private = t.fields[0].clone();
+    private.name = "private".into();
+    private.label.tags = vec!["pii".into()];
+    t.fields.push(private);
     let null = Value(ty, Payload::None);
     let text = Value(ty, Payload::Text("abc".into()));
     let rows = vec![
@@ -35,7 +38,7 @@ fn filter_before_sorting_or_hashing() -> Parsed<()> {
         visible,
         vec![handle, handle, r#"(((text true) none) "[REDACTED:pii]")"#]
     );
-    t.1.0 = vec!["health".into()];
+    t.membership.tags = vec!["health".into()];
     assert_eq!(render(&t, &vec![], &vec![], true), None);
     assert_eq!(render(&t, &rows, &vec![], true), None);
     Ok(())

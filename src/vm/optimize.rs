@@ -10,42 +10,44 @@ pub struct ParquetScanOpt {
 
 #[must_use]
 pub fn optimize_parquet_read(p: &Program, source_idx: usize) -> ParquetScanOpt {
-    let Some(src) = p.1.get(source_idx) else {
+    let Some(src) = p.sources.get(source_idx) else {
         return ParquetScanOpt::default();
     };
-    if p.2
+    if p.plans
         .iter()
         .any(|plan| plan.1 == Op::Read(source_idx, Arm::Bad))
     {
         return ParquetScanOpt::default();
     }
 
-    let ok_steps: Vec<usize> =
-        p.2.iter()
-            .enumerate()
-            .filter_map(|(pi, plan)| (plan.1 == Op::Read(source_idx, Arm::Ok)).then_some(pi))
-            .collect();
+    let ok_steps: Vec<usize> = p
+        .plans
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, plan)| (plan.1 == Op::Read(source_idx, Arm::Ok)).then_some(pi))
+        .collect();
     if ok_steps.len() != 1 {
         return ParquetScanOpt::default();
     }
     let read_pi = ok_steps[0];
 
     let needed_names = collect_needed_source_cols(p, src, read_pi);
-    let projected_source_cols = if needed_names.len() < src.2.len() && !needed_names.is_empty() {
-        let idxs: Vec<usize> = src
-            .2
-            .iter()
-            .enumerate()
-            .filter_map(|(ci, col)| needed_names.contains(&col.0).then_some(ci))
-            .collect();
-        if idxs.len() < src.2.len() && !idxs.is_empty() {
-            Some(idxs)
+    let projected_source_cols =
+        if needed_names.len() < src.columns.len() && !needed_names.is_empty() {
+            let idxs: Vec<usize> = src
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(ci, col)| needed_names.contains(&col.name).then_some(ci))
+                .collect();
+            if idxs.len() < src.columns.len() && !idxs.is_empty() {
+                Some(idxs)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     ParquetScanOpt {
         projected_source_cols,
@@ -53,12 +55,17 @@ pub fn optimize_parquet_read(p: &Program, source_idx: usize) -> ParquetScanOpt {
 }
 
 fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTreeSet<String> {
-    let n = p.2.len();
+    let n = p.plans.len();
     let mut demand: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     let mut need_all_upstream = vec![false; n];
 
-    for Sink(_, _, step) in &p.3 {
-        for name in p.2[*step].0.names() {
+    for Sink {
+        name: _,
+        ty: _,
+        plan: step,
+    } in &p.sinks
+    {
+        for name in p.plans[*step].0.names() {
             demand[*step].insert(name);
         }
     }
@@ -69,19 +76,19 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
 
     for pi in (read_pi..n).rev() {
         let mark_all = |dep: usize, demand: &mut [BTreeSet<String>]| {
-            for name in p.2[dep].0.names() {
+            for name in p.plans[dep].0.names() {
                 demand[dep].insert(name);
             }
         };
         if need_all_upstream[pi] {
-            for dep in p.2[pi].1.parents() {
+            for dep in p.plans[pi].1.parents() {
                 need_all_upstream[dep] = true;
                 mark_all(dep, &mut demand);
             }
             continue;
         }
         let needed = demand[pi].clone();
-        match &p.2[pi].1 {
+        match &p.plans[pi].1 {
             Op::Read(..) => {}
             Op::Where(parent, e) => {
                 demand[*parent].extend(needed);
@@ -97,7 +104,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
                 demand[parent].extend(needed);
             }
             Op::Distinct(parent) => {
-                for name in p.2[*parent].0.names() {
+                for name in p.plans[*parent].0.names() {
                     demand[*parent].insert(name);
                 }
             }
@@ -157,7 +164,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
             }
             Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
                 mark_all(*j, &mut demand);
-                if let Op::Summarize(base, _, _) = &p.2[*j].1 {
+                if let Op::Summarize(base, _, _) = &p.plans[*j].1 {
                     demand[*base].insert(person.clone());
                 }
             }
@@ -171,12 +178,12 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
     }
 
     let mut out = demand[read_pi].clone();
-    for col in &src.2 {
-        if let Some(cond) = &col.6 {
+    for col in &src.columns {
+        if let Some(cond) = &col.predicate {
             collect_expr_cols(cond, &mut out);
         }
     }
-    for key in &src.3 {
+    for key in &src.keys {
         for k in key {
             out.insert(k.clone());
         }
@@ -185,7 +192,7 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
 }
 
 fn collect_expr_cols(e: &Expr, out: &mut BTreeSet<String>) {
-    match &e.4 {
+    match &e.term {
         Term::Lit(_) => {}
         Term::Field(n) => {
             out.insert(n.clone());

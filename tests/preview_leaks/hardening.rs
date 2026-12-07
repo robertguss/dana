@@ -488,41 +488,68 @@ fn static_preflight_errors_cli_flags_and_render_defense_in_depth()
     };
     assert!(dry_run_with_config(&cfg_export).is_err());
 
-    let pii_col_upsert = Sink(
-        "up".to_owned(),
-        SinkTy(
+    let pii_col_upsert = Sink {
+        name: "up".to_owned(),
+        ty: SinkTy(
             Destination::DbUpsert("Store".to_owned(), "t".to_owned(), vec!["id".to_owned()]),
-            TableTy(
-                vec![
-                    Field(
-                        "id".to_owned(),
-                        ScalarTy(Base::Int, false),
-                        Label(vec![], Trust::Trusted),
-                        ColGrain(Risk::Current, vec![]),
-                        Gen::Raw,
-                    ),
-                    Field(
-                        "sec".to_owned(),
-                        ScalarTy(Base::Int, false),
-                        Label(vec!["pii".to_owned()], Trust::Trusted),
-                        ColGrain(Risk::Current, vec![]),
-                        Gen::Raw,
-                    ),
+            TableTy {
+                fields: vec![
+                    Field {
+                        name: "id".to_owned(),
+                        ty: ScalarTy::required(Base::Int),
+                        label: Label {
+                            tags: vec![],
+                            trust: Trust::Trusted,
+                        },
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: vec![],
+                        },
+                        generation: Gen::Raw,
+                    },
+                    Field {
+                        name: "sec".to_owned(),
+                        ty: ScalarTy {
+                            base: Base::Int,
+                            nullable: false,
+                        },
+                        label: Label {
+                            tags: vec!["pii".to_owned()],
+                            trust: Trust::Trusted,
+                        },
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: vec![],
+                        },
+                        generation: Gen::Raw,
+                    },
                 ],
-                Label(vec![], Trust::Trusted),
-                Label(vec![], Trust::Trusted),
-                Grain(vec![], false),
-                Label(vec![], Trust::Trusted),
-            ),
+                membership: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                order: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                grain: Grain {
+                    keys: vec![],
+                    singleton: false,
+                },
+                outcome: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+            },
             vec!["pii".to_owned()],
         ),
-        0,
-    );
+        plan: 0,
+    };
     let rendered = render_sink_preview(
         &pii_col_upsert,
         &[vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(1)),
-            Value(ScalarTy(Base::Int, false), Payload::Int(99)),
+            Value(ScalarTy::required(Base::Int), Payload::Int(1)),
+            Value(ScalarTy::required(Base::Int), Payload::Int(99)),
         ]],
         &Vec::new(),
         Some(&DryRunUpsertDiff {

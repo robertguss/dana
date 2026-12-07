@@ -16,16 +16,16 @@ fn hidden(counts: &[usize], keys: &[String], k: usize) -> Vec<bool> {
 }
 
 pub fn suppress(p: &Program, i: usize, bags: &[Bag]) -> Parsed<Rows> {
-    let Plan(out, op) = &p.2[i];
+    let Plan(out, op) = &p.plans[i];
     let (j, k, person, drop, cols) = match op {
         Op::Groups(j, k, n, m) => (*j, *k, n, *m == Mode::Drop, None),
         Op::Cells(j, k, n, cols) => (*j, *k, n, false, Some(cols)),
         _ => return Err(Code::Invalid),
     };
-    let Op::Summarize(base, names, aggs) = &p.2[j].1 else {
+    let Op::Summarize(base, names, aggs) = &p.plans[j].1 else {
         return Err(Code::Invalid);
     };
-    let t = &p.2[*base].0;
+    let t = &p.plans[*base].0;
     let idx = indices(t, names)?;
     let id = pos(t, person)?;
     let summary = &bags[j].1;
@@ -45,7 +45,7 @@ pub fn suppress(p: &Program, i: usize, bags: &[Bag]) -> Parsed<Rows> {
                 let contributes = match a.arg() {
                     None => true,
                     Some(e) => {
-                        let v = eval_expr(e, &t.0, r)?.1;
+                        let v = eval_expr(e, &t.fields, r)?.1;
                         v != Payload::None
                             && (!matches!(a, Agg::CountIf(_)) || v == Payload::Bool(true))
                     }
@@ -72,7 +72,7 @@ pub fn suppress(p: &Program, i: usize, bags: &[Bag]) -> Parsed<Rows> {
         let mut r = row.clone();
         for (m, (n, _)) in aggs.iter().enumerate() {
             let col = names.len() + m;
-            r[col].0 = out.0[col].1;
+            r[col].0 = out.fields[col].ty;
             if !drop && cols.map_or(hide, |cs| cs.contains(n) && flags[m + 1][g]) {
                 r[col].1 = Payload::None
             }

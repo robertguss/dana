@@ -406,7 +406,7 @@ sink up = db_upsert(Store, "target_tbl", key: .id, allows: [pii]) from payload
         conn_pg_a.query_batches(
             "SELECT COUNT(*) FROM target_tbl",
             &[],
-            &[ScalarTy(Base::Int, false)],
+            &[ScalarTy::required(Base::Int)],
             &mut |b| {
                 count_pg_a = match b.cols[0].get_payload(0) {
                     Payload::Int(n) => n,
@@ -418,58 +418,85 @@ sink up = db_upsert(Store, "target_tbl", key: .id, allows: [pii]) from payload
         assert_eq!(count_pg_a, 0);
     }
 
-    let hidden_order_sink = Sink(
-        "s".to_owned(),
-        SinkTy(
+    let hidden_order_sink = Sink {
+        name: "s".to_owned(),
+        ty: SinkTy(
             Destination::Stdout,
-            TableTy(
-                vec![
-                    Field(
-                        "id".to_owned(),
-                        ScalarTy(Base::Int, false),
-                        Label(vec![], Trust::Trusted),
-                        ColGrain(Risk::Current, vec![]),
-                        Gen::Raw,
-                    ),
-                    Field(
-                        "ssn".to_owned(),
-                        ScalarTy(Base::Text, true),
-                        Label(vec!["pii".to_owned()], Trust::Untrusted),
-                        ColGrain(Risk::Current, vec![]),
-                        Gen::Raw,
-                    ),
+            TableTy {
+                fields: vec![
+                    Field {
+                        name: "id".to_owned(),
+                        ty: ScalarTy::required(Base::Int),
+                        label: Label {
+                            tags: vec![],
+                            trust: Trust::Trusted,
+                        },
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: vec![],
+                        },
+                        generation: Gen::Raw,
+                    },
+                    Field {
+                        name: "ssn".to_owned(),
+                        ty: ScalarTy {
+                            base: Base::Text,
+                            nullable: true,
+                        },
+                        label: Label {
+                            tags: vec!["pii".to_owned()],
+                            trust: Trust::Untrusted,
+                        },
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: vec![],
+                        },
+                        generation: Gen::Raw,
+                    },
                 ],
-                Label(vec![], Trust::Trusted),
-                Label(vec!["pii".to_owned()], Trust::Trusted),
-                Grain(vec![], false),
-                Label(vec![], Trust::Trusted),
-            ),
+                membership: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                order: Label {
+                    tags: vec!["pii".to_owned()],
+                    trust: Trust::Trusted,
+                },
+                grain: Grain {
+                    keys: vec![],
+                    singleton: false,
+                },
+                outcome: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+            },
             vec![],
         ),
-        0,
-    );
+        plan: 0,
+    };
     let order_1 = vec![
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(1)),
-            Value(ScalarTy(Base::Text, true), Payload::None),
+            Value(ScalarTy::required(Base::Int), Payload::Int(1)),
+            Value(ScalarTy::optional(Base::Text), Payload::None),
         ],
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(2)),
+            Value(ScalarTy::required(Base::Int), Payload::Int(2)),
             Value(
-                ScalarTy(Base::Text, true),
+                ScalarTy::optional(Base::Text),
                 Payload::Text("999-99-9999".to_owned()),
             ),
         ],
     ];
     let order_2 = vec![
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(2)),
-            Value(ScalarTy(Base::Text, true), Payload::None),
+            Value(ScalarTy::required(Base::Int), Payload::Int(2)),
+            Value(ScalarTy::optional(Base::Text), Payload::None),
         ],
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(1)),
+            Value(ScalarTy::required(Base::Int), Payload::Int(1)),
             Value(
-                ScalarTy(Base::Text, true),
+                ScalarTy::optional(Base::Text),
                 Payload::Text("111-11-1111".to_owned()),
             ),
         ],
@@ -615,7 +642,7 @@ sink s_file = file("never_created.csv", sanitize_formulas: true, allows: []) fro
         pgc.query_batches(
             "SELECT COUNT(*) FROM dst",
             &[],
-            &[ScalarTy(Base::Int, false)],
+            &[ScalarTy::required(Base::Int)],
             &mut |b| {
                 cnt = match b.cols[0].get_payload(0) {
                     Payload::Int(n) => n,

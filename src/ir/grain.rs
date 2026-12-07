@@ -2,22 +2,26 @@
 use super::*;
 impl Grain {
     pub fn covers(&self, names: &[String]) -> bool {
-        self.1 || self.0.iter().any(|k| k.iter().all(|n| names.contains(n)))
+        self.singleton
+            || self
+                .keys
+                .iter()
+                .any(|k| k.iter().all(|n| names.contains(n)))
     }
     pub fn normalize(&mut self) {
-        if self.1 || self.0.iter().any(Vec::is_empty) {
-            self.1 = true;
-            self.0 = vec![vec![]];
+        if self.singleton || self.keys.iter().any(Vec::is_empty) {
+            self.singleton = true;
+            self.keys = vec![vec![]];
             return;
         }
-        for k in &mut self.0 {
+        for k in &mut self.keys {
             k.sort();
             k.dedup()
         }
-        self.0.sort_by_cached_key(Wire::render);
-        self.0.dedup();
-        let keys = self.0.clone();
-        self.0.retain(|k| {
+        self.keys.sort_by_cached_key(Wire::render);
+        self.keys.dedup();
+        let keys = self.keys.clone();
+        self.keys.retain(|k| {
             !keys
                 .iter()
                 .any(|j| j.len() < k.len() && j.iter().all(|n| k.contains(n)))
@@ -26,25 +30,25 @@ impl Grain {
 }
 impl ColGrain {
     pub fn fan(&mut self) {
-        self.0 = self.0.max(Risk::FannedOut)
+        self.risk = self.risk.max(Risk::FannedOut)
     }
     pub fn merge(&mut self, b: &Self) {
-        self.0 = self.0.max(b.0);
-        self.1.extend_from_slice(&b.1);
-        self.1.sort_by_cached_key(Wire::render);
-        self.1.dedup()
+        self.risk = self.risk.max(b.risk);
+        self.origins.extend_from_slice(&b.origins);
+        self.origins.sort_by_cached_key(Wire::render);
+        self.origins.dedup()
     }
 }
 pub fn retain(t: &mut TableTy, names: &[String]) {
-    t.3.0.retain(|k| k.iter().all(|n| names.contains(n)));
-    for f in &mut t.0 {
-        for o in &mut f.3.1 {
-            if !o.1.iter().all(|n| names.contains(n)) {
-                o.1.clear()
+    t.grain.keys.retain(|k| k.iter().all(|n| names.contains(n)));
+    for f in &mut t.fields {
+        for o in &mut f.grain.origins {
+            if !o.determinant.iter().all(|n| names.contains(n)) {
+                o.determinant.clear()
             }
         }
-        f.3.1.sort_by_cached_key(Wire::render);
-        f.3.1.dedup()
+        f.grain.origins.sort_by_cached_key(Wire::render);
+        f.grain.origins.dedup()
     }
 }
 
@@ -52,24 +56,29 @@ pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> b
     let mut n = name.to_owned();
     let mut key = names.to_vec();
     let mut domain = None;
-    for _ in 0..p.2.len() {
-        let Some(q) = p.2.get(i) else { return false };
-        let Ok(f) = q.0.field(&n) else { return false };
-        let Some(first) = f.3.1.first() else {
+    for _ in 0..p.plans.len() {
+        let Some(q) = p.plans.get(i) else {
             return false;
         };
-        let origin = *domain.get_or_insert(first.0);
+        let Ok(f) = q.0.field(&n) else { return false };
+        let Some(first) = f.grain.origins.first() else {
+            return false;
+        };
+        let origin = *domain.get_or_insert(first.plan);
         let same = |k: &[String]| k.len() == key.len() && key.iter().all(|x| k.contains(x));
         if key.is_empty()
             || key.iter().any(|x| q.0.field(x).is_err())
-            || !f.3.1.iter().all(|o| o.0 == origin)
-            || !f.3.1.iter().any(|o| same(&o.1))
+            || !f.grain.origins.iter().all(|o| o.plan == origin)
+            || !f.grain.origins.iter().any(|o| same(&o.determinant))
         {
             return false;
         }
         i = match &q.1 {
             Op::Read(j, Arm::Ok) => {
-                return i == origin && p.1.get(*j).is_some_and(|s| s.3.iter().any(|k| same(k)));
+                return i == origin
+                    && p.sources
+                        .get(*j)
+                        .is_some_and(|s| s.keys.iter().any(|k| same(k)));
             }
             Op::Rename(j, pairs) => {
                 for x in std::iter::once(&mut n).chain(&mut key) {
@@ -83,7 +92,7 @@ pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> b
                 if ns.contains(&n) && !matches!(kind, Kind::Semi | Kind::Anti) {
                     return false;
                 }
-                if p.2.get(*a).is_some_and(|q| q.0.field(&n).is_ok()) {
+                if p.plans.get(*a).is_some_and(|q| q.0.field(&n).is_ok()) {
                     *a
                 } else {
                     *b
@@ -91,12 +100,14 @@ pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> b
             }
             Op::Derive(j, xs) => {
                 for (k, e) in xs {
-                    if key.contains(k) && !matches!(&e.4,Term::Field(old) if old == k) {
+                    if key.contains(k) && !matches!(&e.term,Term::Field(old) if old == k) {
                         return false;
                     }
                 }
                 if let Some((_, e)) = xs.iter().find(|a| a.0 == n) {
-                    let Term::Field(old) = &e.4 else { return false };
+                    let Term::Field(old) = &e.term else {
+                        return false;
+                    };
                     n = old.clone();
                 }
                 *j

@@ -159,15 +159,15 @@ impl DeriveConsumer {
     ) -> Result<Self, VmError> {
         let mut slots = Vec::with_capacity(assign.len());
         for (name, e) in assign {
-            let ce = compile_expr(e, &in_ty.0)?;
+            let ce = compile_expr(e, &in_ty.fields)?;
             let pos = col_pos(out_ty, name)?;
             slots.push((pos, ce));
         }
-        let out_tys = out_ty.0.iter().map(|f| f.1).collect();
+        let out_tys = out_ty.fields.iter().map(|f| f.ty).collect();
         Ok(Self {
             slots,
             out_tys,
-            base_len: in_ty.0.len(),
+            base_len: in_ty.fields.len(),
             next,
         })
     }
@@ -190,7 +190,10 @@ impl BatchConsumer for DeriveConsumer {
 
         let mut cols = batch.cols;
         cols.resize_with(self.out_tys.len(), || {
-            Column::empty(ScalarTy(crate::ir::Base::Int, false))
+            Column::empty(ScalarTy {
+                base: crate::ir::Base::Int,
+                nullable: false,
+            })
         });
         let _ = self.base_len;
         for ((pos, _), builder) in self.slots.iter().zip(derived_builders) {
@@ -256,8 +259,8 @@ impl RedactConsumer {
         let indices = col_indices(in_ty, cols)?;
         let mut tys = Vec::with_capacity(indices.len());
         for &k in &indices {
-            let ty = out_ty.0.get(k).ok_or(Code::Invalid)?.1;
-            if ty != ScalarTy(Base::Text, false) {
+            let ty = out_ty.fields.get(k).ok_or(Code::Invalid)?.ty;
+            if ty != (ScalarTy::required(Base::Text)) {
                 return Err(VmError::Code(Code::Invalid));
             }
             tys.push(ty);
@@ -306,14 +309,14 @@ impl PseudonymizeConsumer {
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
-        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
-        if out_col_ty != ScalarTy(Base::Text, false) {
+        let out_col_ty = out_ty.fields.get(col_idx).ok_or(Code::Invalid)?.ty;
+        if out_col_ty != (ScalarTy::required(Base::Text)) {
             return Err(VmError::Code(Code::Invalid));
         }
         Ok(Self {
             col_idx,
             col_name: col_name.to_owned(),
-            in_ty: in_ty.0[col_idx].1,
+            in_ty: in_ty.fields[col_idx].ty,
             out_ty: out_col_ty,
             key_name,
             version,
@@ -333,14 +336,14 @@ impl PseudonymizeConsumer {
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
-        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
-        if out_col_ty != ScalarTy(Base::Text, false) {
+        let out_col_ty = out_ty.fields.get(col_idx).ok_or(Code::Invalid)?.ty;
+        if out_col_ty != (ScalarTy::required(Base::Text)) {
             return Err(VmError::Code(Code::Invalid));
         }
         Ok(Self {
             col_idx,
             col_name: col_name.to_owned(),
-            in_ty: in_ty.0[col_idx].1,
+            in_ty: in_ty.fields[col_idx].ty,
             out_ty: out_col_ty,
             key_name,
             version,
@@ -442,9 +445,9 @@ impl DedupeConsumer {
     ) -> Result<Self, VmError> {
         let key_indices = match keys {
             Some(ns) => col_indices(in_ty, ns)?,
-            None => (0..in_ty.0.len()).collect(),
+            None => (0..in_ty.fields.len()).collect(),
         };
-        let tys: Vec<ScalarTy> = in_ty.0.iter().map(|f| f.1).collect();
+        let tys: Vec<ScalarTy> = in_ty.fields.iter().map(|f| f.ty).collect();
         Ok(Self {
             key_indices,
             tys: tys.clone(),

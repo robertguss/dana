@@ -68,13 +68,19 @@ fn request() -> String {
 
 fn closed(ty: dana::ir::Base, term: dana::ir::Term) -> dana::ir::Expr {
     use dana::ir::{check::bottom, *};
-    Expr(
-        ScalarTy(ty, false),
-        bottom(),
-        bottom(),
-        ColGrain(Risk::Current, vec![]),
+    Expr {
+        ty: ScalarTy {
+            base: ty,
+            nullable: false,
+        },
+        label: bottom(),
+        failure: bottom(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
         term,
-    )
+    }
 }
 
 #[test]
@@ -97,7 +103,7 @@ fn randomized_scalar_and_file_jobs() -> std::result::Result<(), Box<dyn std::err
     let int = |n| {
         closed(
             Base::Int,
-            Term::Lit(Value(ScalarTy(Base::Int, false), Payload::Int(n))),
+            Term::Lit(Value(ScalarTy::required(Base::Int), Payload::Int(n))),
         )
     };
     for i in 0..320 {
@@ -119,27 +125,37 @@ fn randomized_scalar_and_file_jobs() -> std::result::Result<(), Box<dyn std::err
         );
         let invalid = i % 7 == 0;
         if invalid {
-            assertion.1.0.push("pii".into())
+            assertion.label.tags.push("pii".into())
         }
         let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
-        r.0.4.push(Test(
+        r.program.tests.push(Test(
             format!("case {i}"),
             vec![],
             vec![Assertion::Assert(assertion)],
         ));
-        r.3.push(Environment(vec![], vec![], vec![]));
+        r.tests.push(Environment {
+            inputs: vec![],
+            permutations: vec![],
+            macs: vec![],
+        });
         let mut rows = vec![];
         for _ in 0..next() % 5 {
             rows.push(vec![Value(
-                ScalarTy(Base::Int, false),
+                ScalarTy::required(Base::Int),
                 Payload::Int(sample(next())),
             )])
         }
-        r.2.0[0] = Input::RowsInput(0, rows.iter().cloned().map(Record::Row).collect());
+        r.live.inputs[0] = Input::RowsInput(0, rows.iter().cloned().map(Record::Row).collect());
         let expected = if invalid {
             Result::Error(Code::Invalid, check::bottom())
         } else if want.is_none() {
-            Result::Error(Code::Arithmetic, Label(vec![], Trust::Untrusted))
+            Result::Error(
+                Code::Arithmetic,
+                Label {
+                    tags: vec![],
+                    trust: Trust::Untrusted,
+                },
+            )
         } else {
             Result::Ok(vec![(0, rows), (1, vec![])], vec![], vec![true])
         };
@@ -157,29 +173,29 @@ fn randomized_scalar_and_file_jobs() -> std::result::Result<(), Box<dyn std::err
 }
 
 fn append(p: &mut dana::ir::Program, op: dana::ir::Op) -> dana::ir::Parsed<usize> {
-    let i = p.2.len();
+    let i = p.plans.len();
     let t = dana::ir::plan::infer(p, i, &op)?;
-    p.2.push(dana::ir::Plan(t, op));
+    p.plans.push(dana::ir::Plan(t, op));
     Ok(i)
 }
 
 fn field(f: &dana::ir::Field) -> dana::ir::Expr {
     use dana::ir::*;
-    Expr(
-        f.1,
-        f.2.clone(),
-        check::bottom(),
-        f.3.clone(),
-        Term::Field(f.0.clone()),
-    )
+    Expr {
+        ty: f.ty,
+        label: f.label.clone(),
+        failure: check::bottom(),
+        grain: f.grain.clone(),
+        term: Term::Field(f.name.clone()),
+    }
 }
 
 #[test]
 fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
     let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
-    let p = &mut r.0;
-    let x = field(&p.2[0].0.0[0]);
+    let p = &mut r.program;
+    let x = field(&p.plans[0].0.fields[0]);
     let aggs = vec![
         Agg::Count,
         Agg::CountDistinct(x.clone()),
@@ -230,7 +246,7 @@ fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Err
     ] {
         append(p, Op::Join(k, a, b, names.clone())).map_err(|_| "join")?;
     }
-    let copy = field(&p.2[distinct].0.0[0]);
+    let copy = field(&p.plans[distinct].0.fields[0]);
     let distinct =
         append(p, Op::Derive(distinct, vec![("key".into(), copy)])).map_err(|_| "derive")?;
     let long = append(
@@ -248,9 +264,9 @@ fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Err
     ] {
         let rows = values
             .iter()
-            .map(|&n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
+            .map(|&n| Record::Row(vec![Value(ScalarTy::required(Base::Int), Payload::Int(n))]))
             .collect();
-        r.2.0[0] = Input::RowsInput(0, rows);
+        r.live.inputs[0] = Input::RowsInput(0, rows);
         let expected = dana::oracle::eval(r.clone());
         if values == [i64::MAX, 1] {
             assert!(matches!(expected, Result::Error(Code::Arithmetic, _)))
@@ -281,18 +297,19 @@ fn suppression_is_complementary_without_approval()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
     let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
-    r.0.1[0].2[0].5 = true;
-    let x = field(&r.0.2[0].0.0[0]);
-    let group = Expr(
-        x.0,
-        x.1.clone(),
-        x.2.clone(),
-        x.3.clone(),
-        Term::Bucket(Box::new(x), 10),
-    );
-    let d = append(&mut r.0, Op::Derive(0, vec![("g".into(), group)])).map_err(|_| "derive")?;
+    r.program.sources[0].columns[0].person = true;
+    let x = field(&r.program.plans[0].0.fields[0]);
+    let group = Expr {
+        ty: x.ty,
+        label: x.label.clone(),
+        failure: x.failure.clone(),
+        grain: x.grain.clone(),
+        term: Term::Bucket(Box::new(x), 10),
+    };
+    let d =
+        append(&mut r.program, Op::Derive(0, vec![("g".into(), group)])).map_err(|_| "derive")?;
     let s = append(
-        &mut r.0,
+        &mut r.program,
         Op::Summarize(d, vec!["g".into()], vec![("n".into(), Agg::Count)]),
     )
     .map_err(|_| "summary")?;
@@ -301,13 +318,13 @@ fn suppression_is_complementary_without_approval()
         Op::Groups(s, 5, "id".into(), Mode::Mask),
         Op::Cells(s, 5, "id".into(), vec!["n".into()]),
     ] {
-        append(&mut r.0, op).map_err(|_| "suppression")?;
+        append(&mut r.program, op).map_err(|_| "suppression")?;
     }
     let rows = [0, 0, 0, 0, 0, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24]
         .into_iter()
-        .map(|n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
+        .map(|n| Record::Row(vec![Value(ScalarTy::required(Base::Int), Payload::Int(n))]))
         .collect();
-    r.2.0[0] = Input::RowsInput(0, rows);
+    r.live.inputs[0] = Input::RowsInput(0, rows);
     let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("suppression rejected".into());
@@ -325,7 +342,7 @@ fn suppression_is_complementary_without_approval()
         "ok\n",
         &String::from_utf8(encode(&expected))?,
     )?;
-    r.0.1[0].2[0].5 = false;
+    r.program.sources[0].columns[0].person = false;
     let invalid = "(error 2.0 invalid (() trusted))\n";
     compare(&String::from_utf8(encode(&r))?, invalid, invalid)?;
     Ok(())
@@ -336,7 +353,7 @@ fn parity(
     expected: dana::ir::Result,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
-    let checked = match check::check(&r.0, Some(&r.1)) {
+    let checked = match check::check(&r.program, Some(&r.context)) {
         Ok(()) => "ok\n".into(),
         Err(code) => String::from_utf8(encode(&Result::Error(code, check::bottom())))?,
     };
@@ -357,27 +374,30 @@ fn database_admission_and_grants() -> std::result::Result<(), Box<dyn std::error
     use dana::ir::*;
     let mut r = base_request()?;
     let l = check::bottom();
-    let s = &mut r.0.1[0];
-    s.1.0 = Adapter::Db("store".into(), "items".into());
-    s.1.2 = None;
-    s.3 = vec![vec!["id".into()]];
-    s.1.1.1 = l.clone();
-    s.1.1.2 = l.clone();
-    s.1.1.4 = l.clone();
-    s.1.1.3 = Grain(s.3.clone(), false);
-    s.1.1.0[0].3.1[0].1 = s.3[0].clone();
-    let x = field(&s.1.1.0[0]);
-    let int = |n| Value(ScalarTy(Base::Int, false), Payload::Int(n));
+    let s = &mut r.program.sources[0];
+    s.ty.0 = Adapter::Db("store".into(), "items".into());
+    s.ty.2 = None;
+    s.keys = vec![vec!["id".into()]];
+    s.ty.1.membership = l.clone();
+    s.ty.1.order = l.clone();
+    s.ty.1.outcome = l.clone();
+    s.ty.1.grain = Grain {
+        keys: s.keys.clone(),
+        singleton: false,
+    };
+    s.ty.1.fields[0].grain.origins[0].determinant = s.keys[0].clone();
+    let x = field(&s.ty.1.fields[0]);
+    let int = |n| Value(ScalarTy::required(Base::Int), Payload::Int(n));
     let zero = closed(Base::Int, Term::Lit(int(0)));
-    s.2[0].6 = Some(Expr(
-        ScalarTy(Base::Bool, false),
-        l.clone(),
-        l.clone(),
-        x.3.clone(),
-        Term::Bin(Binary::Gt, Box::new(x), Box::new(zero)),
-    ));
-    r.0.2 = vec![Plan(s.1.1.clone(), Op::Read(0, Arm::Ok))];
-    r.1.3 = vec![Grant::AllowRead(
+    s.columns[0].predicate = Some(Expr {
+        ty: ScalarTy::required(Base::Bool),
+        label: l.clone(),
+        failure: l.clone(),
+        grain: x.grain.clone(),
+        term: Term::Bin(Binary::Gt, Box::new(x), Box::new(zero)),
+    });
+    r.program.plans = vec![Plan(s.ty.1.clone(), Op::Read(0, Arm::Ok))];
+    r.context.grants = vec![Grant::AllowRead(
         Target::Db("store".into(), "items".into()),
         vec![],
     )];
@@ -391,21 +411,21 @@ fn database_admission_and_grants() -> std::result::Result<(), Box<dyn std::error
         (vec![row(0)], Code::Constraint),
         (vec![row(1), row(1)], Code::Duplicate),
     ] {
-        r.2.0 = vec![Input::RowsInput(0, records)];
+        r.live.inputs = vec![Input::RowsInput(0, records)];
         parity(&r, Result::Error(code, l.clone()))?;
     }
-    r.2.0 = vec![Input::RowsInput(0, vec![row(2), row(1)])];
+    r.live.inputs = vec![Input::RowsInput(0, vec![row(2), row(1)])];
     let rows = vec![vec![int(1)], vec![int(2)]];
-    r.0.3.push(Sink(
-        "write".into(),
-        SinkTy(
+    r.program.sinks.push(Sink {
+        name: "write".into(),
+        ty: SinkTy(
             Destination::DbUpsert("store".into(), "out".into(), vec!["id".into()]),
-            r.0.2[0].0.clone(),
+            r.program.plans[0].0.clone(),
             vec![],
         ),
-        0,
-    ));
-    r.1.3.push(Grant::AllowWrite(
+        plan: 0,
+    });
+    r.context.grants.push(Grant::AllowWrite(
         Target::Db("store".into(), "out".into()),
         vec![],
     ));
@@ -413,7 +433,7 @@ fn database_admission_and_grants() -> std::result::Result<(), Box<dyn std::error
         &r,
         Result::Ok(vec![(0, rows.clone())], vec![Intent(0, rows)], vec![]),
     )?;
-    r.1.3.clear();
+    r.context.grants.clear();
     parity(&r, Result::Error(Code::Denied, l))?;
     Ok(())
 }
@@ -422,11 +442,14 @@ fn database_admission_and_grants() -> std::result::Result<(), Box<dyn std::error
 fn protected_assertions_and_invalid_pivot() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
     let mut r = base_request()?;
-    let l = Label(vec![], Trust::Untrusted);
+    let l = Label {
+        tags: vec![],
+        trust: Trust::Untrusted,
+    };
     let text = closed(
         Base::Text,
         Term::Lit(Value(
-            ScalarTy(Base::Text, false),
+            ScalarTy::required(Base::Text),
             Payload::Text("bad token".into()),
         )),
     );
@@ -438,29 +461,34 @@ fn protected_assertions_and_invalid_pivot() -> std::result::Result<(), Box<dyn s
         Base::Bool,
         Term::Bin(Binary::Eq, Box::new(token), Box::new(text)),
     );
-    r.0.4
+    r.program
+        .tests
         .push(Test("token".into(), vec![], vec![Assertion::Assert(eq)]));
-    r.3.push(Environment(vec![], vec![], vec![]));
+    r.tests.push(Environment {
+        inputs: vec![],
+        permutations: vec![],
+        macs: vec![],
+    });
     parity(&r, Result::Error(Code::Validation, l.clone()))?;
-    r.0.4[0].2[0] = Assertion::Assert(closed(
+    r.program.tests[0].2[0] = Assertion::Assert(closed(
         Base::Bool,
-        Term::Lit(Value(ScalarTy(Base::Bool, false), Payload::Bool(false))),
+        Term::Lit(Value(ScalarTy::required(Base::Bool), Payload::Bool(false))),
     ));
     parity(&r, Result::Error(Code::Assertion, l.clone()))?;
     let j = append(
-        &mut r.0,
+        &mut r.program,
         Op::Longer(0, vec!["id".into()], "kind".into(), "v".into()),
     )
     .map_err(|_| "longer")?;
     append(
-        &mut r.0,
+        &mut r.program,
         Op::Wider(j, "kind".into(), "v".into(), vec!["other".into()]),
     )
     .map_err(|_| "wider")?;
-    r.2.0[0] = Input::RowsInput(
+    r.live.inputs[0] = Input::RowsInput(
         0,
         vec![Record::Row(vec![Value(
-            ScalarTy(Base::Int, false),
+            ScalarTy::required(Base::Int),
             Payload::Int(1),
         )])],
     );
@@ -474,40 +502,48 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     use dana::ir::*;
     let mut r = base_request()?;
     let tags = vec!["pii".to_string()];
-    let l = Label(tags.clone(), Trust::Untrusted);
-    let s = &mut r.0.1[0];
-    s.2[0].3 = l.clone();
-    s.1.1.0[0].2 = l.clone();
-    if let Grant::AllowRead(_, ts) = &mut r.1.3[0] {
+    let l = Label {
+        tags: tags.clone(),
+        trust: Trust::Untrusted,
+    };
+    let s = &mut r.program.sources[0];
+    s.columns[0].label = l.clone();
+    s.ty.1.fields[0].label = l.clone();
+    if let Grant::AllowRead(_, ts) = &mut r.context.grants[0] {
         *ts = tags.clone()
     }
-    let b = s.1.2.as_mut().ok_or("bad")?;
-    for f in &mut b.0 {
-        f.2 = l.clone()
+    let b = s.ty.2.as_mut().ok_or("bad")?;
+    for f in &mut b.fields {
+        f.label = l.clone()
     }
-    for t in [&mut s.1.1, &mut *b] {
-        t.1 = l.clone();
-        t.2 = l.clone();
-        t.4 = l.clone()
+    for t in [&mut s.ty.1, &mut *b] {
+        t.membership = l.clone();
+        t.order = l.clone();
+        t.outcome = l.clone()
     }
-    r.0.2[0].0 = s.1.1.clone();
-    r.0.2[1].0 = b.clone();
-    let v = Value(ScalarTy(Base::Int, false), Payload::Int(11));
-    r.2.0[0] = Input::RowsInput(0, vec![Record::Row(vec![v.clone()])]);
-    r.1.3.push(Grant::AllowSecret("k".into()));
-    let j = append(&mut r.0, Op::Pseudonymize(0, "id".into(), "k".into(), 1)).map_err(|_| "mac")?;
-    let k = append(&mut r.0, Op::Shuffle(j)).map_err(|_| "shuffle")?;
-    let digest = approval::approval_digest(&r.0).map_err(|_| "digest")?;
-    r.1.4 = vec![
+    r.program.plans[0].0 = s.ty.1.clone();
+    r.program.plans[1].0 = b.clone();
+    let v = Value(ScalarTy::required(Base::Int), Payload::Int(11));
+    r.live.inputs[0] = Input::RowsInput(0, vec![Record::Row(vec![v.clone()])]);
+    r.context.grants.push(Grant::AllowSecret("k".into()));
+    let j = append(
+        &mut r.program,
+        Op::Pseudonymize(0, "id".into(), "k".into(), 1),
+    )
+    .map_err(|_| "mac")?;
+    let k = append(&mut r.program, Op::Shuffle(j)).map_err(|_| "shuffle")?;
+    let digest = approval::approval_digest(&r.program).map_err(|_| "digest")?;
+    r.context.approvals = vec![
         (j, "pseudonymize".into(), tags.clone()),
         (k, "shuffle".into(), tags),
     ];
-    r.0.2[j].0.0[0].2.0.clear();
-    r.0.2[k].0.0[0].2.0.clear();
-    r.0.2[k].0.2.0.clear();
-    assert_eq!(approval::approval_digest(&r.0), Ok(digest));
-    r.2.1.push((k, 1, vec![0]));
-    r.2.2
+    r.program.plans[j].0.fields[0].label.tags.clear();
+    r.program.plans[k].0.fields[0].label.tags.clear();
+    r.program.plans[k].0.order.tags.clear();
+    assert_eq!(approval::approval_digest(&r.program), Ok(digest));
+    r.live.permutations.push((k, 1, vec![0]));
+    r.live
+        .macs
         .push(MacEntry("k".into(), 1, "id".into(), v, [0xab; 32]));
     let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
@@ -519,15 +555,20 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     );
     use dana::oracle::observer::{Transcript, observe};
     assert_eq!(
-        observe(&r.0, &expected, &vec![], true),
+        observe(&r.program, &expected, &vec![], true),
         Transcript::Withheld
     );
     assert_eq!(
-        observe(&r.0, &Result::Error(Code::Decode, l.clone()), &vec![], true),
+        observe(
+            &r.program,
+            &Result::Error(Code::Decode, l.clone()),
+            &vec![],
+            true
+        ),
         Transcript::Withheld
     );
     parity(&r, expected)?;
-    r.2.2.clear();
+    r.live.macs.clear();
     parity(&r, Result::Error(Code::Invalid, l))?;
     Ok(())
 }
@@ -545,53 +586,64 @@ fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn s
     let mut r = base_request()?;
     let l = check::bottom();
     let keys = vec![vec!["z".to_owned()], vec!["a".to_owned()]];
-    let mut grain = Grain(keys.clone(), false);
+    let mut grain = Grain {
+        keys: keys.clone(),
+        singleton: false,
+    };
     grain.normalize();
     let origins = grain
-        .0
+        .keys
         .iter()
-        .map(|k| Origin(0, k.clone()))
+        .map(|k| Origin {
+            plan: 0,
+            determinant: k.clone(),
+        })
         .collect::<Vec<_>>();
-    let ty = ScalarTy(Base::Int, false);
+    let ty = ScalarTy::required(Base::Int);
     let names = ["z", "a"];
     let fields = names
-        .map(|n| {
-            Field(
-                n.into(),
-                ty,
-                l.clone(),
-                ColGrain(Risk::Current, origins.clone()),
-                Gen::Raw,
-            )
+        .map(|n| Field {
+            name: n.into(),
+            ty,
+            label: l.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: origins.clone(),
+            },
+            generation: Gen::Raw,
         })
         .to_vec();
     let columns = names
-        .map(|n| {
-            Column(
-                n.into(),
-                n.into(),
-                ty,
-                l.clone(),
-                Risk::Current,
-                false,
-                None,
-            )
+        .map(|n| Column {
+            name: n.into(),
+            raw: n.into(),
+            ty,
+            label: l.clone(),
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
         })
         .to_vec();
-    let t = TableTy(fields, l.clone(), l.clone(), grain, l);
-    r.0.1 = vec![Source(
-        "s".into(),
-        SourceTy(Adapter::Db("db".into(), "items".into()), t.clone(), None),
+    let t = TableTy {
+        fields,
+        membership: l.clone(),
+        order: l.clone(),
+        grain,
+        outcome: l,
+    };
+    r.program.sources = vec![Source {
+        name: "s".into(),
+        ty: SourceTy(Adapter::Db("db".into(), "items".into()), t.clone(), None),
         columns,
         keys,
-    )];
-    r.0.2 = vec![Plan(t, Op::Read(0, Arm::Ok))];
-    r.1.3 = vec![Grant::AllowRead(
+    }];
+    r.program.plans = vec![Plan(t, Op::Read(0, Arm::Ok))];
+    r.context.grants = vec![Grant::AllowRead(
         Target::Db("db".into(), "items".into()),
         vec![],
     )];
     let row = |z, a| vec![Value(ty, Payload::Int(z)), Value(ty, Payload::Int(a))];
-    r.2.0 = vec![Input::RowsInput(
+    r.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Row(row(2, 1)), Record::Row(row(1, 2))],
     )];

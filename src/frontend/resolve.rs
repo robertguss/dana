@@ -241,7 +241,7 @@ fn check_schema(ctx: &ResolveCtx<'_>, s: &SchemaDecl) -> Result<(), Diagnostic> 
                 ));
             }
         }
-        field_info.insert(f.name.name.clone(), f.ty.1);
+        field_info.insert(f.name.name.clone(), f.ty.nullable);
     }
     let mut seen_keys = BTreeSet::new();
     for (key, span) in &s.keys {

@@ -123,26 +123,30 @@ impl<'a> AdmissionState<'a> {
         batch_size: usize,
     ) -> Self {
         let ok_tys: Vec<ScalarTy> = match projected_cols {
-            Some(cols) => cols.iter().map(|&ci| source.2[ci].2).collect(),
-            None => source.2.iter().map(|c| c.2).collect(),
+            Some(cols) => cols.iter().map(|&ci| source.columns[ci].ty).collect(),
+            None => source.columns.iter().map(|c| c.ty).collect(),
         };
         let proj_buf = vec![Payload::None; projected_cols.map_or(0, <[usize]>::len)];
         let bad_tys = vec![
-            ScalarTy(Base::Int, false),
-            ScalarTy(Base::Text, false),
-            ScalarTy(Base::Text, false),
+            ScalarTy::required(Base::Int),
+            ScalarTy::required(Base::Text),
+            ScalarTy::required(Base::Text),
         ];
         let key_indices: Vec<Vec<usize>> = source
-            .3
+            .keys
             .iter()
             .map(|k| {
                 k.iter()
-                    .filter_map(|name| source.2.iter().position(|c| c.0 == *name))
+                    .filter_map(|name| source.columns.iter().position(|c| c.name == *name))
                     .collect()
             })
             .collect();
         let n_keys = key_indices.len();
-        let eval_row: Vec<Value> = source.2.iter().map(|c| Value(c.2, Payload::None)).collect();
+        let eval_row: Vec<Value> = source
+            .columns
+            .iter()
+            .map(|c| Value(c.ty, Payload::None))
+            .collect();
         Self {
             source,
             projected_cols: projected_cols.map(<[usize]>::to_vec),
@@ -181,32 +185,33 @@ impl<'a> AdmissionState<'a> {
         on_ok: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
         on_bad: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
     ) -> Result<RowOutcome, String> {
-        if payloads.len() != self.source.2.len() {
+        if payloads.len() != self.source.columns.len() {
             self.push_shape_error(record_line, on_bad)?;
             return Ok(RowOutcome::Bad);
         }
-        for (idx, (col, p)) in self.source.2.iter().zip(payloads).enumerate() {
-            if matches!(p, Payload::None) && !col.2.1 {
-                self.push_decode_error(record_line, &col.0, on_bad)?;
+        for (idx, (col, p)) in self.source.columns.iter().zip(payloads).enumerate() {
+            if matches!(p, Payload::None) && !col.ty.nullable {
+                self.push_decode_error(record_line, &col.name, on_bad)?;
                 return Ok(RowOutcome::Bad);
             }
-            self.eval_row[idx].0 = col.2;
+            self.eval_row[idx].0 = col.ty;
             self.eval_row[idx].1 = p.clone();
             if !self.eval_row[idx].valid() {
-                self.push_decode_error(record_line, &col.0, on_bad)?;
+                self.push_decode_error(record_line, &col.name, on_bad)?;
                 return Ok(RowOutcome::Bad);
             }
         }
-        for col in &self.source.2 {
-            if let Some(cond) = &col.6 {
-                let res = eval_expr(cond, &self.source.1.1.0, &self.eval_row).map_err(|code| {
-                    format!(
-                        "admission constraint error: {}",
-                        crate::ir::Wire::render(&code)
-                    )
-                })?;
+        for col in &self.source.columns {
+            if let Some(cond) = &col.predicate {
+                let res =
+                    eval_expr(cond, &self.source.ty.1.fields, &self.eval_row).map_err(|code| {
+                        format!(
+                            "admission constraint error: {}",
+                            crate::ir::Wire::render(&code)
+                        )
+                    })?;
                 if res.1 != Payload::Bool(true) {
-                    self.emit_bad(record_line, &col.0, Code::Constraint, on_bad)?;
+                    self.emit_bad(record_line, &col.name, Code::Constraint, on_bad)?;
                     return Ok(RowOutcome::Bad);
                 }
             }
@@ -441,13 +446,13 @@ pub fn parse_decimal_strict(raw: &str) -> Parsed<i128> {
 
 pub fn parse_csv_scalar(raw: &str, was_quoted: bool, ty: ScalarTy) -> Parsed<Payload> {
     if !was_quoted && raw.is_empty() {
-        return if ty.1 {
+        return if ty.nullable {
             Ok(Payload::None)
         } else {
             Err(Code::Decode)
         };
     }
-    let payload = match ty.0 {
+    let payload = match ty.base {
         Base::Text => Payload::Text(raw.to_owned()),
         Base::Bytes => Payload::Bytes(unhex(raw).map_err(|_| Code::Decode)?),
         Base::Int => {

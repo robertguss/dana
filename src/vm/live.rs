@@ -104,11 +104,11 @@ pub fn execute_live_program(
     host: &mut dyn LiveHost,
     batch_size: usize,
 ) -> Result<(), VmError> {
-    let n_steps = p.2.len();
+    let n_steps = p.plans.len();
     let active = sink_steps(p);
-    let opts: Vec<ParquetScanOpt> = (0..p.1.len())
+    let opts: Vec<ParquetScanOpt> = (0..p.sources.len())
         .map(|si| {
-            if matches!(p.1[si].1.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
+            if matches!(p.sources[si].ty.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
             {
                 optimize_parquet_read(p, si)
             } else {
@@ -121,7 +121,7 @@ pub fn execute_live_program(
     let mut secrets: BTreeMap<String, Rc<SecretBuf>> = BTreeMap::new();
     let macs = host.macs();
     for &step in &active {
-        let plan = &p.2[step];
+        let plan = &p.plans[step];
         if macs.is_none()
             && let Op::Pseudonymize(_, _, key, _) = &plan.1
             && !secrets.contains_key(key)
@@ -133,8 +133,8 @@ pub fn execute_live_program(
         }
     }
 
-    let mut sink_cells = Vec::with_capacity(p.3.len());
-    for si in 0..p.3.len() {
+    let mut sink_cells = Vec::with_capacity(p.sinks.len());
+    for si in 0..p.sinks.len() {
         let w = host.open_sink(si)?;
         sink_cells.push(SinkCell {
             writer: Rc::new(RefCell::new(Some(w))),
@@ -143,20 +143,20 @@ pub fn execute_live_program(
 
     let mut step_consumers: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
     for &pi in &active {
-        for dep in p.2[pi].1.parents() {
+        for dep in p.plans[pi].1.parents() {
             step_consumers[dep].push(pi);
         }
     }
     let mut step_sinks: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
-    for (si, sink) in p.3.iter().enumerate() {
-        step_sinks[sink.2].push(si);
+    for (si, sink) in p.sinks.iter().enumerate() {
+        step_sinks[sink.plan].push(si);
     }
 
     let sql_plan = host.sql_plan().cloned();
 
     let mut must_mat = vec![false; n_steps];
     for &pi in &active {
-        let plan = &p.2[pi];
+        let plan = &p.plans[pi];
         if sql_plan
             .as_ref()
             .is_some_and(|a| a.is_absorbed(pi) || a.group_for_root(pi).is_some())
@@ -177,21 +177,23 @@ pub fn execute_live_program(
             _ => {}
         }
     }
-    for si in 0..p.1.len() {
-        let ok_steps: Vec<usize> =
-            p.2.iter()
-                .enumerate()
-                .filter_map(|(pi, pl)| {
-                    (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Ok)).then_some(pi)
-                })
-                .collect();
-        let bad_steps: Vec<usize> =
-            p.2.iter()
-                .enumerate()
-                .filter_map(|(pi, pl)| {
-                    (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Bad)).then_some(pi)
-                })
-                .collect();
+    for si in 0..p.sources.len() {
+        let ok_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Ok)).then_some(pi)
+            })
+            .collect();
+        let bad_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi) && pl.1 == Op::Read(si, Arm::Bad)).then_some(pi)
+            })
+            .collect();
         if ok_steps.len() > 1 {
             for &pi in &ok_steps {
                 must_mat[pi] = true;
@@ -223,9 +225,9 @@ pub fn execute_live_program(
         })
         .collect();
 
-    let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.1.len()];
+    let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.sources.len()];
     let mut step_done = vec![false; n_steps];
-    let mut sink_done = vec![false; p.3.len()];
+    let mut sink_done = vec![false; p.sinks.len()];
     if let Some(ref analysis) = sql_plan {
         for (i, done) in step_done.iter_mut().enumerate() {
             if analysis.is_absorbed(i) {
@@ -263,14 +265,14 @@ pub fn execute_live_program(
             downstream.finish()?;
             continue;
         }
-        match &p.2[i].1 {
+        match &p.plans[i].1 {
             Op::Read(src_idx, arm) => {
                 let is_bad = *arm == Arm::Bad;
                 if read_done[*src_idx][usize::from(is_bad)] {
                     continue;
                 }
                 let ok_steps: Vec<usize> = p
-                    .2
+                    .plans
                     .iter()
                     .enumerate()
                     .filter_map(|(pi, pl)| {
@@ -278,7 +280,7 @@ pub fn execute_live_program(
                     })
                     .collect();
                 let bad_steps: Vec<usize> = p
-                    .2
+                    .plans
                     .iter()
                     .enumerate()
                     .filter_map(|(pi, pl)| {
@@ -324,7 +326,7 @@ pub fn execute_live_program(
 
                 host.read_source(
                     *src_idx,
-                    &p.1[*src_idx],
+                    &p.sources[*src_idx],
                     &opts[*src_idx],
                     SourceCallbacks {
                         on_ok: (!ok_steps.is_empty()).then_some(&mut push_ok),
@@ -379,7 +381,7 @@ pub fn execute_live_program(
                 dispatch_batches(i, batches, &mut ctx)?;
             }
             Op::Groups(j, ..) | Op::Cells(j, ..) => {
-                let Op::Summarize(base, keys, aggs) = &p.2[*j].1 else {
+                let Op::Summarize(base, keys, aggs) = &p.plans[*j].1 else {
                     return Err(VmError::Code(Code::Invalid));
                 };
                 let summary_ref = summary_slots[*j]
@@ -388,7 +390,7 @@ pub fn execute_live_program(
                     .borrow();
                 let summary = summary_ref.as_ref().ok_or(VmError::Code(Code::Invalid))?;
                 let batches = eval_suppress(
-                    &p.2[i].1,
+                    &p.plans[i].1,
                     &eff_tys[*base],
                     keys.len(),
                     aggs,
@@ -527,7 +529,7 @@ fn dispatch_batches(
     for &si in &ctx.step_sinks[step] {
         if !ctx.sink_done[si] {
             ctx.sink_done[si] = true;
-            let sink_ty = &ctx.p.3[si].1.1;
+            let sink_ty = &ctx.p.sinks[si].ty.1;
             let proj = if ctx.eff_tys[step].names() == sink_ty.names() {
                 None
             } else {
@@ -566,7 +568,7 @@ impl BuildCtx<'_> {
         self.step_consumers[step].iter().copied().any(|next| {
             Some(next) != except
                 && !self.step_done[next]
-                && !matches!(self.p.2[next].1, Op::Groups(..) | Op::Cells(..))
+                && !matches!(self.p.plans[next].1, Op::Groups(..) | Op::Cells(..))
                 && !self
                     .sql_plan
                     .is_some_and(|plan| plan.group_for_root(next).is_some())
@@ -591,7 +593,7 @@ impl BuildCtx<'_> {
                 self.sink_done[si] = true;
                 branches.push(make_sink_consumer(
                     &self.eff_tys[step],
-                    &self.p.3[si].1.1,
+                    &self.p.sinks[si].ty.1,
                     Rc::clone(&self.sink_cells[si].writer),
                 )?);
             }
@@ -610,7 +612,7 @@ impl BuildCtx<'_> {
                 {
                     continue;
                 }
-                let next_op = &self.p.2[next_pi].1;
+                let next_op = &self.p.plans[next_pi].1;
                 if is_stream_unary(next_op) {
                     let inner = self.build_downstream(next_pi)?;
                     let c = build_step_consumer(
@@ -641,14 +643,14 @@ impl BuildCtx<'_> {
                     let next_opt = if summary_slot.is_some() {
                         let has_other_consumer = self.step_consumers[next_pi]
                             .iter()
-                            .any(|&c| !matches!(self.p.2[c].1, Op::Groups(..) | Op::Cells(..)));
+                            .any(|&c| !matches!(self.p.plans[c].1, Op::Groups(..) | Op::Cells(..)));
                         let mut sink_branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
                         for &si in &self.step_sinks[next_pi] {
                             if !self.sink_done[si] {
                                 self.sink_done[si] = true;
                                 sink_branches.push(make_sink_consumer(
                                     &self.eff_tys[next_pi],
-                                    &self.p.3[si].1.1,
+                                    &self.p.sinks[si].ty.1,
                                     Rc::clone(&self.sink_cells[si].writer),
                                 )?);
                             }
@@ -704,9 +706,9 @@ fn collect_needed_people(
 ) -> Result<BTreeMap<usize, BTreeSet<usize>>, VmError> {
     let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for &step in active {
-        match &p.2[step].1 {
+        match &p.plans[step].1 {
             Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
-                if let Some(Op::Summarize(base, _, _)) = p.2.get(*j).map(|pl| &pl.1) {
+                if let Some(Op::Summarize(base, _, _)) = p.plans.get(*j).map(|pl| &pl.1) {
                     let ci = col_pos(&eff_tys[*base], person)?;
                     out.entry(*j).or_default().insert(ci);
                 }
@@ -718,26 +720,26 @@ fn collect_needed_people(
 }
 
 fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
-    for f in &mut t.0 {
-        if let Some(pf) = plan_ty.0.iter().find(|pf| pf.0 == f.0) {
+    for f in &mut t.fields {
+        if let Some(pf) = plan_ty.fields.iter().find(|pf| pf.name == f.name) {
             *f = pf.clone();
         }
     }
-    t.1 = plan_ty.1.clone();
-    t.2 = plan_ty.2.clone();
-    t.3 = plan_ty.3.clone();
-    t.4 = plan_ty.4.clone();
+    t.membership = plan_ty.membership.clone();
+    t.order = plan_ty.order.clone();
+    t.grain = plan_ty.grain.clone();
+    t.outcome = plan_ty.outcome.clone();
     t
 }
 
 fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
-    let mut out: Vec<TableTy> = Vec::with_capacity(p.2.len());
-    for plan in &p.2 {
+    let mut out: Vec<TableTy> = Vec::with_capacity(p.plans.len());
+    for plan in &p.plans {
         let ty = match &plan.1 {
             Op::Read(src_idx, Arm::Ok) => {
                 let mut t = plan.0.clone();
                 if let Some(proj) = &opts[*src_idx].projected_source_cols {
-                    t.0 = proj.iter().map(|&ci| t.0[ci].clone()).collect();
+                    t.fields = proj.iter().map(|&ci| t.fields[ci].clone()).collect();
                 }
                 t
             }
@@ -752,26 +754,26 @@ fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
             | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
             Op::Rename(j, pairs) => {
                 let mut t = out[*j].clone();
-                for f in &mut t.0 {
-                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.0) {
-                        f.0 = new.clone();
+                for f in &mut t.fields {
+                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.name) {
+                        f.name = new.clone();
                     }
                 }
                 refresh_from_plan(t, &plan.0)
             }
             Op::Drop(j, dropped) => {
                 let mut t = out[*j].clone();
-                t.0.retain(|f| !dropped.contains(&f.0));
+                t.fields.retain(|f| !dropped.contains(&f.name));
                 refresh_from_plan(t, &plan.0)
             }
             Op::Derive(j, assigns) => {
                 let mut t = out[*j].clone();
                 for (name, _) in assigns {
-                    if let Some(f) = plan.0.0.iter().find(|f| f.0 == *name) {
-                        if let Some(pos) = t.0.iter().position(|x| x.0 == *name) {
-                            t.0[pos] = f.clone();
+                    if let Some(f) = plan.0.fields.iter().find(|f| f.name == *name) {
+                        if let Some(pos) = t.fields.iter().position(|x| x.name == *name) {
+                            t.fields[pos] = f.clone();
                         } else {
-                            t.0.push(f.clone());
+                            t.fields.push(f.clone());
                         }
                     }
                 }

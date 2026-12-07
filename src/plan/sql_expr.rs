@@ -36,7 +36,7 @@ impl SqlGen {
                 if !cast_pg {
                     return format!("${idx}");
                 }
-                let pg_ty = match ty.0 {
+                let pg_ty = match ty.base {
                     Base::Int => "bigint",
                     Base::Decimal => "numeric",
                     Base::Float => "double precision",
@@ -58,7 +58,7 @@ impl SqlGen {
 
     pub fn expr_with_collate(&mut self, expr: &Expr) -> Result<String, String> {
         let s = self.compile_expr(expr)?;
-        if expr.0.0 == Base::Text {
+        if expr.ty.base == Base::Text {
             Ok(format!("({s}) {}", self.collate()))
         } else {
             Ok(s)
@@ -84,16 +84,16 @@ impl SqlGen {
     }
 
     pub fn compile_expr(&mut self, expr: &Expr) -> Result<String, String> {
-        match &expr.4 {
+        match &expr.term {
             Term::Lit(v) => {
-                if self.dialect == SqlDialect::Postgres && v.0.0 == Base::Duration {
+                if self.dialect == SqlDialect::Postgres && v.0.base == Base::Duration {
                     return Err("Duration literal stays in VM on PostgreSQL".to_owned());
                 }
                 if v.1 == Payload::None {
                     return match self.dialect {
                         SqlDialect::Sqlite => Ok("NULL".to_owned()),
                         SqlDialect::Postgres => {
-                            let pg_ty = match v.0.0 {
+                            let pg_ty = match v.0.base {
                                 Base::Int => "bigint",
                                 Base::Decimal => "numeric",
                                 Base::Float => "double precision",
@@ -227,11 +227,12 @@ impl SqlGen {
                 Order::Asc(n) => (n.as_str(), "ASC"),
                 Order::Desc(n) => (n.as_str(), "DESC"),
             };
-            let base =
-                ty.0.iter()
-                    .find(|f| f.0 == name)
-                    .map(|f| f.1.0)
-                    .ok_or_else(|| format!("order column '{name}' missing"))?;
+            let base = ty
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.ty.base)
+                .ok_or_else(|| format!("order column '{name}' missing"))?;
             let expr = self.col_with_collate(name, base, None)?;
             parts.push(format!("{expr} {dir} NULLS LAST"));
         }

@@ -162,7 +162,10 @@ table \"people\" {
     let pol_read_only = "allow read db Db \"people\" [pii]\n";
     let uncleared = expect_ok(release_src, pol_read_only, Some(bucket_lock))?;
     assert!(
-        !uncleared.program.3[0].1.1.0[0].2.0.is_empty(),
+        !uncleared.program.sinks[0].ty.1.fields[0]
+            .label
+            .tags
+            .is_empty(),
         "without release approval, band must stay pii"
     );
     let digest_hex = hex(&uncleared.digest);
@@ -182,11 +185,11 @@ table \"people\" {
         ),
         Some(bucket_lock),
     )?;
-    let cleared_ty = &cleared.program.3[0].1.1;
-    assert!(cleared_ty.0[0].2.0.is_empty());
-    assert!(cleared_ty.0[1].2.0.is_empty());
-    assert!(cleared_ty.1.0.is_empty());
-    assert!(cleared_ty.2.0.is_empty());
+    let cleared_ty = &cleared.program.sinks[0].ty.1;
+    assert!(cleared_ty.fields[0].label.tags.is_empty());
+    assert!(cleared_ty.fields[1].label.tags.is_empty());
+    assert!(cleared_ty.membership.tags.is_empty());
+    assert!(cleared_ty.order.tags.is_empty());
 
     let non_blending = "\
 schema Person {
@@ -206,7 +209,12 @@ sink report = stdout from agg
         &format!("{pol_read_only}allow release \"{med_digest}\" \"suppression\" [pii]\n"),
         Some(bucket_lock),
     )?;
-    assert!(!med_unit.program.3[0].1.1.0[0].2.0.is_empty());
+    assert!(
+        !med_unit.program.sinks[0].ty.1.fields[0]
+            .label
+            .tags
+            .is_empty()
+    );
 
     let non_blending_cells = "\
 schema Person {

@@ -143,6 +143,7 @@ def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Uni
       require (!keys.isEmpty)
       discard <| t.labels keys
       for n in keys do require (!(← t.lookup n).ty.nullable)
+      require (t.grain.covers keys)
       pure (Target.db db table,true))
   if !l.within s.ty.allows || (!l.tags.isEmpty && !protectedDest) then throw .denied
   if let some c := ctx then

@@ -20,20 +20,21 @@ pub fn redacted_tags(tags: &[String]) -> String {
 }
 
 pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
-    if !t.1.within(clearance) || !t.4.within(clearance) {
+    if !t.membership.within(clearance) || !t.outcome.within(clearance) {
         return None;
     }
     let mut visible = rows
         .iter()
         .map(|row| {
             list(
-                t.0.iter()
+                t.fields
+                    .iter()
                     .zip(row)
                     .map(|(f, v)| {
-                        if !f.2.within(clearance) {
-                            return quote(&redacted_tags(&f.2.0));
+                        if !f.label.within(clearance) {
+                            return quote(&redacted_tags(&f.label.tags));
                         }
-                        if agent && f.2.1 == Trust::Untrusted {
+                        if agent && f.label.trust == Trust::Untrusted {
                             match &v.1 {
                                 Payload::Text(s) => return quote(&untrusted_handle(s.as_bytes())),
                                 Payload::Bytes(b) => return quote(&untrusted_handle(b)),
@@ -46,7 +47,7 @@ pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Opti
             )
         })
         .collect::<Vec<_>>();
-    if !t.2.within(clearance) {
+    if !t.order.within(clearance) {
         visible.sort()
     }
     Some(visible)
@@ -69,10 +70,10 @@ pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) ->
         Result::Ok(_, intents, tests) => {
             let mut outputs = vec![];
             for Intent(i, rows) in intents {
-                let Some(s) = p.3.get(*i) else {
+                let Some(s) = p.sinks.get(*i) else {
                     return Transcript::Withheld;
                 };
-                if let Some(values) = render(&s.1.1, rows, clearance, agent) {
+                if let Some(values) = render(&s.ty.1, rows, clearance, agent) {
                     outputs.push((*i, values));
                 }
             }

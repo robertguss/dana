@@ -24,10 +24,13 @@ pub enum CompiledTerm {
 }
 
 pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
-    let root = match &e.4 {
+    let root = match &e.term {
         Term::Lit(v) => CompiledTerm::Lit(v.1.clone()),
         Term::Field(n) => {
-            let idx = fields.iter().position(|f| f.0 == *n).ok_or(Code::Invalid)?;
+            let idx = fields
+                .iter()
+                .position(|f| f.name == *n)
+                .ok_or(Code::Invalid)?;
             CompiledTerm::Field(idx)
         }
         Term::If(c, t, f) => CompiledTerm::If(
@@ -58,12 +61,12 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
             CompiledTerm::Round(Box::new(compile_expr(a, fields)?), *n, unit)
         }
     };
-    Ok(CompiledExpr { ty: e.0, root })
+    Ok(CompiledExpr { ty: e.ty, root })
 }
 
 #[must_use]
 pub fn expr_can_error(e: &Expr) -> bool {
-    match &e.4 {
+    match &e.term {
         Term::Lit(_) | Term::Field(_) => false,
         Term::If(c, t, f) => expr_can_error(c) || expr_can_error(t) || expr_can_error(f),
         Term::Un(op, a) => {
@@ -71,7 +74,7 @@ pub fn expr_can_error(e: &Expr) -> bool {
                 op,
                 Unary::Neg | Unary::ValidateToken | Unary::ToDecimal | Unary::Coarsen
             ) && (match op {
-                Unary::Neg => a.0.0 == Base::Int,
+                Unary::Neg => a.ty.base == Base::Int,
                 Unary::ValidateToken => true,
                 Unary::ToDecimal | Unary::Coarsen => false,
                 _ => false,
@@ -83,7 +86,7 @@ pub fn expr_can_error(e: &Expr) -> bool {
         }
         Term::Interpolate(_, parts) => parts.iter().any(|(x, _)| expr_can_error(x)),
         Term::Bucket(a, w) => *w != 1 || expr_can_error(a),
-        Term::Round(a, n) => *n > 18 || a.0.0 == Base::Decimal || expr_can_error(a),
+        Term::Round(a, n) => *n > 18 || a.ty.base == Base::Decimal || expr_can_error(a),
     }
 }
 

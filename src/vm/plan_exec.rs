@@ -74,7 +74,7 @@ pub(crate) fn build_step_consumer<'a>(
 ) -> Result<Box<dyn BatchConsumer>, VmError> {
     match op {
         Op::Where(_, pred) => Ok(Box::new(WhereConsumer::new(
-            in_ty.0.clone(),
+            in_ty.fields.clone(),
             pred.clone(),
             next,
         ))),

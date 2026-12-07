@@ -75,7 +75,12 @@ source items = file(\"items.jsonl\") as Item
             Ok(())
         },
     };
-    dana::formats::json_io::stream_jsonl_source(&records[..], &unit.program.1[0], 32, &mut sinks)?;
+    dana::formats::json_io::stream_jsonl_source(
+        &records[..],
+        &unit.program.sources[0],
+        32,
+        &mut sinks,
+    )?;
     let rows = dana::vm::batch::batches_to_rows(&accepted);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][0].render(), "((decimal false) 1500000000000000000)");
@@ -468,7 +473,7 @@ fn high_severity_templates_formatter_dos_and_wire_parity_regressions() -> Result
         ".round_to(1)".repeat(30)
     ));
     let u_fast = check_ok(&fn_dag, "", None)?;
-    assert_eq!(u_fast.program.4.len(), 1);
+    assert_eq!(u_fast.program.tests.len(), 1);
     let fn_call_explosion = format!("{fn_dag}test \"boom\" {{ assert f30(1) == 0 }}\n");
     check_err(&fn_call_explosion, "", None, "E0102")?;
 
@@ -531,7 +536,7 @@ allow export file \"internal.parquet\" [pii, ferpa]
         "{opt_pol}allow release \"{dig}\" \"suppression\" coarser [month] [pii, ferpa]\nallow release \"{dig}\" \"shuffle\" [pii, ferpa]\n"
     );
     let u_ok = check_ok(opt_src, &approved_pol, Some(opt_lock))?;
-    assert!(u_ok.program.3[0].1.1.all().0.is_empty());
+    assert!(u_ok.program.sinks[0].ty.1.all().tags.is_empty());
 
     let comp_lock = "\
 database Db postgres

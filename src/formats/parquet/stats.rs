@@ -216,14 +216,14 @@ pub fn decode_stat_payload(spec: ColDecodeSpec, bytes: &[u8]) -> Option<Payload>
         ColDecodeSpec::Date => {
             let arr: [u8; 4] = bytes.try_into().ok()?;
             let p = Payload::Date(i32::from_le_bytes(arr));
-            Value(ScalarTy(Base::Date, false), p.clone())
+            Value(ScalarTy::required(Base::Date), p.clone())
                 .valid()
                 .then_some(p)
         }
         ColDecodeSpec::TimestampMicros => {
             let arr: [u8; 8] = bytes.try_into().ok()?;
             let p = Payload::Timestamp(i64::from_le_bytes(arr));
-            Value(ScalarTy(Base::Timestamp, false), p.clone())
+            Value(ScalarTy::required(Base::Timestamp), p.clone())
                 .valid()
                 .then_some(p)
         }
@@ -231,7 +231,7 @@ pub fn decode_stat_payload(spec: ColDecodeSpec, bytes: &[u8]) -> Option<Payload>
             let arr: [u8; 8] = bytes.try_into().ok()?;
             let us = i64::from_le_bytes(arr).checked_mul(1_000)?;
             let p = Payload::Timestamp(us);
-            Value(ScalarTy(Base::Timestamp, false), p.clone())
+            Value(ScalarTy::required(Base::Timestamp), p.clone())
                 .valid()
                 .then_some(p)
         }
@@ -242,7 +242,7 @@ pub fn decode_stat_payload(spec: ColDecodeSpec, bytes: &[u8]) -> Option<Payload>
                 return None;
             }
             let p = Payload::Timestamp(ns.div_euclid(1_000));
-            Value(ScalarTy(Base::Timestamp, false), p.clone())
+            Value(ScalarTy::required(Base::Timestamp), p.clone())
                 .valid()
                 .then_some(p)
         }

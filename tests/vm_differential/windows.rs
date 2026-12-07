@@ -9,27 +9,34 @@ use std::time::Instant;
 
 #[test]
 fn rank_and_running_sum_over_sixteen_thousand_rows() -> Parsed<()> {
-    let ty = ScalarTy(Base::Int, false);
-    let label = Label(Vec::new(), Trust::Trusted);
-    let field = |name: &str| {
-        Field(
-            name.into(),
-            ty,
-            label.clone(),
-            ColGrain(Risk::Current, Vec::new()),
-            Gen::Raw,
-        )
+    let ty = ScalarTy::required(Base::Int);
+    let label = Label {
+        tags: Vec::new(),
+        trust: Trust::Trusted,
+    };
+    let field = |name: &str| Field {
+        name: name.into(),
+        ty,
+        label: label.clone(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: Vec::new(),
+        },
+        generation: Gen::Raw,
     };
     let window_fields = [field("rank"), field("total")];
-    let input = TableTy(
-        vec![field("id")],
-        label.clone(),
-        label.clone(),
-        Grain(vec![], false),
-        label,
-    );
+    let input = TableTy {
+        fields: vec![field("id")],
+        membership: label.clone(),
+        order: label.clone(),
+        grain: Grain {
+            keys: vec![],
+            singleton: false,
+        },
+        outcome: label,
+    };
     let mut output = input.clone();
-    output.0.extend(window_fields);
+    output.fields.extend(window_fields);
     let mut builder = BatchBuilder::new(vec![ty], 16_000);
     for i in 0..16_000_i64 {
         builder.push_payloads(&[Payload::Int(i / 2)]);

@@ -314,7 +314,7 @@ impl Parser {
         } else {
             false
         };
-        Ok((ScalarTy(base, nullable), end))
+        Ok((ScalarTy { base, nullable }, end))
     }
 
     pub(crate) fn parse_opt_allows(&mut self) -> Result<Option<Vec<Ident>>, Diagnostic> {

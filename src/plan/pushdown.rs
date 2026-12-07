@@ -23,10 +23,10 @@ struct Candidate {
 
 #[must_use]
 pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnalysis {
-    let n = program.2.len();
+    let n = program.plans.len();
     let mut unique_consumers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut suppressed_summaries: BTreeSet<usize> = BTreeSet::new();
-    for (pi, plan) in program.2.iter().enumerate() {
+    for (pi, plan) in program.plans.iter().enumerate() {
         for dep in plan.1.parents() {
             unique_consumers[dep].insert(pi);
         }
@@ -35,9 +35,9 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
         }
     }
     let mut step_has_sink = vec![false; n];
-    for sink in &program.3 {
-        if sink.2 < n {
-            step_has_sink[sink.2] = true;
+    for sink in &program.sinks {
+        if sink.plan < n {
+            step_has_sink[sink.plan] = true;
         }
     }
 
@@ -45,7 +45,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
     let mut reasons: Vec<Option<String>> = vec![None; n];
 
     for i in 0..n {
-        let plan = &program.2[i];
+        let plan = &program.plans[i];
         let op = &plan.1;
         let can_absorb = |child: usize| -> Result<&Candidate, String> {
             let Some(c) = cands[child].as_ref() else {
@@ -59,7 +59,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                     "upstream step directly feeds a sink (materialization boundary)".to_owned(),
                 );
             }
-            let is_base_read = matches!(program.2[child].1, Op::Read(..));
+            let is_base_read = matches!(program.plans[child].1, Op::Read(..));
             if !is_base_read
                 && (unique_consumers[child].len() != 1 || !unique_consumers[child].contains(&i))
             {
@@ -88,7 +88,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                 Ok(extend_cand(c, i, false, fallible))
             }),
             Op::Sort(j, orders) => can_absorb(*j).and_then(|c| {
-                check_orders_pushable(&program.2[*j].0, orders, c.dialect)?;
+                check_orders_pushable(&program.plans[*j].0, orders, c.dialect)?;
                 Ok(extend_cand(c, i, false, false))
             }),
             Op::Limit(j, n_val) => can_absorb(*j).and_then(|c| {
@@ -101,14 +101,14 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                 Ok(extend_cand(c, i, false, false))
             }),
             Op::Distinct(j) => can_absorb(*j).and_then(|c| {
-                for f in &program.2[*j].0.0 {
-                    check_eq_key_base(f.1.0, c.dialect, "distinct")?;
+                for f in &program.plans[*j].0.fields {
+                    check_eq_key_base(f.ty.base, c.dialect, "distinct")?;
                 }
                 Ok(extend_cand(c, i, false, false))
             }),
             Op::Dedupe(j, cols) => can_absorb(*j).and_then(|c| {
                 for name in cols {
-                    let ty = find_col_base(&program.2[*j].0, name)?;
+                    let ty = find_col_base(&program.plans[*j].0, name)?;
                     check_eq_key_base(ty, c.dialect, "dedupe_by")?;
                 }
                 Ok(extend_cand(c, i, false, false))
@@ -117,7 +117,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                 if a == b {
                     can_absorb(*a).and_then(|ca| {
                         for k in keys {
-                            let ty = find_col_base(&program.2[*a].0, k)?;
+                            let ty = find_col_base(&program.plans[*a].0, k)?;
                             check_eq_key_base(ty, ca.dialect, "join")?;
                         }
                         Ok(extend_cand(ca, i, false, false))
@@ -129,7 +129,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                             return Err("cross-database join executes in columnar VM".to_owned());
                         }
                         for k in keys {
-                            let ty = find_col_base(&program.2[*a].0, k)?;
+                            let ty = find_col_base(&program.plans[*a].0, k)?;
                             check_eq_key_base(ty, ca.dialect, "join")?;
                         }
                         let mut steps = ca.steps.clone();
@@ -157,7 +157,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                 } else {
                     can_absorb(*j).and_then(|c| {
                         for k in keys {
-                            let ty = find_col_base(&program.2[*j].0, k)?;
+                            let ty = find_col_base(&program.plans[*j].0, k)?;
                             check_eq_key_base(ty, c.dialect, "group_by")?;
                         }
                         let mut sealed = false;
@@ -173,10 +173,10 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
             }
             Op::Window(j, parts, orders, wins) => can_absorb(*j).and_then(|c| {
                 for p in parts {
-                    let ty = find_col_base(&program.2[*j].0, p)?;
+                    let ty = find_col_base(&program.plans[*j].0, p)?;
                     check_eq_key_base(ty, c.dialect, "window partition_by")?;
                 }
-                check_orders_pushable(&program.2[*j].0, orders, c.dialect)?;
+                check_orders_pushable(&program.plans[*j].0, orders, c.dialect)?;
                 let mut sealed = false;
                 let mut fallible = false;
                 for (_, w) in wins {
@@ -211,7 +211,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
     let mut final_reasons = reasons;
 
     for i in (0..n).rev() {
-        if in_any_group[i].is_some() && !matches!(program.2[i].1, Op::Read(..)) {
+        if in_any_group[i].is_some() && !matches!(program.plans[i].1, Op::Read(..)) {
             continue;
         }
         let Some(cand) = cands[i].as_ref() else {
@@ -318,10 +318,10 @@ fn eval_read_cand(
         return Err("quarantine arm executes in columnar VM".to_owned());
     }
     let source = program
-        .1
+        .sources
         .get(src_idx)
         .ok_or_else(|| "invalid source index".to_owned())?;
-    let Adapter::Db(conn, table) = &source.1.0 else {
+    let Adapter::Db(conn, table) = &source.ty.0 else {
         return Err("non-database source executes in columnar VM".to_owned());
     };
     let lock =
@@ -338,7 +338,7 @@ fn eval_read_cand(
         DbEngine::Sqlite => SqlDialect::Sqlite,
         DbEngine::Postgres => SqlDialect::Postgres,
     };
-    if source.2.iter().any(|c| c.6.is_some()) {
+    if source.columns.iter().any(|c| c.predicate.is_some()) {
         return Err(
             "database source has schema where constraint requiring row-level admission check"
                 .to_owned(),
@@ -349,22 +349,22 @@ fn eval_read_cand(
             "database source declares key not enforced by schema.lock unique index".to_owned(),
         );
     }
-    for key in &source.3 {
+    for key in &source.keys {
         for cname in key {
-            if let Some(col) = source.2.iter().find(|c| c.0 == *cname) {
-                check_eq_key_base(col.2.0, dialect, "source key uniqueness")?;
+            if let Some(col) = source.columns.iter().find(|c| c.name == *cname) {
+                check_eq_key_base(col.ty.base, dialect, "source key uniqueness")?;
             }
         }
     }
 
     let order_cols: Vec<String> = source
-        .3
+        .keys
         .first()
         .cloned()
-        .unwrap_or_else(|| source.2.iter().map(|c| c.0.clone()).collect());
+        .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
     for cname in &order_cols {
-        if let Some(col) = source.2.iter().find(|c| c.0 == *cname) {
-            check_order_base(col.2.0, dialect, "default DB source ordering")?;
+        if let Some(col) = source.columns.iter().find(|c| c.name == *cname) {
+            check_order_base(col.ty.base, dialect, "default DB source ordering")?;
         }
     }
 
@@ -388,15 +388,15 @@ fn all_source_keys_in_lock(source: &crate::ir::Source, entry_lock: &EntryLock) -
         .iter()
         .map(|k| k.iter().cloned().collect())
         .collect();
-    for key in &source.3 {
+    for key in &source.keys {
         let raw_set: BTreeSet<String> = key
             .iter()
             .filter_map(|logical| {
                 source
-                    .2
+                    .columns
                     .iter()
-                    .find(|c| c.0 == *logical)
-                    .map(|c| c.1.clone())
+                    .find(|c| c.name == *logical)
+                    .map(|c| c.raw.clone())
             })
             .collect();
         if raw_set.len() != key.len() || !lock_sets.contains(&raw_set) {
@@ -407,9 +407,10 @@ fn all_source_keys_in_lock(source: &crate::ir::Source, entry_lock: &EntryLock) -
 }
 
 fn find_col_base(ty: &TableTy, name: &str) -> Result<Base, String> {
-    ty.0.iter()
-        .find(|f| f.0 == name)
-        .map(|f| f.1.0)
+    ty.fields
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.ty.base)
         .ok_or_else(|| format!("column '{name}' not found"))
 }
 
@@ -461,7 +462,7 @@ fn check_agg_pushable(agg: &Agg, dialect: SqlDialect) -> Result<(bool, bool), St
         Agg::Count => Ok((false, false)),
         Agg::CountDistinct(e) => {
             check_expr_pushable(e, dialect)?;
-            check_eq_key_base(e.0.0, dialect, "count_distinct")?;
+            check_eq_key_base(e.ty.base, dialect, "count_distinct")?;
             Ok((false, expr_can_fail(e, dialect)))
         }
         Agg::CountIf(e) => {
@@ -470,7 +471,7 @@ fn check_agg_pushable(agg: &Agg, dialect: SqlDialect) -> Result<(bool, bool), St
         }
         Agg::Sum(e) => {
             check_expr_pushable(e, dialect)?;
-            match (e.0.0, dialect) {
+            match (e.ty.base, dialect) {
                 (Base::Int, SqlDialect::Sqlite) => Ok((true, true)),
                 (Base::Int, SqlDialect::Postgres) => Ok((false, true)),
                 (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
@@ -483,7 +484,7 @@ fn check_agg_pushable(agg: &Agg, dialect: SqlDialect) -> Result<(bool, bool), St
         }
         Agg::Min(e) | Agg::Max(e) => {
             check_expr_pushable(e, dialect)?;
-            check_order_base(e.0.0, dialect, "min/max")?;
+            check_order_base(e.ty.base, dialect, "min/max")?;
             Ok((false, expr_can_fail(e, dialect)))
         }
         Agg::Mean(_) => Err("exact mean aggregate stays in VM".to_owned()),
@@ -503,7 +504,7 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
         }
         Win::RunningSum(e) => {
             check_expr_pushable(e, dialect)?;
-            match (e.0.0, dialect) {
+            match (e.ty.base, dialect) {
                 (Base::Int, _) => Ok((false, true)),
                 (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
                 (Base::Decimal, SqlDialect::Sqlite) => {
@@ -527,7 +528,7 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
             }
             check_expr_pushable(e, dialect)?;
             let fallible = expr_can_fail(e, dialect);
-            match (e.0.0, dialect) {
+            match (e.ty.base, dialect) {
                 (Base::Int, _) | (Base::Decimal, SqlDialect::Postgres) => Ok((true, fallible)),
                 (Base::Decimal, SqlDialect::Sqlite) => {
                     Err("rolling_mean(Decimal) stays in VM on SQLite".to_owned())
@@ -540,20 +541,20 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
 }
 
 fn expr_can_fail(expr: &Expr, dialect: SqlDialect) -> bool {
-    match &expr.4 {
+    match &expr.term {
         Term::Lit(_) | Term::Field(_) => false,
         Term::If(c, a, b) => {
             expr_can_fail(c, dialect) || expr_can_fail(a, dialect) || expr_can_fail(b, dialect)
         }
         Term::Un(op, a) => {
             expr_can_fail(a, dialect)
-                || (dialect == SqlDialect::Postgres && *op == Unary::Neg && a.0.0 == Base::Int)
+                || (dialect == SqlDialect::Postgres && *op == Unary::Neg && a.ty.base == Base::Int)
         }
         Term::Bin(op, a, b) => {
             expr_can_fail(a, dialect)
                 || expr_can_fail(b, dialect)
                 || (dialect == SqlDialect::Postgres
-                    && a.0.0 == Base::Int
+                    && a.ty.base == Base::Int
                     && matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div))
         }
         Term::Interpolate(..) | Term::Bucket(..) | Term::Round(..) => true,
@@ -561,9 +562,9 @@ fn expr_can_fail(expr: &Expr, dialect: SqlDialect) -> bool {
 }
 
 pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<(), String> {
-    match &expr.4 {
+    match &expr.term {
         Term::Lit(v) => {
-            if dialect == SqlDialect::Postgres && v.0.0 == Base::Duration {
+            if dialect == SqlDialect::Postgres && v.0.base == Base::Duration {
                 return Err(
                     "Duration literal stays in VM on PostgreSQL (bigint/interval representation)"
                         .to_owned(),
@@ -581,7 +582,7 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
             check_expr_pushable(a, dialect)?;
             match op {
                 Unary::Not | Unary::Trim | Unary::Lower | Unary::Empty | Unary::Coarsen => Ok(()),
-                Unary::Neg => match (a.0.0, dialect) {
+                Unary::Neg => match (a.ty.base, dialect) {
                     (Base::Int | Base::Decimal | Base::Float, SqlDialect::Postgres) => Ok(()),
                     (Base::Float, SqlDialect::Sqlite) => Ok(()),
                     (Base::Int, SqlDialect::Sqlite) => Err(
@@ -603,12 +604,12 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
             check_expr_pushable(a, dialect)?;
             check_expr_pushable(b, dialect)?;
             match op {
-                Binary::Eq | Binary::Ne => check_eq_key_base(a.0.0, dialect, "equality"),
+                Binary::Eq | Binary::Ne => check_eq_key_base(a.ty.base, dialect, "equality"),
                 Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
-                    check_order_base(a.0.0, dialect, "comparison")
+                    check_order_base(a.ty.base, dialect, "comparison")
                 }
                 Binary::And | Binary::Or | Binary::Default | Binary::Contains => Ok(()),
-                Binary::Add | Binary::Sub => match (a.0.0, dialect) {
+                Binary::Add | Binary::Sub => match (a.ty.base, dialect) {
                     (Base::Int, SqlDialect::Postgres) => Ok(()),
                     (Base::Int, SqlDialect::Sqlite) => Err(
                         "Int arithmetic stays in VM on SQLite (exact i64 overflow check)".to_owned(),
@@ -622,7 +623,7 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     ),
                     _ => Err("unsupported arithmetic type".to_owned()),
                 },
-                Binary::Mul => match (a.0.0, dialect) {
+                Binary::Mul => match (a.ty.base, dialect) {
                     (Base::Int, SqlDialect::Postgres) => Ok(()),
                     (Base::Int, SqlDialect::Sqlite) => Err(
                         "Int multiplication stays in VM on SQLite (exact i64 overflow check)"
@@ -637,7 +638,7 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     ),
                     _ => Err("unsupported multiplication type".to_owned()),
                 },
-                Binary::Div => match (a.0.0, dialect) {
+                Binary::Div => match (a.ty.base, dialect) {
                     (Base::Int, SqlDialect::Postgres) => Ok(()),
                     (Base::Int, SqlDialect::Sqlite) => {
                         Err("Int division stays in VM on SQLite (exact zero/overflow check)"

@@ -94,13 +94,19 @@ pub(crate) fn assert_err(out: &Output, ctx: &str) -> Result<String, Box<dyn Erro
 }
 
 fn make_field(name: &str, base: Base, nullable: bool) -> Field {
-    Field(
-        name.to_owned(),
-        ScalarTy(base, nullable),
-        Label(Vec::new(), Trust::Trusted),
-        ColGrain(Risk::Current, Vec::new()),
-        Gen::Raw,
-    )
+    Field {
+        name: name.to_owned(),
+        ty: ScalarTy { base, nullable },
+        label: Label {
+            tags: Vec::new(),
+            trust: Trust::Trusted,
+        },
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: Vec::new(),
+        },
+        generation: Gen::Raw,
+    }
 }
 
 #[test]
@@ -574,7 +580,7 @@ fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
 
     let pseudo_txt = fs::read_to_string(tmp.path.join("pseudo.csv"))?;
     let expected_mac = {
-        let v = Value(ScalarTy(Base::Text, false), Payload::Text("eng".into()));
+        let v = Value(ScalarTy::required(Base::Text), Payload::Text("eng".into()));
         let msg = format!("(pseudonym 1 \"dept\" {})\n", v.render());
         format!(
             "1-{}",
