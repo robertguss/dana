@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::common::set_mode_0600;
 use dana::ffi::tls::TlsServerAcceptor;
 use std::collections::BTreeMap;
 use std::env;
@@ -8,15 +9,17 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 static SERVER_SEQ: AtomicUsize = AtomicUsize::new(1);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
+    pub method: String,
     pub target: String,
     pub headers: BTreeMap<String, String>,
 }
@@ -53,15 +56,28 @@ impl ScriptedResponse {
             close_after,
         }
     }
+
+    pub fn status(code: u16, reason: &str, body: &str) -> Self {
+        let wire = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        Self {
+            raw_wire: wire.into_bytes(),
+            close_after: true,
+        }
+    }
 }
 
-pub type HandlerFn = Arc<dyn Fn(&RecordedRequest, usize) -> ScriptedResponse + Send + Sync>;
+pub type HandlerFn = Arc<dyn Fn(&RecordedRequest) -> ScriptedResponse + Send + Sync>;
 
 pub struct LocalTlsServer {
     pub addr: SocketAddr,
     pub cert_path: PathBuf,
     temp_dir: PathBuf,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
     stop: Arc<AtomicBool>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -87,25 +103,32 @@ impl LocalTlsServer {
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
+        let recorded = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_bg = Arc::clone(&recorded);
         let stop_bg = Arc::clone(&stop);
-        let req_count = Arc::new(AtomicUsize::new(0));
+        let workers_bg = Arc::clone(&workers);
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((tcp, _)) => {
                         let _ = tcp.set_nonblocking(false);
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
                         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                         let Ok(mut tls) = acceptor.accept(tcp) else {
                             continue;
                         };
+                        let rec = Arc::clone(&rec_bg);
                         let h = Arc::clone(&handler);
-                        let cnt = Arc::clone(&req_count);
-                        let _ = thread::spawn(move || {
-                            serve_keepalive(&mut tls, &h, &cnt);
+                        let st = Arc::clone(&stop_bg);
+                        let wh = thread::spawn(move || {
+                            serve_keepalive(&mut tls, &rec, &h, &st);
                         });
+                        if let Ok(mut list) = workers_bg.lock() {
+                            list.push(wh);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -119,9 +142,18 @@ impl LocalTlsServer {
             addr,
             cert_path,
             temp_dir,
+            recorded,
             stop,
+            workers,
             handle: Some(handle),
         })
+    }
+
+    pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
+        match self.recorded.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => Vec::new(),
+        }
     }
 }
 
@@ -131,14 +163,20 @@ impl Drop for LocalTlsServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Ok(mut list) = self.workers.lock() {
+            for wh in list.drain(..) {
+                let _ = wh.join();
+            }
+        }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
 
 fn serve_keepalive(
     tls: &mut dana::ffi::tls::TlsStream,
+    recorded: &Arc<Mutex<Vec<RecordedRequest>>>,
     handler: &HandlerFn,
-    req_count: &Arc<AtomicUsize>,
+    stop: &Arc<AtomicBool>,
 ) {
     let mut pending = Vec::new();
     let mut buf = [0u8; 4096];
@@ -147,17 +185,33 @@ fn serve_keepalive(
             if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
             }
+            if pending.len() > MAX_HEADER_BYTES || stop.load(Ordering::Relaxed) {
+                return;
+            }
             match tls.read(&mut buf) {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return,
                 Ok(n) => pending.extend_from_slice(&buf[..n]),
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                Err(_) => return,
             }
         };
         let req_bytes: Vec<u8> = pending.drain(..header_end + 4).collect();
         let Some(req) = parse_request(&req_bytes) else {
             return;
         };
-        let idx = req_count.fetch_add(1, Ordering::Relaxed);
-        let resp = handler(&req, idx);
+        if let Ok(mut g) = recorded.lock() {
+            g.push(req.clone());
+        }
+        let resp = handler(&req);
         if tls.write_all(&resp.raw_wire).is_err() {
             return;
         }
@@ -173,7 +227,7 @@ fn parse_request(raw: &[u8]) -> Option<RecordedRequest> {
     let mut lines = text.split("\r\n");
     let first = lines.next()?;
     let mut parts = first.split(' ');
-    let _method = parts.next()?;
+    let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
     let mut headers = BTreeMap::new();
     for line in lines {
@@ -184,7 +238,11 @@ fn parse_request(raw: &[u8]) -> Option<RecordedRequest> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    Some(RecordedRequest { target, headers })
+    Some(RecordedRequest {
+        method,
+        target,
+        headers,
+    })
 }
 
 fn generate_cert_for_host(host: &str, cert_path: &Path, key_path: &Path) -> Result<(), String> {
@@ -214,5 +272,6 @@ fn generate_cert_for_host(host: &str, cert_path: &Path, key_path: &Path) -> Resu
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    set_mode_0600(key_path)?;
     Ok(())
 }

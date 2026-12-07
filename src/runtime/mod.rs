@@ -84,7 +84,8 @@ pub fn run_with_config_full(
         return Err(format!("IR verification failed: {}", Wire::render(&code)));
     }
 
-    let is_protected = !job_outcome(&unit.program).within(&Vec::new());
+    let is_protected =
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
     if is_protected && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }

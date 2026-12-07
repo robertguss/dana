@@ -3,7 +3,7 @@
 use crate::ffi::SecretBuf;
 use crate::formats::ExactKeySet;
 use crate::ir::sha256::hmac_sha256;
-use crate::ir::{Code, Field, MacEntry, ScalarTy, TableTy, Value, Wire, hex, quote};
+use crate::ir::{Base, Code, Field, MacEntry, ScalarTy, TableTy, Value, Wire, hex, quote};
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};
@@ -316,7 +316,14 @@ impl RedactConsumer {
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let indices = col_indices(in_ty, cols)?;
-        let tys: Vec<ScalarTy> = indices.iter().map(|&k| out_ty.0[k].1).collect();
+        let mut tys = Vec::with_capacity(indices.len());
+        for &k in &indices {
+            let ty = out_ty.0.get(k).ok_or(Code::Invalid)?.1;
+            if ty != ScalarTy(Base::Text, false) {
+                return Err(VmError::Code(Code::Invalid));
+            }
+            tys.push(ty);
+        }
         Ok(Self { indices, tys, next })
     }
 }
@@ -361,11 +368,15 @@ impl PseudonymizeConsumer {
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
+        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
+        if out_col_ty != ScalarTy(Base::Text, false) {
+            return Err(VmError::Code(Code::Invalid));
+        }
         Ok(Self {
             col_idx,
             col_name: col_name.to_owned(),
             in_ty: in_ty.0[col_idx].1,
-            out_ty: out_ty.0[col_idx].1,
+            out_ty: out_col_ty,
             key_name,
             version,
             macs: Some(macs),
@@ -384,11 +395,15 @@ impl PseudonymizeConsumer {
         next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
+        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
+        if out_col_ty != ScalarTy(Base::Text, false) {
+            return Err(VmError::Code(Code::Invalid));
+        }
         Ok(Self {
             col_idx,
             col_name: col_name.to_owned(),
             in_ty: in_ty.0[col_idx].1,
-            out_ty: out_ty.0[col_idx].1,
+            out_ty: out_col_ty,
             key_name,
             version,
             macs: None,
