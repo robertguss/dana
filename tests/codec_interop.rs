@@ -711,17 +711,16 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         .output()
         .is_ok_and(|o| o.status.success());
     let has_pyarrow = external_parquet::has_pyarrow();
+    if std::env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1")
+        && !(has_duckdb && has_pyarrow)
+    {
+        return Err("DANA_REQUIRE_PARQUET_INTEROP=1 requires both DuckDB and PyArrow".into());
+    }
     if has_duckdb {
         external_parquet::verify_duckdb_parquet_interop(tmp.path(), &fields)?;
     }
     if has_pyarrow {
         external_parquet::verify_pyarrow_parquet_interop(tmp.path(), &fields)?;
-    }
-    if !has_duckdb
-        && !has_pyarrow
-        && std::env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1")
-    {
-        return Err("DANA_REQUIRE_PARQUET_INTEROP=1 but neither duckdb nor pyarrow found".into());
     }
     Ok(())
 }

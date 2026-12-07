@@ -31,12 +31,12 @@ oracle: lean-bin
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 	cargo test --locked --all-targets
 
-frontend:
+frontend: grammar
 	cargo build --locked --bin dana
 	DANA_REQUIRE_BISON=1 cargo test --locked --test frontend_grammar
 	mkdir -p build
 	./target/debug/dana guide > /dev/null
-	for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
+	set -e; for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
 		./target/debug/dana check "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
 		./target/debug/dana test "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
 		./target/debug/dana format "$$f" > build/fmt1.dana; \

@@ -13,6 +13,7 @@ use std::{
 
 const GUIDE_REFERENCE: &str = include_str!("../../docs/REFERENCE.md");
 const GUIDE_PRIVACY: &str = include_str!("../../docs/PRIVACY.md");
+const USAGE: &str = "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]\n       dana --help | --version";
 
 fn main() -> ExitCode {
     match run() {
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
-        return Err(usage());
+        return Err(USAGE.into());
     };
     let rest: Vec<String> = args.collect();
     if cmd != "run"
@@ -38,6 +39,13 @@ fn run() -> Result<(), String> {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
     match cmd.as_str() {
+        "--help" if rest.is_empty() => {
+            writeln!(io::stdout(), "{USAGE}").map_err(|e| format!("write error: {e}"))
+        }
+        "--version" if rest.is_empty() => {
+            writeln!(io::stdout(), "dana {}", env!("CARGO_PKG_VERSION"))
+                .map_err(|e| format!("write error: {e}"))
+        }
         "guide" => {
             if !rest.is_empty() {
                 return Err("dana guide takes no arguments".into());
@@ -99,12 +107,8 @@ fn run() -> Result<(), String> {
         "schema-sync" => dana::runtime::schema_sync::schema_sync_cli(&rest),
         "infer-schema" => dana::runtime::infer_schema::infer_schema_cli(&rest),
         "mcp" => dana::mcp::mcp_cli(&rest),
-        _ => Err(usage()),
+        _ => Err(USAGE.into()),
     }
-}
-
-fn usage() -> String {
-    "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]".into()
 }
 
 fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {

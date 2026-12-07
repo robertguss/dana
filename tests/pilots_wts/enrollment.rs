@@ -84,7 +84,7 @@ fn enrollment_verify_source() -> Source {
 }
 
 #[test]
-fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
+fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
         return Ok(());
     };
@@ -184,16 +184,6 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let enr_path = ws.join("enrollment_report.dana");
     fs::write(&enr_path, &enr_src).map_err(|e| e.to_string())?;
-
-    let exp_src =
-        fs::read_to_string(repo.join("examples/expenses.dana")).map_err(|e| e.to_string())?;
-    let exp_path = ws.join("expenses.dana");
-    fs::write(&exp_path, &exp_src).map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("expenses.csv"),
-        "Category,Amount\nTravel,0.10\nTravel,0.20\nTravel,-1.00\n",
-    )
-    .map_err(|e| e.to_string())?;
 
     let policy =
         parse_policy(&fs::read(repo.join("examples/dana.policy")).map_err(|e| e.to_string())?)
@@ -328,6 +318,43 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         ]
     );
 
+    Ok(())
+}
+
+#[test]
+fn pilot_expenses_e2e() -> Result<(), String> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = TempDir::new("expenses")?;
+    let ws = dir.path().join("ws");
+    let root = dir.path().join("root");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    set_dir_0700(&root)?;
+    let host_paths = [dir.path(), ws.as_path(), root.as_path()];
+    let exp_src =
+        fs::read_to_string(repo.join("examples/expenses.dana")).map_err(|e| e.to_string())?;
+    let exp_path = ws.join("expenses.dana");
+    fs::write(&exp_path, &exp_src).map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("expenses.csv"),
+        "Category,Amount\nTravel,0.10\nTravel,0.20\nTravel,-1.00\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let policy =
+        parse_policy(&fs::read(repo.join("examples/dana.policy")).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let lock = parse_lock(&fs::read(repo.join("examples/schema.lock")).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    let mcp_cfg = McpConfig::new(
+        ws.clone(),
+        policy.clone(),
+        Some(lock.clone()),
+        Some(root.clone()),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        HttpsRuntimeOptions::default(),
+    )?;
     let explain_exp = explain_source(exp_src.as_bytes(), &policy, Some(&lock))?;
     assert!(explain_exp.contains("(public)"));
     assert!(explain_exp.contains("export_gate=not_required"));

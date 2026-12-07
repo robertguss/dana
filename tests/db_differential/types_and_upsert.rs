@@ -20,17 +20,13 @@ use std::fs;
 #[test]
 fn adversarial_types_widening_timestamps_durations_and_upsert_same_db()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
-        return Ok(());
-    };
+    let pg = EphemeralPostgres::start_or_skip()?;
     let dir = temp_dir("adv2")?;
     let sqlite_path = dir.join("adv2.sqlite");
     let sq = SqliteConn::open_nofollow(
         sqlite_path.to_str().ok_or("non-utf8")?,
         SqliteOpenMode::ReadWriteCreate,
     )?;
-    let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
-    let mut pgc = PostgresClient::connect(&pg_uri)?;
 
     sq.execute_batch(
         "CREATE TABLE rich (\
@@ -47,8 +43,11 @@ fn adversarial_types_widening_timestamps_durations_and_upsert_same_db()
          CREATE TABLE out_tbl (id INTEGER PRIMARY KEY NOT NULL, m TEXT NOT NULL);",
     )?;
 
-    pgc.execute(
-        "CREATE TABLE rich (\
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
+        pgc.execute(
+            "CREATE TABLE rich (\
            id INTEGER PRIMARY KEY NOT NULL,\
            d DATE NOT NULL,\
            b BYTEA NOT NULL,\
@@ -56,36 +55,37 @@ fn adversarial_types_widening_timestamps_durations_and_upsert_same_db()
            dur INTERVAL NOT NULL,\
            flag BOOLEAN NOT NULL\
          )",
-        &[],
-    )?;
-    pgc.execute(
+            &[],
+        )?;
+        pgc.execute(
         "INSERT INTO rich VALUES (1, DATE '2026-03-15', E'\\\\x0102'::bytea, TIMESTAMPTZ '2026-01-01T00:00:00Z', INTERVAL '5 seconds', true)",
         &[],
     )?;
-    pgc.execute(
+        pgc.execute(
         "INSERT INTO rich VALUES (2, DATE '2026-03-20', E'\\\\x00ff'::bytea, TIMESTAMPTZ '2026-01-01T00:00:00.5Z', INTERVAL '1 second', false)",
         &[],
     )?;
-    pgc.execute(
+        pgc.execute(
         "CREATE TABLE int4_tbl (id INTEGER PRIMARY KEY NOT NULL, x INTEGER NOT NULL, r REAL NOT NULL)",
         &[],
     )?;
-    pgc.execute(
-        "INSERT INTO int4_tbl VALUES (1, 2147483647, 16777216.0)",
-        &[],
-    )?;
-    pgc.execute(
+        pgc.execute(
+            "INSERT INTO int4_tbl VALUES (1, 2147483647, 16777216.0)",
+            &[],
+        )?;
+        pgc.execute(
         "CREATE TABLE dec_ovf (id BIGINT PRIMARY KEY NOT NULL, grp TEXT NOT NULL, amt NUMERIC NOT NULL)",
         &[],
     )?;
-    pgc.execute(
+        pgc.execute(
         "INSERT INTO dec_ovf VALUES (1, 'A', 100000000000000000000.0), (2, 'A', 100000000000000000000.0)",
         &[],
     )?;
-    pgc.execute(
-        "CREATE TABLE out_tbl (id BIGINT PRIMARY KEY NOT NULL, m DATE NOT NULL)",
-        &[],
-    )?;
+        pgc.execute(
+            "CREATE TABLE out_tbl (id BIGINT PRIMARY KEY NOT NULL, m DATE NOT NULL)",
+            &[],
+        )?;
+    }
 
     let sq_lock = parse_lock(
         br#"database Store sqlite
@@ -231,20 +231,23 @@ sink o3 = stdout from p3"#;
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm_pg, push_pg) = run_live_both_modes(
-        &dir,
-        "rich_pg",
-        date_bytes_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_r, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, vm_pg);
-    assert_eq!(vm_pg, push_pg);
+    if let Some(pg) = &pg {
+        let (vm_pg, push_pg) = run_live_both_modes(
+            &dir,
+            "rich_pg",
+            date_bytes_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, vm_pg);
+        assert_eq!(vm_pg, push_pg);
+    }
 
-    let widen_src = r#"schema Wide {
+    if let Some(pg) = &pg {
+        let widen_src = r#"schema Wide {
   id: Int
   x: Int
   r: Float
@@ -255,70 +258,71 @@ pipeline p = ws
   |> derive(x2: .x + 1, r2: .r + 1.0f)
   |> select(.id, .x2, .r2)
 sink out = stdout from p"#;
-    let oracle_w = oracle_stdout_csv(
-        widen_src,
-        policy_src,
-        &pg_lock,
-        vec![Input::RowsInput(
-            0,
-            vec![Record::Row(vec![
-                val_int(1),
-                val_int(2_147_483_647),
-                val_float(16_777_216.0),
-            ])],
-        )],
-    )?;
-    let (vm_pg_w, push_pg_w) = run_live_both_modes(
-        &dir,
-        "wide_pg",
-        widen_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
-    assert_eq!(oracle_w, vm_pg_w);
-    assert_eq!(vm_pg_w, push_pg_w);
+        let oracle_w = oracle_stdout_csv(
+            widen_src,
+            policy_src,
+            &pg_lock,
+            vec![Input::RowsInput(
+                0,
+                vec![Record::Row(vec![
+                    val_int(1),
+                    val_int(2_147_483_647),
+                    val_float(16_777_216.0),
+                ])],
+            )],
+        )?;
+        let (vm_pg_w, push_pg_w) = run_live_both_modes(
+            &dir,
+            "wide_pg",
+            widen_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(oracle_w, vm_pg_w);
+        assert_eq!(vm_pg_w, push_pg_w);
 
-    let int4_only_src = r#"schema Wide { id: Int x: Int r: Float key(.id) }
+        let int4_only_src = r#"schema Wide { id: Int x: Int r: Float key(.id) }
 source ws = db(Store, "int4_tbl") as Wide
 pipeline p = ws |> derive(x2: .x + 1) |> select(.id, .x2)
 sink out = stdout from p"#;
-    let unit_w = check_source(int4_only_src.as_bytes(), &policy, Some(&pg_lock))
-        .map_err(|d| d.render(Some(int4_only_src)))?;
-    let plan_w = analyze_program(&unit_w.program, Some(&pg_lock));
-    assert_eq!(plan_w.groups.len(), 1);
-    assert!(matches!(
-        plan_w.step_decisions[1],
-        StepDecision::Pushed {
-            dialect: SqlDialect::Postgres,
-            ..
-        }
-    ));
-    let (vm_i4, push_i4) = run_live_both_modes(
-        &dir,
-        "i4_pg",
-        int4_only_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
-    assert_eq!(vm_i4, push_i4);
-    assert!(push_i4.contains("2147483648"));
+        let unit_w = check_source(int4_only_src.as_bytes(), &policy, Some(&pg_lock))
+            .map_err(|d| d.render(Some(int4_only_src)))?;
+        let plan_w = analyze_program(&unit_w.program, Some(&pg_lock));
+        assert_eq!(plan_w.groups.len(), 1);
+        assert!(matches!(
+            plan_w.step_decisions[1],
+            StepDecision::Pushed {
+                dialect: SqlDialect::Postgres,
+                ..
+            }
+        ));
+        let (vm_i4, push_i4) = run_live_both_modes(
+            &dir,
+            "i4_pg",
+            int4_only_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(vm_i4, push_i4);
+        assert!(push_i4.contains("2147483648"));
 
-    let dec_ovf_src = r#"schema DecOvf { id: Int grp: Text amt: Decimal key(.id) }
+        let dec_ovf_src = r#"schema DecOvf { id: Int grp: Text amt: Decimal key(.id) }
 source ds = db(Store, "dec_ovf") as DecOvf
 pipeline p = ds |> group_by(.grp) |> summarize(tot: sum(.amt)) |> select(.grp)
 sink out = stdout from p"#;
-    let (vm_do, push_do) = run_live_both_modes_err(
-        &dir,
-        "dec_ovf_pg",
-        dec_ovf_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
-    assert!(vm_do.is_err());
-    assert!(push_do.is_err());
+        let (vm_do, push_do) = run_live_both_modes_err(
+            &dir,
+            "dec_ovf_pg",
+            dec_ovf_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert!(vm_do.is_err());
+        assert!(push_do.is_err());
+    }
 
     sq.execute_batch(
         "CREATE TABLE sec_dec (id INTEGER PRIMARY KEY NOT NULL, amt TEXT NOT NULL UNIQUE);\
@@ -399,17 +403,19 @@ sink o3 = stdout from true_self_j"#;
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm_sw_pg, push_sw_pg) = run_live_both_modes(
-        &dir,
-        "sw_pg",
-        swap_self_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(vm_sw_sq, push_sw_sq);
-    assert_eq!(push_sw_sq, vm_sw_pg);
-    assert_eq!(vm_sw_pg, push_sw_pg);
+    if let Some(pg) = &pg {
+        let (vm_sw_pg, push_sw_pg) = run_live_both_modes(
+            &dir,
+            "sw_pg",
+            swap_self_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sw_sq, vm_sw_pg);
+        assert_eq!(vm_sw_pg, push_sw_pg);
+    }
 
     let upsert_src = r#"schema Rich {
   id: Int
@@ -423,10 +429,11 @@ sink o3 = stdout from true_self_j"#;
 source rs = db(Store, "rich") as Rich
 pipeline p = rs |> derive(m: coarsen(.d)) |> select(.id, .m)
 sink w = db_upsert(Store, "out_tbl", key: .id, allows: []) from p"#;
-    for (tag, lock, spec) in [
-        ("up_sq", sq_lock, sqlite_path.to_string_lossy().into_owned()),
-        ("up_pg", pg_lock, pg.uri_verify_full()),
-    ] {
+    let sqlite = ("up_sq", sq_lock, sqlite_path.to_string_lossy().into_owned());
+    let postgres = pg
+        .as_ref()
+        .map(|pg| ("up_pg", pg_lock, pg.uri_verify_full()));
+    for (tag, lock, spec) in std::iter::once(sqlite).chain(postgres) {
         let src_path = dir.join(format!("{tag}.dana"));
         fs::write(&src_path, upsert_src)?;
         let mut db_bindings = BTreeMap::new();
@@ -453,21 +460,25 @@ sink w = db_upsert(Store, "out_tbl", key: .id, allows: []) from p"#;
     }
     assert_eq!(sq_cnt, 2);
 
-    let mut pg_cnt = 0i64;
-    pgc.query_rows_text(
-        "SELECT COUNT(*) FROM out_tbl WHERE m = DATE '2026-03-01'",
-        &[],
-        |_, cells| {
-            if let Some(raw) = cells[0] {
-                pg_cnt = std::str::from_utf8(raw)
-                    .map_err(|_| "utf8".to_owned())?
-                    .parse::<i64>()
-                    .map_err(|_| "int".to_owned())?;
-            }
-            Ok(())
-        },
-    )?;
-    assert_eq!(pg_cnt, 2);
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
+        let mut pg_cnt = 0i64;
+        pgc.query_rows_text(
+            "SELECT COUNT(*) FROM out_tbl WHERE m = DATE '2026-03-01'",
+            &[],
+            |_, cells| {
+                if let Some(raw) = cells[0] {
+                    pg_cnt = std::str::from_utf8(raw)
+                        .map_err(|_| "utf8".to_owned())?
+                        .parse::<i64>()
+                        .map_err(|_| "int".to_owned())?;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(pg_cnt, 2);
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
