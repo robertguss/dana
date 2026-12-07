@@ -30,7 +30,11 @@ fn run() -> Result<(), String> {
         return Err(usage());
     };
     let rest: Vec<String> = args.collect();
-    if cmd != "run" && rest.iter().any(|a| a == "--allow-export") {
+    if cmd != "run"
+        && rest
+            .iter()
+            .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
+    {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
     match cmd.as_str() {

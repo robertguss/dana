@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
 use crate::frontend::json::{self, Json};
+use crate::host::is_forbidden_scalar;
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::scrub_error;
 use crate::mcp::tools::{call_tool, tool_definitions};
 use std::fmt::Write as _;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 
 pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_ID_STRING_BYTES: usize = 1024;
+const MAX_ID_NUMBER_BYTES: usize = 64;
+const MAX_RETAINED_LINE_CAPACITY: usize = 64 * 1024;
+const MAX_ECHO_IDENT_CHARS: usize = 64;
 
 pub fn serve_stdio<R: BufRead, W: Write>(
     cfg: &McpConfig,
@@ -18,6 +23,9 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     let mut line_buf = Vec::with_capacity(4096);
     loop {
         line_buf.clear();
+        if line_buf.capacity() > MAX_RETAINED_LINE_CAPACITY {
+            line_buf.shrink_to(4096);
+        }
         let read_state = read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES)?;
         match read_state {
             LineState::Eof => return Ok(()),
@@ -65,12 +73,24 @@ pub fn handle_rpc_line(cfg: &McpConfig, line: &str) -> Option<Json> {
     let id = parsed.obj_get("id").cloned();
     let is_notification = id.is_none();
     let resp_id = id.unwrap_or(Json::Null);
-    if !matches!(resp_id, Json::Null | Json::String(_) | Json::Number(_)) {
-        return Some(jsonrpc_error(
-            &Json::Null,
-            -32600,
-            "JSON-RPC id must be string, number, or null",
-        ));
+    match &resp_id {
+        Json::Null => {}
+        Json::String(s) if s.len() <= MAX_ID_STRING_BYTES => {}
+        Json::Number(n) if n.len() <= MAX_ID_NUMBER_BYTES => {}
+        Json::String(_) | Json::Number(_) => {
+            return Some(jsonrpc_error(
+                &Json::Null,
+                -32600,
+                "JSON-RPC id exceeds maximum length",
+            ));
+        }
+        _ => {
+            return Some(jsonrpc_error(
+                &Json::Null,
+                -32600,
+                "JSON-RPC id must be string, number, or null",
+            ));
+        }
     }
 
     let valid_ver = matches!(
@@ -105,40 +125,49 @@ pub fn handle_rpc_line(cfg: &McpConfig, line: &str) -> Option<Json> {
 
     let params = parsed.obj_get("params");
 
-    if method == "notifications/initialized" || method == "notifications/cancelled" {
+    if is_notification {
         return None;
     }
 
     let outcome = match method.as_str() {
-        "initialize" => Ok(Json::Object(vec![
-            (
-                "protocolVersion".into(),
-                Json::String(PROTOCOL_VERSION.into()),
-            ),
-            (
-                "capabilities".into(),
-                Json::Object(vec![("tools".into(), Json::Object(vec![]))]),
-            ),
-            (
-                "serverInfo".into(),
-                Json::Object(vec![
-                    ("name".into(), Json::String("dana-mcp".into())),
+        "notifications/initialized" | "notifications/cancelled" => {
+            Err((-32601, "notification method must not include 'id'".into()))
+        }
+        "initialize" => {
+            if let Err(err) = require_optional_object_params(params, "initialize") {
+                Err(err)
+            } else {
+                Ok(Json::Object(vec![
                     (
-                        "version".into(),
-                        Json::String(env!("CARGO_PKG_VERSION").into()),
+                        "protocolVersion".into(),
+                        Json::String(PROTOCOL_VERSION.into()),
                     ),
-                ]),
-            ),
-        ])),
-        "ping" => Ok(Json::Object(vec![])),
-        "tools/list" => Ok(Json::Object(vec![("tools".into(), tool_definitions())])),
+                    (
+                        "capabilities".into(),
+                        Json::Object(vec![("tools".into(), Json::Object(vec![]))]),
+                    ),
+                    (
+                        "serverInfo".into(),
+                        Json::Object(vec![
+                            ("name".into(), Json::String("dana-mcp".into())),
+                            (
+                                "version".into(),
+                                Json::String(env!("CARGO_PKG_VERSION").into()),
+                            ),
+                        ]),
+                    ),
+                ]))
+            }
+        }
+        "ping" => require_empty_object_params(params, "ping").map(|()| Json::Object(vec![])),
+        "tools/list" => require_empty_object_params(params, "tools/list")
+            .map(|()| Json::Object(vec![("tools".into(), tool_definitions())])),
         "tools/call" => dispatch_tool_call(cfg, params),
-        _ => Err((-32601, format!("method '{}' not found", method))),
+        _ => Err((
+            -32601,
+            format!("method '{}' not found", truncate_ident(method)),
+        )),
     };
-
-    if is_notification {
-        return None;
-    }
 
     match outcome {
         Ok(result) => Some(jsonrpc_ok(&resp_id, result)),
@@ -149,13 +178,38 @@ pub fn handle_rpc_line(cfg: &McpConfig, line: &str) -> Option<Json> {
     }
 }
 
+fn require_optional_object_params(
+    params: Option<&Json>,
+    method: &str,
+) -> Result<(), (i64, String)> {
+    match params {
+        None | Some(Json::Null) | Some(Json::Object(_)) => Ok(()),
+        Some(_) => Err((-32602, format!("{method} params must be an object"))),
+    }
+}
+
+fn require_empty_object_params(params: Option<&Json>, method: &str) -> Result<(), (i64, String)> {
+    match params {
+        None | Some(Json::Null) => Ok(()),
+        Some(Json::Object(entries)) if entries.is_empty() => Ok(()),
+        Some(Json::Object(_)) => Err((
+            -32602,
+            format!("{method} does not accept unexpected parameters"),
+        )),
+        Some(_) => Err((-32602, format!("{method} params must be an object"))),
+    }
+}
+
 fn dispatch_tool_call(cfg: &McpConfig, params: Option<&Json>) -> Result<Json, (i64, String)> {
     let Some(Json::Object(entries)) = params else {
         return Err((-32602, "tools/call params must be an object".into()));
     };
     for (k, _) in entries {
         if !matches!(k.as_str(), "name" | "arguments") {
-            return Err((-32602, format!("unexpected parameter '{k}' in tools/call")));
+            return Err((
+                -32602,
+                format!("unexpected parameter '{}' in tools/call", truncate_ident(k)),
+            ));
         }
     }
     let Some(Json::String(name)) = params.and_then(|p| p.obj_get("name")) else {
@@ -170,6 +224,18 @@ fn dispatch_tool_call(cfg: &McpConfig, params: Option<&Json>) -> Result<Json, (i
         }
     };
     call_tool(cfg, name, args)
+}
+
+pub(crate) fn truncate_ident(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= MAX_ECHO_IDENT_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn jsonrpc_ok(id: &Json, result: Json) -> Json {
@@ -247,8 +313,16 @@ fn encode_json_str(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if (c as u32) < 0x20 || c == '\x7f' || is_forbidden_scalar(c) => {
+                let u = c as u32;
+                if u <= 0xFFFF {
+                    let _ = write!(out, "\\u{u:04x}");
+                } else {
+                    let adj = u - 0x10000;
+                    let hi = 0xD800 + (adj >> 10);
+                    let lo = 0xDC00 + (adj & 0x3FF);
+                    let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
+                }
             }
             c => out.push(c),
         }
@@ -270,9 +344,11 @@ fn read_bounded_line<R: BufRead>(
     let mut total = 0usize;
     let mut overflowed = false;
     loop {
-        let buf = reader
-            .fill_buf()
-            .map_err(|e| format!("MCP stdin read error: {e}"))?;
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("MCP stdin read error: {e}")),
+        };
         if buf.is_empty() {
             return if total == 0 {
                 Ok(LineState::Eof)
@@ -287,6 +363,7 @@ fn read_bounded_line<R: BufRead>(
             if !overflowed {
                 if total.saturating_add(take) > max_bytes {
                     overflowed = true;
+                    out.clear();
                 } else {
                     out.extend_from_slice(&buf[..take]);
                 }

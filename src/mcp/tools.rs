@@ -5,8 +5,9 @@ use crate::frontend::json::Json;
 use crate::frontend::{check_source, fake_source, run_tests};
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::{scrub_error, scrub_text};
+use crate::mcp::rpc::{MAX_RPC_LINE_BYTES, truncate_ident};
 use crate::runtime::RunConfig;
-use crate::runtime::dry_run::dry_run_with_config_with_https;
+use crate::runtime::dry_run::dry_run_source_with_config_with_https;
 use crate::runtime::explain::explain_source;
 
 pub const ALLOWED_TOOLS: [&str; 6] = ["check", "explain", "dry_run", "test", "fake", "guide"];
@@ -83,7 +84,10 @@ pub fn call_tool(cfg: &McpConfig, name: &str, args: &Json) -> Result<Json, (i64,
         }
         _ => Err((
             -32602,
-            format!("tool '{name}' is not authorized on dana mcp"),
+            format!(
+                "tool '{}' is not authorized on dana mcp",
+                truncate_ident(name)
+            ),
         )),
     }
 }
@@ -103,7 +107,7 @@ fn run_explain(cfg: &McpConfig, rel: &str) -> Result<String, String> {
 }
 
 fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
-    let (resolved_path, _) = cfg.read_workspace_dana(rel)?;
+    let (resolved_path, bytes) = cfg.read_workspace_dana(rel)?;
     let run_cfg = RunConfig {
         file: resolved_path,
         policy: cfg.policy.clone(),
@@ -114,7 +118,7 @@ fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
-    dry_run_with_config_with_https(&run_cfg, &cfg.https_opts)
+    dry_run_source_with_config_with_https(&bytes, &run_cfg, &cfg.https_opts)
 }
 
 fn run_test(cfg: &McpConfig, rel: &str) -> Result<String, String> {
@@ -128,10 +132,14 @@ fn run_test(cfg: &McpConfig, rel: &str) -> Result<String, String> {
 
 fn run_fake(cfg: &McpConfig, rel: &str, rows: usize, seed: u64) -> Result<String, String> {
     let (_, bytes) = cfg.read_workspace_dana(rel)?;
-    fake_source(&bytes, rows, seed).map_err(|d| {
+    let out = fake_source(&bytes, rows, seed).map_err(|d| {
         let txt = std::str::from_utf8(&bytes).ok();
         d.render(txt)
-    })
+    })?;
+    if out.len() > MAX_RPC_LINE_BYTES {
+        return Err("fake output exceeds 4 MiB frame limit".into());
+    }
+    Ok(out)
 }
 
 fn tool_result(cfg: &McpConfig, res: Result<String, String>, preserve_newlines: bool) -> Json {
@@ -159,7 +167,10 @@ fn parse_file_only_arg(args: &Json) -> Result<&str, (i64, String)> {
         if k != "file" {
             return Err((
                 -32602,
-                format!("unexpected argument '{k}' (additionalProperties forbidden)"),
+                format!(
+                    "unexpected argument '{}' (additionalProperties forbidden)",
+                    truncate_ident(k)
+                ),
             ));
         }
     }
@@ -190,7 +201,10 @@ fn parse_fake_args(args: &Json) -> Result<(&str, usize, u64), (i64, String)> {
         if !matches!(k.as_str(), "file" | "rows" | "seed") {
             return Err((
                 -32602,
-                format!("unexpected argument '{k}' (additionalProperties forbidden)"),
+                format!(
+                    "unexpected argument '{}' (additionalProperties forbidden)",
+                    truncate_ident(k)
+                ),
             ));
         }
     }

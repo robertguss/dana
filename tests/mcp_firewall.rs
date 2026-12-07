@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "mcp_firewall/adversarial.rs"]
+mod adversarial;
+
 use dana::frontend::json::{self, Json};
 use dana::host::lock::parse_lock;
 use dana::host::policy::parse_policy;
@@ -19,15 +22,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MCP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-fn temp_dir(tag: &str) -> Result<PathBuf, String> {
+pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf, String> {
     let seq = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = env::temp_dir().join(format!("dana-mcp-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    fs::canonicalize(&dir).map_err(|e| e.to_string())
 }
 
-fn send_rpc_batch(cfg: &McpConfig, lines: &[&str]) -> Result<Vec<Json>, String> {
+pub(crate) fn send_rpc_batch(cfg: &McpConfig, lines: &[&str]) -> Result<Vec<Json>, String> {
     let input = format!("{}\n", lines.join("\n"));
     let mut out = Vec::new();
     serve_stdio(cfg, Cursor::new(input.as_bytes()), &mut out)?;
@@ -41,7 +44,7 @@ fn send_rpc_batch(cfg: &McpConfig, lines: &[&str]) -> Result<Vec<Json>, String> 
     Ok(parsed)
 }
 
-fn extract_tool_text(resp: &Json) -> Result<(&str, bool), String> {
+pub(crate) fn extract_tool_text(resp: &Json) -> Result<(&str, bool), String> {
     let result = resp
         .obj_get("result")
         .ok_or_else(|| format!("missing result in {resp:?}"))?;
@@ -58,7 +61,7 @@ fn extract_tool_text(resp: &Json) -> Result<(&str, bool), String> {
     Ok((txt.as_str(), is_err))
 }
 
-fn write_mode_0600(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn write_mode_0600(path: &Path, content: &[u8]) -> Result<(), String> {
     fs::write(path, content).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
