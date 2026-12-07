@@ -1,6 +1,6 @@
 # One typed core, wire version 2.0
 
-This is the Phase 1 implementation contract. Rust `src/ir/` and Lean `formal/` implement the same constructors below one-to-one. The checker elaborates once. The row oracle evaluates those nodes directly. Optimizations transform checked nodes with rechecking and equivalence evidence. SQL and batch execution consume those nodes. Physical schedules cannot change logical semantics. Reject any unsupported node. Phase 0 supplies no implementation or proof.
+This is the implementation contract for the shared wire IR in Rust `src/ir/` and Lean `formal/`. The frontend lowers to typed IR, and the Core IR checker independently verifies it. The row oracle evaluates the IR directly. SQL planning and the batch VM consume the same representation. The authored frontend maps checker failures to source spans. Live jobs and authored offline fixtures use the same batch executor. Fast paths must preserve logical semantics, including source admission and failure behavior. The [guarantee ledger](GUARANTEE-LEDGER.md) tracks tested parity and remaining gaps.
 
 ## Canonical encoding
 
@@ -119,9 +119,16 @@ Context gives effective minimum, manual prohibition, export switch, typed host g
 
 Host approval digest is SHA-256 over the canonical Program message with conservative pre-clearance annotations (all requested release nodes retained, no discretionary subtraction, mandatory constant erasure applied). Compute before checking destination admissibility, then recompute annotations under actual approvals. Require a separate immutable host binding of digest to versions, destinations, credential identities, review budget and policy snapshot. Never hash secrets into agent-visible output.
 
-## Four required Lean 4 theorems
+## Lean 4 proof obligations and coverage
 
-Write Γ ⊢ P : T for successful independent checking under fixed policy, `schema.lock` and primitive contracts. E ⊨ Γ supplies well-formed finite input domains, validated host identities and primitive interpretations. Eval includes rejection and success, with explicit observable projections even on rejection. Require constructive success examples on every constructor and meaningful rejection cases. The following quantify over **all** checked programs and admissible environments, including duplicates, empty bags and missing values.
+Write Γ ⊢ P : T for successful independent checking under fixed policy, `schema.lock` and primitive contracts. E ⊨ Γ supplies well-formed finite input domains, validated host identities and primitive interpretations. Eval includes rejection and success, with explicit observable projections even on rejection. Require constructive success examples on every constructor and meaningful rejection cases. The four statements below specify the intended obligations. The audited Lean statements define the precise scope of the current proofs.
+
+| Lean theorem | Scope in the current model |
+|---|---|
+| [`schema_soundness`](../formal/DanaCore/Soundness.lean) | Typed evaluated bags, specified rejection and conforming successful intents under a successful check, compatible test count and successful source preparation. |
+| [`confidentiality`](../formal/DanaCore/Confidentiality.lean) | Relations between observations and authorized release views. Premises include prepared sources, low-equivalent inputs and fixed MAC inputs. The deterministic branch additionally assumes equal permutations, matching test count, no shuffle order clearance, and equal release traces. Shuffle statements specify their own schedule and release premises. |
+| [`integrity`](../formal/DanaCore/Integrity.lean) | Safety of modeled executions. Equality of interpreting behavior assumes trusted control, conforming DB inputs, and matching constraint, validation and plan traces, in addition to the paired-input premises. |
+| [`grain_soundness`](../formal/DanaCore/Grain.lean) | Evaluated key uniqueness and singleton bounds, valid contributor history and bounds for checked reductions on live and offline evaluated prefixes with the stated preparation premises. |
 
 1. **Schema and type soundness.** Γ ⊢ P : T ∧ E ⊨ Γ implies Eval(P,E) yields either a specified labeled domain failure or values V with V ⊨ T. At every successful subderivation, each row has exactly the ordered fields, scalar domains and optionality inferred, quarantine has its declared shape and every intent satisfies its destination contract. Prove progress on valid defined inputs, including every pure operator. No stuck or unmodeled outcome.
 2. **Confidentiality non-interference modulo release.** For any tag clearance L, define low equality by matching public metadata, hiding tables with R.C ⊈ L, deleting fields with F.C ⊈ L, and comparing remaining sequences when O.C ⊆ L or bags otherwise. Apply equivalent outcome erasure and include visible failure, intent occurrence and rendered transcript. If E₁ ≈L E₂ and the two explicitly authorized release traces visible at L agree, then ObsL(Eval(P,E₁)) = ObsL(Eval(P,E₂)) for deterministic operations, equality in distribution under independent uniform shuffle. Couple by visible bag bijections when order is hidden. Release trace contains only exact approved projections at their release points, never entire inputs or final outputs by fiat. With no approvals it is empty. The agent has **L = ∅**, irrespective of integrity.

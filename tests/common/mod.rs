@@ -32,6 +32,7 @@ impl EphemeralPostgres {
                     "DANA_REQUIRE_POSTGRES=1 is set but initdb/pg_ctl were not found".into(),
                 );
             }
+            eprintln!("Skipping PostgreSQL checks: initdb/pg_ctl were not found");
             return Ok(None);
         };
 

@@ -30,17 +30,13 @@ use std::fs;
 #[test]
 fn four_way_differential_filters_sorts_dedupe_joins_summaries_and_windows()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
-        return Ok(());
-    };
+    let pg = EphemeralPostgres::start_or_skip()?;
     let dir = temp_dir("four_way")?;
     let sqlite_path = dir.join("store.sqlite");
     let sq = SqliteConn::open_nofollow(
         sqlite_path.to_str().ok_or("non-utf8")?,
         SqliteOpenMode::ReadWriteCreate,
     )?;
-    let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
-    let mut pgc = PostgresClient::connect(&pg_uri)?;
 
     sq.execute_batch(
         "CREATE TABLE items (\
@@ -70,54 +66,58 @@ fn four_way_differential_filters_sorts_dedupe_joins_summaries_and_windows()
         INSERT INTO events VALUES (10, 1, 3), (11, 1, 7), (12, 2, -2), (13, 99, 5);",
     )?;
 
-    pgc.execute(
-        "CREATE TABLE items (\
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
+        pgc.execute(
+            "CREATE TABLE items (\
             id BIGINT PRIMARY KEY NOT NULL,\
             grp TEXT NOT NULL,\
             note TEXT,\
             val BIGINT,\
             flag BOOLEAN NOT NULL\
         )",
-        &[],
-    )?;
-    for (id, grp, tag, val, flag) in [
-        (1i64, "B", Some("  Alpha  "), Some(10i64), true),
-        (2, "a", Some("beta"), Some(20), false),
-        (3, "B", None, None, true),
-        (4, "B", Some("alpha_2"), Some(15), true),
-        (5, "a", Some("Beta_2"), Some(5), true),
-        (6, "a", None, Some(2), false),
-    ] {
-        pgc.execute(
-            "INSERT INTO items VALUES ($1, $2, $3, $4, $5)",
-            &[
-                SqlParam::Int(id),
-                SqlParam::Text(grp.to_owned()),
-                tag.map_or(SqlParam::Null, |s| SqlParam::Text(s.to_owned())),
-                val.map_or(SqlParam::Null, SqlParam::Int),
-                SqlParam::Bool(flag),
-            ],
+            &[],
         )?;
-    }
-    pgc.execute(
-        "CREATE TABLE lookup (id BIGINT PRIMARY KEY NOT NULL, label TEXT NOT NULL)",
-        &[],
-    )?;
-    for (id, lbl) in [(1i64, "L1"), (2, "L2"), (4, "L4"), (99, "L99")] {
+        for (id, grp, tag, val, flag) in [
+            (1i64, "B", Some("  Alpha  "), Some(10i64), true),
+            (2, "a", Some("beta"), Some(20), false),
+            (3, "B", None, None, true),
+            (4, "B", Some("alpha_2"), Some(15), true),
+            (5, "a", Some("Beta_2"), Some(5), true),
+            (6, "a", None, Some(2), false),
+        ] {
+            pgc.execute(
+                "INSERT INTO items VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    SqlParam::Int(id),
+                    SqlParam::Text(grp.to_owned()),
+                    tag.map_or(SqlParam::Null, |s| SqlParam::Text(s.to_owned())),
+                    val.map_or(SqlParam::Null, SqlParam::Int),
+                    SqlParam::Bool(flag),
+                ],
+            )?;
+        }
         pgc.execute(
-            "INSERT INTO lookup VALUES ($1, $2)",
-            &[SqlParam::Int(id), SqlParam::Text(lbl.to_owned())],
+            "CREATE TABLE lookup (id BIGINT PRIMARY KEY NOT NULL, label TEXT NOT NULL)",
+            &[],
         )?;
-    }
-    pgc.execute(
+        for (id, lbl) in [(1i64, "L1"), (2, "L2"), (4, "L4"), (99, "L99")] {
+            pgc.execute(
+                "INSERT INTO lookup VALUES ($1, $2)",
+                &[SqlParam::Int(id), SqlParam::Text(lbl.to_owned())],
+            )?;
+        }
+        pgc.execute(
         "CREATE TABLE events (eid BIGINT PRIMARY KEY NOT NULL, item_id BIGINT NOT NULL, delta BIGINT NOT NULL)",
         &[],
     )?;
-    for (eid, iid, d) in [(10i64, 1i64, 3i64), (11, 1, 7), (12, 2, -2), (13, 99, 5)] {
-        pgc.execute(
-            "INSERT INTO events VALUES ($1, $2, $3)",
-            &[SqlParam::Int(eid), SqlParam::Int(iid), SqlParam::Int(d)],
-        )?;
+        for (eid, iid, d) in [(10i64, 1i64, 3i64), (11, 1, 7), (12, 2, -2), (13, 99, 5)] {
+            pgc.execute(
+                "INSERT INTO events VALUES ($1, $2, $3)",
+                &[SqlParam::Int(eid), SqlParam::Int(iid), SqlParam::Int(d)],
+            )?;
+        }
     }
 
     let make_lock = |engine: &str| -> Result<SchemaLock, Box<dyn std::error::Error>> {
@@ -247,18 +247,20 @@ sink out = stdout from p
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm1_pg, pg1) = run_live_both_modes(
-        &dir,
-        "c1_pg",
-        case1_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle1, vm1);
     assert_eq!(vm1, sq1);
-    assert_eq!(sq1, vm1_pg);
-    assert_eq!(vm1_pg, pg1);
+    if let Some(pg) = &pg {
+        let (vm1_pg, pg1) = run_live_both_modes(
+            &dir,
+            "c1_pg",
+            case1_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq1, vm1_pg);
+        assert_eq!(vm1_pg, pg1);
+    }
 
     let case2_src = r#"schema Item {
   id: Int
@@ -295,17 +297,19 @@ sink out = stdout from ded
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, pg2) = run_live_both_modes(
-        &dir,
-        "c2_pg",
-        case2_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle2, vm2);
     assert_eq!(vm2, sq2);
-    assert_eq!(sq2, pg2);
+    if let Some(pg) = &pg {
+        let (_, pg2) = run_live_both_modes(
+            &dir,
+            "c2_pg",
+            case2_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq2, pg2);
+    }
 
     let case3_src = r#"schema Item {
   id: Int
@@ -360,17 +364,19 @@ sink s_m2o = stdout from m2o_j
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, pg3) = run_live_both_modes(
-        &dir,
-        "c3_pg",
-        case3_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle3, vm3);
     assert_eq!(vm3, sq3);
-    assert_eq!(sq3, pg3);
+    if let Some(pg) = &pg {
+        let (_, pg3) = run_live_both_modes(
+            &dir,
+            "c3_pg",
+            case3_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq3, pg3);
+    }
 
     let case3b_src = r#"schema Item {
   id: Int
@@ -412,17 +418,19 @@ sink s_left = stdout from left_only
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, pg3b) = run_live_both_modes(
-        &dir,
-        "c3b_pg",
-        case3b_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle3b, vm3b);
     assert_eq!(vm3b, sq3b);
-    assert_eq!(sq3b, pg3b);
+    if let Some(pg) = &pg {
+        let (_, pg3b) = run_live_both_modes(
+            &dir,
+            "c3b_pg",
+            case3b_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq3b, pg3b);
+    }
 
     let case4_src = r#"schema Item {
   id: Int
@@ -468,17 +476,19 @@ sink s_grp = stdout from grouped
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, pg4) = run_live_both_modes(
-        &dir,
-        "c4_pg",
-        case4_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle4, vm4);
     assert_eq!(vm4, sq4);
-    assert_eq!(sq4, pg4);
+    if let Some(pg) = &pg {
+        let (_, pg4) = run_live_both_modes(
+            &dir,
+            "c4_pg",
+            case4_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq4, pg4);
+    }
 
     let case4_empty_global = r#"schema Item {
   id: Int
@@ -512,17 +522,19 @@ sink s_glob = stdout from empty_sum
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, pg4e) = run_live_both_modes(
-        &dir,
-        "c4e_pg",
-        case4_empty_global,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle4e, vm4e);
     assert_eq!(vm4e, sq4e);
-    assert_eq!(sq4e, pg4e);
+    if let Some(pg) = &pg {
+        let (_, pg4e) = run_live_both_modes(
+            &dir,
+            "c4e_pg",
+            case4_empty_global,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq4e, pg4e);
+    }
 
     let case5_win_src = r#"schema Item {
   id: Int
@@ -593,40 +605,45 @@ sink s_win = stdout from windowed
         sq_lock,
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm5_pg, pg5) = run_live_both_modes(
-        &dir,
-        "c5_pg",
-        case5_win_src,
-        policy_src,
-        pg_lock,
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle5, vm5);
     assert_eq!(vm5, sq5);
-    assert_eq!(sq5, vm5_pg);
-    assert_eq!(vm5_pg, pg5);
+    if let Some(pg) = &pg {
+        let (vm5_pg, pg5) = run_live_both_modes(
+            &dir,
+            "c5_pg",
+            case5_win_src,
+            policy_src,
+            pg_lock,
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq5, vm5_pg);
+        assert_eq!(vm5_pg, pg5);
+    }
 
-    pgc.execute(
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
+        pgc.execute(
         "CREATE TABLE dec_win (id BIGINT PRIMARY KEY NOT NULL, grp TEXT NOT NULL, amt NUMERIC NOT NULL)",
         &[],
     )?;
-    for (id, grp, dec_c) in [
-        (1i64, "A", 1_000_000_000_000_000_000i128),
-        (2, "A", 2_000_000_000_000_000_000),
-        (3, "A", 4_000_000_000_000_000_000),
-        (4, "A", 5_000_000_000_000_000_000),
-    ] {
-        pgc.execute(
-            "INSERT INTO dec_win VALUES ($1, $2, $3)",
-            &[
-                SqlParam::Int(id),
-                SqlParam::Text(grp.to_owned()),
-                SqlParam::Decimal(dec_c),
-            ],
-        )?;
-    }
-    let dec_lock = parse_lock(
-        br#"database Store postgres
+        for (id, grp, dec_c) in [
+            (1i64, "A", 1_000_000_000_000_000_000i128),
+            (2, "A", 2_000_000_000_000_000_000),
+            (3, "A", 4_000_000_000_000_000_000),
+            (4, "A", 5_000_000_000_000_000_000),
+        ] {
+            pgc.execute(
+                "INSERT INTO dec_win VALUES ($1, $2, $3)",
+                &[
+                    SqlParam::Int(id),
+                    SqlParam::Text(grp.to_owned()),
+                    SqlParam::Decimal(dec_c),
+                ],
+            )?;
+        }
+        let dec_lock = parse_lock(
+            br#"database Store postgres
 table "dec_win" {
   row []
   order []
@@ -636,9 +653,9 @@ table "dec_win" {
   key(.id)
 }
 "#,
-    )?;
-    let dec_policy_src = "allow read db Store \"dec_win\" []\n";
-    let dec_src = r#"schema DecRow {
+        )?;
+        let dec_policy_src = "allow read db Store \"dec_win\" []\n";
+        let dec_src = r#"schema DecRow {
   id: Int
   grp: Text
   amt: Decimal
@@ -654,56 +671,57 @@ pipeline w = d
      )
 sink out = stdout from w
 "#;
-    let dec_policy = parse_policy(dec_policy_src.as_bytes())?;
-    let unit_dec = check_source(dec_src.as_bytes(), &dec_policy, Some(&dec_lock))
-        .map_err(|d| d.render(Some(dec_src)))?;
-    let plan_dec = analyze_program(&unit_dec.program, Some(&dec_lock));
-    assert_eq!(plan_dec.groups.len(), 1);
-    assert!(matches!(
-        plan_dec.step_decisions[1],
-        StepDecision::Pushed {
-            dialect: SqlDialect::Postgres,
-            ..
-        }
-    ));
-    let dec_rows = vec![
-        Record::Row(vec![
-            val_int(1),
-            val_txt("A"),
-            val_dec(1_000_000_000_000_000_000),
-        ]),
-        Record::Row(vec![
-            val_int(2),
-            val_txt("A"),
-            val_dec(2_000_000_000_000_000_000),
-        ]),
-        Record::Row(vec![
-            val_int(3),
-            val_txt("A"),
-            val_dec(4_000_000_000_000_000_000),
-        ]),
-        Record::Row(vec![
-            val_int(4),
-            val_txt("A"),
-            val_dec(5_000_000_000_000_000_000),
-        ]),
-    ];
-    let oracle_dec = oracle_stdout_csv(
-        dec_src,
-        dec_policy_src,
-        &dec_lock,
-        vec![Input::RowsInput(0, dec_rows)],
-    )?;
-    let (vm_dec, pg_dec) = run_live_both_modes(
-        &dir,
-        "dec_pg",
-        dec_src,
-        dec_policy_src,
-        dec_lock,
-        pg.uri_verify_full(),
-    )?;
-    assert_eq!(oracle_dec, vm_dec);
-    assert_eq!(vm_dec, pg_dec);
+        let dec_policy = parse_policy(dec_policy_src.as_bytes())?;
+        let unit_dec = check_source(dec_src.as_bytes(), &dec_policy, Some(&dec_lock))
+            .map_err(|d| d.render(Some(dec_src)))?;
+        let plan_dec = analyze_program(&unit_dec.program, Some(&dec_lock));
+        assert_eq!(plan_dec.groups.len(), 1);
+        assert!(matches!(
+            plan_dec.step_decisions[1],
+            StepDecision::Pushed {
+                dialect: SqlDialect::Postgres,
+                ..
+            }
+        ));
+        let dec_rows = vec![
+            Record::Row(vec![
+                val_int(1),
+                val_txt("A"),
+                val_dec(1_000_000_000_000_000_000),
+            ]),
+            Record::Row(vec![
+                val_int(2),
+                val_txt("A"),
+                val_dec(2_000_000_000_000_000_000),
+            ]),
+            Record::Row(vec![
+                val_int(3),
+                val_txt("A"),
+                val_dec(4_000_000_000_000_000_000),
+            ]),
+            Record::Row(vec![
+                val_int(4),
+                val_txt("A"),
+                val_dec(5_000_000_000_000_000_000),
+            ]),
+        ];
+        let oracle_dec = oracle_stdout_csv(
+            dec_src,
+            dec_policy_src,
+            &dec_lock,
+            vec![Input::RowsInput(0, dec_rows)],
+        )?;
+        let (vm_dec, pg_dec) = run_live_both_modes(
+            &dir,
+            "dec_pg",
+            dec_src,
+            dec_policy_src,
+            dec_lock,
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(oracle_dec, vm_dec);
+        assert_eq!(vm_dec, pg_dec);
+    }
 
     let constrained_src = r#"schema Constrained {
   id: Int where .id > 0

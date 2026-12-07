@@ -1,5 +1,7 @@
 # Dana v2 — Phase 5 Guide-Only AI Evaluation (Pre-Registration & Results)
 
+This is a historical evaluation of the pre-Phase-0 CLI and guide. The result measures authored-program acceptance and tests for the 12 locked tasks. It did not measure live execution, runtime privacy, or the staged-file replacement for HTTPS tasks T05–T07. The current CI self-test exercises the harness with known programs and does not rerun model trials.
+
 ## 1. Pre-Registered Protocol
 
 This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): an AI agent given **only** the embedded `dana guide` output and a task specification (no repository access, no examples, no iterative error feedback) must author valid, idiomatic, tested Dana v2 programs on the first attempt.
@@ -38,6 +40,8 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 ## 3. Execution Metadata & Published Results
 
 *Status: Completed after pre-registration commit `3d6191c` on post-review `main` with zero modifications to `dana guide` (`docs/REFERENCE.md`, `docs/PRIVACY.md`), zero task edits, and zero retries.*
+
+The recorded hash identifies the guide used in those trials. Subsequent edits to the embedded privacy document change the current guide.
 
 - **Pre-registration commit:** `3d6191c`
 - **`dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`

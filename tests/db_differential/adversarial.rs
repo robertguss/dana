@@ -41,17 +41,13 @@ fn adversarial_sentinels_overflows_cte_fences_and_split_sums()
         );
     }
 
-    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
-        return Ok(());
-    };
+    let pg = EphemeralPostgres::start_or_skip()?;
     let dir = temp_dir("adv1")?;
     let sqlite_path = dir.join("adv1.sqlite");
     let sq = SqliteConn::open_nofollow(
         sqlite_path.to_str().ok_or("non-utf8")?,
         SqliteOpenMode::ReadWriteCreate,
     )?;
-    let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
-    let mut pgc = PostgresClient::connect(&pg_uri)?;
 
     sq.execute_batch(
         "CREATE TABLE nums (id INTEGER PRIMARY KEY NOT NULL, grp TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, note TEXT);\
@@ -66,67 +62,71 @@ fn adversarial_sentinels_overflows_cte_fences_and_split_sums()
          INSERT INTO flts VALUES (1, 1e-300), (2, 1e308);",
     )?;
 
-    pgc.execute(
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
+        pgc.execute(
         "CREATE TABLE nums (id BIGINT PRIMARY KEY NOT NULL, grp TEXT NOT NULL, x BIGINT NOT NULL, y BIGINT NOT NULL, note TEXT)",
         &[],
     )?;
-    for (id, grp, x, y, note) in [
-        (1i64, "A", 10i64, 2i64, Some("hi")),
-        (2, "A", 5, 0, None),
-        (3, "B", 7, 3, Some("lo")),
-    ] {
+        for (id, grp, x, y, note) in [
+            (1i64, "A", 10i64, 2i64, Some("hi")),
+            (2, "A", 5, 0, None),
+            (3, "B", 7, 3, Some("lo")),
+        ] {
+            pgc.execute(
+                "INSERT INTO nums VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    SqlParam::Int(id),
+                    SqlParam::Text(grp.to_owned()),
+                    SqlParam::Int(x),
+                    SqlParam::Int(y),
+                    note.map_or(SqlParam::Null, |s| SqlParam::Text(s.to_owned())),
+                ],
+            )?;
+        }
         pgc.execute(
-            "INSERT INTO nums VALUES ($1, $2, $3, $4, $5)",
-            &[
-                SqlParam::Int(id),
-                SqlParam::Text(grp.to_owned()),
-                SqlParam::Int(x),
-                SqlParam::Int(y),
-                note.map_or(SqlParam::Null, |s| SqlParam::Text(s.to_owned())),
-            ],
-        )?;
-    }
-    pgc.execute(
         "CREATE TABLE bigints (id BIGINT PRIMARY KEY NOT NULL, grp TEXT NOT NULL, v BIGINT NOT NULL)",
         &[],
     )?;
-    for (id, grp, v) in [(1i64, "M", i64::MAX), (2, "M", i64::MAX)] {
+        for (id, grp, v) in [(1i64, "M", i64::MAX), (2, "M", i64::MAX)] {
+            pgc.execute(
+                "INSERT INTO bigints VALUES ($1, $2, $3)",
+                &[
+                    SqlParam::Int(id),
+                    SqlParam::Text(grp.to_owned()),
+                    SqlParam::Int(v),
+                ],
+            )?;
+        }
         pgc.execute(
-            "INSERT INTO bigints VALUES ($1, $2, $3)",
-            &[
-                SqlParam::Int(id),
-                SqlParam::Text(grp.to_owned()),
-                SqlParam::Int(v),
-            ],
+            "CREATE TABLE cancel_sum (id BIGINT PRIMARY KEY NOT NULL, v BIGINT NOT NULL)",
+            &[],
         )?;
-    }
-    pgc.execute(
-        "CREATE TABLE cancel_sum (id BIGINT PRIMARY KEY NOT NULL, v BIGINT NOT NULL)",
-        &[],
-    )?;
-    for (id, v) in [(1i64, i64::MAX), (2, 1), (3, -10)] {
+        for (id, v) in [(1i64, i64::MAX), (2, 1), (3, -10)] {
+            pgc.execute(
+                "INSERT INTO cancel_sum VALUES ($1, $2)",
+                &[SqlParam::Int(id), SqlParam::Int(v)],
+            )?;
+        }
         pgc.execute(
-            "INSERT INTO cancel_sum VALUES ($1, $2)",
-            &[SqlParam::Int(id), SqlParam::Int(v)],
+            "CREATE TABLE min_int (id BIGINT PRIMARY KEY NOT NULL, v BIGINT NOT NULL)",
+            &[],
         )?;
-    }
-    pgc.execute(
-        "CREATE TABLE min_int (id BIGINT PRIMARY KEY NOT NULL, v BIGINT NOT NULL)",
-        &[],
-    )?;
-    pgc.execute(
-        "INSERT INTO min_int VALUES ($1, $2)",
-        &[SqlParam::Int(1), SqlParam::Int(i64::MIN)],
-    )?;
-    pgc.execute(
-        "CREATE TABLE flts (id BIGINT PRIMARY KEY NOT NULL, f DOUBLE PRECISION NOT NULL)",
-        &[],
-    )?;
-    for (id, f) in [(1i64, 1e-300f64), (2, 1e308f64)] {
         pgc.execute(
-            "INSERT INTO flts VALUES ($1, $2)",
-            &[SqlParam::Int(id), SqlParam::Float(f.to_bits())],
+            "INSERT INTO min_int VALUES ($1, $2)",
+            &[SqlParam::Int(1), SqlParam::Int(i64::MIN)],
         )?;
+        pgc.execute(
+            "CREATE TABLE flts (id BIGINT PRIMARY KEY NOT NULL, f DOUBLE PRECISION NOT NULL)",
+            &[],
+        )?;
+        for (id, f) in [(1i64, 1e-300f64), (2, 1e308f64)] {
+            pgc.execute(
+                "INSERT INTO flts VALUES ($1, $2)",
+                &[SqlParam::Int(id), SqlParam::Float(f.to_bits())],
+            )?;
+        }
     }
 
     let make_lock =
@@ -220,18 +220,20 @@ sink out = stdout from p
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm_pg, push_pg) = run_live_both_modes(
-        &dir,
-        "sent_pg",
-        sentinel_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_s, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, vm_pg);
-    assert_eq!(vm_pg, push_pg);
+    if let Some(pg) = &pg {
+        let (vm_pg, push_pg) = run_live_both_modes(
+            &dir,
+            "sent_pg",
+            sentinel_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, vm_pg);
+        assert_eq!(vm_pg, push_pg);
+    }
 
     let sum_div_src = r#"schema Num {
   id: Int
@@ -277,17 +279,19 @@ sink o2 = stdout from s2
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "sd_pg",
-        sum_div_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_sd, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "sd_pg",
+            sum_div_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     let safe_div_src = r#"schema Num {
   id: Int
@@ -324,17 +328,19 @@ sink out = stdout from safe
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "safe_pg",
-        safe_div_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_safe, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "safe_pg",
+            safe_div_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     for (tag, bad_src) in [
         (
@@ -381,18 +387,20 @@ sink out = stdout from p"#,
             sq_lock.clone(),
             sqlite_path.to_string_lossy().into_owned(),
         )?;
-        let (vm_pg, push_pg) = run_live_both_modes_err(
-            &dir,
-            &format!("{tag}_pg"),
-            bad_src,
-            policy_src,
-            pg_lock.clone(),
-            pg.uri_verify_full(),
-        )?;
         assert!(vm_sq.is_err(), "{tag} VM SQLite should fail");
         assert!(push_sq.is_err(), "{tag} Pushdown SQLite should fail");
-        assert!(vm_pg.is_err(), "{tag} VM PG should fail");
-        assert!(push_pg.is_err(), "{tag} Pushdown PG should fail");
+        if let Some(pg) = &pg {
+            let (vm_pg, push_pg) = run_live_both_modes_err(
+                &dir,
+                &format!("{tag}_pg"),
+                bad_src,
+                policy_src,
+                pg_lock.clone(),
+                pg.uri_verify_full(),
+            )?;
+            assert!(vm_pg.is_err(), "{tag} VM PG should fail");
+            assert!(push_pg.is_err(), "{tag} Pushdown PG should fail");
+        }
     }
 
     let underflow_src = r#"schema Flt { id: Int f: Float key(.id) }
@@ -419,17 +427,19 @@ sink out = stdout from p"#;
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "uf_pg",
-        underflow_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_uf, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "uf_pg",
+            underflow_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     let split_ok_src = r#"schema Big { id: Int grp: Text v: Int key(.id) }
 schema Cancel { id: Int v: Int key(.id) }
@@ -474,17 +484,19 @@ sink o2 = stdout from p_sum"#;
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "sp_pg",
-        split_ok_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_sp, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "sp_pg",
+            split_ok_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     let param_order_src = r#"schema Num { id: Int grp: Text x: Int y: Int note: Text? key(.id) }
 source ns = db(Store, "nums") as Num
@@ -514,17 +526,19 @@ sink o2 = stdout from win_p"#;
         sq_lock.clone(),
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "po_pg",
-        param_order_src,
-        policy_src,
-        pg_lock.clone(),
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_po, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "po_pg",
+            param_order_src,
+            policy_src,
+            pg_lock.clone(),
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     let shared_read_src = r#"schema Num { id: Int grp: Text x: Int y: Int note: Text? key(.id) }
 source ns = db(Store, "nums") as Num
@@ -551,17 +565,19 @@ sink o2 = stdout from vm_p"#;
         sq_lock,
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (_, push_pg) = run_live_both_modes(
-        &dir,
-        "sr_pg",
-        shared_read_src,
-        policy_src,
-        pg_lock,
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle_sr, vm_sq);
     assert_eq!(vm_sq, push_sq);
-    assert_eq!(push_sq, push_pg);
+    if let Some(pg) = &pg {
+        let (_, push_pg) = run_live_both_modes(
+            &dir,
+            "sr_pg",
+            shared_read_src,
+            policy_src,
+            pg_lock,
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(push_sq, push_pg);
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
