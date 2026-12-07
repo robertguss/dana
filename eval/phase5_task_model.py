@@ -1,0 +1,25 @@
+import dataclasses
+from typing import Tuple
+
+
+@dataclasses.dataclass(frozen=True)
+class EvalTask:
+    task_id: str
+    title: str
+    prompt: str
+    policy: str
+    lock: str
+    required_explain_substrings: Tuple[str, ...]
+    reference_solution: str
+    min_stdout_sinks: int = 0
+
+
+@dataclasses.dataclass
+class GradeResult:
+    task_id: str
+    check_ok: bool
+    format_idempotent: bool
+    test_ok: bool
+    ir_ok: bool
+    passed: bool
+    note: str

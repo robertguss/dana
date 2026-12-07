@@ -3,6 +3,7 @@ import hashlib
 import io
 import re
 import tokenize
+import tomllib
 
 FFI_ALLOWLIST = {
     Path("src/ffi/sqlite.rs"),
@@ -55,14 +56,44 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
             raise SystemExit(f"Review comment in {path}")
     print(language, total)
 
-for path in Path("tests").rglob("*.py"):
-    tokens = tokenize.generate_tokens(io.StringIO(path.read_text()).readline)
-    if any(t.type == tokenize.COMMENT for t in tokens):
-        raise SystemExit(f"Review comment in {path}")
+for root_dir in [Path("tests"), Path("eval"), Path("grammar")]:
+    if not root_dir.is_dir():
+        raise SystemExit(f"Missing required directory: {root_dir}")
+    for path in sorted(root_dir.rglob("*.py")):
+        source = path.read_text()
+        if len(source.splitlines()) > 800:
+            raise SystemExit(f"Too many lines in {path}")
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        if any(t.type == tokenize.COMMENT for t in tokens):
+            raise SystemExit(f"Review comment in {path}")
+
+for path in sorted(Path("grammar").glob("*")):
+    if path.is_file() and path.suffix in {".c", ".h", ".y"}:
+        source = path.read_text()
+        if len(source.splitlines()) > 800:
+            raise SystemExit(f"Too many lines in {path}")
+        tokens = re.finditer(r'"(?:\\.|[^"\\])*"|//|/\*', source, re.S)
+        if any(m[0] in {"//", "/*"} for m in tokens):
+            raise SystemExit(f"Review comment in {path}")
 
 for path in [Path("Cargo.toml"), Path("formal/lakefile.toml"), Path("Makefile"), Path(".github/workflows/ci.yml")]:
     if re.search(r"(^|\s)#", path.read_text()):
         raise SystemExit(f"Review comment in {path}")
+
+cargo_toml = tomllib.loads(Path("Cargo.toml").read_text())
+for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+    if cargo_toml.get(section):
+        raise SystemExit(f"External Rust crate forbidden in Cargo.toml [{section}]")
+for target_cfg in cargo_toml.get("target", {}).values():
+    if isinstance(target_cfg, dict):
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            if target_cfg.get(section):
+                raise SystemExit(f"External Rust crate forbidden in Cargo.toml target [{section}]")
+
+cargo_lock = tomllib.loads(Path("Cargo.lock").read_text())
+lock_pkgs = cargo_lock.get("package", [])
+if len(lock_pkgs) != 1 or lock_pkgs[0].get("name") != "dana" or lock_pkgs[0].get("dependencies"):
+    raise SystemExit("External Rust crate forbidden in Cargo.lock")
 
 sums_path = Path("third_party/sqlite/SHA256SUMS")
 if not sums_path.is_file():
@@ -81,4 +112,4 @@ for name in ["sqlite3.c", "sqlite3.h"]:
     if actual != expected[name]:
         raise SystemExit(f"SHA-256 mismatch for third_party/sqlite/{name}")
 
-print("Source size, FFI boundary, SHA-256, and comment checks passed")
+print("Source size, FFI boundary, zero-crate, SHA-256, and comment checks passed")
