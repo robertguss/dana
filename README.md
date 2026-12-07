@@ -1,8 +1,8 @@
 # Dana v2
 
-Agents write declarative data pipelines. Humans review the input schemas, destinations and permissions. Dana aims to keep sensitive records out of agent context, including diagnostics and previews.
+Agents write declarative data pipelines. Humans review the input schemas, destinations and permissions. Dana keeps sensitive records out of agent context, including diagnostics, previews and MCP responses.
 
-**Phase 0 contains a syntax recognizer and a proposed specification.** There is no runtime or privacy enforcement yet. Use synthetic data.
+Dana v2.0.0 ships all six roadmap phases: a zero-conflict grammar, a single typed Core IR with four mechanized Lean 4 theorems (soundness, confidentiality non-interference, integrity non-interference, and semantic grain soundness), a zero-crate Rust frontend and pipelined columnar batch VM, streaming CSV/TSV/JSON/JSONL and flat Parquet (`uncompressed`/`gzip`/`zstd`), SQLite 3.54.1 and PostgreSQL v3.0 with parameterized SQL pushdown (including multi-row windows), bounded paginated HTTPS over TLS 1.2+, and the privacy-filtered `dana mcp` stdio firewall.
 
 ```dana
 schema Expense { amount: Decimal }
@@ -11,7 +11,9 @@ pipeline totals = receipts.ok |> summarize(total: sum(.amount))
 sink report = stdout from totals
 ```
 
-Run `make grammar` with Bison 3.8+, Python 3.8+ and a C17 compiler. See the [grammar checks](grammar/README.md) and [three complete pipelines](examples/).
+CLI surface: `check`, `run`, `dry-run`, `explain`, `test`, `format`, `schema-sync`, `infer-schema`, `fake`, `guide`, and `dana mcp`.
+
+Verify locally with `make grammar`, `make formal`, `make oracle`, `make frontend`, `make check-phase3`, `make check-phase4`, and `make check-phase5`. See the [grammar checks](grammar/README.md), [three complete pipelines](examples/), [FFI safety proofs](docs/FFI-SAFETY.md), and [guide-only AI evaluation](docs/EVAL-PHASE5.md).
 
 Read the [charter](docs/CHARTER.md), [reference](docs/REFERENCE.md), [privacy rules](docs/PRIVACY.md), [typed IR](docs/CORE-IR.md) and [phase gates](docs/ROADMAP.md), in that order. Historical plans are background. Resolve disagreements in the specification before coding.
 
