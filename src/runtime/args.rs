@@ -5,6 +5,7 @@ use crate::ffi::SecretBuf;
 use crate::formats::parquet::ParquetCompression;
 use crate::host::lock::{SchemaLock, parse_lock};
 use crate::host::policy::{Policy, intersect_policies, parse_policy};
+use crate::host::sanitize_display;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -142,6 +143,21 @@ pub(super) fn lookup_env_secret<'a>(
 }
 
 pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
+    parse_exec_args(rest, true, "run")
+}
+
+pub fn parse_dry_run_args(rest: &[String]) -> Result<RunConfig, String> {
+    if rest.iter().any(|a| a == "--allow-export") {
+        return Err("--allow-export is only accepted by 'dana run'".into());
+    }
+    parse_exec_args(rest, false, "dry-run")
+}
+
+fn parse_exec_args(
+    rest: &[String],
+    allow_write_flags: bool,
+    cmd: &str,
+) -> Result<RunConfig, String> {
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
@@ -201,10 +217,10 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
                     return Err(format!("duplicate --secret-file binding for '{key}'"));
                 }
             }
-            "--allow-export" => {
+            "--allow-export" if allow_write_flags => {
                 allow_export = true;
             }
-            "--parquet-compression" => {
+            "--parquet-compression" if allow_write_flags => {
                 i += 1;
                 let val = rest
                     .get(i)
@@ -212,11 +228,17 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
                 parquet_compression = ParquetCompression::parse_cli(val)?;
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}' for dana run"));
+                return Err(format!(
+                    "unknown flag '{}' for dana {cmd}",
+                    sanitize_display(arg)
+                ));
             }
             arg => {
                 if file.is_some() {
-                    return Err(format!("unexpected extra argument '{arg}'"));
+                    return Err(format!(
+                        "unexpected extra argument '{}'",
+                        sanitize_display(arg)
+                    ));
                 }
                 file = Some(PathBuf::from(arg));
             }
@@ -225,7 +247,11 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
     }
 
     let file = file.ok_or_else(|| {
-        "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+        if allow_write_flags {
+            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+        } else {
+            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... FILE".to_owned()
+        }
     })?;
 
     let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
