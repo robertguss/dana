@@ -290,6 +290,21 @@ impl SqliteConn {
     }
 
     pub fn prepare(&self, sql: &str) -> Result<SqliteStmt<'_>, SqliteFfiError> {
+        Ok(SqliteStmt {
+            conn: StatementConnection::Borrowed(self),
+            stmt: self.prepare_raw(sql)?,
+        })
+    }
+
+    pub(crate) fn prepare_owned(self, sql: &str) -> Result<SqliteStmt<'static>, SqliteFfiError> {
+        let stmt = self.prepare_raw(sql)?;
+        Ok(SqliteStmt {
+            conn: StatementConnection::Owned(self),
+            stmt,
+        })
+    }
+
+    fn prepare_raw(&self, sql: &str) -> Result<*mut Sqlite3Stmt, SqliteFfiError> {
         let len = c_int::try_from(sql.len())
             .map_err(|_| SqliteFfiError::new(-1, "SQL statement exceeds maximum length"))?;
         let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
@@ -312,7 +327,7 @@ impl SqliteConn {
                 "SQL string contained no executable statement",
             ));
         }
-        Ok(SqliteStmt { conn: self, stmt })
+        Ok(stmt)
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), SqliteFfiError> {
@@ -330,7 +345,7 @@ impl SqliteConn {
             }
             if !stmt_ptr.is_null() {
                 let mut stmt = SqliteStmt {
-                    conn: self,
+                    conn: StatementConnection::Borrowed(self),
                     stmt: stmt_ptr,
                 };
                 while stmt.step()? == StepResult::Row {}
@@ -376,8 +391,13 @@ impl Drop for SqliteConn {
 }
 
 pub struct SqliteStmt<'conn> {
-    conn: &'conn SqliteConn,
+    conn: StatementConnection<'conn>,
     stmt: *mut Sqlite3Stmt,
+}
+
+enum StatementConnection<'conn> {
+    Borrowed(&'conn SqliteConn),
+    Owned(SqliteConn),
 }
 
 impl fmt::Debug for SqliteStmt<'_> {
@@ -387,10 +407,17 @@ impl fmt::Debug for SqliteStmt<'_> {
 }
 
 impl SqliteStmt<'_> {
+    pub(crate) fn connection(&self) -> &SqliteConn {
+        match &self.conn {
+            StatementConnection::Borrowed(conn) => conn,
+            StatementConnection::Owned(conn) => conn,
+        }
+    }
+
     pub fn bind_null(&mut self, idx: i32) -> Result<(), SqliteFfiError> {
         let rc = unsafe { sqlite3_bind_null(self.stmt, idx as c_int) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -398,7 +425,7 @@ impl SqliteStmt<'_> {
     pub fn bind_int64(&mut self, idx: i32, val: i64) -> Result<(), SqliteFfiError> {
         let rc = unsafe { sqlite3_bind_int64(self.stmt, idx as c_int, val) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -406,7 +433,7 @@ impl SqliteStmt<'_> {
     pub fn bind_double(&mut self, idx: i32, val: f64) -> Result<(), SqliteFfiError> {
         let rc = unsafe { sqlite3_bind_double(self.stmt, idx as c_int, val) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -422,7 +449,7 @@ impl SqliteStmt<'_> {
         let rc =
             unsafe { sqlite3_bind_text(self.stmt, idx as c_int, ptr, len, sqlite_transient()) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -439,7 +466,7 @@ impl SqliteStmt<'_> {
         let rc =
             unsafe { sqlite3_bind_blob(self.stmt, idx as c_int, ptr, len, sqlite_transient()) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -448,14 +475,14 @@ impl SqliteStmt<'_> {
         match unsafe { sqlite3_step(self.stmt) } {
             SQLITE_ROW => Ok(StepResult::Row),
             SQLITE_DONE => Ok(StepResult::Done),
-            other => Err(self.conn.last_error(other)),
+            other => Err(self.connection().last_error(other)),
         }
     }
 
     pub fn reset(&mut self) -> Result<(), SqliteFfiError> {
         let rc = unsafe { sqlite3_reset(self.stmt) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }
@@ -463,7 +490,7 @@ impl SqliteStmt<'_> {
     pub fn clear_bindings(&mut self) -> Result<(), SqliteFfiError> {
         let rc = unsafe { sqlite3_clear_bindings(self.stmt) };
         if rc != SQLITE_OK {
-            return Err(self.conn.last_error(rc));
+            return Err(self.connection().last_error(rc));
         }
         Ok(())
     }

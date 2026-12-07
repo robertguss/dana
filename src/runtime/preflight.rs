@@ -243,6 +243,7 @@ pub(super) fn resolve_db_bindings(
 ) -> Result<BTreeMap<String, (DbBinding, Option<FileIdentity>)>, String> {
     let env_dbs = collect_env_bindings("DANA_DB_");
     let mut db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)> = BTreeMap::new();
+    let mut sqlite_paths = BTreeMap::new();
     for conn in db_names {
         let engine = cfg
             .lock
@@ -281,10 +282,16 @@ pub(super) fn resolve_db_bindings(
                     }
                 };
                 let (resolved_str, id) = resolve_host_sqlite_path(&raw_path)?;
-                if read_ids.contains(&id) {
+                if read_ids.contains(&id) && !db_file_ids.contains(&id) {
                     return Err(format!("SQLite database '{conn}' overlaps a secret file"));
                 }
                 let pb = PathBuf::from(resolved_str);
+                let first_path = sqlite_paths.entry(id).or_insert_with(|| pb.clone());
+                if *first_path != pb {
+                    return Err(format!(
+                        "SQLite database '{conn}' aliases a database through a different path"
+                    ));
+                }
                 read_ids.insert(id);
                 read_paths.insert(pb.clone());
                 db_file_ids.insert(id);
@@ -326,7 +333,7 @@ pub(super) fn check_db_upsert_target_aliases(
     db_resolved: &BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     source_file_ids: &BTreeSet<FileIdentity>,
 ) -> Result<(), String> {
-    let mut write_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
+    let mut write_sqlite_targets = BTreeSet::new();
     let mut write_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
         BTreeSet::new();
     for sink in &program.3 {
@@ -338,9 +345,9 @@ pub(super) fn check_db_upsert_target_aliases(
                     if source_file_ids.contains(id) {
                         return Err(format!("db_upsert target '{conn}' overlaps a file source"));
                     }
-                    if !write_sqlite_targets.insert((*id, table.clone())) {
+                    if !write_sqlite_targets.insert(*id) {
                         return Err(format!(
-                            "multiple db_upsert sinks target the same SQLite table '{table}'"
+                            "multiple db_upsert sinks target the same SQLite database at '{conn}.{table}'"
                         ));
                     }
                 }
@@ -412,13 +419,7 @@ where
         }
         FileFormat::Parquet => {
             let mut br = BufReader::with_capacity(256 * 1024, file);
-            stream_parquet_source(
-                &mut br,
-                source,
-                opt.projected_source_cols.as_deref(),
-                opt.predicate.as_ref(),
-                sinks,
-            )
+            stream_parquet_source(&mut br, source, opt.projected_source_cols.as_deref(), sinks)
         }
     }
 }

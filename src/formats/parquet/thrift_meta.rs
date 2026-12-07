@@ -476,7 +476,7 @@ impl<'a> CompactReader<'a> {
         self.leave_depth();
         let has_type_defined_column_orders = match column_orders_valid {
             Some(valid) => valid && column_orders_len == schema.len().saturating_sub(1),
-            None => true,
+            None => false,
         };
         Ok(FileMetaData {
             version: version.ok_or_else(|| {

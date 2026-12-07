@@ -82,7 +82,7 @@ pub fn expr_can_error(e: &Expr) -> bool {
             op_err || expr_can_error(a) || expr_can_error(b)
         }
         Term::Interpolate(_, parts) => parts.iter().any(|(x, _)| expr_can_error(x)),
-        Term::Bucket(a, w) => *w == 0 || expr_can_error(a),
+        Term::Bucket(a, w) => *w != 1 || expr_can_error(a),
         Term::Round(a, n) => *n > 18 || a.0.0 == Base::Decimal || expr_can_error(a),
     }
 }

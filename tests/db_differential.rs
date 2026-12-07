@@ -7,6 +7,8 @@ mod common;
 mod extra;
 #[path = "db_differential/helpers.rs"]
 mod helpers;
+#[path = "db_differential/physical_capacity.rs"]
+mod physical_capacity;
 #[path = "db_differential/types_and_upsert.rs"]
 mod types_and_upsert;
 

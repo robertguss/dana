@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/test_tls.rs"]
+mod test_tls;
 mod https_client {
     pub mod adversarial;
     pub mod security;

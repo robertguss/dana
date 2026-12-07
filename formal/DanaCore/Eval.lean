@@ -77,8 +77,11 @@ def sourceRows (ctx : Context) (i : Nat) (s : Source) (input : Input) :
   | _,_ => none
 
 def hazardous (s : String) : Bool :=
-  let stripped := s.dropWhile (fun c => unicodeSpace c || !(cleanToken (String.singleton c)))
-  ['\t','\r','\n'].contains s.front || ['=','+','-','@'].contains stripped.toString.front
+  let spaceOrControl := fun c => unicodeSpace c || !(cleanToken (String.singleton c))
+  let prefixControl := ['\t','\r','\n']
+  let beforeControl := s.dropWhile (fun c => !prefixControl.contains c && spaceOrControl c)
+  let stripped := s.dropWhile spaceOrControl
+  prefixControl.contains beforeControl.toString.front || ['=','+','-','@'].contains stripped.toString.front
 
 def sanitizeText (trust : Trust) (s : String) : String :=
   if trust == .untrusted || hazardous s then "'" ++ s else s

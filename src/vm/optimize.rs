@@ -1,15 +1,12 @@
 #![forbid(unsafe_code)]
 
-use crate::formats::parquet::stats::RowGroupPred;
-use crate::ir::{Arm, Binary, Expr, Op, Order, Program, Sink, Source, Term};
-use crate::vm::expr::expr_can_error;
+use crate::ir::{Arm, Expr, Op, Order, Program, Sink, Source, Term};
 use crate::vm::plan_exec::op_deps;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct ParquetScanOpt {
     pub projected_source_cols: Option<Vec<usize>>,
-    pub predicate: Option<RowGroupPred>,
 }
 
 #[must_use]
@@ -51,17 +48,8 @@ pub fn optimize_parquet_read(p: &Program, source_idx: usize) -> ParquetScanOpt {
         None
     };
 
-    let has_constraints = src.2.iter().any(|c| c.6.is_some());
-    let has_keys = !src.3.is_empty();
-    let predicate = if has_constraints || has_keys {
-        None
-    } else {
-        extract_downstream_predicate(p, src, read_pi)
-    };
-
     ParquetScanOpt {
         projected_source_cols,
-        predicate,
     }
 }
 
@@ -219,77 +207,4 @@ fn collect_expr_cols(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
     }
-}
-
-fn extract_downstream_predicate(p: &Program, src: &Source, read_pi: usize) -> Option<RowGroupPred> {
-    if p.3.iter().any(|s| s.2 == read_pi) {
-        return None;
-    }
-    let consumers: Vec<usize> =
-        p.2.iter()
-            .enumerate()
-            .filter_map(|(pi, plan)| op_deps(&plan.1).contains(&read_pi).then_some(pi))
-            .collect();
-    if consumers.len() != 1 {
-        return None;
-    }
-    match &p.2[consumers[0]].1 {
-        Op::Where(parent, e) if *parent == read_pi => expr_to_row_group_pred(e, src),
-        _ => None,
-    }
-}
-
-fn expr_to_row_group_pred(e: &Expr, src: &Source) -> Option<RowGroupPred> {
-    match &e.4 {
-        Term::Bin(Binary::And, a, b) => match (
-            expr_to_row_group_pred(a, src),
-            expr_to_row_group_pred(b, src),
-        ) {
-            (Some(pa), Some(pb)) => Some(RowGroupPred::And(Box::new(pa), Box::new(pb))),
-            (Some(pa), None) => Some(pa),
-            (None, Some(pb)) if !expr_can_error(a) => Some(pb),
-            _ => None,
-        },
-        Term::Bin(Binary::Or, a, b) => {
-            let pa = expr_to_row_group_pred(a, src)?;
-            let pb = expr_to_row_group_pred(b, src)?;
-            Some(RowGroupPred::Or(Box::new(pa), Box::new(pb)))
-        }
-        Term::Bin(op, a, b) => match (&a.4, &b.4) {
-            (Term::Field(name), Term::Lit(lit)) => {
-                let logical = src.2.iter().find(|c| c.0 == *name).map(|c| c.0.clone())?;
-                cmp_pred(*op, logical, lit.1.clone())
-            }
-            (Term::Lit(lit), Term::Field(name)) => {
-                let logical = src.2.iter().find(|c| c.0 == *name).map(|c| c.0.clone())?;
-                cmp_pred(flip_cmp(*op)?, logical, lit.1.clone())
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn flip_cmp(op: Binary) -> Option<Binary> {
-    Some(match op {
-        Binary::Eq => Binary::Eq,
-        Binary::Ne => Binary::Ne,
-        Binary::Lt => Binary::Gt,
-        Binary::Le => Binary::Ge,
-        Binary::Gt => Binary::Lt,
-        Binary::Ge => Binary::Le,
-        _ => return None,
-    })
-}
-
-fn cmp_pred(op: Binary, col: String, val: crate::ir::Payload) -> Option<RowGroupPred> {
-    Some(match op {
-        Binary::Eq => RowGroupPred::Eq(col, val),
-        Binary::Ne => RowGroupPred::Ne(col, val),
-        Binary::Lt => RowGroupPred::Lt(col, val),
-        Binary::Le => RowGroupPred::Le(col, val),
-        Binary::Gt => RowGroupPred::Gt(col, val),
-        Binary::Ge => RowGroupPred::Ge(col, val),
-        _ => return None,
-    })
 }

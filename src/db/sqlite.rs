@@ -61,6 +61,7 @@ fn check_declared_type_lossless(
                 || up.contains("CLOB")
         }
         NativeType::DurationUs => up.contains("DURATION") || up.contains("INT"),
+        NativeType::NumericSized { .. } | NativeType::TimestamptzSized(_) => false,
     };
     if !ok {
         return Err(format!(
@@ -512,8 +513,7 @@ pub(crate) fn decode_sqlite_cell(
 }
 
 pub struct SqliteUpsertTx {
-    conn: SqliteConn,
-    upsert_sql: String,
+    stmt: SqliteStmt<'static>,
     fields: Vec<Field>,
     key_indices: Vec<usize>,
     seen_keys: ExactKeySet,
@@ -588,9 +588,9 @@ impl SqliteUpsertTx {
             )
         };
 
+        let stmt = conn.prepare_owned(&upsert_sql).map_err(map_sqlite_err)?;
         Ok(Self {
-            conn,
-            upsert_sql,
+            stmt,
             fields: fields.to_vec(),
             key_indices,
             seen_keys: ExactKeySet::new(),
@@ -602,10 +602,7 @@ impl SqliteUpsertTx {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut stmt = self
-            .conn
-            .prepare(&self.upsert_sql)
-            .map_err(map_sqlite_err)?;
+        let stmt = &mut self.stmt;
         for row in 0..batch.len {
             if !self
                 .seen_keys
@@ -619,7 +616,7 @@ impl SqliteUpsertTx {
             for (ci, (col, _field)) in batch.cols.iter().zip(&self.fields).enumerate() {
                 let idx =
                     i32::try_from(ci + 1).map_err(|_| "SQL parameter index overflow".to_owned())?;
-                bind_col_cell(&mut stmt, idx, col, row)?;
+                bind_col_cell(stmt, idx, col, row)?;
             }
             while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {}
         }
@@ -627,7 +624,10 @@ impl SqliteUpsertTx {
     }
 
     pub fn commit(mut self) -> Result<(), String> {
-        self.conn.execute_batch("COMMIT;").map_err(map_sqlite_err)?;
+        self.stmt
+            .connection()
+            .execute_batch("COMMIT;")
+            .map_err(map_sqlite_err)?;
         self.committed = true;
         Ok(())
     }
@@ -636,7 +636,7 @@ impl SqliteUpsertTx {
 impl Drop for SqliteUpsertTx {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK;");
+            let _ = self.stmt.connection().execute_batch("ROLLBACK;");
         }
     }
 }

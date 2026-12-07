@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
 use crate::db::{PostgresUri, SslMode};
-use crate::ffi::{TlsClientConfig, TlsStream};
+use crate::ffi::{SecretBuf, TlsClientConfig, TlsStream, cleanse};
 use crate::host::sanitize_display;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 const PG_PROTOCOL_V3: i32 = 196_608;
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103;
+const PG_CANCEL_REQUEST_CODE: i32 = 80_877_102;
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SERVER_PARAMS: usize = 256;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -61,7 +64,6 @@ pub struct PgFieldDesc {
     pub format_code: i16,
 }
 
-#[derive(Debug)]
 pub struct PgWire {
     transport: PgTransport,
     read_buf: Vec<u8>,
@@ -72,18 +74,45 @@ pub struct PgWire {
     pub tls_verified_full: bool,
     pub peer_is_loopback: bool,
     pub usable: bool,
+    endpoint: PgEndpoint,
+    backend_key: Option<SecretBuf>,
+    io_timed_out: bool,
+}
+
+struct PgEndpoint {
+    address: SocketAddr,
+    host: String,
+    sslmode: SslMode,
+    root_cert: Option<String>,
+}
+
+impl fmt::Debug for PgWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgWire")
+            .field("in_tls", &self.in_tls)
+            .field("usable", &self.usable)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgWire {
     pub fn connect(uri: &PostgresUri) -> Result<Self, String> {
-        let tcp = connect_tcp(uri)?;
-        let peer_is_loopback = tcp.peer_addr().is_ok_and(|a| a.ip().is_loopback());
-        if let Some(secs) = uri.connect_timeout_secs {
-            let dur = Some(Duration::from_secs(secs.max(1)));
-            let _ = tcp.set_read_timeout(dur);
-            let _ = tcp.set_write_timeout(dur);
-        }
-        let (transport, in_tls) = negotiate_tls(tcp, uri)?;
+        let timeout = uri
+            .connect_timeout_secs
+            .map_or(DEFAULT_IO_TIMEOUT, |secs| Duration::from_secs(secs.max(1)));
+        let tcp = connect_tcp(uri, timeout)?;
+        set_io_timeouts(&tcp, timeout)?;
+        let address = tcp
+            .peer_addr()
+            .map_err(|e| format!("PostgreSQL peer: {e}"))?;
+        let peer_is_loopback = address.ip().is_loopback();
+        let endpoint = PgEndpoint {
+            address,
+            host: uri.host.clone(),
+            sslmode: uri.sslmode,
+            root_cert: uri.sslrootcert.clone(),
+        };
+        let (transport, in_tls) = negotiate_tls(tcp, &endpoint)?;
         let tls_verified_full = in_tls && uri.sslmode == SslMode::VerifyFull;
         Ok(Self {
             transport,
@@ -95,20 +124,56 @@ impl PgWire {
             tls_verified_full,
             peer_is_loopback,
             usable: true,
+            endpoint,
+            backend_key: None,
+            io_timed_out: false,
         })
     }
 
-    pub fn clear_io_timeouts(&self) {
-        match &self.transport {
-            PgTransport::Plain(s) => {
-                let _ = s.set_read_timeout(None);
-                let _ = s.set_write_timeout(None);
-            }
-            PgTransport::Tls(s) => {
-                let _ = s.set_read_timeout(None);
-                let _ = s.set_write_timeout(None);
-            }
+    pub(super) fn set_backend_key(&mut self, body: Vec<u8>) -> Result<(), String> {
+        let key = SecretBuf::new(body);
+        if key.len() != 8 || self.backend_key.is_some() {
+            self.usable = false;
+            return Err("invalid PostgreSQL cancellation key exchange".into());
         }
+        self.backend_key = Some(key);
+        Ok(())
+    }
+
+    pub(super) fn cancel_if_timed_out(&self) {
+        if self.io_timed_out {
+            let _ = self.cancel();
+        }
+    }
+
+    fn cancel(&self) -> Result<(), String> {
+        let Some(key) = &self.backend_key else {
+            return Ok(());
+        };
+        let tcp = TcpStream::connect_timeout(&self.endpoint.address, CANCEL_TIMEOUT)
+            .map_err(|_| "cannot connect to PostgreSQL cancellation endpoint")?;
+        set_io_timeouts(&tcp, CANCEL_TIMEOUT)?;
+        let (mut transport, in_tls) = negotiate_tls(tcp, &self.endpoint)?;
+        if !in_tls && (self.in_tls || !self.peer_is_loopback) {
+            return Err("refusing unprotected PostgreSQL cancellation key transport".into());
+        }
+        let mut frame = [0u8; 16];
+        frame[..4].copy_from_slice(&16i32.to_be_bytes());
+        frame[4..8].copy_from_slice(&PG_CANCEL_REQUEST_CODE.to_be_bytes());
+        frame[8..].copy_from_slice(key.as_bytes());
+        let sent = transport.write_all(&frame);
+        cleanse(&mut frame);
+        sent.and_then(|()| transport.flush())
+            .map_err(|_| "failed to send PostgreSQL cancellation".into())
+    }
+
+    fn io_failure(&mut self, op: &str, error: io::Error) -> String {
+        self.usable = false;
+        self.io_timed_out = matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        );
+        format!("PostgreSQL {op} failed: {error}")
     }
 
     pub fn insert_server_param(&mut self, key: String, val: String) {
@@ -129,10 +194,7 @@ impl PgWire {
                 let n = match self.transport.read(&mut self.read_buf) {
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        self.usable = false;
-                        return Err(format!("PostgreSQL read failed: {e}"));
-                    }
+                    Err(e) => return Err(self.io_failure("read", e)),
                 };
                 if n == 0 {
                     self.usable = false;
@@ -169,12 +231,10 @@ impl PgWire {
 
     pub fn write_all_flush(&mut self, bytes: &[u8]) -> Result<(), String> {
         if let Err(e) = self.transport.write_all(bytes) {
-            self.usable = false;
-            return Err(format!("PostgreSQL write failed: {e}"));
+            return Err(self.io_failure("write", e));
         }
         if let Err(e) = self.transport.flush() {
-            self.usable = false;
-            return Err(format!("PostgreSQL flush failed: {e}"));
+            return Err(self.io_failure("flush", e));
         }
         Ok(())
     }
@@ -207,50 +267,38 @@ impl PgWire {
         frame.extend_from_slice(&body);
         self.write_all_flush(&frame)
     }
-
-    pub fn send_terminate(&mut self) {
-        let terminate = [b'X', 0, 0, 0, 4];
-        let _ = self.transport.write_all(&terminate);
-        let _ = self.transport.flush();
-    }
 }
 
-fn connect_tcp(uri: &PostgresUri) -> Result<TcpStream, String> {
-    let addr_spec = (uri.host.as_str(), uri.port);
-    let tcp = if let Some(secs) = uri.connect_timeout_secs {
-        let timeout = Duration::from_secs(secs.max(1));
-        let mut addrs = addr_spec
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for '{}': {e}", uri.host))?;
-        let mut last_err = None;
-        let mut connected = None;
-        for addr in addrs.by_ref() {
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
+fn connect_tcp(uri: &PostgresUri, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs = (uri.host.as_str(), uri.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{}': {e}", uri.host))?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
             }
+            Err(e) => last_err = Some(e),
         }
-        connected.ok_or_else(|| {
-            format!(
-                "failed to connect to {}:{}: {}",
-                uri.host,
-                uri.port,
-                last_err.map_or_else(|| "no resolved addresses".to_owned(), |e| e.to_string())
-            )
-        })?
-    } else {
-        TcpStream::connect(addr_spec)
-            .map_err(|e| format!("failed to connect to {}:{}: {e}", uri.host, uri.port))?
-    };
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+    }
+    Err(format!(
+        "failed to connect to {}:{}: {}",
+        uri.host,
+        uri.port,
+        last_err.map_or_else(|| "no resolved addresses".to_owned(), |e| e.to_string())
+    ))
 }
 
-fn negotiate_tls(mut tcp: TcpStream, uri: &PostgresUri) -> Result<(PgTransport, bool), String> {
-    if uri.sslmode == SslMode::Disable {
+fn set_io_timeouts(tcp: &TcpStream, timeout: Duration) -> Result<(), String> {
+    tcp.set_read_timeout(Some(timeout))
+        .and_then(|()| tcp.set_write_timeout(Some(timeout)))
+        .map_err(|e| format!("cannot set PostgreSQL socket timeout: {e}"))
+}
+
+fn negotiate_tls(mut tcp: TcpStream, endpoint: &PgEndpoint) -> Result<(PgTransport, bool), String> {
+    if endpoint.sslmode == SslMode::Disable {
         return Ok((PgTransport::Plain(tcp), false));
     }
 
@@ -268,7 +316,7 @@ fn negotiate_tls(mut tcp: TcpStream, uri: &PostgresUri) -> Result<(PgTransport, 
 
     match resp[0] {
         b'S' => {
-            let tls_cfg = match uri.sslmode {
+            let tls_cfg = match endpoint.sslmode {
                 SslMode::Disable => return Ok((PgTransport::Plain(tcp), false)),
                 SslMode::Prefer | SslMode::Require => TlsClientConfig {
                     verify_peer: false,
@@ -278,25 +326,25 @@ fn negotiate_tls(mut tcp: TcpStream, uri: &PostgresUri) -> Result<(PgTransport, 
                 SslMode::VerifyCa => TlsClientConfig {
                     verify_peer: true,
                     verify_hostname: false,
-                    ca_cert_path: uri.sslrootcert.clone(),
+                    ca_cert_path: endpoint.root_cert.clone(),
                 },
                 SslMode::VerifyFull => TlsClientConfig {
                     verify_peer: true,
                     verify_hostname: true,
-                    ca_cert_path: uri.sslrootcert.clone(),
+                    ca_cert_path: endpoint.root_cert.clone(),
                 },
             };
-            let tls = TlsStream::connect(tcp, &uri.host, &tls_cfg)
+            let tls = TlsStream::connect(tcp, &endpoint.host, &tls_cfg)
                 .map_err(|e| format!("PostgreSQL TLS handshake failed: {e}"))?;
             Ok((PgTransport::Tls(tls), true))
         }
         b'N' => {
-            if uri.sslmode == SslMode::Prefer {
+            if endpoint.sslmode == SslMode::Prefer {
                 Ok((PgTransport::Plain(tcp), false))
             } else {
                 Err(format!(
                     "PostgreSQL server rejected TLS upgrade (sslmode={:?})",
-                    uri.sslmode
+                    endpoint.sslmode
                 ))
             }
         }

@@ -38,13 +38,27 @@ impl BatchConsumer for LiveSinkConsumer {
     }
 }
 
+type BatchSlot = Rc<RefCell<Option<Rc<Vec<ColumnBatch>>>>>;
+
 struct MatCollectConsumer {
-    slot: Rc<RefCell<Option<Vec<ColumnBatch>>>>,
+    slot: BatchSlot,
     buf: Vec<ColumnBatch>,
 }
 
+struct DiscardConsumer;
+
+impl BatchConsumer for DiscardConsumer {
+    fn push(&mut self, _: ColumnBatch) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        Ok(())
+    }
+}
+
 impl MatCollectConsumer {
-    fn new(slot: Rc<RefCell<Option<Vec<ColumnBatch>>>>) -> Self {
+    fn new(slot: BatchSlot) -> Self {
         Self {
             slot,
             buf: Vec::new(),
@@ -61,7 +75,7 @@ impl BatchConsumer for MatCollectConsumer {
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
-        *self.slot.borrow_mut() = Some(std::mem::take(&mut self.buf));
+        *self.slot.borrow_mut() = Some(Rc::new(std::mem::take(&mut self.buf)));
         Ok(())
     }
 }
@@ -194,8 +208,7 @@ pub fn execute_live_program(
     }
 
     let needed_people = collect_needed_people(p, &eff_tys)?;
-    let mat_slots: Vec<Rc<RefCell<Option<Vec<ColumnBatch>>>>> =
-        (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
+    let mat_slots: Vec<BatchSlot> = (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
     let summary_slots: Vec<Option<Rc<RefCell<Option<SummaryResult>>>>> = (0..n_steps)
         .map(|i| {
             needed_people
@@ -329,7 +342,7 @@ pub fn execute_live_program(
                 }
             }
             Op::Summarize(j, keys, aggs) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let pcols: Vec<usize> = needed_people
                     .get(&i)
                     .map(|s| s.iter().copied().collect())
@@ -342,7 +355,7 @@ pub fn execute_live_program(
                     pcols,
                     batch_size,
                 )?;
-                for b in &up {
+                for b in up.iter() {
                     st.push_batch(b)?;
                 }
                 let res = st.finish()?;
@@ -374,18 +387,18 @@ pub fn execute_live_program(
                 dispatch_batches(i, batches, &mut ctx)?;
             }
             Op::Sort(j, order) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_sort(&up, &eff_tys[*j], order, batch_size)?;
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Shuffle(j) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out =
                     eval_shuffle_live(&up, &eff_tys[*j], batch_size).map_err(VmError::Host)?;
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Window(j, names, orders, wins) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_window(
                     &up,
                     &eff_tys[*j],
@@ -398,13 +411,17 @@ pub fn execute_live_program(
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Wider(j, name, val, cols) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_wider(&up, &eff_tys[*j], &eff_tys[i], name, val, cols, batch_size)?;
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Join(kind, a, b, keys) => {
-                let left = take_or_borrow(&mat_slots[*a])?;
-                let right = take_or_borrow(&mat_slots[*b])?;
+                let left = ctx.input_batches(*a, i)?;
+                let right = if a == b {
+                    Rc::clone(&left)
+                } else {
+                    ctx.input_batches(*b, i)?
+                };
                 let idx = RightJoinIndex::build(
                     *kind,
                     right,
@@ -418,14 +435,22 @@ pub fn execute_live_program(
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Union(a, b) => {
-                let mut combined = take_or_borrow(&mat_slots[*a])?;
-                let right = take_or_borrow(&mat_slots[*b])?;
-                combined.extend(right);
+                let left = ctx.input_batches(*a, i)?;
+                let right = if a == b {
+                    Rc::clone(&left)
+                } else {
+                    ctx.input_batches(*b, i)?
+                };
+                let mut combined = Rc::unwrap_or_clone(left);
+                match Rc::try_unwrap(right) {
+                    Ok(rhs) => combined.extend(rhs),
+                    Err(rhs) => combined.extend(rhs.iter().cloned()),
+                }
                 dispatch_batches(i, combined, &mut ctx)?;
             }
             op if is_stream_unary(op) => {
                 let parent = op_deps(op)[0];
-                let up = take_or_borrow(&mat_slots[parent])?;
+                let up = ctx.input_batches(parent, i)?;
                 let next = ctx.build_downstream(i)?;
                 let consumer = build_step_consumer(
                     op,
@@ -461,7 +486,7 @@ struct BuildCtx<'a> {
     must_mat: &'a [bool],
     needed_people: &'a BTreeMap<usize, BTreeSet<usize>>,
     summary_slots: &'a [Option<Rc<RefCell<Option<SummaryResult>>>>],
-    mat_slots: &'a [Rc<RefCell<Option<Vec<ColumnBatch>>>>],
+    mat_slots: &'a [BatchSlot],
     step_done: &'a mut [bool],
     sink_done: &'a mut [bool],
     batch_size: usize,
@@ -482,9 +507,10 @@ fn make_sink_consumer(
 
 fn dispatch_batches(
     step: usize,
-    batches: Vec<ColumnBatch>,
+    batches: impl Into<Rc<Vec<ColumnBatch>>>,
     ctx: &mut BuildCtx<'_>,
 ) -> Result<(), VmError> {
+    let batches = batches.into();
     for &si in &ctx.step_sinks[step] {
         if !ctx.sink_done[si] {
             ctx.sink_done[si] = true;
@@ -498,7 +524,7 @@ fn dispatch_batches(
             let w = guard
                 .as_mut()
                 .ok_or_else(|| VmError::Host("sink writer missing".to_owned()))?;
-            for b in &batches {
+            for b in batches.iter() {
                 if let Some(ref idxs) = proj {
                     let cols = idxs.iter().map(|&ci| b.cols[ci].clone()).collect();
                     let aligned = ColumnBatch::from_cols(cols, b.len);
@@ -509,13 +535,33 @@ fn dispatch_batches(
             }
         }
     }
-    if ctx.must_mat[step] || !ctx.step_consumers[step].is_empty() {
+    if ctx.has_batch_consumer(step, None) {
         *ctx.mat_slots[step].borrow_mut() = Some(batches);
     }
     Ok(())
 }
 
 impl<'a> BuildCtx<'a> {
+    fn has_batch_consumer(&self, step: usize, except: Option<usize>) -> bool {
+        self.step_consumers[step].iter().copied().any(|next| {
+            Some(next) != except
+                && !self.step_done[next]
+                && !matches!(self.p.2[next].1, Op::Groups(..) | Op::Cells(..))
+                && !self
+                    .sql_plan
+                    .is_some_and(|plan| plan.group_for_root(next).is_some())
+        })
+    }
+
+    fn input_batches(&self, step: usize, consumer: usize) -> Result<Rc<Vec<ColumnBatch>>, VmError> {
+        let batches = if self.has_batch_consumer(step, Some(consumer)) {
+            self.mat_slots[step].borrow().clone()
+        } else {
+            self.mat_slots[step].borrow_mut().take()
+        };
+        batches.ok_or(VmError::Code(Code::Invalid))
+    }
+
     fn build_downstream(&mut self, step: usize) -> Result<Box<dyn BatchConsumer>, VmError> {
         self.step_done[step] = true;
         let mut branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
@@ -613,22 +659,11 @@ impl<'a> BuildCtx<'a> {
         }
 
         match branches.len() {
-            0 => Ok(Box::new(MatCollectConsumer::new(Rc::clone(
-                &self.mat_slots[step],
-            )))),
+            0 => Ok(Box::new(DiscardConsumer)),
             1 => Ok(branches.remove(0)),
             _ => Ok(Box::new(TeeConsumer { branches })),
         }
     }
-}
-
-fn take_or_borrow(
-    slot: &Rc<RefCell<Option<Vec<ColumnBatch>>>>,
-) -> Result<Vec<ColumnBatch>, VmError> {
-    slot.borrow()
-        .as_ref()
-        .cloned()
-        .ok_or(VmError::Code(Code::Invalid))
 }
 
 fn collect_downstream(start: usize, consumers: &[Vec<usize>], out: &mut BTreeSet<usize>) {

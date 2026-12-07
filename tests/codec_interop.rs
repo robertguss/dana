@@ -697,11 +697,13 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
             on_ok: &mut on_ok,
             on_bad: &mut on_bad,
         };
-        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), Some(&pred), &mut sinks)?;
+        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), &mut sinks)?;
         let proj_rows = batches_to_rows(&proj_batches);
-        assert_eq!(proj_rows.len(), 1);
-        assert_eq!(proj_rows[0][0].1, Payload::Int(100));
-        assert_eq!(proj_rows[0][1].1, Payload::Text("beta".into()));
+        let projected_all: Vec<_> = batches_to_rows(&all_read)
+            .into_iter()
+            .map(|row| vec![row[0].clone(), row[4].clone()])
+            .collect();
+        assert_eq!(proj_rows, projected_all);
     }
 
     external_parquet::verify_parquet_all_null_ne_and_projected_quarantine(tmp.path())?;

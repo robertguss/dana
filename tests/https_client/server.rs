@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-use dana::ffi::tls::TlsServerAcceptor;
+use crate::test_tls::TestTlsServer;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -110,10 +111,7 @@ impl LocalTlsServer {
         let key_path = temp_dir.join("server.key");
         generate_cert_for_host(san_host, &cert_path, &key_path)?;
 
-        let acceptor = TlsServerAcceptor::from_pem_files(
-            &cert_path.to_string_lossy(),
-            &key_path.to_string_lossy(),
-        )?;
+        let acceptor = Arc::new(TestTlsServer::new(cert_path.clone(), key_path));
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind failed: {e}"))?;
         let addr = listener
             .local_addr()
@@ -135,14 +133,12 @@ impl LocalTlsServer {
                         let _ = tcp.set_nonblocking(false);
                         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-                        let Ok(mut tls) = acceptor.accept(tcp) else {
-                            continue;
-                        };
+                        let acceptor = Arc::clone(&acceptor);
                         let rec = Arc::clone(&recorded_bg);
                         let h = Arc::clone(&handler);
                         let cnt = Arc::clone(&req_count);
                         let _ = thread::spawn(move || {
-                            serve_keepalive(&mut tls, &rec, &h, &cnt);
+                            let _ = acceptor.serve(tcp, |tls| serve_keepalive(tls, &rec, &h, &cnt));
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -182,7 +178,7 @@ impl Drop for LocalTlsServer {
 }
 
 fn serve_keepalive(
-    tls: &mut dana::ffi::tls::TlsStream,
+    tls: &mut UnixStream,
     recorded: &Arc<Mutex<Vec<RecordedRequest>>>,
     handler: &HandlerFn,
     req_count: &Arc<AtomicUsize>,

@@ -290,7 +290,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         on_bad: &mut on_bad,
     };
     let mut br = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    stream_parquet_source(&mut br, &pq_source, None, None, &mut sinks)?;
+    stream_parquet_source(&mut br, &pq_source, None, &mut sinks)?;
     let pq_rows = batches_to_rows(&batches);
     assert_eq!(pq_rows.len(), 3);
     let actual: Vec<(Payload, Payload, Payload, Payload)> = pq_rows

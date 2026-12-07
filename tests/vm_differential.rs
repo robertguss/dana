@@ -2,6 +2,8 @@
 
 #[path = "vm_differential/cases.rs"]
 mod cases;
+#[path = "vm_differential/windows.rs"]
+mod windows;
 
 use dana::formats::StreamSinks;
 use dana::formats::parquet::ParquetCompression;
@@ -347,7 +349,7 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn parquet_projection_and_pruning_match_oracle_full_scan() -> Result<(), Box<dyn Error>> {
+fn parquet_projection_matches_oracle_full_scan() -> Result<(), Box<dyn Error>> {
     let pol = dana::host::policy::parse_policy(
         b"
 allow read file \"events.parquet\" []
@@ -427,7 +429,6 @@ sink out_f = file(\"out.parquet\") from q
 
     let opt = optimize_parquet_read(&unit.program, 0);
     assert_eq!(opt.projected_source_cols, Some(vec![0, 1, 2]));
-    assert!(opt.predicate.is_some());
 
     let full_b;
     let mut proj_b = Vec::new();
@@ -452,20 +453,20 @@ sink out_f = file(\"out.parquet\") from q
             &mut cur,
             &unit.program.1[0],
             opt.projected_source_cols.as_deref(),
-            opt.predicate.as_ref(),
             &mut sinks,
         )?;
         let mut cur2 = Cursor::new(&buf);
         full_b = read_parquet_batches(&mut cur2, &src_fields, None)?;
     }
 
-    let _ = batches_to_rows(&full_b);
-    let proj_rows = batches_to_rows(&proj_b);
-    assert!(proj_rows.iter().any(|r| r[0].1 == Payload::Int(200)));
-    assert!(proj_rows.iter().all(|r| match r[0].1 {
-        Payload::Int(id) => id >= 200,
-        _ => false,
-    }));
+    let projected_all: Vec<_> = batches_to_rows(&full_b)
+        .into_iter()
+        .map(|mut row| {
+            row.truncate(3);
+            row
+        })
+        .collect();
+    assert_eq!(batches_to_rows(&proj_b), projected_all);
 
     let mut evs = Vec::new();
     let o_res = oracle::eval(
@@ -557,7 +558,6 @@ impl dana::vm::LiveHost for MemParquetHost<'_> {
             &mut cur,
             source,
             opt.projected_source_cols.as_deref(),
-            opt.predicate.as_ref(),
             &mut sinks,
         )
         .map_err(dana::vm::VmError::Host)
@@ -636,8 +636,6 @@ sink o3 = stdout from unsup
 ";
     let uf_unit = dana::frontend::check_source(union_fanout_code, &pol, Some(&lock))
         .map_err(|d| d.render(None))?;
-    let uf_opt = optimize_parquet_read(&uf_unit.program, 0);
-    assert!(uf_opt.predicate.is_none());
     let outs: Vec<_> = (0..3)
         .map(|_| std::rc::Rc::new(std::cell::RefCell::new(Vec::new())))
         .collect();

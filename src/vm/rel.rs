@@ -2,13 +2,14 @@
 
 use crate::ffi::os_random_bytes;
 use crate::formats::{ExactKeySet, encode_batch_key_row, encode_col_key};
-use crate::ir::{Agg, Code, Field, Kind, NamedWin, Order, Parsed, Payload, ScalarTy, TableTy, Win};
-use crate::oracle::aggregate::reduce;
+use crate::ir::{Code, Field, Kind, NamedWin, Order, Parsed, Payload, ScalarTy, TableTy, Win};
 use crate::oracle::scalar::compare;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
 use crate::vm::expr::{compile_expr, eval_expr_row};
+use crate::vm::window_sum::WindowSum;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub(crate) fn col_pos(t: &TableTy, name: &str) -> Parsed<usize> {
     t.0.iter().position(|f| f.0 == name).ok_or(Code::Invalid)
@@ -199,7 +200,7 @@ pub fn eval_distinct_dedupe(
 
 pub struct RightJoinIndex {
     kind: Kind,
-    right_batches: Vec<ColumnBatch>,
+    right_batches: Rc<Vec<ColumnBatch>>,
     l_idx: Vec<usize>,
     r_rest: Vec<usize>,
     r_map: HashMap<Box<[u8]>, Vec<(usize, usize)>>,
@@ -211,13 +212,14 @@ pub struct RightJoinIndex {
 impl RightJoinIndex {
     pub fn build(
         kind: Kind,
-        right_batches: Vec<ColumnBatch>,
+        right_batches: impl Into<Rc<Vec<ColumnBatch>>>,
         left_ty: &TableTy,
         right_ty: &TableTy,
         out_ty: &TableTy,
         key_names: &[String],
         batch_size: usize,
     ) -> Parsed<Self> {
+        let right_batches = right_batches.into();
         let l_idx = col_indices(left_ty, key_names)?;
         let r_idx = col_indices(right_ty, key_names)?;
         let r_rest: Vec<usize> = (0..right_ty.0.len())
@@ -484,8 +486,9 @@ pub fn eval_window(
     }
 
     let mut win_results: Vec<Vec<Payload>> = vec![vec![Payload::None; wins.len()]; total];
+    let need_rank = wins.iter().any(|(_, w)| matches!(w, Win::Rank));
     for (_, mut group) in part_map {
-        group.sort_by(|&ga, &gb| {
+        let compare_rows = |ga: usize, gb: usize| {
             let (bi_a, ra) = flat_refs[ga];
             let (bi_b, rb) = flat_refs[gb];
             for &(ci, desc) in &ord_specs {
@@ -501,40 +504,29 @@ pub fn eval_window(
                 }
             }
             Ordering::Equal
-        });
+        };
+        group.sort_by(|&a, &b| compare_rows(a, b));
+        let mut rank = 1;
+        let mut sums = wins
+            .iter()
+            .map(|(_, win)| match win {
+                Win::RunningSum(e) | Win::RollingMean(e, _) => {
+                    Ok(Some((WindowSum::new(e.0.0)?, 0usize)))
+                }
+                _ => Ok(None),
+            })
+            .collect::<Parsed<Vec<_>>>()?;
 
         for (k, &flat_i) in group.iter().enumerate() {
-            let (bi_i, ri) = flat_refs[flat_i];
+            if need_rank && k > 0 && compare_rows(group[k - 1], flat_i) != Ordering::Equal {
+                rank = k + 1;
+            }
             for (j, (_, w)) in wins.iter().enumerate() {
-                let ty = out_ty.0[in_ty.0.len() + j].1;
-                let frame = |start: usize| -> Vec<Payload> {
-                    group[start..=k]
-                        .iter()
-                        .map(|&idx| args[idx][j].clone())
-                        .collect()
-                };
                 let val = match w {
                     Win::RowNumber => {
                         Payload::Int((k + 1).try_into().map_err(|_| Code::Arithmetic)?)
                     }
-                    Win::Rank => {
-                        let first = group
-                            .iter()
-                            .position(|&ga| {
-                                let (bi_a, ra) = flat_refs[ga];
-                                ord_specs.iter().all(|&(ci, desc)| {
-                                    cmp_col_cells(
-                                        &batches[bi_a].cols[ci],
-                                        ra,
-                                        &batches[bi_i].cols[ci],
-                                        ri,
-                                        desc,
-                                    ) == Ordering::Equal
-                                })
-                            })
-                            .ok_or(Code::Invalid)?;
-                        Payload::Int((first + 1).try_into().map_err(|_| Code::Arithmetic)?)
-                    }
+                    Win::Rank => Payload::Int(rank.try_into().map_err(|_| Code::Arithmetic)?),
                     Win::Lag(_) => {
                         if k == 0 {
                             Payload::None
@@ -545,12 +537,26 @@ pub fn eval_window(
                     Win::Lead(_) => group
                         .get(k + 1)
                         .map_or(Payload::None, |&a| args[a][j].clone()),
-                    Win::RunningSum(e) => reduce(&Agg::Sum(e.clone()), ty.0, frame(0))?,
-                    Win::RollingMean(e, n) => reduce(
-                        &Agg::Mean(e.clone()),
-                        ty.0,
-                        frame((k + 1).saturating_sub(*n)),
-                    )?,
+                    Win::RunningSum(_) => {
+                        let (sum, _) = sums[j].as_mut().ok_or(Code::Invalid)?;
+                        sum.add(&args[flat_i][j])?;
+                        sum.sum()?
+                    }
+                    Win::RollingMean(_, width) => {
+                        if *width == 0 {
+                            return Err(Code::Invalid);
+                        }
+                        let (sum, count) = sums[j].as_mut().ok_or(Code::Invalid)?;
+                        if k >= *width {
+                            let expired = &args[group[k - width]][j];
+                            sum.remove(expired)?;
+                            *count -= usize::from(*expired != Payload::None);
+                        }
+                        let next = &args[flat_i][j];
+                        sum.add(next)?;
+                        *count += usize::from(*next != Payload::None);
+                        sum.mean(*count)?
+                    }
                 };
                 win_results[flat_i][j] = val;
             }

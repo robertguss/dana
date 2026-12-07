@@ -185,6 +185,11 @@ fn write_col_line(out: &mut String, col: &ColLock) {
         format_dana_string(&col.name)
     };
     let nt_str = native_type_spelling(col.native_type);
+    let modifier = match col.native_type {
+        NativeType::NumericSized { precision, scale } => format!("({precision},{scale})"),
+        NativeType::TimestamptzSized(precision) => format!("({precision})"),
+        _ => String::new(),
+    };
     let qmark = if col.nullable { "?" } else { "" };
     let mut items = sort_dedup_tags(&col.tags);
     let mut attrs: BTreeSet<&'static str> = BTreeSet::new();
@@ -208,7 +213,11 @@ fn write_col_line(out: &mut String, col: &ColLock) {
     for a in sorted_attrs {
         items.push(a.to_owned());
     }
-    let _ = writeln!(out, "  {col_name}: {nt_str}{qmark} [{}]", items.join(", "));
+    let _ = writeln!(
+        out,
+        "  {col_name}: {nt_str}{modifier}{qmark} [{}]",
+        items.join(", ")
+    );
 }
 
 #[must_use]
@@ -216,7 +225,7 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
     match nt {
         NativeType::Bigint => "bigint",
         NativeType::Integer => "integer",
-        NativeType::Numeric => "numeric",
+        NativeType::Numeric | NativeType::NumericSized { .. } => "numeric",
         NativeType::Double => "double",
         NativeType::Real => "real",
         NativeType::Boolean => "boolean",
@@ -224,7 +233,7 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
         NativeType::Blob => "blob",
         NativeType::Bytea => "bytea",
         NativeType::Date => "date",
-        NativeType::Timestamptz => "timestamptz",
+        NativeType::Timestamptz | NativeType::TimestamptzSized(_) => "timestamptz",
         NativeType::DurationUs => "duration_us",
     }
 }

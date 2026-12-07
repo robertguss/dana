@@ -670,9 +670,9 @@ impl LiveHost for DryRunHost<'_> {
         };
 
         let res = self.db_sessions.execute_sql_group(
-            &group.db_conn,
             binding,
             &locks,
+            &self.program.1,
             group,
             &mut forward,
         );

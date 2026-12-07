@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/test_tls.rs"]
+mod test_tls;
 mod pilots_wts {
     pub mod enrollment;
     pub mod helpers;

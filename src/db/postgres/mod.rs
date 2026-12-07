@@ -32,7 +32,6 @@ impl PostgresClient {
         let mut wire = PgWire::connect(uri)?;
         wire.send_startup(uri)?;
         complete_auth(&mut wire, uri)?;
-        wire.clear_io_timeouts();
         let mut client = Self { wire };
         if let Some(ref sp) = uri.search_path {
             let mut parts = Vec::new();
@@ -229,7 +228,9 @@ impl PostgresClient {
     where
         F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), String>,
     {
-        self.wire.write_all_flush(wire_bytes)?;
+        self.wire
+            .write_all_flush(wire_bytes)
+            .inspect_err(|_| self.wire.cancel_if_timed_out())?;
 
         let mut fields: Vec<PgFieldDesc> = Vec::new();
         let mut param_oids: Vec<u32> = Vec::new();
@@ -237,7 +238,10 @@ impl PostgresClient {
         let mut deferred_err: Option<String> = None;
 
         loop {
-            let (tag, body) = self.wire.read_message()?;
+            let (tag, body) = self
+                .wire
+                .read_message()
+                .inspect_err(|_| self.wire.cancel_if_timed_out())?;
             match tag {
                 b'1' | b'2' | b'3' | b'n' | b'I' | b'N' | b'A' => {}
                 b't' => match parse_param_description(&body) {
@@ -302,12 +306,6 @@ impl PostgresClient {
                 }
             }
         }
-    }
-}
-
-impl Drop for PostgresClient {
-    fn drop(&mut self) {
-        self.wire.send_terminate();
     }
 }
 

@@ -3,14 +3,14 @@
 use crate::db::postgres::PostgresClient;
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
-use crate::host::lock::EntryLock;
+use crate::host::lock::{EntryLock, NativeType};
 use crate::ir::Field;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 pub struct PostgresUpsertTx {
-    client: PostgresClient,
+    client: Box<PostgresClient>,
     quoted_table: String,
     quoted_cols: Vec<String>,
     quoted_keys: Vec<String>,
@@ -42,6 +42,23 @@ impl PostgresUpsertTx {
         for f in fields {
             if !seen_fields.insert(&f.0) {
                 return Err(format!("duplicate column '{}' in db_upsert", f.0));
+            }
+            let target = lock
+                .col(&f.0)
+                .ok_or_else(|| format!("db_upsert column '{}' is missing from schema.lock", f.0))?;
+            let would_narrow = match target.native_type {
+                NativeType::Real => true,
+                NativeType::TimestamptzSized(precision) => precision < 6,
+                NativeType::NumericSized { precision, scale } => {
+                    scale < 18 || i32::from(precision) - i32::from(scale) < 21
+                }
+                _ => false,
+            };
+            if would_narrow {
+                return Err(format!(
+                    "PostgreSQL db_upsert target '{table}.{}' cannot store the full Dana value domain",
+                    f.0
+                ));
             }
         }
         let mut seen_key_names = BTreeSet::new();
@@ -87,7 +104,7 @@ impl PostgresUpsertTx {
         }
 
         Ok(Self {
-            client,
+            client: Box::new(client),
             quoted_table,
             quoted_cols,
             quoted_keys,

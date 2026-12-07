@@ -15,31 +15,18 @@ use crate::ir::{Field, Payload, ScalarTy, Source, Value};
 use crate::plan::SqlGroup;
 use crate::vm::batch::ColumnBatch;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::path::PathBuf;
 
 enum ReadSession {
     Sqlite {
         conn: SqliteConn,
-        verified: BTreeSet<String>,
+        verified: BTreeSet<(String, String)>,
     },
     Postgres {
         client: PostgresClient,
-        verified: BTreeSet<String>,
+        verified: BTreeSet<(String, String)>,
     },
-}
-
-impl Drop for ReadSession {
-    fn drop(&mut self) {
-        match self {
-            Self::Sqlite { conn, .. } => {
-                let _ = conn.set_read_authorizer(false);
-                let _ = conn.execute_batch("ROLLBACK;");
-            }
-            Self::Postgres { client, .. } => {
-                let _ = client.execute("ROLLBACK", &[]);
-            }
-        }
-    }
 }
 
 impl ReadSession {
@@ -67,38 +54,58 @@ impl ReadSession {
         }
     }
 
-    fn ensure_verified(&mut self, locks: &[(&str, &EntryLock)]) -> Result<(), String> {
-        match self {
-            Self::Sqlite { conn, verified } => {
-                let need_any = locks.iter().any(|(t, _)| !verified.contains(*t));
-                if need_any {
+    fn ensure_verified(
+        &mut self,
+        conn_name: &str,
+        locks: &[(&str, &EntryLock)],
+    ) -> Result<(), String> {
+        for &(table, lock) in locks {
+            let key = (conn_name.to_owned(), table.to_owned());
+            match self {
+                Self::Sqlite { conn, verified } if !verified.contains(&key) => {
                     conn.set_read_authorizer(false).map_err(map_sqlite_err)?;
-                    for &(table, lock) in locks {
-                        if !verified.contains(table) {
-                            verify_sqlite_table_lock(conn, table, lock)?;
-                            verified.insert(table.to_owned());
-                        }
-                    }
+                    verify_sqlite_table_lock(conn, table, lock)?;
+                    verified.insert(key);
                 }
-                conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
-                Ok(())
-            }
-            Self::Postgres { client, verified } => {
-                for &(table, lock) in locks {
-                    if !verified.contains(table) {
-                        client.verify_table_lock(table, lock)?;
-                        verified.insert(table.to_owned());
-                    }
+                Self::Postgres { client, verified } if !verified.contains(&key) => {
+                    client.verify_table_lock(table, lock)?;
+                    verified.insert(key);
                 }
-                Ok(())
+                Self::Sqlite { .. } | Self::Postgres { .. } => (),
             }
         }
+        if let Self::Sqlite { conn, .. } = self {
+            conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
+        }
+        Ok(())
     }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SessionKey {
+    Sqlite(PathBuf),
+    Postgres(String),
+}
+
+fn session<'a>(
+    sessions: &'a mut BTreeMap<SessionKey, ReadSession>,
+    conn_name: &str,
+    binding: &DbBinding,
+) -> Result<&'a mut ReadSession, String> {
+    let key = match binding {
+        DbBinding::SqlitePath(path) => SessionKey::Sqlite(path.clone()),
+        DbBinding::PostgresUri(_) => SessionKey::Postgres(conn_name.to_owned()),
+    };
+    Ok(match sessions.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(ReadSession::open(binding)?),
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct DbReadSessions {
-    sessions: RefCell<BTreeMap<String, ReadSession>>,
+    sessions: RefCell<BTreeMap<SessionKey, ReadSession>>,
+    admitted: RefCell<BTreeSet<usize>>,
 }
 
 impl DbReadSessions {
@@ -115,13 +122,8 @@ impl DbReadSessions {
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
-        if !guard.contains_key(conn_name) {
-            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
-        }
-        let session = guard
-            .get_mut(conn_name)
-            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
-        session.ensure_verified(&[(table, lock)])?;
+        let session = session(&mut guard, conn_name, binding)?;
+        session.ensure_verified(conn_name, &[(table, lock)])?;
         match session {
             ReadSession::Sqlite { conn, .. } => {
                 query_sqlite_source_in_tx(conn, table, source, on_batch)
@@ -134,23 +136,40 @@ impl DbReadSessions {
 
     pub fn execute_sql_group(
         &self,
-        conn_name: &str,
         binding: &DbBinding,
         locks: &[(&str, &EntryLock)],
+        sources: &[Source],
         group: &SqlGroup,
         on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
     ) -> Result<(), String> {
+        let conn_name = group.db_conn.as_str();
         let mut guard = self
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
-        if !guard.contains_key(conn_name) {
-            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
+        let session = session(&mut guard, conn_name, binding)?;
+        session.ensure_verified(conn_name, locks)?;
+        let mut admitted = self
+            .admitted
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database admission borrow".to_owned())?;
+        for (table, source_idx) in &group.tables {
+            if admitted.contains(source_idx) {
+                continue;
+            }
+            let source = sources
+                .get(*source_idx)
+                .ok_or_else(|| "SQL group references an unknown source".to_owned())?;
+            match session {
+                ReadSession::Sqlite { conn, .. } => {
+                    query_sqlite_source_in_tx(conn, table, source, &mut |_| Ok(()))?;
+                }
+                ReadSession::Postgres { client, .. } => {
+                    query_postgres_source_in_tx(client, table, source, &mut |_| Ok(()))?;
+                }
+            }
+            admitted.insert(*source_idx);
         }
-        let session = guard
-            .get_mut(conn_name)
-            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
-        session.ensure_verified(locks)?;
         match session {
             ReadSession::Sqlite { conn, .. } => query_sqlite_sql_group_in_tx(conn, group, on_batch),
             ReadSession::Postgres { client, .. } => {
@@ -170,13 +189,8 @@ impl DbReadSessions {
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
-        if !guard.contains_key(conn_name) {
-            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
-        }
-        let session = guard
-            .get_mut(conn_name)
-            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
-        session.ensure_verified(&[(table, lock)])
+        let session = session(&mut guard, conn_name, binding)?;
+        session.ensure_verified(conn_name, &[(table, lock)])
     }
 
     pub fn read_table_rows_readonly(
@@ -206,13 +220,8 @@ impl DbReadSessions {
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
-        if !guard.contains_key(conn_name) {
-            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
-        }
-        let session = guard
-            .get_mut(conn_name)
-            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
-        session.ensure_verified(&[(table, lock)])?;
+        let session = session(&mut guard, conn_name, binding)?;
+        session.ensure_verified(conn_name, &[(table, lock)])?;
 
         match session {
             ReadSession::Sqlite { conn, .. } => {

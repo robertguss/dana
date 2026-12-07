@@ -44,7 +44,7 @@ pub fn oid_matches_native_type(type_oid: u32, nt: NativeType) -> bool {
     match nt {
         NativeType::Bigint => type_oid == oid::INT8,
         NativeType::Integer => matches!(type_oid, oid::INT4 | oid::INT2),
-        NativeType::Numeric => type_oid == oid::NUMERIC,
+        NativeType::Numeric | NativeType::NumericSized { .. } => type_oid == oid::NUMERIC,
         NativeType::Double => type_oid == oid::FLOAT8,
         NativeType::Real => type_oid == oid::FLOAT4,
         NativeType::Boolean => type_oid == oid::BOOL,
@@ -52,7 +52,7 @@ pub fn oid_matches_native_type(type_oid: u32, nt: NativeType) -> bool {
         NativeType::Bytea => type_oid == oid::BYTEA,
         NativeType::Blob => false,
         NativeType::Date => type_oid == oid::DATE,
-        NativeType::Timestamptz => type_oid == oid::TIMESTAMPTZ,
+        NativeType::Timestamptz | NativeType::TimestamptzSized(_) => type_oid == oid::TIMESTAMPTZ,
         NativeType::DurationUs => matches!(type_oid, oid::INT8 | oid::INTERVAL),
     }
 }

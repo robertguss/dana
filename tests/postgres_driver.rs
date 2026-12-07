@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/test_tls.rs"]
+mod test_tls;
 
 use common::{EphemeralPostgres, generate_self_signed_cert, set_mode_0600};
 use dana::db::postgres::PostgresClient;
 use dana::db::postgres::upsert::PostgresUpsertTx;
 use dana::db::{SqlParam, parse_postgres_uri};
-use dana::ffi::{TlsClientConfig, TlsServerAcceptor, TlsStream};
+use dana::ffi::{TlsClientConfig, TlsStream};
 use dana::host::lock::parse_lock;
 use dana::host::policy::parse_policy;
 use dana::ir::{Base, ColGrain, Field, Gen, Label, Payload, Risk, ScalarTy, Trust};
@@ -28,24 +30,23 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
     let key = dir.join("key.pem");
     generate_self_signed_cert(&cert, &key)?;
 
-    let acceptor =
-        TlsServerAcceptor::from_pem_files(&cert.to_string_lossy(), &key.to_string_lossy())?;
+    let acceptor = test_tls::TestTlsServer::new(cert.clone(), key);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
 
     let server = thread::spawn(move || -> Result<(), String> {
         for i in 0..5 {
             let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
-            if let Ok(mut tls) = acceptor.accept(tcp) {
+            let _ = acceptor.serve(tcp, |tls| {
                 if i == 4 {
                     thread::sleep(Duration::from_millis(300));
-                    continue;
+                    return;
                 }
                 let mut buf = [0u8; 4];
                 if tls.read_exact(&mut buf).is_ok() {
                     let _ = tls.write_all(&buf);
                 }
-            }
+            });
         }
         Ok(())
     });

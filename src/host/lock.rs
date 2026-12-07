@@ -17,6 +17,7 @@ pub enum NativeType {
     Bigint,
     Integer,
     Numeric,
+    NumericSized { precision: u16, scale: i16 },
     Double,
     Real,
     Boolean,
@@ -25,6 +26,7 @@ pub enum NativeType {
     Bytea,
     Date,
     Timestamptz,
+    TimestamptzSized(u8),
     DurationUs,
 }
 
@@ -32,13 +34,13 @@ impl NativeType {
     pub fn base(self) -> Base {
         match self {
             Self::Bigint | Self::Integer => Base::Int,
-            Self::Numeric => Base::Decimal,
+            Self::Numeric | Self::NumericSized { .. } => Base::Decimal,
             Self::Double | Self::Real => Base::Float,
             Self::Boolean => Base::Bool,
             Self::Text => Base::Text,
             Self::Blob | Self::Bytea => Base::Bytes,
             Self::Date => Base::Date,
-            Self::Timestamptz => Base::Timestamp,
+            Self::Timestamptz | Self::TimestamptzSized(_) => Base::Timestamp,
             Self::DurationUs => Base::Duration,
         }
     }
@@ -464,7 +466,59 @@ fn parse_native_type(
         }
         _ => {}
     }
+    if engine == Some(DbEngine::Postgres) && s.eat_byte(b'(') {
+        let sized = match nt {
+            NativeType::Numeric => {
+                s.skip_hspace();
+                let precision = s.read_pos_usize()?;
+                s.skip_hspace();
+                s.expect_byte(b',')?;
+                let scale = read_pg_type_modifier(s)?;
+                if precision > 1000 || !(-1000..=1000).contains(&scale) {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL numeric modifier out of range",
+                    ));
+                }
+                NativeType::NumericSized {
+                    precision: precision as u16,
+                    scale,
+                }
+            }
+            NativeType::Timestamptz => {
+                let precision = read_pg_type_modifier(s)?;
+                if !(0..=6).contains(&precision) {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL timestamp precision out of range",
+                    ));
+                }
+                NativeType::TimestamptzSized(precision as u8)
+            }
+            _ => {
+                return Err(HostError::new(
+                    s.line,
+                    "unsupported PostgreSQL type modifier",
+                ));
+            }
+        };
+        s.skip_hspace();
+        s.expect_byte(b')')?;
+        return Ok(sized);
+    }
     Ok(nt)
+}
+
+fn read_pg_type_modifier(s: &mut Scanner<'_>) -> Result<i16, HostError> {
+    s.skip_hspace();
+    let start = s.pos;
+    s.eat_byte(b'-');
+    while s.peek_byte().is_some_and(|b| b.is_ascii_digit()) {
+        s.pos += 1;
+    }
+    s.src[start..s.pos]
+        .parse()
+        .map_err(|_| HostError::new(s.line, "expected PostgreSQL type modifier integer"))
 }
 
 fn parse_col_attrs(

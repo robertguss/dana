@@ -8,6 +8,7 @@ pub mod optimize;
 mod plan_exec;
 pub mod rel;
 pub mod stream;
+mod window_sum;
 
 use crate::ir::check::*;
 use crate::ir::fixtures::reachable;

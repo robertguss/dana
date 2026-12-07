@@ -135,3 +135,23 @@ Write Γ ⊢ P : T for successful independent checking under fixed policy, `sche
 4. **Semantic grain soundness.** For each successful subplan with evaluated bag Q of indexed occurrences, every inferred key K satisfies ∀i,j∈Q, Qᵢ[K]=Qⱼ[K] ⇒ i=j. Singleton implies |Q|≤1. Equip each measure dependency with the multiset of contributing base occurrence IDs, preserving IDs across aliases and copies. Fresh row counts use the counted occurrence domain explicitly. For each accepted repetition-sensitive reduction, each actual group or window frame G and each additive origin domain d, let m(d,u,G)=Σᵢ∈G multiplicity(u, lineageᵈ(i)) over contributing nonabsent inputs. Prove ∀u, m(d,u,G)≤1, including recursively combined additive totals. Current certifies this bound over its eligible input bag. FannedOut and NonAdditive supply no such reduction permission. In the join induction a left occurrence contributes exactly its matching right multiplicity (max with one on left extension), symmetrically on matched right, and zero or one on existence filters. Use uniqueness to bound this number, prove partition disjointness, padding exclusion and dedupe recovery on evaluated witnesses. Never replace duplicate lineage with a set before counting. This proves absence of the specified accidental repetition, without claiming business correctness.
 
 Interpretation includes static broker requests and validated page transitions. Data-dependent row batches, private commit status and bound values are data slots only when the adapter cannot reinterpret them. Reject an effect when unvalidated control can select an interpreting request. Trusted approval, adapter isolation and honest validation implementations are explicit premises. Lean does not certify scheduling, machine termination, timing, cryptography, file/wire parsing or OS effects. Differential tests and fuzzing must cover those interfaces where applicable.
+
+## Live source admission
+
+A live SQL group first decodes and admits every source used by the group in
+the same read transaction. Admission checks the locked catalog, decoded value
+domains, constraints and actual keys. Successful admissions may be reused by
+later groups in that snapshot. The filter, join or reduction inside the pushed
+statement cannot substitute for source admission.
+
+The Parquet source reader decodes each declared column and sends every row
+through admission before projecting the accepted output. Live scans apply
+predicates in the VM. The lower-level format reader can use row-group statistics
+only with an explicit type-defined column order. Catalog verification and
+Parquet metadata checks alone do not establish that the values are admissible.
+
+SQLite connections bound to the same canonical path share a read snapshot.
+Runtime preflight rejects multiple write sinks targeting one physical SQLite
+file, including aliases. It also rejects distinct paths to the same file
+because SQLite's journal path depends on the filename. A single read-and-upsert
+job releases its read session before the write commits.

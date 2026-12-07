@@ -281,7 +281,7 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
         on_bad: &mut noop_bad,
     };
     let mut rf2 = fs::File::open(&path)?;
-    stream_parquet_source(&mut rf2, &strict_src, Some(&[0]), None, &mut sinks)?;
+    stream_parquet_source(&mut rf2, &strict_src, Some(&[0]), &mut sinks)?;
     let ok_rows = batches_to_rows(&ok_proj);
     assert_eq!(ok_rows.len(), 1);
     assert_eq!(ok_rows[0].len(), 1);

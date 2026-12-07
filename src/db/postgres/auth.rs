@@ -173,7 +173,8 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
                     wire.insert_server_param(k, v);
                 }
             }
-            b'K' | b'N' => {}
+            b'K' if authenticated => wire.set_backend_key(body)?,
+            b'N' => {}
             b'E' => {
                 wire.usable = false;
                 return Err(parse_error_response_sanitized(&body));
