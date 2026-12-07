@@ -6,6 +6,7 @@ use crate::ir::{
     Arm, Code, Destination, Label, MacEntry, Op, Parsed, Payload, Permutation, Program, Source,
     TableTy, Trust, Value,
 };
+use crate::plan::{PlanAnalysis, SqlGroup};
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::{ColumnBatch, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
@@ -43,6 +44,21 @@ pub trait LiveHost {
 
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError>;
     fn secret(&self, key_name: &str) -> Option<Rc<SecretBuf>>;
+
+    fn sql_plan(&self) -> Option<&PlanAnalysis> {
+        None
+    }
+
+    fn execute_sql_group(
+        &self,
+        group: &SqlGroup,
+        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        let _ = (group, on_batch);
+        Err(VmError::Host(
+            "SQL pushdown is not enabled on this LiveHost".to_owned(),
+        ))
+    }
 }
 
 pub struct EvalBatchResult {

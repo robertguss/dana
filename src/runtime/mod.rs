@@ -1,13 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod db_session;
 pub mod sinks;
 
 pub use args::{RunConfig, parse_run_args};
 use args::{collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret};
 
-use crate::db::postgres::stream_postgres_source;
-use crate::db::sqlite::stream_sqlite_source;
 use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri};
 use crate::ffi::SecretBuf;
 use crate::formats::compress::StreamDecoder;
@@ -25,10 +24,12 @@ use crate::host::sanitize_display;
 use crate::ir::check::check as ir_check;
 use crate::ir::integrity::job_outcome;
 use crate::ir::{Adapter, Destination, Op, Program, Source, Wire};
+use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
+use db_session::DbReadSessions;
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +50,10 @@ pub fn run_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
+    run_with_config_opts(cfg, true)
+}
+
+pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
     let bytes = fs::read(&cfg.file)
         .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
     let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
@@ -73,7 +78,7 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
         return Err("export denied: regulated job requires --allow-export".into());
     }
     validate_supported_adapters(&unit.program, cfg)?;
-    let res = execute_checked(cfg, &unit.program, is_protected);
+    let res = execute_checked(cfg, &unit.program, is_protected, enable_pushdown);
     match res {
         Ok(out) => Ok(out),
         Err(msg) => {
@@ -94,6 +99,8 @@ struct PreflightEnv<'a> {
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     parquet_compression: ParquetCompression,
     is_protected: bool,
+    plan_analysis: Option<PlanAnalysis>,
+    db_sessions: DbReadSessions,
     pending: Rc<RefCell<PendingCommits>>,
 }
 
@@ -144,6 +151,7 @@ fn prepare_runtime_env<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
     is_protected: bool,
+    enable_pushdown: bool,
 ) -> Result<PreflightEnv<'a>, String> {
     let env_dbs = collect_env_bindings("DANA_DB_");
     let env_secrets = collect_env_secrets();
@@ -422,6 +430,7 @@ fn prepare_runtime_env<'a>(
         }
     }
 
+    let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
     let pending = Rc::new(RefCell::new(PendingCommits::new(program.3.len())));
     Ok(PreflightEnv {
         program,
@@ -431,6 +440,8 @@ fn prepare_runtime_env<'a>(
         secrets,
         parquet_compression: cfg.parquet_compression,
         is_protected,
+        plan_analysis,
+        db_sessions: DbReadSessions::default(),
         pending,
     })
 }
@@ -439,8 +450,9 @@ fn execute_checked(
     cfg: &RunConfig,
     program: &Program,
     is_protected: bool,
+    enable_pushdown: bool,
 ) -> Result<String, String> {
-    let mut env = prepare_runtime_env(cfg, program, is_protected)?;
+    let mut env = prepare_runtime_env(cfg, program, is_protected, enable_pushdown)?;
     let pending = Rc::clone(&env.pending);
     let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
@@ -516,19 +528,8 @@ impl LiveHost for PreflightEnv<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                match binding {
-                    DbBinding::SqlitePath(db_path) => stream_sqlite_source(
-                        db_path,
-                        DbEngine::Sqlite,
-                        table,
-                        entry_lock,
-                        source,
-                        sinks.on_ok,
-                    ),
-                    DbBinding::PostgresUri(uri) => {
-                        stream_postgres_source(uri, table, entry_lock, source, sinks.on_ok)
-                    }
-                }
+                self.db_sessions
+                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
             }
             Adapter::Https(host, path, ..) => Err(format!(
                 "live HTTPS source '{host}{path}' is unsupported in Phase 4"
@@ -575,6 +576,58 @@ impl LiveHost for PreflightEnv<'_> {
 
     fn secret(&self, key_name: &str) -> Option<Rc<SecretBuf>> {
         self.secrets.get(key_name).cloned()
+    }
+
+    fn sql_plan(&self) -> Option<&PlanAnalysis> {
+        self.plan_analysis.as_ref()
+    }
+
+    fn execute_sql_group(
+        &self,
+        group: &SqlGroup,
+        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        let Some((binding, _)) = self.db_resolved.get(&group.db_conn) else {
+            return Err(VmError::Host(format!(
+                "missing DB binding for '{}'",
+                group.db_conn
+            )));
+        };
+        let mut locks: Vec<(&str, &EntryLock)> = Vec::with_capacity(group.tables.len());
+        for (tbl, _) in &group.tables {
+            let entry_lock = self
+                .lock
+                .and_then(|l| l.lookup_db(&group.db_conn, tbl))
+                .ok_or_else(|| {
+                    VmError::Host(format!(
+                        "missing schema.lock entry for '{}.{tbl}'",
+                        group.db_conn
+                    ))
+                })?;
+            locks.push((tbl.as_str(), entry_lock));
+        }
+
+        let cb_err: RefCell<Option<VmError>> = RefCell::new(None);
+        let mut forward = |batch: ColumnBatch| -> Result<(), String> {
+            if let Err(e) = on_batch(batch) {
+                let msg = e.clone().into_message();
+                *cb_err.borrow_mut() = Some(e);
+                return Err(msg);
+            }
+            Ok(())
+        };
+
+        let res = self.db_sessions.execute_sql_group(
+            &group.db_conn,
+            binding,
+            &locks,
+            group,
+            &mut forward,
+        );
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(cb_err.into_inner().unwrap_or(VmError::Host(msg))),
+        }
     }
 }
 

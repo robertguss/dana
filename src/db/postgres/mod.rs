@@ -325,6 +325,44 @@ pub fn stream_postgres_source(
     res
 }
 
+pub fn stream_postgres_sql_group(
+    uri: &PostgresUri,
+    locks: &[(&str, &EntryLock)],
+    group: &crate::plan::SqlGroup,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut client = PostgresClient::connect(uri)?;
+    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
+    let res = (|| {
+        for &(table, lock) in locks {
+            client.verify_table_lock(table, lock)?;
+        }
+        query_postgres_sql_group_in_tx(&mut client, group, on_batch)
+    })();
+    let _ = client.execute("ROLLBACK", &[]);
+    res
+}
+
+pub(crate) fn query_postgres_sql_group_in_tx(
+    client: &mut PostgresClient,
+    group: &crate::plan::SqlGroup,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    client.query_batches(
+        &group.sql,
+        &group.params,
+        &group.sql_col_tys,
+        &mut |batch| {
+            let finalized = crate::plan::window_post::finalize_window_post_batch(
+                batch,
+                &group.post_ops,
+                &group.out_col_tys,
+            )?;
+            on_batch(finalized)
+        },
+    )
+}
+
 fn read_postgres_snapshot(
     client: &mut PostgresClient,
     table: &str,
@@ -333,7 +371,15 @@ fn read_postgres_snapshot(
     on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
 ) -> Result<(), String> {
     client.verify_table_lock(table, lock)?;
+    query_postgres_source_in_tx(client, table, source, on_batch)
+}
 
+pub(crate) fn query_postgres_source_in_tx(
+    client: &mut PostgresClient,
+    table: &str,
+    source: &Source,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
     let quoted_table = quote_pg_table_ref(table)?;
     let select_cols: Vec<String> = source
         .2

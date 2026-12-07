@@ -2,6 +2,7 @@
 
 use crate::ffi::SecretBuf;
 use crate::ir::{Adapter, Arm, Code, Op, Program, TableTy};
+use crate::plan::PlanAnalysis;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
@@ -135,8 +136,16 @@ pub fn execute_live_program(
         step_sinks[sink.2].push(si);
     }
 
+    let sql_plan = host.sql_plan().cloned();
+
     let mut must_mat = vec![false; n_steps];
-    for plan in &p.2 {
+    for (pi, plan) in p.2.iter().enumerate() {
+        if sql_plan
+            .as_ref()
+            .is_some_and(|a| a.is_absorbed(pi) || a.group_for_root(pi).is_some())
+        {
+            continue;
+        }
         match &plan.1 {
             Op::Sort(j, _) | Op::Window(j, ..) | Op::Wider(j, ..) | Op::Shuffle(j) => {
                 must_mat[*j] = true;
@@ -197,11 +206,19 @@ pub fn execute_live_program(
     let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.1.len()];
     let mut step_done = vec![false; n_steps];
     let mut sink_done = vec![false; p.3.len()];
+    if let Some(ref analysis) = sql_plan {
+        for (i, done) in step_done.iter_mut().enumerate() {
+            if analysis.is_absorbed(i) {
+                *done = true;
+            }
+        }
+    }
 
     let mut ctx = BuildCtx {
         p,
         eff_tys: &eff_tys,
         secrets: &secrets,
+        sql_plan: sql_plan.as_ref(),
         step_consumers: &step_consumers,
         step_sinks: &step_sinks,
         sink_cells: &sink_cells,
@@ -216,6 +233,13 @@ pub fn execute_live_program(
 
     for i in 0..n_steps {
         if ctx.step_done[i] {
+            continue;
+        }
+        if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
+            let mut downstream = ctx.build_downstream(i)?;
+            let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
+            host.execute_sql_group(group, &mut push)?;
+            downstream.finish()?;
             continue;
         }
         match &p.2[i].1 {
@@ -429,6 +453,7 @@ struct BuildCtx<'a> {
     p: &'a Program,
     eff_tys: &'a [TableTy],
     secrets: &'a BTreeMap<String, Rc<SecretBuf>>,
+    sql_plan: Option<&'a PlanAnalysis>,
     step_consumers: &'a [Vec<usize>],
     step_sinks: &'a [Vec<usize>],
     sink_cells: &'a [SinkCell],
@@ -484,7 +509,11 @@ impl<'a> BuildCtx<'a> {
             ))));
         } else {
             for &next_pi in &self.step_consumers[step] {
-                if self.step_done[next_pi] {
+                if self.step_done[next_pi]
+                    || self
+                        .sql_plan
+                        .is_some_and(|a| a.group_for_root(next_pi).is_some())
+                {
                     continue;
                 }
                 let next_op = &self.p.2[next_pi].1;

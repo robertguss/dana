@@ -27,7 +27,7 @@ struct LiveColInfo {
     hidden: i64,
 }
 
-fn map_sqlite_err(e: SqliteFfiError) -> String {
+pub(crate) fn map_sqlite_err(e: SqliteFfiError) -> String {
     if e.code == SQLITE_AUTH {
         "statement not permitted on read-only SQLite connection".to_owned()
     } else {
@@ -231,7 +231,15 @@ fn read_sqlite_snapshot(
 ) -> Result<(), String> {
     verify_sqlite_table_lock(conn, table, lock)?;
     conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
+    query_sqlite_source_in_tx(conn, table, source, on_batch)
+}
 
+pub(crate) fn query_sqlite_source_in_tx(
+    conn: &SqliteConn,
+    table: &str,
+    source: &Source,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
     let quoted_table = quote_sql_ident(table)?;
     let select_cols: Vec<String> = source
         .2
@@ -380,7 +388,7 @@ fn read_sqlite_snapshot(
     Ok(())
 }
 
-fn decode_sqlite_cell(
+pub(crate) fn decode_sqlite_cell(
     stmt: &SqliteStmt<'_>,
     col_idx: usize,
     col_name: &str,
