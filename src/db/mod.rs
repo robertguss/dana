@@ -4,9 +4,11 @@ pub mod postgres;
 pub mod sqlite;
 
 use crate::ffi::SecretBuf;
-use crate::formats::fs_safe::read_private_secret_file;
+use crate::formats::fs_safe::{FileIdentity, read_private_secret_file};
 use crate::ir::Payload;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -67,10 +69,10 @@ pub struct SqlQuery {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SslMode {
     Disable,
-    #[default]
     Prefer,
     Require,
     VerifyCa,
+    #[default]
     VerifyFull,
 }
 
@@ -95,6 +97,7 @@ pub struct PostgresUri {
     pub port: u16,
     pub user: String,
     pub password: Option<Rc<SecretBuf>>,
+    pub password_file_identity: Option<(PathBuf, FileIdentity)>,
     pub database: String,
     pub sslmode: SslMode,
     pub sslrootcert: Option<String>,
@@ -156,22 +159,55 @@ pub fn is_postgres_uri(raw: &str) -> bool {
 
 #[must_use]
 pub fn redact_uri_credentials(uri: &str) -> String {
-    if let Some(scheme_end) = uri.find("://") {
+    let mut out = if let Some(scheme_end) = uri.find("://") {
         let after = &uri[scheme_end + 3..];
-        let auth_end = after.find(['/', '?']).unwrap_or(after.len());
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
         if let Some(at) = after[..auth_end].rfind('@') {
-            return format!(
+            format!(
                 "{}://[REDACTED:secret]@{}",
                 &uri[..scheme_end],
                 &after[at + 1..]
-            );
+            )
+        } else {
+            uri.to_owned()
         }
+    } else {
+        uri.to_owned()
+    };
+    if let Some(q_idx) = out.find('?') {
+        let prefix = &out[..=q_idx];
+        let rest = &out[q_idx + 1..];
+        let (query, frag) = match rest.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (rest, None),
+        };
+        let redacted_query: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _)) = pair.split_once('=')
+                    && k.eq_ignore_ascii_case("password")
+                {
+                    format!("{k}=[REDACTED:secret]")
+                } else {
+                    pair.to_owned()
+                }
+            })
+            .collect();
+        let mut rebuilt = format!("{prefix}{}", redacted_query.join("&"));
+        if let Some(f) = frag {
+            rebuilt.push('#');
+            rebuilt.push_str(f);
+        }
+        out = rebuilt;
     }
-    uri.to_owned()
+    out
 }
 
 pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
     let trimmed = raw.trim();
+    if trimmed.contains('#') {
+        return Err("PostgreSQL URI fragment is unsupported".into());
+    }
     let rest = trimmed
         .strip_prefix("postgres://")
         .or_else(|| trimmed.strip_prefix("postgresql://"))
@@ -219,11 +255,12 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         _ => String::new(),
     };
 
-    let mut sslmode = SslMode::Prefer;
+    let mut sslmode = SslMode::VerifyFull;
     let mut sslrootcert: Option<String> = None;
     let mut search_path: Option<String> = None;
     let mut connect_timeout_secs: Option<u64> = None;
     let mut password_file: Option<PathBuf> = None;
+    let mut seen_params: BTreeSet<String> = BTreeSet::new();
 
     if let Some(q) = query_part {
         for pair in q.split('&') {
@@ -233,47 +270,84 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
             let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
             let key = percent_decode(k_raw)?;
             let val = percent_decode(v_raw)?;
+            if !seen_params.insert(key.clone()) {
+                return Err(format!("duplicate PostgreSQL URI parameter '{key}'"));
+            }
             match key.as_str() {
                 "sslmode" => sslmode = SslMode::parse(&val)?,
                 "sslrootcert" => {
-                    if !val.is_empty() {
-                        sslrootcert = Some(val);
+                    if val.is_empty() {
+                        return Err("empty sslrootcert in PostgreSQL URI".into());
                     }
+                    sslrootcert = Some(val);
                 }
                 "connect_timeout" => {
                     let secs = val
                         .parse::<u64>()
-                        .map_err(|_| format!("invalid connect_timeout '{val}'"))?;
+                        .map_err(|_| "invalid connect_timeout in PostgreSQL URI".to_owned())?;
+                    if secs == 0 {
+                        return Err("connect_timeout must be at least 1 second".into());
+                    }
                     connect_timeout_secs = Some(secs);
                 }
-                "search_path" | "options" => {
-                    if key == "search_path" && !val.is_empty() {
-                        search_path = Some(val);
+                "search_path" => {
+                    if val.is_empty() {
+                        return Err("empty search_path in PostgreSQL URI".into());
                     }
+                    search_path = Some(val);
                 }
                 "user" => {
-                    if user.is_empty() {
-                        user = val;
+                    if val.is_empty() {
+                        return Err("empty user in PostgreSQL URI".into());
                     }
+                    if !user.is_empty() && user != val {
+                        return Err("conflicting user in PostgreSQL URI authority and query".into());
+                    }
+                    user = val;
                 }
                 "dbname" => {
-                    if database.is_empty() {
-                        database = val;
+                    if val.is_empty() {
+                        return Err("empty dbname in PostgreSQL URI".into());
                     }
+                    if !database.is_empty() && database != val {
+                        return Err("conflicting database in PostgreSQL URI path and query".into());
+                    }
+                    database = val;
                 }
-                "password_file" if !val.is_empty() => {
+                "password_file" => {
+                    if val.is_empty() {
+                        return Err("empty password_file in PostgreSQL URI".into());
+                    }
                     password_file = Some(PathBuf::from(val));
                 }
-                _ => {}
+                "password" => {
+                    return Err(
+                        "password query parameter is unsupported in PostgreSQL URI; use password_file"
+                            .into(),
+                    );
+                }
+                other => {
+                    return Err(format!("unsupported PostgreSQL URI parameter '{other}'"));
+                }
             }
         }
     }
 
+    if sslrootcert.is_some() && !matches!(sslmode, SslMode::VerifyCa | SslMode::VerifyFull) {
+        return Err(
+            "sslrootcert requires sslmode=verify-ca or sslmode=verify-full in PostgreSQL URI"
+                .into(),
+        );
+    }
+
+    let mut password_file_identity = None;
     if let Some(pf) = password_file {
         if password.is_some() {
             return Err("PostgreSQL URI specifies both inline password and password_file".into());
         }
-        let (mut raw_pw, _) = read_private_secret_file(&pf)?;
+        let (mut raw_pw, id) = read_private_secret_file(&pf)?;
+        let canon = fs::canonicalize(&pf).unwrap_or(pf);
+        password_file_identity = Some((canon, id));
         while matches!(raw_pw.last(), Some(b'\n' | b'\r')) {
             raw_pw.pop();
         }
@@ -294,6 +368,7 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         port,
         user,
         password,
+        password_file_identity,
         database,
         sslmode,
         sslrootcert,
@@ -308,9 +383,13 @@ fn parse_host_port(hostport: &str) -> Result<(String, u16), String> {
             return Err("unclosed IPv6 bracket in PostgreSQL URI".into());
         };
         let port = if let Some(p_str) = after.strip_prefix(':') {
-            p_str
+            let p = p_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid PostgreSQL port '{p_str}'"))?
+                .map_err(|_| "invalid PostgreSQL port".to_owned())?;
+            if p == 0 {
+                return Err("PostgreSQL port must be non-zero".into());
+            }
+            p
         } else if after.is_empty() {
             5432
         } else {
@@ -322,7 +401,10 @@ fn parse_host_port(hostport: &str) -> Result<(String, u16), String> {
         Some((h, p_str)) => {
             let port = p_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid PostgreSQL port '{p_str}'"))?;
+                .map_err(|_| "invalid PostgreSQL port".to_owned())?;
+            if port == 0 {
+                return Err("PostgreSQL port must be non-zero".into());
+            }
             Ok((percent_decode(h)?, port))
         }
         None => Ok((percent_decode(hostport)?, 5432)),

@@ -304,6 +304,10 @@ pub fn decode_pg_binary(
 }
 
 pub fn decode_binary_numeric_scaled_bigint(bytes: &[u8]) -> Option<BigInt> {
+    decode_binary_numeric(bytes).map(BigInt::from)
+}
+
+pub fn decode_binary_numeric(bytes: &[u8]) -> Option<i128> {
     let [n1, n2, w1, w2, s1, s2, _d1, _d2, digits @ ..] = bytes else {
         return None;
     };
@@ -317,9 +321,9 @@ pub fn decode_binary_numeric_scaled_bigint(bytes: &[u8]) -> Option<BigInt> {
     if digits.len() != count * 2 {
         return None;
     }
-    let mut acc = BigInt::from(0);
+    let mut acc: u128 = 0;
     for (i, pair) in digits.as_chunks::<2>().0.iter().enumerate() {
-        let digit = i128::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let digit = u128::from(u16::from_be_bytes([pair[0], pair[1]]));
         if digit >= 10_000 {
             return None;
         }
@@ -330,36 +334,29 @@ pub fn decode_binary_numeric_scaled_bigint(bytes: &[u8]) -> Option<BigInt> {
         let scaled_exponent = exponent + 18;
         let term = if scaled_exponent >= 0 {
             let exp = u32::try_from(scaled_exponent).ok()?;
-            let mut val = BigInt::from(digit);
-            let mut rem = exp;
-            let pow18 = BigInt::from(1_000_000_000_000_000_000i128);
-            while rem >= 18 {
-                val = val.mul(&pow18);
-                rem -= 18;
+            if exp > 38 {
+                return None;
             }
-            if rem > 0 {
-                val = val.mul(&BigInt::from(10i128.pow(rem)));
-            }
-            val
+            let pow = 10u128.checked_pow(exp)?;
+            digit.checked_mul(pow)?
         } else {
             let neg_exp = scaled_exponent.unsigned_abs();
             if neg_exp > 38 {
                 return None;
             }
-            let divisor = 10i128.checked_pow(neg_exp)?;
+            let divisor = 10u128.checked_pow(neg_exp)?;
             if digit % divisor != 0 {
                 return None;
             }
-            BigInt::from(digit / divisor)
+            digit / divisor
         };
-        acc = acc.add(&term);
+        acc = acc.checked_add(term)?;
     }
-    Some(if negative { acc.neg() } else { acc })
-}
-
-pub fn decode_binary_numeric(bytes: &[u8]) -> Option<i128> {
-    let big = decode_binary_numeric_scaled_bigint(bytes)?;
-    big.coefficient().ok()
+    if acc > i128::MAX as u128 {
+        return None;
+    }
+    let signed = acc as i128;
+    Some(if negative { -signed } else { signed })
 }
 
 pub fn decode_binary_numeric_i64(bytes: &[u8]) -> Option<i64> {
@@ -418,6 +415,7 @@ pub fn decode_pg_text(
             }
             if type_oid == oid::NUMERIC
                 && let Some((whole, frac)) = trimmed.split_once('.')
+                && !frac.is_empty()
                 && frac.bytes().all(|b| b == b'0')
                 && let Ok(n) = whole.parse::<i64>()
             {
@@ -425,14 +423,24 @@ pub fn decode_pg_text(
             }
             Err(format!("PostgreSQL column '{col_name}' invalid Int"))
         }
-        Base::Decimal => parse_decimal_strict(s.trim())
-            .map(Payload::Decimal)
-            .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Decimal")),
+        Base::Decimal => parse_pg_decimal_text(s.trim(), col_name).map(Payload::Decimal),
         Base::Float => {
+            let trimmed = s.trim();
             let f = if type_oid == oid::FLOAT4 {
-                s.trim().parse::<f32>().map(f64::from)
+                trimmed.parse::<f32>().map(f64::from)
+            } else if matches!(type_oid, oid::INT2 | oid::INT4 | oid::INT8) {
+                let i = trimmed
+                    .parse::<i64>()
+                    .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Float"))?;
+                let f = i as f64;
+                if (f as i128) != i128::from(i) {
+                    return Err(format!(
+                        "PostgreSQL integer in Float column '{col_name}' is not exact in binary64"
+                    ));
+                }
+                Ok(f)
             } else {
-                s.trim().parse::<f64>()
+                trimmed.parse::<f64>()
             }
             .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Float"))?;
             normalize_float(f, col_name)
@@ -444,6 +452,25 @@ pub fn decode_pg_text(
             .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Date")),
         Base::Timestamp => parse_pg_timestamp_text(s.trim(), col_name).map(Payload::Timestamp),
         Base::Duration => parse_pg_interval_text(s.trim(), col_name).map(Payload::Duration),
+    }
+}
+
+fn parse_pg_decimal_text(raw: &str, col_name: &str) -> Result<i128, String> {
+    if let Some((whole, frac)) = raw.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("PostgreSQL column '{col_name}' invalid Decimal"));
+        }
+        let trimmed_frac = frac.trim_end_matches('0');
+        let normalized = if trimmed_frac.is_empty() {
+            whole.to_owned()
+        } else {
+            format!("{whole}.{trimmed_frac}")
+        };
+        parse_decimal_strict(&normalized)
+            .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Decimal"))
+    } else {
+        parse_decimal_strict(raw)
+            .map_err(|_| format!("PostgreSQL column '{col_name}' invalid Decimal"))
     }
 }
 
@@ -497,19 +524,30 @@ fn parse_pg_timestamp_text(s: &str, col_name: &str) -> Result<i64, String> {
 }
 
 fn parse_pg_interval_text(s: &str, col_name: &str) -> Result<i64, String> {
+    if s.is_empty() {
+        return Err(format!("PostgreSQL column '{col_name}' invalid interval"));
+    }
     if let Ok(us) = s.parse::<i64>() {
         return Ok(us);
     }
     let mut total_us = 0i64;
     let mut parts = s.split_whitespace().peekable();
+    let mut parsed_any = false;
     while let Some(tok) = parts.next() {
+        parsed_any = true;
         if tok.contains(':') {
             let (neg, rest) = match tok.strip_prefix('-') {
                 Some(r) => (true, r),
-                None => (false, tok),
+                None => (false, tok.strip_prefix('+').unwrap_or(tok)),
             };
             let comps: Vec<&str> = rest.split(':').collect();
             if comps.len() != 3 {
+                return Err(format!("PostgreSQL column '{col_name}' invalid interval"));
+            }
+            if comps[0].starts_with(['+', '-'])
+                || comps[1].starts_with(['+', '-'])
+                || comps[2].starts_with(['+', '-'])
+            {
                 return Err(format!("PostgreSQL column '{col_name}' invalid interval"));
             }
             let h: i64 = comps[0]
@@ -538,30 +576,37 @@ fn parse_pg_interval_text(s: &str, col_name: &str) -> Result<i64, String> {
                 .ok_or_else(|| format!("PostgreSQL column '{col_name}' interval overflow"))?;
         } else if let Some(unit) = parts.next() {
             let unit_l = unit.to_ascii_lowercase();
-            let delta = if unit_l.starts_with("day") {
-                let d: i64 = tok
-                    .parse()
-                    .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
-                d.checked_mul(MICROS_PER_DAY)
-                    .ok_or_else(|| format!("PostgreSQL column '{col_name}' interval overflow"))?
-            } else if unit_l.starts_with("hour") {
-                let h: i64 = tok
-                    .parse()
-                    .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
-                h.checked_mul(MICROS_PER_HOUR)
-                    .ok_or_else(|| format!("PostgreSQL column '{col_name}' interval overflow"))?
-            } else if unit_l.starts_with("min") {
-                let m: i64 = tok
-                    .parse()
-                    .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
-                m.checked_mul(MICROS_PER_MINUTE)
-                    .ok_or_else(|| format!("PostgreSQL column '{col_name}' interval overflow"))?
-            } else if unit_l.starts_with("sec") {
-                parse_seconds_to_micros(tok, col_name)?
-            } else {
-                return Err(format!(
-                    "PostgreSQL column '{col_name}' unsupported interval unit '{unit}'"
-                ));
+            let delta = match unit_l.as_str() {
+                "day" | "days" => {
+                    let d: i64 = tok
+                        .parse()
+                        .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
+                    d.checked_mul(MICROS_PER_DAY).ok_or_else(|| {
+                        format!("PostgreSQL column '{col_name}' interval overflow")
+                    })?
+                }
+                "hour" | "hours" => {
+                    let h: i64 = tok
+                        .parse()
+                        .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
+                    h.checked_mul(MICROS_PER_HOUR).ok_or_else(|| {
+                        format!("PostgreSQL column '{col_name}' interval overflow")
+                    })?
+                }
+                "min" | "mins" | "minute" | "minutes" => {
+                    let m: i64 = tok
+                        .parse()
+                        .map_err(|_| format!("PostgreSQL column '{col_name}' invalid interval"))?;
+                    m.checked_mul(MICROS_PER_MINUTE).ok_or_else(|| {
+                        format!("PostgreSQL column '{col_name}' interval overflow")
+                    })?
+                }
+                "sec" | "secs" | "second" | "seconds" => parse_seconds_to_micros(tok, col_name)?,
+                _ => {
+                    return Err(format!(
+                        "PostgreSQL column '{col_name}' unsupported interval unit"
+                    ));
+                }
             };
             total_us = total_us
                 .checked_add(delta)
@@ -570,26 +615,43 @@ fn parse_pg_interval_text(s: &str, col_name: &str) -> Result<i64, String> {
             return Err(format!("PostgreSQL column '{col_name}' invalid interval"));
         }
     }
+    if !parsed_any {
+        return Err(format!("PostgreSQL column '{col_name}' invalid interval"));
+    }
     Ok(total_us)
 }
 
 fn parse_seconds_to_micros(s: &str, col_name: &str) -> Result<i64, String> {
     let (neg, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
-        None => (false, s),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    let (whole_s, frac_s) = rest.split_once('.').unwrap_or((rest, ""));
+    let (whole_s, frac_s) = match rest.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("PostgreSQL column '{col_name}' invalid seconds"));
+            }
+            (w, f)
+        }
+        None => (rest, ""),
+    };
+    if whole_s.is_empty() || !whole_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("PostgreSQL column '{col_name}' invalid seconds"));
+    }
+    let trimmed_frac = frac_s.trim_end_matches('0');
+    if trimmed_frac.len() > 6 {
+        return Err(format!(
+            "PostgreSQL column '{col_name}' sub-microsecond interval precision unsupported"
+        ));
+    }
     let whole: i64 = whole_s
         .parse()
         .map_err(|_| format!("PostgreSQL column '{col_name}' invalid seconds"))?;
     let mut frac_us = 0i64;
-    for ch in frac_s.bytes().take(6) {
-        if !ch.is_ascii_digit() {
-            return Err(format!("PostgreSQL column '{col_name}' invalid seconds"));
-        }
+    for ch in trimmed_frac.bytes() {
         frac_us = frac_us * 10 + i64::from(ch - b'0');
     }
-    for _ in frac_s.len()..6 {
+    for _ in trimmed_frac.len()..6 {
         frac_us *= 10;
     }
     let mag = whole

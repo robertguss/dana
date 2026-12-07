@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 
+use crate::db::redact_uri_credentials;
 use crate::ffi::SecretBuf;
 use crate::formats::parquet::ParquetCompression;
 use crate::host::lock::{SchemaLock, parse_lock};
 use crate::host::policy::{Policy, intersect_policies, parse_policy};
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RunConfig {
     pub file: PathBuf,
     pub policy: Policy,
@@ -19,6 +21,26 @@ pub struct RunConfig {
     pub secret_files: BTreeMap<String, PathBuf>,
     pub allow_export: bool,
     pub parquet_compression: ParquetCompression,
+}
+
+impl fmt::Debug for RunConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_dbs: BTreeMap<&String, String> = self
+            .db_bindings
+            .iter()
+            .map(|(k, v)| (k, redact_uri_credentials(v)))
+            .collect();
+        f.debug_struct("RunConfig")
+            .field("file", &self.file)
+            .field("policy", &self.policy)
+            .field("lock", &self.lock)
+            .field("root", &self.root)
+            .field("db_bindings", &redacted_dbs)
+            .field("secret_files", &self.secret_files)
+            .field("allow_export", &self.allow_export)
+            .field("parquet_compression", &self.parquet_compression)
+            .finish()
+    }
 }
 
 fn parse_kv_str(arg: &str, flag: &str) -> Result<(String, String), String> {
@@ -203,7 +225,7 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
     }
 
     let file = file.ok_or_else(|| {
-        "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+        "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
     })?;
 
     let mut all_policy_paths: Vec<PathBuf> = Vec::new();

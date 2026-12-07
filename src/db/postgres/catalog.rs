@@ -105,21 +105,31 @@ impl PostgresClient {
 
         if !lock.keys.is_empty() {
             let mut unique_sets: Vec<BTreeSet<String>> = Vec::new();
-            let idx_sql = "SELECT i.indkey::text \
+            let idx_sql = "SELECT i.indkey::text, i.indnkeyatts \
                            FROM pg_catalog.pg_index i \
                            WHERE i.indrelid = $1::oid \
                              AND i.indisunique \
                              AND i.indisvalid \
                              AND i.indisready \
+                             AND i.indimmediate \
                              AND i.indpred IS NULL \
                              AND i.indexprs IS NULL";
             self.query_rows_text(idx_sql, &[SqlParam::Int(table_oid)], |_, cells| {
-                if let Some(raw) = cells.first().copied().flatten() {
+                if cells.len() >= 2
+                    && let Some(raw) = cells[0]
+                    && let Some(raw_nkey) = cells[1]
+                {
                     let s = std::str::from_utf8(raw)
                         .map_err(|_| "invalid UTF-8 in pg_index.indkey".to_owned())?;
+                    let nkey = std::str::from_utf8(raw_nkey)
+                        .map_err(|_| "invalid UTF-8 in pg_index.indnkeyatts".to_owned())?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid pg_index.indnkeyatts".to_owned())?;
                     let mut cols = BTreeSet::new();
-                    let mut valid = true;
-                    for tok in s.split_whitespace() {
+                    let mut valid = nkey > 0;
+                    let mut seen_toks = 0usize;
+                    for tok in s.split_whitespace().take(nkey) {
+                        seen_toks += 1;
                         let Ok(num) = tok.parse::<i16>() else {
                             valid = false;
                             break;
@@ -135,7 +145,7 @@ impl PostgresClient {
                             break;
                         }
                     }
-                    if valid && !cols.is_empty() {
+                    if valid && seen_toks == nkey && cols.len() == nkey {
                         unique_sets.push(cols);
                     }
                 }
@@ -146,7 +156,7 @@ impl PostgresClient {
                 let wanted: BTreeSet<String> = locked_key.iter().cloned().collect();
                 if !unique_sets.contains(&wanted) {
                     return Err(format!(
-                        "PostgreSQL schema drift on '{table}': locked unique key ({}) is not enforced by PRIMARY KEY or non-partial UNIQUE index",
+                        "PostgreSQL schema drift on '{table}': locked unique key ({}) is not enforced by PRIMARY KEY or non-partial non-deferrable UNIQUE index",
                         locked_key.join(", ")
                     ));
                 }
@@ -231,21 +241,31 @@ impl PostgresClient {
             })?;
 
             let mut unique_keys: Vec<Vec<String>> = Vec::new();
-            let idx_sql = "SELECT i.indkey::text \
+            let idx_sql = "SELECT i.indkey::text, i.indnkeyatts \
                            FROM pg_catalog.pg_index i \
                            WHERE i.indrelid = $1::oid \
                              AND i.indisunique \
                              AND i.indisvalid \
                              AND i.indisready \
+                             AND i.indimmediate \
                              AND i.indpred IS NULL \
                              AND i.indexprs IS NULL";
             self.query_rows_text(idx_sql, &[SqlParam::Int(oid)], |_, cells| {
-                if let Some(raw) = cells.first().copied().flatten() {
+                if cells.len() >= 2
+                    && let Some(raw) = cells[0]
+                    && let Some(raw_nkey) = cells[1]
+                {
                     let s = std::str::from_utf8(raw)
                         .map_err(|_| "invalid UTF-8 in indkey".to_owned())?;
+                    let nkey = std::str::from_utf8(raw_nkey)
+                        .map_err(|_| "invalid UTF-8 in indnkeyatts".to_owned())?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid indnkeyatts".to_owned())?;
                     let mut key = Vec::new();
-                    let mut valid = true;
-                    for tok in s.split_whitespace() {
+                    let mut valid = nkey > 0;
+                    let mut seen_toks = 0usize;
+                    for tok in s.split_whitespace().take(nkey) {
+                        seen_toks += 1;
                         let Ok(num) = tok.parse::<i16>() else {
                             valid = false;
                             break;
@@ -261,10 +281,10 @@ impl PostgresClient {
                             break;
                         }
                     }
-                    if valid && !key.is_empty() {
+                    if valid && seen_toks == nkey && !key.is_empty() {
                         key.sort_by_key(|a| crate::ir::quote(a));
                         key.dedup();
-                        if !unique_keys.contains(&key) {
+                        if key.len() == nkey && !unique_keys.contains(&key) {
                             unique_keys.push(key);
                         }
                     }

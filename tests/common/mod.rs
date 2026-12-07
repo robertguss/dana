@@ -147,7 +147,7 @@ impl EphemeralPostgres {
             self.port,
             self.database,
             sslmode,
-            self.cert_path.display()
+            percent_encode_query(&self.cert_path.to_string_lossy())
         )
     }
 
@@ -218,6 +218,19 @@ pub fn set_mode_0600(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn escape_pg_conf(path: &Path) -> String {
     path.display().to_string().replace('\'', "''")
 }
@@ -233,11 +246,11 @@ fn locate_pg_binaries() -> Option<(PathBuf, PathBuf)> {
         "/opt/homebrew/opt/postgresql@16/bin",
         "/opt/homebrew/opt/postgresql@15/bin",
         "/opt/homebrew/opt/postgresql/bin",
-        "/opt/homebrew/opt/libpq/bin",
         "/usr/local/opt/postgresql@18/bin",
         "/usr/local/opt/postgresql@17/bin",
         "/usr/local/opt/postgresql@16/bin",
         "/usr/local/opt/postgresql/bin",
+        "/Applications/Postgres.app/Contents/Versions/latest/bin",
     ] {
         dirs.push(PathBuf::from(candidate));
     }
@@ -253,7 +266,8 @@ fn locate_pg_binaries() -> Option<(PathBuf, PathBuf)> {
     for d in dirs {
         let initdb = d.join("initdb");
         let pg_ctl = d.join("pg_ctl");
-        if initdb.is_file() && pg_ctl.is_file() {
+        let postgres = d.join("postgres");
+        if initdb.is_file() && pg_ctl.is_file() && postgres.is_file() {
             return Some((initdb, pg_ctl));
         }
     }

@@ -12,6 +12,8 @@ use std::time::Duration;
 const PG_PROTOCOL_V3: i32 = 196_608;
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SERVER_PARAMS: usize = 256;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 pub enum PgTransport {
     Plain(TcpStream),
@@ -67,13 +69,22 @@ pub struct PgWire {
     read_len: usize,
     pub server_params: BTreeMap<String, String>,
     pub in_tls: bool,
+    pub tls_verified_full: bool,
+    pub peer_is_loopback: bool,
     pub usable: bool,
 }
 
 impl PgWire {
     pub fn connect(uri: &PostgresUri) -> Result<Self, String> {
         let tcp = connect_tcp(uri)?;
+        let peer_is_loopback = tcp.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+        if let Some(secs) = uri.connect_timeout_secs {
+            let dur = Some(Duration::from_secs(secs.max(1)));
+            let _ = tcp.set_read_timeout(dur);
+            let _ = tcp.set_write_timeout(dur);
+        }
         let (transport, in_tls) = negotiate_tls(tcp, uri)?;
+        let tls_verified_full = in_tls && uri.sslmode == SslMode::VerifyFull;
         Ok(Self {
             transport,
             read_buf: vec![0u8; 16 * 1024],
@@ -81,8 +92,29 @@ impl PgWire {
             read_len: 0,
             server_params: BTreeMap::new(),
             in_tls,
+            tls_verified_full,
+            peer_is_loopback,
             usable: true,
         })
+    }
+
+    pub fn clear_io_timeouts(&self) {
+        match &self.transport {
+            PgTransport::Plain(s) => {
+                let _ = s.set_read_timeout(None);
+                let _ = s.set_write_timeout(None);
+            }
+            PgTransport::Tls(s) => {
+                let _ = s.set_read_timeout(None);
+                let _ = s.set_write_timeout(None);
+            }
+        }
+    }
+
+    pub fn insert_server_param(&mut self, key: String, val: String) {
+        if self.server_params.contains_key(&key) || self.server_params.len() < MAX_SERVER_PARAMS {
+            self.server_params.insert(key, val);
+        }
     }
 
     pub fn read_exact_buffered(&mut self, mut dst: &mut [u8]) -> Result<(), String> {
@@ -94,11 +126,16 @@ impl PgWire {
                 self.read_pos += take;
                 dst = &mut dst[take..];
             } else {
-                let n = self
-                    .transport
-                    .read(&mut self.read_buf)
-                    .map_err(|e| format!("PostgreSQL read failed: {e}"))?;
+                let n = match self.transport.read(&mut self.read_buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.usable = false;
+                        return Err(format!("PostgreSQL read failed: {e}"));
+                    }
+                };
                 if n == 0 {
+                    self.usable = false;
                     return Err("unexpected EOF from PostgreSQL server".into());
                 }
                 self.read_pos = 0;
@@ -111,21 +148,35 @@ impl PgWire {
     pub fn read_message(&mut self) -> Result<(u8, Vec<u8>), String> {
         let mut hdr = [0u8; 5];
         self.read_exact_buffered(&mut hdr)?;
-        let (tag, body_len) = parse_pg_frame_header(hdr)?;
-        let mut body = vec![0u8; body_len];
-        if body_len > 0 {
-            self.read_exact_buffered(&mut body)?;
+        let (tag, body_len) = match parse_pg_frame_header(hdr) {
+            Ok(v) => v,
+            Err(e) => {
+                self.usable = false;
+                return Err(e);
+            }
+        };
+        let mut body = Vec::with_capacity(body_len.min(READ_CHUNK_BYTES));
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let chunk = remaining.min(READ_CHUNK_BYTES);
+            let old_len = body.len();
+            body.resize(old_len + chunk, 0);
+            self.read_exact_buffered(&mut body[old_len..old_len + chunk])?;
+            remaining -= chunk;
         }
         Ok((tag, body))
     }
 
     pub fn write_all_flush(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.transport
-            .write_all(bytes)
-            .map_err(|e| format!("PostgreSQL write failed: {e}"))?;
-        self.transport
-            .flush()
-            .map_err(|e| format!("PostgreSQL flush failed: {e}"))
+        if let Err(e) = self.transport.write_all(bytes) {
+            self.usable = false;
+            return Err(format!("PostgreSQL write failed: {e}"));
+        }
+        if let Err(e) = self.transport.flush() {
+            self.usable = false;
+            return Err(format!("PostgreSQL flush failed: {e}"));
+        }
+        Ok(())
     }
 
     pub fn send_tagged(&mut self, tag: u8, payload: &[u8]) -> Result<(), String> {
@@ -324,9 +375,8 @@ pub fn parse_param_status(bytes: &[u8]) -> Option<(String, String)> {
 }
 
 pub fn parse_error_response_sanitized(bytes: &[u8]) -> String {
-    let mut severity = None;
-    let mut code = None;
-    let mut message = None;
+    let mut severity: Option<String> = None;
+    let mut code: Option<String> = None;
     let mut i = 0;
     while i < bytes.len() {
         let field_type = bytes[i];
@@ -341,33 +391,29 @@ pub fn parse_error_response_sanitized(bytes: &[u8]) -> String {
         let val = String::from_utf8_lossy(&bytes[i..i + nul]).into_owned();
         i += nul + 1;
         match field_type {
-            b'S' | b'V' => severity = Some(val),
+            b'V' => severity = Some(val),
+            b'S' if severity.is_none() => severity = Some(val),
             b'C' => code = Some(val),
-            b'M' => message = Some(val),
             _ => {}
         }
     }
-    if let Some(c) = &code
-        && (c.starts_with("22") || c.starts_with("23"))
-    {
-        return format!("PostgreSQL data error [SQLSTATE {}]", sanitize_display(c));
+    let safe_sev = match severity.as_deref() {
+        Some("ERROR") => Some("ERROR"),
+        Some("FATAL") => Some("FATAL"),
+        Some("PANIC") => Some("PANIC"),
+        _ => None,
+    };
+    let safe_code = code.as_deref().filter(|c| {
+        c.len() == 5
+            && c.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    match (safe_sev, safe_code) {
+        (Some(sev), Some(c)) => format!("PostgreSQL {sev} [SQLSTATE {}]", sanitize_display(c)),
+        (None, Some(c)) => format!("PostgreSQL error [SQLSTATE {}]", sanitize_display(c)),
+        (Some(sev), None) => format!("PostgreSQL {sev}"),
+        (None, None) => "PostgreSQL server error".to_owned(),
     }
-    let mut out = String::new();
-    if let Some(sev) = severity {
-        out.push_str(&sanitize_display(&sev));
-        out.push_str(": ");
-    }
-    if let Some(msg) = message {
-        out.push_str(&sanitize_display(&msg));
-    } else {
-        out.push_str("PostgreSQL server error");
-    }
-    if let Some(c) = code {
-        out.push_str(" [SQLSTATE ");
-        out.push_str(&sanitize_display(&c));
-        out.push(']');
-    }
-    out
 }
 
 pub fn parse_param_description(bytes: &[u8]) -> Result<Vec<u32>, String> {
@@ -379,8 +425,8 @@ pub fn parse_param_description(bytes: &[u8]) -> Result<Vec<u32>, String> {
         return Err("negative count in ParameterDescription".into());
     }
     let count = count as usize;
-    if bytes.len() < 2 + count * 4 {
-        return Err("truncated OIDs in ParameterDescription".into());
+    if bytes.len() != 2 + count * 4 {
+        return Err("malformed PostgreSQL ParameterDescription length".into());
     }
     let mut oids = Vec::with_capacity(count);
     for idx in 0..count {
@@ -428,6 +474,9 @@ pub fn parse_row_description(bytes: &[u8]) -> Result<Vec<PgFieldDesc>, String> {
             format_code,
         });
     }
+    if pos != bytes.len() {
+        return Err("trailing bytes in PostgreSQL RowDescription".into());
+    }
     Ok(fields)
 }
 
@@ -462,6 +511,9 @@ pub fn parse_data_row(bytes: &[u8]) -> Result<Vec<Option<&[u8]>>, String> {
             out.push(Some(&bytes[pos..end]));
             pos = end;
         }
+    }
+    if pos != bytes.len() {
+        return Err("trailing bytes in PostgreSQL DataRow".into());
     }
     Ok(out)
 }

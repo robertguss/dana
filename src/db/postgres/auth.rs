@@ -4,24 +4,20 @@ use crate::db::PostgresUri;
 use crate::db::postgres::wire::{
     PgWire, parse_cstr_list, parse_error_response_sanitized, parse_param_status, push_cstr,
 };
-use crate::ffi::{cleanse, os_random_bytes};
+use crate::ffi::{SecretBuf, cleanse, os_random_bytes};
+use crate::host::sanitize_display;
 use crate::ir::sha256::{hmac_sha256, sha256};
-use std::net::IpAddr;
 
+const MIN_SCRAM_ITERATIONS: u32 = 4096;
 const MAX_SCRAM_ITERATIONS: u32 = 600_000;
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
 
 pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String> {
     let mut scram_client_nonce: Option<String> = None;
     let mut scram_client_first_bare: Option<String> = None;
-    let mut scram_expected_server_sig: Option<[u8; 32]> = None;
+    let mut scram_expected_server_sig: Option<SecretBuf> = None;
     let mut scram_started = false;
+    let mut scram_verified = false;
+    let mut cleartext_sent = false;
     let mut authenticated = false;
 
     loop {
@@ -29,18 +25,24 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
         match tag {
             b'R' => {
                 if body.len() < 4 {
+                    wire.usable = false;
                     return Err("truncated PostgreSQL Authentication frame".into());
                 }
                 let auth_code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 let rest = &body[4..];
-                if authenticated || (scram_started && !matches!(auth_code, 0 | 11 | 12)) {
+                if authenticated
+                    || (cleartext_sent && auth_code != 0)
+                    || (scram_started && !matches!(auth_code, 0 | 11 | 12))
+                {
+                    wire.usable = false;
                     return Err(
                         "unexpected PostgreSQL authentication message after auth started".into(),
                     );
                 }
                 match auth_code {
                     0 => {
-                        if scram_client_nonce.is_some() || scram_expected_server_sig.is_some() {
+                        if scram_started && !scram_verified {
+                            wire.usable = false;
                             return Err(
                                 "PostgreSQL AuthenticationOk before SCRAM verification completed"
                                     .into(),
@@ -49,12 +51,14 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
                         authenticated = true;
                     }
                     3 => {
-                        if !wire.in_tls && !is_loopback_host(&uri.host) {
+                        if !wire.tls_verified_full && !wire.peer_is_loopback {
+                            wire.usable = false;
                             return Err(
-                                "refusing cleartext PostgreSQL password authentication without TLS on non-loopback host"
+                                "refusing cleartext PostgreSQL password authentication without verify-full TLS on non-loopback peer"
                                     .into(),
                             );
                         }
+                        cleartext_sent = true;
                         let pass = uri.password.as_ref().ok_or_else(|| {
                             "PostgreSQL server requested cleartext password but none was provided"
                                 .to_owned()
@@ -71,8 +75,12 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
                         scram_started = true;
                         let mechs = parse_cstr_list(rest)?;
                         if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
+                            let safe_mechs: Vec<String> =
+                                mechs.iter().map(|m| sanitize_display(m)).collect();
+                            wire.usable = false;
                             return Err(format!(
-                                "PostgreSQL server offered unsupported SASL mechanisms: {mechs:?}"
+                                "PostgreSQL server offered unsupported SASL mechanisms: {}",
+                                safe_mechs.join(", ")
                             ));
                         }
                         let nonce = generate_scram_nonce()?;
@@ -121,11 +129,13 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
                         }
 
                         let mut server_key = hmac_sha256(&salted_password, b"Server Key");
-                        let expected_sig = hmac_sha256(&server_key, auth_message.as_bytes());
-                        scram_expected_server_sig = Some(expected_sig);
+                        let mut expected_sig = hmac_sha256(&server_key, auth_message.as_bytes());
+                        scram_expected_server_sig = Some(SecretBuf::new(expected_sig.to_vec()));
+                        cleanse(&mut expected_sig);
 
-                        let client_final =
-                            format!("{client_final_no_proof},p={}", base64_encode(&client_proof));
+                        let mut client_final =
+                            format!("{client_final_no_proof},p={}", base64_encode(&client_proof))
+                                .into_bytes();
                         cleanse(&mut salted_password);
                         cleanse(&mut client_key);
                         cleanse(&mut stored_key);
@@ -133,19 +143,25 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
                         cleanse(&mut client_proof);
                         cleanse(&mut server_key);
 
-                        wire.send_tagged(b'p', client_final.as_bytes())?;
+                        let send_res = wire.send_tagged(b'p', &client_final);
+                        cleanse(&mut client_final);
+                        send_res?;
                     }
                     12 => {
                         let server_final = std::str::from_utf8(rest)
                             .map_err(|_| "invalid UTF-8 in SASLFinal".to_owned())?;
-                        let mut expected = scram_expected_server_sig
+                        let expected_buf = scram_expected_server_sig
                             .take()
                             .ok_or_else(|| "received SASLFinal before SASLContinue".to_owned())?;
+                        let mut expected = [0u8; 32];
+                        expected.copy_from_slice(expected_buf.as_bytes());
                         let res = verify_scram_server_final(server_final, &expected);
                         cleanse(&mut expected);
                         res?;
+                        scram_verified = true;
                     }
                     other => {
+                        wire.usable = false;
                         return Err(format!(
                             "unsupported PostgreSQL authentication type {other}"
                         ));
@@ -154,21 +170,28 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
             }
             b'S' => {
                 if let Some((k, v)) = parse_param_status(&body) {
-                    wire.server_params.insert(k, v);
+                    wire.insert_server_param(k, v);
                 }
             }
             b'K' | b'N' => {}
             b'E' => {
+                wire.usable = false;
                 return Err(parse_error_response_sanitized(&body));
             }
             b'Z' => {
+                if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
+                    wire.usable = false;
+                    return Err("malformed PostgreSQL ReadyForQuery".into());
+                }
                 return if authenticated {
                     Ok(())
                 } else {
+                    wire.usable = false;
                     Err("PostgreSQL ReadyForQuery before AuthenticationOk".into())
                 };
             }
             other => {
+                wire.usable = false;
                 return Err(format!(
                     "unexpected PostgreSQL startup message tag '{}' ({other})",
                     other as char
@@ -179,6 +202,9 @@ pub fn complete_auth(wire: &mut PgWire, uri: &PostgresUri) -> Result<(), String>
 }
 
 pub fn scram_pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    if iterations == 0 {
+        return [0u8; 32];
+    }
     let mut salt_block = Vec::with_capacity(salt.len() + 4);
     salt_block.extend_from_slice(salt);
     salt_block.extend_from_slice(&1u32.to_be_bytes());
@@ -210,30 +236,47 @@ pub fn parse_scram_server_first(
     let mut iter = None;
 
     for part in msg.split(',') {
-        if let Some(r) = part.strip_prefix("r=") {
+        if part.starts_with("m=") {
+            return Err("unsupported mandatory SCRAM extension in server-first-message".into());
+        } else if let Some(r) = part.strip_prefix("r=") {
+            if combined_nonce.is_some() {
+                return Err("duplicate r= attribute in SCRAM server-first-message".into());
+            }
             combined_nonce = Some(r.to_owned());
         } else if let Some(s) = part.strip_prefix("s=") {
+            if salt_b64.is_some() {
+                return Err("duplicate s= attribute in SCRAM server-first-message".into());
+            }
             salt_b64 = Some(s);
         } else if let Some(i) = part.strip_prefix("i=") {
+            if iter.is_some() {
+                return Err("duplicate i= attribute in SCRAM server-first-message".into());
+            }
             iter = Some(
                 i.parse::<u32>()
-                    .map_err(|_| format!("invalid SCRAM iteration count '{i}'"))?,
+                    .map_err(|_| "invalid SCRAM iteration count".to_owned())?,
             );
         }
     }
 
     let r =
         combined_nonce.ok_or_else(|| "SCRAM server-first-message missing r= nonce".to_owned())?;
-    if !r.starts_with(client_nonce) || r.len() <= client_nonce.len() {
-        return Err("SCRAM server nonce does not extend client nonce".into());
+    if !r.starts_with(client_nonce)
+        || r.len() <= client_nonce.len()
+        || !r.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b',')
+    {
+        return Err("SCRAM server nonce does not validly extend client nonce".into());
     }
     let s_b64 = salt_b64.ok_or_else(|| "SCRAM server-first-message missing s= salt".to_owned())?;
     let salt = base64_decode(s_b64)?;
+    if salt.is_empty() {
+        return Err("SCRAM server-first-message has empty salt".into());
+    }
     let iterations =
         iter.ok_or_else(|| "SCRAM server-first-message missing i= iteration count".to_owned())?;
-    if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+    if !(MIN_SCRAM_ITERATIONS..=MAX_SCRAM_ITERATIONS).contains(&iterations) {
         return Err(format!(
-            "SCRAM iteration count {iterations} outside allowed range 1..={MAX_SCRAM_ITERATIONS}"
+            "SCRAM iteration count {iterations} outside allowed range {MIN_SCRAM_ITERATIONS}..={MAX_SCRAM_ITERATIONS}"
         ));
     }
     Ok((r, salt, iterations))
@@ -242,10 +285,19 @@ pub fn parse_scram_server_first(
 pub fn verify_scram_server_final(msg: &str, expected: &[u8; 32]) -> Result<(), String> {
     let mut verifier_b64 = None;
     for part in msg.split(',') {
+        if part.starts_with("m=") {
+            return Err("unsupported mandatory SCRAM extension in server-final-message".into());
+        }
         if let Some(e) = part.strip_prefix("e=") {
-            return Err(format!("SCRAM server rejected auth: {e}"));
+            return Err(format!(
+                "SCRAM server rejected auth: {}",
+                sanitize_display(e)
+            ));
         }
         if let Some(v) = part.strip_prefix("v=") {
+            if verifier_b64.is_some() {
+                return Err("duplicate v= attribute in SCRAM server-final-message".into());
+            }
             verifier_b64 = Some(v);
         }
     }
@@ -302,8 +354,10 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     if !bytes.len().is_multiple_of(4) {
         return Err(format!("invalid base64 length {}", bytes.len()));
     }
+    let chunks = bytes.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u32; 4];
         let mut pad = 0usize;
         for (val, &b) in vals.iter_mut().zip(chunk) {
@@ -324,10 +378,13 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
                 };
             }
         }
-        if pad > 2 {
-            return Err("excessive base64 padding".into());
+        if pad > 2 || (pad > 0 && chunk_idx + 1 != total_chunks) {
+            return Err("invalid base64 padding position".into());
         }
         let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        if (pad == 1 && (triple & 0xFF) != 0) || (pad == 2 && (triple & 0xFFFF) != 0) {
+            return Err("non-canonical base64 padding bits".into());
+        }
         out.push(((triple >> 16) & 0xFF) as u8);
         if pad < 2 {
             out.push(((triple >> 8) & 0xFF) as u8);

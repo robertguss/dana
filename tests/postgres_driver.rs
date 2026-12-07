@@ -17,6 +17,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 
 #[test]
 fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std::error::Error>> {
@@ -33,9 +34,13 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
     let addr = listener.local_addr()?;
 
     let server = thread::spawn(move || -> Result<(), String> {
-        for _ in 0..3 {
+        for i in 0..5 {
             let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
             if let Ok(mut tls) = acceptor.accept(tcp) {
+                if i == 4 {
+                    thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
                 let mut buf = [0u8; 4];
                 if tls.read_exact(&mut buf).is_ok() {
                     let _ = tls.write_all(&buf);
@@ -45,14 +50,19 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
         Ok(())
     });
 
+    let make_cfg = |ca: Option<String>| TlsClientConfig {
+        verify_peer: true,
+        verify_hostname: true,
+        ca_cert_path: ca,
+    };
+    let ca_some = Some(cert.to_string_lossy().into_owned());
+
     {
-        let tcp = TcpStream::connect(addr)?;
-        let cfg = TlsClientConfig {
-            verify_peer: true,
-            verify_hostname: true,
-            ca_cert_path: Some(cert.to_string_lossy().into_owned()),
-        };
-        let mut stream = TlsStream::connect(tcp, "localhost", &cfg)?;
+        let mut stream = TlsStream::connect(
+            TcpStream::connect(addr)?,
+            "localhost",
+            &make_cfg(ca_some.clone()),
+        )?;
         stream.write_all(b"ping")?;
         let mut resp = [0u8; 4];
         stream.read_exact(&mut resp)?;
@@ -60,26 +70,45 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
     }
 
     {
-        let tcp = TcpStream::connect(addr)?;
-        let cfg = TlsClientConfig {
-            verify_peer: true,
-            verify_hostname: true,
-            ca_cert_path: Some(cert.to_string_lossy().into_owned()),
-        };
-        let bad_host = TlsStream::connect(tcp, "wrong.example.org", &cfg);
-        assert!(bad_host.is_err());
+        let mut stream = TlsStream::connect(
+            TcpStream::connect(addr)?,
+            "127.0.0.1",
+            &make_cfg(ca_some.clone()),
+        )?;
+        stream.write_all(b"ipv4")?;
+        let mut resp = [0u8; 4];
+        stream.read_exact(&mut resp)?;
+        assert_eq!(&resp, b"ipv4");
     }
 
+    assert!(
+        TlsStream::connect(
+            TcpStream::connect(addr)?,
+            "wrong.example.org",
+            &make_cfg(ca_some.clone())
+        )
+        .is_err()
+    );
+    assert!(TlsStream::connect(TcpStream::connect(addr)?, "localhost", &make_cfg(None)).is_err());
+
     {
-        let tcp = TcpStream::connect(addr)?;
-        let cfg = TlsClientConfig {
-            verify_peer: true,
-            verify_hostname: true,
-            ca_cert_path: None,
-        };
-        let untrusted = TlsStream::connect(tcp, "localhost", &cfg);
-        assert!(untrusted.is_err());
+        let mut stream = TlsStream::connect(
+            TcpStream::connect(addr)?,
+            "localhost",
+            &make_cfg(ca_some.clone()),
+        )?;
+        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let mut buf = [0u8; 4];
+        assert!(stream.read(&mut buf).is_err());
     }
+
+    assert!(TlsStream::connect(TcpStream::connect(addr)?, "", &make_cfg(ca_some)).is_err());
+    let bad_cfg = TlsClientConfig {
+        verify_peer: false,
+        verify_hostname: true,
+        ca_cert_path: None,
+    };
+    assert!(TlsStream::connect(TcpStream::connect(addr)?, "localhost", &bad_cfg).is_err());
 
     let _ = server.join();
     let _ = fs::remove_dir_all(&dir);
@@ -502,6 +531,256 @@ allow write db Store "comp_items" []
             (Payload::Int(2), Payload::Int(10), Payload::Int(8)),
         ]
     );
+
+    client.execute(
+        "CREATE TABLE dur_tbl (id BIGINT PRIMARY KEY NOT NULL, span INTERVAL NOT NULL)",
+        &[],
+    )?;
+    let dur_lock = parse_lock(
+        br#"database Store postgres
+table "dur_tbl" {
+  row []
+  order []
+  id: bigint []
+  span: duration_us []
+  key(.id)
+}
+"#,
+    )?;
+    let dur_entry = dur_lock
+        .lookup_db("Store", "dur_tbl")
+        .ok_or("missing lock")?;
+    let dur_fields = vec![
+        field("id"),
+        Field(
+            "span".to_owned(),
+            ScalarTy(Base::Duration, false),
+            Label(vec![], Trust::Trusted),
+            ColGrain(Risk::Current, vec![]),
+            Gen::Raw,
+        ),
+    ];
+    {
+        let mut tx = PostgresUpsertTx::begin(
+            &uri_full,
+            "dur_tbl",
+            dur_entry,
+            &dur_fields,
+            &["id".to_owned()],
+        )?;
+        let mut bb = BatchBuilder::new(
+            vec![ScalarTy(Base::Int, false), ScalarTy(Base::Duration, false)],
+            8,
+        );
+        bb.push_payloads(&[Payload::Int(1), Payload::Duration(-90_500_250)]);
+        if let Some(batch) = bb.flush() {
+            tx.write_batch(&batch)?;
+        }
+        tx.commit()?;
+    }
+    let mut dur_out = Vec::new();
+    client.query_batches(
+        "SELECT id, span FROM dur_tbl",
+        &[],
+        &[ScalarTy(Base::Int, false), ScalarTy(Base::Duration, false)],
+        &mut |batch| {
+            for r in 0..batch.len {
+                dur_out.push((batch.cols[0].get_payload(r), batch.cols[1].get_payload(r)));
+            }
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        dur_out,
+        vec![(Payload::Int(1), Payload::Duration(-90_500_250))]
+    );
+
+    assert!(
+        client
+            .query_batches(
+                "SELECT '1 mon'::interval",
+                &[],
+                &[ScalarTy(Base::Duration, false)],
+                &mut |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .query_batches(
+                "SELECT '1e100000'::numeric",
+                &[],
+                &[ScalarTy(Base::Decimal, false)],
+                &mut |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .query_batches(
+                "SELECT 'NaN'::numeric",
+                &[],
+                &[ScalarTy(Base::Decimal, false)],
+                &mut |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .query_batches(
+                "CREATE TEMP TABLE no_data_chk (x INT)",
+                &[],
+                &[ScalarTy(Base::Int, false)],
+                &mut |_| Ok(())
+            )
+            .is_err()
+    );
+
+    let plpgsql_err = client
+        .execute(
+            "DO $$ BEGIN RAISE EXCEPTION 'SECRET_PLPGSQL_LEAK'; END $$",
+            &[],
+        )
+        .err()
+        .unwrap_or_default();
+    assert!(plpgsql_err.contains("P0001"));
+    assert!(!plpgsql_err.contains("SECRET_PLPGSQL_LEAK"));
+
+    client.execute(
+        "CREATE TABLE cover_tbl (id BIGINT NOT NULL, payload TEXT NOT NULL)",
+        &[],
+    )?;
+    client.execute(
+        "CREATE UNIQUE INDEX idx_cover ON cover_tbl (id) INCLUDE (payload)",
+        &[],
+    )?;
+    let cover_lock = parse_lock(
+        br#"database Store postgres
+table "cover_tbl" {
+  row []
+  order []
+  id: bigint []
+  payload: text []
+  key(.id)
+}
+"#,
+    )?;
+    client.verify_table_lock(
+        "cover_tbl",
+        cover_lock
+            .lookup_db("Store", "cover_tbl")
+            .ok_or("missing lock")?,
+    )?;
+
+    client.execute(
+        "CREATE TABLE defer_tbl (id BIGINT NOT NULL, CONSTRAINT uq_defer UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)",
+        &[],
+    )?;
+    let defer_lock = parse_lock(
+        br#"database Store postgres
+table "defer_tbl" {
+  row []
+  order []
+  id: bigint []
+  key(.id)
+}
+"#,
+    )?;
+    assert!(
+        client
+            .verify_table_lock(
+                "defer_tbl",
+                defer_lock
+                    .lookup_db("Store", "defer_tbl")
+                    .ok_or("missing lock")?
+            )
+            .is_err()
+    );
+
+    let introspected = client.introspect_tables(&["public".to_owned()])?;
+    let cover_meta = introspected
+        .iter()
+        .find(|t| t.qualified_name == "cover_tbl")
+        .ok_or("missing cover_tbl in introspection")?;
+    assert_eq!(cover_meta.unique_keys, vec![vec!["id".to_owned()]]);
+    let defer_meta = introspected
+        .iter()
+        .find(|t| t.qualified_name == "defer_tbl")
+        .ok_or("missing defer_tbl in introspection")?;
+    assert!(defer_meta.unique_keys.is_empty());
+
+    client.execute("CREATE SCHEMA alt_ns", &[])?;
+    client.execute(
+        "CREATE TABLE alt_ns.scoped_t (id BIGINT PRIMARY KEY NOT NULL)",
+        &[],
+    )?;
+    let sp_uri = parse_postgres_uri(&format!("{}&search_path=alt_ns", pg.uri_verify_full()))?;
+    let mut sp_client = PostgresClient::connect(&sp_uri)?;
+    let sp_lock = parse_lock(
+        br#"database Store postgres
+table "scoped_t" {
+  row []
+  order []
+  id: bigint []
+  key(.id)
+}
+"#,
+    )?;
+    sp_client.verify_table_lock(
+        "scoped_t",
+        sp_lock
+            .lookup_db("Store", "scoped_t")
+            .ok_or("missing lock")?,
+    )?;
+
+    let dup_sink_src = r#"schema CompItem {
+  tenant_id: Int
+  item_id: Int
+  qty: Int
+  key(.item_id, .tenant_id)
+}
+source src = db(Store, "comp_items") as CompItem
+sink dst1 = db_upsert(Store, "comp_items", key: .tenant_id, .item_id, allows: []) from src
+sink dst2 = db_upsert(StoreAlias, "public.comp_items", key: .tenant_id, .item_id, allows: []) from src
+"#;
+    let dup_path = pg.root.join("dup_pg_sinks.dana");
+    fs::write(&dup_path, dup_sink_src)?;
+    let dup_lock = parse_lock(
+        br#"database Store postgres
+table "comp_items" {
+  row []
+  order []
+  tenant_id: bigint []
+  item_id: bigint []
+  qty: bigint []
+  key(.item_id, .tenant_id)
+}
+database StoreAlias postgres
+table "public.comp_items" {
+  row []
+  order []
+  tenant_id: bigint []
+  item_id: bigint []
+  qty: bigint []
+  key(.item_id, .tenant_id)
+}
+"#,
+    )?;
+    let dup_policy = parse_policy(
+        br#"allow read db Store "comp_items" []
+allow write db Store "comp_items" []
+allow write db StoreAlias "public.comp_items" []
+"#,
+    )?;
+    let mut dup_cfg = cfg;
+    dup_cfg.file = dup_path;
+    dup_cfg.policy = dup_policy;
+    dup_cfg.lock = Some(dup_lock);
+    dup_cfg
+        .db_bindings
+        .insert("StoreAlias".to_owned(), pg.uri_verify_full());
+    let dup_err = run_with_config(&dup_cfg).err().unwrap_or_default();
+    assert!(dup_err.contains("multiple db_upsert sinks"));
 
     Ok(())
 }

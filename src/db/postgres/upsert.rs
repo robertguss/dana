@@ -6,6 +6,7 @@ use crate::formats::ExactKeySet;
 use crate::host::lock::EntryLock;
 use crate::ir::Field;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 pub struct PostgresUpsertTx {
@@ -31,16 +32,24 @@ impl PostgresUpsertTx {
         if fields.is_empty() {
             return Err("cannot upsert table with zero columns".into());
         }
+        if fields.len() > i16::MAX as usize {
+            return Err("cannot upsert table with more than i16::MAX columns".into());
+        }
         if keys.is_empty() {
             return Err("db_upsert requires at least one key column".into());
         }
-        let mut client = PostgresClient::connect(uri)?;
-        client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])?;
-        if let Err(e) = client.verify_table_lock(table, lock) {
-            let _ = client.execute("ROLLBACK", &[]);
-            return Err(e);
+        let mut seen_fields = BTreeSet::new();
+        for f in fields {
+            if !seen_fields.insert(&f.0) {
+                return Err(format!("duplicate column '{}' in db_upsert", f.0));
+            }
         }
-
+        let mut seen_key_names = BTreeSet::new();
+        for k in keys {
+            if !seen_key_names.insert(k) {
+                return Err(format!("duplicate key column '{k}' in db_upsert"));
+            }
+        }
         let key_indices: Vec<usize> = keys
             .iter()
             .map(|k| {
@@ -70,6 +79,13 @@ impl PostgresUpsertTx {
             .collect::<Result<Vec<_>, String>>()?;
         let update_clause = (!update_cols.is_empty()).then(|| update_cols.join(", "));
 
+        let mut client = PostgresClient::connect(uri)?;
+        client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])?;
+        if let Err(e) = client.verify_table_lock(table, lock) {
+            let _ = client.execute("ROLLBACK", &[]);
+            return Err(e);
+        }
+
         Ok(Self {
             client,
             quoted_table,
@@ -97,6 +113,12 @@ impl PostgresUpsertTx {
         }
 
         let ncols = self.fields.len();
+        if batch.cols.len() != ncols {
+            return Err(format!(
+                "db_upsert batch column count mismatch: expected {ncols}, got {}",
+                batch.cols.len()
+            ));
+        }
         let max_rows = (32_767 / ncols.max(1)).clamp(1, 512);
         let mut start = 0;
         while start < batch.len {
@@ -114,13 +136,13 @@ impl PostgresUpsertTx {
                     sql.push_str(", ");
                 }
                 sql.push('(');
-                for ci in 0..ncols {
+                for (ci, col) in batch.cols.iter().enumerate() {
                     if ci > 0 {
                         sql.push_str(", ");
                     }
                     let _ = write!(sql, "${p_idx}");
                     p_idx += 1;
-                    params.push(col_cell_to_param(&batch.cols[ci], r));
+                    params.push(col_cell_to_param(col, r));
                 }
                 sql.push(')');
             }

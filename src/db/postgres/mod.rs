@@ -32,14 +32,17 @@ impl PostgresClient {
         let mut wire = PgWire::connect(uri)?;
         wire.send_startup(uri)?;
         complete_auth(&mut wire, uri)?;
+        wire.clear_io_timeouts();
         let mut client = Self { wire };
         if let Some(ref sp) = uri.search_path {
-            let parts: Vec<String> = sp
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(quote_sql_ident)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut parts = Vec::new();
+            for raw_seg in sp.split(',') {
+                let seg = raw_seg.trim();
+                if seg.is_empty() {
+                    return Err("empty schema entry in PostgreSQL search_path".into());
+                }
+                parts.push(quote_sql_ident(seg)?);
+            }
             if parts.is_empty() {
                 return Err("empty search_path in PostgreSQL URI".into());
             }
@@ -119,7 +122,7 @@ impl PostgresClient {
                 Ok(())
             })?;
 
-        if !checked && !fields.is_empty() {
+        if !checked {
             validate_pg_result_schema(&fields, col_tys)?;
         }
         if let Some(batch) = bb.flush() {
@@ -157,9 +160,7 @@ impl PostgresClient {
             let (fields, param_oids, _) = self.exchange_query(&wire_buf, |_, _| Ok(()))?;
             wire_buf.clear();
             let formats = if let Some(tys) = expected_tys {
-                if !fields.is_empty() {
-                    validate_pg_result_schema(&fields, tys)?;
-                }
+                validate_pg_result_schema(&fields, tys)?;
                 fields
                     .iter()
                     .zip(tys)
@@ -239,20 +240,34 @@ impl PostgresClient {
             let (tag, body) = self.wire.read_message()?;
             match tag {
                 b'1' | b'2' | b'3' | b'n' | b'I' | b'N' | b'A' => {}
-                b't' => {
-                    param_oids = parse_param_description(&body)?;
-                }
+                b't' => match parse_param_description(&body) {
+                    Ok(oids) => param_oids = oids,
+                    Err(e) => {
+                        self.wire.usable = false;
+                        return Err(e);
+                    }
+                },
                 b'S' => {
                     if let Some((k, v)) = parse_param_status(&body) {
-                        self.wire.server_params.insert(k, v);
+                        self.wire.insert_server_param(k, v);
                     }
                 }
-                b'T' => {
-                    fields = parse_row_description(&body)?;
-                }
+                b'T' => match parse_row_description(&body) {
+                    Ok(desc) => fields = desc,
+                    Err(e) => {
+                        self.wire.usable = false;
+                        return Err(e);
+                    }
+                },
                 b'D' => {
                     if deferred_err.is_none() {
-                        let raw_cells = parse_data_row(&body)?;
+                        let raw_cells = match parse_data_row(&body) {
+                            Ok(cells) => cells,
+                            Err(e) => {
+                                self.wire.usable = false;
+                                return Err(e);
+                            }
+                        };
                         if let Err(e) = on_row(&fields, &raw_cells) {
                             deferred_err = Some(e);
                         }
@@ -269,6 +284,10 @@ impl PostgresClient {
                     }
                 }
                 b'Z' => {
+                    if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
+                        self.wire.usable = false;
+                        return Err("malformed PostgreSQL ReadyForQuery".into());
+                    }
                     if let Some(e) = deferred_err {
                         return Err(e);
                     }
@@ -381,6 +400,9 @@ fn read_postgres_snapshot(
             validate_pg_result_schema(fields, &tys)?;
             checked = true;
         }
+        if raw_cells.len() != source.2.len() {
+            return Err("PostgreSQL DataRow column count mismatch".into());
+        }
         for (ci, ((field, raw), col)) in fields.iter().zip(raw_cells).zip(&source.2).enumerate() {
             let payload = decode_pg_cell(field.type_oid, field.format_code, *raw, &col.1, col.2)?;
             row_vals[ci].1 = payload.clone();
@@ -422,7 +444,7 @@ fn read_postgres_snapshot(
         Ok(())
     })?;
 
-    if !checked && !fields.is_empty() {
+    if !checked {
         validate_pg_result_schema(&fields, &tys)?;
     }
     if let Some(batch) = bb.flush() {

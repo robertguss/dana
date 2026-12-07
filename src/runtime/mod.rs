@@ -254,6 +254,13 @@ fn prepare_runtime_env<'a>(
         let env_spec = lookup_env_binding(&env_dbs, conn)?;
         match engine {
             DbEngine::Sqlite => {
+                if cli_spec.is_some_and(|c| is_postgres_uri(c))
+                    || env_spec.as_deref().is_some_and(is_postgres_uri)
+                {
+                    return Err(format!(
+                        "database '{conn}' is locked as sqlite but bound to a PostgreSQL URI"
+                    ));
+                }
                 let raw_path = match (cli_spec, env_spec) {
                     (Some(c), Some(e)) => {
                         let c_res = resolve_host_sqlite_path(&PathBuf::from(c))?.0;
@@ -273,11 +280,6 @@ fn prepare_runtime_env<'a>(
                         ));
                     }
                 };
-                if is_postgres_uri(&raw_path.to_string_lossy()) {
-                    return Err(format!(
-                        "database '{conn}' is locked as sqlite but bound to a PostgreSQL URI"
-                    ));
-                }
                 let (resolved_str, id) = resolve_host_sqlite_path(&raw_path)?;
                 if read_ids.contains(&id) {
                     return Err(format!("SQLite database '{conn}' overlaps a secret file"));
@@ -308,6 +310,10 @@ fn prepare_runtime_env<'a>(
                         ));
                     }
                 };
+                if let Some((ref pw_path, pw_id)) = uri.password_file_identity {
+                    read_ids.insert(pw_id);
+                    read_paths.insert(pw_path.clone());
+                }
                 db_resolved.insert(conn.clone(), (DbBinding::PostgresUri(uri), None));
             }
         }
@@ -343,6 +349,9 @@ fn prepare_runtime_env<'a>(
 
     let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut write_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
+    let mut write_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
+        BTreeSet::new();
     for sink in &program.3 {
         match &sink.1.0 {
             Destination::File(rel, private, _) => {
@@ -366,11 +375,47 @@ fn prepare_runtime_env<'a>(
                     return Err(format!("multiple file sinks alias the same file '{rel}'"));
                 }
             }
-            Destination::DbUpsert(conn, ..) => {
-                if let Some((_, Some(id))) = db_resolved.get(conn)
-                    && source_file_ids.contains(id)
-                {
-                    return Err(format!("db_upsert target '{conn}' overlaps a file source"));
+            Destination::DbUpsert(conn, table, _) => {
+                if let Some((binding, maybe_id)) = db_resolved.get(conn) {
+                    match (binding, maybe_id) {
+                        (DbBinding::SqlitePath(_), Some(id)) => {
+                            if source_file_ids.contains(id) {
+                                return Err(format!(
+                                    "db_upsert target '{conn}' overlaps a file source"
+                                ));
+                            }
+                            if !write_sqlite_targets.insert((*id, table.clone())) {
+                                return Err(format!(
+                                    "multiple db_upsert sinks target the same SQLite table '{table}'"
+                                ));
+                            }
+                        }
+                        (DbBinding::PostgresUri(uri), _) => {
+                            let (norm_schema, norm_name) =
+                                match crate::db::split_pg_table_ref(table) {
+                                    (Some(s), t) => (Some(s.to_owned()), t.to_owned()),
+                                    (None, t) => (
+                                        uri.search_path
+                                            .clone()
+                                            .or_else(|| Some("public".to_owned())),
+                                        t.to_owned(),
+                                    ),
+                                };
+                            let target = (
+                                uri.host.to_ascii_lowercase(),
+                                uri.port,
+                                uri.database.clone(),
+                                norm_schema,
+                                norm_name,
+                            );
+                            if !write_pg_targets.insert(target) {
+                                return Err(format!(
+                                    "multiple db_upsert sinks target the same PostgreSQL table '{table}'"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Destination::Stdout => {}
