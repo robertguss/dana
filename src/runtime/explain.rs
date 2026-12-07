@@ -99,7 +99,7 @@ fn render_explain(
 ) -> String {
     let mut out = String::new();
     let outcome = job_outcome(program);
-    let protected = !outcome.within(&Vec::new());
+    let protected = !outcome.within(&Vec::new()) || !context.4.is_empty();
 
     let _ = writeln!(out, "digest: {}", hex(digest));
     let _ = writeln!(

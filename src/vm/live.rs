@@ -10,10 +10,11 @@ use crate::vm::plan_exec::{
     LiveHost, LiveSinkWriter, SourceCallbacks, build_step_consumer, op_deps,
 };
 use crate::vm::rel::{
-    RightJoinIndex, col_pos, eval_shuffle_live, eval_sort, eval_wider, eval_window,
+    RightJoinIndex, col_indices, col_pos, eval_shuffle_live, eval_sort, eval_wider, eval_window,
 };
 use crate::vm::stream::{
-    BatchConsumer, MacLookup, SummarizeConsumer, TeeConsumer, VmError, push_batches_through,
+    BatchConsumer, MacLookup, ProjectConsumer, SummarizeConsumer, TeeConsumer, VmError,
+    push_batches_through,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -466,6 +467,19 @@ struct BuildCtx<'a> {
     batch_size: usize,
 }
 
+fn make_sink_consumer(
+    step_ty: &TableTy,
+    sink_ty: &TableTy,
+    writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+) -> Result<Box<dyn BatchConsumer>, VmError> {
+    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { writer });
+    if step_ty.names() == sink_ty.names() {
+        Ok(base)
+    } else {
+        Ok(Box::new(ProjectConsumer::new(step_ty, sink_ty, base)?))
+    }
+}
+
 fn dispatch_batches(
     step: usize,
     batches: Vec<ColumnBatch>,
@@ -474,12 +488,24 @@ fn dispatch_batches(
     for &si in &ctx.step_sinks[step] {
         if !ctx.sink_done[si] {
             ctx.sink_done[si] = true;
+            let sink_ty = &ctx.p.3[si].1.1;
+            let proj = if ctx.eff_tys[step].names() == sink_ty.names() {
+                None
+            } else {
+                Some(col_indices(&ctx.eff_tys[step], &sink_ty.names())?)
+            };
             let mut guard = ctx.sink_cells[si].writer.borrow_mut();
             let w = guard
                 .as_mut()
                 .ok_or_else(|| VmError::Host("sink writer missing".to_owned()))?;
             for b in &batches {
-                w.write_batch(b)?;
+                if let Some(ref idxs) = proj {
+                    let cols = idxs.iter().map(|&ci| b.cols[ci].clone()).collect();
+                    let aligned = ColumnBatch::from_cols(cols, b.len);
+                    w.write_batch(&aligned)?;
+                } else {
+                    w.write_batch(b)?;
+                }
             }
         }
     }
@@ -497,9 +523,11 @@ impl<'a> BuildCtx<'a> {
         for &si in &self.step_sinks[step] {
             if !self.sink_done[si] {
                 self.sink_done[si] = true;
-                branches.push(Box::new(LiveSinkConsumer {
-                    writer: Rc::clone(&self.sink_cells[si].writer),
-                }));
+                branches.push(make_sink_consumer(
+                    &self.eff_tys[step],
+                    &self.p.3[si].1.1,
+                    Rc::clone(&self.sink_cells[si].writer),
+                )?);
             }
         }
 
@@ -552,9 +580,11 @@ impl<'a> BuildCtx<'a> {
                         for &si in &self.step_sinks[next_pi] {
                             if !self.sink_done[si] {
                                 self.sink_done[si] = true;
-                                sink_branches.push(Box::new(LiveSinkConsumer {
-                                    writer: Rc::clone(&self.sink_cells[si].writer),
-                                }));
+                                sink_branches.push(make_sink_consumer(
+                                    &self.eff_tys[next_pi],
+                                    &self.p.3[si].1.1,
+                                    Rc::clone(&self.sink_cells[si].writer),
+                                )?);
                             }
                         }
                         if has_other_consumer {
@@ -631,10 +661,22 @@ fn collect_needed_people(
     Ok(out)
 }
 
+fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
+    for f in &mut t.0 {
+        if let Some(pf) = plan_ty.0.iter().find(|pf| pf.0 == f.0) {
+            *f = pf.clone();
+        }
+    }
+    t.1 = plan_ty.1.clone();
+    t.2 = plan_ty.2.clone();
+    t.3 = plan_ty.3.clone();
+    t.4 = plan_ty.4.clone();
+    t
+}
+
 fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
     let mut out: Vec<TableTy> = Vec::with_capacity(p.2.len());
-    for (pi, plan) in p.2.iter().enumerate() {
-        let _ = pi;
+    for plan in &p.2 {
         let ty = match &plan.1 {
             Op::Read(src_idx, Arm::Ok) => {
                 let mut t = plan.0.clone();
@@ -645,13 +687,13 @@ fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
             }
             Op::Where(j, _)
             | Op::Limit(j, _)
-            | Op::Redact(j, _)
-            | Op::Pseudonymize(j, ..)
-            | Op::Declassify(j, _, _)
             | Op::Distinct(j)
             | Op::Dedupe(j, _)
             | Op::Sort(j, _)
-            | Op::Shuffle(j) => out[*j].clone(),
+            | Op::Shuffle(j)
+            | Op::Redact(j, _)
+            | Op::Pseudonymize(j, ..)
+            | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
             Op::Rename(j, pairs) => {
                 let mut t = out[*j].clone();
                 for f in &mut t.0 {
@@ -659,31 +701,17 @@ fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
                         f.0 = new.clone();
                     }
                 }
-                t
-            }
-            Op::Select(j, cols) => {
-                let mut t = out[*j].clone();
-                let fields: Vec<_> = cols
-                    .iter()
-                    .filter_map(|c| t.0.iter().find(|f| f.0 == *c).cloned())
-                    .collect();
-                if fields.len() == cols.len() {
-                    t.0 = fields;
-                } else {
-                    t = plan.0.clone();
-                }
-                t
+                refresh_from_plan(t, &plan.0)
             }
             Op::Drop(j, dropped) => {
                 let mut t = out[*j].clone();
                 t.0.retain(|f| !dropped.contains(&f.0));
-                t
+                refresh_from_plan(t, &plan.0)
             }
             Op::Derive(j, assigns) => {
                 let mut t = out[*j].clone();
                 for (name, _) in assigns {
-                    let out_f = plan.0.0.iter().find(|f| f.0 == *name);
-                    if let Some(f) = out_f {
+                    if let Some(f) = plan.0.0.iter().find(|f| f.0 == *name) {
                         if let Some(pos) = t.0.iter().position(|x| x.0 == *name) {
                             t.0[pos] = f.clone();
                         } else {
@@ -691,7 +719,7 @@ fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
                         }
                     }
                 }
-                t
+                refresh_from_plan(t, &plan.0)
             }
             _ => plan.0.clone(),
         };
