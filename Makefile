@@ -68,6 +68,7 @@ check-phase4: lean-bin
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 	cargo test --locked --test postgres_driver
+	cargo test --locked --test postgres_security
 	cargo test --locked --test db_differential
 	cargo test --locked --test schema_tools
 	cargo test --locked --test preview_leaks

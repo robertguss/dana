@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "preview_leaks/hardening.rs"]
+mod hardening;
 
 use common::EphemeralPostgres;
 use dana::db::postgres::PostgresClient;
@@ -19,11 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static LEAK_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-fn dana_bin() -> PathBuf {
+pub(crate) fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))
 }
 
-fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let seq = LEAK_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("dana-leak-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -31,9 +33,20 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(fs::canonicalize(&dir)?)
 }
 
-type CliOutput = (i32, Vec<u8>, Vec<u8>);
+pub(crate) type CliOutput = (i32, Vec<u8>, Vec<u8>);
 
-fn run_dry_run_cli(
+pub(crate) fn clean_dana_env(cmd: &mut Command) {
+    cmd.env_remove("DANA_ROOT")
+        .env_remove("DANA_LOCK")
+        .env_remove("DANA_POLICY");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("DANA_DB_") || k.starts_with("DANA_SECRET_") {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+pub(crate) fn run_dry_run_cli(
     src: &Path,
     policy: &Path,
     lock: &Path,
@@ -41,6 +54,7 @@ fn run_dry_run_cli(
     root: Option<&Path>,
 ) -> Result<CliOutput, Box<dyn std::error::Error>> {
     let mut cmd = Command::new(dana_bin());
+    clean_dana_env(&mut cmd);
     cmd.arg("dry-run")
         .arg("--policy")
         .arg(policy)
@@ -613,7 +627,9 @@ sink s_file = file("never_created.csv", sanitize_formulas: true, allows: []) fro
         assert_eq!(cnt, 2);
     }
 
-    let reject_export = Command::new(dana_bin())
+    let mut reject_cmd = Command::new(dana_bin());
+    clean_dana_env(&mut reject_cmd);
+    let reject_export = reject_cmd
         .arg("dry-run")
         .arg("--allow-export")
         .arg("--policy")

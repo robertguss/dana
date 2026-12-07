@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 
-use crate::db::DbBinding;
 use crate::db::postgres::{
     PostgresClient, query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
 };
-use crate::db::sqlite::{map_sqlite_err, query_sqlite_source_in_tx, verify_sqlite_table_lock};
+use crate::db::sqlite::{
+    decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx, verify_sqlite_table_lock,
+};
 use crate::db::sqlite_ext::query_sqlite_sql_group_in_tx;
-use crate::ffi::{SqliteConn, SqliteOpenMode};
+use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
+use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::host::lock::EntryLock;
-use crate::ir::Source;
+use crate::ir::{Field, Payload, ScalarTy, Source, Value};
 use crate::plan::SqlGroup;
 use crate::vm::batch::ColumnBatch;
 use std::cell::RefCell;
@@ -153,6 +155,100 @@ impl DbReadSessions {
             ReadSession::Sqlite { conn, .. } => query_sqlite_sql_group_in_tx(conn, group, on_batch),
             ReadSession::Postgres { client, .. } => {
                 query_postgres_sql_group_in_tx(client, group, on_batch)
+            }
+        }
+    }
+
+    pub fn verify_table(
+        &self,
+        conn_name: &str,
+        binding: &DbBinding,
+        table: &str,
+        lock: &EntryLock,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .sessions
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database read session borrow".to_owned())?;
+        if !guard.contains_key(conn_name) {
+            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
+        }
+        let session = guard
+            .get_mut(conn_name)
+            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
+        session.ensure_verified(&[(table, lock)])
+    }
+
+    pub fn read_table_rows_readonly(
+        &self,
+        conn_name: &str,
+        binding: &DbBinding,
+        table: &str,
+        lock: &EntryLock,
+        fields: &[Field],
+    ) -> Result<Vec<Vec<Payload>>, String> {
+        let cols_quoted: Vec<String> = fields
+            .iter()
+            .map(|f| quote_sql_ident(&f.0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tys: Vec<ScalarTy> = Vec::with_capacity(fields.len());
+        for f in fields {
+            let col_lock = lock.col(&f.0).ok_or_else(|| {
+                format!(
+                    "column '{}' missing from schema.lock for '{conn_name}.{table}'",
+                    f.0
+                )
+            })?;
+            tys.push(ScalarTy(col_lock.base, col_lock.nullable));
+        }
+
+        let mut guard = self
+            .sessions
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database read session borrow".to_owned())?;
+        if !guard.contains_key(conn_name) {
+            guard.insert(conn_name.to_owned(), ReadSession::open(binding)?);
+        }
+        let session = guard
+            .get_mut(conn_name)
+            .ok_or_else(|| format!("missing read session for '{conn_name}'"))?;
+        session.ensure_verified(&[(table, lock)])?;
+
+        match session {
+            ReadSession::Sqlite { conn, .. } => {
+                let qtbl = quote_sql_ident(table)?;
+                let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mut rows = Vec::new();
+                while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                    let mut row = Vec::with_capacity(tys.len());
+                    for (ci, (f, &ty)) in fields.iter().zip(&tys).enumerate() {
+                        let p = decode_sqlite_cell(&stmt, ci, &f.0, ty)?;
+                        if !Value(ty, p.clone()).valid() {
+                            return Err(format!(
+                                "SQLite column '{table}.{}' value out of Dana domain",
+                                f.0
+                            ));
+                        }
+                        row.push(p);
+                    }
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+            ReadSession::Postgres { client, .. } => {
+                let qtbl = quote_pg_table_ref(table)?;
+                let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
+                let mut rows = Vec::new();
+                client.query_batches(&sql, &[], &tys, &mut |batch| {
+                    for r in 0..batch.len {
+                        let row: Vec<Payload> =
+                            batch.cols.iter().map(|c| c.get_payload(r)).collect();
+                        rows.push(row);
+                    }
+                    Ok(())
+                })?;
+                Ok(rows)
             }
         }
     }

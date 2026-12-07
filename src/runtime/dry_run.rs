@@ -1,34 +1,24 @@
 #![forbid(unsafe_code)]
 
-use crate::db::postgres::{PostgresClient, stream_postgres_source, stream_postgres_sql_group};
-use crate::db::sqlite::{
-    decode_sqlite_cell, map_sqlite_err, stream_sqlite_source, verify_sqlite_table_lock,
-};
-use crate::db::sqlite_ext::stream_sqlite_sql_group;
-use crate::db::{
-    DbBinding, is_postgres_uri, parse_postgres_uri, quote_pg_table_ref, quote_sql_ident,
-};
-use crate::ffi::{SecretBuf, SqliteConn, SqliteOpenMode, StepResult};
-use crate::formats::compress::StreamDecoder;
-use crate::formats::csv::stream_csv_source;
-use crate::formats::fs_safe::{HostFs, read_private_secret_file, resolve_host_sqlite_path};
-use crate::formats::json_io::{stream_json_array_source, stream_jsonl_source};
-use crate::formats::parquet::reader::stream_parquet_source;
-use crate::formats::{
-    ExactKeySet, FileFormat, StreamSinks, detect_file_format, encode_payload_key,
-};
+use crate::db::DbBinding;
+use crate::ffi::SecretBuf;
+use crate::formats::fs_safe::{FileIdentity, HostFs};
+use crate::formats::{ExactKeySet, StreamSinks, encode_payload_key};
 use crate::frontend::check_source;
-use crate::host::lock::{DbEngine, EntryLock, SchemaLock};
+use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
 use crate::ir::integrity::job_outcome;
 use crate::ir::{
-    Adapter, Destination, Op, Payload, Program, ScalarTy, Sink, Source, TagSet, Value,
+    Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
+    Value,
 };
 use crate::oracle::observer::render as observer_render;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
-use crate::runtime::args::{
-    RunConfig, collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret,
-    parse_run_args,
+use crate::runtime::args::{RunConfig, parse_dry_run_args};
+use crate::runtime::db_session::DbReadSessions;
+use crate::runtime::preflight::{
+    check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
+    read_file_source, resolve_db_bindings, validate_supported_adapters,
 };
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
@@ -38,8 +28,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 const MAX_PREVIEW_ROWS: usize = 50;
@@ -53,10 +43,7 @@ pub struct DryRunUpsertDiff {
 }
 
 pub fn dry_run_cli(rest: &[String]) -> Result<(), String> {
-    if rest.iter().any(|a| a == "--allow-export") {
-        return Err("--allow-export is only accepted by 'dana run'".into());
-    }
-    let cfg = parse_run_args(rest)?;
+    let cfg = parse_dry_run_args(rest)?;
     let out = dry_run_with_config(&cfg)?;
     io::stdout()
         .write_all(out.as_bytes())
@@ -67,17 +54,21 @@ pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
-    let bytes = fs::read(&cfg.file)
-        .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
+    let bytes = fs::read(&cfg.file).map_err(|e| {
+        sanitize_display(&format!("failed to read file {}: {e}", cfg.file.display()))
+    })?;
     let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
         let txt = std::str::from_utf8(&bytes).ok();
         d.render(txt)
     })?;
 
-    validate_dry_run_static(&unit.program, cfg)?;
-    let is_protected = !job_outcome(&unit.program).within(&Vec::new());
+    validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
+    let is_protected =
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
+    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, is_protected)
+        .map_err(|m| sanitize_display(&m))?;
 
-    let exec_res = execute_dry_run(cfg, &unit.program);
+    let exec_res = execute_dry_run_live(&mut host, &unit.program, &unit.context, is_protected);
     if is_protected {
         return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
     }
@@ -87,248 +78,251 @@ pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
     }
 }
 
-fn validate_dry_run_static(program: &Program, cfg: &RunConfig) -> Result<(), String> {
-    let lock = cfg.lock.as_ref();
-    let env_dbs = collect_env_bindings("DANA_DB_");
-    let check_db = |conn: &str, label: &str| -> Result<(), String> {
-        let lock = lock.ok_or_else(|| format!("{label} requires schema.lock"))?;
-        let sec = lock
-            .databases
-            .get(conn)
-            .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-        let has_cli = cfg.db_bindings.contains_key(conn);
-        let has_env = lookup_env_binding(&env_dbs, conn)?.is_some();
-        if !has_cli && !has_env {
-            let kind = match sec.engine {
-                DbEngine::Sqlite => "SQLite path",
-                DbEngine::Postgres => "PostgreSQL URI",
-            };
-            return Err(format!(
-                "missing host {kind} for database '{conn}' (pass --db {conn}=... or set DANA_DB_{conn})"
-            ));
-        }
-        Ok(())
-    };
-
-    for src in &program.1 {
-        match &src.1.0 {
-            Adapter::Https(host, path, ..) => {
-                return Err(format!(
-                    "live HTTPS source '{host}{path}' is unsupported in Phase 4 (deferred to Phase 5)"
-                ));
-            }
-            Adapter::Db(conn, table) => {
-                check_db(conn, &format!("database source '{conn}.{table}'"))?;
-            }
-            Adapter::File(rel) => {
-                let _ = detect_file_format(rel)?;
-            }
-        }
-    }
-    for sink in &program.3 {
-        match &sink.1.0 {
-            Destination::DbUpsert(conn, table, _) => {
-                check_db(conn, &format!("db_upsert target '{conn}.{table}'"))?;
-            }
-            Destination::File(rel, ..) => {
-                let _ = detect_file_format(rel)?;
-            }
-            Destination::Stdout => {}
-        }
-    }
-    Ok(())
+#[derive(Default)]
+struct CollectedSink {
+    total_rows: usize,
+    preview_rows: Vec<Vec<Value>>,
+    diff_batches: Vec<ColumnBatch>,
 }
 
 struct DryRunHost<'a> {
+    program: &'a Program,
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
-    db_resolved: BTreeMap<String, DbBinding>,
+    db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     plan_analysis: PlanAnalysis,
-    collected: Rc<RefCell<Vec<Vec<ColumnBatch>>>>,
+    db_sessions: DbReadSessions,
+    is_protected: bool,
+    sink_diff_allowed: Vec<bool>,
+    collected: Rc<RefCell<Vec<CollectedSink>>>,
 }
 
-struct MemorySinkWriter {
+struct DryRunSinkWriter {
     sink_idx: usize,
-    collected: Rc<RefCell<Vec<Vec<ColumnBatch>>>>,
-    batches: Vec<ColumnBatch>,
+    is_protected: bool,
+    collect_diff_batches: bool,
+    collect_all_for_sort: bool,
+    key_indices: Option<Vec<usize>>,
+    seen_keys: ExactKeySet,
+    total_rows: usize,
+    preview_rows: Vec<Vec<Value>>,
+    diff_batches: Vec<ColumnBatch>,
+    collected: Rc<RefCell<Vec<CollectedSink>>>,
 }
 
-impl LiveSinkWriter for MemorySinkWriter {
+impl LiveSinkWriter for DryRunSinkWriter {
     fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError> {
-        if !batch.is_empty() {
-            self.batches.push(batch.clone());
+        if batch.is_empty() || self.is_protected {
+            return Ok(());
+        }
+        if let Some(ref key_indices) = self.key_indices {
+            for row in 0..batch.len {
+                if !self
+                    .seen_keys
+                    .insert_batch_row(&batch.cols, key_indices, row)
+                {
+                    return Err(VmError::Code(Code::Duplicate));
+                }
+            }
+        }
+        self.total_rows = self.total_rows.saturating_add(batch.len);
+        if self.collect_diff_batches || self.collect_all_for_sort {
+            self.diff_batches.push(batch.clone());
+        } else if self.preview_rows.len() < MAX_PREVIEW_ROWS {
+            let need = MAX_PREVIEW_ROWS - self.preview_rows.len();
+            let take = need.min(batch.len);
+            for r in 0..take {
+                let row: Vec<Value> = batch
+                    .cols
+                    .iter()
+                    .map(|c| Value(c.ty, c.get_payload(r)))
+                    .collect();
+                self.preview_rows.push(row);
+            }
         }
         Ok(())
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), VmError> {
+        if self.is_protected {
+            return Ok(());
+        }
         let mut guard = self.collected.borrow_mut();
         if let Some(slot) = guard.get_mut(self.sink_idx) {
-            *slot = std::mem::take(&mut self.batches);
+            slot.total_rows = self.total_rows;
+            slot.preview_rows = std::mem::take(&mut self.preview_rows);
+            slot.diff_batches = std::mem::take(&mut self.diff_batches);
         }
         Ok(())
     }
 }
 
-fn execute_dry_run(cfg: &RunConfig, program: &Program) -> Result<String, String> {
-    let env_dbs = collect_env_bindings("DANA_DB_");
-    let env_secrets = collect_env_secrets();
+fn has_allow_read_db(ctx: &Context, conn: &str, table: &str) -> bool {
+    let target = Target::Db(conn.to_owned(), table.to_owned());
+    ctx.3
+        .iter()
+        .any(|g| matches!(g, Grant::AllowRead(t, _) if *t == target))
+}
 
-    let mut db_names: BTreeSet<String> = BTreeSet::new();
-    let mut need_secrets: BTreeSet<String> = BTreeSet::new();
-    let mut has_file_source = false;
+fn is_public_upsert_diff_allowed(
+    ctx: &Context,
+    lock: Option<&SchemaLock>,
+    sink: &Sink,
+    conn: &str,
+    table: &str,
+) -> bool {
+    let empty = Vec::new();
+    let Some(entry_lock) = lock.and_then(|l| l.lookup_db(conn, table)) else {
+        return false;
+    };
+    has_allow_read_db(ctx, conn, table)
+        && entry_lock.row.is_empty()
+        && entry_lock.order.is_empty()
+        && entry_lock.columns.iter().all(|c| c.tags.is_empty())
+        && sink.1.1.0.iter().all(|f| f.2.within(&empty))
+        && sink.1.1.1.within(&empty)
+        && sink.1.1.2.within(&empty)
+        && sink.1.1.4.within(&empty)
+}
 
-    for src in &program.1 {
-        match &src.1.0 {
-            Adapter::Db(conn, _) => {
-                db_names.insert(conn.clone());
-            }
-            Adapter::File(_) => has_file_source = true,
-            Adapter::Https(..) => {}
-        }
-    }
-    for sink in &program.3 {
-        if let Destination::DbUpsert(conn, ..) = &sink.1.0 {
-            db_names.insert(conn.clone());
-        }
-    }
-    for plan in &program.2 {
-        if let Op::Pseudonymize(_, _, key, _) = &plan.1 {
-            need_secrets.insert(key.clone());
-        }
-    }
+fn prepare_dry_run_host<'a>(
+    cfg: &'a RunConfig,
+    program: &'a Program,
+    ctx: &Context,
+    is_protected: bool,
+) -> Result<DryRunHost<'a>, String> {
+    let resources = collect_program_resources(program, cfg)?;
 
-    let mut secrets: BTreeMap<String, Rc<SecretBuf>> = BTreeMap::new();
-    for (k, path) in &cfg.secret_files {
-        if lookup_env_secret(&env_secrets, k)?.is_some() {
-            return Err(format!(
-                "conflicting --secret-file and DANA_SECRET_* binding for '{k}'"
-            ));
-        }
-        let (raw, _) = read_private_secret_file(path)?;
-        secrets.insert(k.clone(), Rc::new(SecretBuf::new(raw)));
-    }
-    for key in &need_secrets {
-        if !secrets.contains_key(key)
-            && let Some(val) = lookup_env_secret(&env_secrets, key)?
-        {
-            secrets.insert(key.clone(), Rc::new(SecretBuf::new(val.to_vec())));
-        }
-        let sec = secrets
-            .get(key)
-            .ok_or_else(|| format!("missing runtime secret '{key}'"))?;
-        if sec.len() < 32 {
-            return Err(format!(
-                "runtime secret '{key}' must be at least 32 bytes for pseudonymize"
-            ));
-        }
-    }
+    let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
 
-    let mut db_resolved: BTreeMap<String, DbBinding> = BTreeMap::new();
-    for conn in &db_names {
-        let engine = cfg
-            .lock
-            .as_ref()
-            .and_then(|l| l.databases.get(conn))
-            .map(|d| d.engine)
-            .ok_or_else(|| format!("database '{conn}' missing from schema.lock"))?;
-        let cli_spec = cfg.db_bindings.get(conn);
-        let env_spec = lookup_env_binding(&env_dbs, conn)?;
-        match engine {
-            DbEngine::Sqlite => {
-                let raw_path = match (cli_spec, env_spec) {
-                    (Some(c), Some(e)) => {
-                        let c_res = resolve_host_sqlite_path(&PathBuf::from(c))?.0;
-                        let e_res = resolve_host_sqlite_path(&PathBuf::from(&e))?.0;
-                        if c_res != e_res {
-                            return Err(format!(
-                                "conflicting --db and DANA_DB_* binding for '{conn}'"
-                            ));
-                        }
-                        PathBuf::from(c)
-                    }
-                    (Some(c), None) => PathBuf::from(c),
-                    (None, Some(e)) => PathBuf::from(e),
-                    (None, None) => {
-                        return Err(format!("missing host SQLite path for database '{conn}'"));
-                    }
-                };
-                if is_postgres_uri(&raw_path.to_string_lossy()) {
-                    return Err(format!(
-                        "database '{conn}' is locked as sqlite but bound to a PostgreSQL URI"
-                    ));
-                }
-                let (resolved, _) = resolve_host_sqlite_path(&raw_path)?;
-                db_resolved.insert(conn.clone(), DbBinding::SqlitePath(PathBuf::from(resolved)));
-            }
-            DbEngine::Postgres => {
-                let uri = match (cli_spec, env_spec) {
-                    (Some(c), Some(e)) => {
-                        let cu = parse_postgres_uri(c)?;
-                        let eu = parse_postgres_uri(&e)?;
-                        if cu != eu {
-                            return Err(format!(
-                                "conflicting --db and DANA_DB_* binding for '{conn}'"
-                            ));
-                        }
-                        cu
-                    }
-                    (Some(c), None) => parse_postgres_uri(c)?,
-                    (None, Some(e)) => parse_postgres_uri(&e)?,
-                    (None, None) => {
-                        return Err(format!("missing host PostgreSQL URI for database '{conn}'"));
-                    }
-                };
-                db_resolved.insert(conn.clone(), DbBinding::PostgresUri(uri));
-            }
-        }
-    }
+    let secrets =
+        load_runtime_secrets(cfg, &resources.need_secrets, &mut read_ids, &mut read_paths)?;
+    let db_resolved = resolve_db_bindings(
+        cfg,
+        &resources.db_names,
+        &mut read_ids,
+        &mut read_paths,
+        &mut db_file_ids,
+    )?;
 
     let fs_host = match &cfg.root {
         Some(root_dir) => Some(HostFs::new(root_dir)?),
-        None if has_file_source => {
+        None if resources.has_file_source => {
             return Err("file sources require --root DIR or DANA_ROOT environment variable".into());
         }
         None => None,
     };
 
+    let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    for src in &program.1 {
+        if let Adapter::File(rel) = &src.1.0 {
+            let host = fs_host
+                .as_ref()
+                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
+            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
+            if db_file_ids.contains(&id) {
+                return Err(format!(
+                    "source file '{rel}' overlaps a host SQLite database"
+                ));
+            }
+            read_ids.insert(id);
+            read_paths.insert(path);
+            source_file_ids.insert(id);
+        }
+    }
+
+    if let Some(ref host) = fs_host {
+        let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+        for sink in &program.3 {
+            if let Destination::File(rel, ..) = &sink.1.0
+                && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
+            {
+                if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
+                    return Err(format!(
+                        "file sink '{rel}' overlaps a source, SQLite database, or secret file"
+                    ));
+                }
+                if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
+                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                }
+            }
+        }
+    }
+    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
+
+    let sink_diff_allowed: Vec<bool> = program
+        .3
+        .iter()
+        .map(|sink| {
+            if is_protected {
+                false
+            } else if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
+                is_public_upsert_diff_allowed(ctx, cfg.lock.as_ref(), sink, conn, table)
+            } else {
+                false
+            }
+        })
+        .collect();
+
     let plan_analysis = analyze_program(program, cfg.lock.as_ref());
-    let collected = Rc::new(RefCell::new(vec![Vec::new(); program.3.len()]));
-    let mut host = DryRunHost {
+    let collected = Rc::new(RefCell::new(
+        (0..program.3.len())
+            .map(|_| CollectedSink::default())
+            .collect(),
+    ));
+    Ok(DryRunHost {
+        program,
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
         secrets,
         plan_analysis,
-        collected: Rc::clone(&collected),
-    };
+        db_sessions: DbReadSessions::default(),
+        is_protected,
+        sink_diff_allowed,
+        collected,
+    })
+}
 
-    execute_live_program(program, &mut host, DEFAULT_BATCH_SIZE).map_err(VmError::into_message)?;
+fn execute_dry_run_live(
+    host: &mut DryRunHost<'_>,
+    program: &Program,
+    ctx: &Context,
+    is_protected: bool,
+) -> Result<String, String> {
+    execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(VmError::into_message)?;
+    if is_protected {
+        return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
+    }
 
     let empty_clearance = Vec::new();
-    let collected_ref = collected.borrow();
+    let collected_ref = host.collected.borrow();
     let mut out = String::new();
     for (si, sink) in program.3.iter().enumerate() {
-        let rows = batches_to_rows(&collected_ref[si]);
+        let slot = &collected_ref[si];
+        let full_rows =
+            (!slot.diff_batches.is_empty()).then(|| batches_to_rows(&slot.diff_batches));
         let diff = if let Destination::DbUpsert(conn, table, keys) = &sink.1.0 {
-            let binding = host
+            let (binding, _) = host
                 .db_resolved
                 .get(conn)
                 .ok_or_else(|| format!("missing DB binding for '{conn}'"))?;
-            let entry_lock = cfg
+            let entry_lock = host
                 .lock
-                .as_ref()
                 .and_then(|l| l.lookup_db(conn, table))
                 .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
-            let can_show_diff = sink.1.1.1.within(&empty_clearance)
-                && sink.1.1.4.within(&empty_clearance)
-                && entry_lock.row.is_empty()
-                && entry_lock.columns.iter().all(|c| c.tags.is_empty())
-                && sink.1.1.0.iter().all(|f| f.2.within(&empty_clearance));
-            if can_show_diff {
+            host.db_sessions
+                .verify_table(conn, binding, table, entry_lock)?;
+            if host.sink_diff_allowed[si]
+                && is_public_upsert_diff_allowed(ctx, host.lock, sink, conn, table)
+            {
+                let incoming = full_rows.as_deref().unwrap_or(&[]);
                 Some(compute_readonly_upsert_diff(
-                    binding, table, entry_lock, sink, keys, &rows,
+                    host, conn, table, sink, keys, incoming,
                 )?)
             } else {
                 None
@@ -336,12 +330,23 @@ fn execute_dry_run(cfg: &RunConfig, program: &Program) -> Result<String, String>
         } else {
             None
         };
-        out.push_str(&render_sink_preview(
-            sink,
-            &rows,
-            &empty_clearance,
-            diff.as_ref(),
-        ));
+
+        if let Some(ref rows) = full_rows {
+            out.push_str(&render_sink_preview(
+                sink,
+                rows,
+                &empty_clearance,
+                diff.as_ref(),
+            ));
+        } else {
+            out.push_str(&render_sink_preview_bounded(
+                sink,
+                &slot.preview_rows,
+                slot.total_rows,
+                &empty_clearance,
+                diff.as_ref(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -352,6 +357,16 @@ pub fn render_sink_preview(
     clearance: &TagSet,
     diff: Option<&DryRunUpsertDiff>,
 ) -> String {
+    render_sink_preview_bounded(sink, rows, rows.len(), clearance, diff)
+}
+
+fn render_sink_preview_bounded(
+    sink: &Sink,
+    rows: &[Vec<Value>],
+    total_rows: usize,
+    clearance: &TagSet,
+    diff: Option<&DryRunUpsertDiff>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.0));
     let owned_rows = rows.to_vec();
@@ -359,7 +374,11 @@ pub fn render_sink_preview(
         out.push_str("[WITHHELD]\n");
         return out;
     };
-    if let Some(d) = diff {
+    let diff_allowed = sink.1.1.0.iter().all(|f| f.2.within(clearance))
+        && sink.1.1.1.within(clearance)
+        && sink.1.1.2.within(clearance)
+        && sink.1.1.4.within(clearance);
+    if diff_allowed && let Some(d) = diff {
         let _ = writeln!(
             out,
             "diff: inserts={} updates={} unchanged={}",
@@ -368,28 +387,37 @@ pub fn render_sink_preview(
     } else if matches!(sink.1.0, Destination::DbUpsert(..)) {
         out.push_str("diff: [WITHHELD]\n");
     }
-    let _ = writeln!(out, "rows: {}", rendered_rows.len());
+    let display_total = total_rows.max(rendered_rows.len());
+    let _ = writeln!(out, "rows: {display_total}");
     for line in rendered_rows.iter().take(MAX_PREVIEW_ROWS) {
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "{}", sanitize_display(line));
     }
-    if rendered_rows.len() > MAX_PREVIEW_ROWS {
+    if display_total > MAX_PREVIEW_ROWS {
         let _ = writeln!(
             out,
             "... ({} more rows omitted)",
-            rendered_rows.len() - MAX_PREVIEW_ROWS
+            display_total - MAX_PREVIEW_ROWS
         );
     }
     out
 }
 
 fn compute_readonly_upsert_diff(
-    binding: &DbBinding,
+    host: &DryRunHost<'_>,
+    conn: &str,
     table: &str,
-    lock: &EntryLock,
     sink: &Sink,
     keys: &[String],
     incoming: &[Vec<Value>],
 ) -> Result<DryRunUpsertDiff, String> {
+    let (binding, _) = host
+        .db_resolved
+        .get(conn)
+        .ok_or_else(|| format!("missing DB binding for '{conn}'"))?;
+    let lock = host
+        .lock
+        .and_then(|l| l.lookup_db(conn, table))
+        .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
     let fields = &sink.1.1.0;
     let key_indices: Vec<usize> = keys
         .iter()
@@ -408,7 +436,9 @@ fn compute_readonly_upsert_diff(
         }
     }
 
-    let existing_rows = read_existing_target_rows_readonly(binding, table, lock, fields)?;
+    let existing_rows = host
+        .db_sessions
+        .read_table_rows_readonly(conn, binding, table, lock, fields)?;
     let mut existing_by_key: HashMap<Vec<u8>, Vec<Payload>> =
         HashMap::with_capacity(existing_rows.len());
     for er in existing_rows {
@@ -416,7 +446,11 @@ fn compute_readonly_upsert_diff(
         for &ki in &key_indices {
             encode_payload_key(&er[ki], &mut kbuf);
         }
-        existing_by_key.insert(kbuf, er);
+        if existing_by_key.insert(kbuf, er).is_some() {
+            return Err(format!(
+                "duplicate key in target database table '{conn}.{table}'"
+            ));
+        }
     }
 
     let mut inserts = 0usize;
@@ -446,80 +480,6 @@ fn compute_readonly_upsert_diff(
         updates,
         unchanged,
     })
-}
-
-fn read_existing_target_rows_readonly(
-    binding: &DbBinding,
-    table: &str,
-    lock: &EntryLock,
-    fields: &[crate::ir::Field],
-) -> Result<Vec<Vec<Payload>>, String> {
-    let cols_quoted: Vec<String> = fields
-        .iter()
-        .map(|f| quote_sql_ident(&f.0))
-        .collect::<Result<Vec<_>, _>>()?;
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
-
-    match binding {
-        DbBinding::SqlitePath(path) => {
-            read_sqlite_target_readonly(path, table, lock, &cols_quoted, &tys)
-        }
-        DbBinding::PostgresUri(uri) => {
-            let mut client = PostgresClient::connect(uri)?;
-            client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
-            let res = (|| {
-                client.verify_table_lock(table, lock)?;
-                let qtbl = quote_pg_table_ref(table)?;
-                let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
-                let mut rows = Vec::new();
-                client.query_batches(&sql, &[], &tys, &mut |batch| {
-                    for r in 0..batch.len {
-                        let row: Vec<Payload> =
-                            batch.cols.iter().map(|c| c.get_payload(r)).collect();
-                        rows.push(row);
-                    }
-                    Ok(())
-                })?;
-                Ok(rows)
-            })();
-            let _ = client.execute("ROLLBACK", &[]);
-            res
-        }
-    }
-}
-
-fn read_sqlite_target_readonly(
-    path: &Path,
-    table: &str,
-    lock: &EntryLock,
-    cols_quoted: &[String],
-    tys: &[ScalarTy],
-) -> Result<Vec<Vec<Payload>>, String> {
-    let (resolved, _) = resolve_host_sqlite_path(path)?;
-    let conn =
-        SqliteConn::open_nofollow(&resolved, SqliteOpenMode::ReadOnly).map_err(map_sqlite_err)?;
-    conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
-        .map_err(map_sqlite_err)?;
-    let res = (|| {
-        verify_sqlite_table_lock(&conn, table, lock)?;
-        conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
-        let qtbl = quote_sql_ident(table)?;
-        let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
-        let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-        let mut rows = Vec::new();
-        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            let mut row = Vec::with_capacity(tys.len());
-            for (ci, &ty) in tys.iter().enumerate() {
-                let cname = stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}"));
-                row.push(decode_sqlite_cell(&stmt, ci, &cname, ty)?);
-            }
-            rows.push(row);
-        }
-        Ok(rows)
-    })();
-    let _ = conn.set_read_authorizer(false);
-    let _ = conn.execute_batch("ROLLBACK;");
-    res
 }
 
 impl LiveHost for DryRunHost<'_> {
@@ -569,10 +529,10 @@ impl LiveHost for DryRunHost<'_> {
                     .fs_host
                     .as_ref()
                     .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
-                read_file_source_ro(host, rel, source, opt, &mut sinks)
+                read_file_source(host, rel, source, opt, &mut sinks)
             }
             Adapter::Db(conn, table) => {
-                let Some(binding) = self.db_resolved.get(conn) else {
+                let Some((binding, _)) = self.db_resolved.get(conn) else {
                     return Err(VmError::Host(format!("missing DB binding for '{conn}'")));
                 };
                 let Some(entry_lock) = self.lock.and_then(|l| l.lookup_db(conn, table)) else {
@@ -580,19 +540,8 @@ impl LiveHost for DryRunHost<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                match binding {
-                    DbBinding::SqlitePath(db_path) => stream_sqlite_source(
-                        db_path,
-                        DbEngine::Sqlite,
-                        table,
-                        entry_lock,
-                        source,
-                        sinks.on_ok,
-                    ),
-                    DbBinding::PostgresUri(uri) => {
-                        stream_postgres_source(uri, table, entry_lock, source, sinks.on_ok)
-                    }
-                }
+                self.db_sessions
+                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
             }
             Adapter::Https(host, path, ..) => Err(format!(
                 "live HTTPS source '{host}{path}' is unsupported in Phase 4"
@@ -606,10 +555,39 @@ impl LiveHost for DryRunHost<'_> {
     }
 
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError> {
-        Ok(Box::new(MemorySinkWriter {
+        let sink = self
+            .program
+            .3
+            .get(sink_idx)
+            .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
+        let key_indices =
+            if let Destination::DbUpsert(_, _, keys) = &sink.1.0 {
+                let idxs =
+                    keys.iter()
+                        .map(|k| {
+                            sink.1.1.0.iter().position(|f| f.0 == *k).ok_or_else(|| {
+                                VmError::Host(format!("db_upsert key '{k}' missing"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                Some(idxs)
+            } else {
+                None
+            };
+        let empty = Vec::new();
+        let collect_all_for_sort = !self.is_protected && !sink.1.1.2.within(&empty);
+        let collect_diff_batches = !self.is_protected && self.sink_diff_allowed[sink_idx];
+        Ok(Box::new(DryRunSinkWriter {
             sink_idx,
+            is_protected: self.is_protected,
+            collect_diff_batches,
+            collect_all_for_sort,
+            key_indices,
+            seen_keys: ExactKeySet::new(),
+            total_rows: 0,
+            preview_rows: Vec::new(),
+            diff_batches: Vec::new(),
             collected: Rc::clone(&self.collected),
-            batches: Vec::new(),
         }))
     }
 
@@ -626,7 +604,7 @@ impl LiveHost for DryRunHost<'_> {
         group: &SqlGroup,
         on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
     ) -> Result<(), VmError> {
-        let Some(binding) = self.db_resolved.get(&group.db_conn) else {
+        let Some((binding, _)) = self.db_resolved.get(&group.db_conn) else {
             return Err(VmError::Host(format!(
                 "missing DB binding for '{}'",
                 group.db_conn
@@ -656,56 +634,16 @@ impl LiveHost for DryRunHost<'_> {
             Ok(())
         };
 
-        let res = match binding {
-            DbBinding::SqlitePath(db_path) => {
-                stream_sqlite_sql_group(db_path, &locks, group, &mut forward)
-            }
-            DbBinding::PostgresUri(uri) => {
-                stream_postgres_sql_group(uri, &locks, group, &mut forward)
-            }
-        };
+        let res = self.db_sessions.execute_sql_group(
+            &group.db_conn,
+            binding,
+            &locks,
+            group,
+            &mut forward,
+        );
         match res {
             Ok(()) => Ok(()),
             Err(msg) => Err(cb_err.into_inner().unwrap_or(VmError::Host(msg))),
-        }
-    }
-}
-
-fn read_file_source_ro<FOk, FBad>(
-    fs_host: &HostFs,
-    rel: &str,
-    source: &Source,
-    opt: &ParquetScanOpt,
-    sinks: &mut StreamSinks<'_, FOk, FBad>,
-) -> Result<(), String>
-where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
-    FBad: FnMut(ColumnBatch) -> Result<(), String>,
-{
-    let (fmt, comp) = detect_file_format(rel)?;
-    let (file, _, _) = fs_host.open_read(rel)?;
-    match fmt {
-        FileFormat::Csv => {
-            let dec = StreamDecoder::with_kind(file, comp)
-                .map_err(|e| format!("failed to open CSV stream '{rel}': {e}"))?;
-            stream_csv_source(dec, source, b',', DEFAULT_BATCH_SIZE, sinks)
-        }
-        FileFormat::Tsv => {
-            let dec = StreamDecoder::with_kind(file, comp)
-                .map_err(|e| format!("failed to open TSV stream '{rel}': {e}"))?;
-            stream_csv_source(dec, source, b'\t', DEFAULT_BATCH_SIZE, sinks)
-        }
-        FileFormat::Json => stream_json_array_source(file, source, DEFAULT_BATCH_SIZE, sinks),
-        FileFormat::Jsonl => stream_jsonl_source(file, source, DEFAULT_BATCH_SIZE, sinks),
-        FileFormat::Parquet => {
-            let mut br = BufReader::with_capacity(256 * 1024, file);
-            stream_parquet_source(
-                &mut br,
-                source,
-                opt.projected_source_cols.as_deref(),
-                opt.predicate.as_ref(),
-                sinks,
-            )
         }
     }
 }
