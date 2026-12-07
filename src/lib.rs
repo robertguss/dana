@@ -6,7 +6,6 @@ pub mod frontend;
 pub mod host;
 pub mod ir;
 pub mod mcp;
-pub mod net;
 pub mod oracle;
 pub mod plan;
 pub mod runtime;

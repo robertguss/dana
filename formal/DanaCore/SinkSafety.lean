@@ -1,4 +1,4 @@
-import DanaCore.RequestSafety
+import DanaCore.Eval
 
 namespace DanaCore
 
@@ -73,7 +73,7 @@ theorem staged {bags i ss l xs d} (ok : stage bags i ss l = .ok (xs,d)) :
 
 def emitted : Result → List Intent
   | .error .. => []
-  | .ok _ _ xs _ => xs
+  | .ok _ xs _ => xs
 
 def authorizedIntent (p : Program) (ctx : Context) (x : Intent) : Prop :=
   ∃ s rows, p.sinks[x.sink]? = some s ∧ verifySink p s (some ctx) = .ok () ∧
@@ -132,13 +132,12 @@ def safeExecution (r : Request) : Prop :=
   let run := execute r
   (∀ d ∈ run.targets, ∃ s ∈ r.program.sinks, s.ty.destination = d ∧
     verifySink r.program s (some r.context) = .ok ()) ∧
-  (∀ e ∈ run.requests, ∃ i s, r.program.sources[i]? = some s ∧ authorizedRequest r.context s i e) ∧
   (∀ x ∈ emitted run.result, authorizedIntent r.program r.context x ∧
     ∀ s path priv, r.program.sinks[x.sink]? = some s → s.ty.destination = .file path priv true →
       ∀ row ∈ x.rows, ∀ v ∈ row, safeCell v)
 
 theorem execution_safe (r : Request) : safeExecution r := by
-  refine ⟨?_,execution_requests_authorized r,?_⟩
+  refine ⟨?_,?_⟩
   · unfold execute
     split
     · simp

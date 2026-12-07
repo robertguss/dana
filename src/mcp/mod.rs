@@ -10,7 +10,6 @@ use crate::host::lock::SchemaLock;
 use crate::host::policy::Policy;
 use crate::host::{is_valid_rel_path, sanitize_display};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
-use crate::net::https::HttpsRuntimeOptions;
 use crate::runtime::load_host_policy_and_lock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -28,7 +27,6 @@ pub struct McpConfig {
     pub root: Option<PathBuf>,
     pub db_bindings: BTreeMap<String, String>,
     pub secret_files: BTreeMap<String, PathBuf>,
-    pub https_opts: HttpsRuntimeOptions,
     pub firewall: FirewallContext,
     forbidden_file_ids: BTreeSet<FileIdentity>,
 }
@@ -61,7 +59,6 @@ struct HostBindings<'a> {
     lock_path: Option<&'a PathBuf>,
     db_bindings: BTreeMap<String, String>,
     secret_files: BTreeMap<String, PathBuf>,
-    https_opts: HttpsRuntimeOptions,
 }
 
 impl McpConfig {
@@ -72,7 +69,6 @@ impl McpConfig {
         root: Option<PathBuf>,
         db_bindings: BTreeMap<String, String>,
         secret_files: BTreeMap<String, PathBuf>,
-        https_opts: HttpsRuntimeOptions,
     ) -> Result<Self, String> {
         Self::build(HostBindings {
             workspace,
@@ -83,7 +79,6 @@ impl McpConfig {
             lock_path: None,
             db_bindings,
             secret_files,
-            https_opts,
         })
     }
 
@@ -121,7 +116,6 @@ impl McpConfig {
             root: b.root,
             db_bindings: b.db_bindings,
             secret_files: b.secret_files,
-            https_opts: b.https_opts,
             firewall,
             forbidden_file_ids,
         })
@@ -306,7 +300,6 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
         lock_path: effective_lock_path.as_ref(),
         db_bindings,
         secret_files,
-        https_opts: HttpsRuntimeOptions::default(),
     })
 }
 

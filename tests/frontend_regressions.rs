@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
 use dana::frontend::{
-    check_source, doubles::parse_link_header, fake_source, format_source, json, lexer, literal,
-    parse_source, parser, run_tests,
+    check_source, fake_source, format_source, json, lexer, literal, parse_source, parser, run_tests,
 };
 use dana::host::{lock::parse_lock, policy::parse_policy};
-use dana::ir::{LinkTarget, PageMeta, Request, decode, encode, hex};
+use dana::ir::{Request, Wire, decode, encode, hex};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -41,39 +40,53 @@ fn check_ok(
 
 #[test]
 fn critical_json_decimal_lock_oracle_and_db_order_regressions() -> Result<(), String> {
-    let https_lock = "\
-https \"api.example.org\" \"/items\" {
+    let program = "schema Item { amt: Decimal }
+source items = file(\"items.jsonl\") as Item
+";
+    let unit = check_ok(
+        program,
+        "allow read file \"items.jsonl\" []
+",
+        Some(
+            "file \"items.jsonl\" {
   row []
   order []
   amt: numeric []
 }
-";
-    let https_pol = "allow https \"api.example.org\" \"/items\" none []\n";
-    let dec_prog = "\
-schema Item { amt: Decimal }
-source api = https(host: \"api.example.org\", path: \"/items\", paginate: single(items: \"items\")) as Item
-pipeline ok_p = api.ok
-pipeline bad_p = api.bad
-test \"extreme exponents and trailing zeros\" {
-  fake_https(api, \"{\\\"items\\\":[{\\\"amt\\\":1.000000000000000001e-2147483648},{\\\"amt\\\":1e2147483640},{\\\"amt\\\":1.5000000000000000000000000000000000000000},{\\\"amt\\\":0e999999999999999999999999999999}]}\")
-  assert table(ok_p) == table {
-    | amt |
-    | --- |
-    | 1.5 |
-    | 0.0 |
-  }
-  assert table(bad_p) == table {
-    | line | column | error_kind |
-    | --- | --- | --- |
-    | 1 | \"amt\" | \"decode\" |
-    | 2 | \"amt\" | \"decode\" |
-  }
-}
-";
-    let p = parse_policy(https_pol.as_bytes()).map_err(|e| e.to_string())?;
-    let l = parse_lock(https_lock.as_bytes()).map_err(|e| e.to_string())?;
-    let sum = run_tests(dec_prog.as_bytes(), &p, Some(&l)).map_err(|d| d.render(Some(dec_prog)))?;
-    assert_eq!(sum.passed, 1);
+",
+        ),
+    )?;
+    let records = br#"{"amt":1.000000000000000001e-2147483648}
+{"amt":1e2147483640}
+{"amt":1.5000000000000000000000000000000000000000}
+{"amt":0e999999999999999999999999999999}
+"#;
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut sinks = dana::formats::StreamSinks {
+        collect_ok: true,
+        collect_bad: true,
+        on_ok: &mut |batch| {
+            accepted.push(batch);
+            Ok(())
+        },
+        on_bad: &mut |batch| {
+            rejected.push(batch);
+            Ok(())
+        },
+    };
+    dana::formats::json_io::stream_jsonl_source(&records[..], &unit.program.1[0], 32, &mut sinks)?;
+    let rows = dana::vm::batch::batches_to_rows(&accepted);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].render(), "((decimal false) 1500000000000000000)");
+    assert_eq!(rows[1][0].render(), "((decimal false) 0)");
+    let rows = dana::vm::batch::batches_to_rows(&rejected);
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[0].render(), format!("((int false) {})", i + 1));
+        assert_eq!(row[1].render(), "((text false) \"amt\")");
+        assert_eq!(row[2].render(), "((text false) \"decode\")");
+    }
 
     let secret_lock = "\
 database HR postgres
@@ -605,32 +618,7 @@ sink o = stdout from t
 }
 
 #[test]
-fn medium_link_headers_fake_generator_and_diagnostic_regressions() -> Result<(), String> {
-    assert_eq!(
-        parse_link_header(
-            "<https://api.example.org/items?page=1>; rel=\"prev\", <https://api.example.org/items?cursor=a+b>; rel=\"next\""
-        ),
-        PageMeta::Link(Some(LinkTarget(
-            "https".into(),
-            "api.example.org".into(),
-            443,
-            "/items".into(),
-            vec![("cursor".into(), "a+b".into())]
-        )))
-    );
-    assert_eq!(
-        parse_link_header("<https://api.example.org/items?page=1>; rel=\"prev\""),
-        PageMeta::Link(None)
-    );
-    assert_eq!(
-        parse_link_header("<https://api.example.org/items?>; rel=\"next\""),
-        PageMeta::MalformedMeta
-    );
-    assert_eq!(
-        parse_link_header("<https://api.example.org/items>; rel=\"next\"\r\n"),
-        PageMeta::MalformedMeta
-    );
-
+fn fake_generator_and_diagnostic_regressions() -> Result<(), String> {
     let schema_only = "\
 schema Event {
   d: Date

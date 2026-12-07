@@ -1,6 +1,5 @@
 namespace DanaCore
 abbrev Digest := Array UInt8
-abbrev Query := (List (String × String))
 abbrev Key := (List String)
 abbrev TagSet := (List String)
 inductive Base where
@@ -91,7 +90,6 @@ inductive Code where
   | duplicate
   | arithmetic
   | validation
-  | pagination
   | pivot
   | assertion
   deriving Repr, DecidableEq
@@ -137,17 +135,10 @@ structure TableTy where
   outcome : Label
   deriving Repr, DecidableEq
 
-inductive Pages where
-  | single (x0 : String)
-  | pageNumber (x0 : String) (x1 : Nat) (x2 : String) (x3 : String) (x4 : Nat)
-  | cursor (x0 : String) (x1 : String) (x2 : String) (x3 : Nat)
-  | linkHeader (x0 : String) (x1 : Nat)
-  deriving Repr, DecidableEq
 
 inductive Adapter where
   | db (x0 : String) (x1 : String)
   | file (x0 : String)
-  | https (x0 : String) (x1 : String) (x2 : (Option String)) (x3 : Pages) (x4 : TagSet)
   deriving Repr, DecidableEq
 
 inductive Destination where
@@ -168,28 +159,8 @@ structure SinkTy where
   allows : TagSet
   deriving Repr, DecidableEq
 
-structure LinkTarget where
-  scheme : String
-  host : String
-  port : Nat
-  path : String
-  query : Query
-  deriving Repr, DecidableEq
 
-inductive PageMeta where
-  | stop
-  | hasMore (x0 : Bool)
-  | cursor (x0 : (Option String))
-  | link (x0 : (Option LinkTarget))
-  | malformedMeta
-  deriving Repr, DecidableEq
 
-structure RequestEvent where
-  source : Nat
-  host : String
-  path : String
-  query : Query
-  deriving Repr, DecidableEq
 
 inductive Payload where
   | none
@@ -287,7 +258,7 @@ inductive Op where
   | «where» (x0 : Nat) (x1 : Expr)
   | select (x0 : Nat) (x1 : (List String))
   | drop (x0 : Nat) (x1 : (List String))
-  | rename (x0 : Nat) (x1 : Query)
+  | rename (x0 : Nat) (x1 : List (String × String))
   | derive (x0 : Nat) (x1 : (List NamedExpr))
   | «sort» (x0 : Nat) (x1 : (List Order))
   | limit (x0 : Nat) (x1 : Nat)
@@ -314,7 +285,6 @@ structure Plan where
 
 inductive Fake where
   | rows (x0 : Nat) (x1 : (List (List Expr)))
-  | pages (x0 : Nat) (x1 : (List String))
   | secret (x0 : String) (x1 : String)
   deriving Repr, BEq
 
@@ -346,7 +316,6 @@ inductive Grant where
   | allowRead (x0 : Target) (x1 : TagSet)
   | allowWrite (x0 : Target) (x1 : TagSet)
   | allowExport (x0 : Target) (x1 : TagSet)
-  | allowHttps (x0 : String) (x1 : String) (x2 : (Option String)) (x3 : (List String)) (x4 : TagSet)
   | allowSecret (x0 : String)
   deriving Repr, DecidableEq
 
@@ -372,14 +341,9 @@ inductive Record where
   | invalid (x0 : String) (x1 : String)
   deriving Repr, BEq
 
-structure Page where
-  records : (List Record)
-  metadata : PageMeta
-  deriving Repr, BEq
 
 inductive Input where
   | rowsInput (x0 : Nat) (x1 : (List Record))
-  | pagesInput (x0 : Nat) (x1 : (List Page))
   deriving Repr, BEq
 
 structure Environment where
@@ -401,7 +365,7 @@ structure Intent where
   deriving Repr, BEq
 
 inductive Result where
-  | ok (x0 : (List Bag)) (x1 : (List RequestEvent)) (x2 : (List Intent)) (x3 : (List Bool))
+  | ok (x0 : (List Bag)) (x1 : List Intent) (x2 : List Bool)
   | error (x0 : Code) (x1 : Label)
   deriving Repr, BEq
 

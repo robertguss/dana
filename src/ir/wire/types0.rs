@@ -212,7 +212,7 @@ impl Wire for Test {
         r.close()?;
         unique(v.1.iter().map(|f| match f {
             Fake::Secret(k, _) => Err(k),
-            Fake::Rows(i, _) | Fake::Pages(i, _) => Ok(i),
+            Fake::Rows(i, _) => Ok(i),
         }))?;
         Ok(v)
     }
@@ -246,7 +246,7 @@ impl Wire for Environment {
         let v = Self(r.read()?, r.read()?, r.read()?);
         r.close()?;
         unique(v.0.iter().map(|x| match x {
-            Input::RowsInput(i, _) | Input::PagesInput(i, _) => i,
+            Input::RowsInput(i, _) => i,
         }))?;
         unique(v.1.iter().map(|x| (x.0, x.1)))?;
         unique(v.2.iter().map(|x| (&x.0, x.1, &x.2, &x.3)))?;
@@ -308,55 +308,6 @@ impl Wire for Context {
                     .map(|(i, ns)| list(vec![i.render(), set(ns)]))
                     .collect(),
             ),
-        ])
-    }
-}
-impl Wire for Page {
-    fn read(r: &mut Reader) -> Parsed<Self> {
-        r.open()?;
-        r.tag("page")?;
-        let v = Self(r.read()?, r.read()?);
-        r.close()?;
-        Ok(v)
-    }
-    fn render(&self) -> String {
-        list(vec!["page".into(), self.0.render(), self.1.render()])
-    }
-}
-impl Wire for LinkTarget {
-    fn read(r: &mut Reader) -> Parsed<Self> {
-        r.open()?;
-        r.tag("link-target")?;
-        let v = Self(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
-        r.close()?;
-        Ok(v)
-    }
-    fn render(&self) -> String {
-        list(vec![
-            "link-target".into(),
-            self.0.render(),
-            self.1.render(),
-            self.2.render(),
-            self.3.render(),
-            self.4.render(),
-        ])
-    }
-}
-impl Wire for RequestEvent {
-    fn read(r: &mut Reader) -> Parsed<Self> {
-        r.open()?;
-        r.tag("req")?;
-        let v = Self(r.read()?, r.read()?, r.read()?, r.read()?);
-        r.close()?;
-        Ok(v)
-    }
-    fn render(&self) -> String {
-        list(vec![
-            "req".into(),
-            self.0.render(),
-            self.1.render(),
-            self.2.render(),
-            self.3.render(),
         ])
     }
 }

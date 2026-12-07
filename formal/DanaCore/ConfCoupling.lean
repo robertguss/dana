@@ -250,7 +250,7 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
     {tests : List Environment} {a b : Environment} {x y : List SourceResult}
     {keys : List DrawKey}
     (hchk : check p (some ctx) = .ok ())
-    (hleft : prepareSources p ctx a = some x) (hright : prepareSources p ctx b = some y)
+    (hleft : prepareSources p a = some x) (hright : prepareSources p b = some y)
     (hsame : lowInputs L p.sources a.inputs b.inputs)
     (hmacs : a.macs = b.macs)
     (hnodup : keys.Nodup)

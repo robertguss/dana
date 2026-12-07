@@ -159,7 +159,6 @@ instance : Wire Code where
     | .duplicate => .atom "duplicate"
     | .arithmetic => .atom "arithmetic"
     | .validation => .atom "validation"
-    | .pagination => .atom "pagination"
     | .pivot => .atom "pivot"
     | .assertion => .atom "assertion"
   get
@@ -171,7 +170,6 @@ instance : Wire Code where
     | .atom "duplicate" => some .duplicate
     | .atom "arithmetic" => some .arithmetic
     | .atom "validation" => some .validation
-    | .atom "pagination" => some .pagination
     | .atom "pivot" => some .pivot
     | .atom "assertion" => some .assertion
     | _ => none
@@ -228,28 +226,14 @@ instance : Wire TableTy where
       return v
     | _ => none
 
-instance : Wire Pages where
-  put
-    | .single x0 => .seq [.atom "single", put x0]
-    | .pageNumber x0 x1 x2 x3 x4 => .seq [.atom "page-number", put x0, put x1, put x2, put x3, put x4]
-    | .cursor x0 x1 x2 x3 => .seq [.atom "cursor", put x0, put x1, put x2, put x3]
-    | .linkHeader x0 x1 => .seq [.atom "link-header", put x0, put x1]
-  get
-    | .seq [.atom "single", x0] => do return .single (← get x0)
-    | .seq [.atom "page-number", x0, x1, x2, x3, x4] => do return .pageNumber (← get x0) (← get x1) (← get x2) (← get x3) (← get x4)
-    | .seq [.atom "cursor", x0, x1, x2, x3] => do return .cursor (← get x0) (← get x1) (← get x2) (← get x3)
-    | .seq [.atom "link-header", x0, x1] => do return .linkHeader (← get x0) (← get x1)
-    | _ => none
 
 instance : Wire Adapter where
   put
     | .db x0 x1 => .seq [.atom "db", put x0, put x1]
     | .file x0 => .seq [.atom "file", put x0]
-    | .https x0 x1 x2 x3 x4 => .seq [.atom "https", put x0, put x1, put x2, put x3, putSet x4]
   get
     | .seq [.atom "db", x0, x1] => do return .db (← get x0) (← get x1)
     | .seq [.atom "file", x0] => do return .file (← get x0)
-    | .seq [.atom "https", x0, x1, x2, x3, x4] => do return .https (← get x0) (← get x1) (← get x2) (← get x3) (← get x4)
     | _ => none
 
 instance : Wire Destination where
@@ -277,34 +261,8 @@ instance : Wire SinkTy where
     | .seq [x0, x1, x2] => do return ⟨(← get x0), (← get x1), (← get x2)⟩
     | _ => none
 
-instance : Wire LinkTarget where
-  put
-    | ⟨x0, x1, x2, x3, x4⟩ => .seq [.atom "link-target", put x0, put x1, put x2, put x3, put x4]
-  get
-    | .seq [.atom "link-target", x0, x1, x2, x3, x4] => do return ⟨(← get x0), (← get x1), (← get x2), (← get x3), (← get x4)⟩
-    | _ => none
 
-instance : Wire PageMeta where
-  put
-    | .stop => .atom "stop"
-    | .hasMore x0 => .seq [.atom "has-more", put x0]
-    | .cursor x0 => .seq [.atom "cursor", put x0]
-    | .link x0 => .seq [.atom "link", put x0]
-    | .malformedMeta => .atom "malformed-meta"
-  get
-    | .atom "stop" => some .stop
-    | .seq [.atom "has-more", x0] => do return .hasMore (← get x0)
-    | .seq [.atom "cursor", x0] => do return .cursor (← get x0)
-    | .seq [.atom "link", x0] => do return .link (← get x0)
-    | .atom "malformed-meta" => some .malformedMeta
-    | _ => none
 
-instance : Wire RequestEvent where
-  put
-    | ⟨x0, x1, x2, x3⟩ => .seq [.atom "req", put x0, put x1, put x2, put x3]
-  get
-    | .seq [.atom "req", x0, x1, x2, x3] => do return ⟨(← get x0), (← get x1), (← get x2), (← get x3)⟩
-    | _ => none
 
 def putPayload : Payload → Sx
   | .none => .atom "none"
@@ -526,11 +484,9 @@ instance : Wire Plan where
 instance : Wire Fake where
   put
     | .rows x0 x1 => .seq [.atom "rows", put x0, put x1]
-    | .pages x0 x1 => .seq [.atom "pages", put x0, put x1]
     | .secret x0 x1 => .seq [.atom "secret", put x0, put x1]
   get
     | .seq [.atom "rows", x0, x1] => do return .rows (← get x0) (← get x1)
-    | .seq [.atom "pages", x0, x1] => do return .pages (← get x0) (← get x1)
     | .seq [.atom "secret", x0, x1] => do return .secret (← get x0) (← get x1)
     | _ => none
 
@@ -549,7 +505,7 @@ instance : Wire Test where
   get
     | .seq [x0, x1, x2] => do
       let v : Test := ⟨(← get x0), (← get x1), (← get x2)⟩
-      guard (v.fakes.map fun | .secret k _ => Sum.inl k | .rows i _ | .pages i _ => Sum.inr i).Nodup
+      guard (v.fakes.map fun | .secret k _ => Sum.inl k | .rows i _ => Sum.inr i).Nodup
       return v
     | _ => none
 
@@ -579,13 +535,11 @@ instance : Wire Grant where
     | .allowRead x0 x1 => .seq [.atom "allow-read", put x0, putSet x1]
     | .allowWrite x0 x1 => .seq [.atom "allow-write", put x0, putSet x1]
     | .allowExport x0 x1 => .seq [.atom "allow-export", put x0, putSet x1]
-    | .allowHttps x0 x1 x2 x3 x4 => .seq [.atom "allow-https", put x0, put x1, put x2, putSet x3, putSet x4]
     | .allowSecret x0 => .seq [.atom "allow-secret", put x0]
   get
     | .seq [.atom "allow-read", x0, x1] => do return .allowRead (← get x0) (← get x1)
     | .seq [.atom "allow-write", x0, x1] => do return .allowWrite (← get x0) (← get x1)
     | .seq [.atom "allow-export", x0, x1] => do return .allowExport (← get x0) (← get x1)
-    | .seq [.atom "allow-https", x0, x1, x2, x3, x4] => do return .allowHttps (← get x0) (← get x1) (← get x2) (← get x3) (← get x4)
     | .seq [.atom "allow-secret", x0] => do return .allowSecret (← get x0)
     | _ => none
 
@@ -593,7 +547,6 @@ def grantIdentity : Grant → Grant
   | .allowRead x _ => .allowRead x []
   | .allowWrite x _ => .allowWrite x []
   | .allowExport x _ => .allowExport x []
-  | .allowHttps h p k _ _ => .allowHttps h p k [] []
   | .allowSecret k => .allowSecret k
 
 instance : Wire Context where
@@ -626,20 +579,12 @@ instance : Wire Record where
     | .seq [.atom "invalid", x0, x1] => do return .invalid (← get x0) (← get x1)
     | _ => none
 
-instance : Wire Page where
-  put
-    | ⟨x0, x1⟩ => .seq [.atom "page", put x0, put x1]
-  get
-    | .seq [.atom "page", x0, x1] => do return ⟨(← get x0), (← get x1)⟩
-    | _ => none
 
 instance : Wire Input where
   put
     | .rowsInput x0 x1 => .seq [.atom "rows-input", put x0, put x1]
-    | .pagesInput x0 x1 => .seq [.atom "pages-input", put x0, put x1]
   get
     | .seq [.atom "rows-input", x0, x1] => do return .rowsInput (← get x0) (← get x1)
-    | .seq [.atom "pages-input", x0, x1] => do return .pagesInput (← get x0) (← get x1)
     | _ => none
 
 instance : Wire Environment where
@@ -648,7 +593,7 @@ instance : Wire Environment where
   get
     | .seq [x0, x1, x2] => do
       let e := Environment.mk (← get x0) (← get x1) (← get x2)
-      guard (e.inputs.map fun | .rowsInput i _ | .pagesInput i _ => i).Nodup
+      guard (e.inputs.map fun | .rowsInput i _ => i).Nodup
       guard (e.permutations.map fun (i,n,_) => (i,n)).Nodup
       guard (e.macs.map fun m => (m.key,m.version,m.field,m.value)).Nodup
       return e
@@ -670,15 +615,15 @@ instance : Wire Intent where
 
 instance : Wire Result where
   put
-    | .ok x0 x1 x2 x3 => .seq [.atom "ok", .atom "2.0", put x0, put x1, put x2, put x3]
+    | .ok x0 x1 x2 => .seq [.atom "ok", .atom "2.0", put x0, put x1, put x2]
     | .error x0 x1 => .seq [.atom "error", .atom "2.0", put x0, put x1]
   get
-    | .seq [.atom "ok", .atom "2.0", x0, x1, x2, x3] => do
+    | .seq [.atom "ok", .atom "2.0", x0, x1, x2] => do
       let bags : List Bag ← get x0
-      let intents : List Intent ← get x2
+      let intents : List Intent ← get x1
       guard (bags.map Prod.fst).Nodup
       guard (intents.map Intent.sink).Nodup
-      return .ok bags (← get x1) intents (← get x3)
+      return .ok bags intents (← get x2)
     | .seq [.atom "error", .atom "2.0", x0, x1] => do return .error (← get x0) (← get x1)
     | _ => none
 

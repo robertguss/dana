@@ -40,7 +40,7 @@ fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io
     Ok(())
 }
 
-fn request(mode: &str, pages: &str) -> String {
+fn request() -> String {
     let tags = "(\"ferpa\" \"financial\" \"health\" \"pii\" \"secret\")";
     let l = "(() untrusted)";
     let ok = format!(
@@ -55,111 +55,15 @@ fn request(mode: &str, pages: &str) -> String {
         field("column", "text"),
         field("error_kind", "text")
     );
-    let endpoint = "\"example.org\" \"/items\" ()";
     let source = format!(
-        "(\"s\" ((https {endpoint} {mode} ()) {ok} ({bad})) ((\"id\" \"id\" (int false) (() trusted) current false ())) ())"
+        "(\"s\" ((file \"source.jsonl\") {ok} ({bad})) ((\"id\" \"id\" (int false) (() trusted) current false ())) ())"
     );
     let program = format!(
         "(dana-ir 2.0 {tags} ({source}) ((p {ok} (read 0 ok)) (p {bad} (read 0 bad))) () ())"
     );
     format!(
-        "(eval 2.0 {program} (5 false false ((allow-https {endpoint} (\"next\") ())) () ()) (((pages-input 0 ({pages}))) () ()) ())\n"
+        "(eval 2.0 {program} (5 false false ((allow-read (file \"source.jsonl\") ())) () ()) (((rows-input 0 ())) () ()) ())\n"
     )
-}
-
-#[test]
-fn page_traces() -> std::io::Result<()> {
-    let numbered = "(page-number \"p\" 10 \"items\" \"more\" 2)";
-    let cursor = "(cursor \"after\" \"items\" \"token\" 3)";
-    let link = "(link-header \"items\" 2)";
-    let single = "(single \"items\")";
-    let first = "((\"p\" \"1\") (\"per_page\" \"10\"))";
-    let second = "((\"p\" \"2\") (\"per_page\" \"10\"))";
-    for (mode, pages, queries) in [
-        (numbered, "(page () (has-more false))", vec![first]),
-        (
-            numbered,
-            "(page () (has-more true)) (page () (has-more false))",
-            vec![first, second],
-        ),
-        (single, "(page () stop)", vec!["()"]),
-        (
-            cursor,
-            "(page () (cursor (\"a&b\"))) (page () (cursor ()))",
-            vec!["()", "((\"after\" \"a&b\"))"],
-        ),
-        (
-            link,
-            "(page () (link ((link-target \"https\" \"example.org\" 443 \"/items\" ((\"next\" \"2\")))))) (page () (link ()))",
-            vec!["()", "((\"next\" \"2\"))"],
-        ),
-    ] {
-        let events = queries
-            .iter()
-            .map(|q| format!("(req 0 \"example.org\" \"/items\" {q})"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        compare(
-            &request(mode, pages),
-            "ok\n",
-            &format!("(ok 2.0 ((0 ()) (1 ())) ({events}) () ())\n"),
-        )?;
-    }
-    for (mode, pages) in [
-        (
-            numbered,
-            "(page () (has-more true)) (page () (has-more true))",
-        ),
-        (numbered, "(page () (has-more true))"),
-        (numbered, "(page () malformed-meta)"),
-        (single, ""),
-        (single, "(page () stop) (page () stop)"),
-        (
-            cursor,
-            "(page () (cursor (\"a\"))) (page () (cursor (\"a\")))",
-        ),
-        (cursor, "(page () (cursor (\"\\u000a\")))"),
-        (
-            link,
-            "(page () (link ((link-target \"https\" \"other.org\" 443 \"/items\" ((\"next\" \"2\"))))))",
-        ),
-    ] {
-        compare(
-            &request(mode, pages),
-            "ok\n",
-            "(error 2.0 pagination (() untrusted))\n",
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
-fn later_requests_are_independent_of_earlier_rejection() -> dana::ir::Parsed<()> {
-    use dana::ir::*;
-    let mut r =
-        decode::<Request>(request("(single \"items\")", "(page () malformed-meta)").as_bytes())?;
-    let mut s = r.0.1[0].clone();
-    s.0 = "second".into();
-    s.1.1.0[0].3.1.clear();
-    if let Some(b) = &mut s.1.2 {
-        for f in &mut b.0 {
-            f.3.1.clear()
-        }
-    }
-    r.0.1.push(s);
-    r.2.0
-        .push(Input::PagesInput(1, vec![Page(vec![], PageMeta::Stop)]));
-    let mut failed = vec![];
-    assert!(matches!(
-        dana::oracle::eval(r.clone(), &mut failed),
-        Result::Error(Code::Pagination, _)
-    ));
-    r.2.0[0] = Input::PagesInput(0, vec![Page(vec![], PageMeta::Stop)]);
-    let mut passed = vec![];
-    assert!(matches!(dana::oracle::eval(r, &mut passed), Result::Ok(..)));
-    assert_eq!(failed, passed);
-    assert_eq!(failed.len(), 2);
-    Ok(())
 }
 
 fn closed(ty: dana::ir::Base, term: dana::ir::Term) -> dana::ir::Expr {
@@ -174,7 +78,7 @@ fn closed(ty: dana::ir::Base, term: dana::ir::Term) -> dana::ir::Expr {
 }
 
 #[test]
-fn randomized_scalar_and_page_jobs() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn randomized_scalar_and_file_jobs() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
     let mut state = 0x5371_a95b_24e8_f62du64;
     let mut next = || {
@@ -217,8 +121,7 @@ fn randomized_scalar_and_page_jobs() -> std::result::Result<(), Box<dyn std::err
         if invalid {
             assertion.1.0.push("pii".into())
         }
-        let mut r = decode::<Request>(request("(single \"items\")", "(page () stop)").as_bytes())
-            .map_err(|_| "fixture")?;
+        let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
         r.0.4.push(Test(
             format!("case {i}"),
             vec![],
@@ -232,29 +135,13 @@ fn randomized_scalar_and_page_jobs() -> std::result::Result<(), Box<dyn std::err
                 Payload::Int(sample(next())),
             )])
         }
-        r.2.0[0] = Input::PagesInput(
-            0,
-            vec![Page(
-                rows.iter().cloned().map(Record::Row).collect(),
-                PageMeta::Stop,
-            )],
-        );
+        r.2.0[0] = Input::RowsInput(0, rows.iter().cloned().map(Record::Row).collect());
         let expected = if invalid {
             Result::Error(Code::Invalid, check::bottom())
         } else if want.is_none() {
             Result::Error(Code::Arithmetic, Label(vec![], Trust::Untrusted))
         } else {
-            Result::Ok(
-                vec![(0, rows), (1, vec![])],
-                vec![RequestEvent(
-                    0,
-                    "example.org".into(),
-                    "/items".into(),
-                    vec![],
-                )],
-                vec![],
-                vec![true],
-            )
+            Result::Ok(vec![(0, rows), (1, vec![])], vec![], vec![true])
         };
         compare(
             &String::from_utf8(encode(&r))?,
@@ -290,8 +177,7 @@ fn field(f: &dana::ir::Field) -> dana::ir::Expr {
 #[test]
 fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
-    let mut r = decode::<Request>(request("(single \"items\")", "(page () stop)").as_bytes())
-        .map_err(|_| "fixture")?;
+    let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
     let p = &mut r.0;
     let x = field(&p.2[0].0.0[0]);
     let aggs = vec![
@@ -364,8 +250,8 @@ fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Err
             .iter()
             .map(|&n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
             .collect();
-        r.2.0[0] = Input::PagesInput(0, vec![Page(rows, PageMeta::Stop)]);
-        let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+        r.2.0[0] = Input::RowsInput(0, rows);
+        let expected = dana::oracle::eval(r.clone());
         if values == [i64::MAX, 1] {
             assert!(matches!(expected, Result::Error(Code::Arithmetic, _)))
         } else {
@@ -394,8 +280,7 @@ fn reductions_and_relations() -> std::result::Result<(), Box<dyn std::error::Err
 fn suppression_is_complementary_without_approval()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     use dana::ir::*;
-    let mut r = decode::<Request>(request("(single \"items\")", "(page () stop)").as_bytes())
-        .map_err(|_| "fixture")?;
+    let mut r = decode::<Request>(request().as_bytes()).map_err(|_| "fixture")?;
     r.0.1[0].2[0].5 = true;
     let x = field(&r.0.2[0].0.0[0]);
     let group = Expr(
@@ -422,8 +307,8 @@ fn suppression_is_complementary_without_approval()
         .into_iter()
         .map(|n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
         .collect();
-    r.2.0[0] = Input::PagesInput(0, vec![Page(rows, PageMeta::Stop)]);
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    r.2.0[0] = Input::RowsInput(0, rows);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("suppression rejected".into());
     };
@@ -464,8 +349,7 @@ fn parity(
 }
 
 fn base_request() -> std::result::Result<dana::ir::Request, &'static str> {
-    dana::ir::decode(request("(single \"items\")", "(page () stop)").as_bytes())
-        .map_err(|_| "fixture")
+    dana::ir::decode(request().as_bytes()).map_err(|_| "fixture")
 }
 
 #[test]
@@ -527,12 +411,7 @@ fn database_admission_and_grants() -> std::result::Result<(), Box<dyn std::error
     ));
     parity(
         &r,
-        Result::Ok(
-            vec![(0, rows.clone())],
-            vec![],
-            vec![Intent(0, rows)],
-            vec![],
-        ),
+        Result::Ok(vec![(0, rows.clone())], vec![Intent(0, rows)], vec![]),
     )?;
     r.1.3.clear();
     parity(&r, Result::Error(Code::Denied, l))?;
@@ -578,15 +457,12 @@ fn protected_assertions_and_invalid_pivot() -> std::result::Result<(), Box<dyn s
         Op::Wider(j, "kind".into(), "v".into(), vec!["other".into()]),
     )
     .map_err(|_| "wider")?;
-    r.2.0[0] = Input::PagesInput(
+    r.2.0[0] = Input::RowsInput(
         0,
-        vec![Page(
-            vec![Record::Row(vec![Value(
-                ScalarTy(Base::Int, false),
-                Payload::Int(1),
-            )])],
-            PageMeta::Stop,
-        )],
+        vec![Record::Row(vec![Value(
+            ScalarTy(Base::Int, false),
+            Payload::Int(1),
+        )])],
     );
     parity(&r, Result::Error(Code::Pivot, l))?;
     Ok(())
@@ -602,10 +478,7 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     let s = &mut r.0.1[0];
     s.2[0].3 = l.clone();
     s.1.1.0[0].2 = l.clone();
-    if let Adapter::Https(_, _, _, _, ts) = &mut s.1.0 {
-        *ts = tags.clone()
-    }
-    if let Grant::AllowHttps(_, _, _, _, ts) = &mut r.1.3[0] {
+    if let Grant::AllowRead(_, ts) = &mut r.1.3[0] {
         *ts = tags.clone()
     }
     let b = s.1.2.as_mut().ok_or("bad")?;
@@ -620,10 +493,7 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     r.0.2[0].0 = s.1.1.clone();
     r.0.2[1].0 = b.clone();
     let v = Value(ScalarTy(Base::Int, false), Payload::Int(11));
-    r.2.0[0] = Input::PagesInput(
-        0,
-        vec![Page(vec![Record::Row(vec![v.clone()])], PageMeta::Stop)],
-    );
+    r.2.0[0] = Input::RowsInput(0, vec![Record::Row(vec![v.clone()])]);
     r.1.3.push(Grant::AllowSecret("k".into()));
     let j = append(&mut r.0, Op::Pseudonymize(0, "id".into(), "k".into(), 1)).map_err(|_| "mac")?;
     let k = append(&mut r.0, Op::Shuffle(j)).map_err(|_| "shuffle")?;
@@ -639,7 +509,7 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     r.2.1.push((k, 1, vec![0]));
     r.2.2
         .push(MacEntry("k".into(), 1, "id".into(), v, [0xab; 32]));
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("release rejected".into());
     };
@@ -653,12 +523,7 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
         Transcript::Withheld
     );
     assert_eq!(
-        observe(
-            &r.0,
-            &Result::Error(Code::Pagination, l.clone()),
-            &vec![],
-            true
-        ),
+        observe(&r.0, &Result::Error(Code::Decode, l.clone()), &vec![], true),
         Transcript::Withheld
     );
     parity(&r, expected)?;
@@ -732,11 +597,6 @@ fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn s
     )];
     parity(
         &r,
-        Result::Ok(
-            vec![(0, vec![row(1, 2), row(2, 1)])],
-            vec![],
-            vec![],
-            vec![],
-        ),
+        Result::Ok(vec![(0, vec![row(1, 2), row(2, 1)])], vec![], vec![]),
     )
 }

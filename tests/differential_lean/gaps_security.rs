@@ -136,7 +136,6 @@ fn export_gate_and_post_release_export() -> TestResult {
         &r,
         Result::Ok(
             vec![(0, vec![row.clone()])],
-            vec![],
             vec![Intent(0, vec![row.clone()])],
             vec![],
         ),
@@ -197,7 +196,6 @@ fn export_gate_and_post_release_export() -> TestResult {
                 (0, vec![expected_row.clone()]),
                 (1, vec![expected_row.clone()]),
             ],
-            vec![],
             vec![Intent(0, vec![expected_row])],
             vec![],
         ),
@@ -270,7 +268,6 @@ fn validate_token_discharge_and_unsanitized_csv_control() -> TestResult {
                 (1, vec![d_row]),
                 (2, vec![out_row.clone()]),
             ],
-            vec![],
             vec![Intent(0, vec![out_row])],
             vec![],
         ),
@@ -410,7 +407,6 @@ fn validate_token_discharge_and_unsanitized_csv_control() -> TestResult {
                 (1, vec![p_d]),
                 (2, vec![p_in.clone()]),
             ],
-            vec![],
             vec![Intent(0, vec![p_in])],
             vec![],
         ),
@@ -530,7 +526,7 @@ fn validate_token_discharge_and_unsanitized_csv_control() -> TestResult {
 }
 
 #[test]
-fn runtime_quarantine_file_and_multipage_https() -> TestResult {
+fn runtime_quarantine_file() -> TestResult {
     let mut r = base_request()?;
     let it = ScalarTy(Base::Int, false);
     let tt = ScalarTy(Base::Text, false);
@@ -583,72 +579,6 @@ fn runtime_quarantine_file_and_multipage_https() -> TestResult {
                         qrow(3, "", "shape"),
                         qrow(4, "id", "constraint"),
                     ],
-                ),
-            ],
-            vec![],
-            vec![],
-            vec![],
-        ),
-    )?;
-
-    let mut rh = base_request()?;
-    let mode = Pages::PageNumber("p".into(), 10, "items".into(), "more".into(), 2);
-    rh.0.1[0].1.0 = Adapter::Https(
-        "example.org".into(),
-        "/items".into(),
-        Some("api_cred".into()),
-        mode,
-        vec![],
-    );
-    rh.1.3 = vec![Grant::AllowHttps(
-        "example.org".into(),
-        "/items".into(),
-        Some("wrong_cred".into()),
-        vec![],
-        vec![],
-    )];
-    let p1_row = vec![Value(it, Payload::Int(10))];
-    let p2_row = vec![Value(it, Payload::Int(20))];
-    rh.2.0[0] = Input::PagesInput(
-        0,
-        vec![
-            Page(vec![Record::Row(p1_row.clone())], PageMeta::HasMore(true)),
-            Page(
-                vec![
-                    Record::Invalid("id".into(), "decode".into()),
-                    Record::Row(p2_row.clone()),
-                ],
-                PageMeta::HasMore(false),
-            ),
-        ],
-    );
-    parity(&rh, Result::Error(Code::Denied, bottom()))?;
-    rh.1.3 = vec![Grant::AllowHttps(
-        "example.org".into(),
-        "/items".into(),
-        Some("api_cred".into()),
-        vec![],
-        vec![],
-    )];
-    parity(
-        &rh,
-        Result::Ok(
-            vec![
-                (0, vec![p1_row, p2_row]),
-                (1, vec![qrow(2, "id", "decode")]),
-            ],
-            vec![
-                RequestEvent(
-                    0,
-                    "example.org".into(),
-                    "/items".into(),
-                    vec![("p".into(), "1".into()), ("per_page".into(), "10".into())],
-                ),
-                RequestEvent(
-                    0,
-                    "example.org".into(),
-                    "/items".into(),
-                    vec![("p".into(), "2".into()), ("per_page".into(), "10".into())],
                 ),
             ],
             vec![],

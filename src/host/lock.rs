@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{
-    HostError, Scanner, has_no_controls, is_supported_file_path, is_valid_https_host,
-    is_valid_https_path, validate_source_utf8,
-};
+use super::{HostError, Scanner, has_no_controls, is_supported_file_path, validate_source_utf8};
 use crate::ir::{Base, Trust, Wire, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,7 +89,6 @@ pub struct DbSection {
 pub struct SchemaLock {
     pub databases: BTreeMap<String, DbSection>,
     pub files: BTreeMap<String, EntryLock>,
-    pub https: BTreeMap<(String, String), EntryLock>,
 }
 
 impl SchemaLock {
@@ -102,10 +98,6 @@ impl SchemaLock {
 
     pub fn lookup_file(&self, path: &str) -> Option<&EntryLock> {
         self.files.get(path)
-    }
-
-    pub fn lookup_https(&self, host: &str, path: &str) -> Option<&EntryLock> {
-        self.https.get(&(host.to_owned(), path.to_owned()))
     }
 }
 
@@ -121,7 +113,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
     let mut section_stage: u8 = 0;
     let mut prev_db: Option<String> = None;
     let mut prev_file: Option<String> = None;
-    let mut prev_https: Option<(String, String)> = None;
 
     loop {
         s.skip_ws();
@@ -134,7 +125,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 if section_stage > 0 {
                     return Err(HostError::new(
                         s.line,
-                        "database sections must precede file and https entries",
+                        "database sections must precede file entries",
                     ));
                 }
                 need_space(&mut s)?;
@@ -193,12 +184,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 lock.databases.insert(db_name, DbSection { engine, tables });
             }
             "file" => {
-                if section_stage > 1 {
-                    return Err(HostError::new(
-                        s.line,
-                        "file entries must precede https entries",
-                    ));
-                }
                 section_stage = 1;
                 need_space(&mut s)?;
                 let path = s.read_string()?;
@@ -219,30 +204,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 prev_file = Some(path.clone());
                 let entry = parse_entry_block(&mut s, None)?;
                 lock.files.insert(path, entry);
-            }
-            "https" => {
-                section_stage = 2;
-                need_space(&mut s)?;
-                let host = s.read_string()?;
-                if !is_valid_https_host(&host) {
-                    return Err(HostError::new(s.line, "invalid https host in lock"));
-                }
-                need_space(&mut s)?;
-                let path = s.read_string()?;
-                if !is_valid_https_path(&path) {
-                    return Err(HostError::new(s.line, "invalid https path in lock"));
-                }
-                if let Some((ph, pp)) = &prev_https
-                    && (quote(ph), quote(pp)) >= (quote(&host), quote(&path))
-                {
-                    return Err(HostError::new(
-                        s.line,
-                        "https entries must be strictly sorted by host and path",
-                    ));
-                }
-                prev_https = Some((host.clone(), path.clone()));
-                let entry = parse_entry_block(&mut s, None)?;
-                lock.https.insert((host, path), entry);
             }
             other => {
                 return Err(HostError::new(

@@ -13,7 +13,7 @@ mod window_sum;
 use crate::ir::check::*;
 use crate::ir::fixtures::reachable;
 use crate::ir::*;
-use crate::oracle::{admission, pagination, scalar::eval_expr};
+use crate::oracle::{admission, scalar::eval_expr};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 pub use crate::vm::live::execute_live_program;
 pub use crate::vm::plan_exec::{LiveHost, LiveSinkWriter, SourceCallbacks, sanitize_formula};
@@ -21,10 +21,8 @@ pub use crate::vm::stream::VmError;
 
 fn run_vm_fixture(
     p: &Program,
-    c: &Context,
     test: &Test,
     env: Environment,
-    events: &mut Vec<RequestEvent>,
     outcome: &mut Label,
     batch_size: usize,
 ) -> Parsed<()> {
@@ -35,7 +33,7 @@ fn run_vm_fixture(
         let Some(fake) = test
             .1
             .iter()
-            .find(|f| matches!(f, Fake::Rows(j, _) | Fake::Pages(j, _) if *j == i))
+            .find(|f| matches!(f, Fake::Rows(j, _) if *j == i))
         else {
             continue;
         };
@@ -48,22 +46,6 @@ fn run_vm_fixture(
                     .collect::<Vec<_>>();
                 require(expected == records)?;
                 admission::admit(s, records.into_iter())?
-            }
-            (Fake::Pages(_, raw), Some(Input::PagesInput(j, pages))) if i == j => {
-                require(raw.len() == pages.len())?;
-                let Adapter::Https(h, path, _, mode, _) = &s.1.0 else {
-                    return Err(Code::Invalid);
-                };
-                pagination::paginate(
-                    i,
-                    h,
-                    path,
-                    mode,
-                    https_keys(c, &s.1.0, &s.1.1.4)?,
-                    pages.iter().map(|p| &p.1),
-                    events,
-                )?;
-                admission::admit(s, pages.into_iter().flat_map(|p| p.0))?
             }
             _ => return Err(Code::Invalid),
         };
@@ -120,29 +102,19 @@ fn fixture_table(rows: &[Vec<Expr>], t: &TableTy) -> Parsed<Vec<Vec<Value>>> {
         .collect()
 }
 
-pub fn eval(req: Request, events: &mut Vec<RequestEvent>) -> Result {
-    eval_with_batch_size(req, events, DEFAULT_BATCH_SIZE)
+pub fn eval(req: Request) -> Result {
+    eval_with_batch_size(req, DEFAULT_BATCH_SIZE)
 }
 
-pub fn eval_with_batch_size(
-    Request(p, c, env, tests): Request,
-    events: &mut Vec<RequestEvent>,
-    batch_size: usize,
-) -> Result {
-    events.clear();
+pub fn eval_with_batch_size(Request(p, c, env, tests): Request, batch_size: usize) -> Result {
     if let Err(code) = check(&p, Some(&c)) {
         return Result::Error(code, bottom());
     }
     if env.0.len() != p.1.len() || tests.len() != p.4.len() {
         return Result::Error(Code::Invalid, bottom());
     }
-    for (i, (s, input)) in p.1.iter().zip(&env.0).enumerate() {
-        let index = match (&s.1.0, input) {
-            (Adapter::Https(..), Input::PagesInput(j, _))
-            | (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(j, _)) => *j,
-            _ => return Result::Error(Code::Invalid, bottom()),
-        };
-        if index != i {
+    for (i, Input::RowsInput(index, _)) in env.0.iter().enumerate() {
+        if *index != i {
             return Result::Error(Code::Invalid, bottom());
         }
     }
@@ -151,22 +123,9 @@ pub fn eval_with_batch_size(
     let mut failure = None;
     let mut outcome = bottom();
 
-    for (i, (s, input)) in p.1.iter().zip(env.0).enumerate() {
+    for (s, Input::RowsInput(_, records)) in p.1.iter().zip(env.0) {
         outcome = outcome.join(&s.1.1.4);
-        let admitted = match (&s.1.0, input) {
-            (Adapter::Https(h, path, _, mode, _), Input::PagesInput(_, pages)) => {
-                let keys = match https_keys(&c, &s.1.0, &s.1.1.4) {
-                    Ok(k) => k,
-                    Err(e) => return Result::Error(e, bottom()),
-                };
-                pagination::paginate(i, h, path, mode, keys, pages.iter().map(|p| &p.1), events)
-                    .and_then(|()| admission::admit(s, pages.into_iter().flat_map(|p| p.0)))
-            }
-            (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(_, records)) => {
-                admission::admit(s, records.into_iter())
-            }
-            _ => return Result::Error(Code::Invalid, bottom()),
-        };
+        let admitted = admission::admit(s, records.into_iter());
         match admitted {
             Ok([ok_rows, bad_rows]) => {
                 let ok_b = ColumnBatch::from_rows(&s.1.1.0, &ok_rows, batch_size);
@@ -188,7 +147,7 @@ pub fn eval_with_batch_size(
             .zip(tests)
             .map(|(t, env)| {
                 let mut label = bottom();
-                let result = run_vm_fixture(&p, &c, t, env, events, &mut label, batch_size);
+                let result = run_vm_fixture(&p, t, env, &mut label, batch_size);
                 (label, result)
             })
             .collect();
@@ -235,5 +194,5 @@ pub fn eval_with_batch_size(
         }
     }
 
-    Result::Ok(bags, events.clone(), intents, vec![true; p.4.len()])
+    Result::Ok(bags, intents, vec![true; p.4.len()])
 }

@@ -29,29 +29,11 @@ pub fn identifier(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
-pub fn https_keys<'a>(ctx: &'a Context, adapter: &Adapter, label: &Label) -> Parsed<&'a [String]> {
-    let Adapter::Https(h, p, c, _, allows) = adapter else {
-        return Err(Code::Invalid);
-    };
-    let mut grants = ctx.3.iter().filter_map(|g| match g {
-        Grant::AllowHttps(a, b, d, keys, tags) if (a, b, d) == (h, p, c) => Some((keys, tags)),
-        _ => None,
-    });
-    let (keys, tags) = grants.next().ok_or(Code::Denied)?;
-    require(grants.next().is_none())?;
-    if !label.within(tags) || !label.within(allows) {
-        return Err(Code::Denied);
-    }
-    Ok(keys)
-}
 pub(crate) fn grant_identity(g: &Grant) -> Grant {
     match g {
         Grant::AllowRead(t, _) => Grant::AllowRead(t.clone(), vec![]),
         Grant::AllowWrite(t, _) => Grant::AllowWrite(t.clone(), vec![]),
         Grant::AllowExport(t, _) => Grant::AllowExport(t.clone(), vec![]),
-        Grant::AllowHttps(h, p, k, ..) => {
-            Grant::AllowHttps(h.clone(), p.clone(), k.clone(), vec![], vec![])
-        }
         Grant::AllowSecret(_) => g.clone(),
     }
 }

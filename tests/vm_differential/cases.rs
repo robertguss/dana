@@ -188,25 +188,19 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
     let rs_t = &reg_unit.program.1[0].1.1;
     let reg_env = Environment(
         vec![
-            Input::PagesInput(
+            Input::RowsInput(
                 0,
                 vec![
-                    Page(
-                        vec![Record::Row(vec![
-                            Value(field_ty(rs_t, 0), Payload::Int(1)),
-                            Value(field_ty(rs_t, 1), Payload::Text("a@x.org".into())),
-                            Value(field_ty(rs_t, 2), Payload::Text("CS".into())),
-                        ])],
-                        PageMeta::HasMore(true),
-                    ),
-                    Page(
-                        vec![Record::Row(vec![
-                            Value(field_ty(rs_t, 0), Payload::Int(2)),
-                            Value(field_ty(rs_t, 1), Payload::Text("B@X.ORG".into())),
-                            Value(field_ty(rs_t, 2), Payload::Text(" Math ".into())),
-                        ])],
-                        PageMeta::HasMore(false),
-                    ),
+                    Record::Row(vec![
+                        Value(field_ty(rs_t, 0), Payload::Int(1)),
+                        Value(field_ty(rs_t, 1), Payload::Text("a@x.org".into())),
+                        Value(field_ty(rs_t, 2), Payload::Text("CS".into())),
+                    ]),
+                    Record::Row(vec![
+                        Value(field_ty(rs_t, 0), Payload::Int(2)),
+                        Value(field_ty(rs_t, 1), Payload::Text("B@X.ORG".into())),
+                        Value(field_ty(rs_t, 2), Payload::Text(" Math ".into())),
+                    ]),
                 ],
             ),
             Input::RowsInput(
@@ -419,7 +413,7 @@ sink o = stdout from p
             reg_unit.context,
             Environment(
                 vec![
-                    Input::PagesInput(0, vec![Page(vec![], PageMeta::MalformedMeta)]),
+                    Input::RowsInput(0, vec![Record::Invalid("email".into(), "decode".into())]),
                     Input::RowsInput(1, vec![]),
                 ],
                 vec![],

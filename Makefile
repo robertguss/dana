@@ -79,8 +79,6 @@ check-phase5: lean-bin
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 	cargo build --locked --bin dana
-	cargo test --locked --test pagination
-	cargo test --locked --test https_client
 	cargo test --locked --test mcp_firewall
 	cargo test --locked --test pilots_wts
 	python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test

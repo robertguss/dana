@@ -5,7 +5,6 @@ use crate::{
         Diagnostic, Span,
         ast::*,
         grain,
-        literal::parse_pos_usize,
         types::{ExprLowerCtx, check_expr_ty},
     },
     host::{
@@ -13,8 +12,8 @@ use crate::{
         policy::Policy,
     },
     ir::{
-        Adapter, Arm, Base, ColGrain, Column, Field, Gen, Grain, Label, Op, Pages, Plan, Program,
-        Risk, ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
+        Adapter, Arm, Base, ColGrain, Column, Field, Gen, Grain, Label, Op, Plan, Program, Risk,
+        ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,25 +50,6 @@ pub(super) fn precheck_source_grants(
                         Some(s.span),
                         format!("missing or insufficient allow read grant for file \"{path}\""),
                     ));
-                }
-            }
-            InputSpec::Https {
-                host,
-                path,
-                auth_secret,
-                ..
-            } => {
-                let key = (host.clone(), path.clone(), auth_secret.clone());
-                if !policy.https.contains_key(&key) {
-                    let msg = match auth_secret {
-                        Some(c) => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" with credential \"{c}\""
-                        ),
-                        None => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" none"
-                        ),
-                    };
-                    return Err(Diagnostic::new("E0203", Some(s.span), msg));
                 }
             }
         }
@@ -223,9 +203,6 @@ pub(super) fn validate_test_bindings(p: &Program, t: &Test, span: Span) -> Resul
         match &p.2[i].1 {
             Op::Read(j, _) => {
                 sources.insert(*j);
-                if let Adapter::Https(_, _, Some(key), ..) = &p.1[*j].1.0 {
-                    secrets.insert(key.as_str());
-                }
             }
             Op::Pseudonymize(_, _, key, _) => {
                 secrets.insert(key.as_str());
@@ -235,7 +212,7 @@ pub(super) fn validate_test_bindings(p: &Program, t: &Test, span: Span) -> Resul
     }
     for f in &t.1 {
         match f {
-            crate::ir::Fake::Rows(j, _) | crate::ir::Fake::Pages(j, _) => {
+            crate::ir::Fake::Rows(j, _) => {
                 if !sources.remove(j) {
                     return Err(Diagnostic::new(
                         "E0301",
@@ -289,7 +266,6 @@ pub(super) fn lock_entry_for_source<'a>(
     let entry = match &s.input {
         InputSpec::Db { conn, table, .. } => lock.lookup_db(&conn.name, table),
         InputSpec::File { path, .. } => lock.lookup_file(path),
-        InputSpec::Https { host, path, .. } => lock.lookup_https(host, path),
     };
     entry.ok_or_else(|| {
         Diagnostic::new(
@@ -392,7 +368,6 @@ pub(super) fn build_source(
     }
 
     let is_db = matches!(s.input, InputSpec::Db { .. });
-    let is_https = matches!(s.input, InputSpec::Https { .. });
 
     let mut columns = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
@@ -555,7 +530,7 @@ pub(super) fn build_source(
     let row_floor = Label(row_tags, Trust::Trusted);
     let order_floor = Label(order_tags, Trust::Trusted);
 
-    let mut ok_ty = if is_db {
+    let ok_ty = if is_db {
         let mut t = TableTy(
             fields,
             row_floor,
@@ -577,12 +552,7 @@ pub(super) fn build_source(
         let mem = row_floor.join(&all_cols);
         let ord = order_floor.join(&all_cols);
         let mut t = TableTy(fields, mem, ord, grain, Label(Vec::new(), Trust::Trusted));
-        let outcome = if is_https {
-            t.all().join(&Label(Vec::new(), Trust::Untrusted))
-        } else {
-            t.all()
-        };
-        t.4 = outcome;
+        t.4 = t.all();
         t
     };
 
@@ -611,71 +581,9 @@ pub(super) fn build_source(
         ))
     };
 
-    ok_ty.4 = if is_https {
-        ok_ty.all().join(&Label(Vec::new(), Trust::Untrusted))
-    } else {
-        ok_ty.all()
-    };
-
     let adapter = match &s.input {
         InputSpec::Db { conn, table, .. } => Adapter::Db(conn.name.clone(), table.clone()),
         InputSpec::File { path, .. } => Adapter::File(path.clone()),
-        InputSpec::Https {
-            host,
-            path,
-            auth_secret,
-            paginate,
-            allows,
-            ..
-        } => {
-            let pages = match paginate {
-                PagesSpec::Single { items, .. } => Pages::Single(items.clone()),
-                PagesSpec::PageNumber {
-                    param,
-                    per_page,
-                    items,
-                    has_more,
-                    max_pages,
-                    span,
-                } => Pages::PageNumber(
-                    param.clone(),
-                    parse_pos_usize(&per_page.raw, Some(*span))?,
-                    items.clone(),
-                    has_more.clone(),
-                    parse_pos_usize(&max_pages.raw, Some(*span))?,
-                ),
-                PagesSpec::Cursor {
-                    param,
-                    items,
-                    next,
-                    max_pages,
-                    span,
-                } => Pages::Cursor(
-                    param.clone(),
-                    items.clone(),
-                    next.clone(),
-                    parse_pos_usize(&max_pages.raw, Some(*span))?,
-                ),
-                PagesSpec::LinkHeader {
-                    items,
-                    max_pages,
-                    span,
-                } => {
-                    Pages::LinkHeader(items.clone(), parse_pos_usize(&max_pages.raw, Some(*span))?)
-                }
-            };
-            let mut allows_tags = allows
-                .as_ref()
-                .map_or_else(Vec::new, |xs| xs.iter().map(|i| i.name.clone()).collect());
-            sort_wire_set(&mut allows_tags);
-            Adapter::Https(
-                host.clone(),
-                path.clone(),
-                auth_secret.clone(),
-                pages,
-                allows_tags,
-            )
-        }
     };
 
     Ok(Source(

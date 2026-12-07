@@ -61,3 +61,5 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 | `T10` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
 | `T11` | 48 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
 | `T12` | 31 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+
+The table and scores describe the original 0.8.0 evaluation. In the current self-test harness, T05–T07 read staged JSONL and use file doubles. They still cover roster upsert and quarantine, course filtering, and stable event deduplication.

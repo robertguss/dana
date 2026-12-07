@@ -153,7 +153,7 @@ pub fn check_source(
     integrity::check(&checked, policy)?;
     grain::check(&checked.program, &checked.meta)?;
     policy::check_and_finalize(&mut checked, policy, lock)?;
-    let test_envs = doubles::build_test_envs(&ast, &checked.program, &checked.context)?;
+    let test_envs = doubles::build_test_envs(&ast, &checked.program)?;
     Ok(CheckedUnit {
         program: checked.program,
         context: checked.context,
@@ -168,12 +168,11 @@ pub fn run_tests(
     lock: Option<&SchemaLock>,
 ) -> Result<TestSummary, Diagnostic> {
     let unit = check_source(bytes, policy, lock)?;
-    let mut events = Vec::new();
-    let res = crate::oracle::eval_tests(&unit.program, &unit.context, unit.test_envs, &mut events);
+    let res = crate::oracle::eval_tests(&unit.program, &unit.context, unit.test_envs);
     let total = unit.program.4.len();
     let empty_tags = Vec::new();
     match res {
-        EvalResult::Ok(_, _, _, ref passes) if passes.iter().all(|&b| b) => Ok(TestSummary {
+        EvalResult::Ok(_, _, ref passes) if passes.iter().all(|&b| b) => Ok(TestSummary {
             passed: total,
             protected: !crate::ir::integrity::job_outcome(&unit.program).within(&empty_tags),
         }),

@@ -38,7 +38,7 @@ private theorem gather_len_label {ss : List Source} {xs : List SourceResult} {l 
     | nil => simp [gather] at h
     | cons x xs =>
       unfold gather at h
-      cases hx : x.2 with
+      cases hx : x with
       | error _ => simp [hx,throw,throwThe,MonadExceptOf.throw] at h
       | ok rows =>
         simp only [hx] at h
@@ -159,7 +159,7 @@ private theorem checked_sources_idx {p : Program} {ctx : Context}
 theorem prefix_trust {p : Program} {ctx : Context} {tests : List Environment}
     {a b : Environment} {x y : List SourceResult}
     (hchk : check p (some ctx) = .ok ())
-    (hprep₁ : prepareSources p ctx a = some x) (hprep₂ : prepareSources p ctx b = some y)
+    (hprep₁ : prepareSources p a = some x) (hprep₂ : prepareSources p b = some y)
     (htrusted : trustedInputs p.sources a.inputs b.inputs)
     (hperms : a.permutations = b.permutations) (hmacs : a.macs = b.macs)
     (hpt : executionPlanTraces ⟨p,ctx,a,tests⟩ x = executionPlanTraces ⟨p,ctx,b,tests⟩ y) :
@@ -224,7 +224,7 @@ private theorem runPlans_control_eq {p : Program} {ctx : Context} {tests : List 
     {ins₁ ins₂ : List (Rows × Rows)} {o : Label}
     (hchk : check p (some ctx) = .ok ())
     (hct_plans : p.plans.all (planControlTrusted p) = true)
-    (hprep₁ : prepareSources p ctx a = some x) (hprep₂ : prepareSources p ctx b = some y)
+    (hprep₁ : prepareSources p a = some x) (hprep₂ : prepareSources p b = some y)
     (hg₁ : gather p.sources x bottom = .ok (ins₁,o))
     (hg₂ : gather p.sources y bottom = .ok (ins₂,o))
     (hsz₁ : ins₁.length = p.sources.length) (hsz₂ : ins₂.length = p.sources.length)
@@ -387,21 +387,18 @@ theorem integrity_control {p : Program} {ctx : Context} {tests : List Environmen
     {a b : Environment} {x y : List SourceResult}
     (hchk : check p (some ctx) = .ok ())
     (hct : controlTrusted p = true)
-    (hprep₁ : prepareSources p ctx a = some x) (hprep₂ : prepareSources p ctx b = some y)
+    (hprep₁ : prepareSources p a = some x) (hprep₂ : prepareSources p b = some y)
     (htrusted : trustedInputs p.sources a.inputs b.inputs)
     (hdb₁ : dbInputsConform p.sources a.inputs) (hdb₂ : dbInputsConform p.sources b.inputs)
     (hcon : constraintTraces p.sources a.inputs = constraintTraces p.sources b.inputs)
-    (hval : validationEvents ctx p.sources a.inputs = validationEvents ctx p.sources b.inputs)
     (hperms : a.permutations = b.permutations) (hmacs : a.macs = b.macs)
     (hpt : executionPlanTraces ⟨p,ctx,a,tests⟩ x = executionPlanTraces ⟨p,ctx,b,tests⟩ y) :
     let runA := execute ⟨p,ctx,a,tests⟩
     let runB := execute ⟨p,ctx,b,tests⟩
     runA.targets = runB.targets ∧
-    runA.requests = runB.requests ∧
     resultCode runA.result = resultCode runB.result ∧
     interpretingIntentsAgree p (interpretingIntents p runA.result) (interpretingIntents p runB.result) := by
-  obtain ⟨htarg,hreq⟩ := interpreting_control p ctx tests a b x y hprep₁ hprep₂ hval
-  refine ⟨htarg,hreq,?_⟩
+
   simp only [controlTrusted,Bool.and_eq_true] at hct
   obtain ⟨⟨hct_src,hct_plans⟩,hct_sinks⟩ := hct
   unfold execute
@@ -409,6 +406,7 @@ theorem integrity_control {p : Program} {ctx : Context} {tests : List Environmen
   by_cases htl : (tests.length != p.tests.length) = true
   · simp [htl,resultCode,interpretingIntents,emitted,interpretingIntentsAgree]
   · simp only [htl,Bool.false_eq_true,↓reduceIte,hprep₁,hprep₂]
+    refine ⟨trivial,?_⟩
     unfold finish materialize
     have hg := gather_control_eq (l₁ := bottom) (l₂ := bottom) (checked_sources_idx hchk) hct_src htrusted hdb₁ hdb₂ hcon hprep₁ hprep₂
     rcases hg with ⟨e,l₁,l₂,he₁,he₂⟩|⟨ins₁,ins₂,o₁,o₂,hg₁,hg₂,hins⟩
@@ -430,7 +428,7 @@ theorem integrity_control {p : Program} {ctx : Context} {tests : List Environmen
         · have hdeq : d₁ = d₂ := (stage_label_eq hst₁).trans (stage_label_eq hst₂).symm
           subst hdeq
           simp only [hst₁,hst₂]
-          cases testStatus d₁ ((p.tests.zip tests).map fun (t,env) => testRun p ctx t env bottom) with
+          cases testStatus d₁ ((p.tests.zip tests).map fun (t,env) => testRun p t env bottom) with
           | some _ => simp [resultCode,interpretingIntents,emitted,interpretingIntentsAgree]
           | none =>
             refine ⟨rfl,?_⟩
@@ -483,7 +481,7 @@ theorem integrity_control {p : Program} {ctx : Context} {tests : List Environmen
 
 theorem integrity (p ctx tests a b x y)
     (checked : check p (some ctx) = .ok ())
-    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (left : prepareSources p a = some x) (right : prepareSources p b = some y)
     (trusted : trustedInputs p.sources a.inputs b.inputs)
     (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
     safeExecution ⟨p,ctx,a,tests⟩ ∧ safeExecution ⟨p,ctx,b,tests⟩ ∧
@@ -495,16 +493,15 @@ theorem integrity (p ctx tests a b x y)
     (controlTrusted p = true →
       dbInputsConform p.sources a.inputs → dbInputsConform p.sources b.inputs →
       constraintTraces p.sources a.inputs = constraintTraces p.sources b.inputs →
-      validationEvents ctx p.sources a.inputs = validationEvents ctx p.sources b.inputs →
       executionPlanTraces ⟨p,ctx,a,tests⟩ x = executionPlanTraces ⟨p,ctx,b,tests⟩ y →
       let runA := execute ⟨p,ctx,a,tests⟩
       let runB := execute ⟨p,ctx,b,tests⟩
-      runA.targets = runB.targets ∧ runA.requests = runB.requests ∧
+      runA.targets = runB.targets ∧
       resultCode runA.result = resultCode runB.result ∧
       interpretingIntentsAgree p (interpretingIntents p runA.result) (interpretingIntents p runB.result)) :=
   ⟨execution_safe _,execution_safe _,
    fun hpt => prefix_trust checked left right trusted perms macs hpt,
-   fun hct hdb₁ hdb₂ hcon hval hpt =>
-     integrity_control checked hct left right trusted hdb₁ hdb₂ hcon hval perms macs hpt⟩
+   fun hct hdb₁ hdb₂ hcon hpt =>
+     integrity_control checked hct left right trusted hdb₁ hdb₂ hcon perms macs hpt⟩
 
 end DanaCore

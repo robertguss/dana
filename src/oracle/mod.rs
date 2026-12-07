@@ -1,47 +1,27 @@
 #![forbid(unsafe_code)]
-pub mod pagination;
 pub mod plan;
 use crate::ir::{check::*, *};
 
 pub mod admission;
 use admission::admit;
-pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) -> Result {
-    events.clear();
+pub fn eval(Request(p, c, env, tests): Request) -> Result {
     if let Err(code) = check(&p, Some(&c)) {
         return Result::Error(code, bottom());
     }
     if env.0.len() != p.1.len() || tests.len() != p.4.len() {
         return Result::Error(Code::Invalid, bottom());
     }
-    for (i, (s, input)) in p.1.iter().zip(&env.0).enumerate() {
-        let index = match (&s.1.0, input) {
-            (Adapter::Https(..), Input::PagesInput(j, _))
-            | (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(j, _)) => *j,
-            _ => return Result::Error(Code::Invalid, bottom()),
-        };
-        if index != i {
+    for (i, Input::RowsInput(index, _)) in env.0.iter().enumerate() {
+        if *index != i {
             return Result::Error(Code::Invalid, bottom());
         }
     }
     let mut inputs = vec![];
     let mut failure = None;
     let mut outcome = bottom();
-    for (i, (s, input)) in p.1.iter().zip(env.0).enumerate() {
+    for (s, Input::RowsInput(_, records)) in p.1.iter().zip(env.0) {
         outcome = outcome.join(&s.1.1.4);
-        let rows = match (&s.1.0, input) {
-            (Adapter::Https(h, path, _, mode, _), Input::PagesInput(_, pages)) => {
-                let keys = match https_keys(&c, &s.1.0, &s.1.1.4) {
-                    Ok(k) => k,
-                    Err(e) => return Result::Error(e, bottom()),
-                };
-                pagination::paginate(i, h, path, mode, keys, pages.iter().map(|p| &p.1), events)
-                    .and_then(|()| admit(s, pages.into_iter().flat_map(|p| p.0)))
-            }
-            (Adapter::Db(..) | Adapter::File(_), Input::RowsInput(_, records)) => {
-                admit(s, records.into_iter())
-            }
-            _ => return Result::Error(Code::Invalid, bottom()),
-        };
+        let rows = admit(s, records.into_iter());
         match rows {
             Ok(v) => inputs.push(v),
             Err(e) => {
@@ -54,7 +34,7 @@ pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) 
             .zip(tests)
             .map(|(t, env)| {
                 let mut label = bottom();
-                let result = fixtures::run(&p, &c, t, env, events, &mut label);
+                let result = fixtures::run(&p, t, env, &mut label);
                 (label, result)
             })
             .collect::<Vec<_>>();
@@ -85,16 +65,10 @@ pub fn eval(Request(p, c, env, tests): Request, events: &mut Vec<RequestEvent>) 
             return Result::Error(code, outcome);
         }
     }
-    Result::Ok(bags, events.clone(), intents, vec![true; p.4.len()])
+    Result::Ok(bags, intents, vec![true; p.4.len()])
 }
 
-pub fn eval_tests(
-    p: &Program,
-    c: &Context,
-    tests: Vec<Environment>,
-    events: &mut Vec<RequestEvent>,
-) -> Result {
-    events.clear();
+pub fn eval_tests(p: &Program, c: &Context, tests: Vec<Environment>) -> Result {
     if let Err(code) = check(p, Some(c)) {
         return Result::Error(code, bottom());
     }
@@ -104,13 +78,13 @@ pub fn eval_tests(
     let mut outcome = bottom();
     for (t, env) in p.4.iter().zip(tests) {
         let mut label = bottom();
-        let res = fixtures::run(p, c, t, env, events, &mut label);
+        let res = fixtures::run(p, t, env, &mut label);
         outcome = outcome.join(&label);
         if let Err(code) = res {
             return Result::Error(code, outcome);
         }
     }
-    Result::Ok(vec![], events.clone(), vec![], vec![true; p.4.len()])
+    Result::Ok(vec![], vec![], vec![true; p.4.len()])
 }
 
 pub mod aggregate;

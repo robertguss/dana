@@ -17,8 +17,7 @@ use dana::ir::{
     Value, Wire,
 };
 use dana::mcp::McpConfig;
-use dana::net::https::HttpsRuntimeOptions;
-use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config_with_https};
+use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config};
 use dana::runtime::explain::explain_source;
 use dana::runtime::{RunConfig, run_with_config};
 use dana::vm::batch::{ColumnBatch, batches_to_rows};
@@ -227,7 +226,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
     assert!(explain_enr.contains("sql-pushdown(group=p2, db=Seminary, dialect=postgres)"));
     assert!(explain_enr.contains("export_gate=required"));
 
-    let dry = dry_run_with_config_with_https(&cfg_enr, &HttpsRuntimeOptions::default())?;
+    let dry = dry_run_with_config(&cfg_enr)?;
     assert_eq!(dry, PROTECTED_DRY_RUN_ACK);
     assert_no_sentinels("enr-dry-run", &dry, &sentinels);
     assert_no_host_paths("enr-dry-run", &dry, &host_paths);
@@ -240,7 +239,6 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         Some(root.clone()),
         db_bindings,
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
     for tool in ["check", "explain", "test", "dry_run"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "enrollment_report.dana")?;

@@ -1,25 +1,15 @@
 #![forbid(unsafe_code)]
-use super::{
-    Diagnostic,
-    ast::Program as AstProgram,
-    json::{self, Json},
-};
+use super::{Diagnostic, ast::Program as AstProgram};
 use crate::{
     ir::{
-        Adapter, Bag, Context, Environment, Fake, Input, MacEntry, Op, Page, PageMeta, Pages,
-        Permutation, Program, Record, RequestEvent, Source, Value, check::https_keys, fixtures,
+        Bag, Environment, Fake, Input, MacEntry, Op, Permutation, Program, Record, Value, fixtures,
         quote, sha256::hmac_sha256,
     },
-    net::https::link::parse_link_header as shared_parse_link_header,
-    oracle::{admission::admit, pagination, plan, scalar::eval_expr},
+    oracle::{admission::admit, plan, scalar::eval_expr},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn build_test_envs(
-    ast: &AstProgram,
-    p: &Program,
-    ctx: &Context,
-) -> Result<Vec<Environment>, Diagnostic> {
+pub fn build_test_envs(ast: &AstProgram, p: &Program) -> Result<Vec<Environment>, Diagnostic> {
     let mut envs = Vec::with_capacity(p.4.len());
     for (t_idx, test) in p.4.iter().enumerate() {
         let test_span = ast
@@ -38,46 +28,23 @@ pub fn build_test_envs(
             }
         }
         for &plan_idx in &needed {
-            match &p.2[plan_idx].1 {
-                Op::Pseudonymize(_, _, key, _) => {
-                    let Some(val) = secret_map.get(key) else {
-                        return Err(Diagnostic::new(
-                            "E0301",
-                            test_span,
-                            format!("missing fake_secret for pseudonymize key '{key}'"),
-                        ));
-                    };
-                    if val.len() < 32 {
-                        return Err(Diagnostic::new(
-                            "E0301",
-                            test_span,
-                            format!(
-                                "fake_secret for pseudonymize key '{key}' must be at least 32 bytes"
-                            ),
-                        ));
-                    }
+            if let Op::Pseudonymize(_, _, key, _) = &p.2[plan_idx].1 {
+                let Some(val) = secret_map.get(key) else {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        test_span,
+                        format!("missing fake_secret for pseudonymize key '{key}'"),
+                    ));
+                };
+                if val.len() < 32 {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        test_span,
+                        format!(
+                            "fake_secret for pseudonymize key '{key}' must be at least 32 bytes"
+                        ),
+                    ));
                 }
-                Op::Read(j, _) => {
-                    if let Adapter::Https(_, _, Some(cred), _, _) = &p.1[*j].1.0 {
-                        let Some(val) = secret_map.get(cred) else {
-                            return Err(Diagnostic::new(
-                                "E0301",
-                                test_span,
-                                format!("missing fake_secret for https credential '{cred}'"),
-                            ));
-                        };
-                        if crate::net::https::ssrf::validate_bearer_token(val.as_bytes()).is_err() {
-                            return Err(Diagnostic::new(
-                                "E0301",
-                                test_span,
-                                format!(
-                                    "fake_secret for https bearer credential '{cred}' must be non-empty printable ASCII without spaces or control characters"
-                                ),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -90,7 +57,7 @@ pub fn build_test_envs(
             let Some(fake) = test
                 .1
                 .iter()
-                .find(|f| matches!(f, Fake::Rows(j, _) | Fake::Pages(j, _) if *j == s_idx))
+                .find(|f| matches!(f, Fake::Rows(j, _) if *j == s_idx))
             else {
                 continue;
             };
@@ -125,44 +92,6 @@ pub fn build_test_envs(
                         }
                         inputs.push(Input::RowsInput(s_idx, recs));
                     }
-                }
-                Fake::Pages(_, raw_pages) => {
-                    let mut pages = Vec::with_capacity(raw_pages.len());
-                    for raw in raw_pages {
-                        pages.push(frame_https_page(s, raw, test_span)?);
-                    }
-                    if runtime_ok {
-                        let Adapter::Https(h, path, _, mode, _) = &s.1.0 else {
-                            return Err(Diagnostic::new(
-                                "E0301",
-                                test_span,
-                                "expected https source",
-                            ));
-                        };
-                        let keys = https_keys(ctx, &s.1.0, &s.1.1.4).unwrap_or(&[]);
-                        let mut ev: Vec<RequestEvent> = Vec::new();
-                        if pagination::paginate(
-                            s_idx,
-                            h,
-                            path,
-                            mode,
-                            keys,
-                            pages.iter().map(|pg| &pg.1),
-                            &mut ev,
-                        )
-                        .is_ok()
-                        {
-                            let flat = pages.iter().flat_map(|pg| pg.0.iter().cloned());
-                            if let Ok(adm) = admit(s, flat) {
-                                admitted_inputs[s_idx] = adm;
-                            } else {
-                                runtime_ok = false;
-                            }
-                        } else {
-                            runtime_ok = false;
-                        }
-                    }
-                    inputs.push(Input::PagesInput(s_idx, pages));
                 }
                 Fake::Secret(..) => (),
             }
@@ -254,109 +183,4 @@ fn precompute_aux(
             },
         }
     }
-}
-
-pub fn frame_https_page(
-    s: &Source,
-    raw: &str,
-    span: Option<super::Span>,
-) -> Result<Page, Diagnostic> {
-    let Adapter::Https(_, _, _, mode, _) = &s.1.0 else {
-        return Err(Diagnostic::new("E0301", span, "expected https source"));
-    };
-    let page_json = json::parse(raw).map_err(|msg| {
-        Diagnostic::new(
-            "E0301",
-            span,
-            format!("invalid fake_https JSON page: {msg}"),
-        )
-    })?;
-    let body = match mode {
-        Pages::LinkHeader(..) => page_json.obj_get("body").ok_or_else(|| {
-            Diagnostic::new(
-                "E0301",
-                span,
-                "link_header fake_https page requires 'body' object",
-            )
-        })?,
-        _ => &page_json,
-    };
-    if !matches!(body, Json::Object(_)) {
-        return Err(Diagnostic::new(
-            "E0301",
-            span,
-            "fake_https page body must be a JSON object",
-        ));
-    }
-    let items_key = match mode {
-        Pages::Single(k)
-        | Pages::PageNumber(_, _, k, _, _)
-        | Pages::Cursor(_, k, _, _)
-        | Pages::LinkHeader(k, _) => k.as_str(),
-    };
-    let Some(Json::Array(items)) = body.obj_get(items_key) else {
-        return Err(Diagnostic::new(
-            "E0301",
-            span,
-            format!("fake_https page is missing array field '{items_key}'"),
-        ));
-    };
-
-    let expected_raw: BTreeSet<&str> = s.2.iter().map(|c| c.1.as_str()).collect();
-    let mut records = Vec::with_capacity(items.len());
-    for item in items {
-        let Json::Object(pairs) = item else {
-            records.push(Record::Invalid(String::new(), "shape".into()));
-            continue;
-        };
-        let actual_keys: BTreeSet<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-        if actual_keys != expected_raw {
-            records.push(Record::Invalid(String::new(), "shape".into()));
-            continue;
-        }
-        let mut vals = Vec::with_capacity(s.2.len());
-        let mut failed_col = None;
-        for c in &s.2 {
-            let Some((_, v)) = pairs.iter().find(|(k, _)| *k == c.1) else {
-                failed_col = Some(c.0.clone());
-                break;
-            };
-            match json::decode_scalar(v, c.2) {
-                Ok(val) => vals.push(val),
-                Err(_) => {
-                    failed_col = Some(c.0.clone());
-                    break;
-                }
-            }
-        }
-        if let Some(col) = failed_col {
-            records.push(Record::Invalid(col, "decode".into()));
-        } else {
-            records.push(Record::Row(vals));
-        }
-    }
-
-    let meta = match mode {
-        Pages::Single(_) => PageMeta::Stop,
-        Pages::PageNumber(_, _, _, has_more_key, _) => match body.obj_get(has_more_key) {
-            Some(Json::Bool(b)) => PageMeta::HasMore(*b),
-            _ => PageMeta::MalformedMeta,
-        },
-        Pages::Cursor(_, _, next_key, _) => match body.obj_get(next_key) {
-            Some(Json::Null) => PageMeta::Cursor(None),
-            Some(Json::String(tok)) => PageMeta::Cursor(Some(tok.clone())),
-            _ => PageMeta::MalformedMeta,
-        },
-        Pages::LinkHeader(..) => match page_json.obj_get("link") {
-            Some(Json::Null) => PageMeta::Link(None),
-            Some(Json::String(hdr)) => parse_link_header(hdr),
-            _ => PageMeta::MalformedMeta,
-        },
-    };
-
-    Ok(Page(records, meta))
-}
-
-pub fn parse_link_header(header: &str) -> PageMeta {
-    shared_parse_link_header(header)
 }

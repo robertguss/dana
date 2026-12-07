@@ -40,7 +40,7 @@ fn float_aggregations_and_boundaries() -> TestResult {
         ),
     )
     .map_err(|_| "summarize")?;
-    let res = dana::oracle::eval(r.clone(), &mut vec![]);
+    let res = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = res else {
         return Err("float summarize failed".into());
     };
@@ -136,7 +136,7 @@ fn coarsened_rounded_and_mode_drop() -> TestResult {
         dana::ir::plan::infer_with(&r.0, grp, &grp_op, Some(&r.1)).map_err(|_| "groups")?;
     r.0.2.push(Plan(grp_ty, grp_op));
     assert!(r.0.2[grp].0.1.0.is_empty());
-    let res = dana::oracle::eval(r.clone(), &mut vec![]);
+    let res = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = res else {
         return Err("mode drop failed".into());
     };
@@ -416,7 +416,7 @@ fn relational_and_grain_edge_cases() -> TestResult {
     .map_err(|_| "count_if")?;
     let sh = append(&mut r.0, Op::Shuffle(0)).map_err(|_| "shuffle")?;
     r.2.1.push((sh, 3, vec![2, 0, 1]));
-    let res = dana::oracle::eval(r.clone(), &mut vec![]);
+    let res = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = res else {
         return Err("relational edge cases failed".into());
     };
@@ -513,12 +513,7 @@ fn hazardous_csv_db_upsert_and_divergence_regressions() -> TestResult {
         .collect::<Vec<_>>();
     parity(
         &r,
-        Result::Ok(
-            vec![(0, rows)],
-            vec![],
-            vec![Intent(0, expected_rows)],
-            vec![],
-        ),
+        Result::Ok(vec![(0, rows)], vec![Intent(0, expected_rows)], vec![]),
     )?;
 
     let mut r_dup = db_request(
@@ -556,12 +551,7 @@ fn hazardous_csv_db_upsert_and_divergence_regressions() -> TestResult {
     ];
     parity(
         &r_dup,
-        Result::Ok(
-            vec![(0, ok_rows.clone())],
-            vec![],
-            vec![Intent(0, ok_rows)],
-            vec![],
-        ),
+        Result::Ok(vec![(0, ok_rows.clone())], vec![Intent(0, ok_rows)], vec![]),
     )?;
 
     let pii = Label(vec!["pii".into()], Trust::Trusted);

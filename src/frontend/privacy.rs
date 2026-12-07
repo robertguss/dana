@@ -6,8 +6,8 @@ use super::{
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
     ir::{
-        Adapter, Agg, Context, Destination, Digest, Expr, Field, Op, Program, Term, Win, Wire,
-        approval, expr::annotate, hex, integrity::delimited, plan, sha256::sha256,
+        Agg, Context, Destination, Digest, Expr, Field, Op, Program, Term, Win, Wire, approval,
+        expr::annotate, hex, integrity::delimited, plan, sha256::sha256,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,18 +173,6 @@ pub fn check_and_clear(
             )
             .with_hint(format!("declare 'tag {undeclared}' at top level")));
         }
-        if let Adapter::Https(_, _, _, _, allows) = &src.1.0
-            && !src.1.1.all().within(allows)
-        {
-            return Err(Diagnostic::new(
-                "E0201",
-                span,
-                format!(
-                    "https source '{}' carries confidentiality tags beyond its allows list",
-                    src.0
-                ),
-            ));
-        }
     }
 
     for (idx, s) in lowered.program.3.iter().enumerate() {
@@ -249,12 +237,6 @@ pub fn check_and_clear(
             crate::ir::Grant::AllowRead(_, ts)
             | crate::ir::Grant::AllowWrite(_, ts)
             | crate::ir::Grant::AllowExport(_, ts) => {
-                ts.sort_by_cached_key(Wire::render);
-                ts.dedup();
-            }
-            crate::ir::Grant::AllowHttps(_, _, _, qk, ts) => {
-                qk.sort_by_cached_key(Wire::render);
-                qk.dedup();
                 ts.sort_by_cached_key(Wire::render);
                 ts.dedup();
             }

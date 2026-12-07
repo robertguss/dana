@@ -17,8 +17,8 @@ theorem framed_cons {s ss x xs} (head : x = ([],[]) ∨ ∃ records, admitRows s
     · exact .inr ⟨s,records,rfl,h⟩
   | succ j => exact tail j pair found
 
-theorem fixture_admission (ctx t i ss xs l inputs)
-    (ok : (testSources ctx t i ss xs l).2.2 = .ok inputs) : framed ss inputs := by
+theorem fixture_admission (t i ss xs l inputs)
+    (ok : (testSources t i ss xs l).2 = .ok inputs) : framed ss inputs := by
   induction ss generalizing i xs l inputs with
   | nil =>
     simp [testSources] at ok
@@ -38,7 +38,7 @@ theorem fixture_admission (ctx t i ss xs l inputs)
       split at ok <;> try contradiction
       rename_i eq
       cases ok
-      exact framed_cons (.inr (source_admitted _ _ _ _ _ _ source)) (ih _ _ _ _ eq)
+      exact framed_cons (.inr ⟨_,source_admitted source⟩) (ih _ _ _ _ eq)
 
 theorem invariant_push {p bags q rows inv} (prior : bagsSatisfy p bags inv)
     (lookup : p.plans[bags.size]? = some q) (typed : inv bags.size q rows) :
@@ -115,11 +115,11 @@ theorem fixture_prefix (p ctx env inputs needed remaining bags l)
 
 theorem offline_schema (p ctx t env l inputs)
     (checked : check p (some ctx) = .ok ())
-    (prepared : (testSources ctx t 0 p.sources env.inputs l).2.2 = .ok inputs) :
-    typedBags p (testPrefix p env inputs.toArray (reachable p t) p.plans #[] (testSources ctx t 0 p.sources env.inputs l).2.1).bags := by
+    (prepared : (testSources t 0 p.sources env.inputs l).2 = .ok inputs) :
+    typedBags p (testPrefix p env inputs.toArray (reachable p t) p.plans #[] (testSources t 0 p.sources env.inputs l).1).bags := by
   apply fixture_prefix _ _ _ _ _ _ _ _ checked
   · intro j pair h
-    exact fixture_admission _ _ _ _ _ _ _ prepared j pair (by simpa using h)
+    exact fixture_admission _ _ _ _ _ _ prepared j pair (by simpa using h)
   · simp [typedBags,bagsSatisfy]
   · simp
 

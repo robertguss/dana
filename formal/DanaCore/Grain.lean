@@ -98,16 +98,16 @@ theorem traced_grain {p ctx inputs env needed bags} (checked : check p ctx = .ok
   exact ⟨all,checked_reductions checked all⟩
 
 theorem grain_soundness (r : Request) (checked : check r.program (some r.context) = .ok ()) :
-    (∀ sources, prepareSources r.program r.context r.live = some sources →
+    (∀ sources, prepareSources r.program r.live = some sources →
       semanticGrain r.program
         (match gather r.program.sources sources bottom with
          | .error _ => #[]
          | .ok (inputs,_) => inputs.toArray)
         r.live none (evaluatedPrefix r sources).bags) ∧
-    (∀ t (env : Environment) l (inputs : List (Rows × Rows)), (testSources r.context t 0 r.program.sources env.inputs l).2.2 = .ok inputs →
+    (∀ t (env : Environment) l (inputs : List (Rows × Rows)), (testSources t 0 r.program.sources env.inputs l).2 = .ok inputs →
       semanticGrain r.program inputs.toArray env (some (reachable r.program t))
         (testPrefix r.program env inputs.toArray (reachable r.program t) r.program.plans #[]
-          (testSources r.context t 0 r.program.sources env.inputs l).2.1).bags) := by
+          (testSources t 0 r.program.sources env.inputs l).1).bags) := by
   constructor
   · intro sources prepared
     unfold evaluatedPrefix
@@ -117,10 +117,10 @@ theorem grain_soundness (r : Request) (checked : check r.program (some r.context
       obtain ⟨inputs,l⟩ := pair
       apply traced_grain checked _ (live_history r inputs.toArray l)
       intro j rows lookup
-      exact .inr (gathered_admission _ _ _ _ _ _ _ _ prepared gathered j rows (by simpa using lookup))
+      exact .inr (gathered_admission _ _ _ _ _ _ _ prepared gathered j rows (by simpa using lookup))
   · intro t env l inputs prepared
     apply traced_grain checked _ (fixture_history _ _ _ _ _ _ _ ⟨_,.start⟩ (by simp))
     intro j rows lookup
-    exact fixture_admission _ _ _ _ _ _ _ prepared j rows (by simpa using lookup)
+    exact fixture_admission _ _ _ _ _ _ prepared j rows (by simpa using lookup)
 
 end DanaCore

@@ -21,8 +21,7 @@ use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
 use crate::ir::check::check as ir_check;
 use crate::ir::integrity::job_outcome;
-use crate::ir::{Adapter, Context, Destination, Program, Source, Wire};
-use crate::net::https::HttpsRuntimeOptions;
+use crate::ir::{Adapter, Destination, Program, Source, Wire};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
@@ -31,7 +30,7 @@ use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program}
 use db_session::DbReadSessions;
 use preflight::{
     check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
-    read_file_source, read_https_source, resolve_db_bindings, validate_supported_adapters,
+    read_file_source, resolve_db_bindings, validate_supported_adapters,
 };
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
@@ -53,18 +52,10 @@ pub fn run_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
-    run_with_config_full(cfg, true, &HttpsRuntimeOptions::default())
+    run_with_config_opts(cfg, true)
 }
 
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
-    run_with_config_full(cfg, enable_pushdown, &HttpsRuntimeOptions::default())
-}
-
-pub fn run_with_config_full(
-    cfg: &RunConfig,
-    enable_pushdown: bool,
-    https_opts: &HttpsRuntimeOptions,
-) -> Result<String, String> {
     let bytes = fs::read(&cfg.file)
         .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
     let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
@@ -90,14 +81,7 @@ pub fn run_with_config_full(
         return Err("export denied: regulated job requires --allow-export".into());
     }
     validate_supported_adapters(&unit.program, cfg)?;
-    let res = execute_checked(
-        cfg,
-        &unit.program,
-        &live_ctx,
-        is_protected,
-        enable_pushdown,
-        https_opts,
-    );
+    let res = execute_checked(cfg, &unit.program, is_protected, enable_pushdown);
     match res {
         Ok(out) => Ok(out),
         Err(msg) => {
@@ -112,12 +96,10 @@ pub fn run_with_config_full(
 
 struct PreflightEnv<'a> {
     program: &'a Program,
-    context: &'a Context,
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
     db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
-    https_opts: &'a HttpsRuntimeOptions,
     parquet_compression: ParquetCompression,
     is_protected: bool,
     plan_analysis: Option<PlanAnalysis>,
@@ -128,10 +110,8 @@ struct PreflightEnv<'a> {
 fn prepare_runtime_env<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
-    context: &'a Context,
     is_protected: bool,
     enable_pushdown: bool,
-    https_opts: &'a HttpsRuntimeOptions,
 ) -> Result<PreflightEnv<'a>, String> {
     let resources = collect_program_resources(program, cfg)?;
     let has_file_io = resources.has_file_source || resources.has_file_sink;
@@ -143,7 +123,6 @@ fn prepare_runtime_env<'a>(
     let secrets = load_runtime_secrets(
         cfg,
         &resources.need_pseudonym_secrets,
-        &resources.need_https_secrets,
         &mut read_ids,
         &mut read_paths,
     )?;
@@ -214,12 +193,11 @@ fn prepare_runtime_env<'a>(
     let pending = Rc::new(RefCell::new(PendingCommits::new(program.3.len())));
     Ok(PreflightEnv {
         program,
-        context,
+
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
         secrets,
-        https_opts,
         parquet_compression: cfg.parquet_compression,
         is_protected,
         plan_analysis,
@@ -231,19 +209,10 @@ fn prepare_runtime_env<'a>(
 fn execute_checked(
     cfg: &RunConfig,
     program: &Program,
-    context: &Context,
     is_protected: bool,
     enable_pushdown: bool,
-    https_opts: &HttpsRuntimeOptions,
 ) -> Result<String, String> {
-    let mut env = prepare_runtime_env(
-        cfg,
-        program,
-        context,
-        is_protected,
-        enable_pushdown,
-        https_opts,
-    )?;
+    let mut env = prepare_runtime_env(cfg, program, is_protected, enable_pushdown)?;
     let pending = Rc::clone(&env.pending);
     let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
@@ -263,7 +232,7 @@ fn execute_checked(
 impl LiveHost for PreflightEnv<'_> {
     fn read_source(
         &self,
-        source_idx: usize,
+        _source_idx: usize,
         source: &Source,
         opt: &ParquetScanOpt,
         callbacks: SourceCallbacks<'_>,
@@ -322,14 +291,6 @@ impl LiveHost for PreflightEnv<'_> {
                 self.db_sessions
                     .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
             }
-            Adapter::Https(..) => read_https_source(
-                source_idx,
-                source,
-                self.context,
-                &self.secrets,
-                self.https_opts,
-                &mut sinks,
-            ),
         };
 
         match res {

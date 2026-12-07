@@ -229,13 +229,6 @@ pub fn lower_pre_clearance(
                     fakes.push(Fake::Rows(s_idx, rows));
                     fake_sources.push(s_idx);
                 }
-                FakeSpec::Https(src, pages, _) => {
-                    let s_idx = source_idx_map.get(&src.name).copied().ok_or_else(|| {
-                        Diagnostic::new("E0101", Some(src.span), "unknown source")
-                    })?;
-                    fakes.push(Fake::Pages(s_idx, pages.clone()));
-                    fake_sources.push(s_idx);
-                }
                 FakeSpec::Secret(key, val, _) => {
                     fakes.push(Fake::Secret(key.clone(), val.clone()));
                 }

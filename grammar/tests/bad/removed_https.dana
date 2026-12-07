@@ -1,0 +1,1 @@
+source input = https(host: "example.org", path: "/items") as Item

@@ -11,23 +11,12 @@ fn table(rows: &[Vec<Expr>], t: &TableTy) -> Parsed<Rows> {
         })
         .collect()
 }
-pub fn run(
-    p: &Program,
-    c: &Context,
-    test: &Test,
-    env: Environment,
-    events: &mut Vec<RequestEvent>,
-    outcome: &mut Label,
-) -> Parsed<()> {
+pub fn run(p: &Program, test: &Test, env: Environment, outcome: &mut Label) -> Parsed<()> {
     let needed = reachable(p, test);
     let mut inputs = vec![[vec![], vec![]]; p.1.len()];
     let mut supplied = env.0.into_iter();
     for (i, s) in p.1.iter().enumerate() {
-        let Some(fake) = test
-            .1
-            .iter()
-            .find(|f| matches!(f,Fake::Rows(j,_)|Fake::Pages(j,_) if *j==i))
-        else {
+        let Some(fake) = test.1.iter().find(|f| matches!(f,Fake::Rows(j,_) if *j==i)) else {
             continue;
         };
         *outcome = outcome.join(&s.1.1.4);
@@ -39,22 +28,6 @@ pub fn run(
                     .collect::<Vec<_>>();
                 require(expected == records)?;
                 admit(s, records.into_iter())?
-            }
-            (Fake::Pages(_, raw), Some(Input::PagesInput(j, pages))) if i == j => {
-                require(raw.len() == pages.len())?;
-                let Adapter::Https(h, path, _, mode, _) = &s.1.0 else {
-                    return Err(Code::Invalid);
-                };
-                pagination::paginate(
-                    i,
-                    h,
-                    path,
-                    mode,
-                    https_keys(c, &s.1.0, &s.1.1.4)?,
-                    pages.iter().map(|p| &p.1),
-                    events,
-                )?;
-                admit(s, pages.into_iter().flat_map(|p| p.0))?
             }
             _ => return Err(Code::Invalid),
         };

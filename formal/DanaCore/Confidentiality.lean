@@ -3,6 +3,11 @@ import DanaCore.SinkSafety
 
 namespace DanaCore
 
+theorem protected_transcript (handle L p) (a b : Execution)
+    (hidden : (jobOutcome p).within L = false) :
+    observe handle L p a = observe handle L p b := by
+  simp [observe,transcript,hidden]
+
 theorem plans_depend_on_prepared (p ctx tests a b inputs remaining bags l)
     (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
     runPlans ⟨p,ctx,a,tests⟩ inputs remaining bags l =
@@ -24,7 +29,7 @@ theorem same_prefix (p ctx tests a b sources)
   · exact plans_depend_on_prepared _ _ _ _ _ _ _ _ _ perms macs
 
 theorem same_preparation (p ctx tests a b sources)
-    (left : prepareSources p ctx a = some sources) (right : prepareSources p ctx b = some sources)
+    (left : prepareSources p a = some sources) (right : prepareSources p b = some sources)
     (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
     execute ⟨p,ctx,a,tests⟩ = execute ⟨p,ctx,b,tests⟩ := by
   have same := same_prefix p ctx tests a b sources perms macs
@@ -32,14 +37,14 @@ theorem same_preparation (p ctx tests a b sources)
 
 theorem observer_noninterference (handle L p ctx tests a b x y)
     (checked : check p (some ctx) = .ok ())
-    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (left : prepareSources p a = some x) (right : prepareSources p b = some y)
     (same : lowInputs L p.sources a.inputs b.inputs)
     (perms : a.permutations = b.permutations) (macs : a.macs = b.macs) :
     observe handle L p (execute ⟨p,ctx,a,tests⟩) = observe handle L p (execute ⟨p,ctx,b,tests⟩) := by
   cases visible : (jobOutcome p).within L with
-  | false => exact protected_transcript _ _ _ _ _ _ _ _ _ left right (low_metadata same) visible
+  | false => exact protected_transcript _ _ _ _ _ visible
   | true =>
-    have eq := public_preparation _ _ _ _ _ _ _ _ (job_sources checked visible) same left right
+    have eq := public_preparation _ _ _ _ _ _ _ (job_sources checked visible) same left right
     subst y
     rw [same_preparation _ _ _ _ _ _ left right perms macs]
 
@@ -52,7 +57,7 @@ def uniformEquivalent {α β : Type} (f g : α → β) :=
 
 theorem transcript_independence (handle L p ctx tests a b x y)
     (checked : check p (some ctx) = .ok ())
-    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (left : prepareSources p a = some x) (right : prepareSources p b = some y)
     (same : lowInputs L p.sources a.inputs b.inputs) (macs : a.macs = b.macs) :
     (a.permutations = b.permutations →
       observe handle L p (execute ⟨p,ctx,a,tests⟩) = observe handle L p (execute ⟨p,ctx,b,tests⟩)) ∧
@@ -119,24 +124,24 @@ private theorem sink_plan_ty {p : Program} {ctx : Context} {s : Sink}
 theorem intents_low_of_bags {handle : Payload → String} {L : TagSet} {p : Program}
     {ctx : Context} {tests : List Environment} {a b : Environment} {x y : List SourceResult}
     (hchk : check p (some ctx) = .ok ())
-    (hl : prepareSources p ctx a = some x) (hr : prepareSources p ctx b = some y)
+    (hl : prepareSources p a = some x) (hr : prepareSources p b = some y)
     (hbags : ∀ (i : Nat) (q : Plan) (row₁ row₂ : Rows), p.plans[i]? = some q →
       (evaluatedPrefix ⟨p,ctx,a,tests⟩ x).bags[i]? = some row₁ →
       (evaluatedPrefix ⟨p,ctx,b,tests⟩ y).bags[i]? = some row₂ →
       lowTable L q.ty row₁ row₂)
-    {os₁ os₂ : List (Nat × Rows)} {ev₁ ev₂ : List RequestEvent}
+    {os₁ os₂ : List (Nat × Rows)}
     {is₁ is₂ : List Intent} {ts₁ ts₂ : List Bool}
-    (hres₁ : (execute ⟨p,ctx,a,tests⟩).result = .ok os₁ ev₁ is₁ ts₁)
-    (hres₂ : (execute ⟨p,ctx,b,tests⟩).result = .ok os₂ ev₂ is₂ ts₂) :
+    (hres₁ : (execute ⟨p,ctx,a,tests⟩).result = .ok os₁ is₁ ts₁)
+    (hres₂ : (execute ⟨p,ctx,b,tests⟩).result = .ok os₂ is₂ ts₂) :
     ∀ (k : Nat) (s : Sink) (i₁ i₂ : Intent), p.sinks[k]? = some s → is₁[k]? = some i₁ → is₂[k]? = some i₂ →
       lowTable L s.ty.input i₁.rows i₂.rows ∧
       observeBag handle L s.ty.input i₁.rows = observeBag handle L s.ty.input i₂.rows := by
   have extract : ∀ (env : Environment) (srcs : List SourceResult)
-      (os : List (Nat × Rows)) (ev : List RequestEvent) (is : List Intent) (ts : List Bool),
-      prepareSources p ctx env = some srcs →
-      (execute ⟨p,ctx,env,tests⟩).result = .ok os ev is ts →
+      (os : List (Nat × Rows)) (is : List Intent) (ts : List Bool),
+      prepareSources p env = some srcs →
+      (execute ⟨p,ctx,env,tests⟩).result = .ok os is ts →
       ∃ l d, stage (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).bags 0 p.sinks l = .ok (is,d) := by
-    intro env srcs os ev is ts hprep hres
+    intro env srcs os is ts hprep hres
     unfold execute at hres
     rw [hchk] at hres; dsimp only at hres
     split at hres
@@ -152,10 +157,10 @@ theorem intents_low_of_bags {handle : Payload → String} {L : TagSet} {p : Prog
         · rename_i is' d' hstg
           split at hres
           · cases hres
-          · injection hres with _ _ his _
+          · injection hres with _ his _
             subst his; exact ⟨l,d',hstg⟩
-  obtain ⟨l₁,d₁,hst₁⟩ := extract a x os₁ ev₁ is₁ ts₁ hl hres₁
-  obtain ⟨l₂,d₂,hst₂⟩ := extract b y os₂ ev₂ is₂ ts₂ hr hres₂
+  obtain ⟨l₁,d₁,hst₁⟩ := extract a x os₁ is₁ ts₁ hl hres₁
+  obtain ⟨l₂,d₂,hst₂⟩ := extract b y os₂ is₂ ts₂ hr hres₂
   have htyp₁ := live_prefix_schema ⟨p,ctx,a,tests⟩ x hchk hl
   have htyp₂ := live_prefix_schema ⟨p,ctx,b,tests⟩ y hchk hr
   intro k s i₁ i₂ hs hi₁ hi₂
@@ -172,7 +177,7 @@ theorem intents_low_of_bags {handle : Payload → String} {L : TagSet} {p : Prog
 theorem fixed_prefix_low {handle : Payload → String} {L : TagSet} {p : Program}
     {ctx : Context} {tests : List Environment} {a b : Environment} {x y : List SourceResult}
     (hchk : check p (some ctx) = .ok ())
-    (hl : prepareSources p ctx a = some x) (hr : prepareSources p ctx b = some y)
+    (hl : prepareSources p a = some x) (hr : prepareSources p b = some y)
     (htests : tests.length = p.tests.length)
     (hsame : lowInputs L p.sources a.inputs b.inputs)
     (hperms : a.permutations = b.permutations) (hmacs : a.macs = b.macs)
@@ -342,7 +347,7 @@ def jointView (handle L r) :=
 theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
     (ctx : Context) (tests : List Environment) (a b : Environment) (x y : List SourceResult)
     (checked : check p (some ctx) = .ok ())
-    (left : prepareSources p ctx a = some x) (right : prepareSources p ctx b = some y)
+    (left : prepareSources p a = some x) (right : prepareSources p b = some y)
     (same : lowInputs L p.sources a.inputs b.inputs) (macs : a.macs = b.macs) :
     (a.permutations = b.permutations →
       tests.length = p.tests.length →
@@ -354,9 +359,9 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
         (evaluatedPrefix ⟨p,ctx,b,tests⟩ y).bags[i]? = some row₂ →
         lowTable L q.ty row₁ row₂ ∧
         observeBag handle L q.ty row₁ = observeBag handle L q.ty row₂) ∧
-      (∀ os₁ os₂ ev₁ ev₂ is₁ is₂ ts₁ ts₂,
-        (execute ⟨p,ctx,a,tests⟩).result = .ok os₁ ev₁ is₁ ts₁ →
-        (execute ⟨p,ctx,b,tests⟩).result = .ok os₂ ev₂ is₂ ts₂ →
+      (∀ os₁ os₂ is₁ is₂ ts₁ ts₂,
+        (execute ⟨p,ctx,a,tests⟩).result = .ok os₁ is₁ ts₁ →
+        (execute ⟨p,ctx,b,tests⟩).result = .ok os₂ is₂ ts₂ →
         ∀ (k : Nat) (s : Sink) (i₁ i₂ : Intent), p.sinks[k]? = some s → is₁[k]? = some i₁ → is₂[k]? = some i₂ →
           lowTable L s.ty.input i₁.rows i₂.rows ∧
           observeBag handle L s.ty.input i₁.rows = observeBag handle L s.ty.input i₂.rows)) ∧
@@ -369,9 +374,9 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
             (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor (F d)},tests⟩ y).bags[i]? = some row₂ →
             lowTable L q.ty row₁ row₂ ∧
             observeBag handle L q.ty row₁ = observeBag handle L q.ty row₂) ∧
-          (∀ os₁ os₂ ev₁ ev₂ is₁ is₂ ts₁ ts₂,
-            (execute ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩).result = .ok os₁ ev₁ is₁ ts₁ →
-            (execute ⟨p,ctx,{b with permutations := permutationsFor (F d)},tests⟩).result = .ok os₂ ev₂ is₂ ts₂ →
+          (∀ os₁ os₂ is₁ is₂ ts₁ ts₂,
+            (execute ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩).result = .ok os₁ is₁ ts₁ →
+            (execute ⟨p,ctx,{b with permutations := permutationsFor (F d)},tests⟩).result = .ok os₂ is₂ ts₂ →
             ∀ (k : Nat) (s : Sink) (i₁ i₂ : Intent), p.sinks[k]? = some s → is₁[k]? = some i₁ → is₂[k]? = some i₂ →
               lowTable L s.ty.input i₁.rows i₂.rows ∧
               observeBag handle L s.ty.input i₁.rows = observeBag handle L s.ty.input i₂.rows)) ∧
@@ -390,7 +395,7 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
     refine ⟨?_,hbags,?_⟩
     · unfold jointView
       rw [fixed perms,release_rendering,release_rendering,released]
-    · intro os₁ os₂ ev₁ ev₂ is₁ is₂ ts₁ ts₂ hr₁ hr₂
+    · intro os₁ os₂ is₁ is₂ ts₁ ts₂ hr₁ hr₂
       exact intents_low_of_bags checked left right
         (fun i q r₁ r₂ hq hb₁ hb₂ => (hbags i q r₁ r₂ hq hb₁ hb₂).1) hr₁ hr₂
   · intro keys hnodup hnonew
@@ -399,9 +404,9 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
       refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ⟨?_,?_⟩⟩
       · intro i q r₁ _ _ hb₁
         unfold evaluatedPrefix at hb₁; rw [hg₁] at hb₁; simp at hb₁
-      · intro os₁ _ ev₁ _ is₁ _ ts₁ _ hr₁ _
+      · intro os₁ _ is₁ _ ts₁ _ hr₁ _
         exfalso
-        have hl' : prepareSources p ctx {a with permutations := permutationsFor d} = some x := left
+        have hl' : prepareSources p {a with permutations := permutationsFor d} = some x := left
         unfold execute at hr₁; rw [checked] at hr₁; dsimp only at hr₁
         split at hr₁
         · cases hr₁
@@ -414,9 +419,9 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
         refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ⟨?_,?_⟩⟩
         · intro i q _ r₂ _ _ hb₂
           unfold evaluatedPrefix at hb₂; rw [hg₂] at hb₂; simp at hb₂
-        · intro _ os₂ _ ev₂ _ is₂ _ ts₂ _ hr₂
+        · intro _ os₂ _ is₂ _ ts₂ _ hr₂
           exfalso
-          have hr' : prepareSources p ctx {b with permutations := permutationsFor (id d)} = some y := right
+          have hr' : prepareSources p {b with permutations := permutationsFor (id d)} = some y := right
           unfold execute at hr₂; rw [checked] at hr₂; dsimp only at hr₂
           split at hr₂
           · cases hr₂
@@ -432,7 +437,7 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
         · intro i q r₁ r₂ hq hb₁ hb₂
           have hl := hlow d i q r₁ r₂ hq hb₁ hb₂
           exact ⟨hl,observeBag_respects_low handle L q.ty r₁ r₂ hl⟩
-        · intro os₁ os₂ ev₁ ev₂ is₁ is₂ ts₁ ts₂ hr₁ hr₂
+        · intro os₁ os₂ is₁ is₂ ts₁ ts₂ hr₁ hr₂
           exact intents_low_of_bags
             (a := {a with permutations := permutationsFor d})
             (b := {b with permutations := permutationsFor (F d)})
@@ -442,14 +447,14 @@ theorem confidentiality (handle : Payload → String) (L : TagSet) (p : Program)
     | false =>
       obtain ⟨f,g,inv,rev,paired⟩ := released
       refine ⟨f,g,inv,rev,fun d => ?_⟩
-      have obs := protected_transcript handle L p ctx tests
-        {a with permutations := permutationsFor d} {b with permutations := permutationsFor (f d)}
-        x y left right (low_metadata same) visible
+      have obs := protected_transcript handle L p
+        (execute ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
+        (execute ⟨p,ctx,{b with permutations := permutationsFor (f d)},tests⟩) visible
       have eq := paired d
       dsimp only [jointView] at eq ⊢
       rw [obs,release_rendering,release_rendering,eq]
     | true =>
-      have eq := public_preparation _ _ _ _ _ _ _ _ (job_sources checked visible) same left right
+      have eq := public_preparation _ _ _ _ _ _ _ (job_sources checked visible) same left right
       subst y
       refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
       let a' := {a with permutations := permutationsFor d}

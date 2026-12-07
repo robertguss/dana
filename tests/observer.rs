@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use dana::ir::*;
-use dana::oracle::observer::{render, requests};
+use dana::oracle::observer::render;
 
 fn fixture() -> Parsed<Request> {
     let input = include_str!("../formal/DanaCore/witnesses.sexpr")
@@ -9,30 +9,6 @@ fn fixture() -> Parsed<Request> {
         .next()
         .ok_or(Code::Invalid)?;
     decode(format!("{input}\n").as_bytes())
-}
-
-#[test]
-fn broker_events_require_both_axes_even_after_failure() -> Parsed<()> {
-    let mut request = fixture()?;
-    request.2.0[0] = Input::PagesInput(0, vec![]);
-    let mut p = request.0.clone();
-    let mut events = vec![];
-    assert!(matches!(
-        dana::oracle::eval(request, &mut events),
-        Result::Error(Code::Pagination, _)
-    ));
-    assert_eq!(events.len(), 1);
-    assert!(requests(&p, &events, &vec![]).is_empty());
-    p.1[0].1.1.1.0 = vec!["pii".into()];
-    p.1[0].1.1.2.0 = vec!["health".into()];
-    for tag in ["pii", "health"] {
-        assert!(requests(&p, &events, &vec![tag.into()]).is_empty());
-    }
-    assert_eq!(
-        requests(&p, &events, &vec!["health".into(), "pii".into()]),
-        events
-    );
-    Ok(())
 }
 
 #[test]

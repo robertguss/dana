@@ -2,33 +2,20 @@
 
 use dana::frontend::{check_source, fake_source, format_source, parse_source, run_tests};
 use dana::host::{lock::parse_lock, policy::parse_policy};
-use dana::ir::{
-    Adapter, Environment, Input, Page, PageMeta, Pages, Request, check::check, decode, encode, hex,
-};
+use dana::ir::{Environment, Input, Request, check::check, decode, encode, hex};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn live_env_for(program: &dana::ir::Program, sample: &Environment) -> Result<Environment, String> {
     let mut inputs = Vec::with_capacity(program.1.len());
-    for (idx, s) in program.1.iter().enumerate() {
+    for idx in 0..program.1.len() {
         let found = sample.0.iter().find(|inp| match inp {
-            Input::RowsInput(j, _) | Input::PagesInput(j, _) => *j == idx,
+            Input::RowsInput(j, _) => *j == idx,
         });
         let entry = match found {
             Some(existing) => existing.clone(),
-            None => match &s.1.0 {
-                Adapter::Https(_, _, _, pages, _) => {
-                    let meta = match pages {
-                        Pages::Single(_) => PageMeta::Stop,
-                        Pages::PageNumber(..) => PageMeta::HasMore(false),
-                        Pages::Cursor(..) => PageMeta::Cursor(None),
-                        Pages::LinkHeader(..) => PageMeta::Link(None),
-                    };
-                    Input::PagesInput(idx, vec![Page(vec![], meta)])
-                }
-                Adapter::Db(..) | Adapter::File(_) => Input::RowsInput(idx, vec![]),
-            },
+            None => Input::RowsInput(idx, vec![]),
         };
         inputs.push(entry);
     }

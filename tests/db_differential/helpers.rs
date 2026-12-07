@@ -30,9 +30,8 @@ pub fn oracle_stdout_csv(
     let unit = dana::frontend::check_source(dana_src.as_bytes(), &policy, Some(lock))
         .map_err(|d| d.render(Some(dana_src)))?;
     let env = Environment(inputs, vec![], vec![]);
-    let mut events = Vec::new();
-    let res = eval(unit.to_request(env, false), &mut events);
-    let EvalResult::Ok(_, _, intents, _) = res else {
+    let res = eval(unit.to_request(env, false));
+    let EvalResult::Ok(_, intents, _) = res else {
         return Err(format!("oracle failed: {res:?}").into());
     };
     let mut out = String::new();

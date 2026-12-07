@@ -11,25 +11,8 @@ pub fn source(p: &Program, i: usize, s: &Source, ctx: Option<&Context>) -> Parse
             && cols.iter().map(|c| &c.1).collect::<BTreeSet<_>>().len() == cols.len(),
     )?;
     let db = matches!(adapter, Adapter::Db(..));
-    let https = matches!(adapter, Adapter::Https(..));
-    if let Adapter::Https(host, path, _, mode, _) = adapter {
-        require(
-            !host.is_empty()
-                && path.starts_with('/')
-                && match mode {
-                    Pages::Single(_) => true,
-                    Pages::PageNumber(_, size, _, _, cap) => *size > 0 && *cap > 0,
-                    Pages::Cursor(_, _, _, cap) | Pages::LinkHeader(_, cap) => *cap > 0,
-                },
-        )?;
-    }
     let a = t.all();
-    let outcome = if https {
-        a.join(&Label(vec![], Trust::Untrusted))
-    } else {
-        a.clone()
-    };
-    require(a.within(&p.0) && t.4 == outcome)?;
+    require(a.within(&p.0) && t.4 == a)?;
     let intro = |arm| p.2.iter().position(|q| q.1 == Op::Read(i, arm));
     let mut grain = Grain(keys.clone(), false);
     grain.normalize();
@@ -96,16 +79,12 @@ pub fn source(p: &Program, i: usize, s: &Source, ctx: Option<&Context>) -> Parse
                 t.1.clone(),
                 t.2.clone(),
                 Grain(vec![vec!["line".into()]], false),
-                outcome.clone(),
+                a.clone(),
             ),
         )?;
     }
     if let Some(c) = ctx {
         let target = match adapter {
-            Adapter::Https(..) => {
-                https_keys(c, adapter, &outcome)?;
-                return Ok(());
-            }
             Adapter::File(path) => Target::File(path.clone()),
             Adapter::Db(db, table) => Target::Db(db.clone(), table.clone()),
         };

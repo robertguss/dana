@@ -410,8 +410,7 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
 }
 
 #[test]
-fn fail_closed_postgres_https_security_boundaries_and_sqlite_tx_rollback()
--> Result<(), Box<dyn Error>> {
+fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("sec_boundaries")?;
     let root = repo_root();
 
@@ -438,30 +437,6 @@ fn fail_closed_postgres_https_security_boundaries_and_sqlite_tx_rollback()
     )?;
     let pg_err = assert_err(&enroll_pg, "postgres fail-closed")?;
     assert!(pg_err.contains("unsupported") || pg_err.contains("missing host"));
-
-    let registrar_https = run_cmd(
-        &[
-            "run",
-            "--allow-export",
-            "--root",
-            tmp.path.to_str().ok_or("non-utf8")?,
-            "--policy",
-            root.join("examples/dana.policy")
-                .to_str()
-                .ok_or("non-utf8")?,
-            "--lock",
-            root.join("examples/schema.lock")
-                .to_str()
-                .ok_or("non-utf8")?,
-            root.join("examples/registrar_sync.dana")
-                .to_str()
-                .ok_or("non-utf8")?,
-        ],
-        &root,
-        &[],
-    )?;
-    let https_err = assert_err(&registrar_https, "https fail-closed")?;
-    assert!(https_err.contains("unsupported") || https_err.contains("https"));
 
     #[cfg(unix)]
     {

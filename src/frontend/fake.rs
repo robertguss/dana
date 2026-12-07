@@ -43,7 +43,6 @@ impl Rng {
 
 struct CellOut {
     dana: String,
-    json: String,
     val: Value,
 }
 
@@ -53,7 +52,6 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
     let mut fns = BTreeMap::new();
     let mut sources = Vec::new();
     let mut existing_titles = BTreeSet::new();
-    let mut secrets = BTreeSet::new();
 
     for decl in &ast.decls {
         match decl {
@@ -64,13 +62,6 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
                 fns.insert(f.name.name.clone(), f);
             }
             Decl::Source(s) => {
-                if let InputSpec::Https {
-                    auth_secret: Some(sec),
-                    ..
-                } = &s.input
-                {
-                    secrets.insert(sec.clone());
-                }
                 sources.push(s);
             }
             Decl::Test(t) => {
@@ -109,14 +100,6 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
         return Ok(out);
     }
 
-    for sec in &secrets {
-        let mut tok = String::new();
-        for _ in 0..8 {
-            let _ = write!(tok, "{:08x}", (rng.next_u64() & 0xffff_ffff) as u32);
-        }
-        let _ = writeln!(out, "  fake_secret({}, {})", fmt_str(sec), fmt_str(&tok));
-    }
-
     let mut assertions = Vec::with_capacity(sources.len());
     for src in &sources {
         let schema = schemas.get(&src.schema.name).copied().ok_or_else(|| {
@@ -149,37 +132,6 @@ pub fn generate(ast: &Program, rows: usize, seed: u64) -> Result<String, Diagnos
                     sort_db_rows(schema, &mut expected_rows);
                 }
                 assertions.push((ref_str, headers, expected_rows));
-            }
-            InputSpec::Https { paginate, .. } => {
-                let mut objs = Vec::with_capacity(gen_rows.len());
-                for r in &gen_rows {
-                    let mut kvs = Vec::with_capacity(schema.fields.len());
-                    for (f, cell) in schema.fields.iter().zip(r) {
-                        let raw = f.alias.as_deref().unwrap_or(&f.name.name);
-                        kvs.push(format!("{}:{}", fmt_str(raw), cell.json));
-                    }
-                    objs.push(format!("{{{}}}", kvs.join(",")));
-                }
-                let arr = format!("[{}]", objs.join(","));
-                let page_json = match paginate {
-                    PagesSpec::Single { items, .. } => format!("{{{}:{arr}}}", fmt_str(items)),
-                    PagesSpec::PageNumber {
-                        items, has_more, ..
-                    } => format!("{{{}:{arr},{}:false}}", fmt_str(items), fmt_str(has_more)),
-                    PagesSpec::Cursor { items, next, .. } => {
-                        format!("{{{}:{arr},{}:null}}", fmt_str(items), fmt_str(next))
-                    }
-                    PagesSpec::LinkHeader { items, .. } => {
-                        format!("{{\"body\":{{{}:{arr}}},\"link\":null}}", fmt_str(items))
-                    }
-                };
-                let _ = writeln!(
-                    out,
-                    "  fake_https({}, {})",
-                    src.name.name,
-                    fmt_str(&page_json)
-                );
-                assertions.push((format!("{}.ok", src.name.name), headers, gen_rows));
             }
         }
     }
@@ -391,27 +343,26 @@ fn synth_cell(
     } else {
         base_offset + (rng.next_u64() % 100) + 1 + row_idx as u64 + col_idx as u64
     };
-    let req_ty = ScalarTy(ty.0, false);
-    let (dana, json, payload) = match ty.0 {
+    let (dana, payload) = match ty.0 {
         Base::Int => {
             let s = n.to_string();
             let v = parse_int_lit(&s, false, None)?;
-            (s.clone(), s, Payload::Int(v))
+            (s, Payload::Int(v))
         }
         Base::Decimal => {
             let s = format!("{n}.00");
             let v = parse_decimal_lit(&s, false, None)?;
-            (s.clone(), s, Payload::Decimal(v))
+            (s, Payload::Decimal(v))
         }
         Base::Float => {
             let raw = format!("{n}.5");
             let v = parse_float_lit(&raw, false, None)?;
-            (format!("{raw}f"), raw, Payload::Float(v))
+            (format!("{raw}f"), Payload::Float(v))
         }
         Base::Bool => {
             let b = n.is_multiple_of(2);
             let s = if b { "true" } else { "false" }.to_owned();
-            (s.clone(), s, Payload::Bool(b))
+            (s, Payload::Bool(b))
         }
         Base::Text => {
             let raw = if hints.is_empty() {
@@ -422,26 +373,18 @@ fn synth_cell(
                 format!("v_{col_idx}_{n}_{}", hints.join("_"))
             };
             let q = fmt_str(&raw);
-            (q.clone(), q, Payload::Text(raw))
+            (q, Payload::Text(raw))
         }
         Base::Bytes => {
             let hex_s = format!("{n:08x}");
             let bytes =
                 unhex(&hex_s).map_err(|_| Diagnostic::new("E0301", None, "synthetic hex error"))?;
-            (
-                format!("Bytes({})", fmt_str(&hex_s)),
-                fmt_str(&hex_s),
-                Payload::Bytes(bytes),
-            )
+            (format!("Bytes({})", fmt_str(&hex_s)), Payload::Bytes(bytes))
         }
         Base::Date => {
             let iso = ymd_from_offset(n);
             let d = parse_date(&iso, None)?;
-            (
-                format!("Date({})", fmt_str(&iso)),
-                fmt_str(&iso),
-                Payload::Date(d),
-            )
+            (format!("Date({})", fmt_str(&iso)), Payload::Date(d))
         }
         Base::Timestamp => {
             let day_off = n / 86_400;
@@ -454,7 +397,6 @@ fn synth_cell(
             let ts = parse_timestamp(&iso, None)?;
             (
                 format!("Timestamp({})", fmt_str(&iso)),
-                fmt_str(&iso),
                 Payload::Timestamp(ts),
             )
         }
@@ -463,15 +405,13 @@ fn synth_cell(
             let dur = parse_duration(&iso, None)?;
             (
                 format!("Duration({})", fmt_str(&iso)),
-                fmt_str(&iso),
                 Payload::Duration(dur),
             )
         }
     };
-    let _ = req_ty;
     Ok(CellOut {
         dana,
-        json,
+
         val: Value(ty, payload),
     })
 }

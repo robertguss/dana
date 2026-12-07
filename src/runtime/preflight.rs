@@ -11,10 +11,7 @@ use crate::formats::json_io::{stream_json_array_source, stream_jsonl_source};
 use crate::formats::parquet::reader::stream_parquet_source;
 use crate::formats::{FileFormat, StreamSinks, detect_file_format};
 use crate::host::lock::DbEngine;
-use crate::ir::check::https_keys;
-use crate::ir::{Adapter, Context, Destination, Op, Program, Source};
-use crate::net::https::ssrf::{validate_bearer_token, validate_target_host_path};
-use crate::net::https::{HttpsFetchContext, HttpsRuntimeOptions, stream_https_source};
+use crate::ir::{Adapter, Destination, Op, Program, Source};
 use crate::runtime::args::{
     RunConfig, collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret,
 };
@@ -29,7 +26,6 @@ use std::rc::Rc;
 pub(super) struct ProgramResources {
     pub(super) db_names: BTreeSet<String>,
     pub(super) need_pseudonym_secrets: BTreeSet<String>,
-    pub(super) need_https_secrets: BTreeSet<String>,
     pub(super) has_file_source: bool,
     pub(super) has_file_sink: bool,
 }
@@ -40,7 +36,6 @@ pub(super) fn validate_supported_adapters(
 ) -> Result<(), String> {
     let lock = cfg.lock.as_ref();
     let env_dbs = collect_env_bindings("DANA_DB_");
-    let env_secrets = collect_env_secrets();
     let check_db = |conn: &str, table: &str, label: &str| -> Result<(), String> {
         let lock = lock.ok_or_else(|| format!("{label} requires schema.lock"))?;
         let sec = lock
@@ -65,25 +60,6 @@ pub(super) fn validate_supported_adapters(
     };
     for src in &program.1 {
         match &src.1.0 {
-            Adapter::Https(host, path, cred, ..) => {
-                let lock = lock
-                    .ok_or_else(|| format!("HTTPS source '{host}{path}' requires schema.lock"))?;
-                if lock.lookup_https(host, path).is_none() {
-                    return Err(format!(
-                        "HTTPS source '{host}{path}' missing from schema.lock"
-                    ));
-                }
-                validate_target_host_path(host, path)?;
-                if let Some(key) = cred {
-                    let has_cli = cfg.secret_files.contains_key(key);
-                    let has_env = lookup_env_secret(&env_secrets, key)?.is_some();
-                    if !has_cli && !has_env {
-                        return Err(format!(
-                            "missing host https bearer secret '{key}' (pass --secret-file {key}=PATH or set DANA_SECRET_{key})"
-                        ));
-                    }
-                }
-            }
             Adapter::Db(conn, table) => {
                 check_db(conn, table, &format!("database source '{conn}.{table}'"))?;
             }
@@ -112,27 +88,11 @@ pub(super) fn collect_program_resources(
 ) -> Result<ProgramResources, String> {
     let mut db_names: BTreeSet<String> = BTreeSet::new();
     let mut need_pseudonym_secrets: BTreeSet<String> = BTreeSet::new();
-    let mut need_https_secrets: BTreeSet<String> = BTreeSet::new();
     let mut has_file_source = false;
     let mut has_file_sink = false;
 
     for src in &program.1 {
         match &src.1.0 {
-            Adapter::Https(host, path, cred, ..) => {
-                let lock = cfg
-                    .lock
-                    .as_ref()
-                    .ok_or_else(|| format!("HTTPS source '{host}{path}' requires schema.lock"))?;
-                if lock.lookup_https(host, path).is_none() {
-                    return Err(format!(
-                        "HTTPS source '{host}{path}' missing from schema.lock"
-                    ));
-                }
-                validate_target_host_path(host, path)?;
-                if let Some(key) = cred {
-                    need_https_secrets.insert(key.clone());
-                }
-            }
             Adapter::Db(conn, table) => {
                 let lock = cfg.lock.as_ref().ok_or_else(|| {
                     format!("database source '{conn}.{table}' requires schema.lock")
@@ -185,7 +145,6 @@ pub(super) fn collect_program_resources(
     Ok(ProgramResources {
         db_names,
         need_pseudonym_secrets,
-        need_https_secrets,
         has_file_source,
         has_file_sink,
     })
@@ -194,7 +153,6 @@ pub(super) fn collect_program_resources(
 pub(super) fn load_runtime_secrets(
     cfg: &RunConfig,
     need_pseudonym_secrets: &BTreeSet<String>,
-    need_https_secrets: &BTreeSet<String>,
     read_ids: &mut BTreeSet<FileIdentity>,
     read_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<BTreeMap<String, Rc<SecretBuf>>, String> {
@@ -213,7 +171,7 @@ pub(super) fn load_runtime_secrets(
         }
         secrets.insert(k.clone(), Rc::new(SecretBuf::new(raw)));
     }
-    for key in need_pseudonym_secrets.union(need_https_secrets) {
+    for key in need_pseudonym_secrets {
         if !secrets.contains_key(key)
             && let Some(val) = lookup_env_secret(&env_secrets, key)?
         {
@@ -222,13 +180,10 @@ pub(super) fn load_runtime_secrets(
         let sec = secrets
             .get(key)
             .ok_or_else(|| format!("missing runtime secret '{key}'"))?;
-        if need_pseudonym_secrets.contains(key) && sec.len() < 32 {
+        if sec.len() < 32 {
             return Err(format!(
                 "runtime secret '{key}' must be at least 32 bytes for pseudonymize"
             ));
-        }
-        if need_https_secrets.contains(key) {
-            let _ = validate_bearer_token(sec.as_bytes())?;
         }
     }
     Ok(secrets)
@@ -422,43 +377,4 @@ where
             stream_parquet_source(&mut br, source, opt.projected_source_cols.as_deref(), sinks)
         }
     }
-}
-
-pub(super) fn read_https_source<FOk, FBad>(
-    source_idx: usize,
-    source: &Source,
-    context: &Context,
-    secrets: &BTreeMap<String, Rc<SecretBuf>>,
-    https_opts: &HttpsRuntimeOptions,
-    sinks: &mut StreamSinks<'_, FOk, FBad>,
-) -> Result<(), String>
-where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
-    FBad: FnMut(ColumnBatch) -> Result<(), String>,
-{
-    let Adapter::Https(host, _, cred, _, _) = &source.1.0 else {
-        return Err("expected HTTPS source".into());
-    };
-    let query_keys = https_keys(context, &source.1.0, &source.1.1.4)
-        .map_err(|_| "HTTPS source denied by policy".to_owned())?;
-    let bearer_secret = match cred {
-        Some(key) => Some(
-            secrets
-                .get(key)
-                .map(Rc::as_ref)
-                .ok_or_else(|| format!("missing runtime secret '{key}'"))?,
-        ),
-        None => None,
-    };
-    let endpoint_override = https_opts.overrides.get(host);
-    let fetch_ctx = HttpsFetchContext {
-        source_idx,
-        query_keys,
-        bearer_secret,
-        limits: &https_opts.limits,
-        endpoint_override,
-        batch_size: DEFAULT_BATCH_SIZE,
-    };
-    let _ = stream_https_source(source, &fetch_ctx, sinks)?;
-    Ok(())
 }

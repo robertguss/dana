@@ -367,67 +367,6 @@ sink out = file(\"out.csv\") from safe_cols
         "E0202",
     )?;
 
-    let https_lock = "\
-https \"api.example.org\" \"/items\" {
-  row []
-  order []
-  id: bigint []
-  key(.id)
-}
-";
-    let https_pol = "allow https \"api.example.org\" \"/items\" none query_keys [\"cursor\"] []\n";
-    let link_src = "\
-schema Item {
-  id: Int
-  key(.id)
-}
-source api = https(
-  host: \"api.example.org\",
-  path: \"/items\",
-  paginate: link_header(items: \"items\", max_pages: 5)
-) as Item
-pipeline p = api.ok
-test \"link check\" {
-  fake_https(api, \"{\\\"body\\\":{\\\"items\\\":[{\\\"id\\\":1}]},\\\"link\\\":null}\")
-  assert table(p) == table {
-    | id |
-    | --- |
-    | 1 |
-  }
-}
-";
-    let pol = parse_policy(https_pol.as_bytes()).map_err(|e| e.to_string())?;
-    let lock = parse_lock(https_lock.as_bytes()).map_err(|e| e.to_string())?;
-    assert!(run_tests(link_src.as_bytes(), &pol, Some(&lock)).is_ok());
-
-    let bad_dup_json = link_src.replace("{\\\"id\\\":1}", "{\\\"id\\\":1,\\\"id\\\":2}");
-    assert!(run_tests(bad_dup_json.as_bytes(), &pol, Some(&lock)).is_err());
-
-    let link_header_bad_query = "\
-schema Item {
-  id: Int
-  key(.id)
-}
-source api = https(
-  host: \"api.example.org\",
-  path: \"/items\",
-  paginate: link_header(items: \"items\", max_pages: 5)
-) as Item
-pipeline p = api.ok
-test \"bad query key\" {
-  fake_https(
-    api,
-    \"{\\\"body\\\":{\\\"items\\\":[{\\\"id\\\":1}]},\\\"link\\\":\\\"<https://api.example.org/items?evil=1>; rel=\\\\\\\"next\\\\\\\"\\\"}\",
-    \"{\\\"body\\\":{\\\"items\\\":[]},\\\"link\\\":null}\"
-  )
-  assert table(p) == table {
-    | id |
-    | --- |
-    | 1 |
-  }
-}
-";
-    assert!(run_tests(link_header_bad_query.as_bytes(), &pol, Some(&lock)).is_err());
     Ok(())
 }
 

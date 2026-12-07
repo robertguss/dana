@@ -1,6 +1,5 @@
 import DanaCore.Relations
 import DanaCore.Check
-import DanaCore.Pagination
 
 namespace DanaCore
 
@@ -62,22 +61,23 @@ def collectRows (s : Source) (db : Bool) : Nat → Rows → Rows → List Record
 def admitRows (s : Source) (records : List Record) : Except Code (Rows × Rows) :=
   collectRows s (match s.ty.adapter with | .db .. => true | _ => false) 1 [] [] records
 
-def sourceRows (ctx : Context) (i : Nat) (s : Source) (input : Input) :
-    Option (List RequestEvent × Except Code (Rows × Rows)) :=
-  match s.ty.adapter,input with
-  | .https h path _ mode _,.pagesInput j pages =>
-    if i != j then none else
-    match httpsKeys ctx s.ty.adapter s.ty.accepted.outcome with
-    | .error _ => none
-    | .ok keys =>
-      let (trace,status) := paginate i h path mode keys (pages.map Page.metadata)
-      some (trace,status.bind (fun _ => admitRows s (pages.flatMap Page.records)))
-  | .db ..,.rowsInput j rows | .file _,.rowsInput j rows =>
-    if i != j then none else some ([],admitRows s rows)
-  | _,_ => none
+def inputRecords : Input → List Record
+  | .rowsInput _ rows => rows
+
+def sourceRows (i : Nat) (s : Source) (input : Input) : Option (Except Code (Rows × Rows)) :=
+  match input with
+  | .rowsInput j rows => if i != j then none else some (admitRows s rows)
+
+theorem source_admitted {i s input status}
+    (h : sourceRows i s input = some status) : admitRows s (inputRecords input) = status := by
+  cases input
+  simp only [sourceRows] at h
+  split at h
+  · contradiction
+  · exact Option.some.inj h
 
 def hazardous (s : String) : Bool :=
-  let spaceOrControl := fun c => unicodeSpace c || !(cleanToken (String.singleton c))
+  let spaceOrControl := fun c => unicodeSpace c || c.toNat < 32 || (127 ≤ c.toNat && c.toNat ≤ 159)
   let prefixControl := ['\t','\r','\n']
   let beforeControl := s.dropWhile (fun c => !prefixControl.contains c && spaceOrControl c)
   let stripped := s.dropWhile spaceOrControl
@@ -109,33 +109,31 @@ def fixtureInput (i : Nat) (s : Source) (fake : Fake) (input : Input) : Except C
   | .rows _ rows,.rowsInput j records =>
     require (i == j)
     require ((← fixtureTable s.ty.accepted rows).map Record.row == records)
-  | .pages _ raw,.pagesInput j pages =>
-    require (i == j && raw.length == pages.length)
   | _,_ => throw .invalid
 
-abbrev TestInputs := List RequestEvent × Label × Except Code (List (Rows × Rows))
+abbrev TestInputs := Label × Except Code (List (Rows × Rows))
 
-def testSources (ctx : Context) (t : Test) : Nat → List Source → List Input → Label → TestInputs
-  | _,[],xs,l => ([],l,if xs.isEmpty then .ok [] else .error .invalid)
+def testSources (t : Test) : Nat → List Source → List Input → Label → TestInputs
+  | _,[],xs,l => (l,if xs.isEmpty then .ok [] else .error .invalid)
   | i,s::ss,xs,l =>
-    match t.fakes.find? (fun | .rows j _ | .pages j _ => j == i | _ => false) with
+    match t.fakes.find? (fun | .rows j _ => j == i | _ => false) with
     | none =>
-      let rest := testSources ctx t (i+1) ss xs l
-      (rest.1,rest.2.1,rest.2.2.map (([],[]) :: ·))
+      let rest := testSources t (i+1) ss xs l
+      (rest.1,rest.2.map (([],[]) :: ·))
     | some fake =>
       let next := l.join s.ty.accepted.outcome
       match xs with
-      | [] => ([],next,.error .invalid)
+      | [] => (next,.error .invalid)
       | x::tail =>
         match fixtureInput i s fake x with
-        | .error e => ([],next,.error e)
+        | .error e => (next,.error e)
         | .ok () =>
-          match sourceRows ctx i s x with
-          | none => ([],next,.error .invalid)
-          | some (trace,.error e) => (trace,next,.error e)
-          | some (trace,.ok rows) =>
-            let rest := testSources ctx t (i+1) ss tail next
-            (trace ++ rest.1,rest.2.1,rest.2.2.map (rows :: ·))
+          match sourceRows i s x with
+          | none => (next,.error .invalid)
+          | some (.error e) => (next,.error e)
+          | some (.ok rows) =>
+            let rest := testSources t (i+1) ss tail next
+            (rest.1,rest.2.map (rows :: ·))
 
 structure PrefixResult where
   bags : Array Rows
@@ -188,23 +186,23 @@ def testPlans (p : Program) (t : Test) (env : Environment) (prior : Label)
       | .ok rows => if bags[j]? != some rows then return (outcome,.error .assertion)
   return (outcome,.ok ())
 
-def testRun (p : Program) (ctx : Context) (t : Test) (env : Environment)
-    (prior : Label) : List RequestEvent × Label × Except Code Unit :=
-  let prepared := testSources ctx t 0 p.sources env.inputs prior
-  (prepared.1,match prepared.2.2 with
-    | .error e => (prepared.2.1,.error e)
-    | .ok inputs => testPlans p t env prepared.2.1 inputs.toArray)
+def testRun (p : Program) (t : Test) (env : Environment)
+    (prior : Label) : Label × Except Code Unit :=
+  let prepared := testSources t 0 p.sources env.inputs prior
+  match prepared.2 with
+  | .error e => (prepared.1,.error e)
+  | .ok inputs => testPlans p t env prepared.1 inputs.toArray
 
-abbrev SourceResult := List RequestEvent × Except Code (Rows × Rows)
-abbrev TestResult := List RequestEvent × Label × Except Code Unit
+abbrev SourceResult := Except Code (Rows × Rows)
+abbrev TestResult := Label × Except Code Unit
 
-def prepareFrom (ctx : Context) : Nat → List Source → List Input → Option (List SourceResult)
+def prepareFrom : Nat → List Source → List Input → Option (List SourceResult)
   | _,[],[] => some []
-  | i,s::ss,x::xs => do return (← sourceRows ctx i s x) :: (← prepareFrom ctx (i+1) ss xs)
+  | i,s::ss,x::xs => do return (← sourceRows i s x) :: (← prepareFrom (i+1) ss xs)
   | _,_,_ => none
 
-def prepareSources (p : Program) (ctx : Context) (env : Environment) : Option (List SourceResult) :=
-  prepareFrom ctx 0 p.sources env.inputs
+def prepareSources (p : Program) (env : Environment) : Option (List SourceResult) :=
+  prepareFrom 0 p.sources env.inputs
 
 def stage (bags : Array Rows) : Nat → List Sink → Label → Except (Code × Label) (List Intent × Label)
   | _,[],l => .ok ([],l)
@@ -232,7 +230,7 @@ def runPlans (r : Request) (inputs : Array (Rows × Rows)) :
 def gather : List Source → List SourceResult → Label →
     Except (Code × Label) (List (Rows × Rows) × Label)
   | [],[],l => .ok ([],l)
-  | s::ss,(_,status)::xs,l => do
+  | s::ss,status::xs,l => do
     let next := l.join s.ty.accepted.outcome
     match status with
     | .error e => throw (e,next)
@@ -253,11 +251,10 @@ def materialize (r : Request) (sources : List SourceResult) :
 
 def testStatus : Label → List TestResult → Option (Code × Label)
   | _,[] => none
-  | l,(_,d,.error e)::_ => some (e,l.join d)
-  | l,(_,d,.ok ())::xs => testStatus (l.join d) xs
+  | l,(d,.error e)::_ => some (e,l.join d)
+  | l,(d,.ok ())::xs => testStatus (l.join d) xs
 
-def finish (r : Request) (sources : List SourceResult) (tests : List TestResult)
-    (events : List RequestEvent) : Result :=
+def finish (r : Request) (sources : List SourceResult) (tests : List TestResult) : Result :=
   match materialize r sources with
   | .error (e,l) => .error e l
   | .ok (bags,l) =>
@@ -266,28 +263,24 @@ def finish (r : Request) (sources : List SourceResult) (tests : List TestResult)
     | .ok (intents,d) =>
       match testStatus d tests with
       | some (e,label) => .error e label
-      | none => .ok (bags.toList.zipIdx.map Prod.swap) events intents (r.program.tests.map fun _ => true)
+      | none => .ok (bags.toList.zipIdx.map Prod.swap) intents (r.program.tests.map fun _ => true)
 
 structure Execution where
   targets : List Destination
-  requests : List RequestEvent
   result : Result
 
 def execute (r : Request) : Execution :=
   match check r.program (some r.context) with
-  | .error e => ⟨[],[],.error e bottom⟩
+  | .error e => ⟨[],.error e bottom⟩
   | .ok () =>
-    if r.tests.length != r.program.tests.length then ⟨[],[],.error .invalid bottom⟩ else
-    match prepareSources r.program r.context r.live with
-    | none => ⟨[],[],.error .invalid bottom⟩
+    if r.tests.length != r.program.tests.length then ⟨[],.error .invalid bottom⟩ else
+    match prepareSources r.program r.live with
+    | none => ⟨[],.error .invalid bottom⟩
     | some sources =>
       let targets := r.program.sinks.map (fun s => s.ty.destination)
-      let tests := (r.program.tests.zip r.tests).map fun (t,env) => testRun r.program r.context t env bottom
-      let events := sources.flatMap Prod.fst ++ tests.flatMap Prod.fst
-      ⟨targets,events,finish r sources tests events⟩
+      let tests := (r.program.tests.zip r.tests).map fun (t,env) => testRun r.program t env bottom
+      ⟨targets,finish r sources tests⟩
 
-def eval (r : Request) : List RequestEvent × Result :=
-  let run := execute r
-  (run.requests,run.result)
+def eval (r : Request) : Result := (execute r).result
 
 end DanaCore

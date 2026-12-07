@@ -1,16 +1,10 @@
 #![forbid(unsafe_code)]
 use super::{
     HostError, Scanner, has_no_controls, is_ident, is_supported_file_path, is_valid_digest_hex,
-    is_valid_https_host, is_valid_https_path, validate_source_utf8,
+    validate_source_utf8,
 };
 use crate::ir::{Grant, Target};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpsGrant {
-    pub query_keys: BTreeSet<String>,
-    pub tags: BTreeSet<String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseGrant {
@@ -25,7 +19,6 @@ pub struct Policy {
     pub read: BTreeMap<Target, BTreeSet<String>>,
     pub write: BTreeMap<Target, BTreeSet<String>>,
     pub export: BTreeMap<Target, BTreeSet<String>>,
-    pub https: BTreeMap<(String, String, Option<String>), HttpsGrant>,
     pub secrets: BTreeSet<String>,
     pub releases: BTreeMap<(String, String), ReleaseGrant>,
 }
@@ -38,7 +31,6 @@ impl Default for Policy {
             read: BTreeMap::new(),
             write: BTreeMap::new(),
             export: BTreeMap::new(),
-            https: BTreeMap::new(),
             secrets: BTreeSet::new(),
             releases: BTreeMap::new(),
         }
@@ -66,15 +58,6 @@ impl Policy {
                 tags.iter().cloned().collect(),
             ));
         }
-        for ((host, path, cred), entry) in &self.https {
-            grants.push(Grant::AllowHttps(
-                host.clone(),
-                path.clone(),
-                cred.clone(),
-                entry.query_keys.iter().cloned().collect(),
-                entry.tags.iter().cloned().collect(),
-            ));
-        }
         for name in &self.secrets {
             grants.push(Grant::AllowSecret(name.clone()));
         }
@@ -94,21 +77,6 @@ pub fn intersect_policies(policies: &[Policy]) -> Policy {
         acc.read = intersect_target_map(&acc.read, &p.read);
         acc.write = intersect_target_map(&acc.write, &p.write);
         acc.export = intersect_target_map(&acc.export, &p.export);
-        acc.https = acc
-            .https
-            .iter()
-            .filter_map(|(k, v)| {
-                p.https.get(k).map(|o| {
-                    (
-                        k.clone(),
-                        HttpsGrant {
-                            query_keys: v.query_keys.intersection(&o.query_keys).cloned().collect(),
-                            tags: v.tags.intersection(&o.tags).cloned().collect(),
-                        },
-                    )
-                })
-            })
-            .collect();
         acc.secrets = acc.secrets.intersection(&p.secrets).cloned().collect();
         acc.releases = acc
             .releases
@@ -244,51 +212,6 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
             }
             map.insert(target, tags);
         }
-        "https" => {
-            let host = s.read_string()?;
-            if !is_valid_https_host(&host) {
-                return Err(HostError::new(s.line, "invalid https host in policy"));
-            }
-            need_hspace(s)?;
-            let path = s.read_string()?;
-            if !is_valid_https_path(&path) {
-                return Err(HostError::new(s.line, "invalid https path in policy"));
-            }
-            need_hspace(s)?;
-            let cred = if s.peek_byte() == Some(b'"') {
-                let c = s.read_string()?;
-                if !has_no_controls(&c) {
-                    return Err(HostError::new(s.line, "invalid credential name in policy"));
-                }
-                Some(c)
-            } else if s.read_ident()? == "none" {
-                None
-            } else {
-                return Err(HostError::new(
-                    s.line,
-                    "expected 'none' or credential string",
-                ));
-            };
-            need_hspace(s)?;
-            let mut query_keys = BTreeSet::new();
-            if s.peek_byte() != Some(b'[') {
-                if s.read_ident()? != "query_keys" {
-                    return Err(HostError::new(
-                        s.line,
-                        "expected 'query_keys' or tag list in allow https",
-                    ));
-                }
-                need_hspace(s)?;
-                query_keys = parse_string_list(s, true)?;
-                need_hspace(s)?;
-            }
-            let tags = parse_tag_list(s)?;
-            let key = (host, path, cred);
-            if policy.https.contains_key(&key) {
-                return Err(HostError::new(s.line, "duplicate allow https directive"));
-            }
-            policy.https.insert(key, HttpsGrant { query_keys, tags });
-        }
         "release" => {
             let digest = s.read_string()?;
             if !is_valid_digest_hex(&digest) {
@@ -395,22 +318,6 @@ fn parse_tag_list(s: &mut Scanner<'_>) -> Result<BTreeSet<String>, HostError> {
 
 fn parse_ident_list(s: &mut Scanner<'_>, allow_empty: bool) -> Result<BTreeSet<String>, HostError> {
     parse_bracket_list(s, allow_empty, |sc| Ok(sc.read_ident()?.to_owned()))
-}
-
-fn parse_string_list(
-    s: &mut Scanner<'_>,
-    allow_empty: bool,
-) -> Result<BTreeSet<String>, HostError> {
-    parse_bracket_list(s, allow_empty, |sc| {
-        let v = sc.read_string()?;
-        if !has_no_controls(&v) {
-            return Err(HostError::new(
-                sc.line,
-                "invalid string item in policy list",
-            ));
-        }
-        Ok(v)
-    })
 }
 
 fn parse_bracket_list<F>(

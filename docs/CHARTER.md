@@ -11,7 +11,7 @@ The first release of this redesign is called v1 below. Phase 0 locks its design 
 
 ## First release
 
-Read and upsert SQLite and PostgreSQL with reviewed `schema.lock` and parameterized SQL pushdown. Handle CSV/TSV with gzip or zstd and quarantine, JSON arrays, JSONL, flat Parquet and bounded paginated HTTPS reads. Transform, test and release under the reference and privacy rules.
+Read and upsert SQLite and PostgreSQL with reviewed `schema.lock` and parameterized SQL pushdown. Handle CSV/TSV with gzip or zstd and quarantine, JSON arrays, JSONL and flat Parquet. Transform, test and release under the reference and privacy rules.
 
 Expose `check`, `run`, `dry-run`, `explain`, `test`, `format`, `schema-sync`, `infer-schema`, `fake`, `guide` and the separate privacy-filtered `dana mcp` transport.
 

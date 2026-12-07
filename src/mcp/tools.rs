@@ -7,7 +7,7 @@ use crate::mcp::McpConfig;
 use crate::mcp::firewall::{scrub_error, scrub_text};
 use crate::mcp::rpc::{MAX_RPC_LINE_BYTES, truncate_ident};
 use crate::runtime::RunConfig;
-use crate::runtime::dry_run::dry_run_source_with_config_with_https;
+use crate::runtime::dry_run::dry_run_source_with_config;
 use crate::runtime::explain::explain_source;
 
 pub const ALLOWED_TOOLS: [&str; 6] = ["check", "explain", "dry_run", "test", "fake", "guide"];
@@ -118,7 +118,7 @@ fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
-    dry_run_source_with_config_with_https(&bytes, &run_cfg, &cfg.https_opts)
+    dry_run_source_with_config(&bytes, &run_cfg)
 }
 
 fn run_test(cfg: &McpConfig, rel: &str) -> Result<String, String> {

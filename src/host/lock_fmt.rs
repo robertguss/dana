@@ -45,22 +45,6 @@ pub fn format_lock(lock: &SchemaLock) -> String {
         write_entry_block(&mut out, entry);
     }
 
-    let mut https: Vec<(&(String, String), &EntryLock)> = lock.https.iter().collect();
-    https.sort_by_key(|((h, p), _)| (quote(h), quote(p)));
-    for ((host, path), entry) in https {
-        if !first_section {
-            out.push('\n');
-        }
-        first_section = false;
-        let _ = write!(
-            out,
-            "https {} {} ",
-            format_dana_string(host),
-            format_dana_string(path)
-        );
-        write_entry_block(&mut out, entry);
-    }
-
     out
 }
 

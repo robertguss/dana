@@ -178,11 +178,6 @@ impl Wire for Fake {
                 r.close()?;
                 Ok(v)
             }
-            (true, "pages") => {
-                let v = Self::Pages(r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
             (true, "secret") => {
                 let v = Self::Secret(r.read()?, r.read()?);
                 r.close()?;
@@ -194,7 +189,6 @@ impl Wire for Fake {
     fn render(&self) -> String {
         match self {
             Self::Rows(x0, x1) => list(vec!["rows".into(), x0.render(), x1.render()]),
-            Self::Pages(x0, x1) => list(vec!["pages".into(), x0.render(), x1.render()]),
             Self::Secret(x0, x1) => list(vec!["secret".into(), x0.render(), x1.render()]),
         }
     }
@@ -275,11 +269,6 @@ impl Wire for Grant {
                 r.close()?;
                 Ok(v)
             }
-            (true, "allow-https") => {
-                let v = Self::AllowHttps(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
             (true, "allow-secret") => {
                 let v = Self::AllowSecret(r.read()?);
                 r.close()?;
@@ -293,14 +282,6 @@ impl Wire for Grant {
             Self::AllowRead(x0, x1) => list(vec!["allow-read".into(), x0.render(), set(x1)]),
             Self::AllowWrite(x0, x1) => list(vec!["allow-write".into(), x0.render(), set(x1)]),
             Self::AllowExport(x0, x1) => list(vec!["allow-export".into(), x0.render(), set(x1)]),
-            Self::AllowHttps(x0, x1, x2, x3, x4) => list(vec![
-                "allow-https".into(),
-                x0.render(),
-                x1.render(),
-                x2.render(),
-                set(x3),
-                set(x4),
-            ]),
             Self::AllowSecret(x0) => list(vec!["allow-secret".into(), x0.render()]),
         }
     }
@@ -317,61 +298,12 @@ impl Wire for Input {
                 r.close()?;
                 Ok(v)
             }
-            (true, "pages-input") => {
-                let v = Self::PagesInput(r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
             _ => Err(Code::Invalid),
         }
     }
     fn render(&self) -> String {
         match self {
             Self::RowsInput(x0, x1) => list(vec!["rows-input".into(), x0.render(), x1.render()]),
-            Self::PagesInput(x0, x1) => list(vec!["pages-input".into(), x0.render(), x1.render()]),
-        }
-    }
-}
-impl Wire for PageMeta {
-    fn read(r: &mut Reader) -> Parsed<Self> {
-        let grouped = r.peek() == Some(&Token::Open);
-        if grouped {
-            r.open()?
-        }
-        match (grouped, r.atom()?.as_str()) {
-            (false, "stop") => {
-                let v = Self::Stop;
-                Ok(v)
-            }
-            (true, "has-more") => {
-                let v = Self::HasMore(r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (true, "cursor") => {
-                let v = Self::Cursor(r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (true, "link") => {
-                let v = Self::Link(r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (false, "malformed-meta") => {
-                let v = Self::MalformedMeta;
-                Ok(v)
-            }
-            _ => Err(Code::Invalid),
-        }
-    }
-    fn render(&self) -> String {
-        match self {
-            Self::Stop => "stop".into(),
-            Self::HasMore(x0) => list(vec!["has-more".into(), x0.render()]),
-            Self::Cursor(x0) => list(vec!["cursor".into(), x0.render()]),
-            Self::Link(x0) => list(vec!["link".into(), x0.render()]),
-            Self::MalformedMeta => "malformed-meta".into(),
         }
     }
 }
@@ -412,11 +344,10 @@ impl Wire for Result {
             (true, "ok") => {
                 r.tag("2.0")?;
                 let bags: Vec<Bag> = r.read()?;
-                let events = r.read()?;
                 let intents: Vec<Intent> = r.read()?;
                 unique(bags.iter().map(|x| x.0))?;
                 unique(intents.iter().map(|x| x.0))?;
-                let v = Self::Ok(bags, events, intents, r.read()?);
+                let v = Self::Ok(bags, intents, r.read()?);
                 r.close()?;
                 Ok(v)
             }
@@ -431,13 +362,12 @@ impl Wire for Result {
     }
     fn render(&self) -> String {
         match self {
-            Self::Ok(x0, x1, x2, x3) => list(vec![
+            Self::Ok(x0, x1, x2) => list(vec![
                 "ok".into(),
                 "2.0".into(),
                 x0.render(),
                 x1.render(),
                 x2.render(),
-                x3.render(),
             ]),
             Self::Error(x0, x1) => {
                 list(vec!["error".into(), "2.0".into(), x0.render(), x1.render()])

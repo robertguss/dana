@@ -16,10 +16,7 @@ def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
         ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,["line"]⟩)⟩ .raw
     some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,t.outcome⟩
 
-def admissionOutcome (s : Source) :=
-  match s.ty.adapter with
-  | .https .. => s.ty.accepted.all.join ⟨[],.untrusted⟩
-  | _ => s.ty.accepted.all
+def admissionOutcome (s : Source) := s.ty.accepted.all
 
 def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Except Code Unit :=
   if s.ty.accepted.fields != declaredFields p i s || s.ty.quarantine != declaredQuarantine p i s ||
@@ -31,11 +28,6 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
     let a := t.all
     let outcome := admissionOutcome s
     require (a.within p.tags && t.outcome == outcome)
-    if let .https host path _ mode _ := s.ty.adapter then
-      require (!host.isEmpty && path.startsWith "/" && match mode with
-        | .single _ => true
-        | .pageNumber _ size _ _ cap => size > 0 && cap > 0
-        | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
     for k in s.keys do
       require (!k.isEmpty)
       discard <| t.labels k
@@ -47,13 +39,9 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
       if let some e := col.predicate then require (validExpr t.fields e && e.ty == ⟨.bool,false⟩)
     if let some c := ctx then
       let target := match s.ty.adapter with
-        | .db d n => some (Target.db d n)
-        | .file path => some (Target.file path)
-        | .https .. => none
-      match target with
-      | none => discard <| httpsKeys c s.ty.adapter outcome
-      | some x =>
-        unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw .denied
+        | .db d n => Target.db d n
+        | .file path => Target.file path
+      unless c.grants.any (fun | .allowRead x ts => target == x && a.within ts | _ => false) do throw .denied
 
 def asciiLower (s : String) : String :=
   s.map fun c => if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
@@ -185,10 +173,7 @@ def checkTest (p : Program) (t : Test) : Except Code Unit := do
   for i in reachable p t do
     let some q := p.plans[i]? | throw .invalid
     match q.op with
-    | .read j _ =>
-      sources := sources.insert j
-      let some s := p.sources[j]? | throw .invalid
-      if let .https _ _ (some key) .. := s.ty.adapter then secrets := secrets.insert key
+    | .read j _ => sources := sources.insert j
     | .pseudonymize _ _ key _ => secrets := secrets.insert key
     | _ => pure ()
   for fake in t.fakes do
@@ -196,14 +181,11 @@ def checkTest (p : Program) (t : Test) : Except Code Unit := do
     | .secret key _ =>
       require (secrets.contains key)
       secrets := secrets.erase key
-    | .rows j _ | .pages j _ =>
+    | .rows j rows =>
       require (sources.contains j)
       sources := sources.erase j
       let some s := p.sources[j]? | throw .invalid
-      match fake,s.ty.adapter with
-      | .pages _ pages,.https .. => require (!pages.isEmpty)
-      | .rows _ rows,.db .. | .rows _ rows,.file _ => require (validTable s.ty.accepted rows)
-      | _,_ => throw .invalid
+      require (validTable s.ty.accepted rows)
   require (sources.isEmpty && secrets.isEmpty)
 
 def numberVisit (p : Program) : Nat → Nat → Nat → Except Code Nat

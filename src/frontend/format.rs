@@ -61,69 +61,8 @@ fn format_source(s: &SourceDecl, out: &mut String) {
         InputSpec::File { path, .. } => {
             let _ = write!(out, "file({})", fmt_str(path));
         }
-        InputSpec::Https {
-            host,
-            path,
-            auth_secret,
-            paginate,
-            allows,
-            ..
-        } => {
-            out.push_str("https(\n");
-            let _ = writeln!(out, "  host: {},", fmt_str(host));
-            let _ = writeln!(out, "  path: {},", fmt_str(path));
-            if let Some(sec) = auth_secret {
-                let _ = writeln!(out, "  auth: bearer(secret({})),", fmt_str(sec));
-            }
-            let _ = write!(out, "  paginate: {}", fmt_pages(paginate));
-            if let Some(perms) = allows {
-                let _ = write!(out, ",\n  allows: [{}]", fmt_idents(perms));
-            }
-            out.push_str("\n)");
-        }
     }
     let _ = write!(out, " as {}", s.schema.name);
-}
-
-fn fmt_pages(p: &PagesSpec) -> String {
-    match p {
-        PagesSpec::Single { items, .. } => format!("single(items: {})", fmt_str(items)),
-        PagesSpec::PageNumber {
-            param,
-            per_page,
-            items,
-            has_more,
-            max_pages,
-            ..
-        } => format!(
-            "page_number(param: {}, per_page: {}, items: {}, has_more: {}, max_pages: {})",
-            fmt_str(param),
-            per_page.raw,
-            fmt_str(items),
-            fmt_str(has_more),
-            max_pages.raw
-        ),
-        PagesSpec::Cursor {
-            param,
-            items,
-            next,
-            max_pages,
-            ..
-        } => format!(
-            "cursor(param: {}, items: {}, next: {}, max_pages: {})",
-            fmt_str(param),
-            fmt_str(items),
-            fmt_str(next),
-            max_pages.raw
-        ),
-        PagesSpec::LinkHeader {
-            items, max_pages, ..
-        } => format!(
-            "link_header(items: {}, max_pages: {})",
-            fmt_str(items),
-            max_pages.raw
-        ),
-    }
 }
 
 fn format_pipeline(p: &PipelineDecl, out: &mut String) {
@@ -428,10 +367,6 @@ fn format_test(t: &TestDecl, out: &mut String) {
                 let _ = write!(out, "  fake_file({}, ", src.name);
                 format_table_lit(tbl, 2, out);
                 out.push_str(")\n");
-            }
-            FakeSpec::Https(src, pages, _) => {
-                let ps: Vec<String> = pages.iter().map(|s| fmt_str(s)).collect();
-                let _ = writeln!(out, "  fake_https({}, {})", src.name, ps.join(", "));
             }
             FakeSpec::Secret(k, v, _) => {
                 let _ = writeln!(out, "  fake_secret({}, {})", fmt_str(k), fmt_str(v));

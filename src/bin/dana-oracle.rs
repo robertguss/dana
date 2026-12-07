@@ -23,7 +23,7 @@ fn run() -> Parsed<Vec<u8>> {
             }
             Ok(b"ok\n".to_vec())
         }
-        Some("eval") => Ok(encode(&oracle::eval(decode(&bytes)?, &mut vec![]))),
+        Some("eval") => Ok(encode(&oracle::eval(decode(&bytes)?))),
         _ => Err(Code::Invalid),
     }
 }

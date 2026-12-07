@@ -23,15 +23,6 @@ def maxTrust (a b : Trust) : Trust :=
 
 def require (b : Bool) : Except Code Unit := if b then .ok () else .error .invalid
 
-def httpsKeys (c : Context) (a : Adapter) (l : Label) : Except Code (List String) := do
-  let .https h p cred _ allows := a | throw .invalid
-  let grants := c.grants.filterMap fun
-    | .allowHttps x y z keys tags => if x == h && y == p && z == cred then some (keys,tags) else none
-    | _ => none
-  let [(keys,tags)] := grants | throw (if grants.isEmpty then .denied else .invalid)
-  unless l.within tags && l.within allows do throw .denied
-  return keys
-
 def introIndex (p : Program) (i : Nat) (arm : Arm) : Option Nat :=
   p.plans.findIdx? fun q => q.op == .read i arm
 

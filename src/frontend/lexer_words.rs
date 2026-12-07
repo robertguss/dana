@@ -9,9 +9,7 @@ impl TokenKind {
                 | Self::Allows
                 | Self::AntiJoin
                 | Self::Asc
-                | Self::Auth
                 | Self::Bad
-                | Self::Bearer
                 | Self::Bucket
                 | Self::Coarsen
                 | Self::Columns
@@ -19,7 +17,6 @@ impl TokenKind {
                 | Self::Count
                 | Self::CountDistinct
                 | Self::CountIf
-                | Self::Cursor
                 | Self::Db
                 | Self::DbUpsert
                 | Self::Declassify
@@ -32,14 +29,9 @@ impl TokenKind {
                 | Self::Empty
                 | Self::FakeDb
                 | Self::FakeFile
-                | Self::FakeHttps
                 | Self::FakeSecret
                 | Self::FileKw
                 | Self::GroupBy
-                | Self::HasMore
-                | Self::Host
-                | Self::Https
-                | Self::Items
                 | Self::JoinMany
                 | Self::JoinManyToOne
                 | Self::JoinOne
@@ -49,27 +41,19 @@ impl TokenKind {
                 | Self::LeftJoinManyToOne
                 | Self::LeftJoinOne
                 | Self::Limit
-                | Self::LinkHeader
                 | Self::Lower
                 | Self::Mask
                 | Self::Max
-                | Self::MaxPages
                 | Self::Mean
                 | Self::Median
                 | Self::Min
                 | Self::Mode
                 | Self::Names
-                | Self::Next
                 | Self::OkKw
                 | Self::On
                 | Self::OrderBy
-                | Self::PageNumber
-                | Self::Paginate
-                | Self::Param
                 | Self::PartitionBy
-                | Self::Path
                 | Self::Percentile
-                | Self::PerPage
                 | Self::PivotLonger
                 | Self::PivotWider
                 | Self::Private
@@ -87,7 +71,6 @@ impl TokenKind {
                 | Self::Select
                 | Self::SemiJoin
                 | Self::Shuffle
-                | Self::Single
                 | Self::Sort
                 | Self::Stddev
                 | Self::Stdout
@@ -136,9 +119,7 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "as" => As,
         "asc" => Asc,
         "assert" => Assert,
-        "auth" => Auth,
         "bad" => Bad,
-        "bearer" => Bearer,
         "Bool" => TyBool,
         "bucket" => Bucket,
         "Bytes" => TyBytes,
@@ -148,7 +129,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "count" => Count,
         "count_distinct" => CountDistinct,
         "count_if" => CountIf,
-        "cursor" => Cursor,
         "Date" => TyDate,
         "db" => Db,
         "db_upsert" => DbUpsert,
@@ -165,7 +145,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "empty" => Empty,
         "fake_db" => FakeDb,
         "fake_file" => FakeFile,
-        "fake_https" => FakeHttps,
         "fake_secret" => FakeSecret,
         "false" => False,
         "file" => FileKw,
@@ -173,12 +152,8 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "fn" => Fn,
         "from" => From,
         "group_by" => GroupBy,
-        "has_more" => HasMore,
-        "host" => Host,
-        "https" => Https,
         "if" => If,
         "Int" => TyInt,
-        "items" => Items,
         "join_many" => JoinMany,
         "join_many_to_one" => JoinManyToOne,
         "join_one" => JoinOne,
@@ -189,30 +164,22 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "left_join_many_to_one" => LeftJoinManyToOne,
         "left_join_one" => LeftJoinOne,
         "limit" => Limit,
-        "link_header" => LinkHeader,
         "lower" => Lower,
         "mask" => Mask,
         "max" => Max,
-        "max_pages" => MaxPages,
         "mean" => Mean,
         "median" => Median,
         "min" => Min,
         "mode" => Mode,
         "names" => Names,
-        "next" => Next,
         "none" => NoneKw,
         "not" => Not,
         "ok" => OkKw,
         "on" => On,
         "or" => Or,
         "order_by" => OrderBy,
-        "page_number" => PageNumber,
-        "paginate" => Paginate,
-        "param" => Param,
         "partition_by" => PartitionBy,
-        "path" => Path,
         "percentile" => Percentile,
-        "per_page" => PerPage,
         "pipeline" => Pipeline,
         "pivot_longer" => PivotLonger,
         "pivot_wider" => PivotWider,
@@ -232,7 +199,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "select" => Select,
         "semi_join" => SemiJoin,
         "shuffle" => Shuffle,
-        "single" => Single,
         "sink" => Sink,
         "sort" => Sort,
         "source" => Source,

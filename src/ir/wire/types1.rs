@@ -229,10 +229,6 @@ impl Wire for Code {
                 let v = Self::Validation;
                 Ok(v)
             }
-            (false, "pagination") => {
-                let v = Self::Pagination;
-                Ok(v)
-            }
             (false, "pivot") => {
                 let v = Self::Pivot;
                 Ok(v)
@@ -254,7 +250,6 @@ impl Wire for Code {
             Self::Duplicate => "duplicate".into(),
             Self::Arithmetic => "arithmetic".into(),
             Self::Validation => "validation".into(),
-            Self::Pagination => "pagination".into(),
             Self::Pivot => "pivot".into(),
             Self::Assertion => "assertion".into(),
         }
@@ -277,11 +272,6 @@ impl Wire for Adapter {
                 r.close()?;
                 Ok(v)
             }
-            (true, "https") => {
-                let v = Self::Https(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
             _ => Err(Code::Invalid),
         }
     }
@@ -289,66 +279,6 @@ impl Wire for Adapter {
         match self {
             Self::Db(x0, x1) => list(vec!["db".into(), x0.render(), x1.render()]),
             Self::File(x0) => list(vec!["file".into(), x0.render()]),
-            Self::Https(x0, x1, x2, x3, x4) => list(vec![
-                "https".into(),
-                x0.render(),
-                x1.render(),
-                x2.render(),
-                x3.render(),
-                set(x4),
-            ]),
-        }
-    }
-}
-impl Wire for Pages {
-    fn read(r: &mut Reader) -> Parsed<Self> {
-        let grouped = r.peek() == Some(&Token::Open);
-        if grouped {
-            r.open()?
-        }
-        match (grouped, r.atom()?.as_str()) {
-            (true, "single") => {
-                let v = Self::Single(r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (true, "page-number") => {
-                let v = Self::PageNumber(r.read()?, r.read()?, r.read()?, r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (true, "cursor") => {
-                let v = Self::Cursor(r.read()?, r.read()?, r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            (true, "link-header") => {
-                let v = Self::LinkHeader(r.read()?, r.read()?);
-                r.close()?;
-                Ok(v)
-            }
-            _ => Err(Code::Invalid),
-        }
-    }
-    fn render(&self) -> String {
-        match self {
-            Self::Single(x0) => list(vec!["single".into(), x0.render()]),
-            Self::PageNumber(x0, x1, x2, x3, x4) => list(vec![
-                "page-number".into(),
-                x0.render(),
-                x1.render(),
-                x2.render(),
-                x3.render(),
-                x4.render(),
-            ]),
-            Self::Cursor(x0, x1, x2, x3) => list(vec![
-                "cursor".into(),
-                x0.render(),
-                x1.render(),
-                x2.render(),
-                x3.render(),
-            ]),
-            Self::LinkHeader(x0, x1) => list(vec!["link-header".into(), x0.render(), x1.render()]),
         }
     }
 }

@@ -45,16 +45,13 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
     let _ = fs::remove_dir_all(&tmp_dir);
     let lean_stdout = String::from_utf8(lean_out.stdout)?;
 
-    let mut o_events = Vec::new();
-    let o_res = oracle::eval(req.clone(), &mut o_events);
+    let o_res = oracle::eval(req.clone());
     let o_wire = String::from_utf8(encode(&o_res))?;
 
-    let mut v_events = Vec::new();
-    let v_res = vm::eval(req.clone(), &mut v_events);
+    let v_res = vm::eval(req.clone());
     let v_wire = String::from_utf8(encode(&v_res))?;
 
-    let mut v3_events = Vec::new();
-    let v3_res = vm::eval_with_batch_size(req.clone(), &mut v3_events, 3);
+    let v3_res = vm::eval_with_batch_size(req.clone(), 3);
     let v3_wire = String::from_utf8(encode(&v3_res))?;
 
     assert_eq!(
@@ -75,8 +72,6 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
         "Oracle != VM(3) on request:\n{}",
         req.render()
     );
-    assert_eq!(o_events, v_events);
-    assert_eq!(o_events, v3_events);
     Ok(())
 }
 
@@ -468,36 +463,28 @@ sink out_f = file(\"out.parquet\") from q
         .collect();
     assert_eq!(batches_to_rows(&proj_b), projected_all);
 
-    let mut evs = Vec::new();
-    let o_res = oracle::eval(
-        Request(
-            unit.program.clone(),
-            unit.context.clone(),
-            Environment(vec![Input::RowsInput(0, all_recs)], vec![], vec![]),
-            unit.test_envs.clone(),
+    let o_res = oracle::eval(Request(
+        unit.program.clone(),
+        unit.context.clone(),
+        Environment(vec![Input::RowsInput(0, all_recs)], vec![], vec![]),
+        unit.test_envs.clone(),
+    ));
+    let v_res = vm::eval(Request(
+        unit.program,
+        unit.context,
+        Environment(
+            vec![Input::RowsInput(
+                0,
+                batches_to_rows(&full_b)
+                    .into_iter()
+                    .map(Record::Row)
+                    .collect(),
+            )],
+            vec![],
+            vec![],
         ),
-        &mut evs,
-    );
-    let mut v_evs = Vec::new();
-    let v_res = vm::eval(
-        Request(
-            unit.program,
-            unit.context,
-            Environment(
-                vec![Input::RowsInput(
-                    0,
-                    batches_to_rows(&full_b)
-                        .into_iter()
-                        .map(Record::Row)
-                        .collect(),
-                )],
-                vec![],
-                vec![],
-            ),
-            unit.test_envs,
-        ),
-        &mut v_evs,
-    );
+        unit.test_envs,
+    ));
     assert_eq!(o_res.render(), v_res.render());
     verify_live_vm_parquet_rename_union_and_fanout(&buf, &src_fields)?;
     Ok(())

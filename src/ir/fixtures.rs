@@ -74,9 +74,6 @@ pub fn validate(p: &Program, t: &Test) -> Parsed<()> {
         match &p.2[i].1 {
             Op::Read(j, _) => {
                 sources.insert(*j);
-                if let Adapter::Https(_, _, Some(key), ..) = &p.1[*j].1.0 {
-                    secrets.insert(key);
-                }
             }
             Op::Pseudonymize(_, _, key, _) => {
                 secrets.insert(key);
@@ -87,12 +84,9 @@ pub fn validate(p: &Program, t: &Test) -> Parsed<()> {
     for f in &t.1 {
         match f {
             Fake::Rows(j, rows) => {
-                require(sources.remove(j) && !matches!(p.1[*j].1.0, Adapter::Https(..)))?;
+                require(sources.remove(j))?;
                 table(rows, &p.1[*j].1.1)?
             }
-            Fake::Pages(j, pages) => require(
-                sources.remove(j) && matches!(p.1[*j].1.0, Adapter::Https(..)) && !pages.is_empty(),
-            )?,
             Fake::Secret(key, _) => require(secrets.remove(key))?,
         }
     }

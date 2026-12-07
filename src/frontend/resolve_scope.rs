@@ -65,29 +65,6 @@ pub(crate) fn check_test(ctx: &ResolveCtx<'_>, t: &TestDecl) -> Result<(), Diagn
                 }
                 check_table_lit(ctx, tbl)?;
             }
-            FakeSpec::Https(src, _, sp) => {
-                let Some(s) = ctx.get_source(&src.name) else {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(src.span),
-                        format!("unknown source '{}'", src.name),
-                    ));
-                };
-                if !matches!(s.input, InputSpec::Https { .. }) {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(*sp),
-                        format!("fake_https requires https source, got '{}'", src.name),
-                    ));
-                }
-                if !seen_sources.insert(src.name.clone()) {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(*sp),
-                        format!("duplicate fake binding for source '{}'", src.name),
-                    ));
-                }
-            }
             FakeSpec::Secret(key, _, sp) => {
                 if !has_no_controls(key) {
                     return Err(Diagnostic::new(
@@ -228,7 +205,7 @@ pub(crate) fn check_ref_scope(
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(id.span),
-                        format!("file/https source '{}' requires '.ok' or '.bad'", id.name),
+                        format!("file source '{}' requires '.ok' or '.bad'", id.name),
                     ));
                 }
                 return Ok(());
@@ -254,10 +231,7 @@ pub(crate) fn check_ref_scope(
                 return Err(Diagnostic::new(
                     "E0101",
                     Some(*sp),
-                    format!(
-                        "'.ok'/'.bad' arm requires file or https source, got '{}'",
-                        id.name
-                    ),
+                    format!("'.ok'/'.bad' arm requires file source, got '{}'", id.name),
                 ));
             };
             if matches!(src.input, InputSpec::Db { .. }) {

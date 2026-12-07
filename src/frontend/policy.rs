@@ -9,8 +9,7 @@ use crate::{
         policy::Policy,
     },
     ir::{
-        Adapter, Destination, Grant, Label, Program, Risk, Target,
-        check::{check as ir_check, https_keys},
+        Adapter, Destination, Grant, Label, Program, Risk, Target, check::check as ir_check,
         integrity::job_outcome,
     },
 };
@@ -27,19 +26,6 @@ pub fn check_and_finalize(
     for (idx, s) in p.1.iter().enumerate() {
         let span = checked.meta.source_spans.get(idx).copied();
         match &s.1.0 {
-            Adapter::Https(host, path, cred, _, _) => {
-                if https_keys(ctx, &s.1.0, &s.1.1.4).is_err() {
-                    let msg = match cred {
-                        Some(c) => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" with credential \"{c}\""
-                        ),
-                        None => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" none"
-                        ),
-                    };
-                    return Err(Diagnostic::new("E0203", span, msg));
-                }
-            }
             Adapter::File(path) => {
                 let target = Target::File(path.clone());
                 let needed = s.1.1.all();

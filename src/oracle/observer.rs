@@ -51,16 +51,6 @@ pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Opti
     }
     Some(visible)
 }
-pub fn requests(p: &Program, events: &[RequestEvent], clearance: &TagSet) -> Vec<RequestEvent> {
-    if clearance.is_empty() {
-        return vec![];
-    }
-    events
-        .iter()
-        .filter(|e| p.1.get(e.0).is_some_and(|s| s.1.1.axes().within(clearance)))
-        .cloned()
-        .collect()
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Transcript {
@@ -76,7 +66,7 @@ pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) ->
     match result {
         Result::Error(code, l) if l.within(clearance) => Transcript::Failure(*code),
         Result::Error(..) => Transcript::Withheld,
-        Result::Ok(_, _, intents, tests) => {
+        Result::Ok(_, intents, tests) => {
             let mut outputs = vec![];
             for Intent(i, rows) in intents {
                 let Some(s) = p.3.get(*i) else {

@@ -116,17 +116,7 @@ fn all_scalar_forms() -> TestResult {
     r.3.push(Environment(vec![], vec![], vec![]));
     parity(
         &r,
-        Result::Ok(
-            vec![(0, vec![]), (1, vec![])],
-            vec![RequestEvent(
-                0,
-                "example.org".into(),
-                "/items".into(),
-                vec![],
-            )],
-            vec![],
-            vec![true],
-        ),
+        Result::Ok(vec![(0, vec![]), (1, vec![])], vec![], vec![true]),
     )
 }
 
@@ -179,7 +169,6 @@ fn file_double_and_sink_contracts() -> TestResult {
         &r,
         Result::Ok(
             vec![(0, vec![row.clone()]), (1, vec![])],
-            vec![],
             vec![Intent(0, vec![sanitized]), Intent(1, vec![row])],
             vec![true],
         ),
@@ -196,10 +185,7 @@ fn transforms_and_manual_release() -> TestResult {
     let l = Label(tags.clone(), Trust::Untrusted);
     s.2[0].3 = l.clone();
     s.1.1.0[0].2 = l.clone();
-    if let Adapter::Https(_, _, _, _, ts) = &mut s.1.0 {
-        *ts = tags.clone()
-    }
-    if let Grant::AllowHttps(_, _, _, _, ts) = &mut r.1.3[0] {
+    if let Grant::AllowRead(_, ts) = &mut r.1.3[0] {
         *ts = tags.clone()
     }
     let b = s.1.2.as_mut().ok_or("bad")?;
@@ -234,10 +220,10 @@ fn transforms_and_manual_release() -> TestResult {
     let k = add(&mut r.0, Op::Declassify(j, "x".into(), "ticket".into()))?;
     r.0.2[k].0.0[0].2.0.clear();
     let row = |n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]);
-    r.2.0[0] = Input::PagesInput(0, vec![Page(vec![row(2), row(1)], PageMeta::Stop)]);
+    r.2.0[0] = Input::RowsInput(0, vec![row(2), row(1)]);
     parity(&r, Result::Error(Code::Denied, bottom()))?;
     r.1.4.push((k, "ticket".into(), tags));
-    let result = dana::oracle::eval(r.clone(), &mut vec![]);
+    let result = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = result else {
         return Err("release failed".into());
     };
@@ -268,72 +254,46 @@ fn harness(args: &[&str], input: &str) -> std::io::Result<String> {
 }
 
 #[test]
-fn framed_page_and_secret_doubles() -> TestResult {
+fn file_and_secret_doubles() -> TestResult {
     let key = "0123456789abcdef0123456789abcdef";
-    for (mode, wire, raw) in [
-        ("single", "(single \"items\")", r#"{"items":[{"id":7}]}"#),
-        (
-            "page-number",
-            "(page-number \"p\" 10 \"items\" \"more\" 2)",
-            r#"{"items":[{"id":7}],"more":false}"#,
+    let mut r = base_request()?;
+    r.1.3.push(Grant::AllowSecret("k".into()));
+    let j = append(&mut r.0, Op::Pseudonymize(0, "id".into(), "k".into(), 1)).map_err(|_| "mac")?;
+    let v = Value(ScalarTy(Base::Int, false), Payload::Int(7));
+    let mac = harness(
+        &[key],
+        &format!(
+            "(pseudonym 1 \"id\" {})
+",
+            v.render()
         ),
-        (
-            "cursor",
-            "(cursor \"after\" \"items\" \"token\" 3)",
-            r#"{"items":[{"id":7}],"token":null}"#,
-        ),
-        (
-            "link-header",
-            "(link-header \"items\" 2)",
-            r#"{"body":{"items":[{"id":7}]},"link":null}"#,
-        ),
-    ] {
-        let page = harness(&[mode], raw)?;
-        let mut r =
-            decode::<Request>(request(wire, page.trim_end()).as_bytes()).map_err(|_| "framing")?;
-        r.1.3.push(Grant::AllowSecret("k".into()));
-        let j =
-            append(&mut r.0, Op::Pseudonymize(0, "id".into(), "k".into(), 1)).map_err(|_| "mac")?;
-        let v = Value(ScalarTy(Base::Int, false), Payload::Int(7));
-        let mac = harness(
-            &["mac", key],
-            &format!("(pseudonym 1 \"id\" {})\n", v.render()),
-        )?;
-        let digest: Digest = unhex(mac.trim_end())
-            .map_err(|_| "hex")?
-            .try_into()
-            .map_err(|_| "length")?;
-        r.2.2.push(MacEntry("k".into(), 1, "id".into(), v, digest));
-        r.3.push(r.2.clone());
-        let expected = format!("1-{}", hex(&digest));
-        r.0.4.push(Test(
-            "pages".into(),
-            vec![
-                Fake::Pages(0, vec![raw.into()]),
-                Fake::Secret("k".into(), key.into()),
-            ],
-            vec![
-                Assertion::Equal(0, vec![vec![int(7)]]),
-                Assertion::Equal(1, vec![]),
-                Assertion::Equal(j, vec![vec![text(&expected)]]),
-            ],
-        ));
-        let result = dana::oracle::eval(r.clone(), &mut vec![]);
-        let Result::Ok(_, ref events, _, ref tests) = result else {
-            return Err("fixture rejected".into());
-        };
-        assert_eq!(events.len(), 2);
-        assert_eq!(tests, &[true]);
-        parity(&r, result)?;
-    }
-    assert_eq!(
-        harness(
-            &["link-header"],
-            r#"{"body":{"items":[]},"link":"<https://example.org/items?next=a%26b>; rel=\"next\""}"#
-        )?,
-        "(page () (link ((link-target \"https\" \"example.org\" 443 \"/items\" ((\"next\" \"a&b\"))))))\n"
-    );
-    Ok(())
+    )?;
+    let digest: Digest = unhex(mac.trim_end())
+        .map_err(|_| "hex")?
+        .try_into()
+        .map_err(|_| "length")?;
+    r.2.0[0] = Input::RowsInput(0, vec![Record::Row(vec![v.clone()])]);
+    r.2.2.push(MacEntry("k".into(), 1, "id".into(), v, digest));
+    r.3.push(r.2.clone());
+    let expected = format!("1-{}", hex(&digest));
+    r.0.4.push(Test(
+        "pseudonymize a fixture".into(),
+        vec![
+            Fake::Rows(0, vec![vec![int(7)]]),
+            Fake::Secret("k".into(), key.into()),
+        ],
+        vec![
+            Assertion::Equal(0, vec![vec![int(7)]]),
+            Assertion::Equal(1, vec![]),
+            Assertion::Equal(j, vec![vec![text(&expected)]]),
+        ],
+    ));
+    let result = dana::oracle::eval(r.clone());
+    let Result::Ok(_, _, ref tests) = result else {
+        return Err("fixture rejected".into());
+    };
+    assert_eq!(tests, &[true]);
+    parity(&r, result)
 }
 
 #[test]
@@ -353,7 +313,7 @@ fn randomized_relational_jobs() -> TestResult {
                 Payload::Int(n),
             )]))
         }
-        r.2.0[0] = Input::PagesInput(0, vec![Page(rows, PageMeta::Stop)]);
+        r.2.0[0] = Input::RowsInput(0, rows);
         let p = &mut r.0;
         let add = |p: &mut Program, op| append(p, op).map_err(|_| "generated invalid plan");
         let x = field(&p.2[0].0.0[0]);
@@ -435,7 +395,7 @@ fn randomized_relational_jobs() -> TestResult {
         if case % 11 == 0 {
             p.2[d].0.0[1].3.0 = Risk::FannedOut
         }
-        let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+        let expected = dana::oracle::eval(r.clone());
         if case % 11 == 0 {
             assert_eq!(expected, Result::Error(Code::Invalid, bottom()))
         } else {
@@ -453,7 +413,7 @@ fn randomized_relational_jobs() -> TestResult {
 fn conflicting_host_grants() -> TestResult {
     let mut r = base_request()?;
     let mut extra = r.1.3[0].clone();
-    if let Grant::AllowHttps(_, _, _, _, tags) = &mut extra {
+    if let Grant::AllowRead(_, tags) = &mut extra {
         tags.push("pii".into());
     }
     r.1.3.push(extra);
@@ -471,15 +431,12 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
     s.1.1.3 = Grain(s.3.clone(), false);
     s.1.1.0[0].3.1[0].1 = key.clone();
     r.0.2[0].0 = s.1.1.clone();
-    r.2.0[0] = Input::PagesInput(
+    r.2.0[0] = Input::RowsInput(
         0,
-        vec![Page(
-            vec![Record::Row(vec![Value(
-                ScalarTy(Base::Int, false),
-                Payload::Int(7),
-            )])],
-            PageMeta::Stop,
-        )],
+        vec![Record::Row(vec![Value(
+            ScalarTy(Base::Int, false),
+            Payload::Int(7),
+        )])],
     );
     let add = |p: &mut Program, op| append(p, op).map_err(|_| "unexpected rejection");
     let copy = field(&r.0.2[0].0.0[0]);
@@ -502,7 +459,7 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
             ],
         ),
     )?;
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("certified recovery failed".into());
     };
@@ -568,10 +525,7 @@ fn sensitive() -> std::result::Result<Request, &'static str> {
     let s = &mut r.0.1[0];
     s.2[0].3 = l.clone();
     s.2[0].5 = true;
-    if let Adapter::Https(_, _, _, _, ts) = &mut s.1.0 {
-        *ts = tags.clone()
-    }
-    if let Grant::AllowHttps(_, _, _, _, ts) = &mut r.1.3[0] {
+    if let Grant::AllowRead(_, ts) = &mut r.1.3[0] {
         *ts = tags
     }
     let bad = s.1.2.as_mut().ok_or("bad")?;
@@ -639,16 +593,13 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
     let t = &mut r.0.2[j].0;
     t.0[0].2.0.clear();
     t.0[1].2.0.clear();
-    r.2.0[0] = Input::PagesInput(
+    r.2.0[0] = Input::RowsInput(
         0,
-        vec![Page(
-            (0..5)
-                .map(|n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
-                .collect(),
-            PageMeta::Stop,
-        )],
+        (0..5)
+            .map(|n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
+            .collect(),
     );
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("approved coarsening failed".into());
     };
@@ -687,7 +638,7 @@ fn overlapping_origins() -> TestResult {
         expr::annotate(e, &r.0.2[j].0.0).map_err(|_| "conditional")?;
         assert_eq!(e.3.0, Risk::NonAdditive);
         let picked = append(&mut r.0, Op::Derive(j, assignments)).map_err(|_| "materialization")?;
-        let result = dana::oracle::eval(r.clone(), &mut vec![]);
+        let result = dana::oracle::eval(r.clone());
         assert!(matches!(result, Result::Ok(..)));
         parity(&r, result)?;
         let x = field(r.0.2[picked].0.0.last().ok_or("picked field")?);

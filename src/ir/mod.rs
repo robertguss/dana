@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-pub type Query = Vec<(String, String)>;
 pub type Key = Vec<String>;
 pub type TagSet = Vec<String>;
 pub type Suffix = (Expr, String);
@@ -93,12 +92,6 @@ pub struct Context(
     pub Vec<Domain>,
 );
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Page(pub Vec<Record>, pub PageMeta);
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct LinkTarget(pub String, pub String, pub u64, pub String, pub Query);
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RequestEvent(pub usize, pub String, pub String, pub Query);
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Intent(pub usize, pub Vec<Vec<Value>>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
 pub enum Base {
@@ -189,7 +182,6 @@ pub enum Code {
     Duplicate,
     Arithmetic,
     Validation,
-    Pagination,
     Pivot,
     Assertion,
 }
@@ -208,14 +200,6 @@ pub enum Term {
 pub enum Adapter {
     Db(String, String),
     File(String),
-    Https(String, String, Option<String>, Pages, TagSet),
-}
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Pages {
-    Single(String),
-    PageNumber(String, usize, String, String, usize),
-    Cursor(String, String, String, usize),
-    LinkHeader(String, usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Destination {
@@ -229,7 +213,7 @@ pub enum Op {
     Where(usize, Expr),
     Select(usize, Vec<String>),
     Drop(usize, Vec<String>),
-    Rename(usize, Query),
+    Rename(usize, Vec<(String, String)>),
     Derive(usize, Vec<NamedExpr>),
     Sort(usize, Vec<Order>),
     Limit(usize, usize),
@@ -279,7 +263,6 @@ pub enum Win {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fake {
     Rows(usize, Vec<Vec<Expr>>),
-    Pages(usize, Vec<String>),
     Secret(String, String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,21 +280,11 @@ pub enum Grant {
     AllowRead(Target, TagSet),
     AllowWrite(Target, TagSet),
     AllowExport(Target, TagSet),
-    AllowHttps(String, String, Option<String>, Vec<String>, TagSet),
     AllowSecret(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Input {
     RowsInput(usize, Vec<Record>),
-    PagesInput(usize, Vec<Page>),
-}
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PageMeta {
-    Stop,
-    HasMore(bool),
-    Cursor(Option<String>),
-    Link(Option<LinkTarget>),
-    MalformedMeta,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Record {
@@ -320,7 +293,7 @@ pub enum Record {
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Result {
-    Ok(Vec<Bag>, Vec<RequestEvent>, Vec<Intent>, Vec<bool>),
+    Ok(Vec<Bag>, Vec<Intent>, Vec<bool>),
     Error(Code, Label),
 }
 mod wire;

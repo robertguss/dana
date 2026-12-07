@@ -1,24 +1,21 @@
 #![forbid(unsafe_code)]
 
-use crate::common::{EphemeralPostgres, set_mode_0600};
+use crate::common::EphemeralPostgres;
 use crate::pilots_wts::helpers::{
     TempDir, assert_mode, assert_no_host_paths, assert_no_sentinels, mcp_call, set_dir_0700,
 };
-use crate::pilots_wts::tls::{LocalTlsServer, ScriptedResponse};
 use dana::db::parse_postgres_uri;
 use dana::db::postgres::PostgresClient;
 use dana::formats::parquet::ParquetCompression;
 use dana::host::lock::parse_lock;
 use dana::host::policy::parse_policy;
 use dana::mcp::McpConfig;
-use dana::net::https::{HttpsEndpointOverride, HttpsLimits, HttpsRuntimeOptions};
-use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config_with_https};
+use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config};
 use dana::runtime::explain::explain_source;
-use dana::runtime::{RunConfig, run_with_config_full};
+use dana::runtime::{RunConfig, run_with_config};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 fn fetch_students(client: &mut PostgresClient) -> Result<Vec<(i64, String, String)>, String> {
     let mut rows = Vec::new();
@@ -44,7 +41,7 @@ fn fetch_students(client: &mut PostgresClient) -> Result<Vec<(i64, String, Strin
 }
 
 #[test]
-fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<(), String> {
+fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Result<(), String> {
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
         return Ok(());
     };
@@ -60,8 +57,6 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
         &[],
     )?;
 
-    let bearer_val = "wts-live-populi-token-987654321";
-    let expected_auth = format!("Bearer {bearer_val}");
     let sentinels = [
         "alice.existing@wts.edu",
         "bob.secret@wts.edu",
@@ -76,32 +71,8 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
         "MDiv",
         "ThM",
         "MAR",
-        bearer_val,
         pg.password.as_str(),
     ];
-
-    let auth_for_srv = expected_auth.clone();
-    let server = LocalTlsServer::start(
-        "api.populiweb.com",
-        Arc::new(move |req| {
-            if req.method != "GET"
-                || req.headers.get("host").map(String::as_str) != Some("api.populiweb.com")
-                || req.headers.get("authorization").map(String::as_str)
-                    != Some(auth_for_srv.as_str())
-            {
-                return ScriptedResponse::status(401, "Unauthorized", "bad auth or host");
-            }
-            match req.target.as_str() {
-                "/v2/students?page=1&per_page=200" => ScriptedResponse::ok_json(
-                    r#"{"items":[{"student_id":1001,"email":"alice.existing@wts.edu","program":"MDiv"},{"student_id":1002,"email":"  BOB.SECRET@WTS.EDU ","program":"  ThM  "}],"has_more":true}"#,
-                ),
-                "/v2/students?page=2&per_page=200" => ScriptedResponse::ok_json(
-                    r#"{"items":[{"student_id":1003,"email":"Carol.New@WTS.EDU","program":"MAR"},{"student_id":1004,"email":"bad-email-sentinel","program":"MDiv"}],"has_more":false}"#,
-                ),
-                _ => ScriptedResponse::status(400, "Bad Request", "unexpected target"),
-            }
-        }),
-    )?;
 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = TempDir::new("registrar")?;
@@ -109,6 +80,19 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
     let root = dir.path().join("private_root");
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     set_dir_0700(&root)?;
+    let staging = root.join("staging");
+    set_dir_0700(&staging)?;
+    let staged = staging.join("registrar_students.jsonl");
+    fs::write(
+        &staged,
+        br#"{"student_id":1001,"email":"alice.existing@wts.edu","program":"MDiv"}
+{"student_id":1002,"email":"  BOB.SECRET@WTS.EDU ","program":"  ThM  "}
+{"student_id":1003,"email":"Carol.New@WTS.EDU","program":"MAR"}
+{"student_id":1004,"email":"bad-email-sentinel","program":"MDiv"}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::common::set_mode_0600(&staged)?;
 
     let dana_src =
         fs::read_to_string(repo.join("examples/registrar_sync.dana")).map_err(|e| e.to_string())?;
@@ -120,37 +104,16 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
             .map_err(|e| e.to_string())?;
     let lock = parse_lock(&fs::read(repo.join("examples/schema.lock")).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let sec_path = dir.path().join("registrar_token.secret");
-    fs::write(&sec_path, bearer_val.as_bytes()).map_err(|e| e.to_string())?;
-    set_mode_0600(&sec_path)?;
-
     let host_paths = [
         dir.path(),
         ws.as_path(),
         root.as_path(),
-        sec_path.as_path(),
         pg.cert_path.as_path(),
-        server.cert_path.as_path(),
     ];
 
     let mut db_bindings = BTreeMap::new();
     db_bindings.insert("Seminary".to_owned(), pg_uri_str);
-    let mut secret_files = BTreeMap::new();
-    secret_files.insert("registrar_token".to_owned(), sec_path.clone());
-
-    let mut overrides = BTreeMap::new();
-    overrides.insert(
-        "api.populiweb.com".to_owned(),
-        HttpsEndpointOverride {
-            connect_addr: server.addr,
-            ca_cert_path: Some(server.cert_path.to_string_lossy().into_owned()),
-        },
-    );
-    let https_opts = HttpsRuntimeOptions {
-        overrides,
-        limits: HttpsLimits::default(),
-    };
-
+    let secret_files = BTreeMap::new();
     let cfg_no_export = RunConfig {
         file: dana_path,
         policy: policy.clone(),
@@ -161,12 +124,11 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
-    let denied = run_with_config_full(&cfg_no_export, true, &https_opts)
+    let denied = run_with_config(&cfg_no_export)
         .err()
         .ok_or_else(|| "registrar_sync without --allow-export must fail".to_owned())?;
     assert_no_sentinels("denied-run", &denied, &sentinels);
     assert_no_host_paths("denied-run", &denied, &host_paths);
-    assert!(server.recorded_requests().is_empty());
     assert!(!root.join("reports/rejected.jsonl").exists());
     assert_eq!(
         fetch_students(&mut client)?,
@@ -177,18 +139,13 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
     assert_no_sentinels("explain", &explain_out, &sentinels);
     assert_no_host_paths("explain", &explain_out, &host_paths);
     assert!(explain_out.contains("export_gate=required"));
-    assert!(
-        explain_out.contains(
-            r#"https("api.populiweb.com", "/v2/students", auth=secret("registrar_token"))"#
-        )
-    );
+    assert!(explain_out.contains(r#"file("staging/registrar_students.jsonl")"#));
     assert!(explain_out.contains(r#"db_upsert(Seminary, "students", key=[student_id])"#));
 
-    let dry_out = dry_run_with_config_with_https(&cfg_no_export, &https_opts)?;
+    let dry_out = dry_run_with_config(&cfg_no_export)?;
     assert_eq!(dry_out, PROTECTED_DRY_RUN_ACK);
     assert_no_sentinels("dry-run", &dry_out, &sentinels);
     assert_no_host_paths("dry-run", &dry_out, &host_paths);
-    assert_eq!(server.recorded_requests().len(), 2);
     assert!(!root.join("reports/rejected.jsonl").exists());
     assert_eq!(
         fetch_students(&mut client)?,
@@ -202,7 +159,6 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
         Some(root.clone()),
         db_bindings,
         secret_files,
-        https_opts.clone(),
     )?;
     for tool in ["check", "explain", "test", "dry_run"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "registrar_sync.dana")?;
@@ -213,7 +169,6 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
             assert_eq!(txt, PROTECTED_DRY_RUN_ACK);
         }
     }
-    assert_eq!(server.recorded_requests().len(), 4);
     assert!(!root.join("reports/rejected.jsonl").exists());
     assert_eq!(
         fetch_students(&mut client)?,
@@ -222,11 +177,10 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
 
     let mut cfg_export = cfg_no_export;
     cfg_export.allow_export = true;
-    let run_out = run_with_config_full(&cfg_export, true, &https_opts)?;
+    let run_out = run_with_config(&cfg_export)?;
     assert_eq!(run_out, "ok\n");
     assert_no_sentinels("run-stdout", &run_out, &sentinels);
     assert_no_host_paths("run-stdout", &run_out, &host_paths);
-    assert_eq!(server.recorded_requests().len(), 6);
 
     let expected_rows = vec![
         (1001, "alice.existing@wts.edu".into(), "MDiv".into()),
@@ -246,7 +200,7 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
     );
     assert!(!q_txt.contains("bad-email-sentinel"));
 
-    let rerun_out = run_with_config_full(&cfg_export, true, &https_opts)?;
+    let rerun_out = run_with_config(&cfg_export)?;
     assert_eq!(rerun_out, "ok\n");
     assert_eq!(fetch_students(&mut client)?, expected_rows);
     assert_eq!(
@@ -255,26 +209,6 @@ fn pilot_registrar_sync_live_tls_postgres_quarantine_and_zero_leaks() -> Result<
             .trim(),
         r#"{"line":4,"column":"email","error_kind":"constraint"}"#
     );
-
-    let recorded = server.recorded_requests();
-    assert_eq!(recorded.len(), 8);
-    for (i, req) in recorded.iter().enumerate() {
-        assert_eq!(req.method, "GET");
-        assert_eq!(
-            req.headers.get("host").map(String::as_str),
-            Some("api.populiweb.com")
-        );
-        assert_eq!(
-            req.headers.get("authorization").map(String::as_str),
-            Some(expected_auth.as_str())
-        );
-        let expected_target = if i % 2 == 0 {
-            "/v2/students?page=1&per_page=200"
-        } else {
-            "/v2/students?page=2&per_page=200"
-        };
-        assert_eq!(req.target, expected_target);
-    }
 
     Ok(())
 }

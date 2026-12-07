@@ -59,8 +59,7 @@ theorem gather_length (ss results l inputs d) (ok : gather ss results l = .ok (i
     cases results with
     | nil => cases ok
     | cons x xs =>
-      obtain ⟨events,status⟩ := x
-      cases status with
+      cases x with
       | error => cases ok
       | ok rows =>
         rw [gather] at ok
@@ -74,14 +73,14 @@ theorem gather_length (ss results l inputs d) (ok : gather ss results l = .ok (i
 
 theorem live_progress (r sources inputs l)
     (checked : check r.program (some r.context) = .ok ())
-    (prepared : prepareSources r.program r.context r.live = some sources)
+    (prepared : prepareSources r.program r.live = some sources)
     (gathered : gather r.program.sources sources bottom = .ok (inputs,l)) :
     prefixContract r inputs.toArray 0 r.program.plans l (evaluatedPrefix r sources) := by
   rw [evaluatedPrefix,gathered]
   apply run_progress _ _ _ _ _ checked
   · simpa using gather_length _ _ _ _ _ gathered
   · intro j pair h
-    exact .inr (gathered_admission _ _ _ _ _ _ _ _ prepared gathered j pair (by simpa using h))
+    exact .inr (gathered_admission _ _ _ _ _ _ _ prepared gathered j pair (by simpa using h))
   · simp [typedBags,bagsSatisfy]
   · simp
 

@@ -117,17 +117,6 @@ fn render_explain(
             let adapter = match &src.1.0 {
                 Adapter::Db(conn, tbl) => format!("db({conn}, \"{}\")", sanitize_display(tbl)),
                 Adapter::File(path) => format!("file(\"{}\")", sanitize_display(path)),
-                Adapter::Https(host, path, cred, _, _) => {
-                    let c = cred.as_deref().map_or_else(
-                        || "none".to_owned(),
-                        |k| format!("secret(\"{}\")", sanitize_display(k)),
-                    );
-                    format!(
-                        "https(\"{}\", \"{}\", auth={c})",
-                        sanitize_display(host),
-                        sanitize_display(path)
-                    )
-                }
             };
             let keys = fmt_keys(&src.3);
             let _ = writeln!(

@@ -10,7 +10,6 @@ use dana::mcp::firewall::{FirewallContext, redacted_tags, scrub_error, untrusted
 use dana::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};
 use dana::mcp::tools::ALLOWED_TOOLS;
 use dana::mcp::{McpConfig, parse_mcp_args};
-use dana::net::https::HttpsRuntimeOptions;
 use dana::runtime::dry_run::PROTECTED_DRY_RUN_ACK;
 use std::collections::BTreeMap;
 use std::env;
@@ -121,7 +120,6 @@ test "basic" {
         Some(data_root),
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
 
     let resps = send_rpc_batch(
@@ -246,7 +244,6 @@ fn workspace_confinement_blocks_traversal_symlinks_non_dana_and_oversized_frames
         None,
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
 
     let abs_req = format!(
@@ -347,7 +344,6 @@ file \"patients.csv\" {\n  row [health, pii]\n  order [health, pii]\n  id: bigin
         Some(data_root.clone()),
         BTreeMap::new(),
         secret_files,
-        HttpsRuntimeOptions::default(),
     )?;
 
     let resps = send_rpc_batch(

@@ -5,13 +5,7 @@ schema Student {
   key(.student_id)
 }
 
-source incoming = https(
-  host: "api.populiweb.com",
-  path: "/v2/students",
-  auth: bearer(secret("registrar_token")),
-  paginate: page_number(param: "page", per_page: 200, items: "items", has_more: "has_more", max_pages: 500),
-  allows: [pii, ferpa]
-) as Student
+source incoming = file("staging/registrar_students.jsonl") as Student
 source existing = db(Seminary, "students") as Student
 
 pipeline missing = incoming.ok
@@ -21,11 +15,14 @@ pipeline missing = incoming.ok
 sink insert_missing = db_upsert(Seminary, "students", key: .student_id, allows: [pii, ferpa]) from missing
 sink quarantine = file("reports/rejected.jsonl", private: true, allows: [pii, ferpa]) from incoming.bad
 
-test "skip existing IDs and isolate invalid email on the second page" {
-  fake_secret("registrar_token", "offline")
-  fake_https(incoming,
-    "{\"items\":[{\"student_id\":1,\"email\":\"a@example.org\",\"program\":\"Arts\"}],\"has_more\":true}",
-    "{\"items\":[{\"student_id\":2,\"email\":\"B@example.org\",\"program\":\" Arts \"},{\"student_id\":3,\"email\":\"invalid\",\"program\":\"Music\"}],\"has_more\":false}")
+test "skip existing IDs and isolate invalid email in the staged file" {
+  fake_file(incoming, table {
+    | student_id | email | program |
+    | --- | --- | --- |
+    | 1 | "a@example.org" | "Arts" |
+    | 2 | "B@example.org" | " Arts " |
+    | 3 | "invalid" | "Music" |
+  })
   fake_db(existing, table {
     | student_id | email | program |
     | --- | --- | --- |
