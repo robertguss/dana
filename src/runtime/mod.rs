@@ -2,9 +2,12 @@
 
 mod args;
 mod db_session;
+pub mod explain;
+pub mod infer_schema;
+pub mod schema_sync;
 pub mod sinks;
 
-pub use args::{RunConfig, parse_run_args};
+pub use args::{RunConfig, load_host_policy_and_lock, parse_run_args};
 use args::{collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret};
 
 use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri};
