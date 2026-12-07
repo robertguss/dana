@@ -231,7 +231,15 @@ fn read_sqlite_snapshot(
 ) -> Result<(), String> {
     verify_sqlite_table_lock(conn, table, lock)?;
     conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
+    query_sqlite_source_in_tx(conn, table, source, on_batch)
+}
 
+pub(crate) fn query_sqlite_source_in_tx(
+    conn: &SqliteConn,
+    table: &str,
+    source: &Source,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
     let quoted_table = quote_sql_ident(table)?;
     let select_cols: Vec<String> = source
         .2

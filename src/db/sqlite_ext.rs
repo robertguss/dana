@@ -40,7 +40,14 @@ fn run_sqlite_sql_group_in_tx(
         verify_sqlite_table_lock(conn, table, lock)?;
     }
     conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
+    query_sqlite_sql_group_in_tx(conn, group, on_batch)
+}
 
+pub(crate) fn query_sqlite_sql_group_in_tx(
+    conn: &SqliteConn,
+    group: &SqlGroup,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+) -> Result<(), String> {
     let mut stmt = conn.prepare(&group.sql).map_err(map_sqlite_err)?;
     for (pi, param) in group.params.iter().enumerate() {
         let idx =

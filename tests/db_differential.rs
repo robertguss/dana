@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[path = "db_differential/adversarial.rs"]
+mod adversarial;
 mod common;
 #[path = "db_differential/extra.rs"]
 mod extra;
 #[path = "db_differential/helpers.rs"]
 mod helpers;
+#[path = "db_differential/types_and_upsert.rs"]
+mod types_and_upsert;
 
 use common::EphemeralPostgres;
 use dana::db::postgres::PostgresClient;

@@ -3,6 +3,10 @@
 use crate::db::{SqlDialect, SqlParam, quote_sql_ident};
 use crate::ir::{Base, Binary, Expr, Order, Payload, ScalarTy, TableTy, Term, Unary};
 
+pub(crate) const ORD_COL: &str = "\"__dana$ord\"";
+pub(crate) const RN_COL: &str = "\"__dana$rn\"";
+pub(crate) const DEDUP_ALIAS: &str = "\"__dana$dedup\"";
+
 pub(crate) struct SqlGen {
     pub dialect: SqlDialect,
     pub params: Vec<SqlParam>,
@@ -27,7 +31,7 @@ impl SqlGen {
         self.params.push(param);
         let idx = self.params.len();
         match self.dialect {
-            SqlDialect::Sqlite => "?".to_owned(),
+            SqlDialect::Sqlite => format!("?{idx}"),
             SqlDialect::Postgres => {
                 if !cast_pg {
                     return format!("${idx}");
@@ -49,7 +53,7 @@ impl SqlGen {
     }
 
     pub fn cte_name(step: usize) -> String {
-        format!("\"__dana_s{step}\"")
+        format!("\"__dana$s{step}\"")
     }
 
     pub fn expr_with_collate(&mut self, expr: &Expr) -> Result<String, String> {
@@ -82,6 +86,9 @@ impl SqlGen {
     pub fn compile_expr(&mut self, expr: &Expr) -> Result<String, String> {
         match &expr.4 {
             Term::Lit(v) => {
+                if self.dialect == SqlDialect::Postgres && v.0.0 == Base::Duration {
+                    return Err("Duration literal stays in VM on PostgreSQL".to_owned());
+                }
                 if v.1 == Payload::None {
                     return match self.dialect {
                         SqlDialect::Sqlite => Ok("NULL".to_owned()),
@@ -95,7 +102,11 @@ impl SqlGen {
                                 Base::Bytes => "bytea",
                                 Base::Date => "date",
                                 Base::Timestamp => "timestamptz",
-                                Base::Duration => "bigint",
+                                Base::Duration => {
+                                    return Err(
+                                        "Duration literal stays in VM on PostgreSQL".to_owned()
+                                    );
+                                }
                             };
                             Ok(format!("CAST(NULL AS {pg_ty})"))
                         }
@@ -130,7 +141,9 @@ impl SqlGen {
                     Unary::Empty => Ok(format!("(({sa}) = '')")),
                     Unary::Coarsen => match self.dialect {
                         SqlDialect::Sqlite => Ok(format!("(substr(({sa}), 1, 8) || '01')")),
-                        SqlDialect::Postgres => Ok(format!("(date_trunc('month', ({sa}))::date)")),
+                        SqlDialect::Postgres => {
+                            Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)"))
+                        }
                     },
                     Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
                     Unary::ValidateToken => Err("validate_token not pushable".to_owned()),

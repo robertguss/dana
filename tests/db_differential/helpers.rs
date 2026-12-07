@@ -100,6 +100,36 @@ pub fn run_live_both_modes(
     Ok((vm_out, pushed_out))
 }
 
+pub type DualModeResult = (Result<String, String>, Result<String, String>);
+
+pub fn run_live_both_modes_err(
+    dir: &Path,
+    name: &str,
+    dana_src: &str,
+    policy_src: &str,
+    lock: SchemaLock,
+    db_spec: String,
+) -> Result<DualModeResult, Box<dyn std::error::Error>> {
+    let src_path = dir.join(format!("{name}.dana"));
+    fs::write(&src_path, dana_src)?;
+    let policy = parse_policy(policy_src.as_bytes())?;
+    let mut db_bindings = BTreeMap::new();
+    db_bindings.insert("Store".to_owned(), db_spec);
+    let cfg = RunConfig {
+        file: src_path,
+        policy,
+        lock: Some(lock),
+        root: None,
+        db_bindings,
+        secret_files: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: dana::formats::parquet::ParquetCompression::Zstd,
+    };
+    let vm_res = run_with_config_opts(&cfg, false);
+    let pushed_res = run_with_config_opts(&cfg, true);
+    Ok((vm_res, pushed_res))
+}
+
 pub fn val_int(v: i64) -> Value {
     Value(ScalarTy(Base::Int, false), Payload::Int(v))
 }
@@ -128,4 +158,27 @@ pub fn val_bool(b: bool) -> Value {
 
 pub fn val_dec(c: i128) -> Value {
     Value(ScalarTy(Base::Decimal, false), Payload::Decimal(c))
+}
+
+pub fn val_float(f: f64) -> Value {
+    Value(
+        ScalarTy(Base::Float, false),
+        Payload::Float(if f == 0.0 { 0 } else { f.to_bits() }),
+    )
+}
+
+pub fn val_date(days: i32) -> Value {
+    Value(ScalarTy(Base::Date, false), Payload::Date(days))
+}
+
+pub fn val_bytes(b: &[u8]) -> Value {
+    Value(ScalarTy(Base::Bytes, false), Payload::Bytes(b.to_vec()))
+}
+
+pub fn val_ts(us: i64) -> Value {
+    Value(ScalarTy(Base::Timestamp, false), Payload::Timestamp(us))
+}
+
+pub fn val_dur(us: i64) -> Value {
+    Value(ScalarTy(Base::Duration, false), Payload::Duration(us))
 }

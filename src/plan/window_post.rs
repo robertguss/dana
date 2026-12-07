@@ -5,11 +5,26 @@ use crate::ir::{Base, Payload, ScalarTy};
 use crate::oracle::scalar::SCALE;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
 
+pub const INT_SPLIT_RADIX: i128 = 1_000_000_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowPostOp {
-    PassThrough { sql_col: usize },
-    RollingMeanInt { sum_col: usize, count_col: usize },
-    RollingMeanNumericText { sum_col: usize, count_col: usize },
+    PassThrough {
+        sql_col: usize,
+    },
+    SumIntSplit {
+        hi_col: usize,
+        lo_col: usize,
+    },
+    RollingMeanIntSplit {
+        hi_col: usize,
+        lo_col: usize,
+        count_col: usize,
+    },
+    RollingMeanNumericText {
+        sum_col: usize,
+        count_col: usize,
+    },
 }
 
 pub fn finalize_window_post_batch(
@@ -20,37 +35,85 @@ pub fn finalize_window_post_batch(
     if post_ops.is_empty() {
         return Ok(batch);
     }
+    if post_ops.len() != out_tys.len() {
+        return Err(format!(
+            "post-op column count mismatch: expected {}, got {}",
+            out_tys.len(),
+            post_ops.len()
+        ));
+    }
+    let n_sql = batch.cols.len();
+    for (oi, op) in post_ops.iter().enumerate() {
+        match *op {
+            WindowPostOp::PassThrough { sql_col } => {
+                if sql_col >= n_sql {
+                    return Err("post-op pass-through column out of bounds".into());
+                }
+            }
+            WindowPostOp::SumIntSplit { hi_col, lo_col } => {
+                if hi_col >= n_sql || lo_col >= n_sql {
+                    return Err("post-op sum column out of bounds".into());
+                }
+                if out_tys[oi].0 != Base::Int {
+                    return Err("split sum output type mismatch".into());
+                }
+            }
+            WindowPostOp::RollingMeanIntSplit {
+                hi_col,
+                lo_col,
+                count_col,
+            } => {
+                if hi_col >= n_sql || lo_col >= n_sql || count_col >= n_sql {
+                    return Err("post-op rolling_mean column out of bounds".into());
+                }
+                if out_tys[oi].0 != Base::Decimal {
+                    return Err("rolling_mean output type mismatch".into());
+                }
+            }
+            WindowPostOp::RollingMeanNumericText { sum_col, count_col } => {
+                if sum_col >= n_sql || count_col >= n_sql {
+                    return Err("post-op rolling_mean column out of bounds".into());
+                }
+                if out_tys[oi].0 != Base::Decimal {
+                    return Err("rolling_mean output type mismatch".into());
+                }
+            }
+        }
+    }
+
     let mut bb = BatchBuilder::new(out_tys.to_vec(), batch.len.max(1));
     let mut row = Vec::with_capacity(post_ops.len());
     for r in 0..batch.len {
         row.clear();
-        for (oi, op) in post_ops.iter().enumerate() {
-            let val = match op {
-                WindowPostOp::PassThrough { sql_col } => batch.cols[*sql_col].get_payload(r),
-                WindowPostOp::RollingMeanInt { sum_col, count_col } => {
-                    let count = match batch.cols[*count_col].get_payload(r) {
-                        Payload::Int(c) => c,
-                        other => {
-                            return Err(format!(
-                                "unexpected rolling_mean count payload: {other:?}"
-                            ));
-                        }
-                    };
+        for op in post_ops {
+            let val = match *op {
+                WindowPostOp::PassThrough { sql_col } => batch.cols[sql_col].get_payload(r),
+                WindowPostOp::SumIntSplit { hi_col, lo_col } => {
+                    let hi = extract_int(&batch.cols[hi_col], r, "sum hi")?;
+                    let lo = extract_int(&batch.cols[lo_col], r, "sum lo")?;
+                    let exact = i128::from(hi)
+                        .checked_mul(INT_SPLIT_RADIX)
+                        .and_then(|v| v.checked_add(i128::from(lo)))
+                        .ok_or_else(|| "sum arithmetic overflow".to_owned())?;
+                    let exact_i64 =
+                        i64::try_from(exact).map_err(|_| "sum arithmetic overflow".to_owned())?;
+                    Payload::Int(exact_i64)
+                }
+                WindowPostOp::RollingMeanIntSplit {
+                    hi_col,
+                    lo_col,
+                    count_col,
+                } => {
+                    let count = extract_nonneg_count(&batch.cols[count_col], r)?;
                     if count == 0 {
                         Payload::None
                     } else {
-                        let sum_i = match batch.cols[*sum_col].get_payload(r) {
-                            Payload::Int(s) => s,
-                            Payload::None => {
-                                return Err("missing rolling_mean sum for non-zero count".into());
-                            }
-                            other => {
-                                return Err(format!(
-                                    "unexpected rolling_mean int sum payload: {other:?}"
-                                ));
-                            }
-                        };
-                        let num = BigInt::from(i128::from(sum_i)).mul(&BigInt::from(SCALE));
+                        let hi = extract_int(&batch.cols[hi_col], r, "rolling_mean hi")?;
+                        let lo = extract_int(&batch.cols[lo_col], r, "rolling_mean lo")?;
+                        let exact = BigInt::from(i128::from(hi))
+                            .mul(&BigInt::from(INT_SPLIT_RADIX))
+                            .add(&BigInt::from(i128::from(lo)));
+                        let num = exact.mul(&BigInt::from(SCALE));
                         let den = BigInt::from(i128::from(count));
                         let q = num
                             .round_div(&den)
@@ -60,18 +123,11 @@ pub fn finalize_window_post_batch(
                     }
                 }
                 WindowPostOp::RollingMeanNumericText { sum_col, count_col } => {
-                    let count = match batch.cols[*count_col].get_payload(r) {
-                        Payload::Int(c) => c,
-                        other => {
-                            return Err(format!(
-                                "unexpected rolling_mean count payload: {other:?}"
-                            ));
-                        }
-                    };
+                    let count = extract_nonneg_count(&batch.cols[count_col], r)?;
                     if count == 0 {
                         Payload::None
                     } else {
-                        let sum_txt = match batch.cols[*sum_col].get_payload(r) {
+                        let sum_txt = match batch.cols[sum_col].get_payload(r) {
                             Payload::Text(s) => s,
                             Payload::None => {
                                 return Err("missing rolling_mean sum for non-zero count".into());
@@ -92,15 +148,6 @@ pub fn finalize_window_post_batch(
                     }
                 }
             };
-            if out_tys[oi].0 != Base::Decimal
-                && matches!(
-                    op,
-                    WindowPostOp::RollingMeanInt { .. }
-                        | WindowPostOp::RollingMeanNumericText { .. }
-                )
-            {
-                return Err("rolling_mean output type mismatch".into());
-            }
             row.push(val);
         }
         bb.push_payloads(&row);
@@ -109,6 +156,22 @@ pub fn finalize_window_post_batch(
         cols: out_tys.iter().map(|&ty| Column::empty(ty)).collect(),
         len: 0,
     }))
+}
+
+fn extract_int(col: &Column, row: usize, label: &str) -> Result<i64, String> {
+    match col.get_payload(row) {
+        Payload::Int(v) => Ok(v),
+        Payload::None => Err(format!("missing {label} payload")),
+        other => Err(format!("unexpected {label} payload: {other:?}")),
+    }
+}
+
+fn extract_nonneg_count(col: &Column, row: usize) -> Result<i64, String> {
+    match col.get_payload(row) {
+        Payload::Int(c) if c >= 0 => Ok(c),
+        Payload::Int(c) => Err(format!("negative rolling_mean count: {c}")),
+        other => Err(format!("unexpected rolling_mean count payload: {other:?}")),
+    }
 }
 
 pub fn parse_arbitrary_decimal_to_scaled_bigint(raw: &str) -> Result<BigInt, String> {
@@ -121,23 +184,19 @@ pub fn parse_arbitrary_decimal_to_scaled_bigint(raw: &str) -> Result<BigInt, Str
         None => (false, trimmed),
     };
     let (whole_s, frac_s) = rest.split_once('.').unwrap_or((rest, ""));
+    if whole_s.is_empty() && frac_s.is_empty() {
+        return Err("missing digits in numeric text".into());
+    }
+    if !whole_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid digit in numeric text".into());
+    }
     let frac_trimmed = frac_s.trim_end_matches('0');
     if frac_trimmed.len() > 18 {
         return Err("rolling_mean sum exceeds 18 fractional digits".into());
     }
     let mut digits = String::with_capacity(whole_s.len() + 18);
-    for ch in whole_s.bytes() {
-        if !ch.is_ascii_digit() {
-            return Err("invalid integer digit in numeric text".into());
-        }
-        digits.push(ch as char);
-    }
-    for ch in frac_trimmed.bytes() {
-        if !ch.is_ascii_digit() {
-            return Err("invalid fractional digit in numeric text".into());
-        }
-        digits.push(ch as char);
-    }
+    digits.push_str(whole_s);
+    digits.push_str(frac_trimmed);
     for _ in frac_trimmed.len()..18 {
         digits.push('0');
     }

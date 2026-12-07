@@ -1,14 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod db_session;
 pub mod sinks;
 
 pub use args::{RunConfig, parse_run_args};
 use args::{collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret};
 
-use crate::db::postgres::{stream_postgres_source, stream_postgres_sql_group};
-use crate::db::sqlite::stream_sqlite_source;
-use crate::db::sqlite_ext::stream_sqlite_sql_group;
 use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri};
 use crate::ffi::SecretBuf;
 use crate::formats::compress::StreamDecoder;
@@ -31,6 +29,7 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
+use db_session::DbReadSessions;
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +100,7 @@ struct PreflightEnv<'a> {
     parquet_compression: ParquetCompression,
     is_protected: bool,
     plan_analysis: Option<PlanAnalysis>,
+    db_sessions: DbReadSessions,
     pending: Rc<RefCell<PendingCommits>>,
 }
 
@@ -441,6 +441,7 @@ fn prepare_runtime_env<'a>(
         parquet_compression: cfg.parquet_compression,
         is_protected,
         plan_analysis,
+        db_sessions: DbReadSessions::default(),
         pending,
     })
 }
@@ -527,19 +528,8 @@ impl LiveHost for PreflightEnv<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                match binding {
-                    DbBinding::SqlitePath(db_path) => stream_sqlite_source(
-                        db_path,
-                        DbEngine::Sqlite,
-                        table,
-                        entry_lock,
-                        source,
-                        sinks.on_ok,
-                    ),
-                    DbBinding::PostgresUri(uri) => {
-                        stream_postgres_source(uri, table, entry_lock, source, sinks.on_ok)
-                    }
-                }
+                self.db_sessions
+                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
             }
             Adapter::Https(host, path, ..) => Err(format!(
                 "live HTTPS source '{host}{path}' is unsupported in Phase 4"
@@ -627,14 +617,13 @@ impl LiveHost for PreflightEnv<'_> {
             Ok(())
         };
 
-        let res = match binding {
-            DbBinding::SqlitePath(db_path) => {
-                stream_sqlite_sql_group(db_path, &locks, group, &mut forward)
-            }
-            DbBinding::PostgresUri(uri) => {
-                stream_postgres_sql_group(uri, &locks, group, &mut forward)
-            }
-        };
+        let res = self.db_sessions.execute_sql_group(
+            &group.db_conn,
+            binding,
+            &locks,
+            group,
+            &mut forward,
+        );
         match res {
             Ok(()) => Ok(()),
             Err(msg) => Err(cb_err.into_inner().unwrap_or(VmError::Host(msg))),
