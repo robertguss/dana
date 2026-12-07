@@ -156,3 +156,25 @@ Runtime preflight rejects multiple write sinks targeting one physical SQLite
 file, including aliases. It also rejects distinct paths to the same file
 because SQLite's journal path depends on the filename. A single read-and-upsert
 job releases its read session before the write commits.
+
+## Compiler resource bounds
+
+The resolver limits a program to 4,096 top-level declarations and walks the helper
+and pipeline dependency graphs with explicit stacks. During lowering, expanded
+helper arguments carry their node counts. Inlining charges the cost of constructing
+and copying expression nodes before allocation. The expression budget is 16,384
+nodes and the shared lowering budget is 262,144 nodes, including work on discarded
+arguments and template checks. Both syntactic and expanded expression depth are
+bounded at 40. These are conservative work limits.
+
+The `dana mcp` CLI runs `check`, `explain` and `test` in a fresh worker for each
+request. The broker opens the workspace file and sends its bytes along with the
+policy and lock snapshots read at startup, capped at 16 MiB combined. The worker takes no data paths or
+credential bindings and starts with an empty environment. Its launcher requires
+a system shell that supports the virtual-memory limit, set to 512 MiB. The broker
+enforces a five-second wall-clock limit and caps the worker response at 4 MiB.
+Worker failures return a fixed JSON-RPC error. The broker retains its normal
+response filtering for successful exchanges and authoring diagnostics.
+
+These worker bounds cover the three offline CLI broker tools. The in-process
+library interface and live `dry_run` do their own work in the caller's process.

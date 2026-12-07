@@ -3,6 +3,9 @@
 pub mod firewall;
 pub mod rpc;
 pub mod tools;
+mod worker;
+
+pub use worker::mcp_worker_cli;
 
 use crate::db::{is_postgres_uri, redact_uri_credentials};
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
@@ -10,7 +13,8 @@ use crate::host::lock::SchemaLock;
 use crate::host::policy::Policy;
 use crate::host::{is_valid_rel_path, sanitize_display};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
-use crate::runtime::args::{effective_metadata_paths, effective_root, load_metadata};
+use crate::runtime::args::{effective_metadata_paths, effective_root};
+use crate::runtime::read_host_policy_and_lock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -29,6 +33,7 @@ pub struct McpConfig {
     pub secret_files: BTreeMap<String, PathBuf>,
     pub firewall: FirewallContext,
     forbidden_file_ids: BTreeSet<FileIdentity>,
+    worker: Option<worker::CompileWorker>,
 }
 
 impl fmt::Debug for McpConfig {
@@ -118,6 +123,7 @@ impl McpConfig {
             secret_files: b.secret_files,
             firewall,
             forbidden_file_ids,
+            worker: None,
         })
     }
 
@@ -151,7 +157,9 @@ impl McpConfig {
 }
 
 pub fn mcp_cli(rest: &[String]) -> Result<(), String> {
-    let cfg = parse_mcp_args(rest)?;
+    let exe =
+        env::current_exe().map_err(|_| "cannot resolve executable for MCP compiler worker")?;
+    let cfg = parse_mcp_config(rest, Some(worker::CompileWorker::new(exe)))?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
@@ -160,6 +168,13 @@ pub fn mcp_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
+    parse_mcp_config(rest, None)
+}
+
+fn parse_mcp_config(
+    rest: &[String],
+    mut worker: Option<worker::CompileWorker>,
+) -> Result<McpConfig, String> {
     if rest
         .iter()
         .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
@@ -256,11 +271,19 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
     let root = effective_root(root)?;
     let (effective_policy_paths, effective_lock_path) =
         effective_metadata_paths(&policy_paths, lock_path)?;
-    let (maybe_policy, lock) =
-        load_metadata(&effective_policy_paths, effective_lock_path.as_deref())?;
+    let (maybe_policy, lock) = read_host_policy_and_lock(
+        &effective_policy_paths,
+        effective_lock_path.as_deref(),
+        |kind, bytes| {
+            if let Some(worker) = &mut worker {
+                worker.record_config(kind, bytes)?;
+            }
+            Ok(())
+        },
+    )?;
     let policy = maybe_policy.unwrap_or_default();
 
-    McpConfig::build(HostBindings {
+    let mut cfg = McpConfig::build(HostBindings {
         workspace: workspace_dir,
         policy,
         lock,
@@ -269,7 +292,9 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
         lock_path: effective_lock_path.as_ref(),
         db_bindings,
         secret_files,
-    })
+    })?;
+    cfg.worker = worker;
+    Ok(cfg)
 }
 
 fn collect_host_file_paths(

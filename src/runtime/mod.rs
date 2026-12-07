@@ -9,6 +9,7 @@ mod preflight;
 pub mod schema_sync;
 pub mod sinks;
 
+pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
 pub use args::{
     RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args, parse_source_args,
 };

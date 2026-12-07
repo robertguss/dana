@@ -456,6 +456,13 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_allow_export_rejection() -> Result<()
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"run","arguments":{{"file":"expenses.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
+        for (id, name) in [(4, "check"), (5, "explain")] {
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{"file":"expenses.dana"}}}}}}"#
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -470,12 +477,16 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_allow_export_rejection() -> Result<()
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].obj_get("result").is_some());
     let (test_txt, is_err) = extract_tool_text(&lines[1])?;
     assert!(!is_err);
     assert_eq!(test_txt, "ok (1 passed)");
     assert!(lines[2].obj_get("error").is_some());
+    let (check_txt, check_error) = extract_tool_text(&lines[3])?;
+    assert!(!check_error && check_txt.starts_with("ok (digest: "));
+    let (explain_txt, explain_error) = extract_tool_text(&lines[4])?;
+    assert!(!explain_error && explain_txt.contains("export_gate=not_required"));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

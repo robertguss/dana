@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 pub struct RunConfig {
@@ -256,7 +256,7 @@ pub fn load_host_policy_and_lock(
     lock_path: Option<PathBuf>,
 ) -> Result<(Option<Policy>, Option<SchemaLock>), String> {
     let (all_policy_paths, lock_path) = effective_metadata_paths(cli_policy_paths, lock_path)?;
-    load_metadata(&all_policy_paths, lock_path.as_deref())
+    read_host_policy_and_lock(&all_policy_paths, lock_path.as_deref(), |_, _| Ok(()))
 }
 
 pub(crate) fn effective_metadata_paths(
@@ -287,9 +287,15 @@ pub(crate) fn effective_metadata_paths(
     Ok((all_policy_paths, lock_path))
 }
 
-pub(crate) fn load_metadata(
+pub(crate) enum HostConfigKind {
+    Policy,
+    Lock,
+}
+
+pub(crate) fn read_host_policy_and_lock(
     all_policy_paths: &[PathBuf],
-    lock_path: Option<&std::path::Path>,
+    lock_path: Option<&Path>,
+    mut snapshot: impl FnMut(HostConfigKind, &[u8]) -> Result<(), String>,
 ) -> Result<(Option<Policy>, Option<SchemaLock>), String> {
     let policy = if !all_policy_paths.is_empty() {
         let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
@@ -299,6 +305,7 @@ pub(crate) fn load_metadata(
             let pol = parse_policy(&bytes)
                 .map_err(|e| format!("policy error in {}: {e}", p.display()))?;
             parsed_policies.push(pol);
+            snapshot(HostConfigKind::Policy, &bytes)?;
         }
         Some(intersect_policies(&parsed_policies))
     } else {
@@ -308,7 +315,10 @@ pub(crate) fn load_metadata(
     let lock = if let Some(lp) = lock_path {
         let bytes =
             fs::read(lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
+        let lock =
+            parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?;
+        snapshot(HostConfigKind::Lock, &bytes)?;
+        Some(lock)
     } else {
         None
     };

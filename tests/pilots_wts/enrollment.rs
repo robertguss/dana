@@ -375,7 +375,6 @@ fn pilot_expenses_e2e() -> Result<(), String> {
         Some(root.clone()),
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
     let explain_exp = explain_source(exp_src.as_bytes(), &policy, Some(&lock))?;
     assert!(explain_exp.contains("(public)"));

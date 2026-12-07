@@ -95,6 +95,7 @@ fn run() -> Result<(), String> {
         "schema-sync" => dana::runtime::schema_sync::schema_sync_cli(&rest),
         "infer-schema" => dana::runtime::infer_schema::infer_schema_cli(&rest),
         "mcp" => dana::mcp::mcp_cli(&rest),
+        "--mcp-worker" => dana::mcp::mcp_worker_cli(&rest),
         _ => Err(USAGE.into()),
     }
 }
