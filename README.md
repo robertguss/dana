@@ -2,7 +2,7 @@
 
 Agents write declarative data pipelines. Humans review the input schemas, destinations and permissions. Dana keeps sensitive records out of agent context, including diagnostics, previews and MCP responses.
 
-Dana v2.0.0 ships all six roadmap phases: a zero-conflict grammar, a single typed Core IR with four mechanized Lean 4 theorems (soundness, confidentiality non-interference, integrity non-interference, and semantic grain soundness), a zero-crate Rust frontend and pipelined columnar batch VM, streaming CSV/TSV/JSON/JSONL and flat Parquet (`uncompressed`/`gzip`/`zstd`), SQLite 3.54.1 and PostgreSQL v3.0 with parameterized SQL pushdown (including multi-row windows), bounded paginated HTTPS over TLS 1.2+, and the privacy-filtered `dana mcp` stdio firewall.
+Dana `0.8.0` (pre-1.0 v2 redesign) ships all six roadmap phases: a zero-conflict grammar, a single typed Core IR with four mechanized Lean 4 theorems (soundness, confidentiality non-interference, integrity non-interference, and semantic grain soundness), a zero-crate Rust frontend and pipelined columnar batch VM, streaming CSV/TSV/JSON/JSONL and flat Parquet (`uncompressed`/`gzip`/`zstd`), SQLite 3.54.1 and PostgreSQL v3.0 with parameterized SQL pushdown (including multi-row windows), bounded paginated HTTPS over TLS 1.2+, and the privacy-filtered `dana mcp` stdio firewall.
 
 ```dana
 schema Expense { amount: Decimal }

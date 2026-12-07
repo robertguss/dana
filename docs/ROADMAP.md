@@ -1,6 +1,6 @@
 # Six phase gates
 
-Every row requires its evidence, adversarial review and explicit human approval before the next phase. All six phases are complete and merged on `main` for Dana v2.0.0.
+Every row requires its evidence, adversarial review and explicit human approval before the next phase. All six phases are complete and merged on `main` (`0.8.0`, pre-1.0).
 
 | Phase | Deliverable | Required evidence | Status |
 |---|---|---|---|
