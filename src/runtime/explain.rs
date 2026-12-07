@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
 use crate::frontend::check_source;
-use crate::host::lock::{SchemaLock, parse_lock};
-use crate::host::policy::{Policy, intersect_policies, parse_policy};
+use crate::host::lock::SchemaLock;
+use crate::host::policy::Policy;
 use crate::host::sanitize_display;
 use crate::ir::integrity::job_outcome;
-use crate::ir::{Adapter, Destination, Label, Op, Program, Trust, hex};
+use crate::ir::{Adapter, Destination, Field, Label, Op, Program, Risk, Trust, hex};
 use crate::plan::{StepDecision, analyze_program};
-use std::env;
+use crate::runtime::args::load_host_policy_and_lock;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
@@ -49,11 +49,17 @@ fn parse_explain_args(rest: &[String]) -> Result<(PathBuf, Policy, Option<Schema
                 lock_path = Some(PathBuf::from(val));
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}' for dana explain"));
+                return Err(format!(
+                    "unknown flag '{}' for dana explain",
+                    sanitize_display(arg)
+                ));
             }
             arg => {
                 if file.is_some() {
-                    return Err(format!("unexpected extra argument '{arg}'"));
+                    return Err(format!(
+                        "unexpected extra argument '{}'",
+                        sanitize_display(arg)
+                    ));
                 }
                 file = Some(PathBuf::from(arg));
             }
@@ -63,46 +69,8 @@ fn parse_explain_args(rest: &[String]) -> Result<(PathBuf, Policy, Option<Schema
     let file =
         file.ok_or_else(|| "usage: dana explain [--policy PATH]... [--lock PATH] FILE".to_owned())?;
 
-    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        all_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    all_policy_paths.extend(policy_paths);
-
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
-    for p in all_policy_paths {
-        let bytes =
-            fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-        parsed_policies.push(
-            parse_policy(&bytes).map_err(|e| format!("policy error in {}: {e}", p.display()))?,
-        );
-    }
-    let policy = intersect_policies(&parsed_policies);
-
-    let lock = if let Some(lp) = lock_path {
-        let bytes =
-            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
-    } else {
-        None
-    };
-
-    Ok((file, policy, lock))
+    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    Ok((file, maybe_policy.unwrap_or_default(), lock))
 }
 
 pub fn explain_source(
@@ -164,10 +132,12 @@ fn render_explain(
             let keys = fmt_keys(&src.3);
             let _ = writeln!(
                 out,
-                "  s{si} {}: {adapter} row={} order={} keys={keys}",
+                "  s{si} {}: {adapter} row={} order={} outcome={} keys={keys} fields={}",
                 sanitize_display(&src.0),
                 fmt_label(&src.1.1.1),
-                fmt_label(&src.1.1.2)
+                fmt_label(&src.1.1.2),
+                fmt_label(&src.1.1.4),
+                fmt_fields(&src.1.1.0),
             );
         }
     }
@@ -196,10 +166,11 @@ fn render_explain(
             };
             let _ = writeln!(
                 out,
-                "  p{pi}: {op_desc} | row={} order={} outcome={} | keys={keys}{singleton} | {exec}",
+                "  p{pi}: {op_desc} | row={} order={} outcome={} | fields={} | keys={keys}{singleton} | {exec}",
                 fmt_label(&plan.0.1),
                 fmt_label(&plan.0.2),
                 fmt_label(&plan.0.4),
+                fmt_fields(&plan.0.0),
             );
         }
     }
@@ -229,9 +200,10 @@ fn render_explain(
     for (pi, plan) in program.2.iter().enumerate() {
         let kind = match &plan.1 {
             Op::Redact(_, cols) => Some(("redact", cols.join(","))),
-            Op::Pseudonymize(_, col, key, ver) => {
-                Some(("pseudonymize", format!("{col} key={key} v={ver}")))
-            }
+            Op::Pseudonymize(_, col, key, ver) => Some((
+                "pseudonymize",
+                format!("{col} key={} v={ver}", sanitize_display(key)),
+            )),
             Op::Groups(_, k, person, mode) => Some((
                 "suppression",
                 format!("groups min={k} distinct_by={person} mode={mode:?}"),
@@ -263,9 +235,20 @@ fn render_explain(
             } else {
                 approved.join("; ")
             };
+            let coarser: Vec<String> = context
+                .5
+                .iter()
+                .filter(|c| c.0 == pi)
+                .flat_map(|c| c.1.iter().cloned())
+                .collect();
+            let coarser_str = if coarser.is_empty() {
+                String::new()
+            } else {
+                format!(" | coarser=[{}]", coarser.join(", "))
+            };
             let _ = writeln!(
                 out,
-                "  p{pi} {reason_kind} ({detail}) | approvals: {approval_str}"
+                "  p{pi} {reason_kind} ({detail}) | approvals: {approval_str}{coarser_str}"
             );
         }
     }
@@ -291,14 +274,19 @@ fn render_explain(
                 ),
             };
             let allows = sink.1.2.join(", ");
-            let all_lbl = sink.1.1.all();
-            let needs_export = !all_lbl.within(&Vec::new()) || protected;
+            let eff_lbl = sink.1.1.all().join(&outcome);
+            let needs_export = match &sink.1.0 {
+                Destination::Stdout => protected,
+                Destination::File(..) | Destination::DbUpsert(..) => {
+                    !eff_lbl.0.is_empty() || !context.4.is_empty()
+                }
+            };
             let _ = writeln!(
                 out,
                 "  k{si} {}: {dest} from p{} allows=[{allows}] effective={} export_gate={}",
                 sanitize_display(&sink.0),
                 sink.2,
-                fmt_label(&all_lbl),
+                fmt_label(&eff_lbl),
                 if needs_export {
                     "required"
                 } else {
@@ -317,6 +305,21 @@ fn fmt_label(l: &Label) -> String {
         Trust::Untrusted => "untrusted",
     };
     format!("[{}]:{trust}", l.0.join(","))
+}
+
+fn fmt_fields(fields: &[Field]) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            let risk = match f.3.0 {
+                Risk::Current => "",
+                Risk::FannedOut => "(fanned-out)",
+                Risk::NonAdditive => "(non-additive)",
+            };
+            format!("{}:{}{risk}", f.0, fmt_label(&f.2))
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
 }
 
 fn fmt_keys(keys: &[Vec<String>]) -> String {
@@ -370,7 +373,12 @@ fn fmt_op_static(op: &Op) -> String {
             format!("pivot_longer(p{j}, [{}], {n}, {v})", cols.join(","))
         }
         Op::Redact(j, cols) => format!("redact(p{j}, [{}])", cols.join(",")),
-        Op::Pseudonymize(j, col, key, v) => format!("pseudonymize(p{j}, {col}, key={key}, v={v})"),
+        Op::Pseudonymize(j, col, key, v) => {
+            format!(
+                "pseudonymize(p{j}, {col}, key={}, v={v})",
+                sanitize_display(key)
+            )
+        }
         Op::Groups(j, k, person, mode) => {
             format!("suppress_small_groups(p{j}, min={k}, distinct_by={person}, mode={mode:?})")
         }

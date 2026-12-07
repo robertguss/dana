@@ -228,26 +228,8 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
         "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
     })?;
 
-    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        all_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    all_policy_paths.extend(policy_paths);
-
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
+    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    let policy = maybe_policy.unwrap_or_default();
 
     if let Some(env_root) = env::var_os("DANA_ROOT")
         && !env_root.is_empty()
@@ -262,24 +244,6 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
         }
     }
 
-    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
-    for p in all_policy_paths {
-        let bytes =
-            fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-        let pol =
-            parse_policy(&bytes).map_err(|e| format!("policy error in {}: {e}", p.display()))?;
-        parsed_policies.push(pol);
-    }
-    let policy = intersect_policies(&parsed_policies);
-
-    let lock = if let Some(lp) = lock_path {
-        let bytes =
-            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
-    } else {
-        None
-    };
-
     Ok(RunConfig {
         file,
         policy,
@@ -290,4 +254,54 @@ pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
         allow_export,
         parquet_compression,
     })
+}
+
+pub fn load_host_policy_and_lock(
+    cli_policy_paths: &[PathBuf],
+    mut lock_path: Option<PathBuf>,
+) -> Result<(Option<Policy>, Option<SchemaLock>), String> {
+    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
+    if let Some(env_pol) = env::var_os("DANA_POLICY")
+        && !env_pol.is_empty()
+    {
+        all_policy_paths.extend(env::split_paths(&env_pol));
+    }
+    all_policy_paths.extend(cli_policy_paths.iter().cloned());
+
+    if let Some(env_lock) = env::var_os("DANA_LOCK")
+        && !env_lock.is_empty()
+    {
+        let env_lp = PathBuf::from(env_lock);
+        match &lock_path {
+            Some(cli_lp) if cli_lp != &env_lp => {
+                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
+            }
+            None => lock_path = Some(env_lp),
+            _ => {}
+        }
+    }
+
+    let policy = if !all_policy_paths.is_empty() {
+        let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
+        for p in all_policy_paths {
+            let bytes =
+                fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
+            let pol = parse_policy(&bytes)
+                .map_err(|e| format!("policy error in {}: {e}", p.display()))?;
+            parsed_policies.push(pol);
+        }
+        Some(intersect_policies(&parsed_policies))
+    } else {
+        None
+    };
+
+    let lock = if let Some(lp) = lock_path {
+        let bytes =
+            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
+        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
+    } else {
+        None
+    };
+
+    Ok((policy, lock))
 }

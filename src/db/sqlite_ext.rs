@@ -2,7 +2,7 @@
 
 use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err, verify_sqlite_table_lock};
 use crate::db::{SqlParam, quote_sql_ident};
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, StepResult};
+use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, SqliteValueType, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp_iso};
 use crate::host::lock::{EntryLock, NativeType};
@@ -45,13 +45,24 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
     {
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM main.sqlite_master \
+                "SELECT name, sql FROM main.sqlite_master \
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
                  ORDER BY name",
             )
             .map_err(map_sqlite_err)?;
         while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            table_names.push(stmt.column_text(0).map_err(map_sqlite_err)?);
+            let name = stmt.column_text(0).map_err(map_sqlite_err)?;
+            let is_virtual = if stmt.column_type(1) != SqliteValueType::Null {
+                let ddl = stmt.column_text(1).map_err(map_sqlite_err)?;
+                ddl.trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CREATE VIRTUAL TABLE")
+            } else {
+                false
+            };
+            if !is_virtual {
+                table_names.push(name);
+            }
         }
     }
 
@@ -87,9 +98,11 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
             .map(|c| c.name.clone())
             .collect();
         if !pk_cols.is_empty()
-            && pk_cols
-                .iter()
-                .all(|cn| columns.iter().any(|c| c.name == *cn && !c.nullable))
+            && pk_cols.iter().all(|cn| {
+                columns
+                    .iter()
+                    .any(|c| c.name == *cn && !c.nullable && c.hidden == 0)
+            })
         {
             let mut sorted = pk_cols;
             sorted.sort_by_key(|c| quote(c));
@@ -123,7 +136,10 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
                     break;
                 }
                 let cname = stmt.column_text(2).map_err(map_sqlite_err)?;
-                if columns.iter().any(|c| c.name == cname && c.nullable) {
+                if !columns
+                    .iter()
+                    .any(|c| c.name == cname && !c.nullable && c.hidden == 0)
+                {
                     valid = false;
                     break;
                 }

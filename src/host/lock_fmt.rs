@@ -79,15 +79,33 @@ pub fn merge_entry_preserving_floors(
         if let Some(old_col) = prev.col(&col.name) {
             col.tags = union_sorted_tags(&old_col.tags, &col.tags);
             col.non_additive |= old_col.non_additive;
-            if old_col.person_id && !col.nullable {
+            if old_col.person_id && !col.nullable && old_col.base == col.base {
                 col.person_id = true;
             }
-            if col.trust_override.is_none() {
-                col.trust_override = old_col.trust_override;
-            }
+            col.trust_override = merge_trust_override(old_col, col);
         }
     }
     normalize_entry(proposed)
+}
+
+fn merge_trust_override(old_col: &ColLock, proposed: &ColLock) -> Option<Trust> {
+    if old_col.trust_override == Some(Trust::Untrusted)
+        || proposed.trust_override == Some(Trust::Untrusted)
+    {
+        return Some(Trust::Untrusted);
+    }
+    if old_col.effective_trust() == Trust::Untrusted {
+        if proposed.trust_override == Some(Trust::Trusted)
+            || proposed.effective_trust() == Trust::Trusted
+        {
+            return Some(Trust::Untrusted);
+        }
+        return proposed.trust_override;
+    }
+    match (old_col.trust_override, proposed.trust_override) {
+        (Some(Trust::Trusted), None) if old_col.base == proposed.base => Some(Trust::Trusted),
+        (_, prop) => prop,
+    }
 }
 
 #[must_use]

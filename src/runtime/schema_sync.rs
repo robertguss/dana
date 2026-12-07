@@ -3,26 +3,42 @@
 use crate::db::postgres::PostgresClient;
 use crate::db::postgres::codec::oid;
 use crate::db::sqlite_ext::introspect_sqlite_tables;
-use crate::db::{is_postgres_uri, parse_postgres_uri};
-use crate::host::is_ident;
+use crate::db::{is_postgres_uri, parse_postgres_uri, redact_uri_credentials, split_pg_table_ref};
 use crate::host::lock::{
     ColLock, DbEngine, DbSection, EntryLock, NativeType, SchemaLock, parse_lock,
 };
 use crate::host::lock_fmt::{format_lock, merge_entry_preserving_floors};
-use crate::host::policy::{Policy, intersect_policies, parse_policy};
+use crate::host::policy::Policy;
+use crate::host::{has_no_controls, is_ident, sanitize_display};
 use crate::ir::Target;
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
+use crate::runtime::args::load_host_policy_and_lock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchemaSyncConfig {
     pub db_bindings: BTreeMap<String, String>,
     pub existing_lock: Option<SchemaLock>,
     pub policy: Option<Policy>,
     pub pg_schemas: Vec<String>,
+}
+
+impl fmt::Debug for SchemaSyncConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted: BTreeMap<&String, String> = self
+            .db_bindings
+            .iter()
+            .map(|(k, v)| (k, redact_uri_credentials(v)))
+            .collect();
+        f.debug_struct("SchemaSyncConfig")
+            .field("db_bindings", &redacted)
+            .field("existing_lock", &self.existing_lock)
+            .field("policy", &self.policy)
+            .field("pg_schemas", &self.pg_schemas)
+            .finish()
+    }
 }
 
 pub fn schema_sync_cli(rest: &[String]) -> Result<(), String> {
@@ -82,14 +98,17 @@ pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, Strin
                 let val = rest
                     .get(i)
                     .ok_or_else(|| "missing schema name after --schema".to_owned())?;
-                if val.is_empty() || val.chars().any(char::is_control) {
+                if !has_no_controls(val) || val.contains('.') {
                     return Err("invalid PostgreSQL schema name after --schema".into());
                 }
-                pg_schemas.push(val.clone());
+                if !pg_schemas.contains(val) {
+                    pg_schemas.push(val.clone());
+                }
             }
             arg => {
+                let clean = sanitize_display(&redact_uri_credentials(arg));
                 return Err(format!(
-                    "unexpected argument '{arg}' for dana schema-sync\nusage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
+                    "unexpected argument '{clean}' for dana schema-sync\nusage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
                 ));
             }
         }
@@ -103,41 +122,7 @@ pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, Strin
         );
     }
 
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let existing_lock = if let Some(lp) = lock_path {
-        let bytes =
-            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
-    } else {
-        None
-    };
-
-    let policy = if !policy_paths.is_empty() {
-        let mut parsed = Vec::with_capacity(policy_paths.len());
-        for p in policy_paths {
-            let bytes =
-                fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-            parsed.push(
-                parse_policy(&bytes)
-                    .map_err(|e| format!("policy error in {}: {e}", p.display()))?,
-            );
-        }
-        Some(intersect_policies(&parsed))
-    } else {
-        None
-    };
+    let (policy, existing_lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
 
     Ok(SchemaSyncConfig {
         db_bindings,
@@ -152,7 +137,10 @@ pub fn run_schema_sync(cfg: &SchemaSyncConfig) -> Result<String, String> {
 
     for (db_name, spec) in &cfg.db_bindings {
         if !is_ident(db_name) {
-            return Err(format!("invalid database identifier '{db_name}'"));
+            return Err(format!(
+                "invalid database identifier '{}'",
+                sanitize_display(db_name)
+            ));
         }
         let prev_sec = cfg
             .existing_lock
@@ -192,6 +180,16 @@ fn table_permitted_by_policy(policy: Option<&Policy>, db_name: &str, table: &str
     pol.read.contains_key(&target) || pol.write.contains_key(&target)
 }
 
+fn validate_catalog_name(kind: &str, name: &str) -> Result<(), String> {
+    if !has_no_controls(name) {
+        return Err(format!(
+            "unsupported control or forbidden character in {kind} name '{}'",
+            sanitize_display(name)
+        ));
+    }
+    Ok(())
+}
+
 fn sync_sqlite_db(
     db_name: &str,
     db_path: &Path,
@@ -212,19 +210,24 @@ fn sync_sqlite_db(
         if !table_permitted_by_policy(policy, db_name, &tbl.name) {
             continue;
         }
+        validate_catalog_name("SQLite table", &tbl.name)?;
         let prev_entry = prev_sec.and_then(|s| s.tables.get(&tbl.name));
         let mut cols = Vec::with_capacity(tbl.columns.len());
         for col in tbl.columns {
+            validate_catalog_name("SQLite column", &col.name)?;
             if col.hidden != 0 {
                 return Err(format!(
                     "SQLite hidden/generated column '{}.{}' is unsupported",
-                    tbl.name, col.name
+                    sanitize_display(&tbl.name),
+                    sanitize_display(&col.name)
                 ));
             }
             let Some(detected_nt) = col.native_type else {
                 return Err(format!(
                     "ambiguous or unsupported SQLite column type '{}' on '{}.{}'",
-                    col.declared_type, tbl.name, col.name
+                    sanitize_display(&col.declared_type),
+                    sanitize_display(&tbl.name),
+                    sanitize_display(&col.name)
                 ));
             };
             let nt =
@@ -241,7 +244,10 @@ fn sync_sqlite_db(
             });
         }
         if cols.is_empty() {
-            return Err(format!("SQLite table '{}' has zero columns", tbl.name));
+            return Err(format!(
+                "SQLite table '{}' has zero columns",
+                sanitize_display(&tbl.name)
+            ));
         }
         let proposed = EntryLock {
             row: Vec::new(),
@@ -272,6 +278,9 @@ fn preserve_sqlite_native_type(prev: Option<&ColLock>, detected: NativeType) -> 
             NativeType::Integer | NativeType::Bigint,
             NativeType::Bigint | NativeType::Integer | NativeType::Boolean | NativeType::DurationUs,
         ) => old.native_type,
+        (NativeType::Double | NativeType::Real, NativeType::Double | NativeType::Real) => {
+            old.native_type
+        }
         _ => detected,
     }
 }
@@ -292,30 +301,83 @@ fn sync_postgres_db(
         ));
     }
     let uri = parse_postgres_uri(uri_str)?;
+    let effective_schemas: Vec<String> = if !pg_schemas.is_empty() {
+        for s in pg_schemas {
+            if !has_no_controls(s) || s.contains('.') {
+                return Err(format!(
+                    "invalid PostgreSQL schema name '{}'",
+                    sanitize_display(s)
+                ));
+            }
+        }
+        pg_schemas.to_vec()
+    } else if let Some(ref sp) = uri.search_path {
+        let parsed: Vec<String> = sp
+            .split(',')
+            .map(|seg| seg.trim().to_owned())
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if parsed.is_empty() {
+            vec!["public".to_owned()]
+        } else {
+            parsed
+        }
+    } else {
+        vec!["public".to_owned()]
+    };
+    let synced_schema_set: BTreeSet<&str> = effective_schemas.iter().map(String::as_str).collect();
+
     let mut client = PostgresClient::connect(&uri)?;
     client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
-    let raw_res = client.introspect_tables(pg_schemas);
+    let raw_res = client.introspect_tables(&effective_schemas);
     let _ = client.execute("ROLLBACK", &[]);
     let raw_tables = raw_res?;
 
     let mut tables = BTreeMap::new();
+    if let Some(prev) = prev_sec {
+        for (prev_name, prev_entry) in &prev.tables {
+            let prev_schema = split_pg_table_ref(prev_name).0.unwrap_or("public");
+            if !synced_schema_set.contains(prev_schema)
+                && table_permitted_by_policy(policy, db_name, prev_name)
+            {
+                tables.insert(prev_name.clone(), prev_entry.clone());
+            }
+        }
+    }
+
     for tbl in raw_tables {
         if !table_permitted_by_policy(policy, db_name, &tbl.qualified_name) {
             continue;
         }
+        validate_catalog_name("PostgreSQL table", &tbl.qualified_name)?;
+        match split_pg_table_ref(&tbl.qualified_name) {
+            (Some(s), _) if synced_schema_set.contains(s) && s != "public" => {}
+            (None, n) if !n.contains('.') && synced_schema_set.contains("public") => {}
+            _ => {
+                return Err(format!(
+                    "PostgreSQL table '{}' contains ambiguous '.' separator",
+                    sanitize_display(&tbl.qualified_name)
+                ));
+            }
+        }
         let prev_entry = prev_sec.and_then(|s| s.tables.get(&tbl.qualified_name));
         let mut cols = Vec::with_capacity(tbl.columns.len());
         for col in tbl.columns {
+            validate_catalog_name("PostgreSQL column", &col.name)?;
             if col.generated {
                 return Err(format!(
                     "PostgreSQL generated column '{}.{}' is unsupported",
-                    tbl.qualified_name, col.name
+                    sanitize_display(&tbl.qualified_name),
+                    sanitize_display(&col.name)
                 ));
             }
             let Some(detected_nt) = col.native_type else {
                 return Err(format!(
                     "ambiguous or unsupported PostgreSQL column type '{}' (OID {}) on '{}.{}'",
-                    col.type_name, col.type_oid, tbl.qualified_name, col.name
+                    sanitize_display(&col.type_name),
+                    col.type_oid,
+                    sanitize_display(&tbl.qualified_name),
+                    sanitize_display(&col.name)
                 ));
             };
             let nt = if col.type_oid == oid::INT8
@@ -341,7 +403,7 @@ fn sync_postgres_db(
         if cols.is_empty() {
             return Err(format!(
                 "PostgreSQL table '{}' has zero columns",
-                tbl.qualified_name
+                sanitize_display(&tbl.qualified_name)
             ));
         }
         let proposed = EntryLock {

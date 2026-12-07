@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
 use crate::frontend::format_source;
-use crate::host::is_ident;
-use crate::host::lock::{EntryLock, SchemaLock, parse_lock};
+use crate::frontend::lexer::{TokenKind, lex};
+use crate::frontend::resolve::BUILTIN_TAGS;
+use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::lock_fmt::format_dana_string;
-use crate::host::policy::{Policy, intersect_policies, parse_policy};
+use crate::host::policy::Policy;
+use crate::host::{is_ident, sanitize_display};
 use crate::ir::{Base, Target, Trust, quote};
+use crate::runtime::args::load_host_policy_and_lock;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -67,13 +68,19 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
                 let val = rest
                     .get(i)
                     .ok_or_else(|| "missing schema name after --name".to_owned())?;
-                if !is_ident(val) || is_reserved_keyword(val) {
-                    return Err(format!("invalid schema name '{val}'"));
+                if schema_name.is_some() {
+                    return Err("duplicate --name flag".into());
+                }
+                if !is_valid_schema_ident(val) {
+                    return Err(format!("invalid schema name '{}'", sanitize_display(val)));
                 }
                 schema_name = Some(val.clone());
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}' for dana infer-schema"));
+                return Err(format!(
+                    "unknown flag '{}' for dana infer-schema",
+                    sanitize_display(arg)
+                ));
             }
             arg => positionals.push(arg.to_owned()),
         }
@@ -81,10 +88,18 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
     }
 
     let target = match positionals.as_slice() {
-        [kind, conn, table] if kind == "db" => InferTarget::Db {
-            conn: conn.clone(),
-            table: table.clone(),
-        },
+        [kind, conn, table] if kind == "db" => {
+            if !is_ident(conn) {
+                return Err(format!(
+                    "invalid database identifier '{}'",
+                    sanitize_display(conn)
+                ));
+            }
+            InferTarget::Db {
+                conn: conn.clone(),
+                table: table.clone(),
+            }
+        }
         [kind, path] if kind == "file" => InferTarget::File(path.clone()),
         [kind, host, path] if kind == "https" => InferTarget::Https {
             host: host.clone(),
@@ -98,47 +113,11 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
         }
     };
 
-    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        all_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    all_policy_paths.extend(policy_paths);
-
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let lp = lock_path
+    let (maybe_policy, maybe_lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    let lock = maybe_lock
         .ok_or_else(|| "dana infer-schema requires --lock PATH or DANA_LOCK".to_owned())?;
-    if all_policy_paths.is_empty() {
-        return Err("dana infer-schema requires --policy PATH or DANA_POLICY".into());
-    }
-
-    let lock_bytes =
-        fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-    let lock =
-        parse_lock(&lock_bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?;
-
-    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
-    for p in all_policy_paths {
-        let bytes =
-            fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-        parsed_policies.push(
-            parse_policy(&bytes).map_err(|e| format!("policy error in {}: {e}", p.display()))?,
-        );
-    }
-    let policy = intersect_policies(&parsed_policies);
+    let policy = maybe_policy
+        .ok_or_else(|| "dana infer-schema requires --policy PATH or DANA_POLICY".to_owned())?;
 
     Ok(InferSchemaConfig {
         lock,
@@ -149,87 +128,152 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
 }
 
 pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
-    let (entry, allowed_tags, default_name) =
-        match &cfg.target {
-            InferTarget::Db { conn, table } => {
-                let target = Target::Db(conn.clone(), table.clone());
-                let grant = cfg.policy.read.get(&target).ok_or_else(|| {
-                    format!("denied: policy lacks read grant for db {conn} \"{table}\"")
-                })?;
-                let entry = cfg.lock.lookup_db(conn, table).ok_or_else(|| {
-                    format!("denied: schema.lock missing entry for db {conn} \"{table}\"")
-                })?;
-                (entry, grant.clone(), derive_schema_name(table))
+    let (entry, default_name) = match &cfg.target {
+        InferTarget::Db { conn, table } => {
+            let target = Target::Db(conn.clone(), table.clone());
+            let grant = cfg.policy.read.get(&target).ok_or_else(|| {
+                format!(
+                    "denied: policy lacks read grant for db {} \"{}\"",
+                    sanitize_display(conn),
+                    sanitize_display(table)
+                )
+            })?;
+            let entry = cfg.lock.lookup_db(conn, table).ok_or_else(|| {
+                format!(
+                    "denied: schema.lock missing entry for db {} \"{}\"",
+                    sanitize_display(conn),
+                    sanitize_display(table)
+                )
+            })?;
+            if !entry_tags_within_grant(entry, grant) {
+                return Err(
+                    "denied: locked confidentiality floor exceeds policy read grant".into(),
+                );
             }
-            InferTarget::File(path) => {
-                let target = Target::File(path.clone());
-                let grant = cfg.policy.read.get(&target).ok_or_else(|| {
-                    format!("denied: policy lacks read grant for file \"{path}\"")
-                })?;
-                let entry = cfg.lock.lookup_file(path).ok_or_else(|| {
-                    format!("denied: schema.lock missing entry for file \"{path}\"")
-                })?;
-                (entry, grant.clone(), derive_schema_name(path))
+            (entry, derive_schema_name(table))
+        }
+        InferTarget::File(path) => {
+            let target = Target::File(path.clone());
+            let grant = cfg.policy.read.get(&target).ok_or_else(|| {
+                format!(
+                    "denied: policy lacks read grant for file \"{}\"",
+                    sanitize_display(path)
+                )
+            })?;
+            let entry = cfg.lock.lookup_file(path).ok_or_else(|| {
+                format!(
+                    "denied: schema.lock missing entry for file \"{}\"",
+                    sanitize_display(path)
+                )
+            })?;
+            if !entry_tags_within_grant(entry, grant) {
+                return Err(
+                    "denied: locked confidentiality floor exceeds policy read grant".into(),
+                );
             }
-            InferTarget::Https { host, path } => {
-                let mut grant_tags: Option<BTreeSet<String>> = None;
-                for ((gh, gp, _), hg) in &cfg.policy.https {
-                    if gh == host && gp == path {
-                        match &mut grant_tags {
-                            None => grant_tags = Some(hg.tags.clone()),
-                            Some(acc) => {
-                                for t in &hg.tags {
-                                    acc.insert(t.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                let grant = grant_tags.ok_or_else(|| {
-                    format!("denied: policy lacks https grant for \"{host}\" \"{path}\"")
-                })?;
-                let entry = cfg.lock.lookup_https(host, path).ok_or_else(|| {
-                    format!("denied: schema.lock missing entry for https \"{host}\" \"{path}\"")
-                })?;
-                (entry, grant, derive_schema_name(path))
+            (entry, derive_schema_name(path))
+        }
+        InferTarget::Https { host, path } => {
+            let matching_grants: Vec<&BTreeSet<String>> = cfg
+                .policy
+                .https
+                .iter()
+                .filter_map(|((gh, gp, _), hg)| (gh == host && gp == path).then_some(&hg.tags))
+                .collect();
+            if matching_grants.is_empty() {
+                return Err(format!(
+                    "denied: policy lacks https grant for \"{}\" \"{}\"",
+                    sanitize_display(host),
+                    sanitize_display(path)
+                ));
             }
-        };
+            let entry = cfg.lock.lookup_https(host, path).ok_or_else(|| {
+                format!(
+                    "denied: schema.lock missing entry for https \"{}\" \"{}\"",
+                    sanitize_display(host),
+                    sanitize_display(path)
+                )
+            })?;
+            let authorized = matching_grants
+                .iter()
+                .any(|tags| entry_tags_within_grant(entry, tags));
+            if !authorized {
+                return Err(
+                    "denied: locked confidentiality floor exceeds policy https grant".into(),
+                );
+            }
+            (entry, derive_schema_name(path))
+        }
+    };
 
-    verify_entry_tags_within_grant(entry, &allowed_tags)?;
+    let custom_tags = collect_custom_tags(entry);
+    let name = match &cfg.schema_name {
+        Some(explicit) => {
+            if !is_valid_schema_ident(explicit) {
+                return Err(format!(
+                    "invalid schema name '{}'",
+                    sanitize_display(explicit)
+                ));
+            }
+            if custom_tags.iter().any(|t| t == explicit) {
+                return Err(format!(
+                    "schema name '{}' collides with custom tag declaration",
+                    sanitize_display(explicit)
+                ));
+            }
+            explicit.clone()
+        }
+        None => {
+            let mut cand = default_name;
+            while custom_tags.iter().any(|t| t == &cand) {
+                cand = format!("Schema{cand}");
+            }
+            cand
+        }
+    };
 
-    let name = cfg.schema_name.clone().unwrap_or(default_name);
-    let raw_schema = render_schema_from_entry(&name, entry);
+    let raw_schema = render_schema_from_entry(&name, &custom_tags, entry);
     format_source(raw_schema.as_bytes()).map_err(|d| d.render(Some(&raw_schema)))
 }
 
-fn verify_entry_tags_within_grant(
-    entry: &EntryLock,
-    allowed: &BTreeSet<String>,
-) -> Result<(), String> {
-    let mut union: BTreeSet<&str> = BTreeSet::new();
-    for t in &entry.row {
-        union.insert(t.as_str());
-    }
-    for t in &entry.order {
-        union.insert(t.as_str());
-    }
-    for c in &entry.columns {
-        for t in &c.tags {
-            union.insert(t.as_str());
-        }
-    }
-    for t in union {
-        if !allowed.contains(t) {
-            return Err(format!(
-                "denied: locked confidentiality tag '{t}' exceeds policy read grant"
-            ));
-        }
-    }
-    Ok(())
+fn entry_tags_within_grant(entry: &EntryLock, allowed: &BTreeSet<String>) -> bool {
+    entry.row.iter().all(|t| allowed.contains(t))
+        && entry.order.iter().all(|t| allowed.contains(t))
+        && entry
+            .columns
+            .iter()
+            .all(|c| c.tags.iter().all(|t| allowed.contains(t)))
 }
 
-fn render_schema_from_entry(schema_name: &str, entry: &EntryLock) -> String {
+fn collect_custom_tags(entry: &EntryLock) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for t in entry
+        .row
+        .iter()
+        .chain(entry.order.iter())
+        .chain(entry.columns.iter().flat_map(|c| c.tags.iter()))
+    {
+        if !BUILTIN_TAGS.contains(&t.as_str()) {
+            tags.push(t.clone());
+        }
+    }
+    tags.sort_by_key(|t| quote(t));
+    tags.dedup();
+    tags
+}
+
+fn render_schema_from_entry(
+    schema_name: &str,
+    custom_tags: &[String],
+    entry: &EntryLock,
+) -> String {
     let mut out = String::new();
+    for tag in custom_tags {
+        let _ = writeln!(out, "tag {tag}");
+    }
+    if !custom_tags.is_empty() {
+        out.push('\n');
+    }
     let _ = writeln!(out, "schema {schema_name} {{");
 
     let mut used_logical: BTreeSet<String> = BTreeSet::new();
@@ -290,8 +334,34 @@ fn base_type_name(base: Base) -> &'static str {
     }
 }
 
+fn is_valid_schema_ident(s: &str) -> bool {
+    if !is_ident(s) {
+        return false;
+    }
+    let Ok(tokens) = lex(s) else {
+        return false;
+    };
+    matches!(
+        tokens.as_slice(),
+        [tok, eof] if matches!(tok.kind, TokenKind::Id(_)) && eof.kind == TokenKind::Eof
+    )
+}
+
+fn is_valid_field_ident(s: &str) -> bool {
+    if !is_ident(s) {
+        return false;
+    }
+    let Ok(tokens) = lex(s) else {
+        return false;
+    };
+    matches!(
+        tokens.as_slice(),
+        [tok, eof] if tok.kind.is_name() && eof.kind == TokenKind::Eof
+    )
+}
+
 fn make_logical_ident(raw: &str, used: &mut BTreeSet<String>) -> String {
-    let base = if is_ident(raw) && !is_reserved_keyword(raw) {
+    let base = if is_valid_field_ident(raw) {
         raw.to_owned()
     } else {
         let mut s = String::new();
@@ -310,7 +380,7 @@ fn make_logical_ident(raw: &str, used: &mut BTreeSet<String>) -> String {
         } else {
             trimmed.to_owned()
         };
-        if is_reserved_keyword(&cand) {
+        if !is_valid_field_ident(&cand) {
             cand.push_str("_col");
         }
         cand
@@ -335,7 +405,7 @@ fn derive_schema_name(raw: &str) -> String {
         .find(|seg| {
             !seg.is_empty()
                 && !matches!(
-                    *seg,
+                    seg.to_ascii_lowercase().as_str(),
                     "csv" | "tsv" | "json" | "jsonl" | "parquet" | "gz" | "zst"
                 )
         })
@@ -354,45 +424,9 @@ fn derive_schema_name(raw: &str) -> String {
             cap_next = true;
         }
     }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() || is_reserved_keyword(&out) {
+    if !is_valid_schema_ident(&out) {
         format!("Schema{out}")
     } else {
         out
     }
-}
-
-fn is_reserved_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "tag"
-            | "schema"
-            | "source"
-            | "pipeline"
-            | "fn"
-            | "sink"
-            | "test"
-            | "if"
-            | "else"
-            | "and"
-            | "or"
-            | "not"
-            | "true"
-            | "false"
-            | "none"
-            | "as"
-            | "from"
-            | "where"
-            | "assert"
-            | "table"
-            | "Int"
-            | "Decimal"
-            | "Float"
-            | "Bool"
-            | "Text"
-            | "Bytes"
-            | "Date"
-            | "Timestamp"
-            | "Duration"
-            | "Table"
-    )
 }

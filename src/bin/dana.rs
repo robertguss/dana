@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 use dana::{
     frontend::{check_source, fake_source, format_source, run_tests},
-    host::{
-        lock::{SchemaLock, parse_lock},
-        policy::{Policy, intersect_policies, parse_policy},
-    },
+    host::{lock::SchemaLock, policy::Policy},
+    runtime::load_host_policy_and_lock,
 };
 use std::{
     env, fs,
@@ -193,44 +191,6 @@ fn parse_host_args(
     let file =
         file.ok_or_else(|| format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] FILE"))?;
 
-    let mut all_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        all_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    all_policy_paths.extend(policy_paths);
-
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
-    for p in all_policy_paths {
-        let bytes =
-            fs::read(&p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-        let pol =
-            parse_policy(&bytes).map_err(|e| format!("policy error in {}: {e}", p.display()))?;
-        parsed_policies.push(pol);
-    }
-    let policy = intersect_policies(&parsed_policies);
-
-    let lock = if let Some(lp) = lock_path {
-        let bytes =
-            fs::read(&lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        Some(parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?)
-    } else {
-        None
-    };
-
-    Ok((file, policy, lock))
+    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    Ok((file, maybe_policy.unwrap_or_default(), lock))
 }
