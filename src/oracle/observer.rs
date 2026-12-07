@@ -2,13 +2,23 @@
 use super::plan::Rows;
 use crate::ir::{sha256::sha256, *};
 
-fn handle(bytes: &[u8]) -> String {
+#[must_use]
+pub fn untrusted_handle(bytes: &[u8]) -> String {
     format!(
         "[UNTRUSTED_TEXT:sha256:{}:len={}]",
         hex(&sha256(bytes)),
         bytes.len()
     )
 }
+
+#[must_use]
+pub fn redacted_tags(tags: &[String]) -> String {
+    let mut sorted: Vec<String> = tags.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    format!("[REDACTED:{}]", sorted.join(","))
+}
+
 pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
     if !t.1.within(clearance) || !t.4.within(clearance) {
         return None;
@@ -21,12 +31,12 @@ pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Opti
                     .zip(row)
                     .map(|(f, v)| {
                         if !f.2.within(clearance) {
-                            return quote(&format!("[REDACTED:{}]", f.2.0.join(",")));
+                            return quote(&redacted_tags(&f.2.0));
                         }
                         if agent && f.2.1 == Trust::Untrusted {
                             match &v.1 {
-                                Payload::Text(s) => return quote(&handle(s.as_bytes())),
-                                Payload::Bytes(b) => return quote(&handle(b)),
+                                Payload::Text(s) => return quote(&untrusted_handle(s.as_bytes())),
+                                Payload::Bytes(b) => return quote(&untrusted_handle(b)),
                                 _ => (),
                             }
                         }

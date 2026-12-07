@@ -30,7 +30,11 @@ fn run() -> Result<(), String> {
         return Err(usage());
     };
     let rest: Vec<String> = args.collect();
-    if cmd != "run" && rest.iter().any(|a| a == "--allow-export") {
+    if cmd != "run"
+        && rest
+            .iter()
+            .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
+    {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
     match cmd.as_str() {
@@ -94,12 +98,13 @@ fn run() -> Result<(), String> {
         "explain" => dana::runtime::explain::explain_cli(&rest),
         "schema-sync" => dana::runtime::schema_sync::schema_sync_cli(&rest),
         "infer-schema" => dana::runtime::infer_schema::infer_schema_cli(&rest),
+        "mcp" => dana::mcp::mcp_cli(&rest),
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema> [options] [FILE]".into()
+    "usage: dana <check|format|test|fake|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]".into()
 }
 
 fn single_file_arg(rest: &[String], cmd: &str) -> Result<PathBuf, String> {

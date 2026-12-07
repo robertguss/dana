@@ -65,8 +65,19 @@ pub fn dry_run_with_config_with_https(
     let bytes = fs::read(&cfg.file).map_err(|e| {
         sanitize_display(&format!("failed to read file {}: {e}", cfg.file.display()))
     })?;
-    let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
-        let txt = std::str::from_utf8(&bytes).ok();
+    dry_run_source_with_config_with_https(&bytes, cfg, https_opts)
+}
+
+pub fn dry_run_source_with_config_with_https(
+    bytes: &[u8],
+    cfg: &RunConfig,
+    https_opts: &HttpsRuntimeOptions,
+) -> Result<String, String> {
+    if cfg.allow_export {
+        return Err("--allow-export is not permitted on dry-run".into());
+    }
+    let unit = check_source(bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
+        let txt = std::str::from_utf8(bytes).ok();
         d.render(txt)
     })?;
 
