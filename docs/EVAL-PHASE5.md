@@ -1,0 +1,62 @@
+# Dana v2 — Phase 5 Guide-Only AI Evaluation (Pre-Registration & Results)
+
+## 1. Pre-Registered Protocol
+
+This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): an AI agent given **only** the embedded `dana guide` output and a task specification (no repository access, no examples, no iterative error feedback) must author valid, idiomatic, tested Dana v2 programs on the first attempt.
+
+- **Pre-registered pass threshold:** **at least `10 / 12` (`>= 83.3%`)** strict first-attempt pass rate.
+- **Isolation contract:**
+  - Each trial invokes `agy --model <model> --disable-slash-commands --sandbox -p=<prompt>` with `cwd` set to a fresh, completely empty temporary directory outside the repository and a minimal environment (`PATH`, `HOME`).
+  - The prompt supplies **only**:
+    1. Verbatim stdout of `./target/release/dana guide` (`docs/REFERENCE.md` + `docs/PRIVACY.md`).
+    2. The single task prompt, exact `schema.lock`, and exact `dana.policy` for that task.
+  - Zero repository files, zero `examples/*.dana`, zero tool retries, and zero manual edits.
+- **Strict binary first-attempt grading (all 4 gates must pass for a `PASS`, each running in an isolated temp directory with a 60s timeout):**
+  1. **Check gate:** `./target/release/dana check <file> --policy <policy> --lock <lock>` exits `0`.
+  2. **Format idempotence & validity gate:** `dana format <file>` exits `0` with non-empty output, `dana format` of the formatted output is byte-identical, and `dana check` exits `0` on the formatted output.
+  3. **Test gate:** `./target/release/dana test <file> --policy <policy> --lock <lock>` exits `0` with stdout matching `^ok \((\d+) passed\)$` where `N >= 1`.
+  4. **Core-IR construct gate:** `./target/release/dana explain <file> --policy <policy> --lock <lock>` exits `0`, confirms every required Core-IR source, operator, release/privacy verb, and sink construct for the task, and structurally verifies required `stdout` sink count in the `sinks:` section.
+- **Transparency rule:** If any genuine ambiguity in `dana guide` causes first-attempt failures, both the original pre-fix score (`K1 / 12`) and any post-doc-clarification score (`K2 / 12`, with zero language semantic changes) will be published in full.
+
+## 2. Locked 12-Task Benchmark
+
+| ID | Task Summary | Required Core-IR Constructs |
+|---|---|---|
+| `T01` | CSV expenses with raw header mapping, non-negative `Decimal` constraint, grouped sum, ascending sort, two `stdout` sinks (totals + `.bad` quarantine selecting `.line, .column, .error_kind`), offline test | `file("expenses.csv")`, `summarize(`, `by=[category]`, `sort(`, `, Bad)`, `select(`, `[line,column,error_kind]`, `>= 2` `stdout` sinks |
+| `T02` | Custom `tag payroll`, pure `fn` helper using `??` and `.round_to(2)`, `derive`, `where`, private Parquet sink with custom tag, offline test | `file("pay.csv")`, `payroll`, `derive(`, `where(`, `file("reports/net.parquet", private=true` |
+| `T03` | Two PostgreSQL sources (`students`, `enrollments`), `join_many`, `group_by` + `summarize` (`count_distinct`, `sum`), `sort`, private Parquet sink, offline test | `db(Campus, "students")`, `db(Campus, "enrollments")`, `join(Many`, `summarize(`, `sort(`, `file("reports/credits.parquet", private=true` |
+| `T04` | JSONL sales with partitioned `window` (`row_number()`, `running_sum`), `sort`, `stdout` sink, offline test | `file("sales.jsonl")`, `window(`, `part=[region]`, `sort(`, `>= 1` `stdout` sink |
+| `T05` | Paginated HTTPS (`page_number`, bearer auth), `anti_join` against DB, string normalization `derive`, `db_upsert` + private `.jsonl` quarantine sink, offline test | `https("api.registrar.example", "/v2/roster", auth=secret("reg_token"))`, `db(Campus, "roster")`, `join(Anti`, `derive(`, `, Bad)`, `db_upsert(Campus, "roster"`, `file("reports/bad_roster.jsonl", private=true` |
+| `T06` | Unauthenticated paginated HTTPS (`cursor`), `where` filter, `stdout` sink, 2-page offline test | `https("api.catalog.example", "/v1/courses", auth=none)`, `where(`, `>= 1` `stdout` sink |
+| `T07` | Unauthenticated paginated HTTPS (`link_header` with policy `query_keys ["cursor"]`), `dedupe_by`, `stdout` sink, 2-page offline test | `https("api.events.example", "/v1/events", auth=none)`, `dedupe_by(`, `>= 1` `stdout` sink |
+| `T08` | Protected health visits: `coarsen(.day)`, `group_by` + `summarize(count_distinct)`, `suppress_small_groups(min: 5, distinct_by: .person)`, private Parquet sink, offline test | `file("visits.jsonl")`, `derive(`, `summarize(`, `suppress_small_groups(`, `min=5, distinct_by=person`, `file("reports/monthly_visits.parquet", private=true` |
+| `T09` | Protected notes: `pseudonymize(.person_id, key: secret("pseudo_key"), version: 1)`, summary count, private CSV sink with `sanitize_formulas: true`, offline test with `fake_secret` | `file("notes.jsonl")`, `pseudonymize(`, `key=pseudo_key, v=1`, `summarize(`, `file("reports/notes.csv", private=true, sanitize_formulas=true` |
+| `T10` | Quarterly revenue `pivot_wider` into fixed columns `[q1, q2]`, `derive` total with `??`, `stdout` sink, offline test | `file("quarters.csv")`, `pivot_wider(`, `[q1,q2]`, `derive(`, `>= 1` `stdout` sink |
+| `T11` | Two CSV sources, parameterized `pipeline clean(t: Table(Item))`, `derive`, `where`, `union`, `distinct`, `sort`, `stdout` sink, offline test | `file("north.csv")`, `file("south.csv")`, `derive(`, `where(`, `union(`, `distinct(`, `sort(`, `>= 1` `stdout` sink |
+| `T12` | Protected applicant records: `bucket(.age, 10)`, `validate_token(.code)`, `redact(.ssn)`, private JSONL sink, offline test | `file("applicants.jsonl")`, `derive(`, `redact(`, `[ssn]`, `file("reports/clean.jsonl", private=true` |
+
+## 3. Execution Metadata & Published Results
+
+*Status: Pre-registered on post-review `main` prior to executing the live post-review verification run.*
+
+- **Pre-registration `dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`
+- **Harness:** `eval/phase5_guide_eval.py` (`eval/phase5_task_model.py`, `eval/phase5_tasks_a.py`, `eval/phase5_tasks_b.py`)
+- **Model:** *Pending pre-registered run*
+- **Date (UTC):** *Pending pre-registered run*
+- **Pre-registered threshold:** `>= 10 / 12` (`>= 83.3%`)
+- **Published first-attempt score (numerator / denominator):** *Pending*
+
+| Task | Lines | Check | Format Idempotent | Test | IR Constructs | Result | Notes |
+|---|---:|---|---|---|---|---|---|
+| `T01` | — | — | — | — | — | PENDING | — |
+| `T02` | — | — | — | — | — | PENDING | — |
+| `T03` | — | — | — | — | — | PENDING | — |
+| `T04` | — | — | — | — | — | PENDING | — |
+| `T05` | — | — | — | — | — | PENDING | — |
+| `T06` | — | — | — | — | — | PENDING | — |
+| `T07` | — | — | — | — | — | PENDING | — |
+| `T08` | — | — | — | — | — | PENDING | — |
+| `T09` | — | — | — | — | — | PENDING | — |
+| `T10` | — | — | — | — | — | PENDING | — |
+| `T11` | — | — | — | — | — | PENDING | — |
+| `T12` | — | — | — | — | — | PENDING | — |

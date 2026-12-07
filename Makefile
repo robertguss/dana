@@ -10,7 +10,7 @@ grammar:
 clean:
 	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
 
-.PHONY: lean-bin formal oracle frontend check-phase1 check-phase2 check-phase3 check-phase4
+.PHONY: lean-bin formal oracle frontend check-phase1 check-phase2 check-phase3 check-phase4 check-phase5
 lean-bin:
 	cd formal && lake build DanaCore danacore
 
@@ -72,3 +72,15 @@ check-phase4: lean-bin
 	cargo test --locked --test db_differential
 	cargo test --locked --test schema_tools
 	cargo test --locked --test preview_leaks
+
+check-phase5: lean-bin
+	python3 -B tests/audit_sources.py
+	cargo fmt --all -- --check
+	cargo clippy --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+	cargo build --locked --bin dana
+	cargo test --locked --test pagination
+	cargo test --locked --test https_client
+	cargo test --locked --test mcp_firewall
+	cargo test --locked --test pilots_wts
+	python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
