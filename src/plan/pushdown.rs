@@ -2,6 +2,7 @@
 
 use crate::db::SqlDialect;
 use crate::host::lock::{DbEngine, EntryLock, SchemaLock};
+use crate::ir::fixtures::sink_steps;
 use crate::ir::{
     Adapter, Agg, Arm, Base, Binary, Expr, Op, Order, Program, TableTy, Term, Unary, Win,
 };
@@ -24,9 +25,11 @@ struct Candidate {
 #[must_use]
 pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnalysis {
     let n = program.plans.len();
+    let active = sink_steps(program);
     let mut unique_consumers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut suppressed_summaries: BTreeSet<usize> = BTreeSet::new();
-    for (pi, plan) in program.plans.iter().enumerate() {
+    for &pi in &active {
+        let plan = &program.plans[pi];
         for dep in plan.1.parents() {
             unique_consumers[dep].insert(pi);
         }
@@ -45,6 +48,10 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
     let mut reasons: Vec<Option<String>> = vec![None; n];
 
     for i in 0..n {
+        if !active.contains(&i) {
+            reasons[i] = Some("not reachable from any sink".to_owned());
+            continue;
+        }
         let plan = &program.plans[i];
         let op = &plan.1;
         let can_absorb = |child: usize| -> Result<&Candidate, String> {

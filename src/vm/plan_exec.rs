@@ -5,9 +5,122 @@ use crate::ir::{Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use crate::plan::{PlanAnalysis, SqlGroup};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::ParquetScanOpt;
-use crate::vm::rel::eval_shuffle_live;
-use crate::vm::stream::{MacLookup, UnaryStage, VmError};
+use crate::vm::rel::{col_pos, eval_shuffle_live};
+use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, UnaryStage, VmError};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+pub(crate) type BatchSlot = Rc<RefCell<Option<Rc<Vec<ColumnBatch>>>>>;
+
+pub(crate) struct LiveSinkConsumer {
+    pub(crate) writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+}
+
+impl BatchConsumer for LiveSinkConsumer {
+    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+        let mut guard = self.writer.borrow_mut();
+        let w = guard
+            .as_mut()
+            .ok_or_else(|| VmError::Host("sink writer already finished".to_owned()))?;
+        w.write_batch(&batch)
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        Ok(())
+    }
+}
+
+pub(crate) struct MatCollectConsumer {
+    slot: BatchSlot,
+    buf: Vec<ColumnBatch>,
+}
+
+impl MatCollectConsumer {
+    pub(crate) fn new(slot: BatchSlot) -> Self {
+        Self {
+            slot,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl BatchConsumer for MatCollectConsumer {
+    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+        if !batch.is_empty() {
+            self.buf.push(batch);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        *self.slot.borrow_mut() = Some(Rc::new(std::mem::take(&mut self.buf)));
+        Ok(())
+    }
+}
+
+pub(crate) struct DiscardConsumer;
+
+impl BatchConsumer for DiscardConsumer {
+    fn push(&mut self, _: ColumnBatch) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        Ok(())
+    }
+}
+
+pub(crate) fn make_sink_consumer(
+    step_ty: &TableTy,
+    sink_ty: &TableTy,
+    writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+) -> Result<Box<dyn BatchConsumer>, VmError> {
+    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { writer });
+    if step_ty.names() == sink_ty.names() {
+        Ok(base)
+    } else {
+        Ok(ChainConsumer::wrap(
+            vec![UnaryStage::project(step_ty, sink_ty)?],
+            base,
+        ))
+    }
+}
+
+pub(crate) fn collect_downstream(
+    start: usize,
+    consumers: &[Vec<usize>],
+    out: &mut BTreeSet<usize>,
+) {
+    let mut stack = vec![start];
+    while let Some(cur) = stack.pop() {
+        for &next in &consumers[cur] {
+            if out.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_needed_people(
+    p: &Program,
+    eff_tys: &[TableTy],
+    active: &BTreeSet<usize>,
+) -> Result<BTreeMap<usize, BTreeSet<usize>>, VmError> {
+    let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &step in active {
+        match &p.plans[step].1 {
+            Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
+                if let Some(Op::Summarize(base, _, _)) = p.plans.get(*j).map(|pl| &pl.1) {
+                    let ci = col_pos(&eff_tys[*base], person)?;
+                    out.entry(*j).or_default().insert(ci);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
 
 pub trait LiveSinkWriter {
     fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError>;

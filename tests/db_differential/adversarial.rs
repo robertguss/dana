@@ -677,3 +677,58 @@ sink o2 = stdout from vm_p"#;
     assert_eq!(host.sql_group_calls.get(), 1);
     Ok(())
 }
+
+#[test]
+fn dead_or_test_only_pipelines_do_not_prevent_read_absorption_or_emit_phantom_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let lock = parse_lock(
+        br#"database Store sqlite
+table "nums" {
+  row []
+  order []
+  id: bigint []
+  note: text? [trusted]
+  key(.id)
+}
+"#,
+    )?;
+    let policy = parse_policy(b"allow read db Store \"nums\" []\n")?;
+    let src = r#"schema Num {
+  id: Int
+  note: Text?
+  key(.id)
+}
+source ns = db(Store, "nums") as Num
+pipeline pushed_p = ns |> where(.id > 1)
+pipeline dead_vm = ns |> redact(.note)
+pipeline dead_push = ns |> where(.id > 0)
+sink o1 = stdout from pushed_p
+test "dead_vm_fixture" {
+  fake_db(ns, table {
+    | id | note |
+    | --- | --- |
+    | 1 | "x" |
+  })
+  assert table(dead_vm) == table {
+    | id | note |
+    | --- | --- |
+    | 1 | "[REDACTED]" |
+  }
+}"#;
+    let unit =
+        check_source(src.as_bytes(), &policy, Some(&lock)).map_err(|d| d.render(Some(src)))?;
+    let plan = analyze_program(&unit.program, Some(&lock));
+    assert_eq!(plan.groups.len(), 1);
+    assert!(plan.is_absorbed(0));
+
+    let mut host = SpyHost {
+        plan,
+        read_calls: Cell::new(0),
+        sql_group_calls: Cell::new(0),
+    };
+    execute_live_program(&unit.program, &mut host, DEFAULT_BATCH_SIZE)
+        .map_err(|e| e.into_message())?;
+    assert_eq!(host.read_calls.get(), 0);
+    assert_eq!(host.sql_group_calls.get(), 1);
+    Ok(())
+}
