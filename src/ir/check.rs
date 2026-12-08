@@ -123,21 +123,6 @@ impl CheckErr {
     }
 }
 
-pub(crate) fn policy_violation(op: &Op, ctx: &Context) -> Option<CheckErr> {
-    match op {
-        Op::Groups(_, k, ..) | Op::Cells(_, k, ..) if *k < ctx.minimum => {
-            Some(CheckErr::SuppressionMinimum(*k))
-        }
-        Op::Declassify(..) if ctx.forbid_manual => Some(CheckErr::ManualDeclassifyForbidden),
-        Op::Pseudonymize(_, _, key, _)
-            if !ctx.grants.contains(&Grant::AllowSecret(key.clone())) =>
-        {
-            Some(CheckErr::MissingSecret)
-        }
-        _ => None,
-    }
-}
-
 pub fn check(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
     check_detailed(p, ctx).map_err(|(_, err)| err.code())
 }
@@ -151,15 +136,9 @@ pub fn check_detailed(
         super::source::source(p, i, source, ctx).map_err(|err| (NodeId::Source(i), err))?;
     }
     for (i, Plan(ty, op)) in p.plans.iter().enumerate() {
-        let err = |code: Code| {
-            (
-                NodeId::Plan(i),
-                ctx.and_then(|ctx| policy_violation(op, ctx))
-                    .unwrap_or_else(|| code.into()),
-            )
-        };
-        let inferred = super::plan::infer_with(p, i, op, ctx).map_err(err)?;
-        require(*ty == inferred).map_err(err)?;
+        let inferred =
+            super::plan::infer_detailed(p, i, op, ctx).map_err(|err| (NodeId::Plan(i), err))?;
+        require(*ty == inferred).map_err(|code| (NodeId::Plan(i), code.into()))?;
     }
     super::integrity::check_sinks(p, ctx)?;
     check_tests(p)

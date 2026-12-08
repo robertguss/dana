@@ -6,11 +6,8 @@ use super::{
 use crate::{
     host::policy::Policy,
     ir::{
-        Agg, Context, Digest, Expr, Field, Op, Program, Win, Wire,
-        check::{CheckErr, policy_violation},
-        expr::annotate,
-        hex, plan,
-        sha256::sha256,
+        Agg, Code, Context, Digest, Expr, Field, Op, Program, Win, Wire, check::CheckErr,
+        expr::annotate, hex, plan, sha256::sha256,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,7 +131,7 @@ pub fn apply_releases(
     let mut ctx = Context {
         minimum: policy.min_group_size,
         forbid_manual: policy.forbid_manual_declassify,
-        export_enabled: true,
+        export_enabled: false,
         grants: grants_vec,
         approvals: Vec::new(),
         coarser: Vec::new(),
@@ -155,9 +152,11 @@ pub fn apply_releases(
                 && let Some(ar) = active_releases.get_mut(&reason)
             {
                 ar.matched_any = true;
+                if ar.first_op.is_none() {
+                    ar.first_op = Some(op.clone());
+                }
                 if ar.first_span.is_none() {
                     ar.first_span = span;
-                    ar.first_op = Some(op.clone());
                 }
 
                 let mut node_coarser: Vec<String> = Vec::new();
@@ -215,10 +214,8 @@ pub fn apply_releases(
                 }
             }
 
-            let ty = plan::infer_with(&program, i, &op, Some(&ctx)).map_err(|_| {
-                let violation = policy_violation(&op, &ctx);
-                plan_diagnostic(&op, span, &ctx, &digest_hex, violation.as_ref())
-            })?;
+            let ty = plan::infer_detailed(&program, i, &op, Some(&ctx))
+                .map_err(|err| plan_diagnostic(&op, span, &ctx, &digest_hex, &err))?;
             program.plans[i] = crate::ir::Plan(ty, op);
         }
     }
@@ -257,10 +254,10 @@ pub(super) fn plan_diagnostic(
     span: Option<super::Span>,
     ctx: &Context,
     digest_hex: &str,
-    err: Option<&CheckErr>,
+    err: &CheckErr,
 ) -> Diagnostic {
     match (err, op) {
-        (Some(CheckErr::SuppressionMinimum(k)), _) => Diagnostic::new(
+        (CheckErr::SuppressionMinimum(k), _) => Diagnostic::new(
             "E0201",
             span,
             format!(
@@ -268,17 +265,25 @@ pub(super) fn plan_diagnostic(
                 ctx.minimum
             ),
         ),
-        (Some(CheckErr::ManualDeclassifyForbidden), _) => Diagnostic::new(
+        (CheckErr::ManualDeclassifyForbidden, _) => Diagnostic::new(
             "E0201",
             span,
             "manual declassify is forbidden by host policy",
         ),
-        (Some(CheckErr::MissingSecret), Op::Pseudonymize(_, _, key, _)) => Diagnostic::new(
+        (CheckErr::MissingSecret, Op::Pseudonymize(_, _, key, _)) => Diagnostic::new(
             "E0201",
             span,
             format!("pseudonymize key '{key}' is not authorized by allow secret in policy"),
         ),
-        _ => release_err_diag(op, span, digest_hex),
+        (CheckErr::Core(Code::Denied), _) => release_err_diag(op, span, digest_hex),
+        _ => Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "Core IR verification rejected program ({})",
+                err.clone().code().render()
+            ),
+        ),
     }
 }
 

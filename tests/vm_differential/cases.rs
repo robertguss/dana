@@ -188,10 +188,8 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         permutations: vec![],
         macs: vec![],
     };
-    assert_three_way(
-        lean_bin,
-        &enr_unit.to_request(enr_env, enr_unit.context.export_enabled),
-    )?;
+    assert!(!enr_unit.context.export_enabled);
+    assert_three_way(lean_bin, &enr_unit.to_request(enr_env, true))?;
 
     let reg_unit = check_source(
         &fs::read("examples/registrar_sync.dana")?,
@@ -229,10 +227,8 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         permutations: vec![],
         macs: vec![],
     };
-    assert_three_way(
-        lean_bin,
-        &reg_unit.to_request(reg_env, reg_unit.context.export_enabled),
-    )?;
+    assert!(!reg_unit.context.export_enabled);
+    assert_three_way(lean_bin, &reg_unit.to_request(reg_env, true))?;
     Ok(())
 }
 
@@ -442,7 +438,7 @@ sink o = stdout from p
                 permutations: vec![],
                 macs: vec![],
             },
-            reg_unit.context.export_enabled,
+            true,
         ),
     )?;
 

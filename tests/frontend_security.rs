@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use dana::frontend::{CheckedUnit, Diagnostic, check_source, parse_source, run_tests};
+use dana::frontend::{
+    CheckedUnit, Diagnostic, check_source, check_source_with_export, parse_source, run_tests,
+};
 use dana::host::{lock::parse_lock, policy::parse_policy};
 use dana::ir::hex;
 
@@ -584,5 +586,51 @@ test \"leaks withheld\" {
     assert!(rendered.contains("withheld"), "{rendered}");
     assert!(!rendered.contains("alice_secret_address"), "{rendered}");
     assert!(!rendered.contains("different@example.org"), "{rendered}");
+    Ok(())
+}
+
+#[test]
+fn checked_unit_context_is_fail_closed_for_export() -> Result<(), Box<dyn std::error::Error>> {
+    let lock = parse_lock(b"file \"s.csv\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n}\n")
+        .map_err(|e| e.to_string())?;
+    let pol = parse_policy(
+        b"allow read file \"s.csv\" [pii]\nallow write file \"out.parquet\" [pii]\nallow export file \"out.parquet\" [pii]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let src = "\
+schema Row { id: Int [pii] }
+source s = file(\"s.csv\") as Row
+pipeline p = s.ok
+sink out = file(\"out.parquet\", private: true, allows: [pii]) from p
+";
+    let unit = check_source(src.as_bytes(), &pol, Some(&lock)).map_err(|d| d.render(Some(src)))?;
+    assert!(!unit.context.export_enabled);
+    assert_eq!(
+        dana::ir::check::check(&unit.program, Some(&unit.context)),
+        Err(dana::ir::Code::Denied)
+    );
+
+    let denied = check_source_with_export(src.as_bytes(), &pol, Some(&lock), false)
+        .err()
+        .ok_or("expected export_enabled=false to reject protected file sink")?;
+    assert_eq!(denied.code, "E0203");
+    assert!(
+        denied.message.contains("export denied"),
+        "{}",
+        denied.message
+    );
+    assert!(
+        denied.message.contains("--allow-export"),
+        "{}",
+        denied.message
+    );
+
+    let allowed = check_source_with_export(src.as_bytes(), &pol, Some(&lock), true)
+        .map_err(|d| d.render(Some(src)))?;
+    assert!(allowed.context.export_enabled);
+    assert_eq!(
+        dana::ir::check::check(&allowed.program, Some(&allowed.context)),
+        Ok(())
+    );
     Ok(())
 }

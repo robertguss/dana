@@ -134,7 +134,7 @@ pub(super) fn check_diagnostic(
             meta.plan_spans.get(i).copied(),
             &checked.context,
             &hex(&checked.digest),
-            Some(&err),
+            &err,
         ),
         NodeId::Test(i) => Diagnostic::new(
             "E0301",
@@ -167,9 +167,21 @@ pub(super) fn check_diagnostic(
                 (CheckErr::WriteDenied, _) => Diagnostic::new(
                     "E0203", span, format!("missing or insufficient allow write grant for sink '{}'", sink.name),
                 ),
-                (CheckErr::ExportDenied, _) => Diagnostic::new(
-                    "E0203", span, format!("missing allow export grant or private: true for protected sink '{}'", sink.name),
-                ),
+                (CheckErr::ExportDenied, _) => {
+                    if !checked.context.export_enabled {
+                        Diagnostic::new(
+                            "E0203",
+                            span,
+                            "export denied: regulated job requires --allow-export",
+                        )
+                    } else {
+                        Diagnostic::new(
+                            "E0203",
+                            span,
+                            format!("missing allow export grant or private: true for protected sink '{}'", sink.name),
+                        )
+                    }
+                }
                 (CheckErr::UpsertGrain, Destination::DbUpsert(conn, table, keys)) => {
                     let key_str = keys.iter().map(|k| format!(".{k}")).collect::<Vec<_>>().join(", ");
                     Diagnostic::new(

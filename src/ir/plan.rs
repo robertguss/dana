@@ -76,6 +76,14 @@ pub fn infer(p: &Program, i: usize, op: &Op) -> Parsed<TableTy> {
     infer_with(p, i, op, None)
 }
 pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed<TableTy> {
+    infer_detailed(p, i, op, ctx).map_err(CheckErr::code)
+}
+pub(crate) fn infer_detailed(
+    p: &Program,
+    i: usize,
+    op: &Op,
+    ctx: Option<&Context>,
+) -> std::result::Result<TableTy, CheckErr> {
     let get = |j: usize| {
         p.plans
             .get(..i)

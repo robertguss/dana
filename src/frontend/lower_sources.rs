@@ -112,7 +112,7 @@ pub(super) fn check_parameterized_templates<'a>(
     let context = Context {
         minimum: policy.min_group_size,
         forbid_manual: policy.forbid_manual_declassify,
-        export_enabled: true,
+        export_enabled: false,
         grants: policy.to_grants(),
         approvals: vec![],
         coarser: vec![],
@@ -191,12 +191,31 @@ pub(super) fn check_parameterized_templates<'a>(
         {
             let span = scratch.meta.plan_spans.get(idx).copied();
             let op = &plan_node.1;
-            if let Some(err) = crate::ir::check::policy_violation(op, &context) {
-                return Err(plan_diagnostic(op, span, &context, "", Some(&err)));
+            if let Some(err) = template_policy_violation(op, &context) {
+                return Err(plan_diagnostic(op, span, &context, "", &err));
             }
         }
     }
     Ok(())
+}
+
+fn template_policy_violation(
+    op: &Op,
+    ctx: &crate::ir::Context,
+) -> Option<crate::ir::check::CheckErr> {
+    use crate::ir::{Grant, check::CheckErr};
+    match op {
+        Op::Groups(_, k, ..) | Op::Cells(_, k, ..) if *k < ctx.minimum => {
+            Some(CheckErr::SuppressionMinimum(*k))
+        }
+        Op::Declassify(..) if ctx.forbid_manual => Some(CheckErr::ManualDeclassifyForbidden),
+        Op::Pseudonymize(_, _, key, _)
+            if !ctx.grants.contains(&Grant::AllowSecret(key.clone())) =>
+        {
+            Some(CheckErr::MissingSecret)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn validate_fake_secret_lengths(test: &Test, span: Span) -> Result<(), Diagnostic> {

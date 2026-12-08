@@ -670,3 +670,36 @@ fn runtime_quarantine_file() -> TestResult {
         ),
     )
 }
+
+#[test]
+fn release_error_code_parity_under_conflicting_violations() -> TestResult {
+    let mut r_groups = base_request()?;
+    let read_ty = r_groups.program.plans[0].0.clone();
+    let sum_op = Op::Summarize(0, vec![], vec![("n".into(), Agg::Count)]);
+    let sum_ty = plan::infer(&r_groups.program, 1, &sum_op).map_err(|c| format!("{c:?}"))?;
+    r_groups.program.plans.push(Plan(sum_ty.clone(), sum_op));
+    r_groups
+        .program
+        .plans
+        .push(Plan(sum_ty, Op::Groups(1, 3, "id".into(), Mode::Drop)));
+    r_groups
+        .context
+        .approvals
+        .push((2, "wrong".into(), vec!["pii".into()]));
+    parity(&r_groups, Result::Error(Code::Denied, bottom()))?;
+
+    let mut r_declass = base_request()?;
+    r_declass.context.forbid_manual = true;
+    r_declass.program.plans.push(Plan(
+        read_ty.clone(),
+        Op::Declassify(5, "id".into(), "manual".into()),
+    ));
+    parity(&r_declass, Result::Error(Code::Invalid, bottom()))?;
+
+    let mut r_pseudo = base_request()?;
+    r_pseudo.program.plans.push(Plan(
+        read_ty,
+        Op::Pseudonymize(0, "id".into(), "missing_key".into(), 0),
+    ));
+    parity(&r_pseudo, Result::Error(Code::Invalid, bottom()))
+}

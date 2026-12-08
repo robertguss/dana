@@ -146,11 +146,23 @@ pub fn check_source(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<CheckedUnit, Diagnostic> {
+    let mut unit = check_source_with_export(bytes, policy, lock, true)?;
+    unit.context.export_enabled = false;
+    Ok(unit)
+}
+
+pub fn check_source_with_export(
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    allow_export: bool,
+) -> Result<CheckedUnit, Diagnostic> {
     let text = decode_source(bytes)?;
     let ast = parser::parse(lexer::lex(text)?)?;
     let resolved = resolve::resolve(&ast)?;
     let pre = lower::lower_pre_clearance(text, &ast, &resolved, policy, lock)?;
-    let checked = privacy::apply_releases(pre, policy)?;
+    let mut checked = privacy::apply_releases(pre, policy)?;
+    checked.context.export_enabled = allow_export;
     crate::ir::check::check_detailed(&checked.program, Some(&checked.context))
         .map_err(|(node, err)| policy::check_diagnostic(&checked, node, err))?;
     policy::verify_destination_locks(&checked, lock)?;

@@ -19,7 +19,7 @@ use crate::ffi::SecretBuf;
 use crate::formats::StreamSinks;
 use crate::formats::fs_safe::{FileIdentity, HostFs};
 use crate::formats::parquet::ParquetCompression;
-use crate::frontend::check_source;
+use crate::frontend::check_source_with_export;
 use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
 use crate::ir::fixtures::sink_steps;
@@ -59,7 +59,8 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
     let bytes = fs::read(&cfg.file)
         .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
-    let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
+    let unit = check_source_with_export(&bytes, &cfg.policy, cfg.lock.as_ref(), cfg.allow_export)
+        .map_err(|d| {
         let txt = std::str::from_utf8(&bytes).ok();
         d.render(txt)
     })?;

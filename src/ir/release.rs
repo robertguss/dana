@@ -227,20 +227,25 @@ fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
 fn clear(l: &mut Label, tags: &[String]) {
     l.tags.retain(|n| !tags.contains(n))
 }
-pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed<TableTy> {
+pub fn transfer(
+    p: &Program,
+    i: usize,
+    op: &Op,
+    ctx: Option<&Context>,
+) -> std::result::Result<TableTy, CheckErr> {
     let (j, reason) = match op {
         Op::Groups(j, ..) | Op::Cells(j, ..) => (*j, "suppression"),
         Op::Shuffle(j) => (*j, "shuffle"),
         Op::Pseudonymize(j, ..) => (*j, "pseudonymize"),
         Op::Declassify(j, _, reason) => (*j, reason.as_str()),
-        _ => return Err(Code::Invalid),
+        _ => return Err(Code::Invalid.into()),
     };
     require(j < i)?;
     let mut t = p.plans[j].0.clone();
     let approval = ctx.and_then(|c| c.approvals.iter().find(|a| a.0 == i));
     let tags = if let Some((_, r, ts)) = approval {
         if r != reason || ts.is_empty() || ts.iter().any(|n| n == "secret") {
-            return Err(Code::Denied);
+            return Err(Code::Denied.into());
         }
         ts.as_slice()
     } else {
@@ -250,7 +255,7 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
         .and_then(|c| c.coarser.iter().find(|a| a.0 == i))
         .map_or(&[][..], |x| x.1.as_slice());
     if !coarser.is_empty() && (!matches!(op, Op::Groups(..) | Op::Cells(..)) || tags.is_empty()) {
-        return Err(Code::Denied);
+        return Err(Code::Denied.into());
     }
     let mut eligible = bottom();
     match op {
@@ -259,8 +264,16 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
             clear(&mut t.order, tags)
         }
         Op::Declassify(_, n, _) => {
-            if reason.trim().is_empty() || ctx.is_some_and(|c| c.forbid_manual || tags.is_empty()) {
-                return Err(Code::Denied);
+            if reason.trim().is_empty() {
+                return Err(Code::Denied.into());
+            }
+            if let Some(c) = ctx {
+                if c.forbid_manual {
+                    return Err(CheckErr::ManualDeclassifyForbidden);
+                }
+                if tags.is_empty() {
+                    return Err(Code::Denied.into());
+                }
             }
             let f = t
                 .fields
@@ -272,10 +285,11 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
         }
         Op::Pseudonymize(_, n, key, version) => {
             require(*version > 0)?;
-            if ctx.is_some_and(|c| !c.grants.contains(&Grant::AllowSecret(key.clone())))
-                || tags.iter().any(|x| x != "pii")
-            {
-                return Err(Code::Denied);
+            if ctx.is_some_and(|c| !c.grants.contains(&Grant::AllowSecret(key.clone()))) {
+                return Err(CheckErr::MissingSecret);
+            }
+            if tags.iter().any(|x| x != "pii") {
+                return Err(Code::Denied.into());
             }
             let f = t
                 .fields
@@ -292,14 +306,13 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
         }
         Op::Groups(_, k, id, _) | Op::Cells(_, k, id, _) => {
             let Op::Summarize(base, ns, aggs) = &p.plans[j].1 else {
-                return Err(Code::Invalid);
+                return Err(Code::Invalid.into());
             };
-            let input = &p.plans[*base].0;
-            require(
-                *k >= ctx.map_or(5, |c| c.minimum)
-                    && !input.field(id)?.ty.nullable
-                    && is_certified_person_id(p, *base, id),
-            )?;
+            let input = &p.plans.get(*base).ok_or(Code::Invalid)?.0;
+            if *k < ctx.map_or(5, |c| c.minimum) {
+                return Err(CheckErr::SuppressionMinimum(*k));
+            }
+            require(!input.field(id)?.ty.nullable && is_certified_person_id(p, *base, id))?;
             let d = t.all().join(&input.all());
             let drop = matches!(op, Op::Groups(_, _, _, Mode::Drop));
             let cols = if let Op::Cells(_, _, _, cols) = op {
@@ -315,7 +328,7 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
                     || t.field(n)?.generation == Gen::Raw
                     || !generalized(p, *base, n)
                 {
-                    return Err(Code::Denied);
+                    return Err(Code::Denied.into());
                 }
                 let f = t
                     .fields
@@ -350,10 +363,10 @@ pub fn transfer(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed
                 }
             }
         }
-        _ => return Err(Code::Invalid),
+        _ => return Err(Code::Invalid.into()),
     }
     if tags.iter().any(|n| !eligible.tags.contains(n)) {
-        return Err(Code::Denied);
+        return Err(Code::Denied.into());
     }
     Ok(t)
 }
