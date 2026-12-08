@@ -37,16 +37,11 @@ fn example_policy_and_lock_parse_accurately() -> Result<(), String> {
             .get(&Target::Db("Seminary".into(), "students".into())),
         Some(&set(&["pii", "ferpa"]))
     );
-    let https_grant = pol
-        .https
-        .get(&(
-            "api.populiweb.com".into(),
-            "/v2/students".into(),
-            Some("registrar_token".into()),
-        ))
-        .ok_or("missing expected https grant")?;
-    assert_eq!(https_grant.tags, set(&["pii", "ferpa"]));
-    assert!(https_grant.query_keys.is_empty());
+    assert_eq!(
+        pol.read
+            .get(&Target::File("staging/registrar_students.jsonl".into())),
+        Some(&set(&["pii", "ferpa"]))
+    );
 
     let lock_bytes = fs::read("examples/schema.lock").map_err(|e| e.to_string())?;
     let lock = parse_lock(&lock_bytes).map_err(|e| e.to_string())?;
@@ -83,8 +78,8 @@ fn example_policy_and_lock_parse_accurately() -> Result<(), String> {
     assert_eq!(amt.effective_trust(), Trust::Trusted);
 
     let api = lock
-        .lookup_https("api.populiweb.com", "/v2/students")
-        .ok_or("missing https entry")?;
+        .lookup_file("staging/registrar_students.jsonl")
+        .ok_or("missing staged registrar entry")?;
     assert_eq!(api.keys, vec![vec!["student_id"]]);
     Ok(())
 }
@@ -97,7 +92,6 @@ min_group_size 3
 allow read file \"a.csv\" [pii, ferpa]
 allow write file \"out.parquet\" [pii, ferpa]
 allow export file \"out.parquet\" [pii, ferpa]
-allow https \"api.example.org\" \"/v1/items\" \"tok\" query_keys [\"cursor\", \"limit\"] [pii, ferpa]
 allow secret \"hmac_key\"
 allow secret \"other_key\"
 allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"ops\" coarser [dept, term] [pii, ferpa]
@@ -111,7 +105,6 @@ min_group_size 8
 forbid manual_declassify
 allow read file \"a.csv\" [pii]
 allow write file \"out.parquet\" [pii, health]
-allow https \"api.example.org\" \"/v1/items\" \"tok\" query_keys [\"cursor\"] [ferpa, health]
 allow secret \"hmac_key\"
 allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"ops\" coarser [term] [ferpa]
 ",
@@ -134,16 +127,6 @@ allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             .export
             .contains_key(&Target::File("out.parquet".into()))
     );
-    let h = merged
-        .https
-        .get(&(
-            "api.example.org".into(),
-            "/v1/items".into(),
-            Some("tok".into()),
-        ))
-        .ok_or("expected merged https")?;
-    assert_eq!(h.query_keys, set(&["cursor"]));
-    assert_eq!(h.tags, set(&["ferpa"]));
     assert_eq!(merged.secrets, set(&["hmac_key"]));
     let rel = merged
         .releases
@@ -185,22 +168,15 @@ fn policy_parser_rejects_malformed_and_duplicate_directives() {
         b"allow read file \"/etc/passwd\" []\n",
         b"allow read file \"a/./b.csv\" []\n",
         b"allow read file \"a.csv\" [untrusted]\n",
-        b"allow https \"https://api.org\" \"/v1\" none []\n",
-        b"allow https \"api.org\" \"v1/bad\" none []\n",
-        b"allow https \"api.org\" \"/v1\" \"cred\" [pii]\nallow https \"api.org\" \"/v1\" \"cred\" [ferpa]\n",
         b"allow secret \"k\"\nallow secret \"k\"\n",
         b"allow release \"short\" \"why\" []\n",
         dup_rel.as_bytes(),
         b"allow write stdout []\n",
+        b"allow https \"example.org\" \"/items\" none []\n",
         b"\xef\xbb\xbfmin_group_size 5\n",
         b"allow read file \"raw.exe\" []\n",
         b"allow read file \"report.CSV\" []\n",
         b"allow read file \"evil\\nname.csv\" []\n",
-        b"allow https \"169.254.169.254\" \"/latest\" none []\n",
-        b"allow https \"localhost\" \"/v1\" none []\n",
-        b"allow https \"API.EXAMPLE.ORG\" \"/v1\" none []\n",
-        b"allow https \"api.example.org\" \"/v1/%2e%2e/admin\" none []\n",
-        b"allow https \"api.example.org\" \"//v1\" none []\n",
         b"allow secret \"bad\\nkey\"\n",
     ];
     for case in cases {
@@ -219,7 +195,6 @@ fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() -> Result<(), Strin
         b"database A postgres\ntable \"b\" {\n  row []\n  order []\n  id: bigint []\n}\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
         b"file \"a.csv\" {\n  row []\n  order []\n  id: bigint []\n}\ndatabase A postgres\ntable \"a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
         b"file \"b.csv\" {\n  row []\n  order []\n  id: bigint []\n}\nfile \"a.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n",
-        b"https \"z.org\" \"/a\" {\n  row []\n  order []\n  id: bigint []\n}\nhttps \"a.org\" \"/a\" {\n  row []\n  order []\n  id: bigint []\n}\n",
         b"file \"a.csv\" {\n  row [zeta, alpha]\n  order []\n  id: bigint []\n}\n",
         b"file \"a.csv\" {\n  row []\n  order []\n  id: text [trusted, pii]\n}\n",
         b"file \"a.csv\" {\n  row []\n  order []\n  id: text [trusted, untrusted]\n}\n",
@@ -231,8 +206,6 @@ fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() -> Result<(), Strin
         b"file \"raw.exe\" {\n  row []\n  order []\n  a: bigint []\n}\n",
         b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: blob []\n}\n",
         b"database A sqlite\ntable \"t\" {\n  row []\n  order []\n  a: bytea []\n}\n",
-        b"https \"127.0.0.1\" \"/v1\" {\n  row []\n  order []\n  a: bigint []\n}\n",
-        b"https \"api.example.org\" \"/v1/%2e%2e/x\" {\n  row []\n  order []\n  a: bigint []\n}\n",
     ];
     for case in cases {
         assert!(

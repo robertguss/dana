@@ -158,7 +158,13 @@ pub fn parse_typed_lit(base: Base, payload: &str, span: Option<Span>) -> Result<
                 ));
             }
         };
-    Ok(Value(ScalarTy(base, false), p))
+    Ok(Value(
+        ScalarTy {
+            base,
+            nullable: false,
+        },
+        p,
+    ))
 }
 
 fn is_leap(y: i32) -> bool {

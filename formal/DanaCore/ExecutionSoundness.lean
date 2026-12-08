@@ -58,7 +58,7 @@ def typedBags (p : Program) (bags : Array Rows) :=
 
 theorem live_prefix_schema (r sources)
     (checked : check r.program (some r.context) = .ok ())
-    (prepared : prepareSources r.program r.context r.live = some sources) :
+    (prepared : prepareSources r.program r.live = some sources) :
     typedBags r.program (evaluatedPrefix r sources).bags := by
   unfold evaluatedPrefix
   split
@@ -67,7 +67,7 @@ theorem live_prefix_schema (r sources)
   have admitted : admittedInputs r.program inputs.toArray := by
     intro j pair h
     rw [List.getElem?_toArray] at h
-    exact .inr (gathered_admission _ _ _ _ _ _ _ _ prepared gathered j pair h)
+    exact .inr (gathered_admission _ _ _ _ _ _ _ prepared gathered j pair h)
   apply graph_induction _ _ _ _ checked
   intro i q bags rows _ inferred _ size prior run
   exact checked_step _ _ _ _ _ _ _ _ _ checked admitted (parents_typed size prior) inferred run

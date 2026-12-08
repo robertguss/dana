@@ -434,7 +434,7 @@ table "students" {
 }
 
 #[test]
-fn infer_schema_enforces_auth_no_https_union_emits_custom_tags_and_checks_cleanly()
+fn infer_schema_enforces_auth_emits_custom_tags_and_checks_cleanly()
 -> Result<(), Box<dyn std::error::Error>> {
     let lock = parse_lock(
         br#"database Seminary postgres
@@ -457,19 +457,11 @@ file "sub/never_exists.csv.gz" {
   key(."User ID")
 }
 
-https "api.example.org" "/v2/students" {
-  row [ferpa, pii]
-  order [ferpa, pii]
-  id: bigint [pii]
-  key(.id)
-}
 "#,
     )?;
     let policy = parse_policy(
         br#"allow read db Seminary "students" [audit_row, ferpa, financial, payroll, pii]
 allow read file "sub/never_exists.csv.gz" []
-allow https "api.example.org" "/v2/students" "cred_a" [pii]
-allow https "api.example.org" "/v2/students" "cred_b" [ferpa]
 "#,
     )?;
 
@@ -506,30 +498,6 @@ allow https "api.example.org" "/v2/students" "cred_b" [ferpa]
     assert!(schema_file.contains("user_id_2: Text from \"user_id\""));
     assert!(schema_file.contains("key(.user_id)"));
     assert!(!schema_file.contains("untrusted"));
-
-    let split_https_denied = run_infer_schema(&InferSchemaConfig {
-        lock: lock.clone(),
-        policy: policy.clone(),
-        target: InferTarget::Https {
-            host: "api.example.org".to_owned(),
-            path: "/v2/students".to_owned(),
-        },
-        schema_name: None,
-    });
-    assert!(split_https_denied.is_err());
-
-    let combined_https_policy =
-        parse_policy(br#"allow https "api.example.org" "/v2/students" "cred_full" [ferpa, pii]"#)?;
-    let https_ok = run_infer_schema(&InferSchemaConfig {
-        lock: lock.clone(),
-        policy: combined_https_policy,
-        target: InferTarget::Https {
-            host: "api.example.org".to_owned(),
-            path: "/v2/students".to_owned(),
-        },
-        schema_name: None,
-    })?;
-    assert!(https_ok.contains("schema Students {"));
 
     let narrow_policy = parse_policy(br#"allow read db Seminary "students" [pii]"#)?;
     let Err(denied_err) = run_infer_schema(&InferSchemaConfig {

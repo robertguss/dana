@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::PostgresClient;
-use crate::db::postgres::codec::{native_type_from_pg_oid, oid_matches_native_type};
+use crate::db::postgres::codec::{native_type_from_pg_oid, oid, oid_matches_native_type};
 use crate::db::{SqlParam, split_pg_table_ref};
 use crate::host::lock::{EntryLock, NativeType};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +11,7 @@ struct PgLiveCol {
     attnum: i16,
     name: String,
     type_oid: u32,
+    type_modifier: i32,
     notnull: bool,
     generated: String,
 }
@@ -36,12 +37,12 @@ impl PostgresClient {
     pub fn verify_table_lock(&mut self, table: &str, lock: &EntryLock) -> Result<(), String> {
         let table_oid = self.resolve_table_oid(table)?;
         let mut live_cols: Vec<PgLiveCol> = Vec::new();
-        let attr_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, a.attnotnull, a.attgenerated::text \
+        let attr_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, a.attnotnull, a.attgenerated::text, a.atttypmod \
                         FROM pg_catalog.pg_attribute a \
                         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
                         ORDER BY a.attnum";
         self.query_rows_text(attr_sql, &[SqlParam::Int(table_oid)], |_, cells| {
-            if cells.len() < 5 {
+            if cells.len() != 6 {
                 return Err("PostgreSQL pg_attribute returned unexpected columns".into());
             }
             let attnum = decode_utf8(cells[0])?
@@ -53,10 +54,12 @@ impl PostgresClient {
                 .map_err(|_| "invalid atttypid".to_owned())?;
             let notnull = matches!(decode_utf8(cells[3])?.as_str(), "t" | "true");
             let generated = decode_utf8(cells[4])?;
+            let type_modifier = decode_type_modifier(cells[5])?;
             live_cols.push(PgLiveCol {
                 attnum,
                 name,
                 type_oid,
+                type_modifier,
                 notnull,
                 generated,
             });
@@ -92,6 +95,16 @@ impl PostgresClient {
                 return Err(format!(
                     "PostgreSQL schema drift on '{table}.{}': OID {} is not lossless for locked {:?}",
                     lk.name, live.type_oid, lk.native_type
+                ));
+            }
+            if matches!(
+                live.type_oid,
+                oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT
+            ) && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
+            {
+                return Err(format!(
+                    "PostgreSQL schema drift on '{table}.{}': type precision differs from schema.lock",
+                    lk.name
                 ));
             }
             let expected_notnull = !lk.nullable;
@@ -209,13 +222,13 @@ impl PostgresClient {
             };
             let mut columns = Vec::new();
             let mut attnum_map: BTreeMap<i16, (String, bool)> = BTreeMap::new();
-            let col_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, t.typname, a.attnotnull, a.attgenerated::text \
+            let col_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, t.typname, a.attnotnull, a.attgenerated::text, a.atttypmod \
                            FROM pg_catalog.pg_attribute a \
                            JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                            WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
                            ORDER BY a.attnum";
             self.query_rows_text(col_sql, &[SqlParam::Int(oid)], |_, cells| {
-                if cells.len() < 6 {
+                if cells.len() != 7 {
                     return Err("unexpected pg_attribute result".into());
                 }
                 let attnum = decode_utf8(cells[0])?
@@ -228,12 +241,13 @@ impl PostgresClient {
                 let type_name = decode_utf8(cells[3])?;
                 let notnull = matches!(decode_utf8(cells[4])?.as_str(), "t" | "true");
                 let generated = !decode_utf8(cells[5])?.is_empty();
+                let type_modifier = decode_type_modifier(cells[6])?;
                 attnum_map.insert(attnum, (col_name.clone(), !notnull));
                 columns.push(PgIntrospectedColumn {
                     name: col_name,
                     type_oid,
                     type_name,
-                    native_type: native_type_from_pg_oid(type_oid),
+                    native_type: native_catalog_type(type_oid, type_modifier)?,
                     nullable: !notnull,
                     generated,
                 });
@@ -361,4 +375,40 @@ fn decode_utf8(cell: Option<&[u8]>) -> Result<String, String> {
     let bytes = cell.ok_or_else(|| "unexpected NULL in PostgreSQL catalog query".to_owned())?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| "invalid UTF-8 in PostgreSQL catalog query".to_owned())
+}
+
+fn decode_type_modifier(raw: Option<&[u8]>) -> Result<i32, String> {
+    decode_utf8(raw)?
+        .parse()
+        .map_err(|_| "invalid PostgreSQL type modifier".to_owned())
+}
+
+fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, String> {
+    match (oid, modifier) {
+        (oid::NUMERIC, m) if m >= 4 => {
+            let packed = m - 4;
+            if (packed & 0xf800) != 0 {
+                return Err("invalid PostgreSQL numeric modifier".into());
+            }
+            let precision = (packed >> 16) as u16;
+            let scale = ((packed & 0x7ff) as i16 ^ 0x400) - 0x400;
+            if !(1..=1000).contains(&precision) || !(-1000..=1000).contains(&scale) {
+                return Err("unsupported PostgreSQL numeric modifier".into());
+            }
+            Ok(Some(NativeType::NumericSized { precision, scale }))
+        }
+        (oid::TIMESTAMPTZ, 0..=6) => Ok(Some(NativeType::TimestamptzSized(modifier as u8))),
+        (oid::VARCHAR, m) if m >= 5 => {
+            let max_len = u32::try_from(m - 4)
+                .map_err(|_| "invalid PostgreSQL varchar modifier".to_owned())?;
+            if max_len > 10_485_760 {
+                return Err("unsupported PostgreSQL varchar modifier".into());
+            }
+            Ok(Some(NativeType::TextSized(max_len)))
+        }
+        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT, m) if m != -1 => {
+            Err("invalid PostgreSQL type modifier".into())
+        }
+        _ => Ok(native_type_from_pg_oid(oid)),
+    }
 }

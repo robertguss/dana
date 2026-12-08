@@ -4,7 +4,7 @@ use super::{
     ast::*,
     grain::RiskCause,
     resolve::ResolvedProgram,
-    types::{ExprLowerCtx, check_all_fns, check_expr_ty},
+    types::{ExprLowerCtx, IrBudget, check_all_fns, check_expr_ty},
 };
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
@@ -34,10 +34,10 @@ pub struct PlanMeta {
 pub struct LoweredProgram {
     pub program: Program,
     pub meta: PlanMeta,
-    pub resolved_fakes: Vec<Vec<usize>>,
 }
 
 const MAX_PLAN_NODES: usize = 16_384;
+const MAX_PIPELINE_CALL_DEPTH: usize = 64;
 
 pub fn lower_pre_clearance(
     src_text: &str,
@@ -71,8 +71,9 @@ pub fn lower_pre_clearance(
         }
     }
 
-    check_all_fns(&fns)?;
-    lower_sources::check_unused_schema_constraints(&schemas, &fns)?;
+    let ir_budget = IrBudget::default();
+    check_all_fns(&fns, &ir_budget)?;
+    lower_sources::check_unused_schema_constraints(&schemas, &source_decls, &fns, &ir_budget)?;
     lower_sources::precheck_source_grants(&source_decls, policy)?;
 
     let has_db_sink = sink_decls
@@ -111,13 +112,13 @@ pub fn lower_pre_clearance(
 
     let mut state = LowerState {
         src_text,
-        program: Program(
-            canonical_tags,
-            ir_sources,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ),
+        program: Program {
+            tags: canonical_tags,
+            sources: ir_sources,
+            plans: Vec::new(),
+            sinks: Vec::new(),
+            tests: Vec::new(),
+        },
         meta: PlanMeta {
             plan_spans: Vec::new(),
             source_spans,
@@ -128,6 +129,7 @@ pub fn lower_pre_clearance(
         },
         schemas: &schemas,
         fns: &fns,
+        ir_budget: &ir_budget,
         pipelines: &pipelines,
         source_idx_map: &source_idx_map,
         source_schema_decls,
@@ -135,11 +137,12 @@ pub fn lower_pre_clearance(
         decl_cache: BTreeMap::new(),
         template_params: BTreeMap::new(),
         call_frames: Vec::new(),
+        call_depth: 0,
     };
 
     for sink_decl in &sink_decls {
-        let plan_idx = state.lower_flow(&sink_decl.flow, None)?;
-        let plan_ty = state.program.2[plan_idx].0.clone();
+        let plan_idx = state.lower_flow(&sink_decl.flow)?;
+        let plan_ty = state.program.plans[plan_idx].0.clone();
         let (dest, mut allows, dest_span) = match &sink_decl.dest {
             DestSpec::Stdout { span } => (Destination::Stdout, Vec::new(), *span),
             DestSpec::File {
@@ -182,7 +185,7 @@ pub fn lower_pre_clearance(
                             format!("unknown key column '.{}' in db_upsert input", k.name),
                         ));
                     };
-                    if f.1.1 {
+                    if f.ty.nullable {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(k.span),
@@ -201,19 +204,17 @@ pub fn lower_pre_clearance(
         };
         allows.sort_by_cached_key(Wire::render);
         allows.dedup();
-        state.program.3.push(Sink(
-            sink_decl.name.name.clone(),
-            SinkTy(dest, plan_ty, allows),
-            plan_idx,
-        ));
+        state.program.sinks.push(Sink {
+            name: sink_decl.name.name.clone(),
+            ty: SinkTy(dest, plan_ty, allows),
+            plan: plan_idx,
+        });
         state.meta.sink_spans.push(sink_decl.span);
         state.meta.sink_dest_spans.push(dest_span);
     }
 
-    let mut resolved_fakes = Vec::with_capacity(test_decls.len());
     for t in &test_decls {
         let mut fakes = Vec::with_capacity(t.fakes.len());
-        let mut fake_sources = Vec::new();
         for f in &t.fakes {
             match f {
                 FakeSpec::Db(src, tbl, _) | FakeSpec::File(src, tbl, _) => {
@@ -222,19 +223,11 @@ pub fn lower_pre_clearance(
                     })?;
                     let rows = lower_sources::lower_table_cells(
                         tbl,
-                        &state.program.1[s_idx].1.1,
+                        &state.program.sources[s_idx].ty.1,
                         &fns,
-                        &BTreeMap::new(),
+                        &ir_budget,
                     )?;
                     fakes.push(Fake::Rows(s_idx, rows));
-                    fake_sources.push(s_idx);
-                }
-                FakeSpec::Https(src, pages, _) => {
-                    let s_idx = source_idx_map.get(&src.name).copied().ok_or_else(|| {
-                        Diagnostic::new("E0101", Some(src.span), "unknown source")
-                    })?;
-                    fakes.push(Fake::Pages(s_idx, pages.clone()));
-                    fake_sources.push(s_idx);
                 }
                 FakeSpec::Secret(key, val, _) => {
                     fakes.push(Fake::Secret(key.clone(), val.clone()));
@@ -248,28 +241,27 @@ pub fn lower_pre_clearance(
             fields: &empty_fields,
             vars: &empty_vars,
             fns: &fns,
+            ir_budget: &ir_budget,
         };
         for a in &t.assertions {
             match a {
                 AssertionSpec::Bool(e, _) => {
-                    let ir_e = check_expr_ty(e, ScalarTy(Base::Bool, false), &expr_ctx)?;
+                    let ir_e = check_expr_ty(e, ScalarTy::required(Base::Bool), &expr_ctx)?;
                     assertions.push(Assertion::Assert(ir_e));
                 }
                 AssertionSpec::TableEq(r, tbl, _) => {
-                    let plan_idx = state.lower_ref(r, None)?;
-                    let target_ty = &state.program.2[plan_idx].0;
-                    let rows =
-                        lower_sources::lower_table_cells(tbl, target_ty, &fns, &BTreeMap::new())?;
+                    let plan_idx = state.lower_ref(r)?;
+                    let target_ty = &state.program.plans[plan_idx].0;
+                    let rows = lower_sources::lower_table_cells(tbl, target_ty, &fns, &ir_budget)?;
                     assertions.push(Assertion::Equal(plan_idx, rows));
                 }
             }
         }
         state
             .program
-            .4
+            .tests
             .push(Test(t.title.clone(), fakes, assertions));
         state.meta.test_spans.push(t.span);
-        resolved_fakes.push(fake_sources);
     }
 
     state.drain_unused_call_args()?;
@@ -278,26 +270,25 @@ pub fn lower_pre_clearance(
         if let Decl::Pipeline(p) = &ast.decls[idx]
             && !state.decl_cache.contains_key(&p.name.name)
         {
-            let plan_idx = state.lower_flow(&p.flow, None)?;
+            let plan_idx = state.lower_flow(&p.flow)?;
             state.decl_cache.insert(p.name.name.clone(), plan_idx);
         }
     }
     state.drain_unused_call_args()?;
 
-    for i in 0..state.program.1.len() {
+    for i in 0..state.program.sources.len() {
         state.annotate_source_constraints(i)?;
     }
 
     lower_sources::check_parameterized_templates(&state, policy)?;
 
-    for (t_idx, test) in state.program.4.iter().enumerate() {
-        lower_sources::validate_test_bindings(&state.program, test, state.meta.test_spans[t_idx])?;
+    for (t_idx, test) in state.program.tests.iter().enumerate() {
+        lower_sources::validate_fake_secret_lengths(test, state.meta.test_spans[t_idx])?;
     }
 
     Ok(LoweredProgram {
         program: state.program,
         meta: state.meta,
-        resolved_fakes,
     })
 }
 
@@ -308,12 +299,42 @@ pub(crate) struct CallFrame<'a> {
     pub(crate) resolved: Vec<Option<usize>>,
 }
 
+enum LowerWork<'a> {
+    EvalRef {
+        r: &'a TableRef,
+        frame: Option<usize>,
+    },
+    FinishParam {
+        fid: usize,
+        p_idx: usize,
+        schema: &'a SchemaDecl,
+        arg_span: Span,
+    },
+    CacheDecl {
+        name: &'a str,
+    },
+    RunVerbs {
+        verbs: &'a [Verb],
+        idx: usize,
+        frame: Option<usize>,
+    },
+    FinishVerb {
+        parent: usize,
+        verb: &'a Verb,
+        verbs: &'a [Verb],
+        next_idx: usize,
+        frame: Option<usize>,
+    },
+    PopDepth,
+}
+
 pub(crate) struct LowerState<'a> {
     pub(crate) src_text: &'a str,
     pub(crate) program: Program,
     pub(crate) meta: PlanMeta,
     pub(crate) schemas: &'a BTreeMap<String, &'a SchemaDecl>,
     pub(crate) fns: &'a BTreeMap<String, &'a FnDecl>,
+    pub(crate) ir_budget: &'a IrBudget,
     pub(crate) pipelines: &'a BTreeMap<String, &'a PipelineDecl>,
     pub(crate) source_idx_map: &'a BTreeMap<String, usize>,
     pub(crate) source_schema_decls: Vec<&'a SchemaDecl>,
@@ -321,6 +342,7 @@ pub(crate) struct LowerState<'a> {
     pub(crate) decl_cache: BTreeMap<String, usize>,
     pub(crate) template_params: BTreeMap<String, usize>,
     pub(crate) call_frames: Vec<CallFrame<'a>>,
+    pub(crate) call_depth: usize,
 }
 
 impl<'a> LowerState<'a> {
@@ -329,61 +351,71 @@ impl<'a> LowerState<'a> {
         src_idx: usize,
         plan_idx: usize,
     ) -> Result<(), Diagnostic> {
-        let s = &mut self.program.1[src_idx];
-        let grain = &s.1.1.3;
-        let origins = if grain.0.is_empty() {
-            vec![Origin(plan_idx, Vec::new())]
+        let s = &mut self.program.sources[src_idx];
+        let grain = &s.ty.1.grain;
+        let origins = if grain.keys.is_empty() {
+            vec![Origin {
+                plan: plan_idx,
+                determinant: Vec::new(),
+            }]
         } else {
             grain
-                .0
+                .keys
                 .iter()
-                .map(|k| Origin(plan_idx, k.clone()))
+                .map(|k| Origin {
+                    plan: plan_idx,
+                    determinant: k.clone(),
+                })
                 .collect()
         };
-        for f in &mut s.1.1.0 {
-            f.3.1 = origins.clone();
+        for f in &mut s.ty.1.fields {
+            f.grain.origins = origins.clone();
         }
-        self.program.2[plan_idx].0 = s.1.1.clone();
+        self.program.plans[plan_idx].0 = s.ty.1.clone();
         self.annotate_source_constraints(src_idx)
     }
 
     pub(crate) fn stamp_source_bad_origins(&mut self, src_idx: usize, plan_idx: usize) {
-        let s = &mut self.program.1[src_idx];
-        if let Some(bad) = &mut s.1.2 {
-            for f in &mut bad.0 {
-                f.3.1 = vec![Origin(plan_idx, vec!["line".into()])];
+        let s = &mut self.program.sources[src_idx];
+        if let Some(bad) = &mut s.ty.2 {
+            for f in &mut bad.fields {
+                f.grain.origins = vec![Origin {
+                    plan: plan_idx,
+                    determinant: vec!["line".into()],
+                }];
             }
-            self.program.2[plan_idx].0 = bad.clone();
+            self.program.plans[plan_idx].0 = bad.clone();
         }
     }
 
     pub(crate) fn annotate_source_constraints(&mut self, src_idx: usize) -> Result<(), Diagnostic> {
         let schema = self.source_schema_decls[src_idx];
-        let fields = self.program.1[src_idx].1.1.0.clone();
+        let fields = self.program.sources[src_idx].ty.1.fields.clone();
         let empty_vars = BTreeMap::new();
         let ctx = ExprLowerCtx {
             fields: &fields,
             vars: &empty_vars,
             fns: self.fns,
+            ir_budget: self.ir_budget,
         };
         for (col_idx, sf) in schema.fields.iter().enumerate() {
             if let Some(cond) = &sf.constraint {
-                let ir_cond = check_expr_ty(cond, ScalarTy(Base::Bool, false), &ctx)?;
-                self.program.1[src_idx].2[col_idx].6 = Some(ir_cond);
+                let ir_cond = check_expr_ty(cond, ScalarTy::required(Base::Bool), &ctx)?;
+                self.program.sources[src_idx].columns[col_idx].predicate = Some(ir_cond);
             }
         }
         Ok(())
     }
 
     pub(crate) fn ensure_plan_budget(&self, span: Span) -> Result<(), Diagnostic> {
-        if self.program.2.len() >= MAX_PLAN_NODES {
+        if self.program.plans.len() >= MAX_PLAN_NODES {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(span),
                 "pipeline plan graph exceeds maximum node limit",
             ));
         }
-        Ok(())
+        self.ir_budget.charge(1, span)
     }
 
     pub(crate) fn drain_unused_call_args(&mut self) -> Result<(), Diagnostic> {
@@ -392,7 +424,26 @@ impl<'a> LowerState<'a> {
             let param_len = self.call_frames[fid].pipe.params.len();
             for p_idx in 0..param_len {
                 if self.call_frames[fid].resolved[p_idx].is_none() {
-                    let _ = self.resolve_frame_param(fid, p_idx)?;
+                    let arg_ref = &self.call_frames[fid].args[p_idx];
+                    let parent_frame = self.call_frames[fid].parent;
+                    let schema_id = &self.call_frames[fid].pipe.params[p_idx].schema;
+                    let schema = self.schemas.get(&schema_id.name).copied().ok_or_else(|| {
+                        Diagnostic::new("E0101", Some(schema_id.span), "unknown schema")
+                    })?;
+                    let arg_span = super::parser::ref_span(arg_ref);
+                    self.ir_budget.charge(1, arg_span)?;
+                    let _ = self.run_lower_work(vec![
+                        LowerWork::FinishParam {
+                            fid,
+                            p_idx,
+                            schema,
+                            arg_span,
+                        },
+                        LowerWork::EvalRef {
+                            r: arg_ref,
+                            frame: parent_frame,
+                        },
+                    ])?;
                 }
             }
             fid += 1;
@@ -400,139 +451,276 @@ impl<'a> LowerState<'a> {
         Ok(())
     }
 
-    fn resolve_frame_param(&mut self, fid: usize, p_idx: usize) -> Result<usize, Diagnostic> {
-        if let Some(idx) = self.call_frames[fid].resolved[p_idx] {
-            return Ok(idx);
-        }
-        let arg_ref = &self.call_frames[fid].args[p_idx];
-        let parent_frame = self.call_frames[fid].parent;
-        let schema_id = &self.call_frames[fid].pipe.params[p_idx].schema;
-        let schema = self
-            .schemas
-            .get(&schema_id.name)
-            .copied()
-            .ok_or_else(|| Diagnostic::new("E0101", Some(schema_id.span), "unknown schema"))?;
-        let arg_idx = self.lower_ref(arg_ref, parent_frame)?;
-        check_pipeline_arg_matches_schema(
-            &self.program.2[arg_idx].0,
-            schema,
-            super::parser::ref_span(arg_ref),
-        )?;
-        self.call_frames[fid].resolved[p_idx] = Some(arg_idx);
-        Ok(arg_idx)
+    pub(crate) fn lower_flow(&mut self, flow: &'a Flow) -> Result<usize, Diagnostic> {
+        let work = vec![
+            LowerWork::RunVerbs {
+                verbs: &flow.verbs,
+                idx: 0,
+                frame: None,
+            },
+            LowerWork::EvalRef {
+                r: &flow.head,
+                frame: None,
+            },
+        ];
+        self.run_lower_work(work)
     }
 
-    pub(crate) fn lower_flow(
-        &mut self,
-        flow: &'a Flow,
-        frame: Option<usize>,
-    ) -> Result<usize, Diagnostic> {
-        let mut cur = self.lower_ref(&flow.head, frame)?;
-        for verb in &flow.verbs {
-            cur = self.lower_verb(cur, verb, frame)?;
-        }
-        Ok(cur)
+    pub(crate) fn lower_ref(&mut self, r: &'a TableRef) -> Result<usize, Diagnostic> {
+        self.run_lower_work(vec![LowerWork::EvalRef { r, frame: None }])
     }
 
-    pub(crate) fn lower_ref(
+    fn lower_source_read(
         &mut self,
-        r: &'a TableRef,
-        frame: Option<usize>,
+        src_idx: usize,
+        arm: Arm,
+        span: Span,
     ) -> Result<usize, Diagnostic> {
-        match r {
-            TableRef::Name(id) => {
-                if let Some(fid) = frame {
-                    if let Some(p_idx) = self.call_frames[fid]
-                        .pipe
-                        .params
-                        .iter()
-                        .position(|p| p.name.name == id.name)
-                    {
-                        return self.resolve_frame_param(fid, p_idx);
-                    }
-                } else if let Some(&plan_idx) = self.template_params.get(&id.name) {
-                    return Ok(plan_idx);
+        if let Some(&plan_idx) = self.read_cache.get(&(src_idx, arm)) {
+            return Ok(plan_idx);
+        }
+        self.ensure_plan_budget(span)?;
+        let plan_idx = self.program.plans.len();
+        let ty = match arm {
+            Arm::Ok => self.program.sources[src_idx].ty.1.clone(),
+            Arm::Bad => self.program.sources[src_idx].ty.2.clone().ok_or_else(|| {
+                Diagnostic::new("E0101", Some(span), "no quarantine arm on source")
+            })?,
+        };
+        self.program.plans.push(Plan(ty, Op::Read(src_idx, arm)));
+        self.meta.plan_spans.push(span);
+        self.read_cache.insert((src_idx, arm), plan_idx);
+        if arm == Arm::Ok {
+            self.stamp_source_ok_origins(src_idx, plan_idx)?;
+            for col in &self.program.sources[src_idx].columns {
+                if col.risk == Risk::NonAdditive {
+                    self.meta.risk_causes.insert(
+                        (plan_idx, col.name.clone()),
+                        RiskCause::LockNonAdditive {
+                            col: col.name.clone(),
+                        },
+                    );
                 }
-                if let Some(&src_idx) = self.source_idx_map.get(&id.name) {
-                    if let Some(&plan_idx) = self.read_cache.get(&(src_idx, Arm::Ok)) {
-                        return Ok(plan_idx);
+            }
+        } else {
+            self.stamp_source_bad_origins(src_idx, plan_idx);
+        }
+        Ok(plan_idx)
+    }
+
+    fn run_lower_work(&mut self, mut work: Vec<LowerWork<'a>>) -> Result<usize, Diagnostic> {
+        let mut values: Vec<usize> = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                LowerWork::EvalRef { r, frame } => match r {
+                    TableRef::Name(id) => {
+                        if let Some(fid) = frame {
+                            if let Some(p_idx) = self.call_frames[fid]
+                                .pipe
+                                .params
+                                .iter()
+                                .position(|p| p.name.name == id.name)
+                            {
+                                if let Some(plan_idx) = self.call_frames[fid].resolved[p_idx] {
+                                    values.push(plan_idx);
+                                    continue;
+                                }
+                                if self.call_depth >= MAX_PIPELINE_CALL_DEPTH {
+                                    return Err(Diagnostic::new(
+                                        "E0102",
+                                        Some(id.span),
+                                        "pipeline call nesting exceeds maximum depth",
+                                    ));
+                                }
+                                let arg_ref = &self.call_frames[fid].args[p_idx];
+                                let parent_frame = self.call_frames[fid].parent;
+                                let schema_id = &self.call_frames[fid].pipe.params[p_idx].schema;
+                                let schema =
+                                    self.schemas.get(&schema_id.name).copied().ok_or_else(
+                                        || {
+                                            Diagnostic::new(
+                                                "E0101",
+                                                Some(schema_id.span),
+                                                "unknown schema",
+                                            )
+                                        },
+                                    )?;
+                                let arg_span = super::parser::ref_span(arg_ref);
+                                self.ir_budget.charge(1, arg_span)?;
+                                self.call_depth += 1;
+                                work.push(LowerWork::PopDepth);
+                                work.push(LowerWork::FinishParam {
+                                    fid,
+                                    p_idx,
+                                    schema,
+                                    arg_span,
+                                });
+                                work.push(LowerWork::EvalRef {
+                                    r: arg_ref,
+                                    frame: parent_frame,
+                                });
+                                continue;
+                            }
+                        } else if let Some(&plan_idx) = self.template_params.get(&id.name) {
+                            values.push(plan_idx);
+                            continue;
+                        }
+                        if let Some(&src_idx) = self.source_idx_map.get(&id.name) {
+                            let plan_idx = self.lower_source_read(src_idx, Arm::Ok, id.span)?;
+                            values.push(plan_idx);
+                            continue;
+                        }
+                        if let Some(&plan_idx) = self.decl_cache.get(&id.name) {
+                            values.push(plan_idx);
+                            continue;
+                        }
+                        let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
+                            Diagnostic::new("E0101", Some(id.span), "unknown pipeline reference")
+                        })?;
+                        work.push(LowerWork::CacheDecl {
+                            name: pipe.name.name.as_str(),
+                        });
+                        work.push(LowerWork::RunVerbs {
+                            verbs: &pipe.flow.verbs,
+                            idx: 0,
+                            frame: None,
+                        });
+                        work.push(LowerWork::EvalRef {
+                            r: &pipe.flow.head,
+                            frame: None,
+                        });
                     }
-                    self.ensure_plan_budget(id.span)?;
-                    let plan_idx = self.program.2.len();
-                    let ty = self.program.1[src_idx].1.1.clone();
-                    self.program.2.push(Plan(ty, Op::Read(src_idx, Arm::Ok)));
-                    self.meta.plan_spans.push(id.span);
-                    self.read_cache.insert((src_idx, Arm::Ok), plan_idx);
-                    self.stamp_source_ok_origins(src_idx, plan_idx)?;
-                    for col in &self.program.1[src_idx].2 {
-                        if col.4 == Risk::NonAdditive {
-                            self.meta.risk_causes.insert(
-                                (plan_idx, col.0.clone()),
-                                RiskCause::LockNonAdditive { col: col.0.clone() },
-                            );
+                    TableRef::Arm(id, arm, sp) => {
+                        let src_idx =
+                            self.source_idx_map.get(&id.name).copied().ok_or_else(|| {
+                                Diagnostic::new("E0101", Some(id.span), "unknown source")
+                            })?;
+                        let plan_idx = self.lower_source_read(src_idx, *arm, *sp)?;
+                        values.push(plan_idx);
+                    }
+                    TableRef::Call(id, args, sp) => {
+                        let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
+                            Diagnostic::new("E0101", Some(*sp), "unknown parameterized pipeline")
+                        })?;
+                        if self.call_depth >= MAX_PIPELINE_CALL_DEPTH {
+                            return Err(Diagnostic::new(
+                                "E0102",
+                                Some(*sp),
+                                "pipeline call nesting exceeds maximum depth",
+                            ));
+                        }
+                        self.ir_budget.charge_pipeline_call(*sp)?;
+                        let fid = self.call_frames.len();
+                        self.call_frames.push(CallFrame {
+                            pipe,
+                            args,
+                            parent: frame,
+                            resolved: vec![None; args.len()],
+                        });
+                        self.call_depth += 1;
+                        work.push(LowerWork::PopDepth);
+                        work.push(LowerWork::RunVerbs {
+                            verbs: &pipe.flow.verbs,
+                            idx: 0,
+                            frame: Some(fid),
+                        });
+                        work.push(LowerWork::EvalRef {
+                            r: &pipe.flow.head,
+                            frame: Some(fid),
+                        });
+                    }
+                },
+                LowerWork::FinishParam {
+                    fid,
+                    p_idx,
+                    schema,
+                    arg_span,
+                } => {
+                    let &arg_idx = values.last().ok_or_else(|| {
+                        Diagnostic::new(
+                            "E0102",
+                            Some(arg_span),
+                            "internal parameter stack underflow",
+                        )
+                    })?;
+                    check_pipeline_arg_matches_schema(
+                        &self.program.plans[arg_idx].0,
+                        schema,
+                        arg_span,
+                    )?;
+                    self.call_frames[fid].resolved[p_idx] = Some(arg_idx);
+                }
+                LowerWork::PopDepth => {
+                    self.call_depth = self.call_depth.saturating_sub(1);
+                }
+                LowerWork::CacheDecl { name } => {
+                    let &plan_idx = values.last().ok_or_else(|| {
+                        Diagnostic::new("E0102", None, "internal pipeline lowering stack underflow")
+                    })?;
+                    self.decl_cache.insert(name.to_owned(), plan_idx);
+                }
+                LowerWork::RunVerbs { verbs, idx, frame } => {
+                    let mut cur = values.pop().ok_or_else(|| {
+                        Diagnostic::new("E0102", None, "internal pipeline lowering stack underflow")
+                    })?;
+                    let mut i = idx;
+                    let mut paused = false;
+                    while i < verbs.len() {
+                        match &verbs[i].kind {
+                            VerbKind::Join(_, right_ref, _) | VerbKind::Union(right_ref) => {
+                                work.push(LowerWork::FinishVerb {
+                                    parent: cur,
+                                    verb: &verbs[i],
+                                    verbs,
+                                    next_idx: i + 1,
+                                    frame,
+                                });
+                                work.push(LowerWork::EvalRef {
+                                    r: right_ref,
+                                    frame,
+                                });
+                                paused = true;
+                                break;
+                            }
+                            _ => {
+                                cur = self.lower_verb(cur, &verbs[i], None)?;
+                                i += 1;
+                            }
                         }
                     }
-                    return Ok(plan_idx);
-                }
-                if let Some(&plan_idx) = self.decl_cache.get(&id.name) {
-                    return Ok(plan_idx);
-                }
-                let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
-                    Diagnostic::new("E0101", Some(id.span), "unknown pipeline reference")
-                })?;
-                let plan_idx = self.lower_flow(&pipe.flow, None)?;
-                self.decl_cache.insert(id.name.clone(), plan_idx);
-                Ok(plan_idx)
-            }
-            TableRef::Arm(id, arm, sp) => {
-                let src_idx = self
-                    .source_idx_map
-                    .get(&id.name)
-                    .copied()
-                    .ok_or_else(|| Diagnostic::new("E0101", Some(id.span), "unknown source"))?;
-                if let Some(&plan_idx) = self.read_cache.get(&(src_idx, *arm)) {
-                    return Ok(plan_idx);
-                }
-                self.ensure_plan_budget(*sp)?;
-                let plan_idx = self.program.2.len();
-                let ty = match arm {
-                    Arm::Ok => self.program.1[src_idx].1.1.clone(),
-                    Arm::Bad => self.program.1[src_idx].1.2.clone().ok_or_else(|| {
-                        Diagnostic::new("E0101", Some(*sp), "no quarantine arm on source")
-                    })?,
-                };
-                self.program.2.push(Plan(ty, Op::Read(src_idx, *arm)));
-                self.meta.plan_spans.push(*sp);
-                self.read_cache.insert((src_idx, *arm), plan_idx);
-                if *arm == Arm::Ok {
-                    self.stamp_source_ok_origins(src_idx, plan_idx)?;
-                    for col in &self.program.1[src_idx].2 {
-                        if col.4 == Risk::NonAdditive {
-                            self.meta.risk_causes.insert(
-                                (plan_idx, col.0.clone()),
-                                RiskCause::LockNonAdditive { col: col.0.clone() },
-                            );
-                        }
+                    if !paused {
+                        values.push(cur);
                     }
-                } else {
-                    self.stamp_source_bad_origins(src_idx, plan_idx);
                 }
-                Ok(plan_idx)
-            }
-            TableRef::Call(id, args, sp) => {
-                let pipe = self.pipelines.get(&id.name).copied().ok_or_else(|| {
-                    Diagnostic::new("E0101", Some(*sp), "unknown parameterized pipeline")
-                })?;
-                let fid = self.call_frames.len();
-                self.call_frames.push(CallFrame {
-                    pipe,
-                    args,
-                    parent: frame,
-                    resolved: vec![None; args.len()],
-                });
-                self.lower_flow(&pipe.flow, Some(fid))
+                LowerWork::FinishVerb {
+                    parent,
+                    verb,
+                    verbs,
+                    next_idx,
+                    frame,
+                } => {
+                    let right = values.pop().ok_or_else(|| {
+                        Diagnostic::new("E0102", Some(verb.span), "missing binary verb input")
+                    })?;
+                    let cur = self.lower_verb(parent, verb, Some(right))?;
+                    values.push(cur);
+                    if next_idx < verbs.len() {
+                        work.push(LowerWork::RunVerbs {
+                            verbs,
+                            idx: next_idx,
+                            frame,
+                        });
+                    }
+                }
             }
         }
+        values.pop().ok_or_else(|| {
+            Diagnostic::new(
+                "E0102",
+                None,
+                "internal pipeline lowering produced no result",
+            )
+        })
     }
 }
 
@@ -541,33 +729,33 @@ fn check_pipeline_arg_matches_schema(
     schema: &SchemaDecl,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    if actual.0.len() != schema.fields.len() {
+    if actual.fields.len() != schema.fields.len() {
         return Err(Diagnostic::new(
             "E0102",
             Some(span),
             format!(
                 "pipeline argument has {} columns, expected schema '{}' with {}",
-                actual.0.len(),
+                actual.fields.len(),
                 schema.name.name,
                 schema.fields.len()
             ),
         ));
     }
-    for (f, sf) in actual.0.iter().zip(&schema.fields) {
-        if f.0 != sf.name.name || f.1 != sf.ty {
+    for (f, sf) in actual.fields.iter().zip(&schema.fields) {
+        if f.name != sf.name.name || f.ty != sf.ty {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(span),
                 format!(
                     "pipeline argument column '{}' does not match schema '{}' field '{}'",
-                    f.0, schema.name.name, sf.name.name
+                    f.name, schema.name.name, sf.name.name
                 ),
             ));
         }
     }
     for (k, _) in &schema.keys {
         let key_names: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
-        if !actual.3.covers(&key_names) {
+        if !actual.grain.covers(&key_names) {
             return Err(Diagnostic::new(
                 "E0204",
                 Some(span),

@@ -9,7 +9,7 @@ theorem gather_trust {p : Program} {ctx : Context} {idx : Nat}
     {l₁ l₂ o₁ o₂ : Label} {ins₁ ins₂ : List (Rows × Rows)}
     (hchk : ∀ j s, ss[j]? = some s → checkSource p (idx + j) s (some ctx) = .ok ())
     (ht : trustedInputs ss as bs)
-    (hp₁ : prepareFrom ctx idx ss as = some x) (hp₂ : prepareFrom ctx idx ss bs = some y)
+    (hp₁ : prepareFrom idx ss as = some x) (hp₂ : prepareFrom idx ss bs = some y)
     (hg₁ : gather ss x l₁ = .ok (ins₁,o₁)) (hg₂ : gather ss y l₂ = .ok (ins₂,o₂)) :
     ∀ (j : Nat) (s : Source) (p₁ p₂ : Rows × Rows), ss[j]? = some s → ins₁[j]? = some p₁ → ins₂[j]? = some p₂ →
       projTable trustLevel s.ty.accepted p₁.1 p₂.1 ∧
@@ -24,22 +24,22 @@ theorem gather_trust {p : Program} {ctx : Context} {idx : Nat}
       | nil => cases ht
       | cons b bs =>
         unfold prepareFrom at hp₁ hp₂
-        cases hu₁ : sourceRows ctx idx s a with
+        cases hu₁ : sourceRows idx s a with
         | none => simp [hu₁] at hp₁
         | some u₁ =>
-          cases hv₁ : prepareFrom ctx (idx + 1) ss as with
+          cases hv₁ : prepareFrom (idx + 1) ss as with
           | none => simp [hu₁,hv₁] at hp₁
           | some v₁ =>
             simp [hu₁,hv₁] at hp₁; subst hp₁
-            cases hu₂ : sourceRows ctx idx s b with
+            cases hu₂ : sourceRows idx s b with
             | none => simp [hu₂] at hp₂
             | some u₂ =>
-              cases hv₂ : prepareFrom ctx (idx + 1) ss bs with
+              cases hv₂ : prepareFrom (idx + 1) ss bs with
               | none => simp [hu₂,hv₂] at hp₂
               | some v₂ =>
                 simp [hu₂,hv₂] at hp₂; subst hp₂
                 unfold gather at hg₁ hg₂
-                cases hus₁ : u₁.2 with
+                cases hus₁ : u₁ with
                 | error _ => simp [hus₁] at hg₁
                 | ok p₁' =>
                   cases hrest₁ : gather ss v₁ (l₁.join s.ty.accepted.outcome) with
@@ -47,7 +47,7 @@ theorem gather_trust {p : Program} {ctx : Context} {idx : Nat}
                   | ok r₁ =>
                     simp only [hus₁,hrest₁,Bind.bind,Except.bind,Pure.pure,Except.pure,Except.ok.injEq,Prod.mk.injEq] at hg₁
                     obtain ⟨rfl,rfl⟩ := hg₁
-                    cases hus₂ : u₂.2 with
+                    cases hus₂ : u₂ with
                     | error _ => simp [hus₂] at hg₂
                     | ok p₂' =>
                       cases hrest₂ : gather ss v₂ (l₂.join s.ty.accepted.outcome) with
@@ -60,23 +60,8 @@ theorem gather_trust {p : Program} {ctx : Context} {idx : Nat}
                         | zero =>
                           simp only [List.getElem?_cons_zero,Option.some.injEq] at hs hp1 hp2
                           subst hs; subst hp1; subst hp2
-                          have hadm : ∀ {inp : Input} {sr : SourceResult} {pr : Rows × Rows},
-                              sourceRows ctx idx s inp = some sr → sr.2 = .ok pr →
-                              admitRows s (inputRecords inp) = .ok pr := by
-                            intro inp sr pr hsr hu
-                            unfold sourceRows at hsr
-                            cases ha : s.ty.adapter <;> cases inp <;> simp [ha] at hsr
-                            · obtain ⟨_,hsr⟩ := hsr; subst hsr; exact hu
-                            · obtain ⟨_,hsr⟩ := hsr; subst hsr; exact hu
-                            · obtain ⟨_,hsr⟩ := hsr
-                              cases hk : httpsKeys ctx (.https _ _ _ _ _) s.ty.accepted.outcome with
-                              | error _ => rw [hk] at hsr; cases hsr
-                              | ok keys =>
-                                rw [hk] at hsr; injection hsr with hsr; subst hsr; dsimp only at hu
-                                cases hpg : (paginate idx _ _ _ keys _).2 with
-                                | error _ => rw [hpg] at hu; cases hu
-                                | ok _ => rw [hpg] at hu; exact hu
-                          exact admitRows_trust (hchk 0 s rfl) ht.1 (hadm hu₁ hus₁) (hadm hu₂ hus₂)
+                          exact admitRows_trust (hchk 0 s rfl) ht.1
+                            ((source_admitted hu₁).trans hus₁) ((source_admitted hu₂).trans hus₂)
                         | succ k =>
                           simp only [List.getElem?_cons_succ] at hs hp1 hp2
                           have hchk' : ∀ m s'', ss[m]? = some s'' → checkSource p (idx + 1 + m) s'' (some ctx) = .ok () := by
@@ -91,7 +76,7 @@ theorem gather_control_eq {p : Program} {ctx : Context} {idx : Nat}
     (ht : trustedInputs ss as bs)
     (hcf₁ : dbInputsConform ss as) (hcf₂ : dbInputsConform ss bs)
     (htr : constraintTraces ss as = constraintTraces ss bs)
-    (hp₁ : prepareFrom ctx idx ss as = some x) (hp₂ : prepareFrom ctx idx ss bs = some y) :
+    (hp₁ : prepareFrom idx ss as = some x) (hp₂ : prepareFrom idx ss bs = some y) :
     (∃ e l₁' l₂', gather ss x l₁ = .error (e,l₁') ∧ gather ss y l₂ = .error (e,l₂')) ∨
     (∃ ins₁ ins₂ o₁ o₂, gather ss x l₁ = .ok (ins₁,o₁) ∧ gather ss y l₂ = .ok (ins₂,o₂) ∧
       ∀ (j : Nat) (s : Source) (p₁ p₂ : Rows × Rows), ss[j]? = some s → ins₁[j]? = some p₁ → ins₂[j]? = some p₂ →
@@ -112,58 +97,29 @@ theorem gather_control_eq {p : Program} {ctx : Context} {idx : Nat}
         simp only [List.all_cons,Bool.and_eq_true] at hctrl
         simp only [constraintTraces,List.zip_cons_cons,List.map_cons,List.cons.injEq] at htr
         unfold prepareFrom at hp₁ hp₂
-        cases hu₁ : sourceRows ctx idx s a with
+        cases hu₁ : sourceRows idx s a with
         | none => simp [hu₁] at hp₁
         | some u₁ =>
-          cases hv₁ : prepareFrom ctx (idx + 1) ss as with
+          cases hv₁ : prepareFrom (idx + 1) ss as with
           | none => simp [hu₁,hv₁] at hp₁
           | some v₁ =>
             simp [hu₁,hv₁] at hp₁; subst hp₁
-            cases hu₂ : sourceRows ctx idx s b with
+            cases hu₂ : sourceRows idx s b with
             | none => simp [hu₂] at hp₂
             | some u₂ =>
-              cases hv₂ : prepareFrom ctx (idx + 1) ss bs with
+              cases hv₂ : prepareFrom (idx + 1) ss bs with
               | none => simp [hu₂,hv₂] at hp₂
               | some v₂ =>
                 simp [hu₂,hv₂] at hp₂; subst hp₂
-                have hhm : s.ty.accepted.membership.trust = .trusted := by
-                  unfold sourceControlTrusted at hctrl
-                  cases ha : s.ty.adapter <;> simp [ha] at hctrl
-                  · exact ((trust_join_eq _ _).mp hctrl.1.1.1).1
-                  · exact ((trust_join_eq _ _).mp hctrl.1).1
-                  · exact ((trust_join_eq _ _).mp hctrl.1).1
-                have hsrc_eq : (∃ e, u₁.2 = .error e ∧ u₂.2 = .error e) ∨
-                    (∃ p₁ p₂, u₁.2 = .ok p₁ ∧ u₂.2 = .ok p₂ ∧
+                have hsrc_eq : (∃ e, u₁ = .error e ∧ u₂ = .error e) ∨
+                    (∃ p₁ p₂, u₁ = .ok p₁ ∧ u₂ = .ok p₂ ∧
                       projTable trustLevel s.ty.accepted p₁.1 p₂.1 ∧
                       ∀ badTy, s.ty.quarantine = some badTy → projTable trustLevel badTy p₁.2 p₂.2) := by
                   have had := admitRows_control_eq (hchk 0 s rfl) hctrl.1 ht.1 hcf₁.1 hcf₂.1 htr.1
-                  unfold sourceRows at hu₁ hu₂
-                  cases ha : s.ty.adapter <;> cases a <;> cases b <;> simp [ha] at hu₁ hu₂
-                  · obtain ⟨_,hu₁⟩ := hu₁; obtain ⟨_,hu₂⟩ := hu₂; subst hu₁; subst hu₂
-                    rcases had with ⟨e,he1,he2⟩ | ⟨g₁,b₁,g₂,b₂,h1,h2,hp,hq⟩
-                    · exact Or.inl ⟨e,he1,he2⟩
-                    · exact Or.inr ⟨(g₁,b₁),(g₂,b₂),h1,h2,hp,hq⟩
-                  · obtain ⟨_,hu₁⟩ := hu₁; obtain ⟨_,hu₂⟩ := hu₂; subst hu₁; subst hu₂
-                    rcases had with ⟨e,he1,he2⟩ | ⟨g₁,b₁,g₂,b₂,h1,h2,hp,hq⟩
-                    · exact Or.inl ⟨e,he1,he2⟩
-                    · exact Or.inr ⟨(g₁,b₁),(g₂,b₂),h1,h2,hp,hq⟩
-                  · obtain ⟨_,hu₁⟩ := hu₁; obtain ⟨_,hu₂⟩ := hu₂
-                    cases hk : httpsKeys ctx (.https _ _ _ _ _) s.ty.accepted.outcome with
-                    | error _ => rw [hk] at hu₁; cases hu₁
-                    | ok keys =>
-                      rw [hk] at hu₁ hu₂
-                      injection hu₁ with hu₁; injection hu₂ with hu₂; subst hu₁; subst hu₂
-                      dsimp only
-                      have hmeta := (ht.1 hhm).2
-                      simp only [ha] at hmeta
-                      rw [hmeta]
-                      cases hpg : (paginate idx _ _ _ keys _).2 with
-                      | error e => exact Or.inl ⟨e,rfl,rfl⟩
-                      | ok _ =>
-                        simp only [Except.bind]
-                        rcases had with ⟨e,he1,he2⟩ | ⟨g₁,b₁,g₂,b₂,h1,h2,hp,hq⟩
-                        · exact Or.inl ⟨e,he1,he2⟩
-                        · exact Or.inr ⟨(g₁,b₁),(g₂,b₂),h1,h2,hp,hq⟩
+                  rw [← source_admitted hu₁, ← source_admitted hu₂]
+                  rcases had with ⟨e,he₁,he₂⟩ | ⟨g₁,b₁,g₂,b₂,h₁,h₂,hp,hq⟩
+                  · exact Or.inl ⟨e,he₁,he₂⟩
+                  · exact Or.inr ⟨(g₁,b₁),(g₂,b₂),h₁,h₂,hp,hq⟩
                 unfold gather
                 rcases hsrc_eq with ⟨e,he1,he2⟩ | ⟨p₁,p₂,hp1,hp2,hpr,hqr⟩
                 · left; exact ⟨e,l₁.join s.ty.accepted.outcome,l₂.join s.ty.accepted.outcome,

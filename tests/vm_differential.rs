@@ -2,6 +2,8 @@
 
 #[path = "vm_differential/cases.rs"]
 mod cases;
+#[path = "vm_differential/windows.rs"]
+mod windows;
 
 use dana::formats::StreamSinks;
 use dana::formats::parquet::ParquetCompression;
@@ -29,6 +31,65 @@ fn ensure_lean_bin() -> Result<PathBuf, Box<dyn Error>> {
     Err("missing formal/.lake/build/bin/danacore; run `make lean-bin` first".into())
 }
 
+fn live_fixture_result(
+    Request {
+        program,
+        context,
+        live: env,
+        tests,
+    }: &Request,
+    batch_size: usize,
+) -> Parsed<(Vec<Bag>, Vec<Intent>, Vec<bool>)> {
+    use vm::fixtures::{
+        FixtureBindings, collect_fixture_outputs, fixture_intent, observation_sink, run_fixture,
+    };
+    check::check(program, Some(context))?;
+    if env.inputs.len() != program.sources.len() || tests.len() != program.tests.len() {
+        return Err(Code::Invalid);
+    }
+
+    let inputs = program
+        .sources
+        .iter()
+        .zip(&env.inputs)
+        .enumerate()
+        .map(|(i, (source, Input::RowsInput(index, rows)))| {
+            if i != *index {
+                return Err(Code::Invalid);
+            }
+            oracle::admission::admit(source, rows.iter().cloned()).map(Some)
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+
+    let mut observed = program.clone();
+    observed
+        .sinks
+        .extend((0..program.plans.len()).map(|step| observation_sink(program, step)));
+    let mut outputs = collect_fixture_outputs(
+        &observed,
+        &inputs,
+        FixtureBindings::Replay(env),
+        batch_size,
+        false,
+    )?;
+    let bags = outputs
+        .split_off(program.sinks.len())
+        .into_iter()
+        .enumerate()
+        .collect();
+    let intents = program
+        .sinks
+        .iter()
+        .zip(&outputs)
+        .enumerate()
+        .map(|(i, (s, rows))| fixture_intent(i, s, rows))
+        .collect::<Parsed<Vec<_>>>()?;
+    for (test, env) in program.tests.iter().zip(tests) {
+        run_fixture(program, test, Some(env), batch_size)?;
+    }
+    Ok((bags, intents, vec![true; tests.len()]))
+}
+
 pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box<dyn Error>> {
     let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
@@ -43,17 +104,8 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
     let _ = fs::remove_dir_all(&tmp_dir);
     let lean_stdout = String::from_utf8(lean_out.stdout)?;
 
-    let mut o_events = Vec::new();
-    let o_res = oracle::eval(req.clone(), &mut o_events);
+    let o_res = oracle::eval(req.clone());
     let o_wire = String::from_utf8(encode(&o_res))?;
-
-    let mut v_events = Vec::new();
-    let v_res = vm::eval(req.clone(), &mut v_events);
-    let v_wire = String::from_utf8(encode(&v_res))?;
-
-    let mut v3_events = Vec::new();
-    let v3_res = vm::eval_with_batch_size(req.clone(), &mut v3_events, 3);
-    let v3_wire = String::from_utf8(encode(&v3_res))?;
 
     assert_eq!(
         lean_stdout,
@@ -61,20 +113,25 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
         "Lean != Oracle on request:\n{}",
         req.render()
     );
-    assert_eq!(
-        o_wire,
-        v_wire,
-        "Oracle != VM(2048) on request:\n{}",
-        req.render()
-    );
-    assert_eq!(
-        o_wire,
-        v3_wire,
-        "Oracle != VM(3) on request:\n{}",
-        req.render()
-    );
-    assert_eq!(o_events, v_events);
-    assert_eq!(o_events, v3_events);
+    for batch_size in [2048, 3] {
+        let outcome = live_fixture_result(req, batch_size);
+        match (&o_res, outcome) {
+            (dana::ir::Result::Ok(..), Ok((bags, intents, tests))) => {
+                assert_eq!(
+                    encode(&dana::ir::Result::Ok(bags, intents, tests)),
+                    o_wire.as_bytes()
+                );
+            }
+            (dana::ir::Result::Error(expected, _), Err(actual)) => assert_eq!(*expected, actual),
+            _ => {
+                return Err(format!(
+                    "VM({batch_size}) disagrees with the oracle for {}",
+                    req.render()
+                )
+                .into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -113,72 +170,87 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
     for trial in 0..80usize {
         let mut req = cases::base_request();
         let l = check::bottom();
-        let int_ty = ScalarTy(Base::Int, true);
-        let bool_ty = ScalarTy(Base::Bool, false);
-        let grp_ty = ScalarTy(Base::Text, false);
+        let int_ty = ScalarTy::optional(Base::Int);
+        let bool_ty = ScalarTy::required(Base::Bool);
+        let grp_ty = ScalarTy::required(Base::Text);
 
-        req.0.1[0].2 = vec![
-            Column(
-                "x".into(),
-                "x".into(),
-                int_ty,
-                l.clone(),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "g".into(),
-                "g".into(),
-                grp_ty,
-                l.clone(),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "w".into(),
-                "w".into(),
-                int_ty,
-                l.clone(),
-                Risk::Current,
-                false,
-                None,
-            ),
+        req.program.sources[0].columns = vec![
+            Column {
+                name: "x".into(),
+                raw: "x".into(),
+                ty: int_ty,
+                label: l.clone(),
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "g".into(),
+                raw: "g".into(),
+                ty: grp_ty,
+                label: l.clone(),
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "w".into(),
+                raw: "w".into(),
+                ty: int_ty,
+                label: l.clone(),
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
         ];
-        let orig = vec![Origin(0, vec![])];
+        let orig = vec![Origin {
+            plan: 0,
+            determinant: vec![],
+        }];
         let fields = vec![
-            Field(
-                "x".into(),
-                int_ty,
-                l.clone(),
-                ColGrain(Risk::Current, orig.clone()),
-                Gen::Raw,
-            ),
-            Field(
-                "g".into(),
-                grp_ty,
-                l.clone(),
-                ColGrain(Risk::Current, orig.clone()),
-                Gen::Raw,
-            ),
-            Field(
-                "w".into(),
-                int_ty,
-                l.clone(),
-                ColGrain(Risk::Current, orig),
-                Gen::Raw,
-            ),
+            Field {
+                name: "x".into(),
+                ty: int_ty,
+                label: l.clone(),
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: orig.clone(),
+                },
+                generation: Gen::Raw,
+            },
+            Field {
+                name: "g".into(),
+                ty: grp_ty,
+                label: l.clone(),
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: orig.clone(),
+                },
+                generation: Gen::Raw,
+            },
+            Field {
+                name: "w".into(),
+                ty: int_ty,
+                label: l.clone(),
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: orig,
+                },
+                generation: Gen::Raw,
+            },
         ];
-        let in_t = TableTy(
-            fields.clone(),
-            l.clone(),
-            l.clone(),
-            Grain(vec![], false),
-            l.clone(),
-        );
-        req.0.1[0].1.1 = in_t.clone();
-        req.0.2 = vec![Plan(in_t.clone(), Op::Read(0, Arm::Ok))];
+        let in_t = TableTy {
+            fields: fields.clone(),
+            membership: l.clone(),
+            order: l.clone(),
+            grain: Grain {
+                keys: vec![],
+                singleton: false,
+            },
+            outcome: l.clone(),
+        };
+        req.program.sources[0].ty.1 = in_t.clone();
+        req.program.plans = vec![Plan(in_t.clone(), Op::Read(0, Arm::Ok))];
 
         let row_cnt = (rng.next() % 18) as usize;
         let mut rows = Vec::with_capacity(row_cnt);
@@ -201,113 +273,127 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
                 Value(int_ty, wv),
             ]));
         }
-        req.2.0 = vec![Input::RowsInput(0, rows)];
+        req.live.inputs = vec![Input::RowsInput(0, rows)];
 
         let thresh = rng.range(-5, 6);
-        let fx = Expr(
-            int_ty,
-            l.clone(),
-            l.clone(),
-            fields[0].3.clone(),
-            Term::Field("x".into()),
-        );
-        let fw = Expr(
-            int_ty,
-            l.clone(),
-            l.clone(),
-            fields[2].3.clone(),
-            Term::Field("w".into()),
-        );
-        let lit_t = Expr(
-            ScalarTy(Base::Int, false),
-            l.clone(),
-            l.clone(),
-            ColGrain(Risk::Current, vec![]),
-            Term::Lit(Value(ScalarTy(Base::Int, false), Payload::Int(thresh))),
-        );
-        let lit_0 = Expr(
-            ScalarTy(Base::Int, false),
-            l.clone(),
-            l.clone(),
-            ColGrain(Risk::Current, vec![]),
-            Term::Lit(Value(ScalarTy(Base::Int, false), Payload::Int(0))),
-        );
+        let fx = Expr {
+            ty: int_ty,
+            label: l.clone(),
+            failure: l.clone(),
+            grain: fields[0].grain.clone(),
+            term: Term::Field("x".into()),
+        };
+        let fw = Expr {
+            ty: int_ty,
+            label: l.clone(),
+            failure: l.clone(),
+            grain: fields[2].grain.clone(),
+            term: Term::Field("w".into()),
+        };
+        let lit_t = Expr {
+            ty: ScalarTy::required(Base::Int),
+            label: l.clone(),
+            failure: l.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            term: Term::Lit(Value(ScalarTy::required(Base::Int), Payload::Int(thresh))),
+        };
+        let lit_0 = Expr {
+            ty: ScalarTy::required(Base::Int),
+            label: l.clone(),
+            failure: l.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            term: Term::Lit(Value(ScalarTy::required(Base::Int), Payload::Int(0))),
+        };
 
         let cmp_op = [Binary::Gt, Binary::Le, Binary::Eq, Binary::Ne][trial % 4];
-        let pred_cmp = Expr(
-            ScalarTy(Base::Bool, true),
-            l.clone(),
-            l.clone(),
-            fields[0].3.clone(),
-            Term::Bin(cmp_op, Box::new(fx.clone()), Box::new(lit_t)),
-        );
-        let pred = Expr(
-            bool_ty,
-            l.clone(),
-            l.clone(),
-            fields[0].3.clone(),
-            Term::Bin(
+        let pred_cmp = Expr {
+            ty: ScalarTy::optional(Base::Bool),
+            label: l.clone(),
+            failure: l.clone(),
+            grain: fields[0].grain.clone(),
+            term: Term::Bin(cmp_op, Box::new(fx.clone()), Box::new(lit_t)),
+        };
+        let pred = Expr {
+            ty: bool_ty,
+            label: l.clone(),
+            failure: l.clone(),
+            grain: fields[0].grain.clone(),
+            term: Term::Bin(
                 Binary::Default,
                 Box::new(pred_cmp),
-                Box::new(Expr(
-                    bool_ty,
-                    l.clone(),
-                    l.clone(),
-                    ColGrain(Risk::Current, vec![]),
-                    Term::Lit(Value(bool_ty, Payload::Bool(false))),
-                )),
+                Box::new(Expr {
+                    ty: bool_ty,
+                    label: l.clone(),
+                    failure: l.clone(),
+                    grain: ColGrain {
+                        risk: Risk::Current,
+                        origins: vec![],
+                    },
+                    term: Term::Lit(Value(bool_ty, Payload::Bool(false))),
+                }),
             ),
-        );
-        req.0.2.push(Plan(in_t.clone(), Op::Where(0, pred)));
+        };
+        req.program
+            .plans
+            .push(Plan(in_t.clone(), Op::Where(0, pred)));
 
         let denom = if trial.is_multiple_of(13) {
             fw.clone()
         } else {
-            Expr(
-                ScalarTy(Base::Int, false),
-                l.clone(),
-                l.clone(),
-                fields[2].3.clone(),
-                Term::Bin(
+            Expr {
+                ty: ScalarTy::required(Base::Int),
+                label: l.clone(),
+                failure: l.clone(),
+                grain: fields[2].grain.clone(),
+                term: Term::Bin(
                     Binary::Add,
-                    Box::new(Expr(
-                        ScalarTy(Base::Int, false),
-                        l.clone(),
-                        l.clone(),
-                        fields[2].3.clone(),
-                        Term::Bin(
+                    Box::new(Expr {
+                        ty: ScalarTy::required(Base::Int),
+                        label: l.clone(),
+                        failure: l.clone(),
+                        grain: fields[2].grain.clone(),
+                        term: Term::Bin(
                             Binary::Default,
                             Box::new(fw.clone()),
                             Box::new(lit_0.clone()),
                         ),
-                    )),
-                    Box::new(Expr(
-                        ScalarTy(Base::Int, false),
-                        l.clone(),
-                        l.clone(),
-                        ColGrain(Risk::Current, vec![]),
-                        Term::Lit(Value(ScalarTy(Base::Int, false), Payload::Int(10))),
-                    )),
+                    }),
+                    Box::new(Expr {
+                        ty: ScalarTy::required(Base::Int),
+                        label: l.clone(),
+                        failure: l.clone(),
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: vec![],
+                        },
+                        term: Term::Lit(Value(ScalarTy::required(Base::Int), Payload::Int(10))),
+                    }),
                 ),
-            )
+            }
         };
-        let div_e = Expr(
-            int_ty,
-            l.clone(),
-            l.clone(),
-            fields[0].3.clone(),
-            Term::Bin(Binary::Div, Box::new(fx.clone()), Box::new(denom)),
-        );
+        let div_e = Expr {
+            ty: int_ty,
+            label: l.clone(),
+            failure: l.clone(),
+            grain: fields[0].grain.clone(),
+            term: Term::Bin(Binary::Div, Box::new(fx.clone()), Box::new(denom)),
+        };
         let mut d_t = in_t.clone();
-        d_t.0.push(Field(
-            "z".into(),
-            int_ty,
-            l.clone(),
-            fields[0].3.clone(),
-            Gen::Raw,
-        ));
-        req.0
-            .2
+        d_t.fields.push(Field {
+            name: "z".into(),
+            ty: int_ty,
+            label: l.clone(),
+            grain: fields[0].grain.clone(),
+            generation: Gen::Raw,
+        });
+        req.program
+            .plans
             .push(Plan(d_t.clone(), Op::Derive(1, vec![("z".into(), div_e)])));
 
         let sum_ty = dana::ir::aggregate::summary(
@@ -322,7 +408,7 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
             ],
         )
         .map_err(|c| format!("{c:?}"))?;
-        req.0.2.push(Plan(
+        req.program.plans.push(Plan(
             sum_ty.clone(),
             Op::Summarize(
                 2,
@@ -338,8 +424,12 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
 
         let lim = (rng.next() % 5) + 1;
         let sort_ord = vec![Order::Desc("cnt".into()), Order::Asc("g".into())];
-        req.0.2.push(Plan(sum_ty.clone(), Op::Sort(3, sort_ord)));
-        req.0.2.push(Plan(sum_ty, Op::Limit(4, lim as usize)));
+        req.program
+            .plans
+            .push(Plan(sum_ty.clone(), Op::Sort(3, sort_ord)));
+        req.program
+            .plans
+            .push(Plan(sum_ty, Op::Limit(4, lim as usize)));
 
         assert_three_way(&lean, &req)?;
     }
@@ -347,7 +437,7 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn parquet_projection_and_pruning_match_oracle_full_scan() -> Result<(), Box<dyn Error>> {
+fn parquet_projection_matches_oracle_full_scan() -> Result<(), Box<dyn Error>> {
     let pol = dana::host::policy::parse_policy(
         b"
 allow read file \"events.parquet\" []
@@ -387,10 +477,10 @@ sink out_f = file(\"out.parquet\") from q
 ";
     let mut unit =
         dana::frontend::check_source(src_code, &pol, Some(&lock)).map_err(|d| d.render(None))?;
-    unit.context.2 = true;
+    unit.context.export_enabled = true;
 
-    let src_fields = unit.program.1[0].1.1.0.clone();
-    let tys: Vec<ScalarTy> = src_fields.iter().map(|f| f.1).collect();
+    let src_fields = unit.program.sources[0].ty.1.fields.clone();
+    let tys: Vec<ScalarTy> = src_fields.iter().map(|f| f.ty).collect();
     let mut buf = Vec::new();
     let mut all_recs = Vec::new();
     {
@@ -413,7 +503,7 @@ sink out_f = file(\"out.parquet\") from q
                     src_fields
                         .iter()
                         .zip(payloads)
-                        .map(|(f, p)| Value(f.1, p))
+                        .map(|(f, p)| Value(f.ty, p))
                         .collect(),
                 ));
             }
@@ -427,7 +517,6 @@ sink out_f = file(\"out.parquet\") from q
 
     let opt = optimize_parquet_read(&unit.program, 0);
     assert_eq!(opt.projected_source_cols, Some(vec![0, 1, 2]));
-    assert!(opt.predicate.is_some());
 
     let full_b;
     let mut proj_b = Vec::new();
@@ -450,54 +539,39 @@ sink out_f = file(\"out.parquet\") from q
         let mut cur = Cursor::new(&buf);
         stream_parquet_source(
             &mut cur,
-            &unit.program.1[0],
+            &unit.program.sources[0],
             opt.projected_source_cols.as_deref(),
-            opt.predicate.as_ref(),
             &mut sinks,
         )?;
         let mut cur2 = Cursor::new(&buf);
         full_b = read_parquet_batches(&mut cur2, &src_fields, None)?;
     }
 
-    let _ = batches_to_rows(&full_b);
-    let proj_rows = batches_to_rows(&proj_b);
-    assert!(proj_rows.iter().any(|r| r[0].1 == Payload::Int(200)));
-    assert!(proj_rows.iter().all(|r| match r[0].1 {
-        Payload::Int(id) => id >= 200,
-        _ => false,
-    }));
+    let projected_all: Vec<_> = batches_to_rows(&full_b)
+        .into_iter()
+        .map(|mut row| {
+            row.truncate(3);
+            row
+        })
+        .collect();
+    assert_eq!(batches_to_rows(&proj_b), projected_all);
 
-    let mut evs = Vec::new();
-    let o_res = oracle::eval(
-        Request(
-            unit.program.clone(),
-            unit.context.clone(),
-            Environment(vec![Input::RowsInput(0, all_recs)], vec![], vec![]),
-            unit.test_envs.clone(),
+    let records = batches_to_rows(&full_b)
+        .into_iter()
+        .map(Record::Row)
+        .collect();
+    assert_eq!(all_recs, records);
+    assert_three_way(
+        &ensure_lean_bin()?,
+        &unit.to_request(
+            Environment {
+                inputs: vec![Input::RowsInput(0, records)],
+                permutations: vec![],
+                macs: vec![],
+            },
+            unit.context.export_enabled,
         ),
-        &mut evs,
-    );
-    let mut v_evs = Vec::new();
-    let v_res = vm::eval(
-        Request(
-            unit.program,
-            unit.context,
-            Environment(
-                vec![Input::RowsInput(
-                    0,
-                    batches_to_rows(&full_b)
-                        .into_iter()
-                        .map(Record::Row)
-                        .collect(),
-                )],
-                vec![],
-                vec![],
-            ),
-            unit.test_envs,
-        ),
-        &mut v_evs,
-    );
-    assert_eq!(o_res.render(), v_res.render());
+    )?;
     verify_live_vm_parquet_rename_union_and_fanout(&buf, &src_fields)?;
     Ok(())
 }
@@ -557,7 +631,6 @@ impl dana::vm::LiveHost for MemParquetHost<'_> {
             &mut cur,
             source,
             opt.projected_source_cols.as_deref(),
-            opt.predicate.as_ref(),
             &mut sinks,
         )
         .map_err(dana::vm::VmError::Host)
@@ -636,8 +709,6 @@ sink o3 = stdout from unsup
 ";
     let uf_unit = dana::frontend::check_source(union_fanout_code, &pol, Some(&lock))
         .map_err(|d| d.render(None))?;
-    let uf_opt = optimize_parquet_read(&uf_unit.program, 0);
-    assert!(uf_opt.predicate.is_none());
     let outs: Vec<_> = (0..3)
         .map(|_| std::rc::Rc::new(std::cell::RefCell::new(Vec::new())))
         .collect();

@@ -45,43 +45,7 @@ impl Parser {
                     span: start.join(end),
                 })
             }
-            TokenKind::Https => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Host, "'host'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (host, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Path, "'path'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (path, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                let auth_secret = if self.eat(&TokenKind::Auth) {
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    self.expect(&TokenKind::Bearer, "'bearer'")?;
-                    self.expect(&TokenKind::LParen, "'('")?;
-                    let sec = self.parse_secret()?;
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    self.expect(&TokenKind::Comma, "','")?;
-                    Some(sec)
-                } else {
-                    None
-                };
-                self.expect(&TokenKind::Paginate, "'paginate'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let paginate = self.parse_pages()?;
-                let allows = self.parse_opt_allows()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(InputSpec::Https {
-                    host,
-                    path,
-                    auth_secret,
-                    paginate,
-                    allows,
-                    span: start.join(end),
-                })
-            }
-            _ => Err(self.err("expected db, file, or https source input")),
+            _ => Err(self.err("expected db or file source input")),
         }
     }
 
@@ -93,99 +57,6 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_pages(&mut self) -> Result<PagesSpec, Diagnostic> {
-        let start = self.cur().span;
-        match self.cur().kind {
-            TokenKind::Single => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Items, "'items'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (items, _) = self.expect_str()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(PagesSpec::Single {
-                    items,
-                    span: start.join(end),
-                })
-            }
-            TokenKind::PageNumber => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Param, "'param'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (param, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::PerPage, "'per_page'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let per_page = self.expect_pos()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Items, "'items'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (items, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::HasMore, "'has_more'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (has_more, _) = self.expect_str()?;
-                let max_pages = self.parse_cap()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(PagesSpec::PageNumber {
-                    param,
-                    per_page,
-                    items,
-                    has_more,
-                    max_pages,
-                    span: start.join(end),
-                })
-            }
-            TokenKind::Cursor => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Param, "'param'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (param, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Items, "'items'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (items, _) = self.expect_str()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Next, "'next'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (next, _) = self.expect_str()?;
-                let max_pages = self.parse_cap()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(PagesSpec::Cursor {
-                    param,
-                    items,
-                    next,
-                    max_pages,
-                    span: start.join(end),
-                })
-            }
-            TokenKind::LinkHeader => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Items, "'items'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (items, _) = self.expect_str()?;
-                let max_pages = self.parse_cap()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(PagesSpec::LinkHeader {
-                    items,
-                    max_pages,
-                    span: start.join(end),
-                })
-            }
-            _ => Err(self.err("expected pagination mode")),
-        }
-    }
-
-    fn parse_cap(&mut self) -> Result<RawNum, Diagnostic> {
-        self.expect(&TokenKind::Comma, "','")?;
-        self.expect(&TokenKind::MaxPages, "'max_pages'")?;
-        self.expect(&TokenKind::Colon, "':'")?;
-        self.expect_pos()
-    }
-
     pub(crate) fn parse_test(&mut self) -> Result<TestDecl, Diagnostic> {
         let start = self.advance().span;
         let (title, _) = self.expect_str()?;
@@ -193,7 +64,7 @@ impl Parser {
         let mut fakes = Vec::new();
         while matches!(
             self.cur().kind,
-            TokenKind::FakeDb | TokenKind::FakeFile | TokenKind::FakeHttps | TokenKind::FakeSecret
+            TokenKind::FakeDb | TokenKind::FakeFile | TokenKind::FakeSecret
         ) {
             fakes.push(self.parse_fake()?);
         }
@@ -231,17 +102,6 @@ impl Parser {
                 let tbl = self.parse_table_lit()?;
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 Ok(FakeSpec::File(src, tbl, start.join(end)))
-            }
-            TokenKind::FakeHttps => {
-                self.expect(&TokenKind::LParen, "'('")?;
-                let src = self.expect_name()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                let mut pages = vec![self.expect_str()?.0];
-                while self.eat(&TokenKind::Comma) {
-                    pages.push(self.expect_str()?.0);
-                }
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(FakeSpec::Https(src, pages, start.join(end)))
             }
             TokenKind::FakeSecret => {
                 self.expect(&TokenKind::LParen, "'('")?;

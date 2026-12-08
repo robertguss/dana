@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 pub struct PostgresUpsertTx {
-    client: PostgresClient,
+    client: Box<PostgresClient>,
     quoted_table: String,
     quoted_cols: Vec<String>,
     quoted_keys: Vec<String>,
@@ -40,8 +40,17 @@ impl PostgresUpsertTx {
         }
         let mut seen_fields = BTreeSet::new();
         for f in fields {
-            if !seen_fields.insert(&f.0) {
-                return Err(format!("duplicate column '{}' in db_upsert", f.0));
+            if !seen_fields.insert(&f.name) {
+                return Err(format!("duplicate column '{}' in db_upsert", f.name));
+            }
+            let target = lock.col(&f.name).ok_or_else(|| {
+                format!("db_upsert column '{}' is missing from schema.lock", f.name)
+            })?;
+            if target.native_type.narrows_postgres_write() {
+                return Err(format!(
+                    "PostgreSQL db_upsert target '{table}.{}' cannot store the full Dana value domain",
+                    f.name
+                ));
             }
         }
         let mut seen_key_names = BTreeSet::new();
@@ -55,7 +64,7 @@ impl PostgresUpsertTx {
             .map(|k| {
                 fields
                     .iter()
-                    .position(|f| f.0 == *k)
+                    .position(|f| f.name == *k)
                     .ok_or_else(|| format!("db_upsert key '{k}' missing from sink input"))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -63,7 +72,7 @@ impl PostgresUpsertTx {
         let quoted_table = quote_pg_table_ref(table)?;
         let quoted_cols: Vec<String> = fields
             .iter()
-            .map(|f| quote_sql_ident(&f.0))
+            .map(|f| quote_sql_ident(&f.name))
             .collect::<Result<Vec<_>, _>>()?;
         let quoted_keys: Vec<String> = keys
             .iter()
@@ -71,9 +80,9 @@ impl PostgresUpsertTx {
             .collect::<Result<Vec<_>, _>>()?;
         let update_cols: Vec<String> = fields
             .iter()
-            .filter(|f| !keys.contains(&f.0))
+            .filter(|f| !keys.contains(&f.name))
             .map(|f| {
-                let q = quote_sql_ident(&f.0)?;
+                let q = quote_sql_ident(&f.name)?;
                 Ok(format!("{q} = EXCLUDED.{q}"))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -87,7 +96,7 @@ impl PostgresUpsertTx {
         }
 
         Ok(Self {
-            client,
+            client: Box::new(client),
             quoted_table,
             quoted_cols,
             quoted_keys,

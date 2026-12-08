@@ -2,28 +2,33 @@
 use super::{check::*, *};
 impl TableTy {
     pub fn axes(&self) -> Label {
-        self.1.join(&self.2)
+        self.membership.join(&self.order)
     }
     pub fn all(&self) -> Label {
-        self.0.iter().fold(self.axes(), |l, f| l.join(&f.2))
+        self.fields
+            .iter()
+            .fold(self.axes(), |l, f| l.join(&f.label))
     }
     pub fn field(&self, n: &str) -> Parsed<&Field> {
-        self.0.iter().find(|f| f.0 == n).ok_or(Code::Invalid)
+        self.fields
+            .iter()
+            .find(|f| f.name == n)
+            .ok_or(Code::Invalid)
     }
     pub fn names(&self) -> Vec<String> {
-        self.0.iter().map(|f| f.0.clone()).collect()
+        self.fields.iter().map(|f| f.name.clone()).collect()
     }
     pub fn labels(&self, names: &[String]) -> Parsed<Label> {
         let mut l = bottom();
         for (i, n) in names.iter().enumerate() {
             require(!names[..i].contains(n))?;
-            l = l.join(&self.field(n)?.2)
+            l = l.join(&self.field(n)?.label)
         }
         Ok(l)
     }
     pub fn axes_to(&mut self, l: Label) {
-        self.1 = l.clone();
-        self.2 = l
+        self.membership = l.clone();
+        self.order = l
     }
 }
 impl Order {

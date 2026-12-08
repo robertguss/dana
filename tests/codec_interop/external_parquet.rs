@@ -230,7 +230,7 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
         plain_field("id", Base::Int, true, Trust::Trusted),
         plain_field("req_txt", Base::Text, true, Trust::Untrusted),
     ];
-    let tys: Vec<ScalarTy> = file_fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = file_fields.iter().map(|f| f.ty).collect();
 
     let mut rg1 = BatchBuilder::new(tys.clone(), 4);
     rg1.push_payloads(&[Payload::Int(1), Payload::None]);
@@ -281,10 +281,82 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
         on_bad: &mut noop_bad,
     };
     let mut rf2 = fs::File::open(&path)?;
-    stream_parquet_source(&mut rf2, &strict_src, Some(&[0]), None, &mut sinks)?;
+    stream_parquet_source(&mut rf2, &strict_src, Some(&[0]), &mut sinks)?;
     let ok_rows = batches_to_rows(&ok_proj);
     assert_eq!(ok_rows.len(), 1);
     assert_eq!(ok_rows[0].len(), 1);
     assert_eq!(ok_rows[0][0].1, Payload::Int(2));
+    Ok(())
+}
+
+#[test]
+fn parquet_projection_rejects_unprojected_nan_value() -> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("dana-parq-nan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    let fields = vec![
+        plain_field("id", Base::Int, false, Trust::Trusted),
+        plain_field("score", Base::Float, false, Trust::Trusted),
+    ];
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
+    let sentinel_bits: u64 = 0x3ff2_3456_789a_bcde;
+    let mut bb = BatchBuilder::new(tys, 4);
+    bb.push_payloads(&[Payload::Int(1), Payload::Float(sentinel_bits)]);
+    bb.push_payloads(&[Payload::Int(2), Payload::Float(2.0f64.to_bits())]);
+    let batch = bb.flush().ok_or("missing batch")?;
+
+    let path = dir.join("unprojected_nan.parquet");
+    {
+        let f = fs::File::create(&path)?;
+        let mut pw = ParquetWriter::new(f, fields, ParquetCompression::Uncompressed)?;
+        pw.write_batch(&batch)?;
+        pw.finish()?;
+    }
+
+    let mut raw = fs::read(&path)?;
+    let needle = sentinel_bits.to_le_bytes();
+    let pos = raw
+        .windows(8)
+        .position(|w| w == needle)
+        .ok_or("sentinel float bytes not found in uncompressed parquet")?;
+    raw[pos..pos + 8].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+    fs::write(&path, &raw)?;
+
+    let src = make_file_source(
+        "nan_src",
+        "unprojected_nan.parquet",
+        vec![
+            make_col("id", "id", Base::Int, false),
+            make_col("score", "score", Base::Float, false),
+        ],
+        vec![vec!["id".into()]],
+    );
+    let mut ok_proj = Vec::new();
+    let mut bad_proj = Vec::new();
+    let mut on_ok = |b: ColumnBatch| -> Result<(), String> {
+        ok_proj.push(b);
+        Ok(())
+    };
+    let mut on_bad = |b: ColumnBatch| -> Result<(), String> {
+        bad_proj.push(b);
+        Ok(())
+    };
+    let mut sinks = StreamSinks {
+        collect_ok: true,
+        collect_bad: true,
+        on_ok: &mut on_ok,
+        on_bad: &mut on_bad,
+    };
+    let mut rf = fs::File::open(&path)?;
+    let err = stream_parquet_source(&mut rf, &src, Some(&[0]), &mut sinks)
+        .err()
+        .ok_or("unprojected NaN in Parquet Float column must fail")?;
+    assert!(err.contains("score"), "unexpected error: {err}");
+    assert!(err.contains("non-finite"), "unexpected error: {err}");
+    assert!(ok_proj.is_empty());
+    assert!(bad_proj.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

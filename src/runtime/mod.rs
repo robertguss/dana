@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod args;
+pub(crate) mod args;
 mod db_session;
 pub mod dry_run;
 pub mod explain;
@@ -9,36 +9,36 @@ mod preflight;
 pub mod schema_sync;
 pub mod sinks;
 
-pub use args::{RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args};
+pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
+pub use args::{
+    RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args, parse_source_args,
+};
 
 use crate::db::DbBinding;
 use crate::ffi::SecretBuf;
 use crate::formats::StreamSinks;
 use crate::formats::fs_safe::{FileIdentity, HostFs};
 use crate::formats::parquet::ParquetCompression;
-use crate::frontend::check_source;
+use crate::frontend::check_source_with_export;
 use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
-use crate::ir::check::check as ir_check;
+use crate::ir::fixtures::sink_steps;
 use crate::ir::integrity::job_outcome;
-use crate::ir::{Adapter, Context, Destination, Program, Source, Wire};
-use crate::net::https::HttpsRuntimeOptions;
+use crate::ir::{Adapter, Destination, Op, Program, Source};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
-use db_session::DbReadSessions;
+use db_session::{DbReadSessions, DbTableTarget};
 use preflight::{
-    check_db_upsert_target_aliases, collect_program_resources, load_runtime_secrets,
-    read_file_source, read_https_source, resolve_db_bindings, validate_supported_adapters,
+    PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 pub fn run_cli(rest: &[String]) -> Result<(), String> {
@@ -53,51 +53,25 @@ pub fn run_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
-    run_with_config_full(cfg, true, &HttpsRuntimeOptions::default())
+    run_with_config_opts(cfg, true)
 }
 
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
-    run_with_config_full(cfg, enable_pushdown, &HttpsRuntimeOptions::default())
-}
-
-pub fn run_with_config_full(
-    cfg: &RunConfig,
-    enable_pushdown: bool,
-    https_opts: &HttpsRuntimeOptions,
-) -> Result<String, String> {
     let bytes = fs::read(&cfg.file)
         .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
-    let unit = check_source(&bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
+    let unit = check_source_with_export(&bytes, &cfg.policy, cfg.lock.as_ref(), cfg.allow_export)
+        .map_err(|d| {
         let txt = std::str::from_utf8(&bytes).ok();
         d.render(txt)
     })?;
 
-    let mut live_ctx = unit.context.clone();
-    live_ctx.2 = cfg.allow_export;
-    if let Err(code) = ir_check(&unit.program, Some(&live_ctx)) {
-        if code == crate::ir::Code::Denied {
-            return Err(
-                "export denied: regulated output requires --allow-export and matching export grant"
-                    .into(),
-            );
-        }
-        return Err(format!("IR verification failed: {}", Wire::render(&code)));
-    }
-
     let is_protected =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.4.is_empty();
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
     if is_protected && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
     validate_supported_adapters(&unit.program, cfg)?;
-    let res = execute_checked(
-        cfg,
-        &unit.program,
-        &live_ctx,
-        is_protected,
-        enable_pushdown,
-        https_opts,
-    );
+    let res = execute_checked(cfg, &unit.program, is_protected, enable_pushdown);
     match res {
         Ok(out) => Ok(out),
         Err(msg) => {
@@ -112,12 +86,11 @@ pub fn run_with_config_full(
 
 struct PreflightEnv<'a> {
     program: &'a Program,
-    context: &'a Context,
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
     db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    sqlite_read_ids: BTreeSet<FileIdentity>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
-    https_opts: &'a HttpsRuntimeOptions,
     parquet_compression: ParquetCompression,
     is_protected: bool,
     plan_analysis: Option<PlanAnalysis>,
@@ -128,98 +101,33 @@ struct PreflightEnv<'a> {
 fn prepare_runtime_env<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
-    context: &'a Context,
     is_protected: bool,
     enable_pushdown: bool,
-    https_opts: &'a HttpsRuntimeOptions,
 ) -> Result<PreflightEnv<'a>, String> {
-    let resources = collect_program_resources(program, cfg)?;
-    let has_file_io = resources.has_file_source || resources.has_file_sink;
+    let PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
+    } = prepare_resources(program, cfg, false)?;
 
-    let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-
-    let secrets = load_runtime_secrets(
-        cfg,
-        &resources.need_pseudonym_secrets,
-        &resources.need_https_secrets,
-        &mut read_ids,
-        &mut read_paths,
-    )?;
-    let db_resolved = resolve_db_bindings(
-        cfg,
-        &resources.db_names,
-        &mut read_ids,
-        &mut read_paths,
-        &mut db_file_ids,
-    )?;
-
-    let fs_host = match &cfg.root {
-        Some(root_dir) => Some(HostFs::new(root_dir)?),
-        None if has_file_io => {
-            return Err(
-                "file sources and sinks require --root DIR or DANA_ROOT environment variable"
-                    .into(),
-            );
-        }
-        None => None,
-    };
-
-    let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    for src in &program.1 {
-        if let Adapter::File(rel) = &src.1.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
-            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
-            if db_file_ids.contains(&id) {
-                return Err(format!(
-                    "source file '{rel}' overlaps a host SQLite database"
-                ));
-            }
-            read_ids.insert(id);
-            read_paths.insert(path);
-            source_file_ids.insert(id);
+    let mut sqlite_read_ids = BTreeSet::new();
+    for step in sink_steps(program) {
+        if let Op::Read(src_idx, _) = program.plans[step].1
+            && let Adapter::Db(conn, _) = &program.sources[src_idx].ty.0
+            && let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
+        {
+            sqlite_read_ids.insert(*id);
         }
     }
-
-    let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-    for sink in &program.3 {
-        if let Destination::File(rel, private, _) = &sink.1.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file sink".to_owned())?;
-            let (dest_path, maybe_id) = host.resolve_write_target(rel, *private)?;
-            if read_paths.contains(&dest_path) || maybe_id.is_some_and(|id| read_ids.contains(&id))
-            {
-                return Err(format!(
-                    "file sink '{rel}' overlaps a source, SQLite database, or secret file"
-                ));
-            }
-            if !write_paths.insert(dest_path) {
-                return Err(format!("multiple file sinks target the same path '{rel}'"));
-            }
-            if let Some(id) = maybe_id
-                && !write_ids.insert(id)
-            {
-                return Err(format!("multiple file sinks alias the same file '{rel}'"));
-            }
-        }
-    }
-    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
-
     let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
-    let pending = Rc::new(RefCell::new(PendingCommits::new(program.3.len())));
+    let pending = Rc::new(RefCell::new(PendingCommits::new(program.sinks.len())));
     Ok(PreflightEnv {
         program,
-        context,
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
+        sqlite_read_ids,
         secrets,
-        https_opts,
         parquet_compression: cfg.parquet_compression,
         is_protected,
         plan_analysis,
@@ -231,19 +139,10 @@ fn prepare_runtime_env<'a>(
 fn execute_checked(
     cfg: &RunConfig,
     program: &Program,
-    context: &Context,
     is_protected: bool,
     enable_pushdown: bool,
-    https_opts: &HttpsRuntimeOptions,
 ) -> Result<String, String> {
-    let mut env = prepare_runtime_env(
-        cfg,
-        program,
-        context,
-        is_protected,
-        enable_pushdown,
-        https_opts,
-    )?;
+    let mut env = prepare_runtime_env(cfg, program, is_protected, enable_pushdown)?;
     let pending = Rc::clone(&env.pending);
     let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
@@ -302,7 +201,7 @@ impl LiveHost for PreflightEnv<'_> {
             on_bad: &mut forward_bad,
         };
 
-        let res = match &source.1.0 {
+        let res = match &source.ty.0 {
             Adapter::File(rel) => {
                 let host = self
                     .fs_host
@@ -319,17 +218,18 @@ impl LiveHost for PreflightEnv<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                self.db_sessions
-                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
+                self.db_sessions.read_source(
+                    source_idx,
+                    DbTableTarget {
+                        conn_name: conn,
+                        table,
+                        binding,
+                        lock: entry_lock,
+                    },
+                    source,
+                    sinks.on_ok,
+                )
             }
-            Adapter::Https(..) => read_https_source(
-                source_idx,
-                source,
-                self.context,
-                &self.secrets,
-                self.https_opts,
-                &mut sinks,
-            ),
         };
 
         match res {
@@ -341,12 +241,12 @@ impl LiveHost for PreflightEnv<'_> {
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError> {
         let sink = self
             .program
-            .3
+            .sinks
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
-        let db_resolved: Option<(&DbBinding, &EntryLock)> =
-            if let Destination::DbUpsert(conn, table, _) = &sink.1.0 {
-                let (binding, _) = self
+        let (db_resolved, defer_sqlite_write): (Option<(&DbBinding, &EntryLock)>, bool) =
+            if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
+                let (binding, maybe_id) = self
                     .db_resolved
                     .get(conn)
                     .ok_or_else(|| VmError::Host(format!("missing DB binding for '{conn}'")))?;
@@ -356,14 +256,22 @@ impl LiveHost for PreflightEnv<'_> {
                     .ok_or_else(|| {
                         VmError::Host(format!("missing schema.lock entry for '{conn}.{table}'"))
                     })?;
-                Some((binding, lock))
+                let defer = matches!(binding, DbBinding::SqlitePath(_))
+                    && maybe_id.is_some_and(|id| self.sqlite_read_ids.contains(&id));
+                if defer {
+                    self.db_sessions
+                        .verify_table(conn, binding, table, lock)
+                        .map_err(VmError::Host)?;
+                }
+                (Some((binding, lock)), defer)
             } else {
-                None
+                (None, false)
             };
         let open_ctx = SinkOpenCtx {
             fs_host: self.fs_host.as_ref(),
             parquet_compression: self.parquet_compression,
             is_protected: self.is_protected,
+            defer_sqlite_write,
             pending: Rc::clone(&self.pending),
         };
         let w = RuntimeSinkWriter::open(sink_idx, sink, db_resolved, &open_ctx)?;
@@ -414,9 +322,9 @@ impl LiveHost for PreflightEnv<'_> {
         };
 
         let res = self.db_sessions.execute_sql_group(
-            &group.db_conn,
             binding,
             &locks,
+            &self.program.sources,
             group,
             &mut forward,
         );

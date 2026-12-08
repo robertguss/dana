@@ -1,4 +1,4 @@
-import DanaCore.RequestObservation
+import DanaCore.Visibility
 
 namespace DanaCore
 
@@ -25,7 +25,7 @@ def newlyVisible (L : TagSet) (before after : TableTy) : Bool :=
 
 private def releaseSites (L : TagSet) (r : Request) : List (Nat × TableTy × Rows) :=
   if r.context.approvals.isEmpty || r.tests.length != r.program.tests.length then [] else
-  match check r.program (some r.context),prepareSources r.program r.context r.live with
+  match check r.program (some r.context),prepareSources r.program r.live with
   | .ok (),some sources =>
     (evaluatedPrefix r sources).bags.toList.zipIdx.filterMap fun (rows,i) => do
       guard (r.context.approvals.any (·.1 == i))
@@ -96,7 +96,7 @@ end DanaCore
 namespace DanaCore
 
 theorem same_releases (L p ctx tests a b sources)
-    (left : prepareSources p ctx a = some sources) (right : prepareSources p ctx b = some sources)
+    (left : prepareSources p a = some sources) (right : prepareSources p b = some sources)
     (same : evaluatedPrefix ⟨p,ctx,a,tests⟩ sources = evaluatedPrefix ⟨p,ctx,b,tests⟩ sources) :
     releaseTrace L ⟨p,ctx,a,tests⟩ = releaseTrace L ⟨p,ctx,b,tests⟩ := by
   simp only [releaseTrace,releaseSites,left,right]
@@ -124,7 +124,7 @@ theorem disclosure_lowTable {L t a b} (h : disclosure L t a = disclosure L t b) 
 
 theorem releaseTrace_mem_unique {L r sources i q before rows}
     (hchk : check r.program (some r.context) = .ok ())
-    (hprep : prepareSources r.program r.context r.live = some sources)
+    (hprep : prepareSources r.program r.live = some sources)
     (htests : r.tests.length = r.program.tests.length)
     (happ : r.context.approvals.any (·.1 == i) = true)
     (hq : r.program.plans[i]? = some q)

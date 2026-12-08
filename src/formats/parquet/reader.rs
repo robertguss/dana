@@ -14,7 +14,7 @@ use super::thrift::{
 use crate::ffi::{gzip_decompress_block, zstd_decompress_block};
 use crate::formats::{AdmissionState, StreamSinks, exact_header_permutation};
 use crate::frontend::json::{self, Json};
-use crate::ir::{Base, Expr, Field, Payload, ScalarTy, Source, Term};
+use crate::ir::{Base, Field, Payload, ScalarTy, Source};
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -121,52 +121,10 @@ fn build_leaf_specs(
     Ok(specs)
 }
 
-fn collect_expr_field_names(e: &Expr, out: &mut BTreeSet<String>) {
-    match &e.4 {
-        Term::Lit(_) => {}
-        Term::Field(n) => {
-            out.insert(n.clone());
-        }
-        Term::If(c, t, f) => {
-            collect_expr_field_names(c, out);
-            collect_expr_field_names(t, out);
-            collect_expr_field_names(f, out);
-        }
-        Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => collect_expr_field_names(a, out),
-        Term::Bin(_, a, b) => {
-            collect_expr_field_names(a, out);
-            collect_expr_field_names(b, out);
-        }
-        Term::Interpolate(_, parts) => {
-            for (expr, _) in parts {
-                collect_expr_field_names(expr, out);
-            }
-        }
-    }
-}
-
-fn placeholder_valid_payload(ty: ScalarTy) -> Payload {
-    if ty.1 {
-        return Payload::None;
-    }
-    match ty.0 {
-        Base::Int => Payload::Int(0),
-        Base::Decimal => Payload::Decimal(0),
-        Base::Float => Payload::Float(0),
-        Base::Bool => Payload::Bool(false),
-        Base::Text => Payload::Text(String::new()),
-        Base::Bytes => Payload::Bytes(Vec::new()),
-        Base::Date => Payload::Date(0),
-        Base::Timestamp => Payload::Timestamp(0),
-        Base::Duration => Payload::Duration(0),
-    }
-}
-
 pub fn stream_parquet_source<R: Read + Seek, FOk, FBad>(
     reader: &mut R,
     source: &Source,
     projected_source_cols: Option<&[usize]>,
-    predicate: Option<&RowGroupPred>,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
@@ -174,34 +132,12 @@ where
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let info = read_parquet_metadata(reader)?;
-    let expected: Vec<(&str, Base)> = source.2.iter().map(|c| (c.1.as_str(), c.2.0)).collect();
+    let expected: Vec<(&str, Base)> = source
+        .columns
+        .iter()
+        .map(|c| (c.raw.as_str(), c.ty.base))
+        .collect();
     let specs = build_leaf_specs(&info, &expected)?;
-
-    let read_cols: Vec<usize> = match projected_source_cols {
-        Some(proj) if !sinks.collect_bad => {
-            let mut adm_names = BTreeSet::new();
-            for col in &source.2 {
-                if let Some(cond) = &col.6 {
-                    collect_expr_field_names(cond, &mut adm_names);
-                }
-            }
-            for key in &source.3 {
-                for k in key {
-                    adm_names.insert(k.clone());
-                }
-            }
-            (0..source.2.len())
-                .filter(|&ci| {
-                    let col = &source.2[ci];
-                    proj.contains(&ci)
-                        || adm_names.contains(&col.0)
-                        || (!col.2.1 && specs[ci].nullable_in_file)
-                        || matches!(col.2.0, Base::Date | Base::Timestamp)
-                })
-                .collect()
-        }
-        _ => (0..source.2.len()).collect(),
-    };
 
     let mut admit = AdmissionState::with_projection(
         source,
@@ -216,33 +152,13 @@ where
         if rg.columns.len() != info.meta.schema.len() - 1 {
             return Err("Parquet RowGroup column count mismatch".into());
         }
-        if !sinks.collect_bad
-            && info.meta.has_type_defined_column_orders
-            && let Some(pred) = predicate
-        {
-            let lookup = |col_name: &str| -> Option<(ColDecodeSpec, Option<&Statistics>)> {
-                let src_ci = source.2.iter().position(|c| c.0 == col_name)?;
-                let spec = &specs[src_ci];
-                let st = rg.columns[spec.col_idx]
-                    .meta_data
-                    .as_ref()
-                    .and_then(|cm| cm.statistics.as_ref());
-                Some((spec.decode, st))
-            };
-            if !row_group_may_match(pred, rg.num_rows, &lookup) {
-                rec_line += usize::try_from(rg.num_rows).unwrap_or(0);
-                continue;
-            }
-        }
-
         let rg_rows = usize::try_from(rg.num_rows)
             .map_err(|_| "Parquet RowGroup row count overflow".to_owned())?;
         if rg_rows == 0 {
             continue;
         }
-        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(read_cols.len());
-        for &src_ci in &read_cols {
-            let spec = &specs[src_ci];
+        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(specs.len());
+        for spec in &specs {
             let chunk = &rg.columns[spec.col_idx];
             let col_vals = read_column_chunk(reader, chunk, spec, rg_rows)
                 .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
@@ -250,15 +166,13 @@ where
         }
 
         let mut col_iters: Vec<_> = decoded_cols.into_iter().map(Vec::into_iter).collect();
-        let mut row_buf: Vec<Payload> = source
-            .2
-            .iter()
-            .map(|c| placeholder_valid_payload(c.2))
-            .collect();
+        let mut row_buf = vec![Payload::None; specs.len()];
         for _ in 0..rg_rows {
             rec_line += 1;
-            for (pos, &src_ci) in read_cols.iter().enumerate() {
-                row_buf[src_ci] = col_iters[pos].next().unwrap_or(Payload::None);
+            for (value, col) in row_buf.iter_mut().zip(&mut col_iters) {
+                *value = col
+                    .next()
+                    .ok_or_else(|| "Parquet column ended before row group".to_owned())?;
             }
             let _ = admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?;
         }
@@ -273,9 +187,12 @@ pub fn read_parquet_batches<R: Read + Seek>(
     predicate: Option<&RowGroupPred>,
 ) -> Result<Vec<ColumnBatch>, String> {
     let info = read_parquet_metadata(reader)?;
-    let expected: Vec<(&str, Base)> = fields.iter().map(|f| (f.0.as_str(), f.1.0)).collect();
+    let expected: Vec<(&str, Base)> = fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.ty.base))
+        .collect();
     let specs = build_leaf_specs(&info, &expected)?;
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
     let mut batches = Vec::new();
 
     for rg in &info.meta.row_groups {
@@ -316,9 +233,9 @@ pub fn read_parquet_batches<R: Read + Seek>(
         for _ in 0..rg_rows {
             for (ci, f) in fields.iter().enumerate() {
                 let p = col_iters[ci].next().unwrap_or(Payload::None);
-                let v = crate::ir::Value(f.1, p.clone());
+                let v = crate::ir::Value(f.ty, p.clone());
                 if !v.valid() {
-                    return Err(format!("invalid scalar payload in column '{}'", f.0));
+                    return Err(format!("invalid scalar payload in column '{}'", f.name));
                 }
                 row_buf[ci] = p;
             }

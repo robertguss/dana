@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::{Diagnostic, Span};
-use crate::ir::{ColGrain, Destination, Expr, Op, Risk, Term};
+use crate::ir::{ColGrain, Expr, Risk, Term};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -47,7 +47,7 @@ pub fn first_expr_cause(
 ) -> Option<RiskCause> {
     let mut stack = vec![expr];
     while let Some(e) = stack.pop() {
-        match &e.4 {
+        match &e.term {
             Term::Field(n) => {
                 if let Some(c) = causes.get(&(parent_idx, n.clone())) {
                     return Some(c.clone());
@@ -70,18 +70,22 @@ pub fn first_expr_cause(
 pub fn explain_non_additive_expr(expr: &Expr) -> &'static str {
     let mut stack = vec![expr];
     while let Some(e) = stack.pop() {
-        match &e.4 {
+        match &e.term {
             Term::Bin(op, a, b) => {
-                if matches!(op, crate::ir::Binary::Div) && !matches!(b.4, Term::Lit(_)) {
+                if matches!(op, crate::ir::Binary::Div) && !matches!(b.term, Term::Lit(_)) {
                     return "nonlinear division by variable operand";
                 }
                 if matches!(op, crate::ir::Binary::Mul)
-                    && !matches!(a.4, Term::Lit(_))
-                    && !matches!(b.4, Term::Lit(_))
+                    && !matches!(a.term, Term::Lit(_))
+                    && !matches!(b.term, Term::Lit(_))
                 {
                     return "nonlinear product of variable operands";
                 }
-                if a.3.1.iter().any(|o| b.3.1.iter().any(|p| p.0 == o.0)) {
+                if a.grain
+                    .origins
+                    .iter()
+                    .any(|o| b.grain.origins.iter().any(|p| p.plan == o.plan))
+                {
                     return "combining operands from overlapping source origin";
                 }
                 stack.extend([b.as_ref(), a.as_ref()]);
@@ -161,7 +165,7 @@ pub fn emit_e0205(
             format!("first non-additive step was {reason} {}", line_hint(Some(src_text), span)),
             "avoid combining same-origin measures or variable products/ratios before repetition-sensitive aggregation".to_owned(),
         ),
-        None => match grain.0 {
+        None => match grain.risk {
             Risk::FannedOut => (
                 "input dependency has fanned-out grain".to_owned(),
                 "aggregate before expanding joins/unions, dedupe on a certified unique key, or carry sums and counts separately".to_owned(),
@@ -183,55 +187,4 @@ pub fn emit_e0205(
         ),
     )
     .with_hint(repair)
-}
-
-pub fn check(
-    program: &crate::ir::Program,
-    meta: &super::lower::PlanMeta,
-) -> Result<(), Diagnostic> {
-    for (idx, s) in program.3.iter().enumerate() {
-        if let Destination::DbUpsert(conn, table, keys) = &s.1.0 {
-            let input_ty = &s.1.1;
-            if !input_ty.3.covers(keys) {
-                let key_str = keys
-                    .iter()
-                    .map(|k| format!(".{k}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(Diagnostic::new(
-                    "E0204",
-                    meta.sink_spans.get(idx).copied(),
-                    format!(
-                        "db_upsert into {conn}.\"{table}\" requires input grain covering key({key_str})"
-                    ),
-                )
-                .with_hint(format!(
-                    "ensure upstream keys survive or apply dedupe_by({key_str}) before db_upsert"
-                )));
-            }
-        }
-    }
-    for (idx, plan) in program.2.iter().enumerate() {
-        if let Op::Join(kind, a, b, on) = &plan.1
-            && !matches!(kind, crate::ir::Kind::Semi | crate::ir::Kind::Anti)
-        {
-            let left = &program.2[*a].0;
-            let right = &program.2[*b].0;
-            let l_ok = left.3.covers(on);
-            let r_ok = right.3.covers(on);
-            let ok = match kind {
-                crate::ir::Kind::One | crate::ir::Kind::LeftOne => l_ok && r_ok,
-                crate::ir::Kind::Many | crate::ir::Kind::LeftMany => l_ok,
-                _ => r_ok,
-            };
-            if !ok {
-                return Err(Diagnostic::new(
-                    "E0204",
-                    meta.plan_spans.get(idx).copied(),
-                    "join uniqueness requirement is not satisfied by input grain",
-                ));
-            }
-        }
-    }
-    Ok(())
 }

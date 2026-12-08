@@ -1,42 +1,33 @@
 #![forbid(unsafe_code)]
 
-use dana::frontend::{check_source, fake_source, format_source, parse_source, run_tests};
+use dana::frontend::{check_source, format_source, run_tests};
 use dana::host::{lock::parse_lock, policy::parse_policy};
-use dana::ir::{
-    Adapter, Environment, Input, Page, PageMeta, Pages, Request, check::check, decode, encode, hex,
-};
+use dana::ir::{Environment, Input, Request, check::check, decode, encode, hex};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn live_env_for(program: &dana::ir::Program, sample: &Environment) -> Result<Environment, String> {
-    let mut inputs = Vec::with_capacity(program.1.len());
-    for (idx, s) in program.1.iter().enumerate() {
-        let found = sample.0.iter().find(|inp| match inp {
-            Input::RowsInput(j, _) | Input::PagesInput(j, _) => *j == idx,
+    let mut inputs = Vec::with_capacity(program.sources.len());
+    for idx in 0..program.sources.len() {
+        let found = sample.inputs.iter().find(|inp| match inp {
+            Input::RowsInput(j, _) => *j == idx,
         });
         let entry = match found {
             Some(existing) => existing.clone(),
-            None => match &s.1.0 {
-                Adapter::Https(_, _, _, pages, _) => {
-                    let meta = match pages {
-                        Pages::Single(_) => PageMeta::Stop,
-                        Pages::PageNumber(..) => PageMeta::HasMore(false),
-                        Pages::Cursor(..) => PageMeta::Cursor(None),
-                        Pages::LinkHeader(..) => PageMeta::Link(None),
-                    };
-                    Input::PagesInput(idx, vec![Page(vec![], meta)])
-                }
-                Adapter::Db(..) | Adapter::File(_) => Input::RowsInput(idx, vec![]),
-            },
+            None => Input::RowsInput(idx, vec![]),
         };
         inputs.push(entry);
     }
-    Ok(Environment(inputs, sample.1.clone(), sample.2.clone()))
+    Ok(Environment {
+        inputs,
+        permutations: sample.permutations.clone(),
+        macs: sample.macs.clone(),
+    })
 }
 
 #[test]
-fn examples_check_test_format_fake_and_match_lean_parity() -> Result<(), String> {
+fn examples_check_test_format_and_match_lean_parity() -> Result<(), String> {
     let pol = parse_policy(&fs::read("examples/dana.policy").map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let lock = parse_lock(&fs::read("examples/schema.lock").map_err(|e| e.to_string())?)
@@ -66,7 +57,15 @@ fn examples_check_test_format_fake_and_match_lean_parity() -> Result<(), String>
         let raw = fs::read(path).map_err(|e| e.to_string())?;
         let unit = check_source(&raw, &pol, Some(&lock))
             .map_err(|d| format!("{path}: {}", d.render(None)))?;
-        check(&unit.program, Some(&unit.context))
+        assert!(!unit.context.export_enabled, "{path} must be fail-closed");
+        assert_eq!(
+            check(&unit.program, Some(&unit.context)).is_err(),
+            expect_protected,
+            "{path} default context export gate"
+        );
+        let mut export_ctx = unit.context.clone();
+        export_ctx.export_enabled = true;
+        check(&unit.program, Some(&export_ctx))
             .map_err(|c| format!("{path} ir check failed: {c:?}"))?;
 
         let summary = run_tests(&raw, &pol, Some(&lock))
@@ -74,10 +73,10 @@ fn examples_check_test_format_fake_and_match_lean_parity() -> Result<(), String>
         assert_eq!(summary.passed, 1, "{path}");
         assert_eq!(summary.protected, expect_protected, "{path}");
 
-        let live = live_env_for(&unit.program, &unit.test_envs[0])?;
+        let live = live_env_for(&unit.program, &unit.fixture_environments()[0])?;
         let req_no_export = unit.to_request(live.clone(), false);
         assert_eq!(
-            check(&req_no_export.0, Some(&req_no_export.1)).is_err(),
+            check(&req_no_export.program, Some(&req_no_export.context)).is_err(),
             expect_protected,
             "{path} export gate"
         );
@@ -180,26 +179,6 @@ fn examples_check_test_format_fake_and_match_lean_parity() -> Result<(), String>
         let fmt_expected = format_source(&raw).map_err(|d| d.render(None))?;
         assert_eq!(String::from_utf8_lossy(&cli_fmt.stdout), fmt_expected);
 
-        let cli_fake = Command::new(dana_bin)
-            .args(["fake", "--rows", "2", "--seed", "7", path])
-            .output()
-            .map_err(|e| e.to_string())?;
-        assert!(cli_fake.status.success());
-        let fake_expected = fake_source(&raw, 2, 7).map_err(|d| d.render(None))?;
-        assert_eq!(String::from_utf8_lossy(&cli_fake.stdout), fake_expected);
-        parse_source(cli_fake.stdout.as_slice())
-            .map_err(|d| format!("generated fake invalid for {path}: {}", d.render(None)))?;
-        let mut combined = raw.clone();
-        combined.push(b'\n');
-        combined.extend_from_slice(&cli_fake.stdout);
-        let with_fake = run_tests(&combined, &pol, Some(&lock)).map_err(|d| {
-            format!(
-                "generated fake failed check/test for {path}: {}",
-                d.render(None)
-            )
-        })?;
-        assert_eq!(with_fake.passed, 2, "{path} with appended dana fake");
-
         let fail_no_policy = Command::new(dana_bin)
             .args(["check", path])
             .output()
@@ -291,7 +270,7 @@ test \"pseudonymize and shuffle parity\" {{
         run_tests(src.as_bytes(), &full_pol, Some(&lock)).map_err(|d| d.render(Some(&src)))?;
     assert_eq!(sum.passed, 1);
 
-    let live = live_env_for(&unit.program, &unit.test_envs[0])?;
+    let live = live_env_for(&unit.program, &unit.fixture_environments()[0])?;
     let req = unit.to_request(live, false);
     let wire_bytes = encode(&req);
     let roundtrip: Request =

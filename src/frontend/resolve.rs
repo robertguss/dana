@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
-use super::{Diagnostic, Span, ast::*, literal::parse_pos_usize};
-use crate::host::{
-    has_no_controls, is_supported_file_path, is_valid_https_host, is_valid_https_path,
-};
+use super::{Diagnostic, Span, ast::*};
+use crate::host::{has_no_controls, is_supported_file_path};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "resolve_scope.rs"]
@@ -13,6 +11,7 @@ use resolve_scope::{
 };
 
 pub const BUILTIN_TAGS: [&str; 5] = ["ferpa", "financial", "health", "pii", "secret"];
+const MAX_DECLARATIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclKind {
@@ -36,6 +35,13 @@ pub struct ResolvedProgram {
 }
 
 pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
+    if program.decls.len() > MAX_DECLARATIONS {
+        return Err(Diagnostic::new(
+            "E0101",
+            None,
+            format!("program exceeds maximum declaration count ({MAX_DECLARATIONS})"),
+        ));
+    }
     let mut tags: BTreeSet<String> = BUILTIN_TAGS.iter().map(|s| (*s).to_owned()).collect();
     let mut decls = BTreeMap::new();
     let mut decl_spans: BTreeMap<String, Span> = BTreeMap::new();
@@ -243,7 +249,7 @@ fn check_schema(ctx: &ResolveCtx<'_>, s: &SchemaDecl) -> Result<(), Diagnostic> 
                 ));
             }
         }
-        field_info.insert(f.name.name.clone(), f.ty.1);
+        field_info.insert(f.name.name.clone(), f.ty.nullable);
     }
     let mut seen_keys = BTreeSet::new();
     for (key, span) in &s.keys {
@@ -345,101 +351,6 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                     Some(*span),
                     "invalid or unsupported relative file path in source",
                 ));
-            }
-        }
-        InputSpec::Https {
-            host,
-            path,
-            auth_secret,
-            paginate,
-            allows,
-            span,
-        } => {
-            if !is_valid_https_host(host) {
-                return Err(Diagnostic::new(
-                    "E0203",
-                    Some(*span),
-                    "invalid https host in source",
-                ));
-            }
-            if !is_valid_https_path(path) {
-                return Err(Diagnostic::new(
-                    "E0203",
-                    Some(*span),
-                    "invalid https path in source",
-                ));
-            }
-            if let Some(sec) = auth_secret
-                && !has_no_controls(sec)
-            {
-                return Err(Diagnostic::new(
-                    "E0203",
-                    Some(*span),
-                    "secret name cannot be empty or contain control characters",
-                ));
-            }
-            match paginate {
-                PagesSpec::Single { items, .. } if !has_no_controls(items) => {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(*span),
-                        "items key cannot be empty or contain control characters",
-                    ));
-                }
-                PagesSpec::PageNumber {
-                    param,
-                    per_page,
-                    items,
-                    has_more,
-                    max_pages,
-                    ..
-                } => {
-                    parse_pos_usize(&per_page.raw, Some(per_page.span))?;
-                    parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if !has_no_controls(param)
-                        || !has_no_controls(items)
-                        || !has_no_controls(has_more)
-                    {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(*span),
-                            "pagination field name cannot be empty or contain control characters",
-                        ));
-                    }
-                }
-                PagesSpec::Cursor {
-                    param,
-                    items,
-                    next,
-                    max_pages,
-                    ..
-                } => {
-                    parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if !has_no_controls(param) || !has_no_controls(items) || !has_no_controls(next)
-                    {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(*span),
-                            "pagination field name cannot be empty or contain control characters",
-                        ));
-                    }
-                }
-                PagesSpec::LinkHeader {
-                    items, max_pages, ..
-                } => {
-                    parse_pos_usize(&max_pages.raw, Some(max_pages.span))?;
-                    if !has_no_controls(items) {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(*span),
-                            "items key cannot be empty or contain control characters",
-                        ));
-                    }
-                }
-                _ => (),
-            }
-            if let Some(tags) = allows {
-                check_allows(ctx, tags)?;
             }
         }
     }

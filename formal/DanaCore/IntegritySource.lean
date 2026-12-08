@@ -13,10 +13,7 @@ def trustedRecord (t : TableTy) : Record → Record
 def trustedInput (s : Source) (a b : Input) : Prop :=
   s.ty.accepted.membership.trust = .trusted →
     (inputRecords a).map (trustedRecord s.ty.accepted) =
-      (inputRecords b).map (trustedRecord s.ty.accepted) ∧
-    match s.ty.adapter,a,b with
-    | .https ..,.pagesInput _ pa,.pagesInput _ pb => pa.map Page.metadata = pb.map Page.metadata
-    | _,_,_ => True
+      (inputRecords b).map (trustedRecord s.ty.accepted)
 
 def trustedInputs : List Source → List Input → List Input → Prop
   | [],[],[] => True
@@ -101,11 +98,6 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
         let a := s.ty.accepted.all
         let outcome := admissionOutcome s
         require (a.within p.tags && s.ty.accepted.outcome == outcome)
-        if let .https host path _ mode _ := s.ty.adapter then
-          require (!host.isEmpty && path.startsWith "/" && match mode with
-            | .single _ => true
-            | .pageNumber _ size _ _ cap => size > 0 && cap > 0
-            | .cursor _ _ _ cap | .linkHeader _ cap => cap > 0)
         for k in s.keys do
           require (!k.isEmpty)
           discard <| s.ty.accepted.labels k
@@ -116,14 +108,10 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
             col.label.join s.ty.accepted.order == s.ty.accepted.order)) && col.risk != Risk.fannedOut && (!col.person || !col.ty.nullable))
           if let some e := col.predicate then require (validExpr s.ty.accepted.fields e && e.ty == (⟨.bool,false⟩ : ScalarTy))
         if let some c := ctx then
-          let target := match s.ty.adapter with
-            | .db d n => some (Target.db d n)
-            | .file path => some (Target.file path)
-            | .https .. => none
-          match target with
-          | none => discard <| httpsKeys c s.ty.adapter outcome
-          | some x =>
-            unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw Code.denied) = .ok () →
+          let x := match s.ty.adapter with
+            | .db d n => Target.db d n
+            | .file path => Target.file path
+          unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw Code.denied) = .ok () →
       (s.columns.map Column.name).Nodup ∧
       (db = true → ∃ ol, s.ty.accepted.labels (s.keys.headD s.ty.accepted.names) = .ok ol ∧
         s.ty.accepted.order.join ol = s.ty.accepted.order) ∧
@@ -149,20 +137,10 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
             col.label.join s.ty.accepted.order == s.ty.accepted.order)) && col.risk != Risk.fannedOut && (!col.person || !col.ty.nullable))
           if let some e := col.predicate then require (validExpr s.ty.accepted.fields e && e.ty == (⟨.bool,false⟩ : ScalarTy))
         if let some c := ctx then
-          let target := match s.ty.adapter with
-            | .db d n => some (Target.db d n)
-            | .file path => some (Target.file path)
-            | .https .. => none
-          match target with
-          | none => discard <| httpsKeys c s.ty.adapter (admissionOutcome s)
-          | some x =>
-            unless c.grants.any (fun | .allowRead y ts => x == y && s.ty.accepted.all.within ts | _ => false) do throw Code.denied) = .ok () := by
-      cases had : s.ty.adapter with
-      | db _ _ | file _ => simpa [had] using hdo
-      | https _ _ _ _ _ =>
-        simp only [had] at hdo
-        obtain ⟨_,_,hdo⟩ := ok_bind hdo
-        simpa [had] using hdo
+          let x := match s.ty.adapter with
+            | .db d n => Target.db d n
+            | .file path => Target.file path
+          unless c.grants.any (fun | .allowRead y ts => x == y && s.ty.accepted.all.within ts | _ => false) do throw Code.denied) = .ok () := hdo
     obtain ⟨_,_,hpost⟩ := ok_bind hpost
     have hcols_fn : ∀ (cs : List Column),
         (forIn cs PUnit.unit fun (col : Column) _ => do
@@ -498,7 +476,7 @@ theorem admitRows_trust {p : Program} {i : Nat} {s : Source} {ctx : Option Conte
     cases ha : s.ty.adapter <;> simp [ha] at hbq
     all_goals subst hbq; exact fun h => by simp [trustLevel,hm] at h
   | trusted =>
-    obtain ⟨hmap,_⟩ := ht hm
+    have hmap := ht hm
     cases ha : s.ty.adapter with
     | db d tbl =>
       have hdb : (match s.ty.adapter with | .db .. => true | _ => false) = true := by simp [ha]
@@ -513,12 +491,6 @@ theorem admitRows_trust {p : Program} {i : Nat} {s : Source} {ctx : Option Conte
       have hreq := non_db_records_eq hchk hndb hm hmap
       rw [hreq] at h₁; rw [h₁] at h₂; cases h₂
       exact ⟨projTable_refl trustLevel _ _,fun _ _ => projTable_refl trustLevel _ _⟩
-    | https host path cred mode keys =>
-      have hndb : (match s.ty.adapter with | .db .. => true | _ => false) = false := by simp [ha]
-      have hreq := non_db_records_eq hchk hndb hm hmap
-      rw [hreq] at h₁; rw [h₁] at h₂; cases h₂
-      exact ⟨projTable_refl trustLevel _ _,fun _ _ => projTable_refl trustLevel _ _⟩
-
 private theorem constraintFailure_eq {fs : List Field} {r₁ r₂ : List Value} {cs : List Column}
     (hal₁ : aligned fs r₁) (hal₂ : aligned fs r₂)
     (heq : projRow trustLevel fs r₁ = projRow trustLevel fs r₂)
@@ -749,8 +721,7 @@ theorem admitRows_control_eq {p : Program} {i : Nat} {s : Source} {ctx : Option 
     cases ha : s.ty.adapter <;> simp [ha] at hctrl
     · exact ((trust_join_eq _ _).mp hctrl.1.1).1
     · exact ((trust_join_eq _ _).mp hctrl).1
-    · exact ((trust_join_eq _ _).mp hctrl).1
-  obtain ⟨hmap,_⟩ := ht hm
+  have hmap := ht hm
   cases ha : s.ty.adapter with
   | db d tbl =>
     have hdb : (match s.ty.adapter with | .db .. => true | _ => false) = true := by simp [ha]
@@ -775,14 +746,4 @@ theorem admitRows_control_eq {p : Program} {i : Nat} {s : Source} {ctx : Option 
     | ok pair =>
       exact Or.inr ⟨pair.1,pair.2,pair.1,pair.2,rfl,rfl,
         projTable_refl trustLevel _ _,fun _ _ => projTable_refl trustLevel _ _⟩
-  | https host path cred mode keys =>
-    have hndb : (match s.ty.adapter with | .db .. => true | _ => false) = false := by simp [ha]
-    have hreq := non_db_records_eq hchk hndb hm hmap
-    rw [hreq]
-    cases had : admitRows s (inputRecords b) with
-    | error e => exact Or.inl ⟨e,rfl,rfl⟩
-    | ok pair =>
-      exact Or.inr ⟨pair.1,pair.2,pair.1,pair.2,rfl,rfl,
-        projTable_refl trustLevel _ _,fun _ _ => projTable_refl trustLevel _ _⟩
-
 end DanaCore

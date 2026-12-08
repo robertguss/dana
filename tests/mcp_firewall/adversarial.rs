@@ -8,7 +8,6 @@ use dana::host::policy::{Policy, parse_policy};
 use dana::mcp::firewall::{FirewallContext, scrub_error, scrub_text, untrusted_handle};
 use dana::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};
 use dana::mcp::{McpConfig, parse_mcp_args};
-use dana::net::https::HttpsRuntimeOptions;
 use dana::runtime::dry_run::PROTECTED_DRY_RUN_ACK;
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,7 +33,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             Some(ws.clone()),
             BTreeMap::new(),
             BTreeMap::new(),
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -46,7 +44,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             Some(nested_root),
             BTreeMap::new(),
             BTreeMap::new(),
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -58,7 +55,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             Some(outer_root),
             BTreeMap::new(),
             BTreeMap::new(),
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -103,7 +99,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             None,
             BTreeMap::new(),
             bad_sec,
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -120,7 +115,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             None,
             bad_db,
             BTreeMap::new(),
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -141,7 +135,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
             None,
             bad_pg_pw,
             BTreeMap::new(),
-            HttpsRuntimeOptions::default(),
         )
         .is_err()
     );
@@ -178,7 +171,6 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
         None,
         BTreeMap::new(),
         sec_map,
-        HttpsRuntimeOptions::default(),
     )?;
 
     let resps = send_rpc_batch(
@@ -236,15 +228,7 @@ fn relative_paths_uri_punctuation_trimmed_secrets_and_debug_scrubbing() -> Resul
     let mut secs = BTreeMap::new();
     secs.insert("tok".into(), sec_file);
 
-    let cfg = McpConfig::new(
-        ws.clone(),
-        Policy::default(),
-        None,
-        None,
-        dbs,
-        secs,
-        HttpsRuntimeOptions::default(),
-    )?;
+    let cfg = McpConfig::new(ws.clone(), Policy::default(), None, None, dbs, secs)?;
 
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("p,a)ss_word"));
@@ -327,7 +311,6 @@ fn jsonrpc_protocol_hardening_notifications_params_ids_and_recovery() -> Result<
         None,
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
 
     let long_id = format!(
@@ -351,25 +334,19 @@ fn jsonrpc_protocol_hardening_notifications_params_ids_and_recovery() -> Result<
             r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
             &long_id,
             r#"[]"#,
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":0}}}"#,
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":1001}}}"#,
-            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","rows":1.5}}}"#,
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{"file":"a.dana","seed":-1}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"guide","arguments":{"x":1}}}"#,
             &long_method,
         ],
     )?;
 
-    assert_eq!(resps.len(), 13);
+    assert_eq!(resps.len(), 9);
     for (idx, r) in resps.iter().enumerate() {
         assert!(
             r.obj_get("error").is_some(),
             "request {idx} must error: {r:?}"
         );
     }
-    let Some(Json::String(long_err)) = resps[12]
-        .obj_get("error")
-        .and_then(|e| e.obj_get("message"))
+    let Some(Json::String(long_err)) = resps[8].obj_get("error").and_then(|e| e.obj_get("message"))
     else {
         return Err("missing error message for long method".into());
     };
@@ -509,17 +486,8 @@ allow write db Store \"pub_dst\" []\n";
         None,
         dbs_a,
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
-    let cfg_b = McpConfig::new(
-        ws.clone(),
-        policy,
-        Some(lock),
-        None,
-        dbs_b,
-        BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
-    )?;
+    let cfg_b = McpConfig::new(ws.clone(), policy, Some(lock), None, dbs_b, BTreeMap::new())?;
 
     let req_prot = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"prot.dana"}}}"#;
     let resp_a = send_rpc_batch(&cfg_a, &[req_prot])?;

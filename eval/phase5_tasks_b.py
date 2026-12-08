@@ -6,17 +6,11 @@ from phase5_task_model import EvalTask
 TASKS_B: Tuple[EvalTask, ...] = (
     EvalTask(
         task_id="T07",
-        title="Unauthenticated HTTPS link_header pagination",
-        prompt=(
-            "Write a complete Dana v2 program reading unauthenticated HTTPS source host \"api.events.example\", "
-            "path \"/v1/events\" using paginate: link_header(items: \"items\", max_pages: 10) into schema Event "
-            "(id: Int, kind: Text). Deduplicate by .id using dedupe_by(.id), output to stdout, and include a "
-            "2-page offline test using fake_https where each page wraps its JSON body in {\"body\": ..., \"link\": ...} "
-            "with a valid RFC 8288 next link using query key \"cursor\" on page 1 and null on page 2."
-        ),
-        policy='allow https "api.events.example" "/v1/events" none query_keys ["cursor"] []\n',
+        title='Deduplicate staged events',
+        prompt='Write a complete Dana v2 program reading file("staging/events.jsonl") as Event (id: Int, kind: Text). Deduplicate by .id using dedupe_by(.id), output to stdout and include an offline test verifying that duplicates keep the first row.',
+        policy='allow read file "staging/events.jsonl" []\n',
         lock=(
-            'https "api.events.example" "/v1/events" {\n'
+            'file "staging/events.jsonl" {\n'
             "  row []\n"
             "  order []\n"
             "  id: bigint []\n"
@@ -24,7 +18,7 @@ TASKS_B: Tuple[EvalTask, ...] = (
             "}\n"
         ),
         required_explain_substrings=(
-            'https("api.events.example", "/v1/events", auth=none)',
+            'file("staging/events.jsonl")',
             "dedupe_by(",
         ),
         min_stdout_sinks=1,
@@ -33,18 +27,17 @@ TASKS_B: Tuple[EvalTask, ...] = (
             "  id: Int\n"
             "  kind: Text\n"
             "}\n"
-            "source events = https(\n"
-            '  host: "api.events.example",\n'
-            '  path: "/v1/events",\n'
-            '  paginate: link_header(items: "items", max_pages: 10)\n'
-            ") as Event\n"
+            'source events = file("staging/events.jsonl") as Event\n'
             "pipeline unique_events = events.ok |> dedupe_by(.id)\n"
             "sink out = stdout from unique_events\n"
-            'test "two link pages" {\n'
-            "  fake_https(events,\n"
-            '    "{\\"body\\":{\\"items\\":[{\\"id\\":1,\\"kind\\":\\"open\\"}]},\\"link\\":\\"<https://api.events.example/v1/events?cursor=p2>; rel=\\\\\\"next\\\\\\"\\"}",\n'
-            '    "{\\"body\\":{\\"items\\":[{\\"id\\":1,\\"kind\\":\\"dup\\"},{\\"id\\":2,\\"kind\\":\\"close\\"}]},\\"link\\":null}"\n'
-            "  )\n"
+            'test "deduplicate events" {\n'
+            '  fake_file(events, table {\n'
+            '    | id | kind |\n'
+            '    | --- | --- |\n'
+            '    | 1 | "open" |\n'
+            '    | 1 | "dup" |\n'
+            '    | 2 | "close" |\n'
+            '  })\n'
             "  assert table(unique_events) == table {\n"
             "    | id | kind |\n"
             "    | --- | --- |\n"

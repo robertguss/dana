@@ -3,7 +3,7 @@ forbid manual_declassify
 allow read file "expenses.csv" []
 allow read db Seminary "students" [pii, ferpa]
 allow read db Seminary "enrollments" [pii, ferpa]
-allow https "api.populiweb.com" "/v2/students" "registrar_token" [pii, ferpa]
+allow read file "staging/registrar_students.jsonl" [pii, ferpa]
 allow write db Seminary "students" [pii, ferpa]
 allow write file "reports/enrollment.parquet" [pii, ferpa]
 allow write file "reports/rejected.jsonl" [pii, ferpa]

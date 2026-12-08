@@ -7,70 +7,19 @@ use crate::host::sanitize_display;
 use crate::ir::integrity::job_outcome;
 use crate::ir::{Adapter, Destination, Field, Label, Op, Program, Risk, Trust, hex};
 use crate::plan::{StepDecision, analyze_program};
-use crate::runtime::args::load_host_policy_and_lock;
+use crate::runtime::args::parse_source_args;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
 
 pub fn explain_cli(rest: &[String]) -> Result<(), String> {
-    let (file, policy, lock) = parse_explain_args(rest)?;
+    let (file, policy, lock) = parse_source_args(rest, "explain")?;
     let bytes =
         fs::read(&file).map_err(|e| format!("failed to read file {}: {e}", file.display()))?;
     let out = explain_source(&bytes, &policy, lock.as_ref())?;
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(|e| format!("write error: {e}"))
-}
-
-fn parse_explain_args(rest: &[String]) -> Result<(PathBuf, Policy, Option<SchemaLock>), String> {
-    let mut policy_paths: Vec<PathBuf> = Vec::new();
-    let mut lock_path: Option<PathBuf> = None;
-    let mut file: Option<PathBuf> = None;
-
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
-                policy_paths.push(PathBuf::from(val));
-            }
-            "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
-            }
-            arg if arg.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{}' for dana explain",
-                    sanitize_display(arg)
-                ));
-            }
-            arg => {
-                if file.is_some() {
-                    return Err(format!(
-                        "unexpected extra argument '{}'",
-                        sanitize_display(arg)
-                    ));
-                }
-                file = Some(PathBuf::from(arg));
-            }
-        }
-        i += 1;
-    }
-    let file =
-        file.ok_or_else(|| "usage: dana explain [--policy PATH]... [--lock PATH] FILE".to_owned())?;
-
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
-    Ok((file, maybe_policy.unwrap_or_default(), lock))
 }
 
 pub fn explain_source(
@@ -99,7 +48,7 @@ fn render_explain(
 ) -> String {
     let mut out = String::new();
     let outcome = job_outcome(program);
-    let protected = !outcome.within(&Vec::new()) || !context.4.is_empty();
+    let protected = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
 
     let _ = writeln!(out, "digest: {}", hex(digest));
     let _ = writeln!(
@@ -110,46 +59,39 @@ fn render_explain(
     );
 
     out.push_str("\nsources:\n");
-    if program.1.is_empty() {
+    if program.sources.is_empty() {
         out.push_str("  (none)\n");
     } else {
-        for (si, src) in program.1.iter().enumerate() {
-            let adapter = match &src.1.0 {
+        for (si, src) in program.sources.iter().enumerate() {
+            let adapter = match &src.ty.0 {
                 Adapter::Db(conn, tbl) => format!("db({conn}, \"{}\")", sanitize_display(tbl)),
                 Adapter::File(path) => format!("file(\"{}\")", sanitize_display(path)),
-                Adapter::Https(host, path, cred, _, _) => {
-                    let c = cred.as_deref().map_or_else(
-                        || "none".to_owned(),
-                        |k| format!("secret(\"{}\")", sanitize_display(k)),
-                    );
-                    format!(
-                        "https(\"{}\", \"{}\", auth={c})",
-                        sanitize_display(host),
-                        sanitize_display(path)
-                    )
-                }
             };
-            let keys = fmt_keys(&src.3);
+            let keys = fmt_keys(&src.keys);
             let _ = writeln!(
                 out,
                 "  s{si} {}: {adapter} row={} order={} outcome={} keys={keys} fields={}",
-                sanitize_display(&src.0),
-                fmt_label(&src.1.1.1),
-                fmt_label(&src.1.1.2),
-                fmt_label(&src.1.1.4),
-                fmt_fields(&src.1.1.0),
+                sanitize_display(&src.name),
+                fmt_label(&src.ty.1.membership),
+                fmt_label(&src.ty.1.order),
+                fmt_label(&src.ty.1.outcome),
+                fmt_fields(&src.ty.1.fields),
             );
         }
     }
 
     out.push_str("\nplan:\n");
-    if program.2.is_empty() {
+    if program.plans.is_empty() {
         out.push_str("  (none)\n");
     } else {
-        for (pi, plan) in program.2.iter().enumerate() {
+        for (pi, plan) in program.plans.iter().enumerate() {
             let op_desc = fmt_op_static(&plan.1);
-            let keys = fmt_keys(&plan.0.3.0);
-            let singleton = if plan.0.3.1 { " singleton" } else { "" };
+            let keys = fmt_keys(&plan.0.grain.keys);
+            let singleton = if plan.0.grain.singleton {
+                " singleton"
+            } else {
+                ""
+            };
             let exec = match analysis.step_decisions.get(pi) {
                 Some(StepDecision::Pushed {
                     group_root,
@@ -167,10 +109,10 @@ fn render_explain(
             let _ = writeln!(
                 out,
                 "  p{pi}: {op_desc} | row={} order={} outcome={} | fields={} | keys={keys}{singleton} | {exec}",
-                fmt_label(&plan.0.1),
-                fmt_label(&plan.0.2),
-                fmt_label(&plan.0.4),
-                fmt_fields(&plan.0.0),
+                fmt_label(&plan.0.membership),
+                fmt_label(&plan.0.order),
+                fmt_label(&plan.0.outcome),
+                fmt_fields(&plan.0.fields),
             );
         }
     }
@@ -197,7 +139,7 @@ fn render_explain(
 
     out.push_str("\nreleases:\n");
     let mut any_release = false;
-    for (pi, plan) in program.2.iter().enumerate() {
+    for (pi, plan) in program.plans.iter().enumerate() {
         let kind = match &plan.1 {
             Op::Redact(_, cols) => Some(("redact", cols.join(","))),
             Op::Pseudonymize(_, col, key, ver) => Some((
@@ -225,7 +167,7 @@ fn render_explain(
         if let Some((reason_kind, detail)) = kind {
             any_release = true;
             let approved: Vec<String> = context
-                .4
+                .approvals
                 .iter()
                 .filter(|a| a.0 == pi)
                 .map(|a| format!("{} [{}]", sanitize_display(&a.1), a.2.join(", ")))
@@ -236,7 +178,7 @@ fn render_explain(
                 approved.join("; ")
             };
             let coarser: Vec<String> = context
-                .5
+                .coarser
                 .iter()
                 .filter(|c| c.0 == pi)
                 .flat_map(|c| c.1.iter().cloned())
@@ -257,11 +199,11 @@ fn render_explain(
     }
 
     out.push_str("\nsinks:\n");
-    if program.3.is_empty() {
+    if program.sinks.is_empty() {
         out.push_str("  (none)\n");
     } else {
-        for (si, sink) in program.3.iter().enumerate() {
-            let dest = match &sink.1.0 {
+        for (si, sink) in program.sinks.iter().enumerate() {
+            let dest = match &sink.ty.0 {
                 Destination::Stdout => "stdout".to_owned(),
                 Destination::File(path, priv_flag, san_flag) => format!(
                     "file(\"{}\", private={priv_flag}, sanitize_formulas={san_flag})",
@@ -273,19 +215,19 @@ fn render_explain(
                     keys.join(", ")
                 ),
             };
-            let allows = sink.1.2.join(", ");
-            let eff_lbl = sink.1.1.all().join(&outcome);
-            let needs_export = match &sink.1.0 {
+            let allows = sink.ty.2.join(", ");
+            let eff_lbl = sink.ty.1.all().join(&outcome);
+            let needs_export = match &sink.ty.0 {
                 Destination::Stdout => protected,
                 Destination::File(..) | Destination::DbUpsert(..) => {
-                    !eff_lbl.0.is_empty() || !context.4.is_empty()
+                    !eff_lbl.tags.is_empty() || !context.approvals.is_empty()
                 }
             };
             let _ = writeln!(
                 out,
                 "  k{si} {}: {dest} from p{} allows=[{allows}] effective={} export_gate={}",
-                sanitize_display(&sink.0),
-                sink.2,
+                sanitize_display(&sink.name),
+                sink.plan,
                 fmt_label(&eff_lbl),
                 if needs_export {
                     "required"
@@ -300,23 +242,23 @@ fn render_explain(
 }
 
 fn fmt_label(l: &Label) -> String {
-    let trust = match l.1 {
+    let trust = match l.trust {
         Trust::Trusted => "trusted",
         Trust::Untrusted => "untrusted",
     };
-    format!("[{}]:{trust}", l.0.join(","))
+    format!("[{}]:{trust}", l.tags.join(","))
 }
 
 fn fmt_fields(fields: &[Field]) -> String {
     let parts: Vec<String> = fields
         .iter()
         .map(|f| {
-            let risk = match f.3.0 {
+            let risk = match f.grain.risk {
                 Risk::Current => "",
                 Risk::FannedOut => "(fanned-out)",
                 Risk::NonAdditive => "(non-additive)",
             };
-            format!("{}:{}{risk}", f.0, fmt_label(&f.2))
+            format!("{}:{}{risk}", f.name, fmt_label(&f.label))
         })
         .collect();
     format!("[{}]", parts.join(", "))

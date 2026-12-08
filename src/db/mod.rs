@@ -104,6 +104,7 @@ pub struct PostgresUri {
     pub sslrootcert: Option<String>,
     pub search_path: Option<String>,
     pub connect_timeout_secs: Option<u64>,
+    pub io_timeout_secs: Option<u64>,
 }
 
 impl PartialEq for PostgresUri {
@@ -122,6 +123,7 @@ impl PartialEq for PostgresUri {
             && self.sslrootcert == other.sslrootcert
             && self.search_path == other.search_path
             && self.connect_timeout_secs == other.connect_timeout_secs
+            && self.io_timeout_secs == other.io_timeout_secs
     }
 }
 
@@ -142,6 +144,7 @@ impl fmt::Debug for PostgresUri {
             .field("sslrootcert", &self.sslrootcert)
             .field("search_path", &self.search_path)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("io_timeout_secs", &self.io_timeout_secs)
             .finish()
     }
 }
@@ -260,6 +263,7 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
     let mut sslrootcert: Option<String> = None;
     let mut search_path: Option<String> = None;
     let mut connect_timeout_secs: Option<u64> = None;
+    let mut io_timeout_secs: Option<u64> = None;
     let mut password_file: Option<PathBuf> = None;
     let mut seen_params: BTreeSet<String> = BTreeSet::new();
 
@@ -290,6 +294,15 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
                         return Err("connect_timeout must be at least 1 second".into());
                     }
                     connect_timeout_secs = Some(secs);
+                }
+                "io_timeout" => {
+                    let secs = val
+                        .parse::<u64>()
+                        .map_err(|_| "invalid io_timeout in PostgreSQL URI".to_owned())?;
+                    if secs == 0 {
+                        return Err("io_timeout must be at least 1 second".into());
+                    }
+                    io_timeout_secs = Some(secs);
                 }
                 "search_path" => {
                     if val.is_empty() {
@@ -375,6 +388,7 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         sslrootcert,
         search_path,
         connect_timeout_secs,
+        io_timeout_secs,
     })
 }
 

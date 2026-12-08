@@ -45,22 +45,6 @@ pub fn format_lock(lock: &SchemaLock) -> String {
         write_entry_block(&mut out, entry);
     }
 
-    let mut https: Vec<(&(String, String), &EntryLock)> = lock.https.iter().collect();
-    https.sort_by_key(|((h, p), _)| (quote(h), quote(p)));
-    for ((host, path), entry) in https {
-        if !first_section {
-            out.push('\n');
-        }
-        first_section = false;
-        let _ = write!(
-            out,
-            "https {} {} ",
-            format_dana_string(host),
-            format_dana_string(path)
-        );
-        write_entry_block(&mut out, entry);
-    }
-
     out
 }
 
@@ -185,6 +169,12 @@ fn write_col_line(out: &mut String, col: &ColLock) {
         format_dana_string(&col.name)
     };
     let nt_str = native_type_spelling(col.native_type);
+    let modifier = match col.native_type {
+        NativeType::NumericSized { precision, scale } => format!("({precision},{scale})"),
+        NativeType::TimestamptzSized(precision) => format!("({precision})"),
+        NativeType::TextSized(max_len) => format!("({max_len})"),
+        _ => String::new(),
+    };
     let qmark = if col.nullable { "?" } else { "" };
     let mut items = sort_dedup_tags(&col.tags);
     let mut attrs: BTreeSet<&'static str> = BTreeSet::new();
@@ -208,7 +198,11 @@ fn write_col_line(out: &mut String, col: &ColLock) {
     for a in sorted_attrs {
         items.push(a.to_owned());
     }
-    let _ = writeln!(out, "  {col_name}: {nt_str}{qmark} [{}]", items.join(", "));
+    let _ = writeln!(
+        out,
+        "  {col_name}: {nt_str}{modifier}{qmark} [{}]",
+        items.join(", ")
+    );
 }
 
 #[must_use]
@@ -216,15 +210,16 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
     match nt {
         NativeType::Bigint => "bigint",
         NativeType::Integer => "integer",
-        NativeType::Numeric => "numeric",
+        NativeType::Smallint => "smallint",
+        NativeType::Numeric | NativeType::NumericSized { .. } => "numeric",
         NativeType::Double => "double",
         NativeType::Real => "real",
         NativeType::Boolean => "boolean",
-        NativeType::Text => "text",
+        NativeType::Text | NativeType::TextSized(_) => "text",
         NativeType::Blob => "blob",
         NativeType::Bytea => "bytea",
         NativeType::Date => "date",
-        NativeType::Timestamptz => "timestamptz",
+        NativeType::Timestamptz | NativeType::TimestamptzSized(_) => "timestamptz",
         NativeType::DurationUs => "duration_us",
     }
 }

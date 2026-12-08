@@ -91,8 +91,8 @@ impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
 }
 impl Value {
     pub fn valid(&self) -> bool {
-        match (&self.0.0, &self.1) {
-            (_, Payload::None) => self.0.1,
+        match (&self.0.base, &self.1) {
+            (_, Payload::None) => self.0.nullable,
             (Base::Int, Payload::Int(_))
             | (Base::Bool, Payload::Bool(_))
             | (Base::Text, Payload::Text(_))
@@ -118,7 +118,7 @@ impl Wire for Value {
             r.tag("none")?;
             Payload::None
         } else {
-            match ty.0 {
+            match ty.base {
                 Base::Int => Payload::Int(r.read()?),
                 Base::Decimal => Payload::Decimal(r.read()?),
                 Base::Bool => Payload::Bool(r.read()?),
@@ -167,9 +167,7 @@ fn keys(xs: &[Key]) -> String {
     list(v)
 }
 mod expr;
-mod types0;
-mod types1;
-mod types2;
+mod types;
 fn ordered(mut xs: Vec<String>) -> String {
     xs.sort();
     xs.dedup();

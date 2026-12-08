@@ -17,17 +17,13 @@ use std::fs;
 #[test]
 fn remaining_joins_distinct_and_all_null_window_prefix_four_way()
 -> Result<(), Box<dyn std::error::Error>> {
-    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
-        return Ok(());
-    };
+    let pg = EphemeralPostgres::start_or_skip()?;
     let dir = temp_dir("extra_way")?;
     let sqlite_path = dir.join("extra.sqlite");
     let sq = SqliteConn::open_nofollow(
         sqlite_path.to_str().ok_or("non-utf8")?,
         SqliteOpenMode::ReadWriteCreate,
     )?;
-    let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
-    let mut pgc = PostgresClient::connect(&pg_uri)?;
 
     sq.execute_batch(
         "CREATE TABLE parents (pid INTEGER PRIMARY KEY NOT NULL, ptag TEXT NOT NULL);\
@@ -35,35 +31,39 @@ fn remaining_joins_distinct_and_all_null_window_prefix_four_way()
          CREATE TABLE children (cid INTEGER PRIMARY KEY NOT NULL, pid INTEGER, amt INTEGER);\
          INSERT INTO children VALUES (10, 1, NULL), (11, 1, NULL), (12, 1, 5), (13, 1, 6), (14, NULL, 9);",
     )?;
-    pgc.execute(
-        "CREATE TABLE parents (pid BIGINT PRIMARY KEY NOT NULL, ptag TEXT NOT NULL)",
-        &[],
-    )?;
-    for (pid, ptag) in [(1i64, "P1"), (2, "P2"), (3, "P3")] {
+    if let Some(pg) = &pg {
+        let pg_uri = parse_postgres_uri(&pg.uri_verify_full())?;
+        let mut pgc = PostgresClient::connect(&pg_uri)?;
         pgc.execute(
-            "INSERT INTO parents VALUES ($1, $2)",
-            &[SqlParam::Int(pid), SqlParam::Text(ptag.to_owned())],
+            "CREATE TABLE parents (pid BIGINT PRIMARY KEY NOT NULL, ptag TEXT NOT NULL)",
+            &[],
         )?;
-    }
-    pgc.execute(
-        "CREATE TABLE children (cid BIGINT PRIMARY KEY NOT NULL, pid BIGINT, amt BIGINT)",
-        &[],
-    )?;
-    for (cid, pid, amt) in [
-        (10i64, Some(1i64), None),
-        (11, Some(1), None),
-        (12, Some(1), Some(5i64)),
-        (13, Some(1), Some(6)),
-        (14, None, Some(9)),
-    ] {
+        for (pid, ptag) in [(1i64, "P1"), (2, "P2"), (3, "P3")] {
+            pgc.execute(
+                "INSERT INTO parents VALUES ($1, $2)",
+                &[SqlParam::Int(pid), SqlParam::Text(ptag.to_owned())],
+            )?;
+        }
         pgc.execute(
-            "INSERT INTO children VALUES ($1, $2, $3)",
-            &[
-                SqlParam::Int(cid),
-                pid.map_or(SqlParam::Null, SqlParam::Int),
-                amt.map_or(SqlParam::Null, SqlParam::Int),
-            ],
+            "CREATE TABLE children (cid BIGINT PRIMARY KEY NOT NULL, pid BIGINT, amt BIGINT)",
+            &[],
         )?;
+        for (cid, pid, amt) in [
+            (10i64, Some(1i64), None),
+            (11, Some(1), None),
+            (12, Some(1), Some(5i64)),
+            (13, Some(1), Some(6)),
+            (14, None, Some(9)),
+        ] {
+            pgc.execute(
+                "INSERT INTO children VALUES ($1, $2, $3)",
+                &[
+                    SqlParam::Int(cid),
+                    pid.map_or(SqlParam::Null, SqlParam::Int),
+                    amt.map_or(SqlParam::Null, SqlParam::Int),
+                ],
+            )?;
+        }
     }
 
     let make_lock = |engine: &str| {
@@ -163,18 +163,20 @@ sink s6 = stdout from win_null
         sq_lock,
         sqlite_path.to_string_lossy().into_owned(),
     )?;
-    let (vm_pg, pg_out) = run_live_both_modes(
-        &dir,
-        "ex_pg",
-        src,
-        policy_src,
-        pg_lock,
-        pg.uri_verify_full(),
-    )?;
     assert_eq!(oracle, vm_sq);
     assert_eq!(vm_sq, sq_out);
-    assert_eq!(sq_out, vm_pg);
-    assert_eq!(vm_pg, pg_out);
+    if let Some(pg) = &pg {
+        let (vm_pg, pg_out) = run_live_both_modes(
+            &dir,
+            "ex_pg",
+            src,
+            policy_src,
+            pg_lock,
+            pg.uri_verify_full(),
+        )?;
+        assert_eq!(sq_out, vm_pg);
+        assert_eq!(vm_pg, pg_out);
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

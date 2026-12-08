@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 pub mod ast;
-pub mod doubles;
-pub mod fake;
+mod doubles;
 pub mod format;
 pub mod grain;
-pub mod integrity;
 pub mod json;
 pub mod lexer;
 pub mod literal;
@@ -17,7 +15,7 @@ pub mod types;
 
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
-    ir::{Context, Environment, Program, Request, Result as EvalResult},
+    ir::{Context, Environment, Program, Request},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,15 +100,23 @@ pub fn line_col(text: &str, byte_offset: usize) -> (usize, usize) {
 pub struct CheckedUnit {
     pub program: Program,
     pub context: Context,
-    pub test_envs: Vec<Environment>,
     pub digest: crate::ir::Digest,
 }
 
 impl CheckedUnit {
+    pub fn fixture_environments(&self) -> Vec<Environment> {
+        doubles::build_test_envs(&self.program)
+    }
+
     pub fn to_request(&self, live_env: Environment, allow_export: bool) -> Request {
         let mut ctx = self.context.clone();
-        ctx.2 = allow_export;
-        Request(self.program.clone(), ctx, live_env, self.test_envs.clone())
+        ctx.export_enabled = allow_export;
+        Request {
+            program: self.program.clone(),
+            context: ctx,
+            live: live_env,
+            tests: self.fixture_environments(),
+        }
     }
 }
 
@@ -135,29 +141,34 @@ pub fn format_source(bytes: &[u8]) -> Result<String, Diagnostic> {
     Ok(format::format_program(&ast))
 }
 
-pub fn fake_source(bytes: &[u8], rows: usize, seed: u64) -> Result<String, Diagnostic> {
-    let ast = parse_source(bytes)?;
-    fake::generate(&ast, rows, seed)
-}
-
 pub fn check_source(
     bytes: &[u8],
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<CheckedUnit, Diagnostic> {
+    let mut unit = check_source_with_export(bytes, policy, lock, true)?;
+    unit.context.export_enabled = false;
+    Ok(unit)
+}
+
+pub fn check_source_with_export(
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    allow_export: bool,
+) -> Result<CheckedUnit, Diagnostic> {
     let text = decode_source(bytes)?;
     let ast = parser::parse(lexer::lex(text)?)?;
     let resolved = resolve::resolve(&ast)?;
     let pre = lower::lower_pre_clearance(text, &ast, &resolved, policy, lock)?;
-    let mut checked = privacy::check_and_clear(pre, policy, lock)?;
-    integrity::check(&checked, policy)?;
-    grain::check(&checked.program, &checked.meta)?;
-    policy::check_and_finalize(&mut checked, policy, lock)?;
-    let test_envs = doubles::build_test_envs(&ast, &checked.program, &checked.context)?;
+    let mut checked = privacy::apply_releases(pre, policy)?;
+    checked.context.export_enabled = allow_export;
+    crate::ir::check::check_detailed(&checked.program, Some(&checked.context))
+        .map_err(|(node, err)| policy::check_diagnostic(&checked, node, err))?;
+    policy::verify_destination_locks(&checked, lock)?;
     Ok(CheckedUnit {
         program: checked.program,
         context: checked.context,
-        test_envs,
         digest: checked.digest,
     })
 }
@@ -168,29 +179,23 @@ pub fn run_tests(
     lock: Option<&SchemaLock>,
 ) -> Result<TestSummary, Diagnostic> {
     let unit = check_source(bytes, policy, lock)?;
-    let mut events = Vec::new();
-    let res = crate::oracle::eval_tests(&unit.program, &unit.context, unit.test_envs, &mut events);
-    let total = unit.program.4.len();
-    let empty_tags = Vec::new();
-    match res {
-        EvalResult::Ok(_, _, _, ref passes) if passes.iter().all(|&b| b) => Ok(TestSummary {
-            passed: total,
-            protected: !crate::ir::integrity::job_outcome(&unit.program).within(&empty_tags),
-        }),
-        _ => {
-            let obs = crate::oracle::observer::observe(&unit.program, &res, &empty_tags, true);
-            let msg = match obs {
-                crate::oracle::observer::Transcript::Withheld => {
+    let p = &unit.program;
+    let protected = !crate::ir::integrity::job_outcome(p).within(&vec![]);
+    for test in &p.tests {
+        crate::vm::fixtures::run_fixture(p, test, None, crate::vm::batch::DEFAULT_BATCH_SIZE)
+            .map_err(|code| {
+                let message = if protected {
                     "test execution failed (protected transcript withheld)".to_owned()
-                }
-                crate::oracle::observer::Transcript::Failure(code) => {
+                } else {
                     format!("test execution failed ({})", crate::ir::Wire::render(&code))
-                }
-                _ => "test execution failed".to_owned(),
-            };
-            Err(Diagnostic::new("E0301", None, msg))
-        }
+                };
+                Diagnostic::new("E0301", None, message)
+            })?;
     }
+    Ok(TestSummary {
+        passed: p.tests.len(),
+        protected,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

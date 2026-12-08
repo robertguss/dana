@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use dana::frontend::{CheckedUnit, Diagnostic, check_source, parse_source, run_tests};
+use dana::frontend::{
+    CheckedUnit, Diagnostic, check_source, check_source_with_export, parse_source, run_tests,
+};
 use dana::host::{lock::parse_lock, policy::parse_policy};
 use dana::ir::hex;
 
@@ -162,7 +164,10 @@ table \"people\" {
     let pol_read_only = "allow read db Db \"people\" [pii]\n";
     let uncleared = expect_ok(release_src, pol_read_only, Some(bucket_lock))?;
     assert!(
-        !uncleared.program.3[0].1.1.0[0].2.0.is_empty(),
+        !uncleared.program.sinks[0].ty.1.fields[0]
+            .label
+            .tags
+            .is_empty(),
         "without release approval, band must stay pii"
     );
     let digest_hex = hex(&uncleared.digest);
@@ -182,11 +187,11 @@ table \"people\" {
         ),
         Some(bucket_lock),
     )?;
-    let cleared_ty = &cleared.program.3[0].1.1;
-    assert!(cleared_ty.0[0].2.0.is_empty());
-    assert!(cleared_ty.0[1].2.0.is_empty());
-    assert!(cleared_ty.1.0.is_empty());
-    assert!(cleared_ty.2.0.is_empty());
+    let cleared_ty = &cleared.program.sinks[0].ty.1;
+    assert!(cleared_ty.fields[0].label.tags.is_empty());
+    assert!(cleared_ty.fields[1].label.tags.is_empty());
+    assert!(cleared_ty.membership.tags.is_empty());
+    assert!(cleared_ty.order.tags.is_empty());
 
     let non_blending = "\
 schema Person {
@@ -206,7 +211,12 @@ sink report = stdout from agg
         &format!("{pol_read_only}allow release \"{med_digest}\" \"suppression\" [pii]\n"),
         Some(bucket_lock),
     )?;
-    assert!(!med_unit.program.3[0].1.1.0[0].2.0.is_empty());
+    assert!(
+        !med_unit.program.sinks[0].ty.1.fields[0]
+            .label
+            .tags
+            .is_empty()
+    );
 
     let non_blending_cells = "\
 schema Person {
@@ -367,67 +377,6 @@ sink out = file(\"out.csv\") from safe_cols
         "E0202",
     )?;
 
-    let https_lock = "\
-https \"api.example.org\" \"/items\" {
-  row []
-  order []
-  id: bigint []
-  key(.id)
-}
-";
-    let https_pol = "allow https \"api.example.org\" \"/items\" none query_keys [\"cursor\"] []\n";
-    let link_src = "\
-schema Item {
-  id: Int
-  key(.id)
-}
-source api = https(
-  host: \"api.example.org\",
-  path: \"/items\",
-  paginate: link_header(items: \"items\", max_pages: 5)
-) as Item
-pipeline p = api.ok
-test \"link check\" {
-  fake_https(api, \"{\\\"body\\\":{\\\"items\\\":[{\\\"id\\\":1}]},\\\"link\\\":null}\")
-  assert table(p) == table {
-    | id |
-    | --- |
-    | 1 |
-  }
-}
-";
-    let pol = parse_policy(https_pol.as_bytes()).map_err(|e| e.to_string())?;
-    let lock = parse_lock(https_lock.as_bytes()).map_err(|e| e.to_string())?;
-    assert!(run_tests(link_src.as_bytes(), &pol, Some(&lock)).is_ok());
-
-    let bad_dup_json = link_src.replace("{\\\"id\\\":1}", "{\\\"id\\\":1,\\\"id\\\":2}");
-    assert!(run_tests(bad_dup_json.as_bytes(), &pol, Some(&lock)).is_err());
-
-    let link_header_bad_query = "\
-schema Item {
-  id: Int
-  key(.id)
-}
-source api = https(
-  host: \"api.example.org\",
-  path: \"/items\",
-  paginate: link_header(items: \"items\", max_pages: 5)
-) as Item
-pipeline p = api.ok
-test \"bad query key\" {
-  fake_https(
-    api,
-    \"{\\\"body\\\":{\\\"items\\\":[{\\\"id\\\":1}]},\\\"link\\\":\\\"<https://api.example.org/items?evil=1>; rel=\\\\\\\"next\\\\\\\"\\\"}\",
-    \"{\\\"body\\\":{\\\"items\\\":[]},\\\"link\\\":null}\"
-  )
-  assert table(p) == table {
-    | id |
-    | --- |
-    | 1 |
-  }
-}
-";
-    assert!(run_tests(link_header_bad_query.as_bytes(), &pol, Some(&lock)).is_err());
     Ok(())
 }
 
@@ -637,5 +586,51 @@ test \"leaks withheld\" {
     assert!(rendered.contains("withheld"), "{rendered}");
     assert!(!rendered.contains("alice_secret_address"), "{rendered}");
     assert!(!rendered.contains("different@example.org"), "{rendered}");
+    Ok(())
+}
+
+#[test]
+fn checked_unit_context_is_fail_closed_for_export() -> Result<(), Box<dyn std::error::Error>> {
+    let lock = parse_lock(b"file \"s.csv\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n}\n")
+        .map_err(|e| e.to_string())?;
+    let pol = parse_policy(
+        b"allow read file \"s.csv\" [pii]\nallow write file \"out.parquet\" [pii]\nallow export file \"out.parquet\" [pii]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let src = "\
+schema Row { id: Int [pii] }
+source s = file(\"s.csv\") as Row
+pipeline p = s.ok
+sink out = file(\"out.parquet\", private: true, allows: [pii]) from p
+";
+    let unit = check_source(src.as_bytes(), &pol, Some(&lock)).map_err(|d| d.render(Some(src)))?;
+    assert!(!unit.context.export_enabled);
+    assert_eq!(
+        dana::ir::check::check(&unit.program, Some(&unit.context)),
+        Err(dana::ir::Code::Denied)
+    );
+
+    let denied = check_source_with_export(src.as_bytes(), &pol, Some(&lock), false)
+        .err()
+        .ok_or("expected export_enabled=false to reject protected file sink")?;
+    assert_eq!(denied.code, "E0203");
+    assert!(
+        denied.message.contains("export denied"),
+        "{}",
+        denied.message
+    );
+    assert!(
+        denied.message.contains("--allow-export"),
+        "{}",
+        denied.message
+    );
+
+    let allowed = check_source_with_export(src.as_bytes(), &pol, Some(&lock), true)
+        .map_err(|d| d.render(Some(src)))?;
+    assert!(allowed.context.export_enabled);
+    assert_eq!(
+        dana::ir::check::check(&allowed.program, Some(&allowed.context)),
+        Ok(())
+    );
     Ok(())
 }

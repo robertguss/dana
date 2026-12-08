@@ -4,16 +4,25 @@ use dana::ir::{check::bottom, *};
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 fn literal(ty: ScalarTy, p: Payload) -> Expr {
-    Expr(
+    Expr {
         ty,
-        bottom(),
-        bottom(),
-        ColGrain(Risk::Current, vec![]),
-        Term::Lit(Value(ty, p)),
-    )
+        label: bottom(),
+        failure: bottom(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
+        term: Term::Lit(Value(ty, p)),
+    }
 }
 fn lit(b: Base, p: Payload) -> Expr {
-    literal(ScalarTy(b, false), p)
+    literal(
+        ScalarTy {
+            base: b,
+            nullable: false,
+        },
+        p,
+    )
 }
 fn int(n: i64) -> Expr {
     lit(Base::Int, Payload::Int(n))
@@ -42,7 +51,7 @@ fn all_scalar_forms() -> TestResult {
     let decimal = |n| lit(Base::Decimal, Payload::Decimal(n));
     let date = |n| lit(Base::Date, Payload::Date(n));
     let float = |n: f64| lit(Base::Float, Payload::Float(n.to_bits()));
-    let null = || literal(ScalarTy(Base::Int, true), Payload::None);
+    let null = || literal(ScalarTy::optional(Base::Int), Payload::None);
     let mut tests = vec![
         assertion(un(Unary::Neg, int(9)), int(-9)),
         assertion(un(Unary::Not, boolean(false)), boolean(true)),
@@ -112,139 +121,144 @@ fn all_scalar_forms() -> TestResult {
         (float(0.1), "".into()),
     ];
     tests.push(assertion(closed(Base::Text,Term::Interpolate(String::new(),parts)),text("Bytes(\"00ff\") Timestamp(\"1969-12-31T23:59:59.999999Z\") Duration(\"-PT0.000001S\") 0.1f")));
-    r.0.4.push(Test("scalars".into(), vec![], tests));
-    r.3.push(Environment(vec![], vec![], vec![]));
+    r.program.tests.push(Test("scalars".into(), vec![], tests));
+    r.tests.push(Environment {
+        inputs: vec![],
+        permutations: vec![],
+        macs: vec![],
+    });
     parity(
         &r,
-        Result::Ok(
-            vec![(0, vec![]), (1, vec![])],
-            vec![RequestEvent(
-                0,
-                "example.org".into(),
-                "/items".into(),
-                vec![],
-            )],
-            vec![],
-            vec![true],
-        ),
+        Result::Ok(vec![(0, vec![]), (1, vec![])], vec![], vec![true]),
     )
 }
 
 #[test]
 fn file_double_and_sink_contracts() -> TestResult {
     let mut r = base_request()?;
-    let s = &mut r.0.1[0];
-    s.1.0 = Adapter::File("in.csv".into());
-    r.1.3 = vec![
+    let s = &mut r.program.sources[0];
+    s.ty.0 = Adapter::File("in.csv".into());
+    r.context.grants = vec![
         Grant::AllowRead(Target::File("in.csv".into()), vec![]),
         Grant::AllowWrite(Target::File("out.csv".into()), vec![]),
     ];
-    let ty = ScalarTy(Base::Text, false);
-    let l = Label(vec![], Trust::Untrusted);
-    s.2[0].2 = ty;
-    s.2[0].3 = l.clone();
-    s.1.1.0[0].1 = ty;
-    s.1.1.0[0].2 = l;
-    r.0.2[0].0 = s.1.1.clone();
+    let ty = ScalarTy::required(Base::Text);
+    let l = Label {
+        tags: vec![],
+        trust: Trust::Untrusted,
+    };
+    s.columns[0].ty = ty;
+    s.columns[0].label = l.clone();
+    s.ty.1.fields[0].ty = ty;
+    s.ty.1.fields[0].label = l;
+    r.program.plans[0].0 = s.ty.1.clone();
     let row = vec![Value(ty, Payload::Text("safe".into()))];
-    let env = Environment(
-        vec![Input::RowsInput(0, vec![Record::Row(row.clone())])],
-        vec![],
-        vec![],
-    );
-    r.2 = env.clone();
-    r.3.push(env);
+    let env = Environment {
+        inputs: vec![Input::RowsInput(0, vec![Record::Row(row.clone())])],
+        permutations: vec![],
+        macs: vec![],
+    };
+    r.live = env.clone();
+    r.tests.push(env);
     let fixture = vec![vec![text("safe")]];
-    r.0.4.push(Test(
+    r.program.tests.push(Test(
         "file".into(),
         vec![Fake::Rows(0, fixture.clone())],
         vec![Assertion::Equal(0, fixture)],
     ));
-    r.0.3.push(Sink(
-        "fileOut".into(),
-        SinkTy(
+    r.program.sinks.push(Sink {
+        name: "fileOut".into(),
+        ty: SinkTy(
             Destination::File("out.csv".into(), false, true),
-            s.1.1.clone(),
+            s.ty.1.clone(),
             vec![],
         ),
-        0,
-    ));
-    r.0.3.push(Sink(
-        "preview".into(),
-        SinkTy(Destination::Stdout, s.1.1.clone(), vec![]),
-        0,
-    ));
+        plan: 0,
+    });
+    r.program.sinks.push(Sink {
+        name: "preview".into(),
+        ty: SinkTy(Destination::Stdout, s.ty.1.clone(), vec![]),
+        plan: 0,
+    });
     let sanitized = vec![Value(ty, Payload::Text("'safe".into()))];
     parity(
         &r,
         Result::Ok(
             vec![(0, vec![row.clone()]), (1, vec![])],
-            vec![],
             vec![Intent(0, vec![sanitized]), Intent(1, vec![row])],
             vec![true],
         ),
     )?;
-    r.0.3[0].1.0 = Destination::File("out.csv".into(), false, false);
+    r.program.sinks[0].ty.0 = Destination::File("out.csv".into(), false, false);
     parity(&r, Result::Error(Code::Denied, bottom()))
 }
 
 #[test]
 fn transforms_and_manual_release() -> TestResult {
     let mut r = base_request()?;
-    let s = &mut r.0.1[0];
+    let s = &mut r.program.sources[0];
     let tags = vec!["health".to_string()];
-    let l = Label(tags.clone(), Trust::Untrusted);
-    s.2[0].3 = l.clone();
-    s.1.1.0[0].2 = l.clone();
-    if let Adapter::Https(_, _, _, _, ts) = &mut s.1.0 {
+    let l = Label {
+        tags: tags.clone(),
+        trust: Trust::Untrusted,
+    };
+    s.columns[0].label = l.clone();
+    s.ty.1.fields[0].label = l.clone();
+    if let Grant::AllowRead(_, ts) = &mut r.context.grants[0] {
         *ts = tags.clone()
     }
-    if let Grant::AllowHttps(_, _, _, _, ts) = &mut r.1.3[0] {
-        *ts = tags.clone()
+    let b = s.ty.2.as_mut().ok_or("bad")?;
+    for f in &mut b.fields {
+        f.label = l.clone()
     }
-    let b = s.1.2.as_mut().ok_or("bad")?;
-    for f in &mut b.0 {
-        f.2 = l.clone()
+    for t in [&mut s.ty.1, &mut *b] {
+        t.membership = l.clone();
+        t.order = l.clone();
+        t.outcome = l.clone()
     }
-    for t in [&mut s.1.1, &mut *b] {
-        t.1 = l.clone();
-        t.2 = l.clone();
-        t.4 = l.clone()
-    }
-    r.0.2[0].0 = s.1.1.clone();
-    r.0.2[1].0 = b.clone();
+    r.program.plans[0].0 = s.ty.1.clone();
+    r.program.plans[1].0 = b.clone();
     let add = |p: &mut Program, op| append(p, op).map_err(|_| "transform");
-    let a = add(&mut r.0, Op::Where(0, boolean(true)))?;
-    let b = add(&mut r.0, Op::Union(a, a))?;
-    let c = add(&mut r.0, Op::Dedupe(b, vec!["id".into()]))?;
-    let d = add(&mut r.0, Op::Rename(c, vec![("x".into(), "id".into())]))?;
-    let e = add(&mut r.0, Op::Sort(d, vec![Order::Asc("x".into())]))?;
-    let f = add(&mut r.0, Op::Limit(e, 1))?;
+    let a = add(&mut r.program, Op::Where(0, boolean(true)))?;
+    let b = add(&mut r.program, Op::Union(a, a))?;
+    let c = add(&mut r.program, Op::Dedupe(b, vec!["id".into()]))?;
+    let d = add(
+        &mut r.program,
+        Op::Rename(c, vec![("x".into(), "id".into())]),
+    )?;
+    let e = add(&mut r.program, Op::Sort(d, vec![Order::Asc("x".into())]))?;
+    let f = add(&mut r.program, Op::Limit(e, 1))?;
     let g = add(
-        &mut r.0,
+        &mut r.program,
         Op::Derive(f, vec![("extra".into(), boolean(true))]),
     )?;
-    let h = add(&mut r.0, Op::Select(g, vec!["extra".into(), "x".into()]))?;
-    let j = add(&mut r.0, Op::Drop(h, vec!["extra".into()]))?;
-    add(&mut r.0, Op::Redact(j, vec!["x".into()]))?;
+    let h = add(
+        &mut r.program,
+        Op::Select(g, vec!["extra".into(), "x".into()]),
+    )?;
+    let j = add(&mut r.program, Op::Drop(h, vec!["extra".into()]))?;
+    add(&mut r.program, Op::Redact(j, vec!["x".into()]))?;
     add(
-        &mut r.0,
+        &mut r.program,
         Op::Summarize(j, vec![], vec![("n".into(), Agg::CountIf(boolean(true)))]),
     )?;
-    let k = add(&mut r.0, Op::Declassify(j, "x".into(), "ticket".into()))?;
-    r.0.2[k].0.0[0].2.0.clear();
-    let row = |n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]);
-    r.2.0[0] = Input::PagesInput(0, vec![Page(vec![row(2), row(1)], PageMeta::Stop)]);
+    let k = add(
+        &mut r.program,
+        Op::Declassify(j, "x".into(), "ticket".into()),
+    )?;
+    r.program.plans[k].0.fields[0].label.tags.clear();
+    let row = |n| Record::Row(vec![Value(ScalarTy::required(Base::Int), Payload::Int(n))]);
+    r.live.inputs[0] = Input::RowsInput(0, vec![row(2), row(1)]);
     parity(&r, Result::Error(Code::Denied, bottom()))?;
-    r.1.4.push((k, "ticket".into(), tags));
-    let result = dana::oracle::eval(r.clone(), &mut vec![]);
+    r.context.approvals.push((k, "ticket".into(), tags));
+    let result = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = result else {
         return Err("release failed".into());
     };
     assert_eq!(bags[k].1[0][0].1, Payload::Int(1));
-    assert_eq!(r.0.2[k].0.1, l);
+    assert_eq!(r.program.plans[k].0.membership, l);
     parity(&r, result)?;
-    r.1.1 = true;
+    r.context.forbid_manual = true;
     parity(&r, Result::Error(Code::Denied, bottom()))
 }
 
@@ -268,72 +282,52 @@ fn harness(args: &[&str], input: &str) -> std::io::Result<String> {
 }
 
 #[test]
-fn framed_page_and_secret_doubles() -> TestResult {
+fn file_and_secret_doubles() -> TestResult {
     let key = "0123456789abcdef0123456789abcdef";
-    for (mode, wire, raw) in [
-        ("single", "(single \"items\")", r#"{"items":[{"id":7}]}"#),
-        (
-            "page-number",
-            "(page-number \"p\" 10 \"items\" \"more\" 2)",
-            r#"{"items":[{"id":7}],"more":false}"#,
+    let mut r = base_request()?;
+    r.context.grants.push(Grant::AllowSecret("k".into()));
+    let j = append(
+        &mut r.program,
+        Op::Pseudonymize(0, "id".into(), "k".into(), 1),
+    )
+    .map_err(|_| "mac")?;
+    let v = Value(ScalarTy::required(Base::Int), Payload::Int(7));
+    let mac = harness(
+        &[key],
+        &format!(
+            "(pseudonym 1 \"id\" {})
+",
+            v.render()
         ),
-        (
-            "cursor",
-            "(cursor \"after\" \"items\" \"token\" 3)",
-            r#"{"items":[{"id":7}],"token":null}"#,
-        ),
-        (
-            "link-header",
-            "(link-header \"items\" 2)",
-            r#"{"body":{"items":[{"id":7}]},"link":null}"#,
-        ),
-    ] {
-        let page = harness(&[mode], raw)?;
-        let mut r =
-            decode::<Request>(request(wire, page.trim_end()).as_bytes()).map_err(|_| "framing")?;
-        r.1.3.push(Grant::AllowSecret("k".into()));
-        let j =
-            append(&mut r.0, Op::Pseudonymize(0, "id".into(), "k".into(), 1)).map_err(|_| "mac")?;
-        let v = Value(ScalarTy(Base::Int, false), Payload::Int(7));
-        let mac = harness(
-            &["mac", key],
-            &format!("(pseudonym 1 \"id\" {})\n", v.render()),
-        )?;
-        let digest: Digest = unhex(mac.trim_end())
-            .map_err(|_| "hex")?
-            .try_into()
-            .map_err(|_| "length")?;
-        r.2.2.push(MacEntry("k".into(), 1, "id".into(), v, digest));
-        r.3.push(r.2.clone());
-        let expected = format!("1-{}", hex(&digest));
-        r.0.4.push(Test(
-            "pages".into(),
-            vec![
-                Fake::Pages(0, vec![raw.into()]),
-                Fake::Secret("k".into(), key.into()),
-            ],
-            vec![
-                Assertion::Equal(0, vec![vec![int(7)]]),
-                Assertion::Equal(1, vec![]),
-                Assertion::Equal(j, vec![vec![text(&expected)]]),
-            ],
-        ));
-        let result = dana::oracle::eval(r.clone(), &mut vec![]);
-        let Result::Ok(_, ref events, _, ref tests) = result else {
-            return Err("fixture rejected".into());
-        };
-        assert_eq!(events.len(), 2);
-        assert_eq!(tests, &[true]);
-        parity(&r, result)?;
-    }
-    assert_eq!(
-        harness(
-            &["link-header"],
-            r#"{"body":{"items":[]},"link":"<https://example.org/items?next=a%26b>; rel=\"next\""}"#
-        )?,
-        "(page () (link ((link-target \"https\" \"example.org\" 443 \"/items\" ((\"next\" \"a&b\"))))))\n"
-    );
-    Ok(())
+    )?;
+    let digest: Digest = unhex(mac.trim_end())
+        .map_err(|_| "hex")?
+        .try_into()
+        .map_err(|_| "length")?;
+    r.live.inputs[0] = Input::RowsInput(0, vec![Record::Row(vec![v.clone()])]);
+    r.live
+        .macs
+        .push(MacEntry("k".into(), 1, "id".into(), v, digest));
+    r.tests.push(r.live.clone());
+    let expected = format!("1-{}", hex(&digest));
+    r.program.tests.push(Test(
+        "pseudonymize a fixture".into(),
+        vec![
+            Fake::Rows(0, vec![vec![int(7)]]),
+            Fake::Secret("k".into(), key.into()),
+        ],
+        vec![
+            Assertion::Equal(0, vec![vec![int(7)]]),
+            Assertion::Equal(1, vec![]),
+            Assertion::Equal(j, vec![vec![text(&expected)]]),
+        ],
+    ));
+    let result = dana::oracle::eval(r.clone());
+    let Result::Ok(_, _, ref tests) = result else {
+        return Err("fixture rejected".into());
+    };
+    assert_eq!(tests, &[true]);
+    parity(&r, result)
 }
 
 #[test]
@@ -349,23 +343,23 @@ fn randomized_relational_jobs() -> TestResult {
         for _ in 0..draw() % 9 {
             let n = (draw() % 5) as i64 - 2;
             rows.push(Record::Row(vec![Value(
-                ScalarTy(Base::Int, false),
+                ScalarTy::required(Base::Int),
                 Payload::Int(n),
             )]))
         }
-        r.2.0[0] = Input::PagesInput(0, vec![Page(rows, PageMeta::Stop)]);
-        let p = &mut r.0;
+        r.live.inputs[0] = Input::RowsInput(0, rows);
+        let p = &mut r.program;
         let add = |p: &mut Program, op| append(p, op).map_err(|_| "generated invalid plan");
-        let x = field(&p.2[0].0.0[0]);
+        let x = field(&p.plans[0].0.fields[0]);
         let value = match draw() % 5 {
             0 => Payload::None,
             1 => Payload::Decimal(i128::MAX),
             2 => Payload::Decimal(-i128::MAX),
             _ => Payload::Decimal(draw() as i128),
         };
-        let nullable = literal(ScalarTy(Base::Decimal, true), value);
+        let nullable = literal(ScalarTy::optional(Base::Decimal), value);
         let mut cond = bin(Binary::Lt, x.clone(), int((draw() % 4) as i64 - 1));
-        expr::annotate(&mut cond, &p.2[0].0.0).map_err(|_| "condition")?;
+        expr::annotate(&mut cond, &p.plans[0].0.fields).map_err(|_| "condition")?;
         let mut choice = closed(
             Base::Decimal,
             Term::If(
@@ -374,9 +368,9 @@ fn randomized_relational_jobs() -> TestResult {
                 Box::new(lit(Base::Decimal, Payload::Decimal(1))),
             ),
         );
-        expr::annotate(&mut choice, &p.2[0].0.0).map_err(|_| "choice")?;
+        expr::annotate(&mut choice, &p.plans[0].0.fields).map_err(|_| "choice")?;
         let d = add(p, Op::Derive(0, vec![("measure".into(), choice)]))?;
-        let m = field(&p.2[d].0.0[1]);
+        let m = field(&p.plans[d].0.fields[1]);
         let ns = vec!["id".to_string()];
         match draw() % 4 {
             0 => {
@@ -433,9 +427,9 @@ fn randomized_relational_jobs() -> TestResult {
             }
         }
         if case % 11 == 0 {
-            p.2[d].0.0[1].3.0 = Risk::FannedOut
+            p.plans[d].0.fields[1].grain.risk = Risk::FannedOut
         }
-        let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+        let expected = dana::oracle::eval(r.clone());
         if case % 11 == 0 {
             assert_eq!(expected, Result::Error(Code::Invalid, bottom()))
         } else {
@@ -452,11 +446,11 @@ fn randomized_relational_jobs() -> TestResult {
 #[test]
 fn conflicting_host_grants() -> TestResult {
     let mut r = base_request()?;
-    let mut extra = r.1.3[0].clone();
-    if let Grant::AllowHttps(_, _, _, _, tags) = &mut extra {
+    let mut extra = r.context.grants[0].clone();
+    if let Grant::AllowRead(_, tags) = &mut extra {
         tags.push("pii".into());
     }
-    r.1.3.push(extra);
+    r.context.grants.push(extra);
     let invalid = "(error 2.0 invalid (() trusted))\n";
     compare_modes(&String::from_utf8(encode(&r))?, invalid, invalid, invalid)?;
     Ok(())
@@ -466,33 +460,36 @@ fn conflicting_host_grants() -> TestResult {
 fn certified_dedupe_and_repeated_measures() -> TestResult {
     let mut r = base_request()?;
     let key = vec!["id".to_owned()];
-    let s = &mut r.0.1[0];
-    s.3 = vec![key.clone()];
-    s.1.1.3 = Grain(s.3.clone(), false);
-    s.1.1.0[0].3.1[0].1 = key.clone();
-    r.0.2[0].0 = s.1.1.clone();
-    r.2.0[0] = Input::PagesInput(
+    let s = &mut r.program.sources[0];
+    s.keys = vec![key.clone()];
+    s.ty.1.grain = Grain {
+        keys: s.keys.clone(),
+        singleton: false,
+    };
+    s.ty.1.fields[0].grain.origins[0].determinant = key.clone();
+    r.program.plans[0].0 = s.ty.1.clone();
+    r.live.inputs[0] = Input::RowsInput(
         0,
-        vec![Page(
-            vec![Record::Row(vec![Value(
-                ScalarTy(Base::Int, false),
-                Payload::Int(7),
-            )])],
-            PageMeta::Stop,
-        )],
+        vec![Record::Row(vec![Value(
+            ScalarTy::required(Base::Int),
+            Payload::Int(7),
+        )])],
     );
     let add = |p: &mut Program, op| append(p, op).map_err(|_| "unexpected rejection");
-    let copy = field(&r.0.2[0].0.0[0]);
-    let left = add(&mut r.0, Op::Derive(0, vec![("amount".into(), copy)]))?;
-    let right = add(&mut r.0, Op::Union(0, 0))?;
-    let joined = add(&mut r.0, Op::Join(Kind::Many, left, right, key.clone()))?;
-    let wrong = add(&mut r.0, Op::Dedupe(joined, vec!["amount".into()]))?;
-    let recovered = add(&mut r.0, Op::Dedupe(joined, key.clone()))?;
-    let amount = |p: &Program, j: usize| field(&p.2[j].0.0[1]);
-    let e = amount(&r.0, recovered);
-    assert_eq!(e.3.0, Risk::Current);
+    let copy = field(&r.program.plans[0].0.fields[0]);
+    let left = add(&mut r.program, Op::Derive(0, vec![("amount".into(), copy)]))?;
+    let right = add(&mut r.program, Op::Union(0, 0))?;
+    let joined = add(
+        &mut r.program,
+        Op::Join(Kind::Many, left, right, key.clone()),
+    )?;
+    let wrong = add(&mut r.program, Op::Dedupe(joined, vec!["amount".into()]))?;
+    let recovered = add(&mut r.program, Op::Dedupe(joined, key.clone()))?;
+    let amount = |p: &Program, j: usize| field(&p.plans[j].0.fields[1]);
+    let e = amount(&r.program, recovered);
+    assert_eq!(e.grain.risk, Risk::Current);
     let total = add(
-        &mut r.0,
+        &mut r.program,
         Op::Summarize(
             recovered,
             vec![],
@@ -502,22 +499,22 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
             ],
         ),
     )?;
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("certified recovery failed".into());
     };
     assert_eq!(bags[joined].1.len(), 2);
     assert_eq!(bags[total].1[0][0].1, Payload::Int(7));
     parity(&r, expected)?;
-    let avg = field(&r.0.2[total].0.0[1]);
+    let avg = field(&r.program.plans[total].0.fields[1]);
     let mut cases = vec![Op::Summarize(
         total,
         vec![],
         vec![("avg".into(), Agg::Mean(avg))],
     )];
     for j in [joined, wrong] {
-        let x = amount(&r.0, j);
-        assert_eq!(x.3.0, Risk::FannedOut);
+        let x = amount(&r.program, j);
+        assert_eq!(x.grain.risk, Risk::FannedOut);
         for agg in [Agg::Sum(x.clone()), Agg::Mean(x.clone())] {
             cases.push(Op::Summarize(j, vec![], vec![("value".into(), agg)]));
         }
@@ -531,9 +528,12 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
         }
     }
     for op in cases {
-        assert_eq!(plan::infer(&r.0, r.0.2.len(), &op), Err(Code::Invalid));
+        assert_eq!(
+            plan::infer(&r.program, r.program.plans.len(), &op),
+            Err(Code::Invalid)
+        );
         let mut forged = r.clone();
-        let mut shadow = r.0.clone();
+        let mut shadow = r.program.clone();
         let mut accepted = op.clone();
         let (j, x) = match &mut accepted {
             Op::Summarize(j, _, a) => (
@@ -552,10 +552,11 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
             ),
             _ => return Err("case".into()),
         };
-        shadow.2[j].0.0[1].3.0 = Risk::Current;
-        x.3.0 = Risk::Current;
-        let ty = plan::infer(&shadow, shadow.2.len(), &accepted).map_err(|_| "invalid control")?;
-        forged.0.2.push(Plan(ty, op));
+        shadow.plans[j].0.fields[1].grain.risk = Risk::Current;
+        x.grain.risk = Risk::Current;
+        let ty =
+            plan::infer(&shadow, shadow.plans.len(), &accepted).map_err(|_| "invalid control")?;
+        forged.program.plans.push(Plan(ty, op));
         parity(&forged, Result::Error(Code::Invalid, bottom()))?;
     }
     Ok(())
@@ -564,27 +565,27 @@ fn certified_dedupe_and_repeated_measures() -> TestResult {
 fn sensitive() -> std::result::Result<Request, &'static str> {
     let mut r = base_request()?;
     let tags = vec!["health".to_string()];
-    let l = Label(tags.clone(), Trust::Untrusted);
-    let s = &mut r.0.1[0];
-    s.2[0].3 = l.clone();
-    s.2[0].5 = true;
-    if let Adapter::Https(_, _, _, _, ts) = &mut s.1.0 {
-        *ts = tags.clone()
-    }
-    if let Grant::AllowHttps(_, _, _, _, ts) = &mut r.1.3[0] {
+    let l = Label {
+        tags: tags.clone(),
+        trust: Trust::Untrusted,
+    };
+    let s = &mut r.program.sources[0];
+    s.columns[0].label = l.clone();
+    s.columns[0].person = true;
+    if let Grant::AllowRead(_, ts) = &mut r.context.grants[0] {
         *ts = tags
     }
-    let bad = s.1.2.as_mut().ok_or("bad")?;
-    for t in [&mut s.1.1, &mut *bad] {
-        for f in &mut t.0 {
-            f.2 = l.clone()
+    let bad = s.ty.2.as_mut().ok_or("bad")?;
+    for t in [&mut s.ty.1, &mut *bad] {
+        for f in &mut t.fields {
+            f.label = l.clone()
         }
-        t.1 = l.clone();
-        t.2 = l.clone();
-        t.4 = l.clone();
+        t.membership = l.clone();
+        t.order = l.clone();
+        t.outcome = l.clone();
     }
-    r.0.2[0].0 = s.1.1.clone();
-    r.0.2[1].0 = bad.clone();
+    r.program.plans[0].0 = s.ty.1.clone();
+    r.program.plans[1].0 = bad.clone();
     Ok(r)
 }
 
@@ -594,12 +595,12 @@ fn forged_visibility() -> TestResult {
     for arm in [0, 1] {
         for axis in 0..4 {
             let mut forged = r.clone();
-            let t = &mut forged.0.2[arm].0;
+            let t = &mut forged.program.plans[arm].0;
             match axis {
-                0 => t.0[0].2.0.clear(),
-                1 => t.1.0.clear(),
-                2 => t.2.0.clear(),
-                _ => t.4.0.clear(),
+                0 => t.fields[0].label.tags.clear(),
+                1 => t.membership.tags.clear(),
+                2 => t.order.tags.clear(),
+                _ => t.outcome.tags.clear(),
             }
             parity(&forged, Result::Error(Code::Invalid, bottom()))?;
         }
@@ -610,10 +611,11 @@ fn forged_visibility() -> TestResult {
 #[test]
 fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
     let mut r = sensitive()?;
-    let x = field(&r.0.2[0].0.0[0]);
+    let x = field(&r.program.plans[0].0.fields[0]);
     let mut group = closed(Base::Int, Term::Bucket(Box::new(x.clone()), 10));
-    expr::annotate(&mut group, &r.0.2[0].0.0).map_err(|_| "bucket")?;
-    let d = append(&mut r.0, Op::Derive(0, vec![("g".into(), group)])).map_err(|_| "derive")?;
+    expr::annotate(&mut group, &r.program.plans[0].0.fields).map_err(|_| "bucket")?;
+    let d =
+        append(&mut r.program, Op::Derive(0, vec![("g".into(), group)])).map_err(|_| "derive")?;
     let aggs = vec![
         Agg::Count,
         Agg::Min(x.clone()),
@@ -622,7 +624,7 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
         Agg::Percentile(x, 0),
     ];
     let s = append(
-        &mut r.0,
+        &mut r.program,
         Op::Summarize(
             d,
             vec!["g".into()],
@@ -633,22 +635,22 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
         ),
     )
     .map_err(|_| "summary")?;
-    let j = append(&mut r.0, Op::Groups(s, 5, "id".into(), Mode::Mask)).map_err(|_| "mask")?;
-    r.1.4.push((j, "suppression".into(), vec!["health".into()]));
-    r.1.5.push((j, vec!["g".into()]));
-    let t = &mut r.0.2[j].0;
-    t.0[0].2.0.clear();
-    t.0[1].2.0.clear();
-    r.2.0[0] = Input::PagesInput(
+    let j =
+        append(&mut r.program, Op::Groups(s, 5, "id".into(), Mode::Mask)).map_err(|_| "mask")?;
+    r.context
+        .approvals
+        .push((j, "suppression".into(), vec!["health".into()]));
+    r.context.coarser.push((j, vec!["g".into()]));
+    let t = &mut r.program.plans[j].0;
+    t.fields[0].label.tags.clear();
+    t.fields[1].label.tags.clear();
+    r.live.inputs[0] = Input::RowsInput(
         0,
-        vec![Page(
-            (0..5)
-                .map(|n| Record::Row(vec![Value(ScalarTy(Base::Int, false), Payload::Int(n))]))
-                .collect(),
-            PageMeta::Stop,
-        )],
+        (0..5)
+            .map(|n| Record::Row(vec![Value(ScalarTy::required(Base::Int), Payload::Int(n))]))
+            .collect(),
     );
-    let expected = dana::oracle::eval(r.clone(), &mut vec![]);
+    let expected = dana::oracle::eval(r.clone());
     let Result::Ok(ref bags, ..) = expected else {
         return Err("approved coarsening failed".into());
     };
@@ -656,14 +658,14 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
     parity(&r, expected)?;
     for idx in 2..6 {
         let mut forged = r.clone();
-        forged.0.2[j].0.0[idx].2.0.clear();
+        forged.program.plans[j].0.fields[idx].label.tags.clear();
         parity(&forged, Result::Error(Code::Invalid, bottom()))?;
     }
     let mut missing = r.clone();
-    missing.1.5.clear();
+    missing.context.coarser.clear();
     parity(&missing, Result::Error(Code::Invalid, bottom()))?;
-    if let Op::Derive(_, xs) = &mut r.0.2[d].1
-        && let Term::Bucket(_, width) = &mut xs[0].1.4
+    if let Op::Derive(_, xs) = &mut r.program.plans[d].1
+        && let Term::Bucket(_, width) = &mut xs[0].1.term
     {
         *width = 1
     }
@@ -676,21 +678,30 @@ fn overlapping_origins() -> TestResult {
         let invalid = "(error 2.0 invalid (() trusted))\n";
         compare(input, invalid, invalid)?;
         let mut r = decode::<Request>(input.as_bytes()).map_err(|_| "fixture")?;
-        let Plan(_, Op::Summarize(_, _, _)) = r.0.2.pop().ok_or("missing reduction")? else {
+        let Plan(_, Op::Summarize(_, _, _)) = r.program.plans.pop().ok_or("missing reduction")?
+        else {
             return Err("summary".into());
         };
-        let Plan(_, Op::Derive(j, mut assignments)) = r.0.2.pop().ok_or("missing conditional")?
+        let Plan(_, Op::Derive(j, mut assignments)) =
+            r.program.plans.pop().ok_or("missing conditional")?
         else {
             return Err("derive".into());
         };
         let e = &mut assignments[0].1;
-        expr::annotate(e, &r.0.2[j].0.0).map_err(|_| "conditional")?;
-        assert_eq!(e.3.0, Risk::NonAdditive);
-        let picked = append(&mut r.0, Op::Derive(j, assignments)).map_err(|_| "materialization")?;
-        let result = dana::oracle::eval(r.clone(), &mut vec![]);
+        expr::annotate(e, &r.program.plans[j].0.fields).map_err(|_| "conditional")?;
+        assert_eq!(e.grain.risk, Risk::NonAdditive);
+        let picked =
+            append(&mut r.program, Op::Derive(j, assignments)).map_err(|_| "materialization")?;
+        let result = dana::oracle::eval(r.clone());
         assert!(matches!(result, Result::Ok(..)));
         parity(&r, result)?;
-        let x = field(r.0.2[picked].0.0.last().ok_or("picked field")?);
+        let x = field(
+            r.program.plans[picked]
+                .0
+                .fields
+                .last()
+                .ok_or("picked field")?,
+        );
         let reductions = |e: Expr| {
             [
                 Op::Summarize(picked, vec![], vec![("total".into(), Agg::Sum(e.clone()))]),
@@ -702,15 +713,22 @@ fn overlapping_origins() -> TestResult {
                 ),
             ]
         };
-        let mut shadow = r.0.clone();
-        let f = shadow.2[picked].0.0.last_mut().ok_or("picked field")?;
-        f.3.0 = Risk::Current;
+        let mut shadow = r.program.clone();
+        let f = shadow.plans[picked]
+            .0
+            .fields
+            .last_mut()
+            .ok_or("picked field")?;
+        f.grain.risk = Risk::Current;
         let control = reductions(field(f));
         for (op, allowed) in reductions(x).into_iter().zip(control) {
-            assert_eq!(plan::infer(&r.0, r.0.2.len(), &op), Err(Code::Invalid));
-            let ty = plan::infer(&shadow, shadow.2.len(), &allowed).map_err(|_| "control")?;
+            assert_eq!(
+                plan::infer(&r.program, r.program.plans.len(), &op),
+                Err(Code::Invalid)
+            );
+            let ty = plan::infer(&shadow, shadow.plans.len(), &allowed).map_err(|_| "control")?;
             let mut rejected = r.clone();
-            rejected.0.2.push(Plan(ty, op));
+            rejected.program.plans.push(Plan(ty, op));
             parity(&rejected, Result::Error(Code::Invalid, bottom()))?;
         }
     }
@@ -720,18 +738,27 @@ fn overlapping_origins() -> TestResult {
 #[test]
 fn operand_domains_ignore_determinant_spelling() -> TestResult {
     let r = base_request()?;
-    let mut a = r.0.2[0].0.0[0].clone();
-    a.3.1 = vec![
-        Origin(0, vec!["id".into()]),
-        Origin(0, vec!["alternate".into()]),
+    let mut a = r.program.plans[0].0.fields[0].clone();
+    a.grain.origins = vec![
+        Origin {
+            plan: 0,
+            determinant: vec!["id".into()],
+        },
+        Origin {
+            plan: 0,
+            determinant: vec!["alternate".into()],
+        },
     ];
     let mut b = a.clone();
-    b.0 = "other".into();
+    b.name = "other".into();
     for (domain, risk) in [(0, Risk::NonAdditive), (1, Risk::Current)] {
-        b.3.1 = vec![Origin(domain, vec![])];
+        b.grain.origins = vec![Origin {
+            plan: domain,
+            determinant: vec![],
+        }];
         let mut e = bin(Binary::Add, field(&a), field(&b));
         expr::annotate(&mut e, &[a.clone(), b.clone()]).map_err(|_| "annotation")?;
-        assert_eq!(e.3.0, risk);
+        assert_eq!(e.grain.risk, risk);
     }
     Ok(())
 }

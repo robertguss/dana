@@ -7,7 +7,7 @@ use crate::ir::{Base, Code, Field, MacEntry, ScalarTy, TableTy, Value, Wire, hex
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};
-use crate::vm::rel::{RightJoinIndex, col_indices, col_pos, eval_longer_batch};
+use crate::vm::rel::{col_indices, col_pos, eval_longer_batch};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -49,75 +49,13 @@ impl From<String> for VmError {
 }
 
 pub enum MacLookup<'a> {
-    Table(&'a [MacEntry]),
+    Table(Rc<[MacEntry]>),
     Secrets(&'a BTreeMap<String, Rc<SecretBuf>>),
 }
 
 pub trait BatchConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError>;
     fn finish(&mut self) -> Result<(), VmError>;
-}
-
-pub struct SharedConsumer {
-    inner: Rc<RefCell<Box<dyn BatchConsumer>>>,
-}
-
-impl SharedConsumer {
-    #[must_use]
-    pub fn new(consumer: Box<dyn BatchConsumer>) -> Self {
-        Self {
-            inner: Rc::new(RefCell::new(consumer)),
-        }
-    }
-
-    #[must_use]
-    pub fn clone_handle(&self) -> Self {
-        Self {
-            inner: Rc::clone(&self.inner),
-        }
-    }
-}
-
-pub struct SharedConsumerRef {
-    pub handle: SharedConsumer,
-    pub finish_on_drop: bool,
-}
-
-impl BatchConsumer for SharedConsumerRef {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        self.handle.inner.borrow_mut().push(batch)
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        if self.finish_on_drop {
-            self.handle.inner.borrow_mut().finish()?;
-        }
-        Ok(())
-    }
-}
-
-pub struct CollectConsumer {
-    pub batches: Rc<RefCell<Vec<ColumnBatch>>>,
-}
-
-impl CollectConsumer {
-    #[must_use]
-    pub fn new(batches: Rc<RefCell<Vec<ColumnBatch>>>) -> Self {
-        Self { batches }
-    }
-}
-
-impl BatchConsumer for CollectConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        if !batch.is_empty() {
-            self.batches.borrow_mut().push(batch);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        Ok(())
-    }
 }
 
 pub struct TeeConsumer {
@@ -143,429 +81,357 @@ impl BatchConsumer for TeeConsumer {
     }
 }
 
-pub struct WhereConsumer {
-    fields: Vec<Field>,
-    pred: crate::ir::Expr,
-    next: Box<dyn BatchConsumer>,
+pub enum UnaryStage {
+    Where {
+        fields: Vec<Field>,
+        pred: crate::ir::Expr,
+    },
+    Project {
+        indices: Vec<usize>,
+    },
+    Derive {
+        slots: Vec<(usize, CompiledExpr)>,
+        out_tys: Vec<ScalarTy>,
+    },
+    Limit {
+        remaining: usize,
+    },
+    Redact {
+        indices: Vec<usize>,
+        tys: Vec<ScalarTy>,
+    },
+    Pseudonymize {
+        col_idx: usize,
+        col_name: String,
+        in_ty: ScalarTy,
+        out_ty: ScalarTy,
+        key_name: String,
+        version: usize,
+        macs: Option<Rc<[MacEntry]>>,
+        secret: Option<Rc<SecretBuf>>,
+    },
+    Longer {
+        in_ty: TableTy,
+        out_ty: TableTy,
+        melt_cols: Vec<String>,
+    },
+    Dedupe {
+        key_indices: Vec<usize>,
+        seen: ExactKeySet,
+        builder: BatchBuilder,
+    },
 }
 
-impl WhereConsumer {
+impl UnaryStage {
     #[must_use]
-    pub fn new(fields: Vec<Field>, pred: crate::ir::Expr, next: Box<dyn BatchConsumer>) -> Self {
-        Self { fields, pred, next }
-    }
-}
-
-impl BatchConsumer for WhereConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        let mask = eval_filter_mask(&self.pred, &self.fields, &batch)?;
-        if mask.iter().all(|&m| m) {
-            return self.next.push(batch);
-        }
-        if mask.iter().any(|&m| m) {
-            let filtered = batch.filter_mask(&mask);
-            self.next.push(filtered)?;
-        }
-        Ok(())
+    pub fn filter(fields: Vec<Field>, pred: crate::ir::Expr) -> Self {
+        Self::Where { fields, pred }
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct ProjectConsumer {
-    indices: Vec<usize>,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl ProjectConsumer {
-    pub fn new(
-        in_ty: &TableTy,
-        out_ty: &TableTy,
-        next: Box<dyn BatchConsumer>,
-    ) -> Result<Self, VmError> {
-        let indices = col_indices(in_ty, &out_ty.names())?;
-        Ok(Self { indices, next })
-    }
-}
-
-impl BatchConsumer for ProjectConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        let cols: Vec<Column> = self
-            .indices
-            .iter()
-            .map(|&i| batch.cols[i].clone())
-            .collect();
-        self.next.push(ColumnBatch::from_cols(cols, batch.len))
+    pub fn project(in_ty: &TableTy, out_ty: &TableTy) -> Result<Self, VmError> {
+        Ok(Self::Project {
+            indices: col_indices(in_ty, &out_ty.names())?,
+        })
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct DeriveConsumer {
-    slots: Vec<(usize, CompiledExpr)>,
-    out_tys: Vec<ScalarTy>,
-    base_len: usize,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl DeriveConsumer {
-    pub fn new(
+    pub fn derive(
         in_ty: &TableTy,
         out_ty: &TableTy,
         assign: &[(String, crate::ir::Expr)],
-        next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let mut slots = Vec::with_capacity(assign.len());
         for (name, e) in assign {
-            let ce = compile_expr(e, &in_ty.0)?;
+            let ce = compile_expr(e, &in_ty.fields)?;
             let pos = col_pos(out_ty, name)?;
             slots.push((pos, ce));
         }
-        let out_tys = out_ty.0.iter().map(|f| f.1).collect();
-        Ok(Self {
-            slots,
-            out_tys,
-            base_len: in_ty.0.len(),
-            next,
-        })
-    }
-}
-
-impl BatchConsumer for DeriveConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        let mut derived_builders: Vec<ColumnBuilder> = self
-            .slots
-            .iter()
-            .map(|(pos, _)| ColumnBuilder::new(self.out_tys[*pos], batch.len))
-            .collect();
-
-        for r in 0..batch.len {
-            for (slot_idx, (_, ce)) in self.slots.iter().enumerate() {
-                let val = eval_expr_row(ce, &batch, r)?;
-                derived_builders[slot_idx].push_payload(&val);
-            }
-        }
-
-        let mut cols = batch.cols;
-        cols.resize_with(self.out_tys.len(), || {
-            Column::empty(ScalarTy(crate::ir::Base::Int, false))
-        });
-        let _ = self.base_len;
-        for ((pos, _), builder) in self.slots.iter().zip(derived_builders) {
-            cols[*pos] = builder.finish();
-        }
-        self.next.push(ColumnBatch::from_cols(cols, batch.len))
+        let out_tys = out_ty.fields.iter().map(|f| f.ty).collect();
+        Ok(Self::Derive { slots, out_tys })
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct LimitConsumer {
-    remaining: usize,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl LimitConsumer {
     #[must_use]
-    pub fn new(limit: usize, next: Box<dyn BatchConsumer>) -> Self {
-        Self {
-            remaining: limit,
-            next,
-        }
-    }
-}
-
-impl BatchConsumer for LimitConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        if self.remaining == 0 || batch.is_empty() {
-            return Ok(());
-        }
-        if batch.len <= self.remaining {
-            self.remaining -= batch.len;
-            self.next.push(batch)
-        } else {
-            let idx: Vec<usize> = (0..self.remaining).collect();
-            self.remaining = 0;
-            let sliced = batch.take_indices(&idx);
-            self.next.push(sliced)
-        }
+    pub fn limit(limit: usize) -> Self {
+        Self::Limit { remaining: limit }
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct RedactConsumer {
-    indices: Vec<usize>,
-    tys: Vec<ScalarTy>,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl RedactConsumer {
-    pub fn new(
-        in_ty: &TableTy,
-        out_ty: &TableTy,
-        cols: &[String],
-        next: Box<dyn BatchConsumer>,
-    ) -> Result<Self, VmError> {
+    pub fn redact(in_ty: &TableTy, out_ty: &TableTy, cols: &[String]) -> Result<Self, VmError> {
         let indices = col_indices(in_ty, cols)?;
         let mut tys = Vec::with_capacity(indices.len());
         for &k in &indices {
-            let ty = out_ty.0.get(k).ok_or(Code::Invalid)?.1;
-            if ty != ScalarTy(Base::Text, false) {
+            let ty = out_ty.fields.get(k).ok_or(Code::Invalid)?.ty;
+            if ty != ScalarTy::required(Base::Text) {
                 return Err(VmError::Code(Code::Invalid));
             }
             tys.push(ty);
         }
-        Ok(Self { indices, tys, next })
-    }
-}
-
-impl BatchConsumer for RedactConsumer {
-    fn push(&mut self, mut batch: ColumnBatch) -> Result<(), VmError> {
-        for (&ci, &ty) in self.indices.iter().zip(&self.tys) {
-            let mut b = ColumnBuilder::new(ty, batch.len);
-            for _ in 0..batch.len {
-                b.push_text("[REDACTED]");
-            }
-            batch.cols[ci] = b.finish();
-        }
-        self.next.push(batch)
+        Ok(Self::Redact { indices, tys })
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct PseudonymizeConsumer {
-    col_idx: usize,
-    col_name: String,
-    in_ty: ScalarTy,
-    out_ty: ScalarTy,
-    key_name: String,
-    version: usize,
-    macs: Option<Vec<MacEntry>>,
-    secret: Option<Rc<SecretBuf>>,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl PseudonymizeConsumer {
-    pub fn new_table(
+    pub fn pseudonymize_table(
         in_ty: &TableTy,
         out_ty: &TableTy,
         col_name: &str,
         key_name: String,
         version: usize,
-        macs: Vec<MacEntry>,
-        next: Box<dyn BatchConsumer>,
+        macs: Rc<[MacEntry]>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
-        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
-        if out_col_ty != ScalarTy(Base::Text, false) {
+        let out_col_ty = out_ty.fields.get(col_idx).ok_or(Code::Invalid)?.ty;
+        if out_col_ty != ScalarTy::required(Base::Text) {
             return Err(VmError::Code(Code::Invalid));
         }
-        Ok(Self {
+        Ok(Self::Pseudonymize {
             col_idx,
             col_name: col_name.to_owned(),
-            in_ty: in_ty.0[col_idx].1,
+            in_ty: in_ty.fields[col_idx].ty,
             out_ty: out_col_ty,
             key_name,
             version,
             macs: Some(macs),
             secret: None,
-            next,
         })
     }
 
-    pub fn new_secret(
+    pub fn pseudonymize_secret(
         in_ty: &TableTy,
         out_ty: &TableTy,
         col_name: &str,
         key_name: String,
         version: usize,
         secret: Rc<SecretBuf>,
-        next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let col_idx = col_pos(in_ty, col_name)?;
-        let out_col_ty = out_ty.0.get(col_idx).ok_or(Code::Invalid)?.1;
-        if out_col_ty != ScalarTy(Base::Text, false) {
+        let out_col_ty = out_ty.fields.get(col_idx).ok_or(Code::Invalid)?.ty;
+        if out_col_ty != ScalarTy::required(Base::Text) {
             return Err(VmError::Code(Code::Invalid));
         }
-        Ok(Self {
+        Ok(Self::Pseudonymize {
             col_idx,
             col_name: col_name.to_owned(),
-            in_ty: in_ty.0[col_idx].1,
+            in_ty: in_ty.fields[col_idx].ty,
             out_ty: out_col_ty,
             key_name,
             version,
             macs: None,
             secret: Some(secret),
-            next,
         })
     }
-}
 
-impl BatchConsumer for PseudonymizeConsumer {
-    fn push(&mut self, mut batch: ColumnBatch) -> Result<(), VmError> {
-        let src_col = &batch.cols[self.col_idx];
-        let mut b = ColumnBuilder::new(self.out_ty, batch.len);
-        for r in 0..batch.len {
-            let v = Value(self.in_ty, src_col.get_payload(r));
-            let digest = if let Some(macs) = &self.macs {
-                let mut found = macs.iter().filter(|m| {
-                    m.0 == self.key_name && m.1 == self.version && m.2 == self.col_name && m.3 == v
-                });
-                let d = found.next().ok_or(Code::Invalid)?.4;
-                if found.next().is_some() {
-                    return Err(VmError::Code(Code::Invalid));
-                }
-                d
-            } else if let Some(key_bytes) = &self.secret {
-                let preimage = format!(
-                    "(pseudonym {} {} {})\n",
-                    self.version,
-                    quote(&self.col_name),
-                    v.render()
-                );
-                hmac_sha256(key_bytes.as_bytes(), preimage.as_bytes())
-            } else {
-                return Err(VmError::Code(Code::Denied));
-            };
-            b.push_text(&format!("{}-{}", self.version, hex(&digest)));
-        }
-        batch.cols[self.col_idx] = b.finish();
-        self.next.push(batch)
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct LongerConsumer {
-    in_ty: TableTy,
-    out_ty: TableTy,
-    melt_cols: Vec<String>,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl LongerConsumer {
     #[must_use]
-    pub fn new(
-        in_ty: TableTy,
-        out_ty: TableTy,
-        melt_cols: Vec<String>,
-        next: Box<dyn BatchConsumer>,
-    ) -> Self {
-        Self {
+    pub fn longer(in_ty: TableTy, out_ty: TableTy, melt_cols: Vec<String>) -> Self {
+        Self::Longer {
             in_ty,
             out_ty,
             melt_cols,
-            next,
         }
     }
-}
 
-impl BatchConsumer for LongerConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        for out_b in eval_longer_batch(&batch, &self.in_ty, &self.out_ty, &self.melt_cols)? {
-            self.next.push(out_b)?;
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
-    }
-}
-
-pub struct DedupeConsumer {
-    key_indices: Vec<usize>,
-    tys: Vec<ScalarTy>,
-    seen: ExactKeySet,
-    builder: BatchBuilder,
-    next: Box<dyn BatchConsumer>,
-}
-
-impl DedupeConsumer {
-    pub fn new(
+    pub fn dedupe(
         in_ty: &TableTy,
         keys: Option<&[String]>,
         batch_size: usize,
-        next: Box<dyn BatchConsumer>,
     ) -> Result<Self, VmError> {
         let key_indices = match keys {
             Some(ns) => col_indices(in_ty, ns)?,
-            None => (0..in_ty.0.len()).collect(),
+            None => (0..in_ty.fields.len()).collect(),
         };
-        let tys: Vec<ScalarTy> = in_ty.0.iter().map(|f| f.1).collect();
-        Ok(Self {
+        let tys: Vec<ScalarTy> = in_ty.fields.iter().map(|f| f.ty).collect();
+        Ok(Self::Dedupe {
             key_indices,
-            tys: tys.clone(),
             seen: ExactKeySet::new(),
             builder: BatchBuilder::new(tys, batch_size.max(1)),
-            next,
         })
     }
-}
 
-impl BatchConsumer for DedupeConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        let _ = &self.tys;
-        for r in 0..batch.len {
-            if self
-                .seen
-                .insert_batch_row(&batch.cols, &self.key_indices, r)
-            {
-                self.builder.push_batch_row(&batch, r);
-                if self.builder.is_full()
-                    && let Some(full) = self.builder.flush()
-                {
-                    self.next.push(full)?;
+    fn process_batch(
+        &mut self,
+        batch: ColumnBatch,
+        out: &mut Vec<ColumnBatch>,
+    ) -> Result<(), VmError> {
+        match self {
+            Self::Where { fields, pred } => {
+                let mask = eval_filter_mask(pred, fields, &batch)?;
+                if mask.iter().all(|&m| m) {
+                    out.push(batch);
+                } else if mask.iter().any(|&m| m) {
+                    out.push(batch.filter_mask(&mask));
+                }
+            }
+            Self::Project { indices } => {
+                let cols: Vec<Column> = indices.iter().map(|&i| batch.cols[i].clone()).collect();
+                out.push(ColumnBatch::from_cols(cols, batch.len));
+            }
+            Self::Derive { slots, out_tys } => {
+                let mut derived_builders: Vec<ColumnBuilder> = slots
+                    .iter()
+                    .map(|(pos, _)| ColumnBuilder::new(out_tys[*pos], batch.len))
+                    .collect();
+                for r in 0..batch.len {
+                    for (slot_idx, (_, ce)) in slots.iter().enumerate() {
+                        let val = eval_expr_row(ce, &batch, r)?;
+                        derived_builders[slot_idx].push_payload(&val);
+                    }
+                }
+                let mut cols = batch.cols;
+                cols.resize_with(out_tys.len(), || {
+                    Column::empty(ScalarTy::required(Base::Int))
+                });
+                for ((pos, _), builder) in slots.iter().zip(derived_builders) {
+                    cols[*pos] = builder.finish();
+                }
+                out.push(ColumnBatch::from_cols(cols, batch.len));
+            }
+            Self::Limit { remaining } => {
+                if *remaining == 0 || batch.is_empty() {
+                    return Ok(());
+                }
+                if batch.len <= *remaining {
+                    *remaining -= batch.len;
+                    out.push(batch);
+                } else {
+                    let idx: Vec<usize> = (0..*remaining).collect();
+                    *remaining = 0;
+                    out.push(batch.take_indices(&idx));
+                }
+            }
+            Self::Redact { indices, tys } => {
+                let mut batch = batch;
+                for (&ci, &ty) in indices.iter().zip(tys.iter()) {
+                    let mut b = ColumnBuilder::new(ty, batch.len);
+                    for _ in 0..batch.len {
+                        b.push_text("[REDACTED]");
+                    }
+                    batch.cols[ci] = b.finish();
+                }
+                out.push(batch);
+            }
+            Self::Pseudonymize {
+                col_idx,
+                col_name,
+                in_ty,
+                out_ty,
+                key_name,
+                version,
+                macs,
+                secret,
+            } => {
+                let mut batch = batch;
+                let src_col = &batch.cols[*col_idx];
+                let mut b = ColumnBuilder::new(*out_ty, batch.len);
+                for r in 0..batch.len {
+                    let v = Value(*in_ty, src_col.get_payload(r));
+                    let digest = if let Some(macs) = macs {
+                        let mut found = macs.iter().filter(|m| {
+                            m.0 == *key_name && m.1 == *version && m.2 == *col_name && m.3 == v
+                        });
+                        let d = found.next().ok_or(Code::Invalid)?.4;
+                        if found.next().is_some() {
+                            return Err(VmError::Code(Code::Invalid));
+                        }
+                        d
+                    } else if let Some(key_bytes) = secret {
+                        let preimage = format!(
+                            "(pseudonym {} {} {})\n",
+                            version,
+                            quote(col_name),
+                            v.render()
+                        );
+                        hmac_sha256(key_bytes.as_bytes(), preimage.as_bytes())
+                    } else {
+                        return Err(VmError::Code(Code::Denied));
+                    };
+                    b.push_text(&format!("{version}-{}", hex(&digest)));
+                }
+                batch.cols[*col_idx] = b.finish();
+                out.push(batch);
+            }
+            Self::Longer {
+                in_ty,
+                out_ty,
+                melt_cols,
+            } => {
+                out.extend(eval_longer_batch(&batch, in_ty, out_ty, melt_cols)?);
+            }
+            Self::Dedupe {
+                key_indices,
+                seen,
+                builder,
+            } => {
+                for r in 0..batch.len {
+                    if seen.insert_batch_row(&batch.cols, key_indices, r) {
+                        builder.push_batch_row(&batch, r);
+                        if builder.is_full()
+                            && let Some(full) = builder.flush()
+                        {
+                            out.push(full);
+                        }
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), VmError> {
-        if let Some(rem) = self.builder.flush() {
-            self.next.push(rem)?;
+    fn finish_stage(&mut self, out: &mut Vec<ColumnBatch>) {
+        if let Self::Dedupe { builder, .. } = self
+            && let Some(rem) = builder.flush()
+        {
+            out.push(rem);
         }
-        self.next.finish()
     }
 }
 
-pub struct JoinLeftStreamConsumer {
-    index: RightJoinIndex,
-    next: Box<dyn BatchConsumer>,
+pub struct ChainConsumer {
+    stages: Vec<UnaryStage>,
+    tail: Box<dyn BatchConsumer>,
 }
 
-impl JoinLeftStreamConsumer {
+impl ChainConsumer {
     #[must_use]
-    pub fn new(index: RightJoinIndex, next: Box<dyn BatchConsumer>) -> Self {
-        Self { index, next }
+    pub fn wrap(stages: Vec<UnaryStage>, tail: Box<dyn BatchConsumer>) -> Box<dyn BatchConsumer> {
+        if stages.is_empty() {
+            tail
+        } else {
+            Box::new(Self { stages, tail })
+        }
     }
 }
 
-impl BatchConsumer for JoinLeftStreamConsumer {
+impl BatchConsumer for ChainConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        for b in self.index.probe(&[batch])? {
-            self.next.push(b)?;
+        let mut cur = vec![batch];
+        let mut next = Vec::new();
+        for stage in &mut self.stages {
+            if cur.is_empty() {
+                return Ok(());
+            }
+            next.clear();
+            for b in cur.drain(..) {
+                stage.process_batch(b, &mut next)?;
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+        for b in cur {
+            self.tail.push(b)?;
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
-        self.next.finish()
+        let mut pending: Vec<ColumnBatch> = Vec::new();
+        let mut next: Vec<ColumnBatch> = Vec::new();
+        for stage in &mut self.stages {
+            next.clear();
+            for b in pending.drain(..) {
+                stage.process_batch(b, &mut next)?;
+            }
+            stage.finish_stage(&mut next);
+            std::mem::swap(&mut pending, &mut next);
+        }
+        for b in pending {
+            self.tail.push(b)?;
+        }
+        self.tail.finish()
     }
 }
 

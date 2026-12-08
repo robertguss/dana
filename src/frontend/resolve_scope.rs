@@ -65,29 +65,6 @@ pub(crate) fn check_test(ctx: &ResolveCtx<'_>, t: &TestDecl) -> Result<(), Diagn
                 }
                 check_table_lit(ctx, tbl)?;
             }
-            FakeSpec::Https(src, _, sp) => {
-                let Some(s) = ctx.get_source(&src.name) else {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(src.span),
-                        format!("unknown source '{}'", src.name),
-                    ));
-                };
-                if !matches!(s.input, InputSpec::Https { .. }) {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(*sp),
-                        format!("fake_https requires https source, got '{}'", src.name),
-                    ));
-                }
-                if !seen_sources.insert(src.name.clone()) {
-                    return Err(Diagnostic::new(
-                        "E0101",
-                        Some(*sp),
-                        format!("duplicate fake binding for source '{}'", src.name),
-                    ));
-                }
-            }
             FakeSpec::Secret(key, _, sp) => {
                 if !has_no_controls(key) {
                     return Err(Diagnostic::new(
@@ -228,7 +205,7 @@ pub(crate) fn check_ref_scope(
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(id.span),
-                        format!("file/https source '{}' requires '.ok' or '.bad'", id.name),
+                        format!("file source '{}' requires '.ok' or '.bad'", id.name),
                     ));
                 }
                 return Ok(());
@@ -254,10 +231,7 @@ pub(crate) fn check_ref_scope(
                 return Err(Diagnostic::new(
                     "E0101",
                     Some(*sp),
-                    format!(
-                        "'.ok'/'.bad' arm requires file or https source, got '{}'",
-                        id.name
-                    ),
+                    format!("'.ok'/'.bad' arm requires file source, got '{}'", id.name),
                 ));
             };
             if matches!(src.input, InputSpec::Db { .. }) {
@@ -389,118 +363,165 @@ pub(crate) fn check_expr_scope(
 }
 
 pub(crate) fn check_fn_cycles(ctx: &ResolveCtx<'_>) -> Result<(), Diagnostic> {
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    for name in ctx.fn_map.keys() {
-        dfs_fn(ctx, name, &mut state)?;
-    }
-    Ok(())
+    check_cycles(
+        ctx.fn_map.keys().map(String::as_str),
+        |name| {
+            ctx.get_fn(name)
+                .map_or_else(Vec::new, |f| helper_dependencies(&f.body))
+        },
+        |name| {
+            Diagnostic::new(
+                "E0101",
+                ctx.get_fn(name).map(|f| f.name.span),
+                format!("cyclic call involving helper function '{name}'"),
+            )
+        },
+    )
 }
 
-fn dfs_fn<'a>(
-    ctx: &ResolveCtx<'a>,
-    name: &'a str,
-    state: &mut BTreeMap<&'a str, u8>,
-) -> Result<(), Diagnostic> {
-    match state.get(name).copied() {
-        Some(2) => return Ok(()),
-        Some(1) => {
-            let span = ctx.get_fn(name).map(|f| f.name.span);
-            return Err(Diagnostic::new(
-                "E0101",
-                span,
-                format!("cyclic call involving helper function '{name}'"),
-            ));
-        }
-        _ => (),
-    }
-    state.insert(name, 1);
-    if let Some(f) = ctx.get_fn(name) {
-        let mut stack = vec![&f.body];
-        while let Some(e) = stack.pop() {
-            match &e.kind {
-                ExprKind::Call(callee, args) => {
-                    dfs_fn(ctx, callee, state)?;
-                    stack.extend(args);
-                }
-                ExprKind::Paren(x)
-                | ExprKind::Bucket(x, _)
-                | ExprKind::Coarsen(x)
-                | ExprKind::ValidateToken(x)
-                | ExprKind::ToDecimal(x)
-                | ExprKind::Un(_, x) => stack.push(x),
-                ExprKind::Method(x, m) => {
-                    stack.push(x);
-                    if let MethodKind::Contains(arg) = m {
-                        stack.push(arg);
-                    }
-                }
-                ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),
-                ExprKind::Interpolate(_, parts) => {
-                    for (x, _) in parts {
-                        stack.push(x);
-                    }
-                }
-                ExprKind::Bin(_, a, b) => stack.extend([a.as_ref(), b.as_ref()]),
-                ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Field(_) => (),
+fn helper_dependencies(body: &Expr) -> Vec<&str> {
+    let mut calls = Vec::new();
+    let mut stack = vec![body];
+    while let Some(e) = stack.pop() {
+        match &e.kind {
+            ExprKind::Call(callee, args) => {
+                calls.push(callee.as_str());
+                stack.extend(args);
             }
+            ExprKind::Paren(x)
+            | ExprKind::Bucket(x, _)
+            | ExprKind::Coarsen(x)
+            | ExprKind::ValidateToken(x)
+            | ExprKind::ToDecimal(x)
+            | ExprKind::Un(_, x) => stack.push(x),
+            ExprKind::Method(x, m) => {
+                stack.push(x);
+                if let MethodKind::Contains(arg) = m {
+                    stack.push(arg);
+                }
+            }
+            ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),
+            ExprKind::Interpolate(_, parts) => stack.extend(parts.iter().map(|(x, _)| x)),
+            ExprKind::Bin(_, a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+            ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Field(_) => (),
         }
     }
-    state.insert(name, 2);
-    Ok(())
+    calls
 }
 
 pub(crate) fn check_pipeline_cycles(ctx: &ResolveCtx<'_>) -> Result<(), Diagnostic> {
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    for name in ctx.pipeline_map.keys() {
-        dfs_pipeline(ctx, name, &mut state)?;
+    check_cycles(
+        ctx.pipeline_map.keys().map(String::as_str),
+        |name| pipeline_dependencies(ctx, name),
+        |name| {
+            Diagnostic::new(
+                "E0101",
+                ctx.get_pipeline(name).map(|p| p.name.span),
+                format!("cyclic dependency involving pipeline '{name}'"),
+            )
+        },
+    )
+}
+
+fn pipeline_dependencies<'a>(ctx: &ResolveCtx<'a>, name: &str) -> Vec<&'a str> {
+    let Some(p) = ctx.get_pipeline(name) else {
+        return Vec::new();
+    };
+    let params: BTreeSet<&str> = p.params.iter().map(|x| x.name.name.as_str()).collect();
+    let mut dependencies = Vec::new();
+    let mut refs = vec![&p.flow.head];
+    for v in &p.flow.verbs {
+        match &v.kind {
+            VerbKind::Join(_, r, _) | VerbKind::Union(r) => refs.push(r),
+            _ => (),
+        }
+    }
+    while let Some(r) = refs.pop() {
+        match r {
+            TableRef::Name(id) => {
+                if !params.contains(id.name.as_str()) && ctx.pipeline_map.contains_key(&id.name) {
+                    dependencies.push(id.name.as_str());
+                }
+            }
+            TableRef::Call(id, args, _) => {
+                if ctx.pipeline_map.contains_key(&id.name) {
+                    dependencies.push(id.name.as_str());
+                }
+                refs.extend(args);
+            }
+            TableRef::Arm(..) => (),
+        }
+    }
+    dependencies
+}
+
+fn check_cycles<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    dependencies: impl Fn(&str) -> Vec<&'a str>,
+    cycle: impl Fn(&str) -> Diagnostic,
+) -> Result<(), Diagnostic> {
+    enum Visit<'a> {
+        Enter(&'a str),
+        Exit(&'a str),
+    }
+    enum State {
+        Visiting,
+        Complete,
+    }
+
+    let mut states = BTreeMap::new();
+    let mut stack = Vec::new();
+    for name in names {
+        stack.push(Visit::Enter(name));
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Exit(name) => {
+                    states.insert(name, State::Complete);
+                }
+                Visit::Enter(name) => match states.get(name) {
+                    Some(State::Complete) => (),
+                    Some(State::Visiting) => return Err(cycle(name)),
+                    None => {
+                        states.insert(name, State::Visiting);
+                        stack.push(Visit::Exit(name));
+                        stack.extend(dependencies(name).into_iter().rev().map(Visit::Enter));
+                    }
+                },
+            }
+        }
     }
     Ok(())
 }
 
-fn dfs_pipeline<'a>(
-    ctx: &ResolveCtx<'a>,
-    name: &'a str,
-    state: &mut BTreeMap<&'a str, u8>,
-) -> Result<(), Diagnostic> {
-    match state.get(name).copied() {
-        Some(2) => return Ok(()),
-        Some(1) => {
-            let span = ctx.get_pipeline(name).map(|p| p.name.span);
-            return Err(Diagnostic::new(
-                "E0101",
-                span,
-                format!("cyclic dependency involving pipeline '{name}'"),
-            ));
-        }
-        _ => (),
-    }
-    state.insert(name, 1);
-    if let Some(p) = ctx.get_pipeline(name) {
-        let params: BTreeSet<String> = p.params.iter().map(|x| x.name.name.clone()).collect();
-        let mut refs = vec![&p.flow.head];
-        for v in &p.flow.verbs {
-            match &v.kind {
-                VerbKind::Join(_, r, _) | VerbKind::Union(r) => refs.push(r),
-                _ => (),
-            }
-        }
-        while let Some(r) = refs.pop() {
-            match r {
-                TableRef::Name(id) => {
-                    if !params.contains(&id.name) && ctx.pipeline_map.contains_key(&id.name) {
-                        dfs_pipeline(ctx, &id.name, state)?;
-                    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_dependency_graph_uses_an_iterative_walk() -> Result<(), Diagnostic> {
+        let nodes: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+        let links: BTreeMap<&str, &str> = nodes
+            .windows(2)
+            .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+            .collect();
+        let entry = nodes[0].as_str();
+        let leaf = nodes[nodes.len() - 1].as_str();
+        let edges = |name: &str| links.get(name).copied().into_iter().collect();
+        let error = |name: &str| Diagnostic::new("E0101", None, name);
+
+        check_cycles([entry], edges, error)?;
+        let cycle = check_cycles(
+            [entry],
+            |name| {
+                if name == leaf {
+                    vec![entry]
+                } else {
+                    edges(name)
                 }
-                TableRef::Call(id, args, _) => {
-                    if ctx.pipeline_map.contains_key(&id.name) {
-                        dfs_pipeline(ctx, &id.name, state)?;
-                    }
-                    refs.extend(args);
-                }
-                TableRef::Arm(..) => (),
-            }
-        }
+            },
+            error,
+        );
+        assert!(matches!(cycle, Err(d) if d.message == entry));
+        Ok(())
     }
-    state.insert(name, 2);
-    Ok(())
 }

@@ -13,89 +13,113 @@ use std::result::Result;
 
 pub(crate) fn base_request() -> Request {
     let l = check::bottom();
-    let ty = ScalarTy(Base::Int, false);
-    let col = Column(
-        "x".into(),
-        "x".into(),
+    let ty = ScalarTy::required(Base::Int);
+    let col = Column {
+        name: "x".into(),
+        raw: "x".into(),
         ty,
-        l.clone(),
-        Risk::Current,
-        false,
-        None,
-    );
-    let f = Field(
-        "x".into(),
+        label: l.clone(),
+        risk: Risk::Current,
+        person: false,
+        predicate: None,
+    };
+    let f = Field {
+        name: "x".into(),
         ty,
-        l.clone(),
-        ColGrain(Risk::Current, vec![Origin(0, vec![])]),
-        Gen::Raw,
-    );
-    let ok_t = TableTy(
-        vec![f],
-        l.clone(),
-        l.clone(),
-        Grain(vec![], false),
-        l.clone(),
-    );
+        label: l.clone(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![Origin {
+                plan: 0,
+                determinant: vec![],
+            }],
+        },
+        generation: Gen::Raw,
+    };
+    let ok_t = TableTy {
+        fields: vec![f],
+        membership: l.clone(),
+        order: l.clone(),
+        grain: Grain {
+            keys: vec![],
+            singleton: false,
+        },
+        outcome: l.clone(),
+    };
     let bad_cols = ["line", "column", "error_kind"];
     let bad_bases = [Base::Int, Base::Text, Base::Text];
     let bad_fields: Vec<Field> = bad_cols
         .iter()
         .zip(bad_bases)
-        .map(|(n, b)| {
-            Field(
-                (*n).into(),
-                ScalarTy(b, false),
-                l.clone(),
-                ColGrain(Risk::Current, vec![Origin(1, vec!["line".into()])]),
-                Gen::Raw,
-            )
+        .map(|(n, b)| Field {
+            name: (*n).into(),
+            ty: ScalarTy {
+                base: b,
+                nullable: false,
+            },
+            label: l.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![Origin {
+                    plan: 1,
+                    determinant: vec!["line".into()],
+                }],
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let bad_t = TableTy(
-        bad_fields,
-        l.clone(),
-        l.clone(),
-        Grain(vec![vec!["line".into()]], false),
-        l.clone(),
-    );
-    let src = Source(
-        "s".into(),
-        SourceTy(Adapter::File("in.csv".into()), ok_t.clone(), Some(bad_t)),
-        vec![col],
-        vec![],
-    );
-    let p = Program(
-        vec!["pii".into(), "secret".into()],
-        vec![src],
-        vec![Plan(ok_t, Op::Read(0, Arm::Ok))],
-        vec![],
-        vec![],
-    );
-    let ctx = Context(
-        2,
-        false,
-        true,
-        vec![Grant::AllowRead(Target::File("in.csv".into()), vec![])],
-        vec![],
-        vec![],
-    );
-    let env = Environment(
-        vec![Input::RowsInput(
+    let bad_t = TableTy {
+        fields: bad_fields,
+        membership: l.clone(),
+        order: l.clone(),
+        grain: Grain {
+            keys: vec![vec!["line".into()]],
+            singleton: false,
+        },
+        outcome: l.clone(),
+    };
+    let src = Source {
+        name: "s".into(),
+        ty: SourceTy(Adapter::File("in.csv".into()), ok_t.clone(), Some(bad_t)),
+        columns: vec![col],
+        keys: vec![],
+    };
+    let p = Program {
+        tags: vec!["pii".into(), "secret".into()],
+        sources: vec![src],
+        plans: vec![Plan(ok_t, Op::Read(0, Arm::Ok))],
+        sinks: vec![],
+        tests: vec![],
+    };
+    let ctx = Context {
+        minimum: 2,
+        forbid_manual: false,
+        export_enabled: true,
+        grants: vec![Grant::AllowRead(Target::File("in.csv".into()), vec![])],
+        approvals: vec![],
+        coarser: vec![],
+    };
+    let env = Environment {
+        inputs: vec![Input::RowsInput(
             0,
             vec![
                 Record::Row(vec![Value(ty, Payload::Int(10))]),
                 Record::Row(vec![Value(ty, Payload::Int(20))]),
             ],
         )],
-        vec![],
-        vec![],
-    );
-    Request(p, ctx, env, vec![])
+        permutations: vec![],
+        macs: vec![],
+    };
+    Request {
+        program: p,
+        context: ctx,
+        live: env,
+        tests: vec![],
+    }
 }
 
 pub(crate) fn field_ty(t: &TableTy, idx: usize) -> ScalarTy {
-    t.0[idx].1
+    t.fields[idx].ty
 }
 
 pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Error>> {
@@ -104,9 +128,9 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
 
     let exp_unit = check_source(&fs::read("examples/expenses.dana")?, &pol, Some(&lock))
         .map_err(|d| d.render(None))?;
-    let exp_src_t = &exp_unit.program.1[0].1.1;
-    let exp_env = Environment(
-        vec![Input::RowsInput(
+    let exp_src_t = &exp_unit.program.sources[0].ty.1;
+    let exp_env = Environment {
+        inputs: vec![Input::RowsInput(
             0,
             vec![
                 Record::Row(vec![
@@ -128,17 +152,12 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
                 Record::Invalid("amount".into(), "decode".into()),
             ],
         )],
-        vec![],
-        vec![],
-    );
+        permutations: vec![],
+        macs: vec![],
+    };
     assert_three_way(
         lean_bin,
-        &Request(
-            exp_unit.program,
-            exp_unit.context,
-            exp_env,
-            exp_unit.test_envs,
-        ),
+        &exp_unit.to_request(exp_env, exp_unit.context.export_enabled),
     )?;
 
     let enr_unit = check_source(
@@ -147,8 +166,8 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         Some(&lock),
     )
     .map_err(|d| d.render(None))?;
-    let st_t = &enr_unit.program.1[0].1.1;
-    let en_t = &enr_unit.program.1[1].1.1;
+    let st_t = &enr_unit.program.sources[0].ty.1;
+    let en_t = &enr_unit.program.sources[1].ty.1;
     let mut s_rows = Vec::new();
     let mut e_rows = Vec::new();
     for id in 1..=6i64 {
@@ -164,20 +183,13 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
             Value(field_ty(en_t, 2), Payload::Int(3)),
         ]));
     }
-    let enr_env = Environment(
-        vec![Input::RowsInput(0, s_rows), Input::RowsInput(1, e_rows)],
-        vec![],
-        vec![],
-    );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            enr_unit.program,
-            enr_unit.context,
-            enr_env,
-            enr_unit.test_envs,
-        ),
-    )?;
+    let enr_env = Environment {
+        inputs: vec![Input::RowsInput(0, s_rows), Input::RowsInput(1, e_rows)],
+        permutations: vec![],
+        macs: vec![],
+    };
+    assert!(!enr_unit.context.export_enabled);
+    assert_three_way(lean_bin, &enr_unit.to_request(enr_env, true))?;
 
     let reg_unit = check_source(
         &fs::read("examples/registrar_sync.dana")?,
@@ -185,28 +197,22 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         Some(&lock),
     )
     .map_err(|d| d.render(None))?;
-    let rs_t = &reg_unit.program.1[0].1.1;
-    let reg_env = Environment(
-        vec![
-            Input::PagesInput(
+    let rs_t = &reg_unit.program.sources[0].ty.1;
+    let reg_env = Environment {
+        inputs: vec![
+            Input::RowsInput(
                 0,
                 vec![
-                    Page(
-                        vec![Record::Row(vec![
-                            Value(field_ty(rs_t, 0), Payload::Int(1)),
-                            Value(field_ty(rs_t, 1), Payload::Text("a@x.org".into())),
-                            Value(field_ty(rs_t, 2), Payload::Text("CS".into())),
-                        ])],
-                        PageMeta::HasMore(true),
-                    ),
-                    Page(
-                        vec![Record::Row(vec![
-                            Value(field_ty(rs_t, 0), Payload::Int(2)),
-                            Value(field_ty(rs_t, 1), Payload::Text("B@X.ORG".into())),
-                            Value(field_ty(rs_t, 2), Payload::Text(" Math ".into())),
-                        ])],
-                        PageMeta::HasMore(false),
-                    ),
+                    Record::Row(vec![
+                        Value(field_ty(rs_t, 0), Payload::Int(1)),
+                        Value(field_ty(rs_t, 1), Payload::Text("a@x.org".into())),
+                        Value(field_ty(rs_t, 2), Payload::Text("CS".into())),
+                    ]),
+                    Record::Row(vec![
+                        Value(field_ty(rs_t, 0), Payload::Int(2)),
+                        Value(field_ty(rs_t, 1), Payload::Text("B@X.ORG".into())),
+                        Value(field_ty(rs_t, 2), Payload::Text(" Math ".into())),
+                    ]),
                 ],
             ),
             Input::RowsInput(
@@ -218,64 +224,63 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
                 ])],
             ),
         ],
-        vec![],
-        vec![],
-    );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            reg_unit.program,
-            reg_unit.context,
-            reg_env,
-            reg_unit.test_envs,
-        ),
-    )?;
+        permutations: vec![],
+        macs: vec![],
+    };
+    assert!(!reg_unit.context.export_enabled);
+    assert_three_way(lean_bin, &reg_unit.to_request(reg_env, true))?;
     Ok(())
 }
 
 pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<dyn Error>> {
     let mut r_invalid = base_request();
-    r_invalid.2.0.clear();
+    r_invalid.live.inputs.clear();
     assert_three_way(lean_bin, &r_invalid)?;
 
     let mut r_denied = base_request();
-    r_denied.1.3.clear();
+    r_denied.context.grants.clear();
     assert_three_way(lean_bin, &r_denied)?;
 
     let mut r_shape = base_request();
-    r_shape.0.1[0].1.2 = None;
-    r_shape.0.1[0].1.0 = Adapter::Db("db".into(), "t".into());
-    r_shape.1.3 = vec![Grant::AllowRead(
+    r_shape.program.sources[0].ty.2 = None;
+    r_shape.program.sources[0].ty.0 = Adapter::Db("db".into(), "t".into());
+    r_shape.context.grants = vec![Grant::AllowRead(
         Target::Db("db".into(), "t".into()),
         vec![],
     )];
-    r_shape.2.0 = vec![Input::RowsInput(
+    r_shape.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Invalid(String::new(), "shape".into())],
     )];
     assert_three_way(lean_bin, &r_shape)?;
 
     let mut r_decode = r_shape.clone();
-    r_decode.2.0 = vec![Input::RowsInput(
+    r_decode.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Invalid("x".into(), "decode".into())],
     )];
     assert_three_way(lean_bin, &r_decode)?;
 
     let mut r_constraint = r_shape.clone();
-    r_constraint.2.0 = vec![Input::RowsInput(
+    r_constraint.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Invalid("x".into(), "constraint".into())],
     )];
     assert_three_way(lean_bin, &r_constraint)?;
 
     let mut r_dup = base_request();
-    r_dup.0.1[0].3 = vec![vec!["x".into()]];
-    r_dup.0.1[0].1.1.3 = Grain(vec![vec!["x".into()]], false);
-    r_dup.0.1[0].1.1.0[0].3.1 = vec![Origin(0, vec!["x".into()])];
-    r_dup.0.2[0].0 = r_dup.0.1[0].1.1.clone();
-    let ty = ScalarTy(Base::Int, false);
-    r_dup.2.0 = vec![Input::RowsInput(
+    r_dup.program.sources[0].keys = vec![vec!["x".into()]];
+    r_dup.program.sources[0].ty.1.grain = Grain {
+        keys: vec![vec!["x".into()]],
+        singleton: false,
+    };
+    r_dup.program.sources[0].ty.1.fields[0].grain.origins = vec![Origin {
+        plan: 0,
+        determinant: vec!["x".into()],
+    }];
+    r_dup.program.plans[0].0 = r_dup.program.sources[0].ty.1.clone();
+    let ty = ScalarTy::required(Base::Int);
+    r_dup.live.inputs = vec![Input::RowsInput(
         0,
         vec![
             Record::Row(vec![Value(ty, Payload::Int(7))]),
@@ -286,39 +291,49 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
 
     let mut r_arith = base_request();
     let l = check::bottom();
-    let cg = ColGrain(Risk::Current, vec![Origin(0, vec![])]);
-    let div_zero = Expr(
+    let cg = ColGrain {
+        risk: Risk::Current,
+        origins: vec![Origin {
+            plan: 0,
+            determinant: vec![],
+        }],
+    };
+    let div_zero = Expr {
         ty,
-        l.clone(),
-        l.clone(),
-        cg.clone(),
-        Term::Bin(
+        label: l.clone(),
+        failure: l.clone(),
+        grain: cg.clone(),
+        term: Term::Bin(
             Binary::Div,
-            Box::new(Expr(
+            Box::new(Expr {
                 ty,
-                l.clone(),
-                l.clone(),
-                cg.clone(),
-                Term::Field("x".into()),
-            )),
-            Box::new(Expr(
+                label: l.clone(),
+                failure: l.clone(),
+                grain: cg.clone(),
+                term: Term::Field("x".into()),
+            }),
+            Box::new(Expr {
                 ty,
-                l.clone(),
-                l.clone(),
-                cg.clone(),
-                Term::Lit(Value(ty, Payload::Int(0))),
-            )),
+                label: l.clone(),
+                failure: l.clone(),
+                grain: cg.clone(),
+                term: Term::Lit(Value(ty, Payload::Int(0))),
+            }),
         ),
-    );
-    let mut deriv_t = r_arith.0.2[0].0.clone();
-    deriv_t
-        .0
-        .push(Field("q".into(), ty, l.clone(), cg, Gen::Raw));
-    r_arith.0.2.push(Plan(
+    };
+    let mut deriv_t = r_arith.program.plans[0].0.clone();
+    deriv_t.fields.push(Field {
+        name: "q".into(),
+        ty,
+        label: l.clone(),
+        grain: cg,
+        generation: Gen::Raw,
+    });
+    r_arith.program.plans.push(Plan(
         deriv_t.clone(),
         Op::Derive(0, vec![("q".into(), div_zero)]),
     ));
-    r_arith.0.2.push(Plan(deriv_t, Op::Limit(1, 1)));
+    r_arith.program.plans.push(Plan(deriv_t, Op::Limit(1, 1)));
     assert_three_way(lean_bin, &r_arith)?;
 
     test_remaining_error_codes_and_dec_min_three_way(lean_bin)
@@ -350,24 +365,24 @@ pipeline p = s.ok |> derive(clean: validate_token(.tok))
 sink o = stdout from p
 "#;
     let mut u_val = check_source(val_code, &pol, Some(&lock)).map_err(|d| d.render(None))?;
-    u_val.context.2 = true;
+    u_val.context.export_enabled = true;
     let val_env = {
-        let t_val = &u_val.program.1[0].1.1;
-        Environment(
-            vec![Input::RowsInput(
+        let t_val = &u_val.program.sources[0].ty.1;
+        Environment {
+            inputs: vec![Input::RowsInput(
                 0,
                 vec![Record::Row(vec![
                     Value(field_ty(t_val, 0), Payload::Text("bad-token!".into())),
                     Value(field_ty(t_val, 1), Payload::Decimal(SCALE)),
                 ])],
             )],
-            vec![],
-            vec![],
-        )
+            permutations: vec![],
+            macs: vec![],
+        }
     };
     assert_three_way(
         lean_bin,
-        &Request(u_val.program, u_val.context, val_env, u_val.test_envs),
+        &u_val.to_request(val_env, u_val.context.export_enabled),
     )?;
 
     let dec_min_code = br#"
@@ -377,12 +392,12 @@ pipeline p = s.ok |> summarize(tot: sum(.amt))
 sink o = stdout from p
 "#;
     let mut u_dec = check_source(dec_min_code, &pol, Some(&lock)).map_err(|d| d.render(None))?;
-    u_dec.context.2 = true;
+    u_dec.context.export_enabled = true;
     let half_min = -(1i128 << 126);
     let dec_env = {
-        let t_dec = &u_dec.program.1[0].1.1;
-        Environment(
-            vec![Input::RowsInput(
+        let t_dec = &u_dec.program.sources[0].ty.1;
+        Environment {
+            inputs: vec![Input::RowsInput(
                 0,
                 vec![
                     Record::Row(vec![
@@ -395,13 +410,13 @@ sink o = stdout from p
                     ]),
                 ],
             )],
-            vec![],
-            vec![],
-        )
+            permutations: vec![],
+            macs: vec![],
+        }
     };
     assert_three_way(
         lean_bin,
-        &Request(u_dec.program, u_dec.context, dec_env, u_dec.test_envs),
+        &u_dec.to_request(dec_env, u_dec.context.export_enabled),
     )?;
 
     let ex_pol = parse_policy(&fs::read("examples/dana.policy")?).map_err(|e| e.to_string())?;
@@ -414,18 +429,16 @@ sink o = stdout from p
     .map_err(|d| d.render(None))?;
     assert_three_way(
         lean_bin,
-        &Request(
-            reg_unit.program,
-            reg_unit.context,
-            Environment(
-                vec![
-                    Input::PagesInput(0, vec![Page(vec![], PageMeta::MalformedMeta)]),
+        &reg_unit.to_request(
+            Environment {
+                inputs: vec![
+                    Input::RowsInput(0, vec![Record::Invalid("email".into(), "decode".into())]),
                     Input::RowsInput(1, vec![]),
                 ],
-                vec![],
-                vec![],
-            ),
-            reg_unit.test_envs,
+                permutations: vec![],
+                macs: vec![],
+            },
+            true,
         ),
     )?;
 
@@ -448,15 +461,17 @@ test "failing_assertion" {
 }
 "#;
     let mut u_ass = check_source(assert_code, &pol, Some(&lock)).map_err(|d| d.render(None))?;
-    u_ass.context.1 = true;
-    u_ass.context.2 = true;
+    u_ass.context.forbid_manual = true;
+    u_ass.context.export_enabled = true;
     assert_three_way(
         lean_bin,
-        &Request(
-            u_ass.program,
-            u_ass.context,
-            Environment(vec![Input::RowsInput(0, vec![])], vec![], vec![]),
-            u_ass.test_envs,
+        &u_ass.to_request(
+            Environment {
+                inputs: vec![Input::RowsInput(0, vec![])],
+                permutations: vec![],
+                macs: vec![],
+            },
+            u_ass.context.export_enabled,
         ),
     )?;
     Ok(())
@@ -548,9 +563,9 @@ sink out_j = file("joined.csv") from joined
 "#;
     let mut unit = check_source(src, &pol, Some(&lock))
         .map_err(|d| d.render(std::str::from_utf8(src).ok()))?;
-    unit.context.2 = true;
-    let ta = &unit.program.1[0].1.1;
-    let tb = &unit.program.1[1].1.1;
+    unit.context.export_enabled = true;
+    let ta = &unit.program.sources[0].ty.1;
+    let tb = &unit.program.sources[1].ty.1;
     let rows_a = vec![
         Record::Row(vec![
             Value(field_ty(ta, 0), Payload::None),
@@ -596,7 +611,7 @@ sink out_j = file("joined.csv") from joined
         ]),
     ];
 
-    let rn_ty = ScalarTy(Base::Int, false);
+    let rn_ty = ScalarTy::required(Base::Int);
     let macs = (1..=10i64)
         .map(|k| {
             let v = Value(rn_ty, Payload::Int(k));
@@ -606,15 +621,12 @@ sink out_j = file("joined.csv") from joined
         })
         .collect();
 
-    let env = Environment(
-        vec![Input::RowsInput(0, rows_a), Input::RowsInput(1, rows_b)],
-        vec![],
+    let env = Environment {
+        inputs: vec![Input::RowsInput(0, rows_a), Input::RowsInput(1, rows_b)],
+        permutations: vec![],
         macs,
-    );
-    assert_three_way(
-        lean_bin,
-        &Request(unit.program, unit.context, env, unit.test_envs),
-    )?;
+    };
+    assert_three_way(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
     test_reshape_suppress_shuffle_union_three_way(lean_bin)
 }
 
@@ -685,8 +697,8 @@ sink g_out = stdout from grp_masked
 "#;
     let mut unit = check_source(code, &pol, Some(&lock))
         .map_err(|d| d.render(std::str::from_utf8(code).ok()))?;
-    unit.context.2 = true;
-    let tx = &unit.program.1[0].1.1;
+    unit.context.export_enabled = true;
+    let tx = &unit.program.sources[0].ty.1;
     let row = |pid, grp: &str, k: &str, v, v2| {
         Record::Row(vec![
             Value(field_ty(tx, 0), Payload::Int(pid)),
@@ -711,35 +723,27 @@ sink g_out = stdout from grp_masked
     ];
     let shuffle_idx = unit
         .program
-        .2
+        .plans
         .iter()
         .position(|p| matches!(p.1, Op::Shuffle(_)))
         .ok_or("missing shuffle step")?;
     let perm = (shuffle_idx, 6, vec![5, 4, 3, 2, 1, 0]);
-    let env = Environment(
-        vec![Input::RowsInput(0, rows_x), Input::RowsInput(1, vec![])],
-        vec![perm],
-        vec![],
-    );
-    assert_three_way(
-        lean_bin,
-        &Request(
-            unit.program.clone(),
-            unit.context.clone(),
-            env,
-            unit.test_envs.clone(),
-        ),
-    )?;
+    let env = Environment {
+        inputs: vec![Input::RowsInput(0, rows_x), Input::RowsInput(1, vec![])],
+        permutations: vec![perm],
+        macs: vec![],
+    };
+    assert_three_way(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
 
     let dup_melt = vec![row(1, "A", "k1", 10, 20), row(1, "A", "k1", 30, 40)];
-    let pivot_err_env = Environment(
-        vec![Input::RowsInput(0, dup_melt), Input::RowsInput(1, vec![])],
-        vec![(shuffle_idx, 0, vec![])],
-        vec![],
-    );
+    let pivot_err_env = Environment {
+        inputs: vec![Input::RowsInput(0, dup_melt), Input::RowsInput(1, vec![])],
+        permutations: vec![(shuffle_idx, 0, vec![])],
+        macs: vec![],
+    };
     assert_three_way(
         lean_bin,
-        &Request(unit.program, unit.context, pivot_err_env, unit.test_envs),
+        &unit.to_request(pivot_err_env, unit.context.export_enabled),
     )?;
     Ok(())
 }

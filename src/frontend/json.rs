@@ -2,6 +2,7 @@
 use super::literal::{parse_date, parse_duration, parse_int_lit, parse_timestamp};
 use crate::ir::{Base, Code, Payload, ScalarTy, Value, unhex};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 const MAX_JSON_DEPTH: usize = 48;
 
@@ -306,13 +307,13 @@ impl<'a> JsonParser<'a> {
 
 pub fn decode_scalar(val: &Json, ty: ScalarTy) -> Result<Value, Code> {
     if matches!(val, Json::Null) {
-        return if ty.1 {
+        return if ty.nullable {
             Ok(Value(ty, Payload::None))
         } else {
             Err(Code::Decode)
         };
     }
-    let payload = match (ty.0, val) {
+    let payload = match (ty.base, val) {
         (Base::Int, Json::Number(raw)) => {
             if raw.contains(['.', 'e', 'E']) {
                 return Err(Code::Decode);
@@ -397,4 +398,35 @@ fn parse_json_decimal(raw: &str) -> Result<i128, Code> {
     }
     let signed = coeff as i128;
     Ok(if neg { -signed } else { signed })
+}
+
+pub(crate) fn write_string(out: &mut String, s: &str, escape_for_display: bool) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20
+                || c == '\x7f'
+                || (escape_for_display && crate::host::is_forbidden_scalar(c)) =>
+            {
+                let u = c as u32;
+                if u <= 0xFFFF {
+                    let _ = write!(out, "\\u{u:04x}");
+                } else {
+                    let adj = u - 0x10000;
+                    let hi = 0xD800 + (adj >> 10);
+                    let lo = 0xDC00 + (adj & 0x3FF);
+                    let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }

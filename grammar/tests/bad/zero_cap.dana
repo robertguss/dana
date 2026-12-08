@@ -1,1 +1,0 @@
-source a = https(host: "h", path: "/", auth: bearer(secret("k")), paginate: link_header(items: "x", max_pages: 0)) as A

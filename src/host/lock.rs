@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{
-    HostError, Scanner, has_no_controls, is_supported_file_path, is_valid_https_host,
-    is_valid_https_path, validate_source_utf8,
-};
+use super::{HostError, Scanner, has_no_controls, is_supported_file_path, validate_source_utf8};
 use crate::ir::{Base, Trust, Wire, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,30 +13,46 @@ pub enum DbEngine {
 pub enum NativeType {
     Bigint,
     Integer,
+    Smallint,
     Numeric,
+    NumericSized { precision: u16, scale: i16 },
     Double,
     Real,
     Boolean,
     Text,
+    TextSized(u32),
     Blob,
     Bytea,
     Date,
     Timestamptz,
+    TimestamptzSized(u8),
     DurationUs,
 }
 
 impl NativeType {
     pub fn base(self) -> Base {
         match self {
-            Self::Bigint | Self::Integer => Base::Int,
-            Self::Numeric => Base::Decimal,
+            Self::Bigint | Self::Integer | Self::Smallint => Base::Int,
+            Self::Numeric | Self::NumericSized { .. } => Base::Decimal,
             Self::Double | Self::Real => Base::Float,
             Self::Boolean => Base::Bool,
-            Self::Text => Base::Text,
+            Self::Text | Self::TextSized(_) => Base::Text,
             Self::Blob | Self::Bytea => Base::Bytes,
             Self::Date => Base::Date,
-            Self::Timestamptz => Base::Timestamp,
+            Self::Timestamptz | Self::TimestamptzSized(_) => Base::Timestamp,
             Self::DurationUs => Base::Duration,
+        }
+    }
+
+    #[must_use]
+    pub fn narrows_postgres_write(self) -> bool {
+        match self {
+            Self::Integer | Self::Smallint | Self::Real | Self::TextSized(_) => true,
+            Self::TimestamptzSized(precision) => precision < 6,
+            Self::NumericSized { precision, scale } => {
+                scale < 18 || i32::from(precision) - i32::from(scale) < 21
+            }
+            _ => false,
         }
     }
 }
@@ -90,7 +103,6 @@ pub struct DbSection {
 pub struct SchemaLock {
     pub databases: BTreeMap<String, DbSection>,
     pub files: BTreeMap<String, EntryLock>,
-    pub https: BTreeMap<(String, String), EntryLock>,
 }
 
 impl SchemaLock {
@@ -100,10 +112,6 @@ impl SchemaLock {
 
     pub fn lookup_file(&self, path: &str) -> Option<&EntryLock> {
         self.files.get(path)
-    }
-
-    pub fn lookup_https(&self, host: &str, path: &str) -> Option<&EntryLock> {
-        self.https.get(&(host.to_owned(), path.to_owned()))
     }
 }
 
@@ -119,7 +127,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
     let mut section_stage: u8 = 0;
     let mut prev_db: Option<String> = None;
     let mut prev_file: Option<String> = None;
-    let mut prev_https: Option<(String, String)> = None;
 
     loop {
         s.skip_ws();
@@ -132,7 +139,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 if section_stage > 0 {
                     return Err(HostError::new(
                         s.line,
-                        "database sections must precede file and https entries",
+                        "database sections must precede file entries",
                     ));
                 }
                 need_space(&mut s)?;
@@ -191,12 +198,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 lock.databases.insert(db_name, DbSection { engine, tables });
             }
             "file" => {
-                if section_stage > 1 {
-                    return Err(HostError::new(
-                        s.line,
-                        "file entries must precede https entries",
-                    ));
-                }
                 section_stage = 1;
                 need_space(&mut s)?;
                 let path = s.read_string()?;
@@ -217,30 +218,6 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 prev_file = Some(path.clone());
                 let entry = parse_entry_block(&mut s, None)?;
                 lock.files.insert(path, entry);
-            }
-            "https" => {
-                section_stage = 2;
-                need_space(&mut s)?;
-                let host = s.read_string()?;
-                if !is_valid_https_host(&host) {
-                    return Err(HostError::new(s.line, "invalid https host in lock"));
-                }
-                need_space(&mut s)?;
-                let path = s.read_string()?;
-                if !is_valid_https_path(&path) {
-                    return Err(HostError::new(s.line, "invalid https path in lock"));
-                }
-                if let Some((ph, pp)) = &prev_https
-                    && (quote(ph), quote(pp)) >= (quote(&host), quote(&path))
-                {
-                    return Err(HostError::new(
-                        s.line,
-                        "https entries must be strictly sorted by host and path",
-                    ));
-                }
-                prev_https = Some((host.clone(), path.clone()));
-                let entry = parse_entry_block(&mut s, None)?;
-                lock.https.insert((host, path), entry);
             }
             other => {
                 return Err(HostError::new(
@@ -432,6 +409,7 @@ fn parse_native_type(
     let nt = match ty {
         "bigint" => NativeType::Bigint,
         "integer" => NativeType::Integer,
+        "smallint" => NativeType::Smallint,
         "numeric" => NativeType::Numeric,
         "double" => NativeType::Double,
         "real" => NativeType::Real,
@@ -462,9 +440,90 @@ fn parse_native_type(
                 "native type 'bytea' is not valid in sqlite lock entry (use 'blob')",
             ));
         }
+        (Some(DbEngine::Sqlite) | None, NativeType::Smallint) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'smallint' is only valid in postgres lock entries",
+            ));
+        }
         _ => {}
     }
+    if engine == Some(DbEngine::Postgres) && s.eat_byte(b'(') {
+        let sized = match nt {
+            NativeType::Numeric => {
+                s.skip_hspace();
+                let precision = s.read_pos_usize()?;
+                s.skip_hspace();
+                s.expect_byte(b',')?;
+                let scale = read_pg_type_modifier(s)?;
+                if precision > 1000 || !(-1000..=1000).contains(&scale) {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL numeric modifier out of range",
+                    ));
+                }
+                NativeType::NumericSized {
+                    precision: precision as u16,
+                    scale,
+                }
+            }
+            NativeType::Timestamptz => {
+                let precision = read_pg_type_modifier(s)?;
+                if !(0..=6).contains(&precision) {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL timestamp precision out of range",
+                    ));
+                }
+                NativeType::TimestamptzSized(precision as u8)
+            }
+            NativeType::Text => {
+                s.skip_hspace();
+                let max_len = s.read_pos_usize()?;
+                if max_len > 10_485_760 {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL text length modifier out of range",
+                    ));
+                }
+                NativeType::TextSized(max_len as u32)
+            }
+            _ => {
+                return Err(HostError::new(
+                    s.line,
+                    "unsupported PostgreSQL type modifier",
+                ));
+            }
+        };
+        s.skip_hspace();
+        s.expect_byte(b')')?;
+        return Ok(sized);
+    }
     Ok(nt)
+}
+
+fn read_pg_type_modifier(s: &mut Scanner<'_>) -> Result<i16, HostError> {
+    s.skip_hspace();
+    let neg = s.eat_byte(b'-');
+    let start = s.pos;
+    while s.peek_byte().is_some_and(|b| b.is_ascii_digit()) {
+        s.pos += 1;
+    }
+    let digits = &s.src[start..s.pos];
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) || (neg && digits == "0")
+    {
+        return Err(HostError::new(
+            s.line,
+            "expected canonical PostgreSQL type modifier integer",
+        ));
+    }
+    let raw = if neg {
+        &s.src[start - 1..s.pos]
+    } else {
+        digits
+    };
+    raw.parse()
+        .map_err(|_| HostError::new(s.line, "expected PostgreSQL type modifier integer"))
 }
 
 fn parse_col_attrs(

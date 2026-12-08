@@ -3,7 +3,7 @@
 use crate::ir::bigint::BigInt;
 use crate::ir::{Base, Binary, Code, Expr, Field, Parsed, Payload, ScalarTy, Term, Unary};
 use crate::oracle::scalar::{SCALE, compare, display, float};
-use crate::vm::batch::{Column, ColumnBatch, ColumnBuilder, ColumnData};
+use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 
 #[derive(Clone, Debug)]
 pub struct CompiledExpr {
@@ -24,10 +24,13 @@ pub enum CompiledTerm {
 }
 
 pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
-    let root = match &e.4 {
+    let root = match &e.term {
         Term::Lit(v) => CompiledTerm::Lit(v.1.clone()),
         Term::Field(n) => {
-            let idx = fields.iter().position(|f| f.0 == *n).ok_or(Code::Invalid)?;
+            let idx = fields
+                .iter()
+                .position(|f| f.name == *n)
+                .ok_or(Code::Invalid)?;
             CompiledTerm::Field(idx)
         }
         Term::If(c, t, f) => CompiledTerm::If(
@@ -58,12 +61,12 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
             CompiledTerm::Round(Box::new(compile_expr(a, fields)?), *n, unit)
         }
     };
-    Ok(CompiledExpr { ty: e.0, root })
+    Ok(CompiledExpr { ty: e.ty, root })
 }
 
 #[must_use]
 pub fn expr_can_error(e: &Expr) -> bool {
-    match &e.4 {
+    match &e.term {
         Term::Lit(_) | Term::Field(_) => false,
         Term::If(c, t, f) => expr_can_error(c) || expr_can_error(t) || expr_can_error(f),
         Term::Un(op, a) => {
@@ -71,7 +74,7 @@ pub fn expr_can_error(e: &Expr) -> bool {
                 op,
                 Unary::Neg | Unary::ValidateToken | Unary::ToDecimal | Unary::Coarsen
             ) && (match op {
-                Unary::Neg => a.0.0 == Base::Int,
+                Unary::Neg => a.ty.base == Base::Int,
                 Unary::ValidateToken => true,
                 Unary::ToDecimal | Unary::Coarsen => false,
                 _ => false,
@@ -82,23 +85,13 @@ pub fn expr_can_error(e: &Expr) -> bool {
             op_err || expr_can_error(a) || expr_can_error(b)
         }
         Term::Interpolate(_, parts) => parts.iter().any(|(x, _)| expr_can_error(x)),
-        Term::Bucket(a, w) => *w == 0 || expr_can_error(a),
-        Term::Round(a, n) => *n > 18 || a.0.0 == Base::Decimal || expr_can_error(a),
+        Term::Bucket(a, w) => *w != 1 || expr_can_error(a),
+        Term::Round(a, n) => *n > 18 || a.ty.base == Base::Decimal || expr_can_error(a),
     }
 }
 
 pub fn eval_expr_row(e: &CompiledExpr, batch: &ColumnBatch, row: usize) -> Parsed<Payload> {
     eval_term_row(&e.root, batch, row)
-}
-
-pub fn eval_expr_column(e: &Expr, fields: &[Field], batch: &ColumnBatch) -> Parsed<Column> {
-    let ce = compile_expr(e, fields)?;
-    let mut b = ColumnBuilder::new(ce.ty, batch.len);
-    for r in 0..batch.len {
-        let p = eval_term_row(&ce.root, batch, r)?;
-        b.push_payload(&p);
-    }
-    Ok(b.finish())
 }
 
 pub fn eval_filter_mask(e: &Expr, fields: &[Field], batch: &ColumnBatch) -> Parsed<Vec<bool>> {

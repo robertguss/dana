@@ -1,70 +1,27 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::SecretBuf;
-use crate::ir::{Adapter, Arm, Code, Op, Program, TableTy};
+use crate::ir::fixtures::sink_steps;
+use crate::ir::{Adapter, Arm, Code, MacEntry, Op, Program, TableTy};
 use crate::plan::PlanAnalysis;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
 use crate::vm::plan_exec::{
-    LiveHost, LiveSinkWriter, SourceCallbacks, build_step_consumer, op_deps,
+    BatchSlot, DiscardConsumer, LiveHost, LiveSinkWriter, MatCollectConsumer, SourceCallbacks,
+    build_unary_stage, collect_downstream, collect_needed_people, compute_effective_tys,
+    make_sink_consumer,
 };
-use crate::vm::rel::{
-    RightJoinIndex, col_indices, col_pos, eval_shuffle_live, eval_sort, eval_wider, eval_window,
-};
+use crate::vm::rel::{RightJoinIndex, col_indices, eval_sort, eval_wider, eval_window};
 use crate::vm::stream::{
-    BatchConsumer, MacLookup, ProjectConsumer, SummarizeConsumer, TeeConsumer, VmError,
+    BatchConsumer, ChainConsumer, MacLookup, SummarizeConsumer, TeeConsumer, UnaryStage, VmError,
     push_batches_through,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-struct LiveSinkConsumer {
-    writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
-}
-
-impl BatchConsumer for LiveSinkConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        let mut guard = self.writer.borrow_mut();
-        let w = guard
-            .as_mut()
-            .ok_or_else(|| VmError::Host("sink writer already finished".to_owned()))?;
-        w.write_batch(&batch)
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        Ok(())
-    }
-}
-
-struct MatCollectConsumer {
-    slot: Rc<RefCell<Option<Vec<ColumnBatch>>>>,
-    buf: Vec<ColumnBatch>,
-}
-
-impl MatCollectConsumer {
-    fn new(slot: Rc<RefCell<Option<Vec<ColumnBatch>>>>) -> Self {
-        Self {
-            slot,
-            buf: Vec::new(),
-        }
-    }
-}
-
-impl BatchConsumer for MatCollectConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        if !batch.is_empty() {
-            self.buf.push(batch);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<(), VmError> {
-        *self.slot.borrow_mut() = Some(std::mem::take(&mut self.buf));
-        Ok(())
-    }
-}
+const MAX_CONSUMER_DEPTH: usize = 32;
 
 struct SinkCell {
     writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
@@ -93,10 +50,11 @@ pub fn execute_live_program(
     host: &mut dyn LiveHost,
     batch_size: usize,
 ) -> Result<(), VmError> {
-    let n_steps = p.2.len();
-    let opts: Vec<ParquetScanOpt> = (0..p.1.len())
+    let n_steps = p.plans.len();
+    let active = sink_steps(p);
+    let opts: Vec<ParquetScanOpt> = (0..p.sources.len())
         .map(|si| {
-            if matches!(p.1[si].1.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
+            if matches!(p.sources[si].ty.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
             {
                 optimize_parquet_read(p, si)
             } else {
@@ -107,8 +65,11 @@ pub fn execute_live_program(
 
     let eff_tys = compute_effective_tys(p, &opts);
     let mut secrets: BTreeMap<String, Rc<SecretBuf>> = BTreeMap::new();
-    for plan in &p.2 {
-        if let Op::Pseudonymize(_, _, key, _) = &plan.1
+    let macs = host.macs();
+    for &step in &active {
+        let plan = &p.plans[step];
+        if macs.is_none()
+            && let Op::Pseudonymize(_, _, key, _) = &plan.1
             && !secrets.contains_key(key)
         {
             let s = host
@@ -118,8 +79,8 @@ pub fn execute_live_program(
         }
     }
 
-    let mut sink_cells = Vec::with_capacity(p.3.len());
-    for si in 0..p.3.len() {
+    let mut sink_cells = Vec::with_capacity(p.sinks.len());
+    for si in 0..p.sinks.len() {
         let w = host.open_sink(si)?;
         sink_cells.push(SinkCell {
             writer: Rc::new(RefCell::new(Some(w))),
@@ -127,20 +88,21 @@ pub fn execute_live_program(
     }
 
     let mut step_consumers: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
-    for (pi, plan) in p.2.iter().enumerate() {
-        for dep in op_deps(&plan.1) {
+    for &pi in &active {
+        for dep in p.plans[pi].1.parents() {
             step_consumers[dep].push(pi);
         }
     }
     let mut step_sinks: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
-    for (si, sink) in p.3.iter().enumerate() {
-        step_sinks[sink.2].push(si);
+    for (si, sink) in p.sinks.iter().enumerate() {
+        step_sinks[sink.plan].push(si);
     }
 
     let sql_plan = host.sql_plan().cloned();
 
     let mut must_mat = vec![false; n_steps];
-    for (pi, plan) in p.2.iter().enumerate() {
+    for &pi in &active {
+        let plan = &p.plans[pi];
         if sql_plan
             .as_ref()
             .is_some_and(|a| a.is_absorbed(pi) || a.group_for_root(pi).is_some())
@@ -161,17 +123,29 @@ pub fn execute_live_program(
             _ => {}
         }
     }
-    for si in 0..p.1.len() {
-        let ok_steps: Vec<usize> =
-            p.2.iter()
-                .enumerate()
-                .filter_map(|(pi, pl)| (pl.1 == Op::Read(si, Arm::Ok)).then_some(pi))
-                .collect();
-        let bad_steps: Vec<usize> =
-            p.2.iter()
-                .enumerate()
-                .filter_map(|(pi, pl)| (pl.1 == Op::Read(si, Arm::Bad)).then_some(pi))
-                .collect();
+    for si in 0..p.sources.len() {
+        let ok_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi)
+                    && !sql_plan.as_ref().is_some_and(|a| a.is_absorbed(pi))
+                    && pl.1 == Op::Read(si, Arm::Ok))
+                .then_some(pi)
+            })
+            .collect();
+        let bad_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi)
+                    && !sql_plan.as_ref().is_some_and(|a| a.is_absorbed(pi))
+                    && pl.1 == Op::Read(si, Arm::Bad))
+                .then_some(pi)
+            })
+            .collect();
         if ok_steps.len() > 1 {
             for &pi in &ok_steps {
                 must_mat[pi] = true;
@@ -193,9 +167,8 @@ pub fn execute_live_program(
         }
     }
 
-    let needed_people = collect_needed_people(p, &eff_tys)?;
-    let mat_slots: Vec<Rc<RefCell<Option<Vec<ColumnBatch>>>>> =
-        (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
+    let needed_people = collect_needed_people(p, &eff_tys, &active)?;
+    let mat_slots: Vec<BatchSlot> = (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
     let summary_slots: Vec<Option<Rc<RefCell<Option<SummaryResult>>>>> = (0..n_steps)
         .map(|i| {
             needed_people
@@ -204,9 +177,9 @@ pub fn execute_live_program(
         })
         .collect();
 
-    let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.1.len()];
+    let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.sources.len()];
     let mut step_done = vec![false; n_steps];
-    let mut sink_done = vec![false; p.3.len()];
+    let mut sink_done = vec![false; p.sinks.len()];
     if let Some(ref analysis) = sql_plan {
         for (i, done) in step_done.iter_mut().enumerate() {
             if analysis.is_absorbed(i) {
@@ -219,6 +192,7 @@ pub fn execute_live_program(
         p,
         eff_tys: &eff_tys,
         secrets: &secrets,
+        macs,
         sql_plan: sql_plan.as_ref(),
         step_consumers: &step_consumers,
         step_sinks: &step_sinks,
@@ -232,33 +206,45 @@ pub fn execute_live_program(
         batch_size,
     };
 
-    for i in 0..n_steps {
+    for &i in &active {
         if ctx.step_done[i] {
             continue;
         }
         if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
-            let mut downstream = ctx.build_downstream(i)?;
+            let mut downstream = ctx.build_downstream(i, 0)?;
             let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
             host.execute_sql_group(group, &mut push)?;
             downstream.finish()?;
             continue;
         }
-        match &p.2[i].1 {
+        match &p.plans[i].1 {
             Op::Read(src_idx, arm) => {
                 let is_bad = *arm == Arm::Bad;
                 if read_done[*src_idx][usize::from(is_bad)] {
                     continue;
                 }
-                let ok_steps: Vec<usize> =
-                    p.2.iter()
-                        .enumerate()
-                        .filter_map(|(pi, pl)| (pl.1 == Op::Read(*src_idx, Arm::Ok)).then_some(pi))
-                        .collect();
-                let bad_steps: Vec<usize> =
-                    p.2.iter()
-                        .enumerate()
-                        .filter_map(|(pi, pl)| (pl.1 == Op::Read(*src_idx, Arm::Bad)).then_some(pi))
-                        .collect();
+                let ok_steps: Vec<usize> = p
+                    .plans
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, pl)| {
+                        (active.contains(&pi)
+                            && !ctx.step_done[pi]
+                            && pl.1 == Op::Read(*src_idx, Arm::Ok))
+                        .then_some(pi)
+                    })
+                    .collect();
+                let bad_steps: Vec<usize> = p
+                    .plans
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, pl)| {
+                        (active.contains(&pi)
+                            && !ctx.step_done[pi]
+                            && pl.1 == Op::Read(*src_idx, Arm::Bad))
+                        .then_some(pi)
+                    })
+                    .collect();
 
                 let ok_slot_collect = Rc::new(RefCell::new(None));
                 let bad_slot_collect = Rc::new(RefCell::new(None));
@@ -266,7 +252,7 @@ pub fn execute_live_program(
                 let mut ok_consumer: Option<Box<dyn BatchConsumer>> = if ok_steps.is_empty() {
                     None
                 } else if ok_steps.len() == 1 {
-                    Some(ctx.build_downstream(ok_steps[0])?)
+                    Some(ctx.build_downstream(ok_steps[0], 0)?)
                 } else {
                     Some(Box::new(MatCollectConsumer::new(Rc::clone(
                         &ok_slot_collect,
@@ -276,7 +262,7 @@ pub fn execute_live_program(
                 let mut bad_consumer: Option<Box<dyn BatchConsumer>> = if bad_steps.is_empty() {
                     None
                 } else if bad_steps.len() == 1 {
-                    Some(ctx.build_downstream(bad_steps[0])?)
+                    Some(ctx.build_downstream(bad_steps[0], 0)?)
                 } else {
                     Some(Box::new(MatCollectConsumer::new(Rc::clone(
                         &bad_slot_collect,
@@ -298,7 +284,7 @@ pub fn execute_live_program(
 
                 host.read_source(
                     *src_idx,
-                    &p.1[*src_idx],
+                    &p.sources[*src_idx],
                     &opts[*src_idx],
                     SourceCallbacks {
                         on_ok: (!ok_steps.is_empty()).then_some(&mut push_ok),
@@ -329,7 +315,7 @@ pub fn execute_live_program(
                 }
             }
             Op::Summarize(j, keys, aggs) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let pcols: Vec<usize> = needed_people
                     .get(&i)
                     .map(|s| s.iter().copied().collect())
@@ -342,9 +328,10 @@ pub fn execute_live_program(
                     pcols,
                     batch_size,
                 )?;
-                for b in &up {
+                for b in up.iter() {
                     st.push_batch(b)?;
                 }
+                drop(up);
                 let res = st.finish()?;
                 let batches = res.batches.clone();
                 if let Some(slot) = &summary_slots[i] {
@@ -353,7 +340,7 @@ pub fn execute_live_program(
                 dispatch_batches(i, batches, &mut ctx)?;
             }
             Op::Groups(j, ..) | Op::Cells(j, ..) => {
-                let Op::Summarize(base, keys, aggs) = &p.2[*j].1 else {
+                let Op::Summarize(base, keys, aggs) = &p.plans[*j].1 else {
                     return Err(VmError::Code(Code::Invalid));
                 };
                 let summary_ref = summary_slots[*j]
@@ -362,7 +349,7 @@ pub fn execute_live_program(
                     .borrow();
                 let summary = summary_ref.as_ref().ok_or(VmError::Code(Code::Invalid))?;
                 let batches = eval_suppress(
-                    &p.2[i].1,
+                    &p.plans[i].1,
                     &eff_tys[*base],
                     keys.len(),
                     aggs,
@@ -371,21 +358,30 @@ pub fn execute_live_program(
                     batch_size,
                 )?;
                 drop(summary_ref);
+                let more_suppress = ctx.step_consumers[*j].iter().any(|&c| {
+                    c != i
+                        && !ctx.step_done[c]
+                        && matches!(p.plans[c].1, Op::Groups(..) | Op::Cells(..))
+                });
+                if !more_suppress && let Some(slot) = &summary_slots[*j] {
+                    *slot.borrow_mut() = None;
+                }
                 dispatch_batches(i, batches, &mut ctx)?;
             }
             Op::Sort(j, order) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_sort(&up, &eff_tys[*j], order, batch_size)?;
+                drop(up);
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Shuffle(j) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
-                let out =
-                    eval_shuffle_live(&up, &eff_tys[*j], batch_size).map_err(VmError::Host)?;
+                let up = ctx.input_batches(*j, i)?;
+                let out = host.shuffle(i, &up, &eff_tys[*j], batch_size)?;
+                drop(up);
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Window(j, names, orders, wins) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_window(
                     &up,
                     &eff_tys[*j],
@@ -395,16 +391,22 @@ pub fn execute_live_program(
                     wins,
                     batch_size,
                 )?;
+                drop(up);
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Wider(j, name, val, cols) => {
-                let up = take_or_borrow(&mat_slots[*j])?;
+                let up = ctx.input_batches(*j, i)?;
                 let out = eval_wider(&up, &eff_tys[*j], &eff_tys[i], name, val, cols, batch_size)?;
+                drop(up);
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Join(kind, a, b, keys) => {
-                let left = take_or_borrow(&mat_slots[*a])?;
-                let right = take_or_borrow(&mat_slots[*b])?;
+                let left = ctx.input_batches(*a, i)?;
+                let right = if a == b {
+                    Rc::clone(&left)
+                } else {
+                    ctx.input_batches(*b, i)?
+                };
                 let idx = RightJoinIndex::build(
                     *kind,
                     right,
@@ -415,26 +417,36 @@ pub fn execute_live_program(
                     batch_size,
                 )?;
                 let out = idx.probe(&left)?;
+                drop(idx);
+                drop(left);
                 dispatch_batches(i, out, &mut ctx)?;
             }
             Op::Union(a, b) => {
-                let mut combined = take_or_borrow(&mat_slots[*a])?;
-                let right = take_or_borrow(&mat_slots[*b])?;
-                combined.extend(right);
+                let left = ctx.input_batches(*a, i)?;
+                let right = if a == b {
+                    Rc::clone(&left)
+                } else {
+                    ctx.input_batches(*b, i)?
+                };
+                let mut combined = Rc::unwrap_or_clone(left);
+                match Rc::try_unwrap(right) {
+                    Ok(rhs) => combined.extend(rhs),
+                    Err(rhs) => combined.extend(rhs.iter().cloned()),
+                }
                 dispatch_batches(i, combined, &mut ctx)?;
             }
             op if is_stream_unary(op) => {
-                let parent = op_deps(op)[0];
-                let up = take_or_borrow(&mat_slots[parent])?;
-                let next = ctx.build_downstream(i)?;
-                let consumer = build_step_consumer(
+                let parent = op.parents()[0];
+                let up = ctx.input_batches(parent, i)?;
+                let stage = build_unary_stage(
                     op,
                     &eff_tys[parent],
                     &eff_tys[i],
-                    MacLookup::Secrets(&secrets),
+                    ctx.mac_lookup(),
                     batch_size,
-                    next,
                 )?;
+                let next = ctx.build_downstream(i, 0)?;
+                let consumer = ChainConsumer::wrap(stage.into_iter().collect(), next);
                 push_batches_through(&up, consumer)?;
             }
             _ => return Err(VmError::Code(Code::Invalid)),
@@ -454,6 +466,7 @@ struct BuildCtx<'a> {
     p: &'a Program,
     eff_tys: &'a [TableTy],
     secrets: &'a BTreeMap<String, Rc<SecretBuf>>,
+    macs: Option<Rc<[MacEntry]>>,
     sql_plan: Option<&'a PlanAnalysis>,
     step_consumers: &'a [Vec<usize>],
     step_sinks: &'a [Vec<usize>],
@@ -461,34 +474,23 @@ struct BuildCtx<'a> {
     must_mat: &'a [bool],
     needed_people: &'a BTreeMap<usize, BTreeSet<usize>>,
     summary_slots: &'a [Option<Rc<RefCell<Option<SummaryResult>>>>],
-    mat_slots: &'a [Rc<RefCell<Option<Vec<ColumnBatch>>>>],
+    mat_slots: &'a [BatchSlot],
     step_done: &'a mut [bool],
     sink_done: &'a mut [bool],
     batch_size: usize,
 }
 
-fn make_sink_consumer(
-    step_ty: &TableTy,
-    sink_ty: &TableTy,
-    writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
-) -> Result<Box<dyn BatchConsumer>, VmError> {
-    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { writer });
-    if step_ty.names() == sink_ty.names() {
-        Ok(base)
-    } else {
-        Ok(Box::new(ProjectConsumer::new(step_ty, sink_ty, base)?))
-    }
-}
-
 fn dispatch_batches(
     step: usize,
-    batches: Vec<ColumnBatch>,
+    batches: impl Into<Rc<Vec<ColumnBatch>>>,
     ctx: &mut BuildCtx<'_>,
 ) -> Result<(), VmError> {
+    ctx.step_done[step] = true;
+    let batches = batches.into();
     for &si in &ctx.step_sinks[step] {
         if !ctx.sink_done[si] {
             ctx.sink_done[si] = true;
-            let sink_ty = &ctx.p.3[si].1.1;
+            let sink_ty = &ctx.p.sinks[si].ty.1;
             let proj = if ctx.eff_tys[step].names() == sink_ty.names() {
                 None
             } else {
@@ -498,7 +500,7 @@ fn dispatch_batches(
             let w = guard
                 .as_mut()
                 .ok_or_else(|| VmError::Host("sink writer missing".to_owned()))?;
-            for b in &batches {
+            for b in batches.iter() {
                 if let Some(ref idxs) = proj {
                     let cols = idxs.iter().map(|&ci| b.cols[ci].clone()).collect();
                     let aligned = ColumnBatch::from_cols(cols, b.len);
@@ -509,34 +511,55 @@ fn dispatch_batches(
             }
         }
     }
-    if ctx.must_mat[step] || !ctx.step_consumers[step].is_empty() {
+    if ctx.has_batch_consumer(step, None) {
         *ctx.mat_slots[step].borrow_mut() = Some(batches);
     }
     Ok(())
 }
 
-impl<'a> BuildCtx<'a> {
-    fn build_downstream(&mut self, step: usize) -> Result<Box<dyn BatchConsumer>, VmError> {
-        self.step_done[step] = true;
-        let mut branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
-
-        for &si in &self.step_sinks[step] {
-            if !self.sink_done[si] {
-                self.sink_done[si] = true;
-                branches.push(make_sink_consumer(
-                    &self.eff_tys[step],
-                    &self.p.3[si].1.1,
-                    Rc::clone(&self.sink_cells[si].writer),
-                )?);
-            }
+impl BuildCtx<'_> {
+    fn mac_lookup(&self) -> MacLookup<'_> {
+        match &self.macs {
+            Some(macs) => MacLookup::Table(Rc::clone(macs)),
+            None => MacLookup::Secrets(self.secrets),
         }
+    }
 
-        if self.must_mat[step] {
-            branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
-                &self.mat_slots[step],
-            ))));
+    fn has_batch_consumer(&self, step: usize, except: Option<usize>) -> bool {
+        self.step_consumers[step].iter().copied().any(|next| {
+            Some(next) != except
+                && !self.step_done[next]
+                && !matches!(self.p.plans[next].1, Op::Groups(..) | Op::Cells(..))
+                && !self
+                    .sql_plan
+                    .is_some_and(|plan| plan.group_for_root(next).is_some())
+        })
+    }
+
+    fn input_batches(&self, step: usize, consumer: usize) -> Result<Rc<Vec<ColumnBatch>>, VmError> {
+        let batches = if self.has_batch_consumer(step, Some(consumer)) {
+            self.mat_slots[step].borrow().clone()
         } else {
-            for &next_pi in &self.step_consumers[step] {
+            self.mat_slots[step].borrow_mut().take()
+        };
+        batches.ok_or(VmError::Code(Code::Invalid))
+    }
+
+    fn build_downstream(
+        &mut self,
+        step: usize,
+        depth: usize,
+    ) -> Result<Box<dyn BatchConsumer>, VmError> {
+        let mut stages: Vec<UnaryStage> = Vec::new();
+        let mut cur = step;
+        loop {
+            self.step_done[cur] = true;
+            if self.must_mat[cur] || !self.step_sinks[cur].is_empty() {
+                break;
+            }
+            let mut single_next: Option<usize> = None;
+            let mut count = 0usize;
+            for &next_pi in &self.step_consumers[cur] {
                 if self.step_done[next_pi]
                     || self
                         .sql_plan
@@ -544,18 +567,70 @@ impl<'a> BuildCtx<'a> {
                 {
                     continue;
                 }
-                let next_op = &self.p.2[next_pi].1;
+                count += 1;
+                if count == 1 {
+                    single_next = Some(next_pi);
+                } else {
+                    break;
+                }
+            }
+            if count == 1
+                && let Some(next_pi) = single_next
+                && is_stream_unary(&self.p.plans[next_pi].1)
+            {
+                if let Some(stage) = build_unary_stage(
+                    &self.p.plans[next_pi].1,
+                    &self.eff_tys[cur],
+                    &self.eff_tys[next_pi],
+                    self.mac_lookup(),
+                    self.batch_size,
+                )? {
+                    stages.push(stage);
+                }
+                cur = next_pi;
+                continue;
+            }
+            break;
+        }
+
+        let mut branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
+
+        for &si in &self.step_sinks[cur] {
+            if !self.sink_done[si] {
+                self.sink_done[si] = true;
+                branches.push(make_sink_consumer(
+                    &self.eff_tys[cur],
+                    &self.p.sinks[si].ty.1,
+                    Rc::clone(&self.sink_cells[si].writer),
+                )?);
+            }
+        }
+
+        if self.must_mat[cur] || (depth >= MAX_CONSUMER_DEPTH && self.has_batch_consumer(cur, None))
+        {
+            branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
+                &self.mat_slots[cur],
+            ))));
+        } else {
+            for &next_pi in &self.step_consumers[cur] {
+                if self.step_done[next_pi]
+                    || self
+                        .sql_plan
+                        .is_some_and(|a| a.group_for_root(next_pi).is_some())
+                {
+                    continue;
+                }
+                let next_op = &self.p.plans[next_pi].1;
                 if is_stream_unary(next_op) {
-                    let inner = self.build_downstream(next_pi)?;
-                    let c = build_step_consumer(
+                    let stage = build_unary_stage(
                         next_op,
-                        &self.eff_tys[step],
+                        &self.eff_tys[cur],
                         &self.eff_tys[next_pi],
-                        MacLookup::Secrets(self.secrets),
+                        self.mac_lookup(),
                         self.batch_size,
-                        inner,
                     )?;
-                    branches.push(c);
+                    let inner = self.build_downstream(next_pi, depth + 1)?;
+                    branches.push(ChainConsumer::wrap(stage.into_iter().collect(), inner));
                 } else if let Op::Summarize(_, keys, aggs) = next_op {
                     self.step_done[next_pi] = true;
                     let pcols: Vec<usize> = self
@@ -564,7 +639,7 @@ impl<'a> BuildCtx<'a> {
                         .map(|s| s.iter().copied().collect())
                         .unwrap_or_default();
                     let st = HashAggregateState::new(
-                        &self.eff_tys[step],
+                        &self.eff_tys[cur],
                         &self.eff_tys[next_pi],
                         keys,
                         aggs,
@@ -575,14 +650,14 @@ impl<'a> BuildCtx<'a> {
                     let next_opt = if summary_slot.is_some() {
                         let has_other_consumer = self.step_consumers[next_pi]
                             .iter()
-                            .any(|&c| !matches!(self.p.2[c].1, Op::Groups(..) | Op::Cells(..)));
+                            .any(|&c| !matches!(self.p.plans[c].1, Op::Groups(..) | Op::Cells(..)));
                         let mut sink_branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
                         for &si in &self.step_sinks[next_pi] {
                             if !self.sink_done[si] {
                                 self.sink_done[si] = true;
                                 sink_branches.push(make_sink_consumer(
                                     &self.eff_tys[next_pi],
-                                    &self.p.3[si].1.1,
+                                    &self.p.sinks[si].ty.1,
                                     Rc::clone(&self.sink_cells[si].writer),
                                 )?);
                             }
@@ -600,130 +675,109 @@ impl<'a> BuildCtx<'a> {
                             }) as Box<dyn BatchConsumer>),
                         }
                     } else {
-                        Some(self.build_downstream(next_pi)?)
+                        Some(self.build_downstream(next_pi, depth + 1)?)
                     };
                     branches.push(Box::new(SummarizeConsumer::new(st, summary_slot, next_opt)));
                 } else {
                     branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
-                        &self.mat_slots[step],
+                        &self.mat_slots[cur],
                     ))));
                     break;
                 }
             }
         }
 
-        match branches.len() {
-            0 => Ok(Box::new(MatCollectConsumer::new(Rc::clone(
-                &self.mat_slots[step],
-            )))),
-            1 => Ok(branches.remove(0)),
-            _ => Ok(Box::new(TeeConsumer { branches })),
-        }
-    }
-}
-
-fn take_or_borrow(
-    slot: &Rc<RefCell<Option<Vec<ColumnBatch>>>>,
-) -> Result<Vec<ColumnBatch>, VmError> {
-    slot.borrow()
-        .as_ref()
-        .cloned()
-        .ok_or(VmError::Code(Code::Invalid))
-}
-
-fn collect_downstream(start: usize, consumers: &[Vec<usize>], out: &mut BTreeSet<usize>) {
-    let mut stack = vec![start];
-    while let Some(cur) = stack.pop() {
-        for &next in &consumers[cur] {
-            if out.insert(next) {
-                stack.push(next);
-            }
-        }
-    }
-}
-
-fn collect_needed_people(
-    p: &Program,
-    eff_tys: &[TableTy],
-) -> Result<BTreeMap<usize, BTreeSet<usize>>, VmError> {
-    let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for plan in &p.2 {
-        match &plan.1 {
-            Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
-                if let Some(Op::Summarize(base, _, _)) = p.2.get(*j).map(|pl| &pl.1) {
-                    let ci = col_pos(&eff_tys[*base], person)?;
-                    out.entry(*j).or_default().insert(ci);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
-    for f in &mut t.0 {
-        if let Some(pf) = plan_ty.0.iter().find(|pf| pf.0 == f.0) {
-            *f = pf.clone();
-        }
-    }
-    t.1 = plan_ty.1.clone();
-    t.2 = plan_ty.2.clone();
-    t.3 = plan_ty.3.clone();
-    t.4 = plan_ty.4.clone();
-    t
-}
-
-fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
-    let mut out: Vec<TableTy> = Vec::with_capacity(p.2.len());
-    for plan in &p.2 {
-        let ty = match &plan.1 {
-            Op::Read(src_idx, Arm::Ok) => {
-                let mut t = plan.0.clone();
-                if let Some(proj) = &opts[*src_idx].projected_source_cols {
-                    t.0 = proj.iter().map(|&ci| t.0[ci].clone()).collect();
-                }
-                t
-            }
-            Op::Where(j, _)
-            | Op::Limit(j, _)
-            | Op::Distinct(j)
-            | Op::Dedupe(j, _)
-            | Op::Sort(j, _)
-            | Op::Shuffle(j)
-            | Op::Redact(j, _)
-            | Op::Pseudonymize(j, ..)
-            | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
-            Op::Rename(j, pairs) => {
-                let mut t = out[*j].clone();
-                for f in &mut t.0 {
-                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.0) {
-                        f.0 = new.clone();
-                    }
-                }
-                refresh_from_plan(t, &plan.0)
-            }
-            Op::Drop(j, dropped) => {
-                let mut t = out[*j].clone();
-                t.0.retain(|f| !dropped.contains(&f.0));
-                refresh_from_plan(t, &plan.0)
-            }
-            Op::Derive(j, assigns) => {
-                let mut t = out[*j].clone();
-                for (name, _) in assigns {
-                    if let Some(f) = plan.0.0.iter().find(|f| f.0 == *name) {
-                        if let Some(pos) = t.0.iter().position(|x| x.0 == *name) {
-                            t.0[pos] = f.clone();
-                        } else {
-                            t.0.push(f.clone());
-                        }
-                    }
-                }
-                refresh_from_plan(t, &plan.0)
-            }
-            _ => plan.0.clone(),
+        let tail: Box<dyn BatchConsumer> = match branches.len() {
+            0 => Box::new(DiscardConsumer),
+            1 => branches.remove(0),
+            _ => Box::new(TeeConsumer { branches }),
         };
-        out.push(ty);
+        Ok(ChainConsumer::wrap(stages, tail))
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Grain, Label, Order, Plan, Trust};
+
+    fn dummy_table_ty() -> TableTy {
+        let lbl = Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        };
+        TableTy {
+            fields: vec![],
+            membership: lbl.clone(),
+            order: lbl.clone(),
+            grain: Grain {
+                keys: vec![],
+                singleton: false,
+            },
+            outcome: lbl,
+        }
+    }
+
+    #[test]
+    fn dispatch_batches_marks_step_done_and_releases_parent_mat_slot_for_final_consumer() {
+        let ty = dummy_table_ty();
+        let prog = Program {
+            tags: vec![],
+            sources: vec![],
+            plans: vec![
+                Plan(ty.clone(), Op::Read(0, Arm::Ok)),
+                Plan(ty.clone(), Op::Sort(0, vec![Order::Asc("id".to_owned())])),
+                Plan(ty.clone(), Op::Union(0, 1)),
+            ],
+            sinks: vec![],
+            tests: vec![],
+        };
+        let eff_tys = vec![ty.clone(), ty.clone(), ty];
+        let secrets = BTreeMap::new();
+        let step_consumers = vec![vec![1, 2], vec![2], vec![]];
+        let step_sinks = vec![vec![], vec![], vec![]];
+        let sink_cells = vec![];
+        let must_mat = vec![true, true, false];
+        let needed_people = BTreeMap::new();
+        let summary_slots = vec![None, None, None];
+        let mat_slots: Vec<BatchSlot> = (0..3).map(|_| Rc::new(RefCell::new(None))).collect();
+        *mat_slots[0].borrow_mut() = Some(Rc::new(vec![ColumnBatch::from_cols(vec![], 0)]));
+        let mut step_done = vec![true, false, false];
+        let mut sink_done = vec![];
+
+        let mut ctx = BuildCtx {
+            p: &prog,
+            eff_tys: &eff_tys,
+            secrets: &secrets,
+            macs: None,
+            sql_plan: None,
+            step_consumers: &step_consumers,
+            step_sinks: &step_sinks,
+            sink_cells: &sink_cells,
+            must_mat: &must_mat,
+            needed_people: &needed_people,
+            summary_slots: &summary_slots,
+            mat_slots: &mat_slots,
+            step_done: &mut step_done,
+            sink_done: &mut sink_done,
+            batch_size: 16,
+        };
+
+        let first = ctx.input_batches(0, 1).ok();
+        assert!(first.is_some());
+        assert!(mat_slots[0].borrow().is_some());
+        drop(first);
+
+        let res = dispatch_batches(1, vec![ColumnBatch::from_cols(vec![], 0)], &mut ctx);
+        assert!(res.is_ok());
+        assert!(ctx.step_done[1]);
+        assert!(mat_slots[1].borrow().is_some());
+
+        let left = ctx.input_batches(0, 2).ok();
+        let right = ctx.input_batches(1, 2).ok();
+        assert!(mat_slots[0].borrow().is_none());
+        assert!(mat_slots[1].borrow().is_none());
+        assert_eq!(left.as_ref().map(Rc::strong_count), Some(1));
+        assert_eq!(right.as_ref().map(Rc::strong_count), Some(1));
+    }
 }

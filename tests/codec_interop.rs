@@ -59,55 +59,77 @@ fn parse_dec(s: &str) -> Result<i128, Box<dyn Error>> {
 }
 
 fn plain_field(name: &str, base: Base, nullable: bool, trust: Trust) -> Field {
-    Field(
-        name.to_owned(),
-        ScalarTy(base, nullable),
-        Label(vec![], trust),
-        ColGrain(Risk::Current, vec![]),
-        Gen::Raw,
-    )
+    Field {
+        name: name.to_owned(),
+        ty: ScalarTy { base, nullable },
+        label: Label {
+            tags: vec![],
+            trust,
+        },
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
+        generation: Gen::Raw,
+    }
 }
 
 fn make_file_source(name: &str, path: &str, cols: Vec<IrColumn>, keys: Vec<Vec<String>>) -> Source {
-    let mut grain = Grain(keys.clone(), false);
+    let mut grain = Grain {
+        keys: keys.clone(),
+        singleton: false,
+    };
     grain.normalize();
     let fields: Vec<Field> = cols
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(c.4, vec![]),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: c.risk,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let ty = TableTy(
+    let ty = TableTy {
         fields,
-        Label(vec![], Trust::Untrusted),
-        Label(vec![], Trust::Untrusted),
+        membership: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+        order: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
         grain,
-        Label(vec![], Trust::Untrusted),
-    );
-    Source(
-        name.to_owned(),
-        SourceTy(Adapter::File(path.to_owned()), ty, None),
-        cols,
+        outcome: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+    };
+    Source {
+        name: name.to_owned(),
+        ty: SourceTy(Adapter::File(path.to_owned()), ty, None),
+        columns: cols,
         keys,
-    )
+    }
 }
 
 fn make_col(name: &str, raw: &str, base: Base, nullable: bool) -> IrColumn {
-    IrColumn(
-        name.to_owned(),
-        raw.to_owned(),
-        ScalarTy(base, nullable),
-        Label(vec![], Trust::Untrusted),
-        Risk::Current,
-        false,
-        None,
-    )
+    IrColumn {
+        name: name.to_owned(),
+        raw: raw.to_owned(),
+        ty: ScalarTy { base, nullable },
+        label: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+        risk: Risk::Current,
+        person: false,
+        predicate: None,
+    }
 }
 
 #[test]
@@ -119,7 +141,7 @@ fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>>
         plain_field("trusted_note", Base::Text, true, Trust::Trusted),
         plain_field("amount", Base::Decimal, true, Trust::Trusted),
     ];
-    let mut bb = BatchBuilder::new(fields.iter().map(|f| f.1).collect(), 16);
+    let mut bb = BatchBuilder::new(fields.iter().map(|f| f.ty).collect(), 16);
     bb.push_payloads(&[
         Payload::Int(1),
         Payload::Text("=cmd|safe".into()),
@@ -148,7 +170,7 @@ fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>>
     assert!(plain_text.contains("2,\"'\",\"\","));
     assert!(plain_text.contains("3,,,"));
 
-    let mut lead_tab_bb = BatchBuilder::new(fields.iter().map(|f| f.1).collect(), 4);
+    let mut lead_tab_bb = BatchBuilder::new(fields.iter().map(|f| f.ty).collect(), 4);
     lead_tab_bb.push_payloads(&[
         Payload::Int(9),
         Payload::Text("note".into()),
@@ -420,33 +442,46 @@ INSERT INTO items VALUES
         make_col("ts", "ts", Base::Timestamp, true),
         make_col("dur", "dur", Base::Duration, false),
     ];
-    let mut grain = Grain(vec![vec!["dept".into(), "id".into()]], false);
+    let mut grain = Grain {
+        keys: vec![vec!["dept".into(), "id".into()]],
+        singleton: false,
+    };
     grain.normalize();
     let fields: Vec<Field> = cols
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(Risk::Current, vec![]),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let ty = TableTy(
-        fields.clone(),
-        Label(vec![], Trust::Untrusted),
-        Label(vec![], Trust::Untrusted),
+    let ty = TableTy {
+        fields: fields.clone(),
+        membership: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+        order: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
         grain,
-        Label(vec![], Trust::Untrusted),
-    );
-    let source = Source(
-        "items".into(),
-        SourceTy(Adapter::Db("db".into(), "items".into()), ty, None),
-        cols,
-        vec![vec!["dept".into(), "id".into()]],
-    );
+        outcome: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+    };
+    let source = Source {
+        name: "items".into(),
+        ty: SourceTy(Adapter::Db("db".into(), "items".into()), ty, None),
+        columns: cols,
+        keys: vec![vec!["dept".into(), "id".into()]],
+    };
 
     let mut read_batches = Vec::new();
     stream_sqlite_source(
@@ -501,7 +536,7 @@ INSERT INTO items VALUES
     drop(dummy_conn);
     assert!(drift_err.is_err());
 
-    let mut upsert_bb = BatchBuilder::new(fields.iter().map(|f| f.1).collect(), 8);
+    let mut upsert_bb = BatchBuilder::new(fields.iter().map(|f| f.ty).collect(), 8);
     upsert_bb.push_values(&rows[0]);
     let mut updated = rows[1].clone();
     updated[2].1 = Payload::Decimal(parse_dec("99.125")?);
@@ -528,7 +563,7 @@ INSERT INTO items VALUES
             &fields,
             &["dept".into(), "id".into()],
         )?;
-        let mut dup_bb = BatchBuilder::new(fields.iter().map(|f| f.1).collect(), 4);
+        let mut dup_bb = BatchBuilder::new(fields.iter().map(|f| f.ty).collect(), 4);
         dup_bb.push_values(&rows[0]);
         dup_bb.push_values(&rows[0]);
         let dup_b = dup_bb.flush().ok_or("dup batch")?;
@@ -597,7 +632,7 @@ fn build_all_nine_types_batch() -> (Vec<Field>, Vec<ColumnBatch>) {
         plain_field("c_ts", Base::Timestamp, true, Trust::Trusted),
         plain_field("c_dur", Base::Duration, true, Trust::Trusted),
     ];
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.1).collect();
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
 
     let mut b1 = BatchBuilder::new(tys.clone(), 4);
     b1.push_payloads(&[
@@ -678,7 +713,7 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
 
         let src_cols: Vec<IrColumn> = fields
             .iter()
-            .map(|f| make_col(&f.0, &f.0, f.1.0, f.1.1))
+            .map(|f| make_col(&f.name, &f.name, f.ty.base, f.ty.nullable))
             .collect();
         let src = make_file_source("p", "p.parquet", src_cols, vec![]);
         let mut proj_batches = Vec::new();
@@ -697,11 +732,13 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
             on_ok: &mut on_ok,
             on_bad: &mut on_bad,
         };
-        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), Some(&pred), &mut sinks)?;
+        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), &mut sinks)?;
         let proj_rows = batches_to_rows(&proj_batches);
-        assert_eq!(proj_rows.len(), 1);
-        assert_eq!(proj_rows[0][0].1, Payload::Int(100));
-        assert_eq!(proj_rows[0][1].1, Payload::Text("beta".into()));
+        let projected_all: Vec<_> = batches_to_rows(&all_read)
+            .into_iter()
+            .map(|row| vec![row[0].clone(), row[4].clone()])
+            .collect();
+        assert_eq!(proj_rows, projected_all);
     }
 
     external_parquet::verify_parquet_all_null_ne_and_projected_quarantine(tmp.path())?;
@@ -711,17 +748,16 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         .output()
         .is_ok_and(|o| o.status.success());
     let has_pyarrow = external_parquet::has_pyarrow();
+    if std::env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1")
+        && !(has_duckdb && has_pyarrow)
+    {
+        return Err("DANA_REQUIRE_PARQUET_INTEROP=1 requires both DuckDB and PyArrow".into());
+    }
     if has_duckdb {
         external_parquet::verify_duckdb_parquet_interop(tmp.path(), &fields)?;
     }
     if has_pyarrow {
         external_parquet::verify_pyarrow_parquet_interop(tmp.path(), &fields)?;
-    }
-    if !has_duckdb
-        && !has_pyarrow
-        && std::env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1")
-    {
-        return Err("DANA_REQUIRE_PARQUET_INTEROP=1 but neither duckdb nor pyarrow found".into());
     }
     Ok(())
 }

@@ -16,57 +16,90 @@ use std::io::BufWriter;
 
 fn write_sample_parquet(path: &std::path::Path) -> Result<(), String> {
     let fields = vec![
-        Field(
-            "id".into(),
-            ScalarTy(Base::Int, false),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
-        Field(
-            "secret_num".into(),
-            ScalarTy(Base::Int, true),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
-        Field(
-            "amount".into(),
-            ScalarTy(Base::Decimal, false),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
-        Field(
-            "note".into(),
-            ScalarTy(Base::Text, false),
-            Label(vec![], Trust::Untrusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
+        Field {
+            name: "id".into(),
+            ty: ScalarTy::required(Base::Int),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
+        Field {
+            name: "secret_num".into(),
+            ty: ScalarTy {
+                base: Base::Int,
+                nullable: true,
+            },
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
+        Field {
+            name: "amount".into(),
+            ty: ScalarTy {
+                base: Base::Decimal,
+                nullable: false,
+            },
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
+        Field {
+            name: "note".into(),
+            ty: ScalarTy {
+                base: Base::Text,
+                nullable: false,
+            },
+            label: Label {
+                tags: vec![],
+                trust: Trust::Untrusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
     ];
     let rows = vec![
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(10)),
-            Value(ScalarTy(Base::Int, true), Payload::Int(777)),
+            Value(ScalarTy::required(Base::Int), Payload::Int(10)),
+            Value(ScalarTy::optional(Base::Int), Payload::Int(777)),
             Value(
-                ScalarTy(Base::Decimal, false),
+                ScalarTy::required(Base::Decimal),
                 Payload::Decimal(12_500_000_000_000_000_000),
             ),
             Value(
-                ScalarTy(Base::Text, false),
+                ScalarTy::required(Base::Text),
                 Payload::Text("=HYPERLINK(\"http://evil\")".into()),
             ),
         ],
         vec![
-            Value(ScalarTy(Base::Int, false), Payload::Int(20)),
-            Value(ScalarTy(Base::Int, true), Payload::None),
+            Value(ScalarTy::required(Base::Int), Payload::Int(20)),
+            Value(ScalarTy::optional(Base::Int), Payload::None),
             Value(
-                ScalarTy(Base::Decimal, false),
+                ScalarTy::required(Base::Decimal),
                 Payload::Decimal(25_000_000_000_000_000_000),
             ),
             Value(
-                ScalarTy(Base::Text, false),
+                ScalarTy::required(Base::Text),
                 Payload::Text("safe-note".into()),
             ),
         ],

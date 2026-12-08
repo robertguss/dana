@@ -10,12 +10,6 @@ def lowTable (L : TagSet) (t : TableTy) (a b : Rows) : Prop :=
     if t.order.within L then a.map (visibleRow L t) = b.map (visibleRow L t)
     else (a.map (visibleRow L t)).Perm (b.map (visibleRow L t))
 
-def visibleRequests (L : TagSet) (p : Program) (trace : List RequestEvent) : List RequestEvent :=
-  if L.isEmpty then [] else
-    trace.filter fun e => (p.sources[e.source]?.map fun s => s.ty.accepted.axes.within L).getD false
-
-theorem agent_requests_hidden (p trace) : visibleRequests [] p trace = [] := rfl
-
 def renderVisible (handle : Payload → String) (L : TagSet) : List Field → List Value → List Sx
   | [],_ => []
   | f::fs,vs =>
@@ -135,14 +129,14 @@ def transcript (handle : Payload → String) (L : TagSet) (p : Program) (r : Res
   if !(jobOutcome p).within L then .withheld else
   match r with
   | .error code label => if label.within L then .failure code else .withheld
-  | .ok _ _ intents tests => .success (intents.filterMap (observeIntent handle L p)) tests
+  | .ok _ intents tests => .success (intents.filterMap (observeIntent handle L p)) tests
 
 def observe (handle : Payload → String) (L : TagSet) (p : Program) (run : Execution) :=
-  (visibleRequests L p run.requests,transcript handle L p run.result)
+  transcript handle L p run.result
 
 theorem protected_agent_ack (handle p) (hidden : (jobOutcome p).within [] = false) (run : Execution) :
-    observe handle [] p run = ([],Transcript.withheld) := by
-  simp [observe,agent_requests_hidden,transcript,hidden]
+    observe handle [] p run = Transcript.withheld := by
+  simp [observe,transcript,hidden]
 
 theorem intent_respects_low (handle L) (p : Program) (i : Nat) (s : Sink) (a b : Rows) (lookup : p.sinks[i]? = some s)
     (same : lowTable L s.ty.input a b) :

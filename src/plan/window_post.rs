@@ -54,7 +54,7 @@ pub fn finalize_window_post_batch(
                 if hi_col >= n_sql || lo_col >= n_sql {
                     return Err("post-op sum column out of bounds".into());
                 }
-                if out_tys[oi].0 != Base::Int {
+                if out_tys[oi].base != Base::Int {
                     return Err("split sum output type mismatch".into());
                 }
             }
@@ -66,7 +66,7 @@ pub fn finalize_window_post_batch(
                 if hi_col >= n_sql || lo_col >= n_sql || count_col >= n_sql {
                     return Err("post-op rolling_mean column out of bounds".into());
                 }
-                if out_tys[oi].0 != Base::Decimal {
+                if out_tys[oi].base != Base::Decimal {
                     return Err("rolling_mean output type mismatch".into());
                 }
             }
@@ -74,7 +74,7 @@ pub fn finalize_window_post_batch(
                 if sum_col >= n_sql || count_col >= n_sql {
                     return Err("post-op rolling_mean column out of bounds".into());
                 }
-                if out_tys[oi].0 != Base::Decimal {
+                if out_tys[oi].base != Base::Decimal {
                     return Err("rolling_mean output type mismatch".into());
                 }
             }

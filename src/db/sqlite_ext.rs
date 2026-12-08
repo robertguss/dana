@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err, verify_sqlite_table_lock};
+use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err};
 use crate::db::{SqlParam, quote_sql_ident};
 use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, SqliteValueType, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp_iso};
-use crate::host::lock::{EntryLock, NativeType};
+use crate::host::lock::NativeType;
 use crate::ir::{Payload, Value, quote};
 use crate::plan::SqlGroup;
 use crate::plan::window_post::finalize_window_post_batch;
@@ -186,37 +186,6 @@ pub fn map_sqlite_declared_type(declared: &str) -> Option<NativeType> {
         "TIMESTAMPTZ" | "TIMESTAMP" | "DATETIME" => Some(NativeType::Timestamptz),
         _ => None,
     }
-}
-
-pub fn stream_sqlite_sql_group(
-    db_path: &Path,
-    locks: &[(&str, &EntryLock)],
-    group: &SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    let (resolved, _) = resolve_host_sqlite_path(db_path)?;
-    let conn =
-        SqliteConn::open_nofollow(&resolved, SqliteOpenMode::ReadOnly).map_err(map_sqlite_err)?;
-    conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
-        .map_err(map_sqlite_err)?;
-
-    let res = run_sqlite_sql_group_in_tx(&conn, locks, group, on_batch);
-    let _ = conn.set_read_authorizer(false);
-    let _ = conn.execute_batch("ROLLBACK;");
-    res
-}
-
-fn run_sqlite_sql_group_in_tx(
-    conn: &SqliteConn,
-    locks: &[(&str, &EntryLock)],
-    group: &SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    for &(table, lock) in locks {
-        verify_sqlite_table_lock(conn, table, lock)?;
-    }
-    conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
-    query_sqlite_sql_group_in_tx(conn, group, on_batch)
 }
 
 pub(crate) fn query_sqlite_sql_group_in_tx(

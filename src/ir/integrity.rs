@@ -18,7 +18,7 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
     let mut results: Vec<(bool, Trust)> = vec![];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Visit(e) => match &e.4 {
+            Step::Visit(e) => match &e.term {
                 Term::Lit(_) | Term::Field(_) => results.push((false, Trust::Trusted)),
                 Term::If(c, a, b) => {
                     stack.push(Step::Combine(e, 3));
@@ -45,33 +45,35 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
             Step::Combine(e, n) => {
                 let start = results.len().saturating_sub(n);
                 let args: Vec<_> = results.drain(start..).collect();
-                let out = match &e.4 {
+                let out = match &e.term {
                     Term::If(c, ..) => {
                         let [(cc, tc), (ca, ta), (cb, tb)] = [args[0], args[1], args[2]];
                         let may = ca || cb;
-                        let tr = tc
-                            .max(ta)
-                            .max(tb)
-                            .max(if may { c.1.1 } else { Trust::Trusted });
+                        let tr = tc.max(ta).max(tb).max(if may {
+                            c.label.trust
+                        } else {
+                            Trust::Trusted
+                        });
                         (cc || may, tr)
                     }
                     Term::Un(op, x) => {
                         let (cx, tx) = args[0];
-                        if *op == Unary::Neg && e.0.0 == Base::Int {
-                            (true, tx.max(x.1.1))
+                        if *op == Unary::Neg && e.ty.base == Base::Int {
+                            (true, tx.max(x.label.trust))
                         } else {
                             (cx, tx)
                         }
                     }
-                    Term::Bucket(x, _) | Term::Round(x, _) => (true, args[0].1.max(x.1.1)),
+                    Term::Bucket(x, _) | Term::Round(x, _) => (true, args[0].1.max(x.label.trust)),
                     Term::Bin(op, x, y) => {
                         let [(cx, tx), (cy, ty)] = [args[0], args[1]];
                         if matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div) {
-                            (true, tx.max(ty).max(x.1.1).max(y.1.1))
+                            (true, tx.max(ty).max(x.label.trust).max(y.label.trust))
                         } else if matches!(op, Binary::And | Binary::Or | Binary::Default) {
                             (
                                 cx || cy,
-                                tx.max(ty).max(if cy { x.1.1 } else { Trust::Trusted }),
+                                tx.max(ty)
+                                    .max(if cy { x.label.trust } else { Trust::Trusted }),
                             )
                         } else {
                             (cx || cy, tx.max(ty))
@@ -92,193 +94,245 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
 }
 
 fn label_trusted(x: Parsed<Label>) -> bool {
-    x.is_ok_and(|l| l.1 == Trust::Trusted)
+    x.is_ok_and(|l| l.trust == Trust::Trusted)
 }
 
 fn source_control_trusted(s: &Source) -> bool {
-    let t = &s.1.1;
-    match &s.1.0 {
+    let t = &s.ty.1;
+    match &s.ty.0 {
         Adapter::Db(..) => {
-            t.axes().1 == Trust::Trusted
-                && s.3.iter().all(|k| label_trusted(t.labels(k)))
-                && s.2.iter().all(|c| {
-                    c.6.as_ref()
-                        .is_none_or(|e| e.1.1 == Trust::Trusted && e.2.1 == Trust::Trusted)
+            t.axes().trust == Trust::Trusted
+                && s.keys.iter().all(|k| label_trusted(t.labels(k)))
+                && s.columns.iter().all(|c| {
+                    c.predicate.as_ref().is_none_or(|e| {
+                        e.label.trust == Trust::Trusted && e.failure.trust == Trust::Trusted
+                    })
                 })
         }
-        _ => t.axes().1 == Trust::Trusted,
+        _ => t.axes().trust == Trust::Trusted,
     }
 }
 
 fn plan_control_trusted(p: &Program, q: &Plan) -> bool {
     let expr_ok = |t: &TableTy, e: &Expr| {
         let (c, tr) = expr_unvalidated_fail(e);
-        !c || (t.axes().1 == Trust::Trusted && tr == Trust::Trusted)
+        !c || (t.axes().trust == Trust::Trusted && tr == Trust::Trusted)
     };
     match &q.1 {
-        Op::Where(j, e) => p.2.get(*j).is_some_and(|prev| expr_ok(&prev.0, e)),
-        Op::Derive(j, xs) => {
-            p.2.get(*j)
-                .is_some_and(|prev| xs.iter().all(|(_, e)| expr_ok(&prev.0, e)))
-        }
-        Op::Summarize(j, ns, aggs) => p.2.get(*j).is_some_and(|prev| {
+        Op::Where(j, e) => p.plans.get(*j).is_some_and(|prev| expr_ok(&prev.0, e)),
+        Op::Derive(j, xs) => p
+            .plans
+            .get(*j)
+            .is_some_and(|prev| xs.iter().all(|(_, e)| expr_ok(&prev.0, e))),
+        Op::Summarize(j, ns, aggs) => p.plans.get(*j).is_some_and(|prev| {
             aggs.iter().all(|(_, a)| match a {
                 Agg::Min(e) | Agg::Max(e) => expr_ok(&prev.0, e),
                 _ => {
-                    prev.0.axes().1 == Trust::Trusted
+                    prev.0.axes().trust == Trust::Trusted
                         && label_trusted(prev.0.labels(ns))
                         && a.arg().is_none_or(|e| {
-                            e.1.1 == Trust::Trusted && expr_unvalidated_fail(e).1 == Trust::Trusted
+                            e.label.trust == Trust::Trusted
+                                && expr_unvalidated_fail(e).1 == Trust::Trusted
                         })
                 }
             })
         }),
-        Op::Window(j, ns, os, ws) => p.2.get(*j).is_some_and(|prev| {
+        Op::Window(j, ns, os, ws) => p.plans.get(*j).is_some_and(|prev| {
             let order_names: Vec<String> = os.iter().map(|o| o.name().clone()).collect();
             ws.iter().all(|(_, w)| match w {
                 Win::Lag(e) | Win::Lead(e) => expr_ok(&prev.0, e),
                 _ => {
-                    prev.0.axes().1 == Trust::Trusted
+                    prev.0.axes().trust == Trust::Trusted
                         && label_trusted(prev.0.labels(ns))
                         && label_trusted(prev.0.labels(&order_names))
                         && w.arg().is_none_or(|e| {
-                            e.1.1 == Trust::Trusted && expr_unvalidated_fail(e).1 == Trust::Trusted
+                            e.label.trust == Trust::Trusted
+                                && expr_unvalidated_fail(e).1 == Trust::Trusted
                         })
                 }
             })
         }),
-        Op::Wider(j, n, v, _) => p.2.get(*j).is_some_and(|prev| {
+        Op::Wider(j, n, v, _) => p.plans.get(*j).is_some_and(|prev| {
             let kept: Vec<String> = prev
                 .0
                 .names()
                 .into_iter()
                 .filter(|x| x != n && x != v)
                 .collect();
-            prev.0.axes().1 == Trust::Trusted
+            prev.0.axes().trust == Trust::Trusted
                 && label_trusted(prev.0.labels(&kept))
-                && prev.0.field(n).is_ok_and(|f| f.2.1 == Trust::Trusted)
+                && prev
+                    .0
+                    .field(n)
+                    .is_ok_and(|f| f.label.trust == Trust::Trusted)
         }),
-        Op::Shuffle(j) => {
-            p.2.get(*j)
-                .is_some_and(|prev| prev.0.axes().1 == Trust::Trusted)
-        }
-        Op::Pseudonymize(j, n, _, _) => p.2.get(*j).is_some_and(|prev| {
-            prev.0.axes().1 == Trust::Trusted
-                && prev.0.field(n).is_ok_and(|f| f.2.1 == Trust::Trusted)
+        Op::Shuffle(j) => p
+            .plans
+            .get(*j)
+            .is_some_and(|prev| prev.0.axes().trust == Trust::Trusted),
+        Op::Pseudonymize(j, n, _, _) => p.plans.get(*j).is_some_and(|prev| {
+            prev.0.axes().trust == Trust::Trusted
+                && prev
+                    .0
+                    .field(n)
+                    .is_ok_and(|f| f.label.trust == Trust::Trusted)
         }),
         _ => true,
     }
 }
 
 fn sink_control_trusted(s: &Sink) -> bool {
-    match &s.1.0 {
+    match &s.ty.0 {
         Destination::DbUpsert(_, _, keys) => {
-            s.1.1.axes().1 == Trust::Trusted && label_trusted(s.1.1.labels(keys))
+            s.ty.1.axes().trust == Trust::Trusted && label_trusted(s.ty.1.labels(keys))
         }
         _ => true,
     }
 }
 
 fn control_trusted(p: &Program) -> bool {
-    p.1.iter().all(source_control_trusted)
-        && p.2.iter().all(|q| plan_control_trusted(p, q))
-        && p.3.iter().all(sink_control_trusted)
+    p.sources.iter().all(source_control_trusted)
+        && p.plans.iter().all(|q| plan_control_trusted(p, q))
+        && p.sinks.iter().all(sink_control_trusted)
 }
 
-pub fn check_sink_shape(p: &Program, s: &Sink) -> Parsed<()> {
-    let Sink(name, SinkTy(dest, t, allows), j) = s;
+pub(crate) fn check_sink_shape(p: &Program, s: &Sink) -> std::result::Result<(), CheckErr> {
+    let Sink {
+        name,
+        ty: SinkTy(dest, t, allows),
+        plan: j,
+    } = s;
     require(
         identifier(name)
-            && p.2.get(*j).is_some_and(|q| q.0 == *t)
-            && allows.iter().all(|n| p.0.contains(n)),
+            && p.plans.get(*j).is_some_and(|q| q.0 == *t)
+            && allows.iter().all(|n| p.tags.contains(n)),
     )?;
     match dest {
-        Destination::Stdout => require(allows.is_empty()),
-        Destination::File(path, _, sanitize) => require(
-            !path.is_empty()
-                && !path.starts_with('/')
-                && !path.split('/').any(|n| matches!(n, "" | "." | ".."))
-                && (!sanitize || delimited(path)),
-        ),
+        Destination::Stdout => require(allows.is_empty())?,
+        Destination::File(path, _, sanitize) => {
+            require(
+                !path.is_empty()
+                    && !path.starts_with('/')
+                    && !path.split('/').any(|n| matches!(n, "" | "." | "..")),
+            )?;
+            if *sanitize && !delimited(path) {
+                return Err(CheckErr::FormulaFormat);
+            }
+        }
         Destination::DbUpsert(_, _, keys) => {
             require(!keys.is_empty())?;
             t.labels(keys)?;
             for n in keys {
-                require(!t.field(n)?.1.1)?
+                require(!t.field(n)?.ty.nullable)?;
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
-pub fn sink(p: &Program, s: &Sink, ctx: Option<&Context>) -> Parsed<()> {
-    check_sink_shape(p, s)?;
-    let Sink(_, SinkTy(dest, t, allows), _) = s;
+pub(crate) fn check_sinks(
+    p: &Program,
+    ctx: Option<&Context>,
+) -> std::result::Result<(), (NodeId, CheckErr)> {
     let outcome = job_outcome(p);
-    let l = t.all().join(&outcome);
+    let trusted_control = std::cell::OnceCell::new();
+    for (index, sink) in p.sinks.iter().enumerate() {
+        let control = || *trusted_control.get_or_init(|| control_trusted(p));
+        check_sink(p, sink, ctx, &outcome, control).map_err(|err| (NodeId::Sink(index), err))?;
+    }
+    Ok(())
+}
+
+fn check_sink(
+    p: &Program,
+    s: &Sink,
+    ctx: Option<&Context>,
+    outcome: &Label,
+    trusted_control: impl FnOnce() -> bool,
+) -> std::result::Result<(), CheckErr> {
+    check_sink_shape(p, s)?;
+    let SinkTy(dest, t, allows) = &s.ty;
+    let l = t.all().join(outcome);
     let (target, private) = match dest {
         Destination::Stdout => return Ok(()),
         Destination::File(path, private, sanitize) => {
-            if delimited(path)
-                && !*sanitize
-                && t.0.iter().any(|f| {
-                    f.1.0 == Base::Text
-                        && (f.2.join(&t.axes()).1 == Trust::Untrusted || !control_trusted(p))
-                })
-            {
-                return Err(Code::Denied);
+            if delimited(path) && !*sanitize {
+                let axis_trust = t.axes().trust;
+                let mut text = t
+                    .fields
+                    .iter()
+                    .filter(|f| f.ty.base == Base::Text)
+                    .peekable();
+                if text.peek().is_some() {
+                    if text.any(|f| f.label.trust.max(axis_trust) == Trust::Untrusted) {
+                        return Err(CheckErr::UntrustedText);
+                    }
+                    if !trusted_control() {
+                        return Err(CheckErr::UntrustedControl);
+                    }
+                }
             }
             (Target::File(path.clone()), *private)
         }
-        Destination::DbUpsert(db, table, _) => (Target::Db(db.clone(), table.clone()), true),
+        Destination::DbUpsert(db, table, keys) => {
+            if !t.grain.covers(keys) {
+                return Err(CheckErr::UpsertGrain);
+            }
+            (Target::Db(db.clone(), table.clone()), true)
+        }
     };
-    if !l.within(allows) || !l.0.is_empty() && !private {
-        return Err(Code::Denied);
+    if !l.within(allows) {
+        return Err(CheckErr::SinkAllows);
+    }
+    if !l.tags.is_empty() && !private {
+        return Err(CheckErr::PrivateRequired);
     }
     if let Some(c) = ctx {
         if !c
-            .3
+            .grants
             .iter()
             .any(|g| matches!(g,Grant::AllowWrite(x,tags) if *x==target&&l.within(tags)))
         {
-            return Err(Code::Denied);
+            return Err(CheckErr::WriteDenied);
         }
-        if (!l.0.is_empty() || !c.4.is_empty())
-            && (!c.2
+        if (!l.tags.is_empty() || !c.approvals.is_empty())
+            && (!c.export_enabled
                 || !private
                 || !c
-                    .3
+                    .grants
                     .iter()
                     .any(|g| matches!(g,Grant::AllowExport(x,tags) if *x==target&&l.within(tags))))
         {
-            return Err(Code::Denied);
+            return Err(CheckErr::ExportDenied);
         }
     }
     Ok(())
 }
 
 pub fn job_outcome(p: &Program) -> Label {
-    let mut l = p.2.iter().fold(
-        p.1.iter().fold(bottom(), |l, x| l.join(&x.1.1.4)),
-        |l, x| l.join(&x.0.4),
+    let mut l = p.plans.iter().fold(
+        p.sources
+            .iter()
+            .fold(bottom(), |l, x| l.join(&x.ty.1.outcome)),
+        |l, x| l.join(&x.0.outcome),
     );
-    for s in &p.3 {
-        if matches!(s.1.0, Destination::DbUpsert(..)) {
-            l = l.join(&s.1.1.all());
+    for s in &p.sinks {
+        if matches!(s.ty.0, Destination::DbUpsert(..)) {
+            l = l.join(&s.ty.1.all());
         }
     }
-    for t in &p.4 {
+    for t in &p.tests {
         let needed = fixtures::reachable(p, t);
-        for s in &p.3 {
-            if needed.contains(&s.2) {
-                l = l.join(&s.1.1.all());
+        for s in &p.sinks {
+            if needed.contains(&s.plan) {
+                l = l.join(&s.ty.1.all());
             }
         }
         for a in &t.2 {
             match a {
-                Assertion::Assert(e) => l = l.join(&e.1).join(&e.2),
+                Assertion::Assert(e) => l = l.join(&e.label).join(&e.failure),
                 Assertion::Equal(j, _) => {
-                    if let Some(q) = p.2.get(*j) {
+                    if let Some(q) = p.plans.get(*j) {
                         l = l.join(&q.0.all());
                     }
                 }

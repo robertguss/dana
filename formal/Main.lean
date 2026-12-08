@@ -17,7 +17,7 @@ def run (cmd s : String) : String := Id.run do
         | none => .error .invalid
     return match checked with | .ok _ => "ok\n" | .error e => failure e
   | "eval" =>
-    if let some r := decode (α := Request) s then return encode (eval r).2
+    if let some r := decode (α := Request) s then return encode (eval r)
   | _ => pure ()
   return failure .invalid
 

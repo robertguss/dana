@@ -3,12 +3,12 @@ import DanaCore.RunProgress
 namespace DanaCore
 
 inductive SourceFailure (e : Code) (d : Label) : List Source → List SourceResult → Label → Prop
-  | here {s ss events rest l} : d = l.join s.ty.accepted.outcome →
-      SourceFailure e d (s::ss) ((events,.error e)::rest) l
-  | later {s ss events rows rest l} : SourceFailure e d ss rest (l.join s.ty.accepted.outcome) →
-      SourceFailure e d (s::ss) ((events,.ok rows)::rest) l
+  | here {s ss rest l} : d = l.join s.ty.accepted.outcome →
+      SourceFailure e d (s::ss) (.error e::rest) l
+  | later {s ss rows rest l} : SourceFailure e d ss rest (l.join s.ty.accepted.outcome) →
+      SourceFailure e d (s::ss) (.ok rows::rest) l
 
-theorem prepared_count {ctx i ss xs results} (h : prepareFrom ctx i ss xs = some results) :
+theorem prepared_count {i ss xs results} (h : prepareFrom i ss xs = some results) :
     ss.length = results.length := by
   induction ss generalizing i xs results with
   | nil => cases xs <;> cases h; rfl
@@ -27,8 +27,7 @@ theorem first_source {ss results l e d} (len : ss.length = results.length)
     cases results with
     | nil => simp at len
     | cons x xs =>
-      obtain ⟨events,status⟩ := x
-      cases status with
+      cases x with
       | error => cases failed; exact .here rfl
       | ok =>
         rw [gather] at failed
@@ -83,21 +82,21 @@ theorem first_sink {bags i ss l e d}
     exact ⟨code,.later lookup made proof⟩
 
 inductive TestFailure (e : Code) (d : Label) : Label → List TestResult → Prop
-  | here {l events label rest} : d = l.join label → TestFailure e d l ((events,label,.error e)::rest)
-  | later {l events label rest} : TestFailure e d (l.join label) rest →
-      TestFailure e d l ((events,label,.ok ())::rest)
+  | here {l label rest} : d = l.join label → TestFailure e d l ((label,.error e)::rest)
+  | later {l label rest} : TestFailure e d (l.join label) rest →
+      TestFailure e d l ((label,.ok ())::rest)
 
 theorem first_test {l tests e d} (failed : testStatus l tests = some (e,d)) : TestFailure e d l tests := by
   induction tests generalizing l with
   | nil => cases failed
   | cons t ts ih =>
-    obtain ⟨events,label,status⟩ := t
+    obtain ⟨label,status⟩ := t
     cases status with
     | error => cases failed; exact .here rfl
     | ok => exact .later (ih failed)
 
 def trialResults (r : Request) :=
-  (r.program.tests.zip r.tests).map fun (t,env) => testRun r.program r.context t env bottom
+  (r.program.tests.zip r.tests).map fun (t,env) => testRun r.program t env bottom
 
 def rejection (r : Request) (sources : List SourceResult) (e : Code) (d : Label) :=
   SourceFailure e d r.program.sources sources bottom ∨
@@ -112,7 +111,7 @@ def rejection (r : Request) (sources : List SourceResult) (e : Code) (d : Label)
 theorem failure_sound (r sources e d)
     (checked : check r.program (some r.context) = .ok ())
     (count : r.tests.length = r.program.tests.length)
-    (prepared : prepareSources r.program r.context r.live = some sources)
+    (prepared : prepareSources r.program r.live = some sources)
     (failed : (execute r).result = .error e d) : rejection r sources e d := by
   simp only [execute,checked,count,bne_self_eq_false,Bool.false_eq_true,↓reduceIte,prepared,finish,materialize] at failed
   cases g : gather r.program.sources sources bottom with

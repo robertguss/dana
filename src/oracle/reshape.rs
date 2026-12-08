@@ -5,14 +5,17 @@ use std::collections::BTreeSet;
 
 pub fn longer(t: &TableTy, cols: &[String], rows: &Rows) -> Parsed<Rows> {
     let idx = indices(t, cols)?;
-    let keep = (0..t.0.len())
+    let keep = (0..t.fields.len())
         .filter(|i| !idx.contains(i))
         .collect::<Vec<_>>();
     let mut out = vec![];
     for r in rows {
         for (n, &i) in cols.iter().zip(&idx) {
             let mut v = project(r, &keep);
-            v.push(Value(ScalarTy(Base::Text, false), Payload::Text(n.clone())));
+            v.push(Value(
+                ScalarTy::required(Base::Text),
+                Payload::Text(n.clone()),
+            ));
             v.push(r[i].clone());
             out.push(v)
         }
@@ -21,7 +24,7 @@ pub fn longer(t: &TableTy, cols: &[String], rows: &Rows) -> Parsed<Rows> {
 }
 pub fn wider(t: &TableTy, name: &str, value: &str, cols: &[String], rows: &Rows) -> Parsed<Rows> {
     let (a, b) = (pos(t, name)?, pos(t, value)?);
-    let keep = (0..t.0.len())
+    let keep = (0..t.fields.len())
         .filter(|i| *i != a && *i != b)
         .collect::<Vec<_>>();
     let mut out: Rows = vec![];
@@ -35,10 +38,15 @@ pub fn wider(t: &TableTy, name: &str, value: &str, cols: &[String], rows: &Rows)
         let i = if let Some(i) = out.iter().position(|v| v[..keep.len()] == key) {
             i
         } else {
-            key.extend(
-                cols.iter()
-                    .map(|_| Value(ScalarTy(t.0[b].1.0, true), Payload::None)),
-            );
+            key.extend(cols.iter().map(|_| {
+                Value(
+                    ScalarTy {
+                        base: t.fields[b].ty.base,
+                        nullable: true,
+                    },
+                    Payload::None,
+                )
+            }));
             out.push(key);
             out.len() - 1
         };
@@ -67,7 +75,7 @@ pub fn window(
         .map(|r| {
             wins.iter()
                 .map(|(_, w)| match w.arg() {
-                    Some(e) => eval_expr(e, &t.0, r).map(|v| v.1),
+                    Some(e) => eval_expr(e, &t.fields, r).map(|v| v.1),
                     None => Ok(Payload::None),
                 })
                 .collect::<Parsed<Vec<_>>>()
@@ -82,7 +90,7 @@ pub fn window(
         group.sort_by(|&a, &b| row_order(&rows[a], &rows[b], &order));
         let k = group.iter().position(|&j| j == i).ok_or(Code::Invalid)?;
         for (j, (_, w)) in wins.iter().enumerate() {
-            let ty = out.0[t.0.len() + j].1;
+            let ty = out.fields[t.fields.len() + j].ty;
             let frame = |start| {
                 group[start..=k]
                     .iter()
@@ -108,10 +116,10 @@ pub fn window(
                 Win::Lead(_) => group
                     .get(k + 1)
                     .map_or(Payload::None, |&a| args[a][j].clone()),
-                Win::RunningSum(e) => reduce(&Agg::Sum(e.clone()), ty.0, frame(0))?,
+                Win::RunningSum(e) => reduce(&Agg::Sum(e.clone()), ty.base, frame(0))?,
                 Win::RollingMean(e, n) => reduce(
                     &Agg::Mean(e.clone()),
-                    ty.0,
+                    ty.base,
                     frame((k + 1).saturating_sub(*n)),
                 )?,
             };

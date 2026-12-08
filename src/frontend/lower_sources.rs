@@ -4,16 +4,15 @@ use crate::{
     frontend::{
         Diagnostic, Span,
         ast::*,
-        grain,
-        literal::parse_pos_usize,
-        types::{ExprLowerCtx, check_expr_ty},
+        privacy::plan_diagnostic,
+        types::{ExprLowerCtx, IrBudget, check_expr_ty},
     },
     host::{
         lock::{EntryLock, SchemaLock},
         policy::Policy,
     },
     ir::{
-        Adapter, Arm, Base, ColGrain, Column, Field, Gen, Grain, Label, Op, Pages, Plan, Program,
+        Adapter, Arm, Base, ColGrain, Column, Context, Field, Gen, Grain, Label, Op, Plan, Program,
         Risk, ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
     },
 };
@@ -53,25 +52,6 @@ pub(super) fn precheck_source_grants(
                     ));
                 }
             }
-            InputSpec::Https {
-                host,
-                path,
-                auth_secret,
-                ..
-            } => {
-                let key = (host.clone(), path.clone(), auth_secret.clone());
-                if !policy.https.contains_key(&key) {
-                    let msg = match auth_secret {
-                        Some(c) => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" with credential \"{c}\""
-                        ),
-                        None => format!(
-                            "missing or insufficient allow https grant for \"{host}\" \"{path}\" none"
-                        ),
-                    };
-                    return Err(Diagnostic::new("E0203", Some(s.span), msg));
-                }
-            }
         }
     }
     Ok(())
@@ -79,31 +59,45 @@ pub(super) fn precheck_source_grants(
 
 pub(super) fn check_unused_schema_constraints(
     schemas: &BTreeMap<String, &SchemaDecl>,
+    source_decls: &[&SourceDecl],
     fns: &BTreeMap<String, &FnDecl>,
+    ir_budget: &IrBudget,
 ) -> Result<(), Diagnostic> {
     let empty_vars = BTreeMap::new();
-    for s in schemas.values() {
+    let bound: BTreeSet<_> = source_decls
+        .iter()
+        .map(|source| &source.schema.name)
+        .collect();
+    for (name, s) in schemas {
+        if bound.contains(name) {
+            continue;
+        }
         let fields: Vec<Field> = s
             .fields
             .iter()
-            .map(|f| {
-                Field(
-                    f.name.name.clone(),
-                    f.ty,
-                    Label(Vec::new(), Trust::Trusted),
-                    ColGrain(Risk::Current, Vec::new()),
-                    Gen::Raw,
-                )
+            .map(|f| Field {
+                name: f.name.name.clone(),
+                ty: f.ty,
+                label: Label {
+                    tags: Vec::new(),
+                    trust: Trust::Trusted,
+                },
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: Vec::new(),
+                },
+                generation: Gen::Raw,
             })
             .collect();
         let ctx = ExprLowerCtx {
             fields: &fields,
             vars: &empty_vars,
             fns,
+            ir_budget,
         };
         for f in &s.fields {
             if let Some(cond) = &f.constraint {
-                check_expr_ty(cond, ScalarTy(Base::Bool, false), &ctx)?;
+                check_expr_ty(cond, ScalarTy::required(Base::Bool), &ctx)?;
             }
         }
     }
@@ -114,7 +108,15 @@ pub(super) fn check_parameterized_templates<'a>(
     base: &LowerState<'a>,
     policy: &Policy,
 ) -> Result<(), Diagnostic> {
-    let base_sources = &base.program.1;
+    let base_sources = &base.program.sources;
+    let context = Context {
+        minimum: policy.min_group_size,
+        forbid_manual: policy.forbid_manual_declassify,
+        export_enabled: false,
+        grants: policy.to_grants(),
+        approvals: vec![],
+        coarser: vec![],
+    };
     for p in base.pipelines.values() {
         if p.params.is_empty() {
             continue;
@@ -136,7 +138,7 @@ pub(super) fn check_parameterized_templates<'a>(
                     Diagnostic::new("E0101", Some(param.schema.span), "unknown schema")
                 })?;
             let ir_src = build_template_source(&param.name.name, schema)?;
-            let plan_ty = ir_src.1.1.clone();
+            let plan_ty = ir_src.ty.1.clone();
             sources.push(ir_src);
             source_schema_decls.push(schema);
             plans.push(Plan(plan_ty, Op::Read(s_idx, Arm::Ok)));
@@ -147,13 +149,13 @@ pub(super) fn check_parameterized_templates<'a>(
 
         let mut scratch = LowerState {
             src_text: base.src_text,
-            program: Program(
-                base.program.0.clone(),
+            program: Program {
+                tags: base.program.tags.clone(),
                 sources,
                 plans,
-                Vec::new(),
-                Vec::new(),
-            ),
+                sinks: Vec::new(),
+                tests: Vec::new(),
+            },
             meta: PlanMeta {
                 plan_spans,
                 source_spans: Vec::new(),
@@ -164,6 +166,7 @@ pub(super) fn check_parameterized_templates<'a>(
             },
             schemas: base.schemas,
             fns: base.fns,
+            ir_budget: base.ir_budget,
             pipelines: base.pipelines,
             source_idx_map: base.source_idx_map,
             source_schema_decls,
@@ -171,106 +174,61 @@ pub(super) fn check_parameterized_templates<'a>(
             decl_cache: BTreeMap::new(),
             template_params,
             call_frames: Vec::new(),
+            call_depth: 0,
         };
         for i in 0..p.params.len() {
             let s_idx = base_sources.len() + i;
             scratch.stamp_source_ok_origins(s_idx, i)?;
         }
-        scratch.lower_flow(&p.flow, None)?;
+        scratch.lower_flow(&p.flow)?;
         scratch.drain_unused_call_args()?;
-        grain::check(&scratch.program, &scratch.meta)?;
-        for (idx, plan_node) in scratch.program.2.iter().enumerate().skip(p.params.len()) {
+        for (idx, plan_node) in scratch
+            .program
+            .plans
+            .iter()
+            .enumerate()
+            .skip(p.params.len())
+        {
             let span = scratch.meta.plan_spans.get(idx).copied();
-            match &plan_node.1 {
-                Op::Groups(_, k, _, _) | Op::Cells(_, k, _, _) if *k < policy.min_group_size => {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        span,
-                        format!(
-                            "suppression threshold {k} is below policy min_group_size {}",
-                            policy.min_group_size
-                        ),
-                    ));
-                }
-                Op::Declassify(..) if policy.forbid_manual_declassify => {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        span,
-                        "manual declassify is forbidden by host policy",
-                    ));
-                }
-                Op::Pseudonymize(_, _, key, _) if !policy.secrets.contains(key) => {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        span,
-                        format!(
-                            "pseudonymize key '{key}' is not authorized by allow secret in policy"
-                        ),
-                    ));
-                }
-                _ => (),
+            let op = &plan_node.1;
+            if let Some(err) = template_policy_violation(op, &context) {
+                return Err(plan_diagnostic(op, span, &context, "", &err));
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn validate_test_bindings(p: &Program, t: &Test, span: Span) -> Result<(), Diagnostic> {
-    let needed = crate::ir::fixtures::reachable(p, t);
-    let mut sources = BTreeSet::new();
-    let mut secrets = BTreeSet::new();
-    for i in needed {
-        match &p.2[i].1 {
-            Op::Read(j, _) => {
-                sources.insert(*j);
-                if let Adapter::Https(_, _, Some(key), ..) = &p.1[*j].1.0 {
-                    secrets.insert(key.as_str());
-                }
-            }
-            Op::Pseudonymize(_, _, key, _) => {
-                secrets.insert(key.as_str());
-            }
-            _ => (),
+fn template_policy_violation(
+    op: &Op,
+    ctx: &crate::ir::Context,
+) -> Option<crate::ir::check::CheckErr> {
+    use crate::ir::{Grant, check::CheckErr};
+    match op {
+        Op::Groups(_, k, ..) | Op::Cells(_, k, ..) if *k < ctx.minimum => {
+            Some(CheckErr::SuppressionMinimum(*k))
         }
-    }
-    for f in &t.1 {
-        match f {
-            crate::ir::Fake::Rows(j, _) | crate::ir::Fake::Pages(j, _) => {
-                if !sources.remove(j) {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        Some(span),
-                        format!("unused fixture for unaccessed source '{}'", p.1[*j].0),
-                    ));
-                }
-            }
-            crate::ir::Fake::Secret(k, _) => {
-                if !secrets.remove(k.as_str()) {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        Some(span),
-                        format!("unused fake_secret for '{k}'"),
-                    ));
-                }
-            }
+        Op::Declassify(..) if ctx.forbid_manual => Some(CheckErr::ManualDeclassifyForbidden),
+        Op::Pseudonymize(_, _, key, _)
+            if !ctx.grants.contains(&Grant::AllowSecret(key.clone())) =>
+        {
+            Some(CheckErr::MissingSecret)
         }
+        _ => None,
     }
-    if let Some(&missing_src) = sources.iter().next() {
-        return Err(Diagnostic::new(
-            "E0301",
-            Some(span),
-            format!(
-                "missing test fixture for accessed source '{}'",
-                p.1[missing_src].0
-            ),
-        ));
-    }
-    if let Some(&missing_sec) = secrets.iter().next() {
-        return Err(Diagnostic::new(
-            "E0301",
-            Some(span),
-            format!("missing fake_secret for '{missing_sec}'"),
-        ));
+}
+
+pub(super) fn validate_fake_secret_lengths(test: &Test, span: Span) -> Result<(), Diagnostic> {
+    for fake in &test.1 {
+        if let crate::ir::Fake::Secret(key, value) = fake
+            && value.len() < 32
+        {
+            return Err(Diagnostic::new(
+                "E0301",
+                Some(span),
+                format!("fake_secret for pseudonymize key '{key}' must be at least 32 bytes"),
+            ));
+        }
     }
     Ok(())
 }
@@ -289,7 +247,6 @@ pub(super) fn lock_entry_for_source<'a>(
     let entry = match &s.input {
         InputSpec::Db { conn, table, .. } => lock.lookup_db(&conn.name, table),
         InputSpec::File { path, .. } => lock.lookup_file(path),
-        InputSpec::Https { host, path, .. } => lock.lookup_https(host, path),
     };
     entry.ok_or_else(|| {
         Diagnostic::new(
@@ -318,15 +275,18 @@ pub(super) fn build_template_source(name: &str, schema: &SchemaDecl) -> Result<S
         }
         let mut tag_vec: Vec<String> = tags.into_iter().collect();
         sort_wire_set(&mut tag_vec);
-        columns.push(Column(
-            f.name.name.clone(),
+        columns.push(Column {
+            name: f.name.name.clone(),
             raw,
-            f.ty,
-            Label(tag_vec, trust),
-            Risk::Current,
-            !f.ty.1,
-            None,
-        ));
+            ty: f.ty,
+            label: Label {
+                tags: tag_vec,
+                trust,
+            },
+            risk: Risk::Current,
+            person: !f.ty.nullable,
+            predicate: None,
+        });
     }
     let keys: Vec<Vec<String>> = schema
         .keys
@@ -337,35 +297,42 @@ pub(super) fn build_template_source(name: &str, schema: &SchemaDecl) -> Result<S
             tuple
         })
         .collect();
-    let mut grain = Grain(keys.clone(), false);
+    let mut grain = Grain {
+        keys: keys.clone(),
+        singleton: false,
+    };
     grain.normalize();
     let fields: Vec<Field> = columns
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(c.4, Vec::new()),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: c.risk,
+                origins: Vec::new(),
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let empty_lbl = Label(Vec::new(), Trust::Trusted);
-    let mut ty = TableTy(
+    let empty_lbl = Label {
+        tags: Vec::new(),
+        trust: Trust::Trusted,
+    };
+    let mut ty = TableTy {
         fields,
-        empty_lbl.clone(),
-        empty_lbl.clone(),
+        membership: empty_lbl.clone(),
+        order: empty_lbl.clone(),
         grain,
-        empty_lbl,
-    );
-    ty.4 = ty.all();
-    Ok(Source(
-        name.to_owned(),
-        SourceTy(Adapter::Db("template".into(), name.to_owned()), ty, None),
+        outcome: empty_lbl,
+    };
+    ty.outcome = ty.all();
+    Ok(Source {
+        name: name.to_owned(),
+        ty: SourceTy(Adapter::Db("template".into(), name.to_owned()), ty, None),
         columns,
         keys,
-    ))
+    })
 }
 
 pub(super) fn build_source(
@@ -392,7 +359,6 @@ pub(super) fn build_source(
     }
 
     let is_db = matches!(s.input, InputSpec::Db { .. });
-    let is_https = matches!(s.input, InputSpec::Https { .. });
 
     let mut columns = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
@@ -407,9 +373,9 @@ pub(super) fn build_source(
                 ),
             ));
         };
-        if f.ty.0 != col_lock.base
-            || (is_db && f.ty.1 != col_lock.nullable)
-            || (!is_db && f.ty.1 && !col_lock.nullable)
+        if f.ty.base != col_lock.base
+            || (is_db && f.ty.nullable != col_lock.nullable)
+            || (!is_db && f.ty.nullable && !col_lock.nullable)
         {
             return Err(Diagnostic::new(
                 "E0203",
@@ -417,8 +383,8 @@ pub(super) fn build_source(
                 format!(
                     "column '{}' type {:?}{} is incompatible with schema.lock",
                     f.name.name,
-                    f.ty.0,
-                    if f.ty.1 { "?" } else { "" }
+                    f.ty.base,
+                    if f.ty.nullable { "?" } else { "" }
                 ),
             ));
         }
@@ -438,26 +404,33 @@ pub(super) fn build_source(
         };
         let mut tag_vec: Vec<String> = tags.into_iter().collect();
         sort_wire_set(&mut tag_vec);
-        columns.push(Column(
-            f.name.name.clone(),
+        columns.push(Column {
+            name: f.name.name.clone(),
             raw,
-            f.ty,
-            Label(tag_vec, trust),
+            ty: f.ty,
+            label: Label {
+                tags: tag_vec,
+                trust,
+            },
             risk,
-            col_lock.person_id,
-            None,
-        ));
+            person: col_lock.person_id,
+            predicate: None,
+        });
     }
 
-    let logical_of =
-        |raw: &str| -> Option<String> { columns.iter().find(|c| c.1 == raw).map(|c| c.0.clone()) };
+    let logical_of = |raw: &str| -> Option<String> {
+        columns
+            .iter()
+            .find(|c| c.raw == raw)
+            .map(|c| c.name.clone())
+    };
     let mut locked_logical_keys: Vec<Vec<String>> = Vec::with_capacity(lock.keys.len());
     for lk in &lock.keys {
         let mut tuple = Vec::with_capacity(lk.len());
         let mut all_valid = true;
         for raw in lk {
             if let Some(log) = logical_of(raw)
-                && columns.iter().any(|c| c.0 == log && !c.2.1)
+                && columns.iter().any(|c| c.name == log && !c.ty.nullable)
             {
                 tuple.push(log);
             } else {
@@ -485,7 +458,10 @@ pub(super) fn build_source(
 
     if is_db {
         let raw_of = |logical: &str| -> Option<String> {
-            columns.iter().find(|c| c.0 == logical).map(|c| c.1.clone())
+            columns
+                .iter()
+                .find(|c| c.name == logical)
+                .map(|c| c.raw.clone())
         };
         for (k, sp) in &schema.keys {
             let mut k_raws = BTreeSet::new();
@@ -533,18 +509,22 @@ pub(super) fn build_source(
         }
     }
 
-    let mut grain = Grain(keys.clone(), false);
+    let mut grain = Grain {
+        keys: keys.clone(),
+        singleton: false,
+    };
     grain.normalize();
     let fields: Vec<Field> = columns
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(c.4, Vec::new()),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: c.risk,
+                origins: Vec::new(),
+            },
+            generation: Gen::Raw,
         })
         .collect();
 
@@ -552,37 +532,54 @@ pub(super) fn build_source(
     sort_wire_set(&mut row_tags);
     let mut order_tags = lock.order.clone();
     sort_wire_set(&mut order_tags);
-    let row_floor = Label(row_tags, Trust::Trusted);
-    let order_floor = Label(order_tags, Trust::Trusted);
+    let row_floor = Label {
+        tags: row_tags,
+        trust: Trust::Trusted,
+    };
+    let order_floor = Label {
+        tags: order_tags,
+        trust: Trust::Trusted,
+    };
 
-    let mut ok_ty = if is_db {
-        let mut t = TableTy(
+    let ok_ty = if is_db {
+        let mut t = TableTy {
             fields,
-            row_floor,
-            order_floor.clone(),
+            membership: row_floor,
+            order: order_floor.clone(),
             grain,
-            Label(Vec::new(), Trust::Trusted),
-        );
+            outcome: Label {
+                tags: Vec::new(),
+                trust: Trust::Trusted,
+            },
+        };
         let ordering = keys.first().cloned().unwrap_or_else(|| t.names());
         let order_cols = t
             .labels(&ordering)
             .map_err(|_| Diagnostic::new("E0101", Some(s.span), "invalid key column"))?;
-        t.2 = order_floor.join(&order_cols);
-        t.4 = t.all();
+        t.order = order_floor.join(&order_cols);
+        t.outcome = t.all();
         t
     } else {
-        let all_cols = fields
-            .iter()
-            .fold(Label(Vec::new(), Trust::Trusted), |acc, f| acc.join(&f.2));
+        let all_cols = fields.iter().fold(
+            Label {
+                tags: Vec::new(),
+                trust: Trust::Trusted,
+            },
+            |acc, f| acc.join(&f.label),
+        );
         let mem = row_floor.join(&all_cols);
         let ord = order_floor.join(&all_cols);
-        let mut t = TableTy(fields, mem, ord, grain, Label(Vec::new(), Trust::Trusted));
-        let outcome = if is_https {
-            t.all().join(&Label(Vec::new(), Trust::Untrusted))
-        } else {
-            t.all()
+        let mut t = TableTy {
+            fields,
+            membership: mem,
+            order: ord,
+            grain,
+            outcome: Label {
+                tags: Vec::new(),
+                trust: Trust::Trusted,
+            },
         };
-        t.4 = outcome;
+        t.outcome = t.all();
         t
     };
 
@@ -592,114 +589,59 @@ pub(super) fn build_source(
         let a = ok_ty.all();
         let q_fields = ["line", "column", "error_kind"]
             .into_iter()
-            .map(|n| {
-                Field(
-                    n.into(),
-                    ScalarTy(if n == "line" { Base::Int } else { Base::Text }, false),
-                    a.clone(),
-                    ColGrain(Risk::Current, Vec::new()),
-                    Gen::Raw,
-                )
+            .map(|n| Field {
+                name: n.into(),
+                ty: ScalarTy {
+                    base: if n == "line" { Base::Int } else { Base::Text },
+                    nullable: false,
+                },
+                label: a.clone(),
+                grain: ColGrain {
+                    risk: Risk::Current,
+                    origins: Vec::new(),
+                },
+                generation: Gen::Raw,
             })
             .collect();
-        Some(TableTy(
-            q_fields,
-            ok_ty.1.clone(),
-            ok_ty.2.clone(),
-            Grain(vec![vec!["line".into()]], false),
-            ok_ty.4.clone(),
-        ))
-    };
-
-    ok_ty.4 = if is_https {
-        ok_ty.all().join(&Label(Vec::new(), Trust::Untrusted))
-    } else {
-        ok_ty.all()
+        Some(TableTy {
+            fields: q_fields,
+            membership: ok_ty.membership.clone(),
+            order: ok_ty.order.clone(),
+            grain: Grain {
+                keys: vec![vec!["line".into()]],
+                singleton: false,
+            },
+            outcome: ok_ty.outcome.clone(),
+        })
     };
 
     let adapter = match &s.input {
         InputSpec::Db { conn, table, .. } => Adapter::Db(conn.name.clone(), table.clone()),
         InputSpec::File { path, .. } => Adapter::File(path.clone()),
-        InputSpec::Https {
-            host,
-            path,
-            auth_secret,
-            paginate,
-            allows,
-            ..
-        } => {
-            let pages = match paginate {
-                PagesSpec::Single { items, .. } => Pages::Single(items.clone()),
-                PagesSpec::PageNumber {
-                    param,
-                    per_page,
-                    items,
-                    has_more,
-                    max_pages,
-                    span,
-                } => Pages::PageNumber(
-                    param.clone(),
-                    parse_pos_usize(&per_page.raw, Some(*span))?,
-                    items.clone(),
-                    has_more.clone(),
-                    parse_pos_usize(&max_pages.raw, Some(*span))?,
-                ),
-                PagesSpec::Cursor {
-                    param,
-                    items,
-                    next,
-                    max_pages,
-                    span,
-                } => Pages::Cursor(
-                    param.clone(),
-                    items.clone(),
-                    next.clone(),
-                    parse_pos_usize(&max_pages.raw, Some(*span))?,
-                ),
-                PagesSpec::LinkHeader {
-                    items,
-                    max_pages,
-                    span,
-                } => {
-                    Pages::LinkHeader(items.clone(), parse_pos_usize(&max_pages.raw, Some(*span))?)
-                }
-            };
-            let mut allows_tags = allows
-                .as_ref()
-                .map_or_else(Vec::new, |xs| xs.iter().map(|i| i.name.clone()).collect());
-            sort_wire_set(&mut allows_tags);
-            Adapter::Https(
-                host.clone(),
-                path.clone(),
-                auth_secret.clone(),
-                pages,
-                allows_tags,
-            )
-        }
     };
 
-    Ok(Source(
-        s.name.name.clone(),
-        SourceTy(adapter, ok_ty, bad_ty),
+    Ok(Source {
+        name: s.name.name.clone(),
+        ty: SourceTy(adapter, ok_ty, bad_ty),
         columns,
         keys,
-    ))
+    })
 }
 
 pub(super) fn lower_table_cells(
     tbl: &TableLit,
     expected_ty: &TableTy,
     fns: &BTreeMap<String, &FnDecl>,
-    vars: &BTreeMap<String, crate::ir::Expr>,
+    ir_budget: &IrBudget,
 ) -> Result<Vec<Vec<crate::ir::Expr>>, Diagnostic> {
-    if tbl.headers.len() != expected_ty.0.len() {
+    if tbl.headers.len() != expected_ty.fields.len() {
         return Err(Diagnostic::new(
             "E0102",
             Some(tbl.span),
             format!(
                 "table literal has {} column(s), expected {}",
                 tbl.headers.len(),
-                expected_ty.0.len()
+                expected_ty.fields.len()
             ),
         ));
     }
@@ -715,30 +657,32 @@ pub(super) fn lower_table_cells(
         header_pos.insert(h.name.as_str(), pos);
     }
     let perm: Vec<usize> = expected_ty
-        .0
+        .fields
         .iter()
         .map(|f| {
-            header_pos.get(f.0.as_str()).copied().ok_or_else(|| {
+            header_pos.get(f.name.as_str()).copied().ok_or_else(|| {
                 Diagnostic::new(
                     "E0102",
                     Some(tbl.span),
-                    format!("table literal is missing column '{}'", f.0),
+                    format!("table literal is missing column '{}'", f.name),
                 )
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
 
     let empty_fields: Vec<Field> = Vec::new();
+    let empty_vars = BTreeMap::new();
     let ctx = ExprLowerCtx {
         fields: &empty_fields,
-        vars,
+        vars: &empty_vars,
         fns,
+        ir_budget,
     };
     let mut rows = Vec::with_capacity(tbl.rows.len());
     for row in &tbl.rows {
-        let mut reordered = Vec::with_capacity(expected_ty.0.len());
-        for (f, &src_col) in expected_ty.0.iter().zip(&perm) {
-            let cell = check_expr_ty(&row[src_col], f.1, &ctx)?;
+        let mut reordered = Vec::with_capacity(expected_ty.fields.len());
+        for (f, &src_col) in expected_ty.fields.iter().zip(&perm) {
+            let cell = check_expr_ty(&row[src_col], f.ty, &ctx)?;
             reordered.push(cell);
         }
         rows.push(reordered);

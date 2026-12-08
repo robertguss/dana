@@ -1,27 +1,126 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::SecretBuf;
-use crate::ir::check::require;
-use crate::ir::{
-    Arm, Code, Destination, Label, MacEntry, Op, Parsed, Payload, Permutation, Program, Source,
-    TableTy, Trust, Value,
-};
+use crate::ir::{Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use crate::plan::{PlanAnalysis, SqlGroup};
-use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
-use crate::vm::batch::{ColumnBatch, batches_to_rows};
+use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::ParquetScanOpt;
-use crate::vm::rel::{
-    RightJoinIndex, col_indices, eval_distinct_dedupe, eval_shuffle_checked, eval_sort, eval_wider,
-    eval_window,
-};
-use crate::vm::stream::{
-    BatchConsumer, CollectConsumer, DedupeConsumer, DeriveConsumer, LimitConsumer, LongerConsumer,
-    MacLookup, ProjectConsumer, PseudonymizeConsumer, RedactConsumer, VmError, WhereConsumer,
-    push_batches_through,
-};
+use crate::vm::rel::{col_pos, eval_shuffle_live};
+use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, UnaryStage, VmError};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+pub(crate) type BatchSlot = Rc<RefCell<Option<Rc<Vec<ColumnBatch>>>>>;
+
+pub(crate) struct LiveSinkConsumer {
+    pub(crate) writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+}
+
+impl BatchConsumer for LiveSinkConsumer {
+    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+        let mut guard = self.writer.borrow_mut();
+        let w = guard
+            .as_mut()
+            .ok_or_else(|| VmError::Host("sink writer already finished".to_owned()))?;
+        w.write_batch(&batch)
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        Ok(())
+    }
+}
+
+pub(crate) struct MatCollectConsumer {
+    slot: BatchSlot,
+    buf: Vec<ColumnBatch>,
+}
+
+impl MatCollectConsumer {
+    pub(crate) fn new(slot: BatchSlot) -> Self {
+        Self {
+            slot,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl BatchConsumer for MatCollectConsumer {
+    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+        if !batch.is_empty() {
+            self.buf.push(batch);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        *self.slot.borrow_mut() = Some(Rc::new(std::mem::take(&mut self.buf)));
+        Ok(())
+    }
+}
+
+pub(crate) struct DiscardConsumer;
+
+impl BatchConsumer for DiscardConsumer {
+    fn push(&mut self, _: ColumnBatch) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), VmError> {
+        Ok(())
+    }
+}
+
+pub(crate) fn make_sink_consumer(
+    step_ty: &TableTy,
+    sink_ty: &TableTy,
+    writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+) -> Result<Box<dyn BatchConsumer>, VmError> {
+    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { writer });
+    if step_ty.names() == sink_ty.names() {
+        Ok(base)
+    } else {
+        Ok(ChainConsumer::wrap(
+            vec![UnaryStage::project(step_ty, sink_ty)?],
+            base,
+        ))
+    }
+}
+
+pub(crate) fn collect_downstream(
+    start: usize,
+    consumers: &[Vec<usize>],
+    out: &mut BTreeSet<usize>,
+) {
+    let mut stack = vec![start];
+    while let Some(cur) = stack.pop() {
+        for &next in &consumers[cur] {
+            if out.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_needed_people(
+    p: &Program,
+    eff_tys: &[TableTy],
+    active: &BTreeSet<usize>,
+) -> Result<BTreeMap<usize, BTreeSet<usize>>, VmError> {
+    let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &step in active {
+        match &p.plans[step].1 {
+            Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
+                if let Some(Op::Summarize(base, _, _)) = p.plans.get(*j).map(|pl| &pl.1) {
+                    let ci = col_pos(&eff_tys[*base], person)?;
+                    out.entry(*j).or_default().insert(ci);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
 
 pub trait LiveSinkWriter {
     fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError>;
@@ -45,6 +144,20 @@ pub trait LiveHost {
     fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError>;
     fn secret(&self, key_name: &str) -> Option<Rc<SecretBuf>>;
 
+    fn macs(&self) -> Option<Rc<[MacEntry]>> {
+        None
+    }
+
+    fn shuffle(
+        &self,
+        _step: usize,
+        batches: &[ColumnBatch],
+        ty: &TableTy,
+        batch_size: usize,
+    ) -> Result<Vec<ColumnBatch>, VmError> {
+        eval_shuffle_live(batches, ty, batch_size).map_err(VmError::Host)
+    }
+
     fn sql_plan(&self) -> Option<&PlanAnalysis> {
         None
     }
@@ -61,285 +174,28 @@ pub trait LiveHost {
     }
 }
 
-pub struct EvalBatchResult {
-    pub steps: Vec<Vec<ColumnBatch>>,
-    pub intents: Vec<Vec<Vec<Value>>>,
-}
-
-pub struct EvalOpts<'a> {
-    pub perms: &'a [Permutation],
-    pub macs: &'a [MacEntry],
-    pub reachable_filter: Option<&'a BTreeSet<usize>>,
-    pub is_test_mode: bool,
-    pub batch_size: usize,
-}
-
-#[must_use]
-pub fn sanitize_formula(s: &str, trust: Trust) -> String {
-    let hazardous = s.starts_with(['\t', '\r', '\n'])
-        || s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
-            .starts_with(['=', '+', '-', '@']);
-    if trust == Trust::Untrusted || hazardous {
-        format!("'{s}")
-    } else {
-        s.to_owned()
-    }
-}
-
-pub fn eval_program_in_memory(
-    p: &Program,
-    source_batches: &[[Vec<ColumnBatch>; 2]],
-    opts: EvalOpts<'_>,
-    outcome: &mut Label,
-) -> Parsed<EvalBatchResult> {
-    let EvalOpts {
-        perms,
-        macs,
-        reachable_filter,
-        is_test_mode,
-        batch_size,
-    } = opts;
-    let mut step_batches: Vec<Vec<ColumnBatch>> = vec![Vec::new(); p.2.len()];
-    let mut summaries: Vec<Option<SummaryResult>> = (0..p.2.len()).map(|_| None).collect();
-
-    let mut needed_people: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for plan in &p.2 {
-        match &plan.1 {
-            Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
-                if let Some(Op::Summarize(base, _, _)) = p.2.get(*j).map(|pl| &pl.1) {
-                    let ci = crate::vm::rel::col_pos(&p.2[*base].0, person)?;
-                    needed_people.entry(*j).or_default().insert(ci);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for (i, plan) in p.2.iter().enumerate() {
-        if let Some(filter) = reachable_filter
-            && !filter.contains(&i)
-        {
-            continue;
-        }
-        *outcome = outcome.join(&plan.0.4);
-        let op = &plan.1;
-        let out_ty = &plan.0;
-        let batches = match op {
-            Op::Read(src_idx, arm) => {
-                source_batches[*src_idx][usize::from(*arm == Arm::Bad)].clone()
-            }
-            Op::Summarize(j, keys, aggs) => {
-                let pcols: Vec<usize> = needed_people
-                    .get(&i)
-                    .map(|s| s.iter().copied().collect())
-                    .unwrap_or_default();
-                let mut st =
-                    HashAggregateState::new(&p.2[*j].0, out_ty, keys, aggs, pcols, batch_size)?;
-                for b in &step_batches[*j] {
-                    st.push_batch(b)?;
-                }
-                let res = st.finish()?;
-                let out_b = res.batches.clone();
-                if needed_people.contains_key(&i) {
-                    summaries[i] = Some(res);
-                }
-                out_b
-            }
-            Op::Groups(j, ..) | Op::Cells(j, ..) => {
-                let Op::Summarize(base, keys, aggs) = &p.2[*j].1 else {
-                    return Err(Code::Invalid);
-                };
-                let summary = summaries[*j].as_ref().ok_or(Code::Invalid)?;
-                eval_suppress(
-                    op,
-                    &p.2[*base].0,
-                    keys.len(),
-                    aggs,
-                    out_ty,
-                    summary,
-                    batch_size,
-                )?
-            }
-            Op::Sort(j, order) => eval_sort(&step_batches[*j], &p.2[*j].0, order, batch_size)?,
-            Op::Distinct(j) => {
-                eval_distinct_dedupe(&step_batches[*j], &p.2[*j].0, None, batch_size)?
-            }
-            Op::Dedupe(j, cols) => {
-                eval_distinct_dedupe(&step_batches[*j], &p.2[*j].0, Some(cols), batch_size)?
-            }
-            Op::Join(kind, a, b, keys) => RightJoinIndex::build(
-                *kind,
-                step_batches[*b].clone(),
-                &p.2[*a].0,
-                &p.2[*b].0,
-                out_ty,
-                keys,
-                batch_size,
-            )?
-            .probe(&step_batches[*a])?,
-            Op::Window(j, names, orders, wins) => eval_window(
-                &step_batches[*j],
-                &p.2[*j].0,
-                out_ty,
-                names,
-                orders,
-                wins,
-                batch_size,
-            )?,
-            Op::Wider(j, n, v, cols) => eval_wider(
-                &step_batches[*j],
-                &p.2[*j].0,
-                out_ty,
-                n,
-                v,
-                cols,
-                batch_size,
-            )?,
-            Op::Shuffle(j) => {
-                if is_test_mode {
-                    step_batches[*j].clone()
-                } else {
-                    let row_count: usize = step_batches[*j].iter().map(|b| b.len).sum();
-                    let mut entries = perms.iter().filter(|e| e.0 == i && e.1 == row_count);
-                    let perm = &entries.next().ok_or(Code::Invalid)?.2;
-                    require(entries.next().is_none())?;
-                    eval_shuffle_checked(&step_batches[*j], &p.2[*j].0, perm, batch_size)?
-                }
-            }
-            Op::Union(a, b) => {
-                let mut combined = step_batches[*a].clone();
-                combined.extend(step_batches[*b].iter().cloned());
-                combined
-            }
-            Op::Where(..)
-            | Op::Select(..)
-            | Op::Drop(..)
-            | Op::Rename(..)
-            | Op::Derive(..)
-            | Op::Limit(..)
-            | Op::Redact(..)
-            | Op::Pseudonymize(..)
-            | Op::Declassify(..)
-            | Op::Longer(..) => {
-                let parent = op_deps(op)[0];
-                let slot = Rc::new(RefCell::new(Vec::new()));
-                let col = Box::new(CollectConsumer::new(Rc::clone(&slot)));
-                let consumer = build_step_consumer(
-                    op,
-                    &p.2[parent].0,
-                    out_ty,
-                    MacLookup::Table(macs),
-                    batch_size,
-                    col,
-                )
-                .map_err(VmError::into_code)?;
-                push_batches_through(&step_batches[parent], consumer)
-                    .map_err(VmError::into_code)?;
-                slot.borrow().clone()
-            }
-        };
-        step_batches[i] = batches;
-    }
-
-    let mut intents_rows = Vec::new();
-    for s in &p.3 {
-        if let Some(filter) = reachable_filter
-            && !filter.contains(&s.2)
-        {
-            intents_rows.push(Vec::new());
-            continue;
-        }
-        if matches!(s.1.0, Destination::DbUpsert(..)) || reachable_filter.is_some() {
-            *outcome = outcome.join(&s.1.1.all());
-        }
-        let rows = batches_to_rows(&step_batches[s.2]);
-        match &s.1.0 {
-            Destination::DbUpsert(_, _, keys) => {
-                let idx = col_indices(&s.1.1, keys)?;
-                let mut seen = BTreeSet::new();
-                for r in &rows {
-                    let k: Vec<Value> = idx.iter().map(|&ci| r[ci].clone()).collect();
-                    if !seen.insert(k) {
-                        return Err(Code::Duplicate);
-                    }
-                }
-                intents_rows.push(rows);
-            }
-            Destination::File(_, _, true) => {
-                let mut sanitized = rows;
-                for r in &mut sanitized {
-                    for (f, v) in s.1.1.0.iter().zip(r) {
-                        if let Payload::Text(x) = &mut v.1 {
-                            *x = sanitize_formula(x, f.2.1);
-                        }
-                    }
-                }
-                intents_rows.push(sanitized);
-            }
-            _ => intents_rows.push(rows),
-        }
-    }
-
-    Ok(EvalBatchResult {
-        steps: step_batches,
-        intents: intents_rows,
-    })
-}
-
-pub(crate) fn op_deps(op: &Op) -> Vec<usize> {
-    match op {
-        Op::Read(..) => Vec::new(),
-        Op::Join(_, a, b, _) | Op::Union(a, b) => vec![*a, *b],
-        Op::Where(j, _)
-        | Op::Select(j, _)
-        | Op::Drop(j, _)
-        | Op::Rename(j, _)
-        | Op::Derive(j, _)
-        | Op::Sort(j, _)
-        | Op::Limit(j, _)
-        | Op::Distinct(j)
-        | Op::Dedupe(j, _)
-        | Op::Summarize(j, _, _)
-        | Op::Window(j, _, _, _)
-        | Op::Wider(j, _, _, _)
-        | Op::Longer(j, _, _, _)
-        | Op::Redact(j, _)
-        | Op::Pseudonymize(j, _, _, _)
-        | Op::Groups(j, _, _, _)
-        | Op::Cells(j, _, _, _)
-        | Op::Shuffle(j)
-        | Op::Declassify(j, _, _) => vec![*j],
-    }
-}
-
-pub(crate) fn build_step_consumer<'a>(
+pub(crate) fn build_unary_stage<'a>(
     op: &Op,
     in_ty: &TableTy,
     out_ty: &TableTy,
     macs: MacLookup<'a>,
     batch_size: usize,
-    next: Box<dyn BatchConsumer>,
-) -> Result<Box<dyn BatchConsumer>, VmError> {
+) -> Result<Option<UnaryStage>, VmError> {
     match op {
-        Op::Where(_, pred) => Ok(Box::new(WhereConsumer::new(
-            in_ty.0.clone(),
-            pred.clone(),
-            next,
-        ))),
-        Op::Select(..) | Op::Drop(..) => Ok(Box::new(ProjectConsumer::new(in_ty, out_ty, next)?)),
-        Op::Rename(..) | Op::Declassify(..) => Ok(next),
-        Op::Derive(_, assign) => Ok(Box::new(DeriveConsumer::new(in_ty, out_ty, assign, next)?)),
-        Op::Limit(_, n) => Ok(Box::new(LimitConsumer::new(*n, next))),
-        Op::Redact(_, cols) => Ok(Box::new(RedactConsumer::new(in_ty, out_ty, cols, next)?)),
+        Op::Where(_, pred) => Ok(Some(UnaryStage::filter(in_ty.fields.clone(), pred.clone()))),
+        Op::Select(..) | Op::Drop(..) => Ok(Some(UnaryStage::project(in_ty, out_ty)?)),
+        Op::Rename(..) | Op::Declassify(..) => Ok(None),
+        Op::Derive(_, assign) => Ok(Some(UnaryStage::derive(in_ty, out_ty, assign)?)),
+        Op::Limit(_, n) => Ok(Some(UnaryStage::limit(*n))),
+        Op::Redact(_, cols) => Ok(Some(UnaryStage::redact(in_ty, out_ty, cols)?)),
         Op::Pseudonymize(_, col, key, version) => match macs {
-            MacLookup::Table(list) => Ok(Box::new(PseudonymizeConsumer::new_table(
+            MacLookup::Table(list) => Ok(Some(UnaryStage::pseudonymize_table(
                 in_ty,
                 out_ty,
                 col,
                 key.clone(),
                 *version,
-                list.to_vec(),
-                next,
+                list,
             )?)),
             MacLookup::Secrets(map) => {
                 let secret = Rc::clone(map.get(key).ok_or_else(|| {
@@ -347,32 +203,90 @@ pub(crate) fn build_step_consumer<'a>(
                         "missing runtime secret key '{key}' for pseudonymize"
                     ))
                 })?);
-                Ok(Box::new(PseudonymizeConsumer::new_secret(
+                Ok(Some(UnaryStage::pseudonymize_secret(
                     in_ty,
                     out_ty,
                     col,
                     key.clone(),
                     *version,
                     secret,
-                    next,
                 )?))
             }
         },
-        Op::Longer(_, cols, _, _) => Ok(Box::new(LongerConsumer::new(
+        Op::Longer(_, cols, _, _) => Ok(Some(UnaryStage::longer(
             in_ty.clone(),
             out_ty.clone(),
             cols.clone(),
-            next,
         ))),
-        Op::Distinct(_) => Ok(Box::new(DedupeConsumer::new(
-            in_ty, None, batch_size, next,
-        )?)),
-        Op::Dedupe(_, cols) => Ok(Box::new(DedupeConsumer::new(
-            in_ty,
-            Some(cols),
-            batch_size,
-            next,
-        )?)),
+        Op::Distinct(_) => Ok(Some(UnaryStage::dedupe(in_ty, None, batch_size)?)),
+        Op::Dedupe(_, cols) => Ok(Some(UnaryStage::dedupe(in_ty, Some(cols), batch_size)?)),
         _ => Err(VmError::Code(Code::Invalid)),
     }
+}
+
+fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
+    for f in &mut t.fields {
+        if let Some(pf) = plan_ty.fields.iter().find(|pf| pf.name == f.name) {
+            *f = pf.clone();
+        }
+    }
+    t.membership = plan_ty.membership.clone();
+    t.order = plan_ty.order.clone();
+    t.grain = plan_ty.grain.clone();
+    t.outcome = plan_ty.outcome.clone();
+    t
+}
+
+pub(crate) fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
+    let mut out: Vec<TableTy> = Vec::with_capacity(p.plans.len());
+    for plan in &p.plans {
+        let ty = match &plan.1 {
+            Op::Read(src_idx, Arm::Ok) => {
+                let mut t = plan.0.clone();
+                if let Some(proj) = &opts[*src_idx].projected_source_cols {
+                    t.fields = proj.iter().map(|&ci| t.fields[ci].clone()).collect();
+                }
+                t
+            }
+            Op::Where(j, _)
+            | Op::Limit(j, _)
+            | Op::Distinct(j)
+            | Op::Dedupe(j, _)
+            | Op::Sort(j, _)
+            | Op::Shuffle(j)
+            | Op::Redact(j, _)
+            | Op::Pseudonymize(j, ..)
+            | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
+            Op::Rename(j, pairs) => {
+                let mut t = out[*j].clone();
+                for f in &mut t.fields {
+                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.name) {
+                        f.name = new.clone();
+                    }
+                }
+                refresh_from_plan(t, &plan.0)
+            }
+            Op::Drop(j, dropped) => {
+                let mut t = out[*j].clone();
+                t.fields.retain(|f| !dropped.contains(&f.name));
+                refresh_from_plan(t, &plan.0)
+            }
+            Op::Derive(j, assigns) => {
+                let mut t = out[*j].clone();
+                for (name, _) in assigns {
+                    if let Some(f) = plan.0.fields.iter().find(|f| f.name == *name) {
+                        if let Some(pos) = t.fields.iter().position(|x| x.name == *name) {
+                            t.fields[pos] = f.clone();
+                        } else {
+                            t.fields.push(f.clone());
+                        }
+                    }
+                }
+                refresh_from_plan(t, &plan.0)
+            }
+            _ => plan.0.clone(),
+        };
+        out.push(ty);
+    }
+    out
 }

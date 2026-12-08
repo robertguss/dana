@@ -264,20 +264,10 @@ TASKS_A: Tuple[EvalTask, ...] = (
     ),
     EvalTask(
         task_id="T05",
-        title="Paginated HTTPS page_number with anti_join, db_upsert, and quarantine",
-        prompt=(
-            "Write a complete Dana v2 program syncing roster records from paginated HTTPS endpoint "
-            "host \"api.registrar.example\", path \"/v2/roster\", auth bearer(secret(\"reg_token\")), "
-            "paginate page_number(param: \"page\", per_page: 100, items: \"items\", has_more: \"has_more\", max_pages: 50), "
-            "allows: [pii, ferpa] into schema Roster (person_id: Int [pii], email: Text [pii, untrusted] where .email.contains(\"@\"), "
-            "key(.person_id)). Read existing records from db(Campus, \"roster\") as Roster. Build pipeline new_rows = "
-            "incoming.ok |> anti_join(existing, on: .person_id) |> derive(email: .email.trim.lower). Write new_rows via "
-            "db_upsert(Campus, \"roster\", key: .person_id, allows: [pii, ferpa]) and write incoming.bad to private JSONL sink "
-            "\"reports/bad_roster.jsonl\". Include an offline test with fake_secret, two fake_https pages (including one invalid email), "
-            "and fake_db."
-        ),
+        title='Roster upsert from staged JSONL',
+        prompt='Write a complete Dana v2 program syncing roster records from file("staging/roster.jsonl") as Roster (person_id: Int [pii], email: Text [pii, untrusted] where .email.contains("@"), key(.person_id)). Read existing records from db(Campus, "roster") as Roster. Build pipeline new_rows = incoming.ok |> anti_join(existing, on: .person_id) |> derive(email: .email.trim.lower). Upsert new_rows into the roster table and write incoming.bad to the private JSONL sink "reports/bad_roster.jsonl". Include an offline test with fake_file including one invalid email and fake_db.',
         policy=(
-            'allow https "api.registrar.example" "/v2/roster" "reg_token" [pii, ferpa]\n'
+            'allow read file "staging/roster.jsonl" [pii, ferpa]\n'
             'allow read db Campus "roster" [pii, ferpa]\n'
             'allow write db Campus "roster" [pii, ferpa]\n'
             'allow export db Campus "roster" [pii, ferpa]\n'
@@ -293,7 +283,7 @@ TASKS_A: Tuple[EvalTask, ...] = (
             "  email: text [pii, untrusted]\n"
             "  key(.person_id)\n"
             "}\n"
-            'https "api.registrar.example" "/v2/roster" {\n'
+            'file "staging/roster.jsonl" {\n'
             "  row [ferpa, pii]\n"
             "  order [ferpa, pii]\n"
             "  person_id: bigint [pii, person_id]\n"
@@ -302,7 +292,7 @@ TASKS_A: Tuple[EvalTask, ...] = (
             "}\n"
         ),
         required_explain_substrings=(
-            'https("api.registrar.example", "/v2/roster", auth=secret("reg_token"))',
+            'file("staging/roster.jsonl")',
             'db(Campus, "roster")',
             "join(Anti",
             "derive(",
@@ -316,23 +306,19 @@ TASKS_A: Tuple[EvalTask, ...] = (
             '  email: Text [pii, untrusted] where .email.contains("@")\n'
             "  key(.person_id)\n"
             "}\n"
-            "source incoming = https(\n"
-            '  host: "api.registrar.example",\n'
-            '  path: "/v2/roster",\n'
-            '  auth: bearer(secret("reg_token")),\n'
-            '  paginate: page_number(param: "page", per_page: 100, items: "items", has_more: "has_more", max_pages: 50),\n'
-            "  allows: [pii, ferpa]\n"
-            ") as Roster\n"
+            'source incoming = file("staging/roster.jsonl") as Roster\n'
             'source existing = db(Campus, "roster") as Roster\n'
             "pipeline new_rows = incoming.ok |> anti_join(existing, on: .person_id) |> derive(email: .email.trim.lower)\n"
             'sink upsert_roster = db_upsert(Campus, "roster", key: .person_id, allows: [pii, ferpa]) from new_rows\n'
             'sink bad_rows = file("reports/bad_roster.jsonl", private: true, allows: [pii, ferpa]) from incoming.bad\n'
-            'test "sync two pages and quarantine invalid" {\n'
-            '  fake_secret("reg_token", "tok123")\n'
-            "  fake_https(incoming,\n"
-            '    "{\\"items\\":[{\\"person_id\\":1,\\"email\\":\\"a@x.edu\\"}],\\"has_more\\":true}",\n'
-            '    "{\\"items\\":[{\\"person_id\\":2,\\"email\\":\\" B@X.EDU \\"},{\\"person_id\\":3,\\"email\\":\\"bad\\"}],\\"has_more\\":false}"\n'
-            "  )\n"
+            'test "sync staged roster and quarantine invalid" {\n'
+            '  fake_file(incoming, table {\n'
+            '    | person_id | email |\n'
+            '    | --- | --- |\n'
+            '    | 1 | "a@x.edu" |\n'
+            '    | 2 | " B@X.EDU " |\n'
+            '    | 3 | "bad" |\n'
+            '  })\n'
             "  fake_db(existing, table {\n"
             "    | person_id | email |\n"
             "    | --- | --- |\n"
@@ -353,17 +339,11 @@ TASKS_A: Tuple[EvalTask, ...] = (
     ),
     EvalTask(
         task_id="T06",
-        title="Unauthenticated HTTPS cursor pagination",
-        prompt=(
-            "Write a complete Dana v2 program reading unauthenticated HTTPS source host \"api.catalog.example\", "
-            "path \"/v1/courses\" using paginate: cursor(param: \"after\", items: \"rows\", next: \"next_cursor\", max_pages: 10) "
-            "into schema Course (code: Text, credits: Int, key(.code)). Filter to courses where .credits >= 3, "
-            "emit to stdout, and include a 2-page offline test with fake_https where page 1 returns a cursor string "
-            "and page 2 returns null."
-        ),
-        policy='allow https "api.catalog.example" "/v1/courses" none []\n',
+        title='Filter staged courses',
+        prompt='Write a complete Dana v2 program reading file("staging/courses.jsonl") as Course (code: Text, credits: Int, key(.code)). Filter courses where .credits >= 3, emit to stdout and include an offline test with both matching and excluded rows.',
+        policy='allow read file "staging/courses.jsonl" []\n',
         lock=(
-            'https "api.catalog.example" "/v1/courses" {\n'
+            'file "staging/courses.jsonl" {\n'
             "  row []\n"
             "  order []\n"
             "  code: text [trusted]\n"
@@ -372,7 +352,7 @@ TASKS_A: Tuple[EvalTask, ...] = (
             "}\n"
         ),
         required_explain_substrings=(
-            'https("api.catalog.example", "/v1/courses", auth=none)',
+            'file("staging/courses.jsonl")',
             "where(",
         ),
         min_stdout_sinks=1,
@@ -382,18 +362,17 @@ TASKS_A: Tuple[EvalTask, ...] = (
             "  credits: Int\n"
             "  key(.code)\n"
             "}\n"
-            "source courses = https(\n"
-            '  host: "api.catalog.example",\n'
-            '  path: "/v1/courses",\n'
-            '  paginate: cursor(param: "after", items: "rows", next: "next_cursor", max_pages: 10)\n'
-            ") as Course\n"
+            'source courses = file("staging/courses.jsonl") as Course\n'
             "pipeline full_courses = courses.ok |> where(.credits >= 3)\n"
             "sink out = stdout from full_courses\n"
-            'test "two cursor pages" {\n'
-            "  fake_https(courses,\n"
-            '    "{\\"rows\\":[{\\"code\\":\\"CS101\\",\\"credits\\":3}],\\"next_cursor\\":\\"c2\\"}",\n'
-            '    "{\\"rows\\":[{\\"code\\":\\"PE100\\",\\"credits\\":1},{\\"code\\":\\"CS201\\",\\"credits\\":4}],\\"next_cursor\\":null}"\n'
-            "  )\n"
+            'test "filter courses" {\n'
+            '  fake_file(courses, table {\n'
+            '    | code | credits |\n'
+            '    | --- | --- |\n'
+            '    | "CS101" | 3 |\n'
+            '    | "PE100" | 1 |\n'
+            '    | "CS201" | 4 |\n'
+            '  })\n'
             "  assert table(full_courses) == table {\n"
             "    | code | credits |\n"
             "    | --- | --- |\n"

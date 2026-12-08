@@ -308,15 +308,15 @@ where
     let Some(header) = csv.next_record(0).map_err(|e| e.to_string())? else {
         return Err(format!(
             "CSV/TSV source '{}' is empty (missing header row)",
-            source.0
+            source.name
         ));
     };
-    let expected_raw: Vec<&str> = source.2.iter().map(|c| c.1.as_str()).collect();
+    let expected_raw: Vec<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
     let actual_headers: Vec<&str> = header.iter().map(|f| f.text.as_str()).collect();
     let perm = exact_header_permutation(&expected_raw, &actual_headers)?;
 
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
-    let mut payloads = vec![Payload::None; source.2.len()];
+    let mut payloads = vec![Payload::None; source.columns.len()];
     let mut scratch_line = String::with_capacity(256);
     let mut scratch_ranges = Vec::with_capacity(actual_headers.len().max(8));
     let mut scratch_fallback: Option<Vec<CsvField>> = None;
@@ -347,7 +347,7 @@ where
         }
 
         let mut decode_err: Option<&str> = None;
-        for (ci, (col, &src_idx)) in source.2.iter().zip(&perm).enumerate() {
+        for (ci, (col, &src_idx)) in source.columns.iter().zip(&perm).enumerate() {
             let (raw, quoted) = match kind {
                 FastCsvRow::UnquotedSlice => {
                     let (s, e) = scratch_ranges[src_idx];
@@ -361,10 +361,10 @@ where
                     }
                 }
             };
-            match parse_csv_scalar(raw, quoted, col.2) {
+            match parse_csv_scalar(raw, quoted, col.ty) {
                 Ok(p) => payloads[ci] = p,
                 Err(_) => {
-                    decode_err = Some(col.0.as_str());
+                    decode_err = Some(col.name.as_str());
                     break;
                 }
             }

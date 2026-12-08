@@ -29,17 +29,20 @@ pub fn oracle_stdout_csv(
     let policy = parse_policy(policy_src.as_bytes())?;
     let unit = dana::frontend::check_source(dana_src.as_bytes(), &policy, Some(lock))
         .map_err(|d| d.render(Some(dana_src)))?;
-    let env = Environment(inputs, vec![], vec![]);
-    let mut events = Vec::new();
-    let res = eval(unit.to_request(env, false), &mut events);
-    let EvalResult::Ok(_, _, intents, _) = res else {
+    let env = Environment {
+        inputs,
+        permutations: vec![],
+        macs: vec![],
+    };
+    let res = eval(unit.to_request(env, false));
+    let EvalResult::Ok(_, intents, _) = res else {
         return Err(format!("oracle failed: {res:?}").into());
     };
     let mut out = String::new();
     for intent in intents {
-        let sink = &unit.program.3[intent.0];
-        out.push_str(&format!("== {} ==\n", sink.0));
-        let headers: Vec<&str> = sink.1.1.0.iter().map(|f| f.0.as_str()).collect();
+        let sink = &unit.program.sinks[intent.0];
+        out.push_str(&format!("== {} ==\n", sink.name));
+        let headers: Vec<&str> = sink.ty.1.fields.iter().map(|f| f.name.as_str()).collect();
         out.push_str(&headers.join(","));
         out.push('\n');
         for row in &intent.1 {
@@ -131,54 +134,54 @@ pub fn run_live_both_modes_err(
 }
 
 pub fn val_int(v: i64) -> Value {
-    Value(ScalarTy(Base::Int, false), Payload::Int(v))
+    Value(ScalarTy::required(Base::Int), Payload::Int(v))
 }
 
 pub fn val_opt_int(v: Option<i64>) -> Value {
     Value(
-        ScalarTy(Base::Int, true),
+        ScalarTy::optional(Base::Int),
         v.map_or(Payload::None, Payload::Int),
     )
 }
 
 pub fn val_txt(s: &str) -> Value {
-    Value(ScalarTy(Base::Text, false), Payload::Text(s.to_owned()))
+    Value(ScalarTy::required(Base::Text), Payload::Text(s.to_owned()))
 }
 
 pub fn val_opt_txt(s: Option<&str>) -> Value {
     Value(
-        ScalarTy(Base::Text, true),
+        ScalarTy::optional(Base::Text),
         s.map_or(Payload::None, |x| Payload::Text(x.to_owned())),
     )
 }
 
 pub fn val_bool(b: bool) -> Value {
-    Value(ScalarTy(Base::Bool, false), Payload::Bool(b))
+    Value(ScalarTy::required(Base::Bool), Payload::Bool(b))
 }
 
 pub fn val_dec(c: i128) -> Value {
-    Value(ScalarTy(Base::Decimal, false), Payload::Decimal(c))
+    Value(ScalarTy::required(Base::Decimal), Payload::Decimal(c))
 }
 
 pub fn val_float(f: f64) -> Value {
     Value(
-        ScalarTy(Base::Float, false),
+        ScalarTy::required(Base::Float),
         Payload::Float(if f == 0.0 { 0 } else { f.to_bits() }),
     )
 }
 
 pub fn val_date(days: i32) -> Value {
-    Value(ScalarTy(Base::Date, false), Payload::Date(days))
+    Value(ScalarTy::required(Base::Date), Payload::Date(days))
 }
 
 pub fn val_bytes(b: &[u8]) -> Value {
-    Value(ScalarTy(Base::Bytes, false), Payload::Bytes(b.to_vec()))
+    Value(ScalarTy::required(Base::Bytes), Payload::Bytes(b.to_vec()))
 }
 
 pub fn val_ts(us: i64) -> Value {
-    Value(ScalarTy(Base::Timestamp, false), Payload::Timestamp(us))
+    Value(ScalarTy::required(Base::Timestamp), Payload::Timestamp(us))
 }
 
 pub fn val_dur(us: i64) -> Value {
-    Value(ScalarTy(Base::Duration, false), Payload::Duration(us))
+    Value(ScalarTy::required(Base::Duration), Payload::Duration(us))
 }

@@ -216,11 +216,16 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
     let mut value = Payload::None;
     while let Some(step) = steps.pop() {
         match step {
-            Step::Visit(x) => match &x.4 {
+            Step::Visit(x) => match &x.term {
                 Term::Lit(v) => value = v.1.clone(),
                 Term::Field(n) => {
                     value = row
-                        .get(fields.iter().position(|f| f.0 == *n).ok_or(Code::Invalid)?)
+                        .get(
+                            fields
+                                .iter()
+                                .position(|f| f.name == *n)
+                                .ok_or(Code::Invalid)?,
+                        )
                         .ok_or(Code::Invalid)?
                         .1
                         .clone()
@@ -265,7 +270,7 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
             Step::Round(n) => value = round(value, n)?,
         }
     }
-    Ok(Value(e.0, value))
+    Ok(Value(e.ty, value))
 }
 #[test]
 fn calendar_edges() {

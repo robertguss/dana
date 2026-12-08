@@ -4,7 +4,7 @@ use dana::db::postgres::auth::{
     base64_decode, base64_encode, parse_scram_server_first, scram_pbkdf2_hmac_sha256,
     verify_scram_server_final,
 };
-use dana::db::postgres::codec::{decode_binary_numeric, decode_pg_text, oid};
+use dana::db::postgres::codec::{decode_binary_numeric, decode_pg_binary, decode_pg_text, oid};
 use dana::db::postgres::wire::{
     parse_data_row, parse_error_response_sanitized, parse_param_description, parse_row_description,
 };
@@ -197,6 +197,29 @@ fn codec_adversarial_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
             Base::Duration
         )?,
         Payload::Duration(2 * 86_400_000_000 + (3 * 3600 + 4 * 60 + 5) * 1_000_000 + 123_456)
+    );
+
+    assert!(decode_pg_text(1042, b"abc ", "c", Base::Text).is_err());
+    assert!(decode_pg_binary(1042, b"abc ", "c", Base::Text).is_err());
+    assert_eq!(
+        decode_pg_text(oid::INT2, b"-32768", "s", Base::Int)?,
+        Payload::Int(-32768)
+    );
+    assert_eq!(
+        decode_pg_binary(oid::INT2, &(-32768i16).to_be_bytes(), "s", Base::Int)?,
+        Payload::Int(-32768)
+    );
+
+    let timed = parse_postgres_uri(
+        "postgres://alice@db.internal:5433/warehouse?connect_timeout=5&io_timeout=120",
+    )?;
+    assert_eq!(timed.connect_timeout_secs, Some(5));
+    assert_eq!(timed.io_timeout_secs, Some(120));
+    assert!(
+        parse_postgres_uri("postgres://alice@db.internal:5433/warehouse?io_timeout=0").is_err()
+    );
+    assert!(
+        parse_postgres_uri("postgres://alice@db.internal:5433/warehouse?io_timeout=abc").is_err()
     );
     Ok(())
 }

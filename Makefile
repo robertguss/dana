@@ -5,7 +5,7 @@ grammar:
 	mkdir -p build/grammar
 	$(BISON) -Wall -Werror -d -o build/grammar/parser.c grammar/dana.y
 	$(CC) -std=c17 -Wall -Wextra -Werror -O2 -Igrammar -Ibuild/grammar build/grammar/parser.c grammar/lexer.c grammar/main.c -o build/grammar/parse
-	python3 grammar/check.py
+	python3 -B grammar/check.py
 
 clean:
 	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
@@ -22,27 +22,26 @@ formal: lean-bin
 	awk '/^\(dana-ir 2.0 / {print; exit}' docs/CORE-IR.md > build/truth.ir
 	formal/.lake/build/bin/danacore check build/truth.ir
 	formal/.lake/build/bin/danacore fmt build/truth.ir | cmp build/truth.ir -
-	python3 tests/audit_formal.py
+	python3 -B tests/audit_formal.py
 
 oracle: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 	cargo test --locked --all-targets
 
-frontend:
+frontend: grammar
 	cargo build --locked --bin dana
 	DANA_REQUIRE_BISON=1 cargo test --locked --test frontend_grammar
 	mkdir -p build
 	./target/debug/dana guide > /dev/null
-	for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
+	set -e; for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
 		./target/debug/dana check "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
 		./target/debug/dana test "$$f" --policy examples/dana.policy --lock examples/schema.lock; \
 		./target/debug/dana format "$$f" > build/fmt1.dana; \
 		./target/debug/dana format build/fmt1.dana > build/fmt2.dana; \
 		cmp build/fmt1.dana build/fmt2.dana; \
-		./target/debug/dana fake "$$f" --rows 2 --seed 7 > /dev/null; \
 	done
 	rm -f build/fmt1.dana build/fmt2.dana
 
@@ -51,7 +50,7 @@ check-phase1: grammar formal oracle
 check-phase2: grammar formal oracle frontend
 
 check-phase3: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
@@ -60,10 +59,10 @@ check-phase3: lean-bin
 	cargo test --locked --test fuzz_parsers
 	cargo test --locked --test vm_differential
 	cargo test --locked --test run_e2e
-	python3 tests/bench_streaming.py
+	python3 -B tests/bench_streaming.py
 
 check-phase4: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
@@ -79,8 +78,6 @@ check-phase5: lean-bin
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 	cargo build --locked --bin dana
-	cargo test --locked --test pagination
-	cargo test --locked --test https_client
 	cargo test --locked --test mcp_firewall
 	cargo test --locked --test pilots_wts
 	python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test

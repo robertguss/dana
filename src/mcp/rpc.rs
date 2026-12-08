@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
 use crate::frontend::json::{self, Json};
-use crate::host::is_forbidden_scalar;
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::scrub_error;
 use crate::mcp::tools::{call_tool, tool_definitions};
-use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
 pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -276,7 +274,7 @@ pub fn encode_json(value: &Json, out: &mut String) {
         Json::Bool(true) => out.push_str("true"),
         Json::Bool(false) => out.push_str("false"),
         Json::Number(n) => out.push_str(n),
-        Json::String(s) => encode_json_str(s, out),
+        Json::String(s) => json::write_string(out, s, true),
         Json::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -293,41 +291,13 @@ pub fn encode_json(value: &Json, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                encode_json_str(k, out);
+                json::write_string(out, k, true);
                 out.push(':');
                 encode_json(v, out);
             }
             out.push('}');
         }
     }
-}
-
-fn encode_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' || is_forbidden_scalar(c) => {
-                let u = c as u32;
-                if u <= 0xFFFF {
-                    let _ = write!(out, "\\u{u:04x}");
-                } else {
-                    let adj = u - 0x10000;
-                    let hi = 0xD800 + (adj >> 10);
-                    let lo = 0xDC00 + (adj & 0x3FF);
-                    let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 enum LineState {

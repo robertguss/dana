@@ -3,6 +3,9 @@
 pub mod firewall;
 pub mod rpc;
 pub mod tools;
+mod worker;
+
+pub use worker::mcp_worker_cli;
 
 use crate::db::{is_postgres_uri, redact_uri_credentials};
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
@@ -10,8 +13,8 @@ use crate::host::lock::SchemaLock;
 use crate::host::policy::Policy;
 use crate::host::{is_valid_rel_path, sanitize_display};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
-use crate::net::https::HttpsRuntimeOptions;
-use crate::runtime::load_host_policy_and_lock;
+use crate::runtime::args::{effective_metadata_paths, effective_root};
+use crate::runtime::read_host_policy_and_lock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -28,9 +31,9 @@ pub struct McpConfig {
     pub root: Option<PathBuf>,
     pub db_bindings: BTreeMap<String, String>,
     pub secret_files: BTreeMap<String, PathBuf>,
-    pub https_opts: HttpsRuntimeOptions,
     pub firewall: FirewallContext,
     forbidden_file_ids: BTreeSet<FileIdentity>,
+    worker: Option<worker::CompileWorker>,
 }
 
 impl fmt::Debug for McpConfig {
@@ -61,7 +64,6 @@ struct HostBindings<'a> {
     lock_path: Option<&'a PathBuf>,
     db_bindings: BTreeMap<String, String>,
     secret_files: BTreeMap<String, PathBuf>,
-    https_opts: HttpsRuntimeOptions,
 }
 
 impl McpConfig {
@@ -72,7 +74,6 @@ impl McpConfig {
         root: Option<PathBuf>,
         db_bindings: BTreeMap<String, String>,
         secret_files: BTreeMap<String, PathBuf>,
-        https_opts: HttpsRuntimeOptions,
     ) -> Result<Self, String> {
         Self::build(HostBindings {
             workspace,
@@ -83,7 +84,6 @@ impl McpConfig {
             lock_path: None,
             db_bindings,
             secret_files,
-            https_opts,
         })
     }
 
@@ -121,9 +121,9 @@ impl McpConfig {
             root: b.root,
             db_bindings: b.db_bindings,
             secret_files: b.secret_files,
-            https_opts: b.https_opts,
             firewall,
             forbidden_file_ids,
+            worker: None,
         })
     }
 
@@ -157,7 +157,9 @@ impl McpConfig {
 }
 
 pub fn mcp_cli(rest: &[String]) -> Result<(), String> {
-    let cfg = parse_mcp_args(rest)?;
+    let exe =
+        env::current_exe().map_err(|_| "cannot resolve executable for MCP compiler worker")?;
+    let cfg = parse_mcp_config(rest, Some(worker::CompileWorker::new(exe)))?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
@@ -166,6 +168,13 @@ pub fn mcp_cli(rest: &[String]) -> Result<(), String> {
 }
 
 pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
+    parse_mcp_config(rest, None)
+}
+
+fn parse_mcp_config(
+    rest: &[String],
+    mut worker: Option<worker::CompileWorker>,
+) -> Result<McpConfig, String> {
     if rest
         .iter()
         .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
@@ -259,45 +268,22 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
         "usage: dana mcp --workspace DIR [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]...".to_owned()
     })?;
 
-    if let Some(env_root) = env::var_os("DANA_ROOT")
-        && !env_root.is_empty()
-    {
-        let env_rp = PathBuf::from(env_root);
-        match &root {
-            Some(cli_rp) if cli_rp != &env_rp => {
-                return Err("conflicting --root flag and DANA_ROOT environment variable".into());
+    let root = effective_root(root)?;
+    let (effective_policy_paths, effective_lock_path) =
+        effective_metadata_paths(&policy_paths, lock_path)?;
+    let (maybe_policy, lock) = read_host_policy_and_lock(
+        &effective_policy_paths,
+        effective_lock_path.as_deref(),
+        |kind, bytes| {
+            if let Some(worker) = &mut worker {
+                worker.record_config(kind, bytes)?;
             }
-            None => root = Some(env_rp),
-            _ => {}
-        }
-    }
-
-    let mut effective_policy_paths: Vec<PathBuf> = Vec::new();
-    if let Some(env_pol) = env::var_os("DANA_POLICY")
-        && !env_pol.is_empty()
-    {
-        effective_policy_paths.extend(env::split_paths(&env_pol));
-    }
-    effective_policy_paths.extend(policy_paths.iter().cloned());
-
-    let mut effective_lock_path = lock_path.clone();
-    if let Some(env_lock) = env::var_os("DANA_LOCK")
-        && !env_lock.is_empty()
-    {
-        let env_lp = PathBuf::from(env_lock);
-        match &effective_lock_path {
-            Some(cli_lp) if cli_lp != &env_lp => {
-                return Err("conflicting --lock flag and DANA_LOCK environment variable".into());
-            }
-            None => effective_lock_path = Some(env_lp),
-            _ => {}
-        }
-    }
-
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+            Ok(())
+        },
+    )?;
     let policy = maybe_policy.unwrap_or_default();
 
-    McpConfig::build(HostBindings {
+    let mut cfg = McpConfig::build(HostBindings {
         workspace: workspace_dir,
         policy,
         lock,
@@ -306,8 +292,9 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
         lock_path: effective_lock_path.as_ref(),
         db_bindings,
         secret_files,
-        https_opts: HttpsRuntimeOptions::default(),
-    })
+    })?;
+    cfg.worker = worker;
+    Ok(cfg)
 }
 
 fn collect_host_file_paths(

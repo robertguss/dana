@@ -17,13 +17,13 @@ fn run() -> Parsed<Vec<u8>> {
             .or_else(|_| decode::<Result>(&bytes).map(|x| encode(&x))),
         Some("check") => {
             if let Ok(r) = decode::<Request>(&bytes) {
-                check(&r.0, Some(&r.1))?
+                check(&r.program, Some(&r.context))?
             } else {
                 check(&decode(&bytes)?, None)?
             }
             Ok(b"ok\n".to_vec())
         }
-        Some("eval") => Ok(encode(&oracle::eval(decode(&bytes)?, &mut vec![]))),
+        Some("eval") => Ok(encode(&oracle::eval(decode(&bytes)?))),
         _ => Err(Code::Invalid),
     }
 }

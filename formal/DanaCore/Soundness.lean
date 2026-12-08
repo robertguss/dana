@@ -53,11 +53,11 @@ def successfulSchema (p : Program) (bags : List (Nat × Rows)) (intents : List I
   (∀ pair ∈ bags, ∃ q, p.plans[pair.1]? = some q ∧ typedBag q.ty pair.2) ∧
   (∀ x ∈ intents, intentSchema p x) ∧ tests = p.tests.map (fun _ => true)
 
-theorem execution_schema (r sources output events intents tests)
+theorem execution_schema (r sources output intents tests)
     (checked : check r.program (some r.context) = .ok ())
     (count : r.tests.length = r.program.tests.length)
-    (prepared : prepareSources r.program r.context r.live = some sources)
-    (success : (execute r).result = .ok output events intents tests) :
+    (prepared : prepareSources r.program r.live = some sources)
+    (success : (execute r).result = .ok output intents tests) :
     successfulSchema r.program output intents tests := by
   simp only [execute,checked,count,bne_self_eq_false,Bool.false_eq_true,↓reduceIte,prepared,finish,materialize] at success
   cases g : gather r.program.sources sources bottom with
@@ -91,22 +91,22 @@ theorem execution_schema (r sources output events intents tests)
 theorem schema_soundness (r : Request) (sources : List SourceResult)
     (checked : check r.program (some r.context) = .ok ())
     (count : r.tests.length = r.program.tests.length)
-    (prepared : prepareSources r.program r.context r.live = some sources) :
+    (prepared : prepareSources r.program r.live = some sources) :
     (match (execute r).result with
-     | .ok bags _ intents tests => successfulSchema r.program bags intents tests
+     | .ok bags intents tests => successfulSchema r.program bags intents tests
      | .error e d => rejection r sources e d) ∧
     typedBags r.program (evaluatedPrefix r sources).bags ∧
     (∀ inputs l, gather r.program.sources sources bottom = .ok (inputs,l) →
       prefixContract r inputs.toArray 0 r.program.plans l (evaluatedPrefix r sources)) ∧
-    (∀ t env inputs, (testSources r.context t 0 r.program.sources env.inputs bottom).2.2 = .ok inputs →
+    (∀ t env inputs, (testSources t 0 r.program.sources env.inputs bottom).2 = .ok inputs →
       typedBags r.program (testPrefix r.program env inputs.toArray (reachable r.program t)
-        r.program.plans #[] (testSources r.context t 0 r.program.sources env.inputs bottom).2.1).bags) ∧
+        r.program.plans #[] (testSources t 0 r.program.sources env.inputs bottom).1).bags) ∧
     (∀ t rows, validTable t rows → safeResult (fun xs => ∀ x ∈ xs, rowConforms t x) (fixtureTable t rows)) ∧
     (∀ fs row, bindings fs row → ∀ e, validExpr fs e → safeResult (valueAt e.ty) (evalExpr row e)) := by
   refine ⟨?_,live_prefix_schema _ _ checked prepared,fun _ _ => live_progress _ _ _ _ checked prepared,
     fun _ _ _ => offline_schema _ _ _ _ _ _ checked,fixture_table,expression_sound⟩
   split
-  · exact execution_schema _ _ _ _ _ _ checked count prepared (by assumption)
+  · exact execution_schema _ _ _ _ _ checked count prepared (by assumption)
   · exact failure_sound _ _ _ _ checked count prepared (by assumption)
 
 end DanaCore

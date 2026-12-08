@@ -5,7 +5,10 @@ use std::{cmp::Ordering, collections::BTreeSet};
 
 pub type Rows = Vec<Vec<Value>>;
 pub(super) fn pos(t: &TableTy, n: &str) -> Parsed<usize> {
-    t.0.iter().position(|f| f.0 == n).ok_or(Code::Invalid)
+    t.fields
+        .iter()
+        .position(|f| f.name == n)
+        .ok_or(Code::Invalid)
 }
 pub(super) fn indices(t: &TableTy, n: &[String]) -> Parsed<Vec<usize>> {
     n.iter().map(|s| pos(t, s)).collect()
@@ -35,9 +38,9 @@ pub fn evaluate(
     perms: &[Permutation],
     macs: &[MacEntry],
 ) -> Parsed<Rows> {
-    let Plan(out, op) = &p.2[i];
+    let Plan(out, op) = &p.plans[i];
     let rows = |j: usize| &bags[j].1;
-    let ty = |j: usize| &p.2[j].0;
+    let ty = |j: usize| &p.plans[j].0;
     match op {
         Op::Window(j, n, o, w) => super::reshape::window(ty(*j), out, n, o, w, rows(*j)),
         Op::Wider(j, n, v, c) => super::reshape::wider(ty(*j), n, v, c, rows(*j)),
@@ -59,7 +62,7 @@ pub fn evaluate(
                 };
                 for ((_, a), values) in aggs.iter().zip(&mut groups[k].1) {
                     values.push(if let Some(e) = a.arg() {
-                        eval_expr(e, &t.0, r)?.1
+                        eval_expr(e, &t.fields, r)?.1
                     } else {
                         Payload::Bool(true)
                     });
@@ -69,8 +72,8 @@ pub fn evaluate(
                 .into_iter()
                 .map(|(mut r, args)| {
                     for ((_, a), values) in aggs.iter().zip(args) {
-                        let ty = out.0[r.len()].1;
-                        r.push(Value(ty, super::aggregate::reduce(a, ty.0, values)?))
+                        let ty = out.fields[r.len()].ty;
+                        r.push(Value(ty, super::aggregate::reduce(a, ty.base, values)?))
                     }
                     Ok(r)
                 })
@@ -88,7 +91,7 @@ pub fn evaluate(
                 let digest = found.next().ok_or(Code::Invalid)?.4;
                 require(found.next().is_none())?;
                 r[k] = Value(
-                    out.0[k].1,
+                    out.fields[k].ty,
                     Payload::Text(format!("{version}-{}", hex(&digest))),
                 );
             }
@@ -104,7 +107,7 @@ pub fn evaluate(
         Op::Where(j, e) => {
             let mut result = vec![];
             for r in rows(*j) {
-                if eval_expr(e, &ty(*j).0, r)?.1 == Payload::Bool(true) {
+                if eval_expr(e, &ty(*j).fields, r)?.1 == Payload::Bool(true) {
                     result.push(r.clone())
                 }
             }
@@ -115,7 +118,7 @@ pub fn evaluate(
             .map(|r| {
                 let mut v = r.clone();
                 for (name, e) in assign {
-                    let x = eval_expr(e, &ty(*j).0, r)?;
+                    let x = eval_expr(e, &ty(*j).fields, r)?;
                     let k = pos(out, name)?;
                     if k == v.len() { v.push(x) } else { v[k] = x }
                 }
@@ -135,7 +138,7 @@ pub fn evaluate(
             let idx = if let Op::Dedupe(_, ns) = op {
                 indices(ty(*j), ns)?
             } else {
-                (0..out.0.len()).collect()
+                (0..out.fields.len()).collect()
             };
             let mut seen = BTreeSet::new();
             Ok(rows(*j)
@@ -148,7 +151,7 @@ pub fn evaluate(
         Op::Join(kind, a, b, n) => {
             let l = indices(ty(*a), n)?;
             let r = indices(ty(*b), n)?;
-            let rest = (0..ty(*b).0.len())
+            let rest = (0..ty(*b).fields.len())
                 .filter(|j| !r.contains(j))
                 .collect::<Vec<_>>();
             let mut result = vec![];
@@ -165,7 +168,7 @@ pub fn evaluate(
                     }
                     let mut row = x.clone();
                     for &j in &rest {
-                        row.push(Value(out.0[row.len()].1, y[j].1.clone()))
+                        row.push(Value(out.fields[row.len()].ty, y[j].1.clone()))
                     }
                     result.push(row)
                 }
@@ -174,7 +177,11 @@ pub fn evaluate(
                 }
                 if kind.outer() && !matched {
                     let mut row = x.clone();
-                    row.extend(out.0[x.len()..].iter().map(|f| Value(f.1, Payload::None)));
+                    row.extend(
+                        out.fields[x.len()..]
+                            .iter()
+                            .map(|f| Value(f.ty, Payload::None)),
+                    );
                     result.push(row)
                 }
             }
@@ -185,7 +192,7 @@ pub fn evaluate(
             let mut v = rows(*j).clone();
             for r in &mut v {
                 for &k in &idx {
-                    r[k] = Value(out.0[k].1, Payload::Text("[REDACTED]".into()))
+                    r[k] = Value(out.fields[k].ty, Payload::Text("[REDACTED]".into()))
                 }
             }
             Ok(v)

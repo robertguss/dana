@@ -13,7 +13,6 @@ use std::time::Duration;
 
 const SSL_VERIFY_NONE: c_int = 0x00;
 const SSL_VERIFY_PEER: c_int = 0x01;
-const SSL_FILETYPE_PEM: c_int = 1;
 const SSL_CTRL_MODE: c_int = 33;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
@@ -51,7 +50,6 @@ struct X509VerifyParam {
 
 unsafe extern "C" {
     fn TLS_client_method() -> *const SslMethod;
-    fn TLS_server_method() -> *const SslMethod;
 
     fn SSL_CTX_new(method: *const SslMethod) -> *mut SslCtx;
     fn SSL_CTX_free(ctx: *mut SslCtx);
@@ -63,9 +61,6 @@ unsafe extern "C" {
         ca_file: *const c_char,
         ca_path: *const c_char,
     ) -> c_int;
-    fn SSL_CTX_use_certificate_chain_file(ctx: *mut SslCtx, file: *const c_char) -> c_int;
-    fn SSL_CTX_use_PrivateKey_file(ctx: *mut SslCtx, file: *const c_char, ty: c_int) -> c_int;
-    fn SSL_CTX_check_private_key(ctx: *const SslCtx) -> c_int;
 
     fn SSL_new(ctx: *mut SslCtx) -> *mut Ssl;
     fn SSL_free(ssl: *mut Ssl);
@@ -78,21 +73,41 @@ unsafe extern "C" {
     fn SSL_get_verify_result(ssl: *const Ssl) -> c_long;
 
     fn SSL_connect(ssl: *mut Ssl) -> c_int;
-    fn SSL_accept(ssl: *mut Ssl) -> c_int;
     fn SSL_read(ssl: *mut Ssl, buf: *mut c_void, num: c_int) -> c_int;
     fn SSL_write(ssl: *mut Ssl, buf: *const c_void, num: c_int) -> c_int;
-    fn SSL_shutdown(ssl: *mut Ssl) -> c_int;
     fn SSL_get_error(ssl: *const Ssl, ret: c_int) -> c_int;
 
     fn ERR_get_error() -> c_ulong;
+    fn ERR_peek_error() -> c_ulong;
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn __error() -> *mut c_int;
+}
+
+fn clear_os_errno() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *__errno_location() = 0;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *__error() = 0;
+    }
 }
 
 fn clear_openssl_errors() {
     while unsafe { ERR_get_error() } != 0 {}
 }
 
-fn drain_openssl_errors() -> String {
+fn drain_openssl_errors_opt() -> Option<String> {
     let mut parts = Vec::new();
     let mut buf = [0 as c_char; 256];
     loop {
@@ -106,40 +121,57 @@ fn drain_openssl_errors() -> String {
             .into_owned();
         parts.push(s);
     }
-    if parts.is_empty() {
-        "unknown OpenSSL error".to_owned()
-    } else {
-        parts.join("; ")
-    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn ssl_io_error_from_code(err_code: c_int, context: &str) -> io::Error {
-    let detail = drain_openssl_errors();
+fn drain_openssl_errors() -> String {
+    drain_openssl_errors_opt().unwrap_or_else(|| "unknown OpenSSL error".to_owned())
+}
+
+fn ssl_io_error_from_code(
+    rc: c_int,
+    err_code: c_int,
+    context: &str,
+    os_err: io::Error,
+) -> io::Error {
+    let detail = drain_openssl_errors_opt();
     if err_code == SSL_ERROR_SYSCALL {
-        let os_err = io::Error::last_os_error();
+        if let Some(ssl_detail) = detail {
+            return io::Error::other(format!("{context}: {ssl_detail}"));
+        }
+        if rc == 0 {
+            return io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{context}: unexpected TLS EOF"),
+            );
+        }
         if os_err.raw_os_error().unwrap_or(0) != 0 {
-            return io::Error::new(os_err.kind(), format!("{context}: {os_err} ({detail})"));
+            return io::Error::new(os_err.kind(), format!("{context}: {os_err}"));
         }
         return io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            format!("{context}: unexpected TLS EOF ({detail})"),
+            format!("{context}: unexpected TLS EOF"),
         );
     }
     if matches!(err_code, SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE) {
-        let os_err = io::Error::last_os_error();
         if os_err.raw_os_error().unwrap_or(0) != 0 {
             return io::Error::new(os_err.kind(), format!("{context}: {os_err}"));
         }
         return io::Error::new(io::ErrorKind::WouldBlock, format!("{context}: would block"));
     }
-    io::Error::other(format!("{context} (ssl_err={err_code}): {detail}"))
+    let msg = detail.unwrap_or_else(|| "unknown OpenSSL error".to_owned());
+    io::Error::other(format!("{context} (ssl_err={err_code}): {msg}"))
 }
 
-fn should_retry_ssl(err_code: c_int) -> bool {
-    matches!(
-        err_code,
-        SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE | SSL_ERROR_SYSCALL
-    ) && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+fn should_retry_ssl(rc: c_int, err_code: c_int, os_err: &io::Error) -> bool {
+    if os_err.kind() != io::ErrorKind::Interrupted {
+        return false;
+    }
+    match err_code {
+        SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => true,
+        SSL_ERROR_SYSCALL => rc < 0 && unsafe { ERR_peek_error() } == 0,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,15 +371,22 @@ impl TlsStream {
 
             loop {
                 clear_openssl_errors();
+                clear_os_errno();
                 let conn_rc = unsafe { SSL_connect(ssl) };
                 if conn_rc == 1 {
                     break;
                 }
+                let os_err = io::Error::last_os_error();
                 let err_code = unsafe { SSL_get_error(ssl, conn_rc) };
-                if should_retry_ssl(err_code) {
+                if should_retry_ssl(conn_rc, err_code, &os_err) {
                     continue;
                 }
-                let err = ssl_io_error_from_code(err_code, "TLS client handshake failed");
+                let err = ssl_io_error_from_code(
+                    conn_rc,
+                    err_code,
+                    "TLS client handshake failed",
+                    os_err,
+                );
                 unsafe { SSL_free(ssl) };
                 return Err(err);
             }
@@ -387,18 +426,25 @@ impl Read for TlsStream {
         let max_len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
             clear_openssl_errors();
+            clear_os_errno();
             let rc = unsafe { SSL_read(self.ssl, buf.as_mut_ptr().cast::<c_void>(), max_len) };
             if rc > 0 {
                 return Ok(rc as usize);
             }
+            let os_err = io::Error::last_os_error();
             let err_code = unsafe { SSL_get_error(self.ssl, rc) };
             if err_code == SSL_ERROR_ZERO_RETURN {
                 return Ok(0);
             }
-            if should_retry_ssl(err_code) {
+            if should_retry_ssl(rc, err_code, &os_err) {
                 continue;
             }
-            return Err(ssl_io_error_from_code(err_code, "TLS read failed"));
+            return Err(ssl_io_error_from_code(
+                rc,
+                err_code,
+                "TLS read failed",
+                os_err,
+            ));
         }
     }
 }
@@ -411,15 +457,22 @@ impl Write for TlsStream {
         let max_len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
             clear_openssl_errors();
+            clear_os_errno();
             let rc = unsafe { SSL_write(self.ssl, buf.as_ptr().cast::<c_void>(), max_len) };
             if rc > 0 {
                 return Ok(rc as usize);
             }
+            let os_err = io::Error::last_os_error();
             let err_code = unsafe { SSL_get_error(self.ssl, rc) };
-            if should_retry_ssl(err_code) {
+            if should_retry_ssl(rc, err_code, &os_err) {
                 continue;
             }
-            return Err(ssl_io_error_from_code(err_code, "TLS write failed"));
+            return Err(ssl_io_error_from_code(
+                rc,
+                err_code,
+                "TLS write failed",
+                os_err,
+            ));
         }
     }
 
@@ -431,114 +484,12 @@ impl Write for TlsStream {
 impl Drop for TlsStream {
     fn drop(&mut self) {
         if !self.ssl.is_null() {
-            let _ = unsafe { SSL_shutdown(self.ssl) };
             unsafe { SSL_free(self.ssl) };
             self.ssl = ptr::null_mut();
         }
         if !self.owned_ctx.is_null() {
             unsafe { SSL_CTX_free(self.owned_ctx) };
             self.owned_ctx = ptr::null_mut();
-        }
-    }
-}
-
-pub struct TlsServerAcceptor {
-    ctx: *mut SslCtx,
-}
-
-unsafe impl Send for TlsServerAcceptor {}
-
-impl fmt::Debug for TlsServerAcceptor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TlsServerAcceptor").finish_non_exhaustive()
-    }
-}
-
-impl TlsServerAcceptor {
-    pub fn from_pem_files(cert_path: &str, key_path: &str) -> Result<Self, String> {
-        clear_openssl_errors();
-        let c_cert = CString::new(cert_path)
-            .map_err(|_| "cert_path contains interior NUL byte".to_owned())?;
-        let c_key =
-            CString::new(key_path).map_err(|_| "key_path contains interior NUL byte".to_owned())?;
-
-        let method = unsafe { TLS_server_method() };
-        let ctx = unsafe { SSL_CTX_new(method) };
-        if ctx.is_null() {
-            return Err(format!("SSL_CTX_new failed: {}", drain_openssl_errors()));
-        }
-        if let Err(err) = unsafe { configure_ctx_defaults(ctx) } {
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(err);
-        }
-
-        let cert_ok = unsafe { SSL_CTX_use_certificate_chain_file(ctx, c_cert.as_ptr()) };
-        if cert_ok != 1 {
-            let err = drain_openssl_errors();
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(format!("SSL_CTX_use_certificate_chain_file failed: {err}"));
-        }
-
-        let key_ok = unsafe { SSL_CTX_use_PrivateKey_file(ctx, c_key.as_ptr(), SSL_FILETYPE_PEM) };
-        if key_ok != 1 {
-            let err = drain_openssl_errors();
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(format!("SSL_CTX_use_PrivateKey_file failed: {err}"));
-        }
-
-        let match_ok = unsafe { SSL_CTX_check_private_key(ctx) };
-        if match_ok != 1 {
-            let err = drain_openssl_errors();
-            unsafe { SSL_CTX_free(ctx) };
-            return Err(format!("SSL_CTX_check_private_key failed: {err}"));
-        }
-
-        Ok(Self { ctx })
-    }
-
-    pub fn accept(&self, tcp: TcpStream) -> Result<TlsStream, String> {
-        clear_openssl_errors();
-        let ssl = unsafe { SSL_new(self.ctx) };
-        if ssl.is_null() {
-            return Err(format!("SSL_new failed: {}", drain_openssl_errors()));
-        }
-
-        let fd = tcp.as_raw_fd();
-        let fd_ok = unsafe { SSL_set_fd(ssl, fd) };
-        if fd_ok != 1 {
-            let err = drain_openssl_errors();
-            unsafe { SSL_free(ssl) };
-            return Err(format!("SSL_set_fd failed: {err}"));
-        }
-
-        loop {
-            clear_openssl_errors();
-            let rc = unsafe { SSL_accept(ssl) };
-            if rc == 1 {
-                break;
-            }
-            let err_code = unsafe { SSL_get_error(ssl, rc) };
-            if should_retry_ssl(err_code) {
-                continue;
-            }
-            let err = ssl_io_error_from_code(err_code, "TLS server accept failed");
-            unsafe { SSL_free(ssl) };
-            return Err(err.to_string());
-        }
-
-        Ok(TlsStream {
-            ssl,
-            owned_ctx: ptr::null_mut(),
-            tcp,
-        })
-    }
-}
-
-impl Drop for TlsServerAcceptor {
-    fn drop(&mut self) {
-        if !self.ctx.is_null() {
-            unsafe { SSL_CTX_free(self.ctx) };
-            self.ctx = ptr::null_mut();
         }
     }
 }

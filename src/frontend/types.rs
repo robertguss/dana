@@ -13,46 +13,53 @@ use crate::ir::{
 };
 use std::collections::BTreeMap;
 
-const MAX_EXPR_DEPTH: usize = 40;
-const MAX_EXPR_NODES: usize = 16_384;
+mod budget;
+pub use budget::{IrBudget, LoweredArg};
+use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_metrics, term_literal_bytes};
+#[cfg(test)]
+use budget::{MAX_EXPR_BYTES, MAX_EXPR_NODES, MAX_PROGRAM_IR_BYTES, MAX_PROGRAM_IR_NODES};
 
 pub struct ExprLowerCtx<'a> {
     pub fields: &'a [Field],
-    pub vars: &'a BTreeMap<String, IrExpr>,
+    pub vars: &'a BTreeMap<String, LoweredArg>,
     pub fns: &'a BTreeMap<String, &'a FnDecl>,
-}
-
-struct LowerBudget {
-    depth: usize,
-    nodes: usize,
-    modular_fn_check: bool,
+    pub ir_budget: &'a IrBudget,
 }
 
 fn bottom_label() -> Label {
-    Label(Vec::new(), Trust::Trusted)
+    Label {
+        tags: Vec::new(),
+        trust: Trust::Trusted,
+    }
 }
 
 pub fn make_expr(ty: ScalarTy, term: Term) -> IrExpr {
-    IrExpr(
+    IrExpr {
         ty,
-        bottom_label(),
-        bottom_label(),
-        ColGrain(Risk::Current, Vec::new()),
+        label: bottom_label(),
+        failure: bottom_label(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: Vec::new(),
+        },
         term,
-    )
+    }
 }
 
 pub fn lift_opt(e: IrExpr) -> IrExpr {
-    if e.0.1 {
+    if e.ty.nullable {
         return e;
     }
-    let opt_ty = ScalarTy(e.0.0, true);
-    if let Term::Lit(Value(_, payload)) = &e.4 {
+    let opt_ty = ScalarTy {
+        base: e.ty.base,
+        nullable: true,
+    };
+    if let Term::Lit(Value(_, payload)) = &e.term {
         return make_expr(opt_ty, Term::Lit(Value(opt_ty, payload.clone())));
     }
     let cond = make_expr(
-        ScalarTy(Base::Bool, false),
-        Term::Lit(Value(ScalarTy(Base::Bool, false), Payload::Bool(true))),
+        ScalarTy::required(Base::Bool),
+        Term::Lit(Value(ScalarTy::required(Base::Bool), Payload::Bool(true))),
     );
     let none_expr = make_expr(opt_ty, Term::Lit(Value(opt_ty, Payload::None)));
     make_expr(
@@ -61,7 +68,10 @@ pub fn lift_opt(e: IrExpr) -> IrExpr {
     )
 }
 
-pub fn check_all_fns(fns: &BTreeMap<String, &FnDecl>) -> Result<(), Diagnostic> {
+pub fn check_all_fns(
+    fns: &BTreeMap<String, &FnDecl>,
+    ir_budget: &IrBudget,
+) -> Result<(), Diagnostic> {
     let empty_fields: Vec<Field> = Vec::new();
     for f in fns.values() {
         let mut vars = BTreeMap::new();
@@ -70,41 +80,44 @@ pub fn check_all_fns(fns: &BTreeMap<String, &FnDecl>) -> Result<(), Diagnostic> 
                 p.ty,
                 Term::Lit(Value(
                     p.ty,
-                    if p.ty.1 {
+                    if p.ty.nullable {
                         Payload::None
                     } else {
-                        default_payload(p.ty.0)
+                        default_payload(p.ty.base)
                     },
                 )),
             );
-            vars.insert(p.name.name.clone(), dummy);
+            ir_budget.charge(1, p.name.span)?;
+            vars.insert(p.name.name.clone(), LoweredArg::new(dummy, p.name.span)?);
         }
         let ctx = ExprLowerCtx {
             fields: &empty_fields,
             vars: &vars,
             fns,
+            ir_budget,
         };
         let mut budget = LowerBudget {
             depth: 0,
             nodes: 0,
+            bytes: 0,
             modular_fn_check: true,
         };
         let mut body =
-            lower_res(&f.body, Some(f.ret.0), &ctx, &mut budget).map_err(Diagnostic::from)?;
-        if body.0.0 != f.ret.0 {
+            lower_res(&f.body, Some(f.ret.base), &ctx, &mut budget).map_err(Diagnostic::from)?;
+        if body.ty.base != f.ret.base {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(f.body.span),
-                format!("expected {:?}, found {:?}", f.ret.0, body.0.0),
+                format!("expected {:?}, found {:?}", f.ret.base, body.ty.base),
             ));
         }
-        if body.0.1 && !f.ret.1 {
+        if body.ty.nullable && !f.ret.nullable {
             return Err(Diagnostic::new(
                 "E0102",
                 Some(f.body.span),
                 format!(
                     "optional {:?}? cannot be used where required {:?} is expected",
-                    f.ret.0, f.ret.0
+                    f.ret.base, f.ret.base
                 ),
             ));
         }
@@ -134,21 +147,21 @@ pub fn check_expr_ty(
     expected: ScalarTy,
     ctx: &ExprLowerCtx<'_>,
 ) -> Result<IrExpr, Diagnostic> {
-    let mut ir = lower_expr_inner(expr, Some(expected.0), ctx)?;
-    if ir.0.0 != expected.0 {
+    let mut ir = lower_expr_inner(expr, Some(expected.base), ctx)?;
+    if ir.ty.base != expected.base {
         return Err(Diagnostic::new(
             "E0102",
             Some(expr.span),
-            format!("expected {:?}, found {:?}", expected.0, ir.0.0),
+            format!("expected {:?}, found {:?}", expected.base, ir.ty.base),
         ));
     }
-    if ir.0.1 && !expected.1 {
+    if ir.ty.nullable && !expected.nullable {
         return Err(Diagnostic::new(
             "E0102",
             Some(expr.span),
             format!(
                 "optional {:?}? cannot be used where required {:?} is expected",
-                expected.0, expected.0
+                expected.base, expected.base
             ),
         ));
     }
@@ -201,9 +214,12 @@ fn lower_expr_inner(
     let mut budget = LowerBudget {
         depth: 0,
         nodes: 0,
+        bytes: 0,
         modular_fn_check: false,
     };
-    lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)
+    let lowered = lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)?;
+    expanded_metrics(&lowered, expr.span)?;
+    Ok(lowered)
 }
 
 fn lower_res(
@@ -219,14 +235,7 @@ fn lower_res(
             "expression exceeds maximum static depth",
         )));
     }
-    budget.nodes += 1;
-    if budget.nodes > MAX_EXPR_NODES {
-        return Err(LowerErr::Diag(Diagnostic::new(
-            "E0102",
-            Some(expr.span),
-            "inlined expression exceeds maximum static complexity budget",
-        )));
-    }
+    budget.charge(ctx.ir_budget, 1, expr.span)?;
     budget.depth += 1;
     let res = lower_res_step(expr, ctx_base, ctx, budget);
     budget.depth -= 1;
@@ -241,34 +250,44 @@ fn lower_res_step(
 ) -> Result<IrExpr, LowerErr> {
     match &expr.kind {
         ExprKind::Paren(inner) => lower_res(inner, ctx_base, ctx, budget),
-        ExprKind::Lit(lit) => lower_lit(lit, false, expr.span, ctx_base),
-        ExprKind::Var(name) => ctx.vars.get(name).cloned().ok_or_else(|| {
-            LowerErr::Diag(Diagnostic::new(
-                "E0101",
-                Some(expr.span),
-                format!("unbound variable '{name}'"),
-            ))
-        }),
+        ExprKind::Lit(lit) => {
+            let ir = lower_lit(lit, false, expr.span, ctx_base)?;
+            budget.charge_bytes(ctx.ir_budget, term_literal_bytes(&ir.term), expr.span)?;
+            Ok(ir)
+        }
+        ExprKind::Var(name) => {
+            let arg = ctx.vars.get(name).ok_or_else(|| {
+                Diagnostic::new(
+                    "E0101",
+                    Some(expr.span),
+                    format!("unbound variable '{name}'"),
+                )
+            })?;
+            budget.charge(ctx.ir_budget, arg.nodes - 1, expr.span)?;
+            budget.charge_bytes(ctx.ir_budget, arg.bytes, expr.span)?;
+            Ok(arg.expr.clone())
+        }
         ExprKind::Field(name) => {
-            let f = ctx.fields.iter().find(|f| f.0 == *name).ok_or_else(|| {
+            let f = ctx.fields.iter().find(|f| f.name == *name).ok_or_else(|| {
                 LowerErr::Diag(Diagnostic::new(
                     "E0101",
                     Some(expr.span),
                     format!("unknown column '.{name}'"),
                 ))
             })?;
-            Ok(IrExpr(
-                f.1,
-                f.2.clone(),
-                bottom_label(),
-                f.3.clone(),
-                Term::Field(name.clone()),
-            ))
+            budget.charge_bytes(ctx.ir_budget, name.len(), expr.span)?;
+            Ok(IrExpr {
+                ty: f.ty,
+                label: f.label.clone(),
+                failure: bottom_label(),
+                grain: f.grain.clone(),
+                term: Term::Field(name.clone()),
+            })
         }
         ExprKind::Call(name, args) => lower_call(name, args, expr.span, ctx, budget),
         ExprKind::If(c, a, b) => {
             let cond = lower_res(c, Some(Base::Bool), ctx, budget)?;
-            if cond.0 != ScalarTy(Base::Bool, false) {
+            if cond.ty != (ScalarTy::required(Base::Bool)) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(c.span),
@@ -276,70 +295,77 @@ fn lower_res_step(
                 )));
             }
             let (then_e, else_e) = lower_pair(a, b, ctx_base, ctx, budget)?;
-            if then_e.0.0 != else_e.0.0 {
+            if then_e.ty.base != else_e.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(expr.span),
                     format!(
                         "incompatible if branch types {:?} and {:?}",
-                        then_e.0.0, else_e.0.0
+                        then_e.ty.base, else_e.ty.base
                     ),
                 )));
             }
-            let ty = ScalarTy(then_e.0.0, then_e.0.1 || else_e.0.1);
+            let ty = ScalarTy {
+                base: then_e.ty.base,
+                nullable: then_e.ty.nullable || else_e.ty.nullable,
+            };
             Ok(make_expr(
                 ty,
                 Term::If(Box::new(cond), Box::new(then_e), Box::new(else_e)),
             ))
         }
         ExprKind::Interpolate(prefix, parts) => {
+            let text_bytes = parts.iter().fold(prefix.len(), |acc, (_, suffix)| {
+                acc.saturating_add(suffix.len())
+            });
+            budget.charge_bytes(ctx.ir_budget, text_bytes, expr.span)?;
             let mut ir_parts = Vec::with_capacity(parts.len());
             for (e, suffix) in parts {
                 let lowered = lower_res(e, None, ctx, budget)?;
                 ir_parts.push((lowered, suffix.clone()));
             }
             Ok(make_expr(
-                ScalarTy(Base::Text, false),
+                ScalarTy::required(Base::Text),
                 Term::Interpolate(prefix.clone(), ir_parts),
             ))
         }
         ExprKind::Bucket(inner, w) => {
             let width = parse_pos_usize(&w.raw, Some(w.span))?;
             let x = lower_res(inner, Some(Base::Int), ctx, budget)?;
-            if x.0.0 != Base::Int {
+            if x.ty.base != Base::Int {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
                     "bucket requires Int input",
                 )));
             }
-            Ok(make_expr(x.0, Term::Bucket(Box::new(x), width)))
+            Ok(make_expr(x.ty, Term::Bucket(Box::new(x), width)))
         }
         ExprKind::Coarsen(inner) => {
             let x = lower_res(inner, Some(Base::Date), ctx, budget)?;
-            if x.0.0 != Base::Date {
+            if x.ty.base != Base::Date {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
                     "coarsen requires Date input",
                 )));
             }
-            Ok(make_expr(x.0, Term::Un(Unary::Coarsen, Box::new(x))))
+            Ok(make_expr(x.ty, Term::Un(Unary::Coarsen, Box::new(x))))
         }
         ExprKind::ValidateToken(inner) => {
             let x = lower_res(inner, Some(Base::Text), ctx, budget)?;
-            if x.0.0 != Base::Text {
+            if x.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
                     "validate_token requires Text input",
                 )));
             }
-            Ok(make_expr(x.0, Term::Un(Unary::ValidateToken, Box::new(x))))
+            Ok(make_expr(x.ty, Term::Un(Unary::ValidateToken, Box::new(x))))
         }
         ExprKind::ToDecimal(inner) => {
             let x = lower_res(inner, Some(Base::Int), ctx, budget)?;
-            if x.0.0 != Base::Int {
+            if x.ty.base != Base::Int {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
@@ -347,7 +373,10 @@ fn lower_res_step(
                 )));
             }
             Ok(make_expr(
-                ScalarTy(Base::Decimal, x.0.1),
+                ScalarTy {
+                    base: Base::Decimal,
+                    nullable: x.ty.nullable,
+                },
                 Term::Un(Unary::ToDecimal, Box::new(x)),
             ))
         }
@@ -361,25 +390,25 @@ fn lower_res_step(
                 return lower_lit(lit, true, expr.span, hint);
             }
             let x = lower_res(inner, hint, ctx, budget)?;
-            if !matches!(x.0.0, Base::Int | Base::Decimal | Base::Float) {
+            if !matches!(x.ty.base, Base::Int | Base::Decimal | Base::Float) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
                     "unary '-' requires Int, Decimal, or Float",
                 )));
             }
-            Ok(make_expr(x.0, Term::Un(Unary::Neg, Box::new(x))))
+            Ok(make_expr(x.ty, Term::Un(Unary::Neg, Box::new(x))))
         }
         ExprKind::Un(UnOp::Not, inner) => {
             let x = lower_res(inner, Some(Base::Bool), ctx, budget)?;
-            if x.0.0 != Base::Bool {
+            if x.ty.base != Base::Bool {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(inner.span),
                     "'not' requires Bool operand",
                 )));
             }
-            Ok(make_expr(x.0, Term::Un(Unary::Not, Box::new(x))))
+            Ok(make_expr(x.ty, Term::Un(Unary::Not, Box::new(x))))
         }
         ExprKind::Bin(op, a, b) => lower_bin(*op, a, b, expr.span, ctx_base, ctx, budget),
     }
@@ -412,18 +441,18 @@ fn lower_call(
     }
     let mut arg_map = BTreeMap::new();
     for (param, arg) in f.params.iter().zip(args) {
-        let mut val = lower_res(arg, Some(param.ty.0), ctx, budget)?;
-        if val.0.0 != param.ty.0 {
+        let mut val = lower_res(arg, Some(param.ty.base), ctx, budget)?;
+        if val.ty.base != param.ty.base {
             return Err(LowerErr::Diag(Diagnostic::new(
                 "E0102",
                 Some(arg.span),
                 format!(
                     "argument '{}' expected {:?}, found {:?}",
-                    param.name.name, param.ty.0, val.0.0
+                    param.name.name, param.ty.base, val.ty.base
                 ),
             )));
         }
-        if val.0.1 && !param.ty.1 {
+        if val.ty.nullable && !param.ty.nullable {
             return Err(LowerErr::Diag(Diagnostic::new(
                 "E0102",
                 Some(arg.span),
@@ -433,16 +462,17 @@ fn lower_call(
                 ),
             )));
         }
-        if param.ty.1 && !val.0.1 {
+        if param.ty.nullable && !val.ty.nullable {
+            budget.charge(ctx.ir_budget, 3, arg.span)?;
             val = lift_opt(val);
         }
-        arg_map.insert(param.name.name.clone(), val);
+        arg_map.insert(param.name.name.clone(), LoweredArg::new(val, arg.span)?);
     }
     if budget.modular_fn_check {
-        let payload = if f.ret.1 {
+        let payload = if f.ret.nullable {
             Payload::None
         } else {
-            default_payload(f.ret.0)
+            default_payload(f.ret.base)
         };
         return Ok(make_expr(f.ret, Term::Lit(Value(f.ret, payload))));
     }
@@ -450,16 +480,18 @@ fn lower_call(
         fields: ctx.fields,
         vars: &arg_map,
         fns: ctx.fns,
+        ir_budget: ctx.ir_budget,
     };
-    let mut body = lower_res(&f.body, Some(f.ret.0), &sub_ctx, budget)?;
-    if body.0.0 != f.ret.0 || (body.0.1 && !f.ret.1) {
+    let mut body = lower_res(&f.body, Some(f.ret.base), &sub_ctx, budget)?;
+    if body.ty.base != f.ret.base || (body.ty.nullable && !f.ret.nullable) {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
             Some(f.body.span),
             format!("helper '{}' return type mismatch", f.name.name),
         )));
     }
-    if f.ret.1 && !body.0.1 {
+    if f.ret.nullable && !body.ty.nullable {
+        budget.charge(ctx.ir_budget, 3, span)?;
         body = lift_opt(body);
     }
     Ok(body)
@@ -474,7 +506,7 @@ fn lower_method(
     match method {
         MethodKind::Trim | MethodKind::Lower | MethodKind::Empty => {
             let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
-            if r.0.0 != Base::Text {
+            if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(recv.span),
@@ -487,13 +519,16 @@ fn lower_method(
                 _ => (Unary::Empty, Base::Bool),
             };
             Ok(make_expr(
-                ScalarTy(out_base, r.0.1),
+                ScalarTy {
+                    base: out_base,
+                    nullable: r.ty.nullable,
+                },
                 Term::Un(op, Box::new(r)),
             ))
         }
         MethodKind::Contains(arg) => {
             let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
-            if r.0.0 != Base::Text {
+            if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(recv.span),
@@ -501,7 +536,7 @@ fn lower_method(
                 )));
             }
             let sub = lower_res(arg, Some(Base::Text), ctx, budget)?;
-            if sub.0.0 != Base::Text {
+            if sub.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(arg.span),
@@ -509,13 +544,16 @@ fn lower_method(
                 )));
             }
             Ok(make_expr(
-                ScalarTy(Base::Bool, r.0.1 || sub.0.1),
+                ScalarTy {
+                    base: Base::Bool,
+                    nullable: r.ty.nullable || sub.ty.nullable,
+                },
                 Term::Bin(Binary::Contains, Box::new(r), Box::new(sub)),
             ))
         }
         MethodKind::RoundTo(n) => {
             let r = lower_res(recv, Some(Base::Decimal), ctx, budget)?;
-            if r.0.0 != Base::Decimal {
+            if r.ty.base != Base::Decimal {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(recv.span),
@@ -530,7 +568,7 @@ fn lower_method(
                     ".round_to scale must be between 0 and 18",
                 )));
             }
-            Ok(make_expr(r.0, Term::Round(Box::new(r), scale)))
+            Ok(make_expr(r.ty, Term::Round(Box::new(r), scale)))
         }
     }
 }
@@ -538,24 +576,30 @@ fn lower_method(
 fn lower_lit(lit: &Lit, neg: bool, span: Span, ctx_base: Option<Base>) -> Result<IrExpr, LowerErr> {
     let val = match lit {
         Lit::Int(raw) => Value(
-            ScalarTy(Base::Int, false),
+            ScalarTy::required(Base::Int),
             Payload::Int(parse_int_lit(raw, neg, Some(span))?),
         ),
         Lit::Decimal(raw) => Value(
-            ScalarTy(Base::Decimal, false),
+            ScalarTy::required(Base::Decimal),
             Payload::Decimal(parse_decimal_lit(raw, neg, Some(span))?),
         ),
         Lit::Float(raw) => Value(
-            ScalarTy(Base::Float, false),
+            ScalarTy::required(Base::Float),
             Payload::Float(parse_float_lit(raw, neg, Some(span))?),
         ),
-        Lit::Str(s) => Value(ScalarTy(Base::Text, false), Payload::Text(s.clone())),
-        Lit::Bool(b) => Value(ScalarTy(Base::Bool, false), Payload::Bool(*b)),
+        Lit::Str(s) => Value(ScalarTy::required(Base::Text), Payload::Text(s.clone())),
+        Lit::Bool(b) => Value(ScalarTy::required(Base::Bool), Payload::Bool(*b)),
         Lit::None => {
             let Some(base) = ctx_base else {
                 return Err(LowerErr::AmbiguousNone(span));
             };
-            Value(ScalarTy(base, true), Payload::None)
+            Value(
+                ScalarTy {
+                    base,
+                    nullable: true,
+                },
+                Payload::None,
+            )
         }
         Lit::Typed(base, s) => parse_typed_lit(*base, s, Some(span))?,
     };
@@ -576,12 +620,12 @@ fn lower_pair(
     }
     match lower_res(a, None, ctx, budget) {
         Ok(la) => {
-            let lb = lower_res(b, Some(la.0.0), ctx, budget)?;
+            let lb = lower_res(b, Some(la.ty.base), ctx, budget)?;
             Ok((la, lb))
         }
         Err(LowerErr::AmbiguousNone(_)) => {
             let lb = lower_res(b, None, ctx, budget)?;
-            let la = lower_res(a, Some(lb.0.0), ctx, budget)?;
+            let la = lower_res(a, Some(lb.ty.base), ctx, budget)?;
             Ok((la, lb))
         }
         Err(err) => Err(err),
@@ -601,7 +645,9 @@ fn lower_bin(
         BinOp::And | BinOp::Or => {
             let la = lower_res(a, Some(Base::Bool), ctx, budget)?;
             let lb = lower_res(b, Some(Base::Bool), ctx, budget)?;
-            if la.0 != ScalarTy(Base::Bool, false) || lb.0 != ScalarTy(Base::Bool, false) {
+            if la.ty != (ScalarTy::required(Base::Bool))
+                || lb.ty != (ScalarTy::required(Base::Bool))
+            {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(span),
@@ -614,17 +660,17 @@ fn lower_bin(
                 Binary::Or
             };
             Ok(make_expr(
-                ScalarTy(Base::Bool, false),
+                ScalarTy::required(Base::Bool),
                 Term::Bin(ir_op, Box::new(la), Box::new(lb)),
             ))
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let (la, lb) = lower_pair(a, b, None, ctx, budget)?;
-            if la.0.0 != lb.0.0 {
+            if la.ty.base != lb.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(span),
-                    format!("cannot compare {:?} and {:?}", la.0.0, lb.0.0),
+                    format!("cannot compare {:?} and {:?}", la.ty.base, lb.ty.base),
                 )));
             }
             let ir_op = match op {
@@ -637,10 +683,13 @@ fn lower_bin(
             };
             let nullable = match op {
                 BinOp::Eq | BinOp::Ne => false,
-                _ => la.0.1 || lb.0.1,
+                _ => la.ty.nullable || lb.ty.nullable,
             };
             Ok(make_expr(
-                ScalarTy(Base::Bool, nullable),
+                ScalarTy {
+                    base: Base::Bool,
+                    nullable,
+                },
                 Term::Bin(ir_op, Box::new(la), Box::new(lb)),
             ))
         }
@@ -648,13 +697,15 @@ fn lower_bin(
             let hint =
                 ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal | Base::Float));
             let (la, lb) = lower_pair(a, b, hint, ctx, budget)?;
-            if !matches!(la.0.0, Base::Int | Base::Decimal | Base::Float) || la.0.0 != lb.0.0 {
+            if !matches!(la.ty.base, Base::Int | Base::Decimal | Base::Float)
+                || la.ty.base != lb.ty.base
+            {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(span),
                     format!(
                         "arithmetic requires matching numeric types, found {:?} and {:?}",
-                        la.0.0, lb.0.0
+                        la.ty.base, lb.ty.base
                     ),
                 )));
             }
@@ -665,33 +716,40 @@ fn lower_bin(
                 _ => Binary::Div,
             };
             Ok(make_expr(
-                ScalarTy(la.0.0, la.0.1 || lb.0.1),
+                ScalarTy {
+                    base: la.ty.base,
+                    nullable: la.ty.nullable || lb.ty.nullable,
+                },
                 Term::Bin(ir_op, Box::new(la), Box::new(lb)),
             ))
         }
         BinOp::Coalesce => {
             let (la, lb) = lower_pair(a, b, ctx_base, ctx, budget)?;
-            if !la.0.1 {
+            if !la.ty.nullable {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(a.span),
                     "left operand of '??' must be optional",
                 )));
             }
-            if la.0.0 != lb.0.0 {
+            if la.ty.base != lb.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(span),
                     format!(
                         "'??' operands must have matching base types, found {:?} and {:?}",
-                        la.0.0, lb.0.0
+                        la.ty.base, lb.ty.base
                     ),
                 )));
             }
             Ok(make_expr(
-                lb.0,
+                lb.ty,
                 Term::Bin(Binary::Default, Box::new(la), Box::new(lb)),
             ))
         }
     }
 }
+
+#[cfg(test)]
+#[path = "types_budget_tests.rs"]
+mod tests;

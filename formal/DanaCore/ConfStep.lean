@@ -112,13 +112,6 @@ theorem checkSource_facts {p i s ctx} (hchk : checkSource p i s ctx = .ok ()) :
     obtain ⟨_,hkeys,hchk⟩ := ok_bind hchk
     obtain ⟨_,hcols,_⟩ := ok_bind hchk
     exact ⟨hfs,hq,hnodup,(fun _ _ h => nomatch h),fun _ => hfor_col s.columns hcols⟩
-  | https host path cred mode keys =>
-    simp only [had] at hchk
-    obtain ⟨_,hurl,hchk⟩ := ok_bind hchk
-    obtain ⟨_,hkeys,hchk⟩ := ok_bind hchk
-    obtain ⟨_,hcols,_⟩ := ok_bind hchk
-    exact ⟨hfs,hq,hnodup,(fun _ _ h => nomatch h),fun _ => hfor_col s.columns hcols⟩
-
 private theorem collectRows_db_unwrap {s : Source} {i : Nat} {good bad : Rows}
     {rs : List Record} {res : Rows × Rows}
     (hok : collectRows s true i good bad rs = .ok res) :
@@ -488,22 +481,13 @@ theorem admitRows_low {L : TagSet} {p : Program} {i : Nat} {s : Source} {ctx : O
     rw [hq,declaredQuarantine,had] at hbad
     injection hbad with hbad; subst hbad
     exact ⟨rfl,rfl,fun f hf => by simp at hf; rcases hf with rfl|rfl|rfl <;> rfl⟩
-  | https host path cred mode keys =>
-    apply hnon_db (fun _ _ h => by rw [had] at h; cases h)
-      (by unfold admitRows at ha; rw [had] at ha; exact ha)
-      (by unfold admitRows at hb; rw [had] at hb; exact hb)
-    intro badTy hbad
-    rw [hq,declaredQuarantine,had] at hbad
-    injection hbad with hbad; subst hbad
-    exact ⟨rfl,rfl,fun f hf => by simp at hf; rcases hf with rfl|rfl|rfl <;> rfl⟩
-
 theorem gather_low {L : TagSet} {p : Program} {ctx : Context} {ss : List Source} {idx : Nat}
     {xs ys : List Input} {sx sy : List SourceResult} {l₁ l₂ : Label}
     {ins₁ ins₂ : List (Rows × Rows)} {o₁ o₂ : Label}
     (hchk : ∀ k s, ss[k]? = some s → checkSource p (idx + k) s (some ctx) = .ok ())
     (hlow : lowInputs L ss xs ys)
-    (hpx : prepareFrom ctx idx ss xs = some sx)
-    (hpy : prepareFrom ctx idx ss ys = some sy)
+    (hpx : prepareFrom idx ss xs = some sx)
+    (hpy : prepareFrom idx ss ys = some sy)
     (hg₁ : gather ss sx l₁ = .ok (ins₁,o₁))
     (hg₂ : gather ss sy l₂ = .ok (ins₂,o₂)) :
     ∀ (k : Nat) (s : Source) (p₁ p₂ : Rows × Rows), ss[k]? = some s → ins₁[k]? = some p₁ → ins₂[k]? = some p₂ →
@@ -519,28 +503,28 @@ theorem gather_low {L : TagSet} {p : Program} {ctx : Context} {ss : List Source}
       | nil => simp [lowInputs] at hlow
       | cons y ys =>
         simp only [prepareFrom] at hpx hpy
-        cases hu₁ : sourceRows ctx idx s x with
+        cases hu₁ : sourceRows idx s x with
         | none => rw [hu₁] at hpx; cases hpx
         | some u₁ =>
           rw [hu₁] at hpx
-          cases hv₁ : prepareFrom ctx (idx + 1) ss xs with
+          cases hv₁ : prepareFrom (idx + 1) ss xs with
           | none => rw [hv₁] at hpx; cases hpx
           | some v₁ =>
             rw [hv₁] at hpx; injection hpx with hsx; subst hsx
-            cases hu₂ : sourceRows ctx idx s y with
+            cases hu₂ : sourceRows idx s y with
             | none => rw [hu₂] at hpy; cases hpy
             | some u₂ =>
               rw [hu₂] at hpy
-              cases hv₂ : prepareFrom ctx (idx + 1) ss ys with
+              cases hv₂ : prepareFrom (idx + 1) ss ys with
               | none => rw [hv₂] at hpy; cases hpy
               | some v₂ =>
                 rw [hv₂] at hpy; injection hpy with hsy; subst hsy
                 simp only [gather] at hg₁ hg₂
-                cases hus₁ : u₁.2 with
+                cases hus₁ : u₁ with
                 | error e => rw [hus₁] at hg₁; cases hg₁
                 | ok pair₁ =>
                   rw [hus₁] at hg₁
-                  cases hus₂ : u₂.2 with
+                  cases hus₂ : u₂ with
                   | error e => rw [hus₂] at hg₂; cases hg₂
                   | ok pair₂ =>
                     rw [hus₂] at hg₂
@@ -560,50 +544,15 @@ theorem gather_low {L : TagSet} {p : Program} {ctx : Context} {ss : List Source}
                         | zero =>
                           simp only [List.getElem?_cons_zero,Option.some.injEq] at hs hp₁ hp₂
                           subst hs; subst hp₁; subst hp₂
-                          have hadm : ∀ {z : Input} {u : SourceResult} {pair : Rows × Rows},
-                              sourceRows ctx idx s z = some u → u.2 = .ok pair → admitRows s (inputRecords z) = .ok pair := by
-                            intro z u pair hsr hu
-                            unfold sourceRows at hsr
-                            cases had : s.ty.adapter with
-                            | db d n =>
-                              cases z with
-                              | rowsInput j rows =>
-                                simp only [had] at hsr
-                                split at hsr
-                                · cases hsr
-                                · injection hsr with hsr; subst hsr; exact hu
-                              | pagesInput _ _ => simp [had] at hsr
-                            | file path =>
-                              cases z with
-                              | rowsInput j rows =>
-                                simp only [had] at hsr
-                                split at hsr
-                                · cases hsr
-                                · injection hsr with hsr; subst hsr; exact hu
-                              | pagesInput _ _ => simp [had] at hsr
-                            | https h path cred mode ks =>
-                              cases z with
-                              | rowsInput _ _ => simp [had] at hsr
-                              | pagesInput j pages =>
-                                simp only [had] at hsr
-                                split at hsr
-                                · cases hsr
-                                · cases hk : httpsKeys ctx (Adapter.https h path cred mode ks) s.ty.accepted.outcome with
-                                  | error _ => rw [hk] at hsr; cases hsr
-                                  | ok keys =>
-                                    rw [hk] at hsr
-                                    injection hsr with hsr; subst hsr; dsimp only at hu
-                                    cases hpg : (paginate idx h path mode keys (pages.map Page.metadata)).2 with
-                                    | error _ => rw [hpg] at hu; cases hu
-                                    | ok _ => rw [hpg] at hu; exact hu
-                          exact admitRows_low (hchk 0 s rfl) hlow.2.1 (hadm hu₁ hus₁) (hadm hu₂ hus₂)
+                          exact admitRows_low (hchk 0 s rfl) hlow.1
+                            ((source_admitted hu₁).trans hus₁) ((source_admitted hu₂).trans hus₂)
                         | succ k =>
                           simp only [List.getElem?_cons_succ] at hs hp₁ hp₂
                           have hchk' : ∀ j s', ss[j]? = some s' → checkSource p (idx + 1 + j) s' (some ctx) = .ok () := by
                             intro j s' hj
                             rw [show idx + 1 + j = idx + (j + 1) by omega]
                             exact hchk (j + 1) s' hj
-                          exact ih hchk' hlow.2.2 hv₁ hv₂ hrest₁ hrest₂ k s' p₁ p₂ hs hp₁ hp₂
+                          exact ih hchk' hlow.2 hv₁ hv₂ hrest₁ hrest₂ k s' p₁ p₂ hs hp₁ hp₂
 
 theorem makeIntent_low {L : TagSet} {i : Nat} {s : Sink} {r₁ r₂ : Rows} {x₁ x₂ : Intent}
     (ht₁ : typedBag s.ty.input r₁) (ht₂ : typedBag s.ty.input r₂)

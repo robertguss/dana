@@ -69,7 +69,7 @@ theorem checked_keys (p ctx q inputs bags perms macs rows)
 
 theorem live_keys (r sources)
     (checked : check r.program (some r.context) = .ok ())
-    (prepared : prepareSources r.program r.context r.live = some sources) :
+    (prepared : prepareSources r.program r.live = some sources) :
     keyedBags r.program (evaluatedPrefix r sources).bags := by
   unfold evaluatedPrefix
   split
@@ -77,7 +77,7 @@ theorem live_keys (r sources)
   rename_i inputs outcome gathered
   have admitted : admittedInputs r.program inputs.toArray := by
     intro j pair h
-    exact .inr (gathered_admission _ _ _ _ _ _ _ _ prepared gathered j pair (by simpa using h))
+    exact .inr (gathered_admission _ _ _ _ _ _ _ prepared gathered j pair (by simpa using h))
   apply graph_induction _ _ _ _ checked
   intro i q bags rows _ inferred _ size prior run
   subst i
@@ -108,12 +108,12 @@ theorem test_execution {p env inputs bags q rows}
 
 theorem offline_keys (p ctx t env l inputs)
     (checked : check p (some ctx) = .ok ())
-    (prepared : (testSources ctx t 0 p.sources env.inputs l).2.2 = .ok inputs) :
+    (prepared : (testSources t 0 p.sources env.inputs l).2 = .ok inputs) :
     keyedBags p (testPrefix p env inputs.toArray (reachable p t) p.plans #[]
-      (testSources ctx t 0 p.sources env.inputs l).2.1).bags := by
+      (testSources t 0 p.sources env.inputs l).1).bags := by
   have admitted : admittedInputs p inputs.toArray := by
     intro j pair h
-    exact fixture_admission _ _ _ _ _ _ _ prepared j pair (by simpa using h)
+    exact fixture_admission _ _ _ _ _ _ prepared j pair (by simpa using h)
   apply fixture_induction _ _ _ _ _ _ _ _ _ checked
   · intro i q h
     exact ⟨⟨(inferred_raw h).1,by simp⟩,by simp [grainHolds,keyUnique]⟩

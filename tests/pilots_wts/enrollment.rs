@@ -17,8 +17,7 @@ use dana::ir::{
     Value, Wire,
 };
 use dana::mcp::McpConfig;
-use dana::net::https::HttpsRuntimeOptions;
-use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config_with_https};
+use dana::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config};
 use dana::runtime::explain::explain_source;
 use dana::runtime::{RunConfig, run_with_config};
 use dana::vm::batch::{ColumnBatch, batches_to_rows};
@@ -28,63 +27,87 @@ use std::io::BufReader;
 use std::path::PathBuf;
 
 fn enrollment_verify_source() -> Source {
-    Source(
-        "verify".into(),
-        SourceTy(
+    Source {
+        name: "verify".into(),
+        ty: SourceTy(
             Adapter::File("reports/enrollment.parquet".into()),
-            TableTy(
-                vec![],
-                Label(vec![], Trust::Trusted),
-                Label(vec![], Trust::Trusted),
-                Grain(vec![], false),
-                Label(vec![], Trust::Trusted),
-            ),
+            TableTy {
+                fields: vec![],
+                membership: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                order: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                grain: Grain {
+                    keys: vec![],
+                    singleton: false,
+                },
+                outcome: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+            },
             None,
         ),
-        vec![
-            Column(
-                "program".into(),
-                "program".into(),
-                ScalarTy(Base::Text, false),
-                Label(vec![], Trust::Untrusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "headcount".into(),
-                "headcount".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "credits".into(),
-                "credits".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
-            Column(
-                "rank".into(),
-                "rank".into(),
-                ScalarTy(Base::Int, false),
-                Label(vec![], Trust::Trusted),
-                Risk::Current,
-                false,
-                None,
-            ),
+        columns: vec![
+            Column {
+                name: "program".into(),
+                raw: "program".into(),
+                ty: ScalarTy::required(Base::Text),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Untrusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "headcount".into(),
+                raw: "headcount".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "credits".into(),
+                raw: "credits".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
+            Column {
+                name: "rank".into(),
+                raw: "rank".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: Label {
+                    tags: vec![],
+                    trust: Trust::Trusted,
+                },
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            },
         ],
-        vec![],
-    )
+        keys: vec![],
+    }
 }
 
 #[test]
-fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
+fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
         return Ok(());
     };
@@ -185,16 +208,6 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
     let enr_path = ws.join("enrollment_report.dana");
     fs::write(&enr_path, &enr_src).map_err(|e| e.to_string())?;
 
-    let exp_src =
-        fs::read_to_string(repo.join("examples/expenses.dana")).map_err(|e| e.to_string())?;
-    let exp_path = ws.join("expenses.dana");
-    fs::write(&exp_path, &exp_src).map_err(|e| e.to_string())?;
-    fs::write(
-        root.join("expenses.csv"),
-        "Category,Amount\nTravel,0.10\nTravel,0.20\nTravel,-1.00\n",
-    )
-    .map_err(|e| e.to_string())?;
-
     let policy =
         parse_policy(&fs::read(repo.join("examples/dana.policy")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -227,7 +240,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
     assert!(explain_enr.contains("sql-pushdown(group=p2, db=Seminary, dialect=postgres)"));
     assert!(explain_enr.contains("export_gate=required"));
 
-    let dry = dry_run_with_config_with_https(&cfg_enr, &HttpsRuntimeOptions::default())?;
+    let dry = dry_run_with_config(&cfg_enr)?;
     assert_eq!(dry, PROTECTED_DRY_RUN_ACK);
     assert_no_sentinels("enr-dry-run", &dry, &sentinels);
     assert_no_host_paths("enr-dry-run", &dry, &host_paths);
@@ -240,7 +253,6 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         Some(root.clone()),
         db_bindings,
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
     for tool in ["check", "explain", "test", "dry_run"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "enrollment_report.dana")?;
@@ -290,7 +302,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         on_bad: &mut on_bad,
     };
     let mut br = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    stream_parquet_source(&mut br, &pq_source, None, None, &mut sinks)?;
+    stream_parquet_source(&mut br, &pq_source, None, &mut sinks)?;
     let pq_rows = batches_to_rows(&batches);
     assert_eq!(pq_rows.len(), 3);
     let actual: Vec<(Payload, Payload, Payload, Payload)> = pq_rows
@@ -328,6 +340,42 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         ]
     );
 
+    Ok(())
+}
+
+#[test]
+fn pilot_expenses_e2e() -> Result<(), String> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = TempDir::new("expenses")?;
+    let ws = dir.path().join("ws");
+    let root = dir.path().join("root");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    set_dir_0700(&root)?;
+    let host_paths = [dir.path(), ws.as_path(), root.as_path()];
+    let exp_src =
+        fs::read_to_string(repo.join("examples/expenses.dana")).map_err(|e| e.to_string())?;
+    let exp_path = ws.join("expenses.dana");
+    fs::write(&exp_path, &exp_src).map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("expenses.csv"),
+        "Category,Amount\nTravel,0.10\nTravel,0.20\nTravel,-1.00\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let policy =
+        parse_policy(&fs::read(repo.join("examples/dana.policy")).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let lock = parse_lock(&fs::read(repo.join("examples/schema.lock")).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    let mcp_cfg = McpConfig::new(
+        ws.clone(),
+        policy.clone(),
+        Some(lock.clone()),
+        Some(root.clone()),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )?;
     let explain_exp = explain_source(exp_src.as_bytes(), &policy, Some(&lock))?;
     assert!(explain_exp.contains("(public)"));
     assert!(explain_exp.contains("export_gate=not_required"));
@@ -352,7 +400,7 @@ fn pilot_enrollment_report_and_expenses_e2e_zero_leaks() -> Result<(), String> {
         assert_no_host_paths(&format!("exp-mcp-{tool}"), &txt, &host_paths);
         if tool == "dry_run" {
             let expected_total = Value(
-                ScalarTy(Base::Decimal, false),
+                ScalarTy::required(Base::Decimal),
                 Payload::Decimal(300_000_000_000_000_000),
             )
             .render();

@@ -1,5 +1,7 @@
 # Dana v2 — Phase 5 Guide-Only AI Evaluation (Pre-Registration & Results)
 
+This is a historical evaluation of the pre-Phase-0 CLI and guide. The result measures authored-program acceptance and tests for the 12 locked tasks. It did not measure live execution, runtime privacy, or the staged-file replacement for HTTPS tasks T05–T07. The current CI self-test exercises the harness with known programs and does not rerun model trials.
+
 ## 1. Pre-Registered Protocol
 
 This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): an AI agent given **only** the embedded `dana guide` output and a task specification (no repository access, no examples, no iterative error feedback) must author valid, idiomatic, tested Dana v2 programs on the first attempt.
@@ -39,6 +41,8 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 
 *Status: Completed after pre-registration commit `3d6191c` on post-review `main` with zero modifications to `dana guide` (`docs/REFERENCE.md`, `docs/PRIVACY.md`), zero task edits, and zero retries.*
 
+The recorded hash identifies the guide used in those trials. Subsequent edits to the embedded language reference and privacy documents change the current guide.
+
 - **Pre-registration commit:** `3d6191c`
 - **`dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`
 - **Harness:** `python3 -B eval/phase5_guide_eval.py --dana-bin ./target/release/dana --run-live --model gemini-4-neon-high`
@@ -61,3 +65,5 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 | `T10` | 29 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
 | `T11` | 48 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
 | `T12` | 31 | PASS | PASS | PASS | PASS | **PASS** | all gates passed |
+
+The table and scores describe the original 0.8.0 evaluation. In the current self-test harness, T05–T07 read staged JSONL and use file doubles. They still cover roster upsert and quarantine, course filtering, and stable event deduplication.

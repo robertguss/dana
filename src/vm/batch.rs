@@ -342,7 +342,7 @@ pub struct ColumnBuilder {
 impl ColumnBuilder {
     #[must_use]
     pub fn new(ty: ScalarTy, cap: usize) -> Self {
-        let data = match ty.0 {
+        let data = match ty.base {
             Base::Int => ColumnData::Int(Vec::with_capacity(cap)),
             Base::Decimal => ColumnData::Decimal(Vec::with_capacity(cap)),
             Base::Float => ColumnData::Float(Vec::with_capacity(cap)),
@@ -367,7 +367,7 @@ impl ColumnBuilder {
             Base::Timestamp => ColumnData::Timestamp(Vec::with_capacity(cap)),
             Base::Duration => ColumnData::Duration(Vec::with_capacity(cap)),
         };
-        let validity = ty.1.then(|| NullBitmapBuilder::with_capacity(cap));
+        let validity = ty.nullable.then(|| NullBitmapBuilder::with_capacity(cap));
         Self { ty, data, validity }
     }
 
@@ -531,7 +531,7 @@ impl ColumnBatch {
     #[must_use]
     pub fn empty(fields: &[Field]) -> Self {
         Self {
-            cols: fields.iter().map(|f| Column::empty(f.1)).collect(),
+            cols: fields.iter().map(|f| Column::empty(f.ty)).collect(),
             len: 0,
         }
     }
@@ -563,7 +563,7 @@ impl ColumnBatch {
         for chunk in rows.chunks(cap) {
             let mut builders: Vec<ColumnBuilder> = fields
                 .iter()
-                .map(|f| ColumnBuilder::new(f.1, chunk.len()))
+                .map(|f| ColumnBuilder::new(f.ty, chunk.len()))
                 .collect();
             for row in chunk {
                 for (b, val) in builders.iter_mut().zip(row) {

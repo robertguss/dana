@@ -67,42 +67,6 @@ pub enum InputSpec {
         path: String,
         span: Span,
     },
-    Https {
-        host: String,
-        path: String,
-        auth_secret: Option<String>,
-        paginate: PagesSpec,
-        allows: Option<Vec<Ident>>,
-        span: Span,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PagesSpec {
-    Single {
-        items: String,
-        span: Span,
-    },
-    PageNumber {
-        param: String,
-        per_page: RawNum,
-        items: String,
-        has_more: String,
-        max_pages: RawNum,
-        span: Span,
-    },
-    Cursor {
-        param: String,
-        items: String,
-        next: String,
-        max_pages: RawNum,
-        span: Span,
-    },
-    LinkHeader {
-        items: String,
-        max_pages: RawNum,
-        span: Span,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,7 +375,6 @@ pub struct TestDecl {
 pub enum FakeSpec {
     Db(Ident, TableLit, Span),
     File(Ident, TableLit, Span),
-    Https(Ident, Vec<String>, Span),
     Secret(String, String, Span),
 }
 

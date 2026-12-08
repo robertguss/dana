@@ -18,7 +18,6 @@ use std::path::PathBuf;
 pub enum InferTarget {
     Db { conn: String, table: String },
     File(String),
-    Https { host: String, path: String },
 }
 
 #[derive(Clone, Debug)]
@@ -101,13 +100,9 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
             }
         }
         [kind, path] if kind == "file" => InferTarget::File(path.clone()),
-        [kind, host, path] if kind == "https" => InferTarget::Https {
-            host: host.clone(),
-            path: path.clone(),
-        },
         _ => {
             return Err(
-                "usage: dana infer-schema --lock PATH --policy PATH [--name SchemaName] (db CONN TABLE | file PATH | https HOST PATH)"
+                "usage: dana infer-schema --lock PATH --policy PATH [--name SchemaName] (db CONN TABLE | file PATH)"
                     .into(),
             );
         }
@@ -169,37 +164,6 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
             if !entry_tags_within_grant(entry, grant) {
                 return Err(
                     "denied: locked confidentiality floor exceeds policy read grant".into(),
-                );
-            }
-            (entry, derive_schema_name(path))
-        }
-        InferTarget::Https { host, path } => {
-            let matching_grants: Vec<&BTreeSet<String>> = cfg
-                .policy
-                .https
-                .iter()
-                .filter_map(|((gh, gp, _), hg)| (gh == host && gp == path).then_some(&hg.tags))
-                .collect();
-            if matching_grants.is_empty() {
-                return Err(format!(
-                    "denied: policy lacks https grant for \"{}\" \"{}\"",
-                    sanitize_display(host),
-                    sanitize_display(path)
-                ));
-            }
-            let entry = cfg.lock.lookup_https(host, path).ok_or_else(|| {
-                format!(
-                    "denied: schema.lock missing entry for https \"{}\" \"{}\"",
-                    sanitize_display(host),
-                    sanitize_display(path)
-                )
-            })?;
-            let authorized = matching_grants
-                .iter()
-                .any(|tags| entry_tags_within_grant(entry, tags));
-            if !authorized {
-                return Err(
-                    "denied: locked confidentiality floor exceeds policy https grant".into(),
                 );
             }
             (entry, derive_schema_name(path))

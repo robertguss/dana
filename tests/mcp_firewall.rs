@@ -10,7 +10,6 @@ use dana::mcp::firewall::{FirewallContext, redacted_tags, scrub_error, untrusted
 use dana::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};
 use dana::mcp::tools::ALLOWED_TOOLS;
 use dana::mcp::{McpConfig, parse_mcp_args};
-use dana::net::https::HttpsRuntimeOptions;
 use dana::runtime::dry_run::PROTECTED_DRY_RUN_ACK;
 use std::collections::BTreeMap;
 use std::env;
@@ -72,7 +71,7 @@ pub(crate) fn write_mode_0600(path: &Path, content: &[u8]) -> Result<(), String>
 }
 
 #[test]
-fn stdio_handshake_exact_six_tools_and_escalation_denials() -> Result<(), String> {
+fn stdio_handshake_exact_five_tools_and_escalation_denials() -> Result<(), String> {
     let dir = temp_dir("handshake")?;
     let ws = dir.join("workspace");
     let data_root = dir.join("data");
@@ -121,7 +120,6 @@ test "basic" {
         Some(data_root),
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
 
     let resps = send_rpc_batch(
@@ -135,7 +133,7 @@ test "basic" {
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test","arguments":{"file":"expenses.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{"file":"expenses.dana","rows":2,"seed":7}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fake","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"guide","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"schema_sync","arguments":{"file":"expenses.dana"}}}"#,
@@ -188,10 +186,7 @@ test "basic" {
     assert!(!test_err);
     assert_eq!(test_txt, "ok (1 passed)");
 
-    let (fake_txt, fake_err) = extract_tool_text(&resps[7])?;
-    assert!(!fake_err);
-    assert!(fake_txt.contains("table {"));
-
+    assert!(resps[7].obj_get("error").is_some());
     let (guide_txt, guide_err) = extract_tool_text(&resps[8])?;
     assert!(!guide_err);
     assert!(guide_txt.contains("# Dana v2 language reference"));
@@ -246,7 +241,6 @@ fn workspace_confinement_blocks_traversal_symlinks_non_dana_and_oversized_frames
         None,
         BTreeMap::new(),
         BTreeMap::new(),
-        HttpsRuntimeOptions::default(),
     )?;
 
     let abs_req = format!(
@@ -347,7 +341,6 @@ file \"patients.csv\" {\n  row [health, pii]\n  order [health, pii]\n  id: bigin
         Some(data_root.clone()),
         BTreeMap::new(),
         secret_files,
-        HttpsRuntimeOptions::default(),
     )?;
 
     let resps = send_rpc_batch(
@@ -463,6 +456,13 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_allow_export_rejection() -> Result<()
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"run","arguments":{{"file":"expenses.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
+        for (id, name) in [(4, "check"), (5, "explain")] {
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{"file":"expenses.dana"}}}}}}"#
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -477,12 +477,147 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_allow_export_rejection() -> Result<()
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].obj_get("result").is_some());
     let (test_txt, is_err) = extract_tool_text(&lines[1])?;
     assert!(!is_err);
     assert_eq!(test_txt, "ok (1 passed)");
     assert!(lines[2].obj_get("error").is_some());
+    let (check_txt, check_error) = extract_tool_text(&lines[3])?;
+    assert!(!check_error && check_txt.starts_with("ok (digest: "));
+    let (explain_txt, explain_error) = extract_tool_text(&lines[4])?;
+    assert!(!explain_error && explain_txt.contains("export_gate=not_required"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_cli_isolates_bombs_in_worker_and_short_circuits_protected_dry_run() -> Result<(), String> {
+    let dir = temp_dir("mcp-worker-e2e")?;
+    let ws = dir.join("ws");
+    let data_root = dir.join("data");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&data_root).map_err(|e| e.to_string())?;
+
+    let mut bomb = String::from(
+        "schema R { id: Int }\n\
+         source s = file(\"a.csv\") as R\n\
+         pipeline p0(t: Table(R)) = t |> where(.id > 0)\n",
+    );
+    for i in 1..=13usize {
+        let prev = i - 1;
+        bomb.push_str(&format!(
+            "pipeline p{i}(t: Table(R)) = p{prev}(t) |> union(p{prev}(t))\n"
+        ));
+    }
+    bomb.push_str("pipeline out = p13(s.ok)\nsink o = stdout from out\n");
+    fs::write(ws.join("bomb.dana"), bomb).map_err(|e| e.to_string())?;
+
+    let protected_src = "\
+schema Sec { id: Int [pii] }
+source s = file(\"secret.csv\") as Sec
+pipeline out = s.ok
+sink o = stdout from out
+";
+    fs::write(ws.join("protected.dana"), protected_src).map_err(|e| e.to_string())?;
+    fs::write(
+        data_root.join("secret.csv"),
+        "id\nnot_an_int_should_not_be_read\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ok_src = "\
+schema R { id: Int }
+source s = file(\"a.csv\") as R
+pipeline out = s.ok
+sink o = stdout from out
+";
+    fs::write(ws.join("ok.dana"), ok_src).map_err(|e| e.to_string())?;
+    fs::write(data_root.join("a.csv"), "id\n42\n").map_err(|e| e.to_string())?;
+
+    let pol_path = dir.join("dana.policy");
+    fs::write(
+        &pol_path,
+        "allow read file \"a.csv\" []\nallow read file \"secret.csv\" [pii]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let lock_path = dir.join("schema.lock");
+    fs::write(
+        &lock_path,
+        "file \"a.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n\
+         file \"secret.csv\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_dana"));
+    let mut child = Command::new(bin)
+        .args([
+            "mcp",
+            "--workspace",
+            &ws.to_string_lossy(),
+            "--policy",
+            &pol_path.to_string_lossy(),
+            "--lock",
+            &lock_path.to_string_lossy(),
+            "--root",
+            &data_root.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    {
+        let stdin = child.stdin.as_mut().ok_or("missing child stdin")?;
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#)
+            .map_err(|e| e.to_string())?;
+        for (id, tool) in [(2, "check"), (3, "explain"), (4, "test"), (5, "dry_run")] {
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{"file":"bomb.dana"}}}}}}"#
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"dry_run","arguments":{{"file":"protected.dana"}}}}}}"#
+        )
+        .map_err(|e| e.to_string())?;
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"ok.dana"}}}}}}"#
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    assert!(
+        output.status.success(),
+        "dana mcp stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    let lines: Vec<Json> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(json::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(lines.len(), 7);
+    assert!(lines[0].obj_get("result").is_some());
+    for resp in &lines[1..=4] {
+        let (_, is_err) = extract_tool_text(resp)?;
+        assert!(
+            is_err,
+            "bomb request must return error tool result: {resp:?}"
+        );
+    }
+    let (prot_txt, prot_err) = extract_tool_text(&lines[5])?;
+    assert!(!prot_err, "protected dry_run failed: {prot_txt}");
+    assert_eq!(prot_txt, "dry-run: protected transcript withheld\n");
+    let (ok_txt, ok_err) = extract_tool_text(&lines[6])?;
+    assert!(!ok_err && ok_txt.starts_with("ok (digest: "));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

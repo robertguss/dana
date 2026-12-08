@@ -55,59 +55,81 @@ impl Rng {
 
 fn fuzz_source(path: &str) -> Source {
     let cols = vec![
-        IrColumn(
-            "id".into(),
-            "id".into(),
-            ScalarTy(Base::Int, false),
-            Label(vec![], Trust::Untrusted),
-            Risk::Current,
-            false,
-            None,
-        ),
-        IrColumn(
-            "name".into(),
-            "name".into(),
-            ScalarTy(Base::Text, true),
-            Label(vec![], Trust::Untrusted),
-            Risk::Current,
-            false,
-            None,
-        ),
-        IrColumn(
-            "amt".into(),
-            "amt".into(),
-            ScalarTy(Base::Decimal, true),
-            Label(vec![], Trust::Untrusted),
-            Risk::Current,
-            false,
-            None,
-        ),
+        IrColumn {
+            name: "id".into(),
+            raw: "id".into(),
+            ty: ScalarTy::required(Base::Int),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Untrusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+        IrColumn {
+            name: "name".into(),
+            raw: "name".into(),
+            ty: ScalarTy::optional(Base::Text),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Untrusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+        IrColumn {
+            name: "amt".into(),
+            raw: "amt".into(),
+            ty: ScalarTy::optional(Base::Decimal),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Untrusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
     ];
     let fields: Vec<Field> = cols
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(c.4, vec![]),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: c.risk,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let ty = TableTy(
+    let ty = TableTy {
         fields,
-        Label(vec![], Trust::Untrusted),
-        Label(vec![], Trust::Untrusted),
-        Grain(vec![], false),
-        Label(vec![], Trust::Untrusted),
-    );
-    Source(
-        "fuzz".into(),
-        SourceTy(Adapter::File(path.into()), ty, None),
-        cols,
-        vec![],
-    )
+        membership: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+        order: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+        grain: Grain {
+            keys: vec![],
+            singleton: false,
+        },
+        outcome: Label {
+            tags: vec![],
+            trust: Trust::Untrusted,
+        },
+    };
+    Source {
+        name: "fuzz".into(),
+        ty: SourceTy(Adapter::File(path.into()), ty, None),
+        columns: cols,
+        keys: vec![],
+    }
 }
 
 #[test]
@@ -221,20 +243,35 @@ fn fuzz_json_and_jsonl_decoders() -> Result<(), Box<dyn Error>> {
 fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
     let mut rng = Rng(0xDADA_5EED_0003);
     let fields = vec![
-        Field(
-            "id".into(),
-            ScalarTy(Base::Int, false),
-            Label(vec![], Trust::Trusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
-        Field(
-            "name".into(),
-            ScalarTy(Base::Text, true),
-            Label(vec![], Trust::Untrusted),
-            ColGrain(Risk::Current, vec![]),
-            Gen::Raw,
-        ),
+        Field {
+            name: "id".into(),
+            ty: ScalarTy::required(Base::Int),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
+        Field {
+            name: "name".into(),
+            ty: ScalarTy {
+                base: Base::Text,
+                nullable: true,
+            },
+            label: Label {
+                tags: vec![],
+                trust: Trust::Untrusted,
+            },
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        },
     ];
 
     for _ in 0..1500usize {
@@ -308,59 +345,81 @@ fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
         ],
     };
     let cols = vec![
-        IrColumn(
-            "id".into(),
-            "id".into(),
-            ScalarTy(Base::Int, false),
-            Label(vec![], Trust::Trusted),
-            Risk::Current,
-            false,
-            None,
-        ),
-        IrColumn(
-            "amt".into(),
-            "amt".into(),
-            ScalarTy(Base::Decimal, true),
-            Label(vec![], Trust::Trusted),
-            Risk::Current,
-            false,
-            None,
-        ),
-        IrColumn(
-            "day".into(),
-            "day".into(),
-            ScalarTy(Base::Date, true),
-            Label(vec![], Trust::Trusted),
-            Risk::Current,
-            false,
-            None,
-        ),
+        IrColumn {
+            name: "id".into(),
+            raw: "id".into(),
+            ty: ScalarTy::required(Base::Int),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+        IrColumn {
+            name: "amt".into(),
+            raw: "amt".into(),
+            ty: ScalarTy::optional(Base::Decimal),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+        IrColumn {
+            name: "day".into(),
+            raw: "day".into(),
+            ty: ScalarTy::optional(Base::Date),
+            label: Label {
+                tags: vec![],
+                trust: Trust::Trusted,
+            },
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
     ];
     let fields: Vec<Field> = cols
         .iter()
-        .map(|c| {
-            Field(
-                c.0.clone(),
-                c.2,
-                c.3.clone(),
-                ColGrain(c.4, vec![]),
-                Gen::Raw,
-            )
+        .map(|c| Field {
+            name: c.name.clone(),
+            ty: c.ty,
+            label: c.label.clone(),
+            grain: ColGrain {
+                risk: c.risk,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
         })
         .collect();
-    let ty = TableTy(
+    let ty = TableTy {
         fields,
-        Label(vec![], Trust::Trusted),
-        Label(vec![], Trust::Trusted),
-        Grain(vec![vec!["id".into()]], false),
-        Label(vec![], Trust::Trusted),
-    );
-    let source = Source(
-        "fuzz_sql".into(),
-        SourceTy(Adapter::Db("db".into(), "fuzz".into()), ty, None),
-        cols,
-        vec![vec!["id".into()]],
-    );
+        membership: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+        order: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+        grain: Grain {
+            keys: vec![vec!["id".into()]],
+            singleton: false,
+        },
+        outcome: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+    };
+    let source = Source {
+        name: "fuzz_sql".into(),
+        ty: SourceTy(Adapter::Db("db".into(), "fuzz".into()), ty, None),
+        columns: cols,
+        keys: vec![vec!["id".into()]],
+    };
 
     {
         let conn = SqliteConn::open_nofollow(

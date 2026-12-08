@@ -52,7 +52,13 @@ impl Wire for Expr {
                 Frame::Finish((ty, l, e, g)) => {
                     r.close()?;
                     r.close()?;
-                    values.push(Expr(ty, l, e, g, term.take().ok_or(Code::Invalid)?))
+                    values.push(Expr {
+                        ty,
+                        label: l,
+                        failure: e,
+                        grain: g,
+                        term: term.take().ok_or(Code::Invalid)?,
+                    })
                 }
                 Frame::Un(op) => term = Some(Term::Un(op, pop(&mut values)?)),
                 Frame::Bin(op) => {
@@ -94,7 +100,13 @@ impl Wire for Expr {
             match piece {
                 Text(s) => out.push_str(&s),
                 Raw(s) => out.push_str(s),
-                Node(Expr(t, l, e, g, term)) => {
+                Node(Expr {
+                    ty: t,
+                    label: l,
+                    failure: e,
+                    grain: g,
+                    term,
+                }) => {
                     out.push_str(&format!(
                         "(e {} {} {} {} (",
                         t.render(),
@@ -154,10 +166,10 @@ impl Wire for Expr {
 impl Drop for Expr {
     fn drop(&mut self) {
         fn detach(e: &mut Expr, stack: &mut Vec<Expr>) {
-            if matches!(e.4, Term::Field(_) | Term::Lit(_)) {
+            if matches!(e.term, Term::Field(_) | Term::Lit(_)) {
                 return;
             }
-            match std::mem::replace(&mut e.4, Term::Field(String::new())) {
+            match std::mem::replace(&mut e.term, Term::Field(String::new())) {
                 Term::If(a, b, c) => stack.extend([*a, *b, *c]),
                 Term::Bin(_, a, b) => stack.extend([*a, *b]),
                 Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => stack.push(*a),
