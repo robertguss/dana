@@ -10,8 +10,8 @@ use crate::formats::json_io::{write_json_array_batch, write_jsonl_batch};
 use crate::formats::parquet::ParquetCompression;
 use crate::formats::parquet::writer::ParquetWriter;
 use crate::formats::{
-    FileFormat, detect_file_format, format_date_iso, format_decimal_canonical, format_duration_iso,
-    format_float_canonical, format_timestamp_iso,
+    ExactKeySet, FileFormat, detect_file_format, format_date_iso, format_decimal_canonical,
+    format_duration_iso, format_float_canonical, format_timestamp_iso,
 };
 use crate::host::lock::EntryLock;
 use crate::host::sanitize_display;
@@ -37,6 +37,14 @@ pub enum CommittedEffect {
         private: bool,
     },
     Sqlite(SqliteUpsertTx),
+    SqliteDeferred {
+        db_path: PathBuf,
+        table: String,
+        lock: EntryLock,
+        fields: Vec<Field>,
+        keys: Vec<String>,
+        batches: Vec<ColumnBatch>,
+    },
     Postgres(PostgresUpsertTx),
     Stdout(String),
 }
@@ -100,6 +108,33 @@ impl PendingCommits {
                 }
                 CommittedEffect::Sqlite(tx) => {
                     if let Err(e) = tx.commit() {
+                        self.rollback_and_cleanup();
+                        return Err(e);
+                    }
+                }
+                CommittedEffect::SqliteDeferred {
+                    db_path,
+                    table,
+                    lock,
+                    fields,
+                    keys,
+                    batches,
+                } => {
+                    let write_res = (|| {
+                        let mut tx = SqliteUpsertTx::begin(
+                            &db_path,
+                            crate::host::lock::DbEngine::Sqlite,
+                            &table,
+                            &lock,
+                            &fields,
+                            &keys,
+                        )?;
+                        for batch in &batches {
+                            tx.write_batch(batch)?;
+                        }
+                        tx.commit()
+                    })();
+                    if let Err(e) = write_res {
                         self.rollback_and_cleanup();
                         return Err(e);
                     }
@@ -204,6 +239,16 @@ enum SinkTargetWriter {
     Sqlite {
         tx: Option<SqliteUpsertTx>,
     },
+    SqliteDeferred {
+        db_path: PathBuf,
+        table: String,
+        lock: EntryLock,
+        fields: Vec<Field>,
+        keys: Vec<String>,
+        key_indices: Vec<usize>,
+        seen_keys: ExactKeySet,
+        batches: Vec<ColumnBatch>,
+    },
     Postgres {
         tx: Option<PostgresUpsertTx>,
     },
@@ -228,6 +273,7 @@ pub struct SinkOpenCtx<'a> {
     pub fs_host: Option<&'a HostFs>,
     pub parquet_compression: ParquetCompression,
     pub is_protected: bool,
+    pub defer_sqlite_write: bool,
     pub pending: Rc<RefCell<PendingCommits>>,
 }
 
@@ -261,6 +307,26 @@ impl RuntimeSinkWriter {
                     VmError::Host(format!("missing host database binding for '{table}'"))
                 })?;
                 match binding {
+                    DbBinding::SqlitePath(db_path) if ctx.defer_sqlite_write => {
+                        let key_indices: Vec<usize> = keys
+                            .iter()
+                            .map(|k| {
+                                fields.iter().position(|f| f.name == *k).ok_or_else(|| {
+                                    VmError::Host(format!("db_upsert key '{k}' missing"))
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        SinkTargetWriter::SqliteDeferred {
+                            db_path: db_path.clone(),
+                            table: table.clone(),
+                            lock: lock.clone(),
+                            fields,
+                            keys: keys.clone(),
+                            key_indices,
+                            seen_keys: ExactKeySet::new(),
+                            batches: Vec::new(),
+                        }
+                    }
                     DbBinding::SqlitePath(db_path) => {
                         let tx = SqliteUpsertTx::begin(
                             db_path,
@@ -431,6 +497,28 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     }
                 })
             }
+            SinkTargetWriter::SqliteDeferred {
+                fields,
+                key_indices,
+                seen_keys,
+                batches,
+                ..
+            } => {
+                if batch.cols.len() != fields.len() {
+                    return Err(VmError::Host(format!(
+                        "db_upsert batch column count mismatch: expected {}, got {}",
+                        fields.len(),
+                        batch.cols.len()
+                    )));
+                }
+                for row in 0..batch.len {
+                    if !seen_keys.insert_batch_row(&batch.cols, key_indices, row) {
+                        return Err(VmError::Code(crate::ir::Code::Duplicate));
+                    }
+                }
+                batches.push(batch.clone());
+                Ok(())
+            }
             SinkTargetWriter::Postgres { tx } => {
                 let active = tx
                     .as_mut()
@@ -505,6 +593,22 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     .ok_or_else(|| VmError::Host("SQLite sink already finalized".into()))?;
                 CommittedEffect::Sqlite(active)
             }
+            SinkTargetWriter::SqliteDeferred {
+                db_path,
+                table,
+                lock,
+                fields,
+                keys,
+                batches,
+                ..
+            } => CommittedEffect::SqliteDeferred {
+                db_path: std::mem::take(db_path),
+                table: std::mem::take(table),
+                lock: lock.clone(),
+                fields: std::mem::take(fields),
+                keys: std::mem::take(keys),
+                batches: std::mem::take(batches),
+            },
             SinkTargetWriter::Postgres { tx } => {
                 let active = tx
                     .take()

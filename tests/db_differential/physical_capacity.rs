@@ -248,7 +248,7 @@ fn postgres_read_timeout_cancels_the_server_query() -> Result<(), Box<dyn Error>
         return Ok(());
     };
     let mut timed_uri = pg.uri_verify_full();
-    timed_uri.push_str("&connect_timeout=1");
+    timed_uri.push_str("&io_timeout=1");
     let mut client = PostgresClient::connect(&parse_postgres_uri(&timed_uri)?)?;
     let mut pid = None;
     client.query_rows_text("SELECT pg_backend_pid()", &[], |_, cells| {

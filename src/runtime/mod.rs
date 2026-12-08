@@ -22,20 +22,21 @@ use crate::formats::parquet::ParquetCompression;
 use crate::frontend::check_source;
 use crate::host::lock::{EntryLock, SchemaLock};
 use crate::host::sanitize_display;
+use crate::ir::fixtures::sink_steps;
 use crate::ir::integrity::job_outcome;
-use crate::ir::{Adapter, Destination, Program, Source};
+use crate::ir::{Adapter, Destination, Op, Program, Source};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
-use db_session::DbReadSessions;
+use db_session::{DbReadSessions, DbTableTarget};
 use preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -87,6 +88,7 @@ struct PreflightEnv<'a> {
     fs_host: Option<HostFs>,
     lock: Option<&'a SchemaLock>,
     db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    sqlite_read_ids: BTreeSet<FileIdentity>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     parquet_compression: ParquetCompression,
     is_protected: bool,
@@ -107,6 +109,15 @@ fn prepare_runtime_env<'a>(
         secrets,
     } = prepare_resources(program, cfg, false)?;
 
+    let mut sqlite_read_ids = BTreeSet::new();
+    for step in sink_steps(program) {
+        if let Op::Read(src_idx, _) = program.plans[step].1
+            && let Adapter::Db(conn, _) = &program.sources[src_idx].ty.0
+            && let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
+        {
+            sqlite_read_ids.insert(*id);
+        }
+    }
     let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
     let pending = Rc::new(RefCell::new(PendingCommits::new(program.sinks.len())));
     Ok(PreflightEnv {
@@ -114,6 +125,7 @@ fn prepare_runtime_env<'a>(
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
+        sqlite_read_ids,
         secrets,
         parquet_compression: cfg.parquet_compression,
         is_protected,
@@ -149,7 +161,7 @@ fn execute_checked(
 impl LiveHost for PreflightEnv<'_> {
     fn read_source(
         &self,
-        _source_idx: usize,
+        source_idx: usize,
         source: &Source,
         opt: &ParquetScanOpt,
         callbacks: SourceCallbacks<'_>,
@@ -205,8 +217,17 @@ impl LiveHost for PreflightEnv<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                self.db_sessions
-                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
+                self.db_sessions.read_source(
+                    source_idx,
+                    DbTableTarget {
+                        conn_name: conn,
+                        table,
+                        binding,
+                        lock: entry_lock,
+                    },
+                    source,
+                    sinks.on_ok,
+                )
             }
         };
 
@@ -222,9 +243,9 @@ impl LiveHost for PreflightEnv<'_> {
             .sinks
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
-        let db_resolved: Option<(&DbBinding, &EntryLock)> =
+        let (db_resolved, defer_sqlite_write): (Option<(&DbBinding, &EntryLock)>, bool) =
             if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
-                let (binding, _) = self
+                let (binding, maybe_id) = self
                     .db_resolved
                     .get(conn)
                     .ok_or_else(|| VmError::Host(format!("missing DB binding for '{conn}'")))?;
@@ -234,14 +255,22 @@ impl LiveHost for PreflightEnv<'_> {
                     .ok_or_else(|| {
                         VmError::Host(format!("missing schema.lock entry for '{conn}.{table}'"))
                     })?;
-                Some((binding, lock))
+                let defer = matches!(binding, DbBinding::SqlitePath(_))
+                    && maybe_id.is_some_and(|id| self.sqlite_read_ids.contains(&id));
+                if defer {
+                    self.db_sessions
+                        .verify_table(conn, binding, table, lock)
+                        .map_err(VmError::Host)?;
+                }
+                (Some((binding, lock)), defer)
             } else {
-                None
+                (None, false)
             };
         let open_ctx = SinkOpenCtx {
             fs_host: self.fs_host.as_ref(),
             parquet_compression: self.parquet_compression,
             is_protected: self.is_protected,
+            defer_sqlite_write,
             pending: Rc::clone(&self.pending),
         };
         let w = RuntimeSinkWriter::open(sink_idx, sink, db_resolved, &open_ctx)?;

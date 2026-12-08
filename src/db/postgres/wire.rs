@@ -12,7 +12,8 @@ use std::time::Duration;
 const PG_PROTOCOL_V3: i32 = 196_608;
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103;
 const PG_CANCEL_REQUEST_CODE: i32 = 80_877_102;
-const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_QUERY_IO_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SERVER_PARAMS: usize = 256;
@@ -29,6 +30,20 @@ impl fmt::Debug for PgTransport {
             Self::Plain(_) => f.write_str("PgTransport::Plain"),
             Self::Tls(_) => f.write_str("PgTransport::Tls"),
         }
+    }
+}
+
+impl PgTransport {
+    fn set_io_timeouts(&self, timeout: Duration) -> Result<(), String> {
+        let res = match self {
+            Self::Plain(s) => s
+                .set_read_timeout(Some(timeout))
+                .and_then(|()| s.set_write_timeout(Some(timeout))),
+            Self::Tls(s) => s
+                .set_read_timeout(Some(timeout))
+                .and_then(|()| s.set_write_timeout(Some(timeout))),
+        };
+        res.map_err(|e| format!("cannot set PostgreSQL socket timeout: {e}"))
     }
 }
 
@@ -99,7 +114,9 @@ impl PgWire {
     pub fn connect(uri: &PostgresUri) -> Result<Self, String> {
         let timeout = uri
             .connect_timeout_secs
-            .map_or(DEFAULT_IO_TIMEOUT, |secs| Duration::from_secs(secs.max(1)));
+            .map_or(DEFAULT_CONNECT_TIMEOUT, |secs| {
+                Duration::from_secs(secs.max(1))
+            });
         let tcp = connect_tcp(uri, timeout)?;
         set_io_timeouts(&tcp, timeout)?;
         let address = tcp
@@ -140,6 +157,15 @@ impl PgWire {
         Ok(())
     }
 
+    pub(super) fn set_query_io_timeout(&self, uri: &PostgresUri) -> Result<(), String> {
+        let timeout = uri
+            .io_timeout_secs
+            .map_or(DEFAULT_QUERY_IO_TIMEOUT, |secs| {
+                Duration::from_secs(secs.max(1))
+            });
+        self.transport.set_io_timeouts(timeout)
+    }
+
     pub(super) fn cancel_if_timed_out(&self) {
         if self.io_timed_out {
             let _ = self.cancel();
@@ -164,7 +190,10 @@ impl PgWire {
         let sent = transport.write_all(&frame);
         cleanse(&mut frame);
         sent.and_then(|()| transport.flush())
-            .map_err(|_| "failed to send PostgreSQL cancellation".into())
+            .map_err(|_| "failed to send PostgreSQL cancellation".to_owned())?;
+        let mut drain = [0u8; 256];
+        while matches!(transport.read(&mut drain), Ok(n) if n > 0) {}
+        Ok(())
     }
 
     fn io_failure(&mut self, op: &str, error: io::Error) -> String {

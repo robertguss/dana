@@ -4,7 +4,7 @@ use super::{
     privacy::{CheckedProgram, plan_diagnostic},
 };
 use crate::{
-    host::lock::{EntryLock, SchemaLock},
+    host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
         Adapter, Destination, Label, Program, Risk, Target, Wire,
         check::{CheckErr, NodeId},
@@ -203,7 +203,14 @@ fn check_db_upsert_lock(
             "schema.lock is required for db_upsert destination",
         ));
     };
-    let Some(dest_lock) = lock.lookup_db(conn, table) else {
+    let Some(db_section) = lock.databases.get(conn) else {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!("db_upsert destination {conn}.\"{table}\" is missing from schema.lock"),
+        ));
+    };
+    let Some(dest_lock) = db_section.tables.get(table) else {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -255,6 +262,23 @@ fn check_db_upsert_lock(
                 "db_upsert input order tags exceed {conn}.\"{table}\" order floor in schema.lock"
             ),
         ));
+    }
+
+    if db_section.engine == DbEngine::Postgres {
+        for f in &input.fields {
+            if let Some(col_lock) = dest_lock.col(&f.name)
+                && col_lock.native_type.narrows_postgres_write()
+            {
+                return Err(Diagnostic::new(
+                    "E0203",
+                    span,
+                    format!(
+                        "PostgreSQL db_upsert target '{conn}.\"{table}\".{}' cannot store the full Dana value domain",
+                        f.name
+                    ),
+                ));
+            }
+        }
     }
 
     check_persisted_columns(

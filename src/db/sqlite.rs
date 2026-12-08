@@ -61,7 +61,10 @@ fn check_declared_type_lossless(
                 || up.contains("CLOB")
         }
         NativeType::DurationUs => up.contains("DURATION") || up.contains("INT"),
-        NativeType::NumericSized { .. } | NativeType::TimestamptzSized(_) => false,
+        NativeType::Smallint
+        | NativeType::TextSized(_)
+        | NativeType::NumericSized { .. }
+        | NativeType::TimestamptzSized(_) => false,
     };
     if !ok {
         return Err(format!(
@@ -241,6 +244,24 @@ pub(crate) fn query_sqlite_source_in_tx(
     source: &Source,
     on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
 ) -> Result<(), String> {
+    scan_sqlite_source_in_tx(conn, table, source, Some(on_batch))
+}
+
+pub(crate) fn admit_sqlite_source_in_tx(
+    conn: &SqliteConn,
+    table: &str,
+    source: &Source,
+) -> Result<(), String> {
+    scan_sqlite_source_in_tx(conn, table, source, None)
+}
+
+fn scan_sqlite_source_in_tx(
+    conn: &SqliteConn,
+    table: &str,
+    source: &Source,
+    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<(), String>>,
+) -> Result<(), String> {
+    let emit = on_batch.is_some();
     let quoted_table = quote_sql_ident(table)?;
     let select_cols: Vec<String> = source
         .columns
@@ -264,12 +285,13 @@ pub(crate) fn query_sqlite_source_in_tx(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let can_sql_order = key_col_indices.iter().all(|&ci| {
-        matches!(
-            source.columns[ci].ty.base,
-            Base::Int | Base::Bool | Base::Text | Base::Bytes | Base::Date | Base::Duration
-        )
-    });
+    let can_sql_order = emit
+        && key_col_indices.iter().all(|&ci| {
+            matches!(
+                source.columns[ci].ty.base,
+                Base::Int | Base::Bool | Base::Text | Base::Bytes | Base::Date | Base::Duration
+            )
+        });
 
     let sql = if can_sql_order && !key_col_indices.is_empty() {
         let order_parts: Vec<String> = key_col_indices
@@ -302,7 +324,7 @@ pub(crate) fn query_sqlite_source_in_tx(
     }
 
     let tys: Vec<ScalarTy> = source.columns.iter().map(|c| c.ty).collect();
-    let mut bb = BatchBuilder::new(tys, DEFAULT_BATCH_SIZE);
+    let mut bb = emit.then(|| BatchBuilder::new(tys, DEFAULT_BATCH_SIZE));
     let mut row_vals: Vec<Value> = source
         .columns
         .iter()
@@ -321,7 +343,7 @@ pub(crate) fn query_sqlite_source_in_tx(
         })
         .collect();
 
-    let mut collected_for_sort: Option<Vec<Vec<Value>>> = (!can_sql_order).then(Vec::new);
+    let mut collected_for_sort: Option<Vec<Vec<Value>>> = (emit && !can_sql_order).then(Vec::new);
 
     while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
         for (ci, col) in source.columns.iter().enumerate() {
@@ -359,17 +381,19 @@ pub(crate) fn query_sqlite_source_in_tx(
 
         if let Some(all_rows) = collected_for_sort.as_mut() {
             all_rows.push(row_vals.clone());
-        } else {
-            bb.push_payloads(&row_payloads);
-            if bb.is_full()
-                && let Some(batch) = bb.flush()
+        } else if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch.as_deref_mut()) {
+            builder.push_payloads(&row_payloads);
+            if builder.is_full()
+                && let Some(batch) = builder.flush()
             {
-                on_batch(batch)?;
+                emit_fn(batch)?;
             }
         }
     }
 
-    if let Some(mut all_rows) = collected_for_sort {
+    if let (Some(mut all_rows), Some(builder), Some(emit_fn)) =
+        (collected_for_sort, bb.as_mut(), on_batch.as_deref_mut())
+    {
         all_rows.sort_by(|a, b| {
             for &ci in &key_col_indices {
                 let ord = compare(&a[ci].1, &b[ci].1);
@@ -381,14 +405,16 @@ pub(crate) fn query_sqlite_source_in_tx(
         });
         for chunk in all_rows.chunks(DEFAULT_BATCH_SIZE) {
             for r in chunk {
-                bb.push_values(r);
+                builder.push_values(r);
             }
-            if let Some(batch) = bb.flush() {
-                on_batch(batch)?;
+            if let Some(batch) = builder.flush() {
+                emit_fn(batch)?;
             }
         }
-    } else if let Some(batch) = bb.flush() {
-        on_batch(batch)?;
+    } else if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
+        && let Some(batch) = builder.flush()
+    {
+        emit_fn(batch)?;
     }
 
     Ok(())
@@ -606,6 +632,13 @@ impl SqliteUpsertTx {
     pub fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), String> {
         if batch.is_empty() {
             return Ok(());
+        }
+        if batch.cols.len() != self.fields.len() {
+            return Err(format!(
+                "db_upsert batch column count mismatch: expected {}, got {}",
+                self.fields.len(),
+                batch.cols.len()
+            ));
         }
         let stmt = &mut self.stmt;
         for row in 0..batch.len {

@@ -21,7 +21,6 @@ pub mod oid {
     pub const TEXT: u32 = 25;
     pub const FLOAT4: u32 = 700;
     pub const FLOAT8: u32 = 701;
-    pub const BPCHAR: u32 = 1042;
     pub const VARCHAR: u32 = 1043;
     pub const DATE: u32 = 1082;
     pub const TIMESTAMP: u32 = 1114;
@@ -43,12 +42,14 @@ const MAX_ISO_DAY: i64 = 2_932_896;
 pub fn oid_matches_native_type(type_oid: u32, nt: NativeType) -> bool {
     match nt {
         NativeType::Bigint => type_oid == oid::INT8,
-        NativeType::Integer => matches!(type_oid, oid::INT4 | oid::INT2),
+        NativeType::Integer => type_oid == oid::INT4,
+        NativeType::Smallint => type_oid == oid::INT2,
         NativeType::Numeric | NativeType::NumericSized { .. } => type_oid == oid::NUMERIC,
         NativeType::Double => type_oid == oid::FLOAT8,
         NativeType::Real => type_oid == oid::FLOAT4,
         NativeType::Boolean => type_oid == oid::BOOL,
-        NativeType::Text => matches!(type_oid, oid::TEXT | oid::VARCHAR | oid::BPCHAR),
+        NativeType::Text => matches!(type_oid, oid::TEXT | oid::VARCHAR),
+        NativeType::TextSized(_) => type_oid == oid::VARCHAR,
         NativeType::Bytea => type_oid == oid::BYTEA,
         NativeType::Blob => false,
         NativeType::Date => type_oid == oid::DATE,
@@ -61,12 +62,13 @@ pub fn oid_matches_native_type(type_oid: u32, nt: NativeType) -> bool {
 pub fn native_type_from_pg_oid(type_oid: u32) -> Option<NativeType> {
     match type_oid {
         oid::INT8 => Some(NativeType::Bigint),
-        oid::INT4 | oid::INT2 => Some(NativeType::Integer),
+        oid::INT4 => Some(NativeType::Integer),
+        oid::INT2 => Some(NativeType::Smallint),
         oid::NUMERIC => Some(NativeType::Numeric),
         oid::FLOAT8 => Some(NativeType::Double),
         oid::FLOAT4 => Some(NativeType::Real),
         oid::BOOL => Some(NativeType::Boolean),
-        oid::TEXT | oid::VARCHAR | oid::BPCHAR => Some(NativeType::Text),
+        oid::TEXT | oid::VARCHAR => Some(NativeType::Text),
         oid::BYTEA => Some(NativeType::Bytea),
         oid::DATE => Some(NativeType::Date),
         oid::TIMESTAMPTZ => Some(NativeType::Timestamptz),
@@ -88,10 +90,7 @@ pub fn oid_compatible_with_base(type_oid: u32, base: Base) -> bool {
             type_oid,
             oid::FLOAT4 | oid::FLOAT8 | oid::INT2 | oid::INT4 | oid::INT8
         ),
-        Base::Text => matches!(
-            type_oid,
-            oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME
-        ),
+        Base::Text => matches!(type_oid, oid::TEXT | oid::VARCHAR | oid::CHAR | oid::NAME),
         Base::Bytes => type_oid == oid::BYTEA,
         Base::Date => type_oid == oid::DATE,
         Base::Timestamp => type_oid == oid::TIMESTAMPTZ,
@@ -110,7 +109,7 @@ pub fn pg_binary_supported(type_oid: u32, base: Base) -> bool {
                 oid::NUMERIC | oid::INT2 | oid::INT4 | oid::INT8,
                 Base::Decimal
             )
-            | (oid::TEXT | oid::VARCHAR | oid::BPCHAR, Base::Text)
+            | (oid::TEXT | oid::VARCHAR, Base::Text)
             | (oid::BYTEA, Base::Bytes)
             | (oid::DATE, Base::Date)
             | (oid::TIMESTAMPTZ, Base::Timestamp)
@@ -243,7 +242,7 @@ pub fn decode_pg_binary(
             let f = f64::from_be_bytes(arr);
             normalize_float(f, col_name)
         }
-        (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME, Base::Text) => {
+        (oid::TEXT | oid::VARCHAR | oid::CHAR | oid::NAME, Base::Text) => {
             let s = std::str::from_utf8(bytes).map_err(|_| invalid())?;
             Ok(Payload::Text(s.to_owned()))
         }

@@ -172,6 +172,7 @@ fn write_col_line(out: &mut String, col: &ColLock) {
     let modifier = match col.native_type {
         NativeType::NumericSized { precision, scale } => format!("({precision},{scale})"),
         NativeType::TimestamptzSized(precision) => format!("({precision})"),
+        NativeType::TextSized(max_len) => format!("({max_len})"),
         _ => String::new(),
     };
     let qmark = if col.nullable { "?" } else { "" };
@@ -209,11 +210,12 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
     match nt {
         NativeType::Bigint => "bigint",
         NativeType::Integer => "integer",
+        NativeType::Smallint => "smallint",
         NativeType::Numeric | NativeType::NumericSized { .. } => "numeric",
         NativeType::Double => "double",
         NativeType::Real => "real",
         NativeType::Boolean => "boolean",
-        NativeType::Text => "text",
+        NativeType::Text | NativeType::TextSized(_) => "text",
         NativeType::Blob => "blob",
         NativeType::Bytea => "bytea",
         NativeType::Date => "date",

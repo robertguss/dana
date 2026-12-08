@@ -31,6 +31,7 @@ impl PostgresClient {
         let mut wire = PgWire::connect(uri)?;
         wire.send_startup(uri)?;
         complete_auth(&mut wire, uri)?;
+        wire.set_query_io_timeout(uri)?;
         let mut client = Self { wire };
         if let Some(ref sp) = uri.search_path {
             let mut parts = Vec::new();
@@ -334,6 +335,24 @@ pub(crate) fn query_postgres_source_in_tx(
     source: &Source,
     on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
 ) -> Result<(), String> {
+    scan_postgres_source_in_tx(client, table, source, Some(on_batch))
+}
+
+pub(crate) fn admit_postgres_source_in_tx(
+    client: &mut PostgresClient,
+    table: &str,
+    source: &Source,
+) -> Result<(), String> {
+    scan_postgres_source_in_tx(client, table, source, None)
+}
+
+fn scan_postgres_source_in_tx(
+    client: &mut PostgresClient,
+    table: &str,
+    source: &Source,
+    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<(), String>>,
+) -> Result<(), String> {
+    let emit = on_batch.is_some();
     let quoted_table = quote_pg_table_ref(table)?;
     let select_cols: Vec<String> = source
         .columns
@@ -341,42 +360,46 @@ pub(crate) fn query_postgres_source_in_tx(
         .map(|c| quote_sql_ident(&c.raw))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let key_logical = source
-        .keys
-        .first()
-        .cloned()
-        .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
-    let key_col_indices: Vec<usize> = key_logical
-        .iter()
-        .map(|name| {
-            source
-                .columns
-                .iter()
-                .position(|c| c.name == *name)
-                .ok_or_else(|| format!("missing key column '{name}'"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let sql = if emit {
+        let key_logical = source
+            .keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
+        let key_col_indices: Vec<usize> = key_logical
+            .iter()
+            .map(|name| {
+                source
+                    .columns
+                    .iter()
+                    .position(|c| c.name == *name)
+                    .ok_or_else(|| format!("missing key column '{name}'"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-    let order_parts: Vec<String> = key_col_indices
-        .iter()
-        .map(|&ci| {
-            let q = quote_sql_ident(&source.columns[ci].raw)?;
-            if source.columns[ci].ty.base == Base::Text {
-                Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
-            } else {
-                Ok(format!("{q} ASC NULLS LAST"))
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        let order_parts: Vec<String> = key_col_indices
+            .iter()
+            .map(|&ci| {
+                let q = quote_sql_ident(&source.columns[ci].raw)?;
+                if source.columns[ci].ty.base == Base::Text {
+                    Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
+                } else {
+                    Ok(format!("{q} ASC NULLS LAST"))
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
-    let sql = if order_parts.is_empty() {
-        format!("SELECT {} FROM {quoted_table}", select_cols.join(", "))
+        if order_parts.is_empty() {
+            format!("SELECT {} FROM {quoted_table}", select_cols.join(", "))
+        } else {
+            format!(
+                "SELECT {} FROM {quoted_table} ORDER BY {}",
+                select_cols.join(", "),
+                order_parts.join(", ")
+            )
+        }
     } else {
-        format!(
-            "SELECT {} FROM {quoted_table} ORDER BY {}",
-            select_cols.join(", "),
-            order_parts.join(", ")
-        )
+        format!("SELECT {} FROM {quoted_table}", select_cols.join(", "))
     };
 
     let tys: Vec<ScalarTy> = source.columns.iter().map(|c| c.ty).collect();
@@ -397,7 +420,7 @@ pub(crate) fn query_postgres_source_in_tx(
         .map(|c| Value(c.ty, Payload::None))
         .collect();
     let mut row_payloads = vec![Payload::None; source.columns.len()];
-    let mut bb = BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE);
+    let mut bb = emit.then(|| BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE));
     let mut checked = false;
 
     let (fields, _) = client.run_extended_query(&sql, &[], Some(&tys), |fields, raw_cells| {
@@ -446,11 +469,13 @@ pub(crate) fn query_postgres_source_in_tx(
                 return Err(format!("duplicate key in PostgreSQL source '{table}'"));
             }
         }
-        bb.push_payloads(&row_payloads);
-        if bb.is_full()
-            && let Some(batch) = bb.flush()
-        {
-            on_batch(batch)?;
+        if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch.as_deref_mut()) {
+            builder.push_payloads(&row_payloads);
+            if builder.is_full()
+                && let Some(batch) = builder.flush()
+            {
+                emit_fn(batch)?;
+            }
         }
         Ok(())
     })?;
@@ -458,8 +483,10 @@ pub(crate) fn query_postgres_source_in_tx(
     if !checked {
         validate_pg_result_schema(&fields, &tys)?;
     }
-    if let Some(batch) = bb.flush() {
-        on_batch(batch)?;
+    if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
+        && let Some(batch) = builder.flush()
+    {
+        emit_fn(batch)?;
     }
     Ok(())
 }

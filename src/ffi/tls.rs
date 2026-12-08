@@ -78,14 +78,36 @@ unsafe extern "C" {
     fn SSL_get_error(ssl: *const Ssl, ret: c_int) -> c_int;
 
     fn ERR_get_error() -> c_ulong;
+    fn ERR_peek_error() -> c_ulong;
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn __error() -> *mut c_int;
+}
+
+fn clear_os_errno() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *__errno_location() = 0;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *__error() = 0;
+    }
 }
 
 fn clear_openssl_errors() {
     while unsafe { ERR_get_error() } != 0 {}
 }
 
-fn drain_openssl_errors() -> String {
+fn drain_openssl_errors_opt() -> Option<String> {
     let mut parts = Vec::new();
     let mut buf = [0 as c_char; 256];
     loop {
@@ -99,22 +121,36 @@ fn drain_openssl_errors() -> String {
             .into_owned();
         parts.push(s);
     }
-    if parts.is_empty() {
-        "unknown OpenSSL error".to_owned()
-    } else {
-        parts.join("; ")
-    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn ssl_io_error_from_code(err_code: c_int, context: &str, os_err: io::Error) -> io::Error {
-    let detail = drain_openssl_errors();
+fn drain_openssl_errors() -> String {
+    drain_openssl_errors_opt().unwrap_or_else(|| "unknown OpenSSL error".to_owned())
+}
+
+fn ssl_io_error_from_code(
+    rc: c_int,
+    err_code: c_int,
+    context: &str,
+    os_err: io::Error,
+) -> io::Error {
+    let detail = drain_openssl_errors_opt();
     if err_code == SSL_ERROR_SYSCALL {
+        if let Some(ssl_detail) = detail {
+            return io::Error::other(format!("{context}: {ssl_detail}"));
+        }
+        if rc == 0 {
+            return io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{context}: unexpected TLS EOF"),
+            );
+        }
         if os_err.raw_os_error().unwrap_or(0) != 0 {
-            return io::Error::new(os_err.kind(), format!("{context}: {os_err} ({detail})"));
+            return io::Error::new(os_err.kind(), format!("{context}: {os_err}"));
         }
         return io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            format!("{context}: unexpected TLS EOF ({detail})"),
+            format!("{context}: unexpected TLS EOF"),
         );
     }
     if matches!(err_code, SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE) {
@@ -123,14 +159,19 @@ fn ssl_io_error_from_code(err_code: c_int, context: &str, os_err: io::Error) -> 
         }
         return io::Error::new(io::ErrorKind::WouldBlock, format!("{context}: would block"));
     }
-    io::Error::other(format!("{context} (ssl_err={err_code}): {detail}"))
+    let msg = detail.unwrap_or_else(|| "unknown OpenSSL error".to_owned());
+    io::Error::other(format!("{context} (ssl_err={err_code}): {msg}"))
 }
 
-fn should_retry_ssl(err_code: c_int, os_err: &io::Error) -> bool {
-    matches!(
-        err_code,
-        SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE | SSL_ERROR_SYSCALL
-    ) && os_err.kind() == io::ErrorKind::Interrupted
+fn should_retry_ssl(rc: c_int, err_code: c_int, os_err: &io::Error) -> bool {
+    if os_err.kind() != io::ErrorKind::Interrupted {
+        return false;
+    }
+    match err_code {
+        SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => true,
+        SSL_ERROR_SYSCALL => rc < 0 && unsafe { ERR_peek_error() } == 0,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,16 +371,22 @@ impl TlsStream {
 
             loop {
                 clear_openssl_errors();
+                clear_os_errno();
                 let conn_rc = unsafe { SSL_connect(ssl) };
                 if conn_rc == 1 {
                     break;
                 }
                 let os_err = io::Error::last_os_error();
                 let err_code = unsafe { SSL_get_error(ssl, conn_rc) };
-                if should_retry_ssl(err_code, &os_err) {
+                if should_retry_ssl(conn_rc, err_code, &os_err) {
                     continue;
                 }
-                let err = ssl_io_error_from_code(err_code, "TLS client handshake failed", os_err);
+                let err = ssl_io_error_from_code(
+                    conn_rc,
+                    err_code,
+                    "TLS client handshake failed",
+                    os_err,
+                );
                 unsafe { SSL_free(ssl) };
                 return Err(err);
             }
@@ -379,6 +426,7 @@ impl Read for TlsStream {
         let max_len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
             clear_openssl_errors();
+            clear_os_errno();
             let rc = unsafe { SSL_read(self.ssl, buf.as_mut_ptr().cast::<c_void>(), max_len) };
             if rc > 0 {
                 return Ok(rc as usize);
@@ -388,10 +436,15 @@ impl Read for TlsStream {
             if err_code == SSL_ERROR_ZERO_RETURN {
                 return Ok(0);
             }
-            if should_retry_ssl(err_code, &os_err) {
+            if should_retry_ssl(rc, err_code, &os_err) {
                 continue;
             }
-            return Err(ssl_io_error_from_code(err_code, "TLS read failed", os_err));
+            return Err(ssl_io_error_from_code(
+                rc,
+                err_code,
+                "TLS read failed",
+                os_err,
+            ));
         }
     }
 }
@@ -404,16 +457,22 @@ impl Write for TlsStream {
         let max_len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
             clear_openssl_errors();
+            clear_os_errno();
             let rc = unsafe { SSL_write(self.ssl, buf.as_ptr().cast::<c_void>(), max_len) };
             if rc > 0 {
                 return Ok(rc as usize);
             }
             let os_err = io::Error::last_os_error();
             let err_code = unsafe { SSL_get_error(self.ssl, rc) };
-            if should_retry_ssl(err_code, &os_err) {
+            if should_retry_ssl(rc, err_code, &os_err) {
                 continue;
             }
-            return Err(ssl_io_error_from_code(err_code, "TLS write failed", os_err));
+            return Err(ssl_io_error_from_code(
+                rc,
+                err_code,
+                "TLS write failed",
+                os_err,
+            ));
         }
     }
 

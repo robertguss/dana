@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::{
-    PostgresClient, query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
+    PostgresClient, admit_postgres_source_in_tx, query_postgres_source_in_tx,
+    query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
-    decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx, verify_sqlite_table_lock,
+    admit_sqlite_source_in_tx, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
+    verify_sqlite_table_lock,
 };
 use crate::db::sqlite_ext::query_sqlite_sql_group_in_tx;
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
 use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
-use crate::host::lock::EntryLock;
+use crate::host::lock::{EntryLock, NativeType};
 use crate::ir::{Field, Payload, ScalarTy, Source, Value};
 use crate::plan::SqlGroup;
 use crate::vm::batch::ColumnBatch;
@@ -108,13 +110,18 @@ pub(crate) struct DbReadSessions {
     admitted: RefCell<BTreeSet<usize>>,
 }
 
+pub(crate) struct DbTableTarget<'a> {
+    pub conn_name: &'a str,
+    pub table: &'a str,
+    pub binding: &'a DbBinding,
+    pub lock: &'a EntryLock,
+}
+
 impl DbReadSessions {
     pub fn read_source(
         &self,
-        conn_name: &str,
-        binding: &DbBinding,
-        table: &str,
-        lock: &EntryLock,
+        source_idx: usize,
+        target: DbTableTarget<'_>,
         source: &Source,
         on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -122,16 +129,21 @@ impl DbReadSessions {
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
-        let session = session(&mut guard, conn_name, binding)?;
-        session.ensure_verified(conn_name, &[(table, lock)])?;
+        let session = session(&mut guard, target.conn_name, target.binding)?;
+        session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
         match session {
             ReadSession::Sqlite { conn, .. } => {
-                query_sqlite_source_in_tx(conn, table, source, on_batch)
+                query_sqlite_source_in_tx(conn, target.table, source, on_batch)?;
             }
             ReadSession::Postgres { client, .. } => {
-                query_postgres_source_in_tx(client, table, source, on_batch)
+                query_postgres_source_in_tx(client, target.table, source, on_batch)?;
             }
         }
+        self.admitted
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database admission borrow".to_owned())?
+            .insert(source_idx);
+        Ok(())
     }
 
     pub fn execute_sql_group(
@@ -153,19 +165,25 @@ impl DbReadSessions {
             .admitted
             .try_borrow_mut()
             .map_err(|_| "re-entrant database admission borrow".to_owned())?;
-        for (table, source_idx) in &group.tables {
+        for (idx, (table, source_idx)) in group.tables.iter().enumerate() {
             if admitted.contains(source_idx) {
                 continue;
             }
             let source = sources
                 .get(*source_idx)
                 .ok_or_else(|| "SQL group references an unknown source".to_owned())?;
+            let lock = locks
+                .get(idx)
+                .map(|(_, lock)| *lock)
+                .ok_or_else(|| "SQL group missing table lock".to_owned())?;
             match session {
                 ReadSession::Sqlite { conn, .. } => {
-                    query_sqlite_source_in_tx(conn, table, source, &mut |_| Ok(()))?;
+                    admit_sqlite_source_in_tx(conn, table, source)?;
                 }
                 ReadSession::Postgres { client, .. } => {
-                    query_postgres_source_in_tx(client, table, source, &mut |_| Ok(()))?;
+                    if pg_table_needs_admission(source, lock) {
+                        admit_postgres_source_in_tx(client, table, source)?;
+                    }
                 }
             }
             admitted.insert(*source_idx);
@@ -264,4 +282,51 @@ impl DbReadSessions {
             }
         }
     }
+}
+
+fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
+    for col in &source.columns {
+        if col.predicate.is_some() {
+            return true;
+        }
+        let Some(col_lock) = lock.col(&col.raw) else {
+            return true;
+        };
+        let domain_total = matches!(
+            col_lock.native_type,
+            NativeType::Bigint
+                | NativeType::Integer
+                | NativeType::Smallint
+                | NativeType::Boolean
+                | NativeType::Text
+                | NativeType::TextSized(_)
+                | NativeType::Bytea
+        );
+        if !domain_total {
+            return true;
+        }
+    }
+    for key in &source.keys {
+        let raw_cols: BTreeSet<&str> = key
+            .iter()
+            .filter_map(|name| {
+                source
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| c.raw.as_str())
+            })
+            .collect();
+        if raw_cols.len() != key.len() {
+            return true;
+        }
+        let covered = lock
+            .keys
+            .iter()
+            .any(|lk| lk.iter().all(|c| raw_cols.contains(c.as_str())));
+        if !covered {
+            return true;
+        }
+    }
+    false
 }

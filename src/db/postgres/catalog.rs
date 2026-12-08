@@ -97,8 +97,10 @@ impl PostgresClient {
                     lk.name, live.type_oid, lk.native_type
                 ));
             }
-            if matches!(live.type_oid, oid::NUMERIC | oid::TIMESTAMPTZ)
-                && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
+            if matches!(
+                live.type_oid,
+                oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT
+            ) && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
             {
                 return Err(format!(
                     "PostgreSQL schema drift on '{table}.{}': type precision differs from schema.lock",
@@ -385,6 +387,9 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
     match (oid, modifier) {
         (oid::NUMERIC, m) if m >= 4 => {
             let packed = m - 4;
+            if (packed & 0xf800) != 0 {
+                return Err("invalid PostgreSQL numeric modifier".into());
+            }
             let precision = (packed >> 16) as u16;
             let scale = ((packed & 0x7ff) as i16 ^ 0x400) - 0x400;
             if !(1..=1000).contains(&precision) || !(-1000..=1000).contains(&scale) {
@@ -393,7 +398,15 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
             Ok(Some(NativeType::NumericSized { precision, scale }))
         }
         (oid::TIMESTAMPTZ, 0..=6) => Ok(Some(NativeType::TimestamptzSized(modifier as u8))),
-        (oid::NUMERIC | oid::TIMESTAMPTZ, m) if m != -1 => {
+        (oid::VARCHAR, m) if m >= 5 => {
+            let max_len = u32::try_from(m - 4)
+                .map_err(|_| "invalid PostgreSQL varchar modifier".to_owned())?;
+            if max_len > 10_485_760 {
+                return Err("unsupported PostgreSQL varchar modifier".into());
+            }
+            Ok(Some(NativeType::TextSized(max_len)))
+        }
+        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT, m) if m != -1 => {
             Err("invalid PostgreSQL type modifier".into())
         }
         _ => Ok(native_type_from_pg_oid(oid)),

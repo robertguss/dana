@@ -3,7 +3,7 @@
 use crate::db::postgres::PostgresClient;
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
-use crate::host::lock::{EntryLock, NativeType};
+use crate::host::lock::EntryLock;
 use crate::ir::Field;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use std::collections::BTreeSet;
@@ -46,15 +46,7 @@ impl PostgresUpsertTx {
             let target = lock.col(&f.name).ok_or_else(|| {
                 format!("db_upsert column '{}' is missing from schema.lock", f.name)
             })?;
-            let would_narrow = match target.native_type {
-                NativeType::Real => true,
-                NativeType::TimestamptzSized(precision) => precision < 6,
-                NativeType::NumericSized { precision, scale } => {
-                    scale < 18 || i32::from(precision) - i32::from(scale) < 21
-                }
-                _ => false,
-            };
-            if would_narrow {
+            if target.native_type.narrows_postgres_write() {
                 return Err(format!(
                     "PostgreSQL db_upsert target '{table}.{}' cannot store the full Dana value domain",
                     f.name

@@ -15,7 +15,7 @@ use crate::ir::{
 use crate::oracle::observer::render as observer_render;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::runtime::args::{RunConfig, parse_dry_run_args};
-use crate::runtime::db_session::DbReadSessions;
+use crate::runtime::db_session::{DbReadSessions, DbTableTarget};
 use crate::runtime::preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
@@ -420,7 +420,7 @@ fn compute_readonly_upsert_diff(
 impl LiveHost for DryRunHost<'_> {
     fn read_source(
         &self,
-        _source_idx: usize,
+        source_idx: usize,
         source: &Source,
         opt: &ParquetScanOpt,
         callbacks: SourceCallbacks<'_>,
@@ -475,8 +475,17 @@ impl LiveHost for DryRunHost<'_> {
                         "missing schema.lock entry for '{conn}.{table}'"
                     )));
                 };
-                self.db_sessions
-                    .read_source(conn, binding, table, entry_lock, source, sinks.on_ok)
+                self.db_sessions.read_source(
+                    source_idx,
+                    DbTableTarget {
+                        conn_name: conn,
+                        table,
+                        binding,
+                        lock: entry_lock,
+                    },
+                    source,
+                    sinks.on_ok,
+                )
             }
         };
 

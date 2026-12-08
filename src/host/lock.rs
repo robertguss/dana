@@ -13,12 +13,14 @@ pub enum DbEngine {
 pub enum NativeType {
     Bigint,
     Integer,
+    Smallint,
     Numeric,
     NumericSized { precision: u16, scale: i16 },
     Double,
     Real,
     Boolean,
     Text,
+    TextSized(u32),
     Blob,
     Bytea,
     Date,
@@ -30,15 +32,27 @@ pub enum NativeType {
 impl NativeType {
     pub fn base(self) -> Base {
         match self {
-            Self::Bigint | Self::Integer => Base::Int,
+            Self::Bigint | Self::Integer | Self::Smallint => Base::Int,
             Self::Numeric | Self::NumericSized { .. } => Base::Decimal,
             Self::Double | Self::Real => Base::Float,
             Self::Boolean => Base::Bool,
-            Self::Text => Base::Text,
+            Self::Text | Self::TextSized(_) => Base::Text,
             Self::Blob | Self::Bytea => Base::Bytes,
             Self::Date => Base::Date,
             Self::Timestamptz | Self::TimestamptzSized(_) => Base::Timestamp,
             Self::DurationUs => Base::Duration,
+        }
+    }
+
+    #[must_use]
+    pub fn narrows_postgres_write(self) -> bool {
+        match self {
+            Self::Integer | Self::Smallint | Self::Real | Self::TextSized(_) => true,
+            Self::TimestamptzSized(precision) => precision < 6,
+            Self::NumericSized { precision, scale } => {
+                scale < 18 || i32::from(precision) - i32::from(scale) < 21
+            }
+            _ => false,
         }
     }
 }
@@ -395,6 +409,7 @@ fn parse_native_type(
     let nt = match ty {
         "bigint" => NativeType::Bigint,
         "integer" => NativeType::Integer,
+        "smallint" => NativeType::Smallint,
         "numeric" => NativeType::Numeric,
         "double" => NativeType::Double,
         "real" => NativeType::Real,
@@ -423,6 +438,12 @@ fn parse_native_type(
             return Err(HostError::new(
                 s.line,
                 "native type 'bytea' is not valid in sqlite lock entry (use 'blob')",
+            ));
+        }
+        (Some(DbEngine::Sqlite) | None, NativeType::Smallint) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'smallint' is only valid in postgres lock entries",
             ));
         }
         _ => {}
@@ -456,6 +477,17 @@ fn parse_native_type(
                 }
                 NativeType::TimestamptzSized(precision as u8)
             }
+            NativeType::Text => {
+                s.skip_hspace();
+                let max_len = s.read_pos_usize()?;
+                if max_len > 10_485_760 {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL text length modifier out of range",
+                    ));
+                }
+                NativeType::TextSized(max_len as u32)
+            }
             _ => {
                 return Err(HostError::new(
                     s.line,
@@ -472,13 +504,25 @@ fn parse_native_type(
 
 fn read_pg_type_modifier(s: &mut Scanner<'_>) -> Result<i16, HostError> {
     s.skip_hspace();
+    let neg = s.eat_byte(b'-');
     let start = s.pos;
-    s.eat_byte(b'-');
     while s.peek_byte().is_some_and(|b| b.is_ascii_digit()) {
         s.pos += 1;
     }
-    s.src[start..s.pos]
-        .parse()
+    let digits = &s.src[start..s.pos];
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) || (neg && digits == "0")
+    {
+        return Err(HostError::new(
+            s.line,
+            "expected canonical PostgreSQL type modifier integer",
+        ));
+    }
+    let raw = if neg {
+        &s.src[start - 1..s.pos]
+    } else {
+        digits
+    };
+    raw.parse()
         .map_err(|_| HostError::new(s.line, "expected PostgreSQL type modifier integer"))
 }
 
