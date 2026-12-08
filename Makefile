@@ -5,7 +5,7 @@ grammar:
 	mkdir -p build/grammar
 	$(BISON) -Wall -Werror -d -o build/grammar/parser.c grammar/dana.y
 	$(CC) -std=c17 -Wall -Wextra -Werror -O2 -Igrammar -Ibuild/grammar build/grammar/parser.c grammar/lexer.c grammar/main.c -o build/grammar/parse
-	python3 grammar/check.py
+	python3 -B grammar/check.py
 
 clean:
 	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
@@ -22,10 +22,10 @@ formal: lean-bin
 	awk '/^\(dana-ir 2.0 / {print; exit}' docs/CORE-IR.md > build/truth.ir
 	formal/.lake/build/bin/danacore check build/truth.ir
 	formal/.lake/build/bin/danacore fmt build/truth.ir | cmp build/truth.ir -
-	python3 tests/audit_formal.py
+	python3 -B tests/audit_formal.py
 
 oracle: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
@@ -50,7 +50,7 @@ check-phase1: grammar formal oracle
 check-phase2: grammar formal oracle frontend
 
 check-phase3: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
@@ -59,10 +59,10 @@ check-phase3: lean-bin
 	cargo test --locked --test fuzz_parsers
 	cargo test --locked --test vm_differential
 	cargo test --locked --test run_e2e
-	python3 tests/bench_streaming.py
+	python3 -B tests/bench_streaming.py
 
 check-phase4: lean-bin
-	python3 tests/audit_sources.py
+	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps

@@ -58,3 +58,12 @@ jobs:
       - run: cargo test --locked --doc
       - run: python3 -B tests/bench_streaming.py
       - run: python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
+  macos:
+    runs-on: macos-15
+    env:
+      DANA_REQUIRE_BISON: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install bison zstd openssl@3 pkg-config
+      - run: make grammar CC=clang
+      - run: cargo test --locked --lib --test mcp_firewall --test preview_leaks --test dos_regressions --test run_e2e --test frontend_grammar

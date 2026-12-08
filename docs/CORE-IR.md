@@ -115,7 +115,7 @@ Code = invalid | denied | shape | decode | constraint | duplicate | arithmetic
      | validation | pivot | assertion
 ```
 
-Context gives effective minimum, manual prohibition, export switch, typed host grants keyed by `Target`, approved releases `(PlanIdx, reason, tags)`, and host-approved genuinely coarser generalized grouping keys `(PlanIdx, [col])` after host verification. The host first verifies `schema.lock` floors, destination permissions, release bindings and credentials against the program. Pass only the resulting effective grants. Sort grants, approvals, coarser-domain entries, shuffle entries and `MacEntry` sets canonically. Each source needs one `rows-input` in index order. A mismatched index yields `invalid`. Invalid gives logical column and shape/decode code. Never supply already accepted constraint verdicts. The first environment supplies live synthetic inputs. Each remaining environment in test order supplies exactly its accessed fake sources in source index order (plus `MacEntry` digests computed by the harness from `Fake.secret` keys) and identity test permutations. Check `rows-input` against evaluated `Fake.rows` fixtures. Environment tails supply: (1) shuffle permutations keyed by `(PlanIdx, bag_length)` mapping each evaluated bag size to a checked bijection `[U]` on `0..n-1` (independent of hidden row counts across compared runs), and (2) keyed PRF digests `MacEntry = (key_name, version, field, typed_value, 32-byte_digest)` independent of row index, rejecting duplicate conflicting keys or missing entries. Production computes MACs privately. Compare deterministic pure results on identical environments. Results list all closed plans in index order, intents by sink index and one conjunction per test. Evaluate only assertion dependencies and their simulated sink projections within each test. First failure wins in check, source, plan, sink, test order, then row and argument order. Map malformed wire to invalid, authority to denied, key collision to duplicate, token failure to validation, invalid pivot to pivot and failed expectation to assertion. Static rejection has bottom outcome when independent of data.
+Context gives effective minimum, manual prohibition, export switch, typed host grants keyed by `Target`, approved releases `(PlanIdx, reason, tags)`, and host-approved genuinely coarser generalized grouping keys `(PlanIdx, [col])` after host verification. The host first verifies `schema.lock` floors, destination permissions, release bindings and credentials against the program. Pass only the resulting effective grants. Sort grants, approvals, coarser-domain entries, shuffle entries and `MacEntry` sets canonically. Each source needs one `rows-input` in index order. A mismatched index yields `invalid`. Invalid gives logical column and shape/decode code. Never supply already accepted constraint verdicts. The first environment supplies live synthetic inputs. Each remaining environment in test order supplies exactly its accessed fake sources in source index order (plus `MacEntry` digests computed by the harness from `Fake.secret` keys) and identity test permutations. Check `rows-input` against evaluated `Fake.rows` fixtures. Environment tails supply: (1) shuffle permutations keyed by `(PlanIdx, bag_length)` mapping each evaluated bag size to a checked bijection `[U]` on `0..n-1` (independent of hidden row counts across compared runs), and (2) keyed PRF digests `MacEntry = (key_name, version, field, typed_value, 32-byte_digest)` independent of row index, rejecting duplicate conflicting keys or missing entries. Production computes MACs privately. Compare deterministic pure results on identical environments. Results list all closed plans in index order, intents by sink index and one conjunction per test. Live execution (`execute_live_program`) and SQL pushdown (`analyze_program`) evaluate only sink-reachable plans (`sink_steps`), whereas `oracle::eval` and Lean evaluate all closed plans. Evaluate only assertion dependencies and their simulated sink projections within each test. First failure wins in check, source, plan, sink, test order, then row and argument order. Map malformed wire to invalid, authority to denied, key collision to duplicate, token failure to validation, invalid pivot to pivot and failed expectation to assertion. Static rejection has bottom outcome when independent of data.
 
 Host approval digest is SHA-256 over the canonical Program message with conservative pre-clearance annotations (all requested release nodes retained, no discretionary subtraction, mandatory constant erasure applied). Compute before checking destination admissibility, then recompute annotations under actual approvals. Require a separate immutable host binding of digest to versions, destinations, credential identities, review budget and policy snapshot. Never hash secrets into agent-visible output.
 
@@ -139,11 +139,14 @@ Interpretation includes pre-bound sink targets and their interpreting arguments.
 
 ## Live source admission
 
-A live SQL group first decodes and admits every source used by the group in
-the same read transaction. Admission checks the locked catalog, decoded value
-domains, constraints and actual keys. Successful admissions may be reused by
-later groups in that snapshot. The filter, join or reduction inside the pushed
-statement cannot substitute for source admission.
+A live SQL group first verifies and admits every source used by the group in
+the same read transaction. Unordered DB admission validates the locked catalog,
+decoded value domains, constraints and actual keys without `ORDER BY` or full
+in-memory buffering. PostgreSQL tables whose columns are all domain-total with
+no schema `where` predicates and lock-verified keys satisfy admission via
+catalog verification. Successful admissions are reused by later groups in that
+snapshot. The filter, join or reduction inside the pushed statement cannot
+substitute for source admission.
 
 The Parquet source reader decodes each declared column and sends every row
 through admission before projecting the accepted output. Live scans apply
@@ -151,30 +154,48 @@ predicates in the VM. The lower-level format reader can use row-group statistics
 only with an explicit type-defined column order. Catalog verification and
 Parquet metadata checks alone do not establish that the values are admissible.
 
+PostgreSQL `bpchar` (`char(n)`) is rejected. PostgreSQL `db_upsert` rejects
+physical column types that can silently narrow Dana domains (`integer`,
+`smallint`, `real`, `text(n)`, `timestamptz(p)` with `p < 6`, and
+`numeric(p, s)` with `s < 18` or `p - s < 21`) both statically during check and
+at upsert start.
+
 SQLite connections bound to the same canonical path share a read snapshot.
 Runtime preflight rejects multiple write sinks targeting one physical SQLite
 file, including aliases. It also rejects distinct paths to the same file
 because SQLite's journal path depends on the filename. A single read-and-upsert
-job releases its read session before the write commits.
+job verifies schema and row constraints during the read pass and defers its
+write transaction until the read session has closed.
 
 ## Compiler resource bounds
 
-The resolver limits a program to 4,096 top-level declarations and walks the helper
-and pipeline dependency graphs with explicit stacks. During lowering, expanded
-helper arguments carry their node counts. Inlining charges the cost of constructing
-and copying expression nodes before allocation. The expression budget is 16,384
-nodes and the shared lowering budget is 262,144 nodes, including work on discarded
-arguments and template checks. Both syntactic and expanded expression depth are
-bounded at 40. These are conservative work limits.
+The lexer caps input at 131,072 tokens and the parser caps syntax trees at
+65,536 AST nodes. The resolver limits a program to 4,096 top-level declarations
+and walks the helper and pipeline dependency graphs with explicit stacks. During
+lowering, an explicit work stack expands pipelines up to depth 64 and 4,096
+pipeline calls, and caps emitted plans at 16,384 nodes. Expanded helper
+arguments carry both node counts and payload byte sizes, charging the cost of
+constructing and copying expression nodes and payloads before allocation. The
+expression budget is 16,384 nodes and 1 MiB of payload bytes, and the shared
+lowering budget is 262,144 nodes and 8 MiB of payload bytes, including work on
+discarded arguments and template checks. Both syntactic and expanded expression
+depth are bounded at 40. The formatter writes expressions in O(N) streaming
+order, and the live VM collapses unary pipelines iteratively with a depth-32
+materialization boundary for nested branching consumers.
 
-The `dana mcp` CLI runs `check`, `explain` and `test` in a fresh worker for each
-request. The broker opens the workspace file and sends its bytes along with the
-policy and lock snapshots read at startup, capped at 16 MiB combined. The worker takes no data paths or
-credential bindings and starts with an empty environment. Its launcher requires
-a system shell that supports the virtual-memory limit, set to 512 MiB. The broker
-enforces a five-second wall-clock limit and caps the worker response at 4 MiB.
-Worker failures return a fixed JSON-RPC error. The broker retains its normal
-response filtering for successful exchanges and authoring diagnostics.
+The `dana mcp` CLI runs `check`, `explain`, `test`, and the compilation phase of
+`dry_run` in a fresh worker for each request. The broker opens the workspace
+file and sends its bytes along with the policy and lock snapshots read at
+startup, capped at 16 MiB combined. The worker takes no data paths or credential
+bindings and runs with a stripped environment that retains only minimal loader
+and locale variables (`PATH`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`,
+`DYLD_FALLBACK_LIBRARY_PATH`, `TZ`, `LC_ALL`, `LANG`). On Linux the launcher
+applies a best-effort 512 MiB virtual-memory cap; on macOS it executes the
+worker directly without `ulimit -v`. The broker enforces a five-second
+wall-clock limit, caps worker output at 4 MiB, and caps every JSON-RPC response
+line below 1 MiB. Worker failures return a fixed JSON-RPC error. Protected
+`dry_run` requests return a fixed acknowledgement immediately after static
+preflight without reading source data.
 
-These worker bounds cover the three offline CLI broker tools. The in-process
-library interface and live `dry_run` do their own work in the caller's process.
+These worker bounds cover the MCP broker CLI. The in-process library interface
+performs compilation in the caller's process.

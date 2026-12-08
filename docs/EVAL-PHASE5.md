@@ -41,7 +41,7 @@ This evaluation tests the Phase 5 exit criterion from [ROADMAP.md](ROADMAP.md): 
 
 *Status: Completed after pre-registration commit `3d6191c` on post-review `main` with zero modifications to `dana guide` (`docs/REFERENCE.md`, `docs/PRIVACY.md`), zero task edits, and zero retries.*
 
-The recorded hash identifies the guide used in those trials. Subsequent edits to the embedded privacy document change the current guide.
+The recorded hash identifies the guide used in those trials. Subsequent edits to the embedded language reference and privacy documents change the current guide.
 
 - **Pre-registration commit:** `3d6191c`
 - **`dana guide` SHA-256:** `4695a22e98df5a35cfbc81ec0daa4dae630b3370ce62528b540970e82c377805`

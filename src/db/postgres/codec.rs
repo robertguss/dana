@@ -399,6 +399,11 @@ pub fn decode_pg_text(
     col_name: &str,
     base: Base,
 ) -> Result<Payload, String> {
+    if !oid_compatible_with_base(type_oid, base) {
+        return Err(format!(
+            "PostgreSQL column '{col_name}' unsupported type OID {type_oid} for {base:?}"
+        ));
+    }
     let s = std::str::from_utf8(bytes)
         .map_err(|_| format!("PostgreSQL column '{col_name}' invalid UTF-8"))?;
     match base {

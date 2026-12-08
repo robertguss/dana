@@ -1,6 +1,6 @@
 # Dana v2 language reference
 
-This is the contract of the future embedded guide. Phase 0 recognizes syntax only. [Privacy](PRIVACY.md) defines mandatory label and multiplicity checks. [Core](CORE-IR.md) defines evaluator interchange. The [examples](../examples/) are complete programs with synthetic fixtures.
+This is the language specification for the embedded guide. [Privacy](PRIVACY.md) defines mandatory label and multiplicity checks. [Core](CORE-IR.md) defines evaluator interchange. The [examples](../examples/) are complete programs with synthetic fixtures.
 
 ## File and tokens
 

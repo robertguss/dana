@@ -254,23 +254,28 @@ def main() -> int:
                 pf.seek(-4, os.SEEK_END)
                 if pf.read(4) != b"PAR1":
                     raise AssertionError("missing PAR1 footer")
-            if shutil.which("duckdb") and n == SCALES[-1]:
-                duck = subprocess.run(
-                    [
-                        "duckdb",
-                        ":memory:",
-                        "-csv",
-                        "-noheader",
-                        "-c",
-                        f"SELECT count(*) FROM read_parquet('{out_parq}')",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                if int(duck.stdout.strip()) != n // 2:
+            if n == SCALES[-1]:
+                if shutil.which("duckdb"):
+                    duck = subprocess.run(
+                        [
+                            "duckdb",
+                            ":memory:",
+                            "-csv",
+                            "-noheader",
+                            "-c",
+                            f"SELECT count(*) FROM read_parquet('{out_parq}')",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    if int(duck.stdout.strip()) != n // 2:
+                        raise AssertionError(
+                            f"DuckDB row count mismatch at {n}: {duck.stdout.strip()}"
+                        )
+                elif os.environ.get("DANA_REQUIRE_PARQUET_INTEROP") == "1":
                     raise AssertionError(
-                        f"DuckDB row count mismatch at {n}: {duck.stdout.strip()}"
+                        "DANA_REQUIRE_PARQUET_INTEROP=1 requires duckdb on PATH"
                     )
             out_parq.unlink()
             (work / f"in_{n}.parquet").unlink()

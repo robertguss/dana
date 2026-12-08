@@ -5,9 +5,10 @@ use crate::helpers::temp_dir;
 use dana::db::postgres::upsert::PostgresUpsertTx;
 use dana::db::{SqlParam, parse_postgres_uri, postgres::PostgresClient};
 use dana::ffi::{SqliteConn, SqliteOpenMode, StepResult};
+use dana::frontend::check_source;
 use dana::host::{lock::parse_lock, lock_fmt::format_lock, policy::parse_policy};
 use dana::ir::{Base, ColGrain, Field, Gen, Label, Payload, Risk, ScalarTy, Trust};
-use dana::runtime::{RunConfig, run_with_config};
+use dana::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use dana::vm::batch::BatchBuilder;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -280,6 +281,195 @@ fn postgres_read_timeout_cancels_the_server_query() -> Result<(), Box<dyn Error>
             "server query is still active"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_non_strict_invalid_cell_fails_under_pushed_count_and_vm() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("sqlite_nonstrict_admit")?;
+    let db_path = dir.join("nonstrict.sqlite");
+    let conn = SqliteConn::open_nofollow(
+        db_path.to_str().ok_or("utf8")?,
+        SqliteOpenMode::ReadWriteCreate,
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY NOT NULL, v INTEGER NOT NULL);\
+         INSERT INTO items VALUES (1, 'bad');",
+    )?;
+    let lock = parse_lock(
+        b"database Store sqlite\n\
+          table \"items\" {\n\
+            row []\n\
+            order []\n\
+            id: bigint []\n\
+            v: bigint []\n\
+            key(.id)\n\
+          }\n",
+    )?;
+    let policy = parse_policy(b"allow read db Store \"items\" []\n")?;
+    let job = dir.join("cnt.dana");
+    fs::write(
+        &job,
+        "schema Item { id: Int v: Int key(.id) }\n\
+         source s = db(Store, \"items\") as Item\n\
+         pipeline p = s |> summarize(n: count())\n\
+         sink out = stdout from p\n",
+    )?;
+    let cfg = RunConfig {
+        file: job,
+        policy,
+        lock: Some(lock),
+        root: None,
+        db_bindings: BTreeMap::from([("Store".into(), db_path.to_string_lossy().into_owned())]),
+        secret_files: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: dana::formats::parquet::ParquetCompression::Zstd,
+    };
+    let pushed_err = run_with_config_opts(&cfg, true)
+        .err()
+        .ok_or("pushed COUNT(*) must reject non-INTEGER value")?;
+    let vm_err = run_with_config_opts(&cfg, false)
+        .err()
+        .ok_or("VM COUNT(*) must reject non-INTEGER value")?;
+    assert!(pushed_err.contains("expected INTEGER"), "{pushed_err}");
+    assert!(vm_err.contains("expected INTEGER"), "{vm_err}");
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("sqlite_large_same_db")?;
+    let db_path = dir.join("large.sqlite");
+    let conn = SqliteConn::open_nofollow(
+        db_path.to_str().ok_or("utf8")?,
+        SqliteOpenMode::ReadWriteCreate,
+    )?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=DELETE;\
+         CREATE TABLE src (id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL);\
+         CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL);",
+    )?;
+    let big = "x".repeat(1024);
+    conn.execute_batch("BEGIN")?;
+    {
+        let mut ins = conn.prepare("INSERT INTO src (id, payload) VALUES (?1, ?2)")?;
+        for id in 1..=3_600i64 {
+            ins.bind_int64(1, id)?;
+            ins.bind_text(2, &big)?;
+            assert_eq!(ins.step()?, StepResult::Done);
+            ins.reset()?;
+            ins.clear_bindings()?;
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+
+    let lock = parse_lock(
+        b"database Store sqlite\n\
+          table \"dst\" {\n\
+            row []\n\
+            order []\n\
+            id: bigint []\n\
+            payload: text [trusted]\n\
+            key(.id)\n\
+          }\n\
+          table \"src\" {\n\
+            row []\n\
+            order []\n\
+            id: bigint []\n\
+            payload: text [trusted]\n\
+            key(.id)\n\
+          }\n",
+    )?;
+    let policy = parse_policy(
+        b"allow read db Store \"src\" []\n\
+          allow write db Store \"dst\" []\n",
+    )?;
+    let job = dir.join("copy.dana");
+    fs::write(
+        &job,
+        "schema Row { id: Int payload: Text key(.id) }\n\
+         source s = db(Store, \"src\") as Row\n\
+         pipeline p = s\n\
+         sink out = db_upsert(Store, \"dst\", key: .id, allows: []) from p\n",
+    )?;
+    let cfg = RunConfig {
+        file: job,
+        policy,
+        lock: Some(lock),
+        root: None,
+        db_bindings: BTreeMap::from([("Store".into(), db_path.to_string_lossy().into_owned())]),
+        secret_files: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: dana::formats::parquet::ParquetCompression::Zstd,
+    };
+    run_with_config(&cfg)?;
+    let mut cnt = conn.prepare("SELECT COUNT(*) FROM dst")?;
+    assert_eq!(cnt.step()?, StepResult::Row);
+    assert_eq!(cnt.column_int64(0), 3_600);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn postgres_static_narrowing_and_noncanonical_lock_modifiers_are_rejected()
+-> Result<(), Box<dyn Error>> {
+    let policy = parse_policy(
+        b"allow read db Store \"src\" []\n\
+          allow write db Store \"dst\" []\n",
+    )?;
+    for (lock_type, dana_type, allowed) in [
+        ("bigint", "Int", true),
+        ("integer", "Int", false),
+        ("smallint", "Int", false),
+        ("double", "Float", true),
+        ("real", "Float", false),
+        ("text", "Text", true),
+        ("text(64)", "Text", false),
+        ("timestamptz", "Timestamp", true),
+        ("timestamptz(6)", "Timestamp", true),
+        ("timestamptz(3)", "Timestamp", false),
+        ("numeric", "Decimal", true),
+        ("numeric(39,18)", "Decimal", true),
+        ("numeric(38,18)", "Decimal", false),
+        ("numeric(20,2)", "Decimal", false),
+    ] {
+        let trust = if dana_type == "Text" { "trusted" } else { "" };
+        let lock_txt = format!(
+            "database Store postgres\n\
+             table \"dst\" {{\n  row []\n  order []\n  id: bigint []\n  v: {lock_type} [{trust}]\n  key(.id)\n}}\n\
+             table \"src\" {{\n  row []\n  order []\n  id: bigint []\n  v: {lock_type} [{trust}]\n  key(.id)\n}}\n"
+        );
+        let lock = parse_lock(lock_txt.as_bytes())?;
+        let src = format!(
+            "schema R {{ id: Int v: {dana_type} key(.id) }}\n\
+             source s = db(Store, \"src\") as R\n\
+             sink out = db_upsert(Store, \"dst\", key: .id, allows: []) from s\n"
+        );
+        let res = check_source(src.as_bytes(), &policy, Some(&lock));
+        assert_eq!(
+            res.is_ok(),
+            allowed,
+            "lock_type={lock_type} expected allowed={allowed}, got {res:?}"
+        );
+    }
+
+    for bad_mod in [
+        "numeric(-0,2)",
+        "numeric(00,2)",
+        "timestamptz(-0)",
+        "text(00)",
+        "text(0)",
+    ] {
+        let bad_lock = format!(
+            "database Store postgres\n\
+             table \"t\" {{\n  row []\n  order []\n  id: bigint []\n  v: {bad_mod} []\n  key(.id)\n}}\n"
+        );
+        assert!(
+            parse_lock(bad_lock.as_bytes()).is_err(),
+            "expected non-canonical lock modifier '{bad_mod}' to fail"
+        );
     }
     Ok(())
 }
