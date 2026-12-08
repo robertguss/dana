@@ -2,7 +2,7 @@
 
 Agents write declarative data pipelines. Humans review the input schemas, destinations and permissions. Dana checks confidentiality and integrity labels and filters agent-facing previews and MCP responses. Regulated use depends on host isolation and release review.
 
-Dana `0.8.0` implements a zero-conflict grammar, a zero-crate Rust frontend, typed Core IR, and a pipelined batch VM. It handles CSV/TSV, JSON/JSONL, flat Parquet, SQLite 3.54.1, and PostgreSQL, with parameterized SQL pushdown for supported plans. Lean 4 checks four theorems about the pure model under explicit premises. The [guarantee ledger](docs/GUARANTEE-LEDGER.md) describes what the proofs, implementation, and test suite cover.
+Dana `0.8.1` implements a zero-conflict grammar, a zero-crate Rust frontend, typed Core IR, and a pipelined batch VM. It handles CSV/TSV, JSON/JSONL, flat Parquet, SQLite 3.54.1, and PostgreSQL, with parameterized SQL pushdown for supported plans. Lean 4 checks four theorems about the pure model under explicit premises. The [guarantee ledger](docs/GUARANTEE-LEDGER.md) describes what the proofs, implementation, and test suite cover.
 
 ```dana
 schema Expense { amount: Decimal }
