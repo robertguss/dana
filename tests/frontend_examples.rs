@@ -57,7 +57,15 @@ fn examples_check_test_format_and_match_lean_parity() -> Result<(), String> {
         let raw = fs::read(path).map_err(|e| e.to_string())?;
         let unit = check_source(&raw, &pol, Some(&lock))
             .map_err(|d| format!("{path}: {}", d.render(None)))?;
-        check(&unit.program, Some(&unit.context))
+        assert!(!unit.context.export_enabled, "{path} must be fail-closed");
+        assert_eq!(
+            check(&unit.program, Some(&unit.context)).is_err(),
+            expect_protected,
+            "{path} default context export gate"
+        );
+        let mut export_ctx = unit.context.clone();
+        export_ctx.export_enabled = true;
+        check(&unit.program, Some(&export_ctx))
             .map_err(|c| format!("{path} ir check failed: {c:?}"))?;
 
         let summary = run_tests(&raw, &pol, Some(&lock))
