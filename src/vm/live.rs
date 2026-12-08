@@ -7,15 +7,19 @@ use crate::plan::PlanAnalysis;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
-use crate::vm::plan_exec::{LiveHost, LiveSinkWriter, SourceCallbacks, build_step_consumer};
+use crate::vm::plan_exec::{
+    LiveHost, LiveSinkWriter, SourceCallbacks, build_unary_stage, compute_effective_tys,
+};
 use crate::vm::rel::{RightJoinIndex, col_indices, col_pos, eval_sort, eval_wider, eval_window};
 use crate::vm::stream::{
-    BatchConsumer, MacLookup, ProjectConsumer, SummarizeConsumer, TeeConsumer, VmError,
+    BatchConsumer, ChainConsumer, MacLookup, SummarizeConsumer, TeeConsumer, UnaryStage, VmError,
     push_batches_through,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+const MAX_CONSUMER_DEPTH: usize = 32;
 
 struct LiveSinkConsumer {
     writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
@@ -259,7 +263,7 @@ pub fn execute_live_program(
             continue;
         }
         if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
-            let mut downstream = ctx.build_downstream(i)?;
+            let mut downstream = ctx.build_downstream(i, 0)?;
             let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
             host.execute_sql_group(group, &mut push)?;
             downstream.finish()?;
@@ -294,7 +298,7 @@ pub fn execute_live_program(
                 let mut ok_consumer: Option<Box<dyn BatchConsumer>> = if ok_steps.is_empty() {
                     None
                 } else if ok_steps.len() == 1 {
-                    Some(ctx.build_downstream(ok_steps[0])?)
+                    Some(ctx.build_downstream(ok_steps[0], 0)?)
                 } else {
                     Some(Box::new(MatCollectConsumer::new(Rc::clone(
                         &ok_slot_collect,
@@ -304,7 +308,7 @@ pub fn execute_live_program(
                 let mut bad_consumer: Option<Box<dyn BatchConsumer>> = if bad_steps.is_empty() {
                     None
                 } else if bad_steps.len() == 1 {
-                    Some(ctx.build_downstream(bad_steps[0])?)
+                    Some(ctx.build_downstream(bad_steps[0], 0)?)
                 } else {
                     Some(Box::new(MatCollectConsumer::new(Rc::clone(
                         &bad_slot_collect,
@@ -465,15 +469,15 @@ pub fn execute_live_program(
             op if is_stream_unary(op) => {
                 let parent = op.parents()[0];
                 let up = ctx.input_batches(parent, i)?;
-                let next = ctx.build_downstream(i)?;
-                let consumer = build_step_consumer(
+                let stage = build_unary_stage(
                     op,
                     &eff_tys[parent],
                     &eff_tys[i],
                     ctx.mac_lookup(),
                     batch_size,
-                    next,
                 )?;
+                let next = ctx.build_downstream(i, 0)?;
+                let consumer = ChainConsumer::wrap(stage.into_iter().collect(), next);
                 push_batches_through(&up, consumer)?;
             }
             _ => return Err(VmError::Code(Code::Invalid)),
@@ -516,7 +520,10 @@ fn make_sink_consumer(
     if step_ty.names() == sink_ty.names() {
         Ok(base)
     } else {
-        Ok(Box::new(ProjectConsumer::new(step_ty, sink_ty, base)?))
+        Ok(ChainConsumer::wrap(
+            vec![UnaryStage::project(step_ty, sink_ty)?],
+            base,
+        ))
     }
 }
 
@@ -584,27 +591,74 @@ impl BuildCtx<'_> {
         batches.ok_or(VmError::Code(Code::Invalid))
     }
 
-    fn build_downstream(&mut self, step: usize) -> Result<Box<dyn BatchConsumer>, VmError> {
-        self.step_done[step] = true;
+    fn build_downstream(
+        &mut self,
+        step: usize,
+        depth: usize,
+    ) -> Result<Box<dyn BatchConsumer>, VmError> {
+        let mut stages: Vec<UnaryStage> = Vec::new();
+        let mut cur = step;
+        loop {
+            self.step_done[cur] = true;
+            if self.must_mat[cur] || !self.step_sinks[cur].is_empty() {
+                break;
+            }
+            let mut single_next: Option<usize> = None;
+            let mut count = 0usize;
+            for &next_pi in &self.step_consumers[cur] {
+                if self.step_done[next_pi]
+                    || self
+                        .sql_plan
+                        .is_some_and(|a| a.group_for_root(next_pi).is_some())
+                {
+                    continue;
+                }
+                count += 1;
+                if count == 1 {
+                    single_next = Some(next_pi);
+                } else {
+                    break;
+                }
+            }
+            if count == 1
+                && let Some(next_pi) = single_next
+                && is_stream_unary(&self.p.plans[next_pi].1)
+            {
+                if let Some(stage) = build_unary_stage(
+                    &self.p.plans[next_pi].1,
+                    &self.eff_tys[cur],
+                    &self.eff_tys[next_pi],
+                    self.mac_lookup(),
+                    self.batch_size,
+                )? {
+                    stages.push(stage);
+                }
+                cur = next_pi;
+                continue;
+            }
+            break;
+        }
+
         let mut branches: Vec<Box<dyn BatchConsumer>> = Vec::new();
 
-        for &si in &self.step_sinks[step] {
+        for &si in &self.step_sinks[cur] {
             if !self.sink_done[si] {
                 self.sink_done[si] = true;
                 branches.push(make_sink_consumer(
-                    &self.eff_tys[step],
+                    &self.eff_tys[cur],
                     &self.p.sinks[si].ty.1,
                     Rc::clone(&self.sink_cells[si].writer),
                 )?);
             }
         }
 
-        if self.must_mat[step] {
+        if self.must_mat[cur] || (depth >= MAX_CONSUMER_DEPTH && self.has_batch_consumer(cur, None))
+        {
             branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
-                &self.mat_slots[step],
+                &self.mat_slots[cur],
             ))));
         } else {
-            for &next_pi in &self.step_consumers[step] {
+            for &next_pi in &self.step_consumers[cur] {
                 if self.step_done[next_pi]
                     || self
                         .sql_plan
@@ -614,16 +668,15 @@ impl BuildCtx<'_> {
                 }
                 let next_op = &self.p.plans[next_pi].1;
                 if is_stream_unary(next_op) {
-                    let inner = self.build_downstream(next_pi)?;
-                    let c = build_step_consumer(
+                    let stage = build_unary_stage(
                         next_op,
-                        &self.eff_tys[step],
+                        &self.eff_tys[cur],
                         &self.eff_tys[next_pi],
                         self.mac_lookup(),
                         self.batch_size,
-                        inner,
                     )?;
-                    branches.push(c);
+                    let inner = self.build_downstream(next_pi, depth + 1)?;
+                    branches.push(ChainConsumer::wrap(stage.into_iter().collect(), inner));
                 } else if let Op::Summarize(_, keys, aggs) = next_op {
                     self.step_done[next_pi] = true;
                     let pcols: Vec<usize> = self
@@ -632,7 +685,7 @@ impl BuildCtx<'_> {
                         .map(|s| s.iter().copied().collect())
                         .unwrap_or_default();
                     let st = HashAggregateState::new(
-                        &self.eff_tys[step],
+                        &self.eff_tys[cur],
                         &self.eff_tys[next_pi],
                         keys,
                         aggs,
@@ -668,23 +721,24 @@ impl BuildCtx<'_> {
                             }) as Box<dyn BatchConsumer>),
                         }
                     } else {
-                        Some(self.build_downstream(next_pi)?)
+                        Some(self.build_downstream(next_pi, depth + 1)?)
                     };
                     branches.push(Box::new(SummarizeConsumer::new(st, summary_slot, next_opt)));
                 } else {
                     branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
-                        &self.mat_slots[step],
+                        &self.mat_slots[cur],
                     ))));
                     break;
                 }
             }
         }
 
-        match branches.len() {
-            0 => Ok(Box::new(DiscardConsumer)),
-            1 => Ok(branches.remove(0)),
-            _ => Ok(Box::new(TeeConsumer { branches })),
-        }
+        let tail: Box<dyn BatchConsumer> = match branches.len() {
+            0 => Box::new(DiscardConsumer),
+            1 => branches.remove(0),
+            _ => Box::new(TeeConsumer { branches }),
+        };
+        Ok(ChainConsumer::wrap(stages, tail))
     }
 }
 
@@ -717,71 +771,4 @@ fn collect_needed_people(
         }
     }
     Ok(out)
-}
-
-fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
-    for f in &mut t.fields {
-        if let Some(pf) = plan_ty.fields.iter().find(|pf| pf.name == f.name) {
-            *f = pf.clone();
-        }
-    }
-    t.membership = plan_ty.membership.clone();
-    t.order = plan_ty.order.clone();
-    t.grain = plan_ty.grain.clone();
-    t.outcome = plan_ty.outcome.clone();
-    t
-}
-
-fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
-    let mut out: Vec<TableTy> = Vec::with_capacity(p.plans.len());
-    for plan in &p.plans {
-        let ty = match &plan.1 {
-            Op::Read(src_idx, Arm::Ok) => {
-                let mut t = plan.0.clone();
-                if let Some(proj) = &opts[*src_idx].projected_source_cols {
-                    t.fields = proj.iter().map(|&ci| t.fields[ci].clone()).collect();
-                }
-                t
-            }
-            Op::Where(j, _)
-            | Op::Limit(j, _)
-            | Op::Distinct(j)
-            | Op::Dedupe(j, _)
-            | Op::Sort(j, _)
-            | Op::Shuffle(j)
-            | Op::Redact(j, _)
-            | Op::Pseudonymize(j, ..)
-            | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
-            Op::Rename(j, pairs) => {
-                let mut t = out[*j].clone();
-                for f in &mut t.fields {
-                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.name) {
-                        f.name = new.clone();
-                    }
-                }
-                refresh_from_plan(t, &plan.0)
-            }
-            Op::Drop(j, dropped) => {
-                let mut t = out[*j].clone();
-                t.fields.retain(|f| !dropped.contains(&f.name));
-                refresh_from_plan(t, &plan.0)
-            }
-            Op::Derive(j, assigns) => {
-                let mut t = out[*j].clone();
-                for (name, _) in assigns {
-                    if let Some(f) = plan.0.fields.iter().find(|f| f.name == *name) {
-                        if let Some(pos) = t.fields.iter().position(|x| x.name == *name) {
-                            t.fields[pos] = f.clone();
-                        } else {
-                            t.fields.push(f.clone());
-                        }
-                    }
-                }
-                refresh_from_plan(t, &plan.0)
-            }
-            _ => plan.0.clone(),
-        };
-        out.push(ty);
-    }
-    out
 }

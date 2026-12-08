@@ -174,12 +174,13 @@ pub(super) fn check_parameterized_templates<'a>(
             decl_cache: BTreeMap::new(),
             template_params,
             call_frames: Vec::new(),
+            call_depth: 0,
         };
         for i in 0..p.params.len() {
             let s_idx = base_sources.len() + i;
             scratch.stamp_source_ok_origins(s_idx, i)?;
         }
-        scratch.lower_flow(&p.flow, None)?;
+        scratch.lower_flow(&p.flow)?;
         scratch.drain_unused_call_args()?;
         for (idx, plan_node) in scratch
             .program

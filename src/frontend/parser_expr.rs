@@ -5,6 +5,7 @@ use crate::ir::Base;
 
 impl Parser {
     pub(crate) fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.charge_node()?;
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(self.err("expression nesting exceeds maximum depth"));
         }
@@ -31,6 +32,7 @@ impl Parser {
     fn parse_disj(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_conj()?;
         while self.eat(&TokenKind::Or) {
+            self.charge_node()?;
             let right = self.parse_conj()?;
             let span = left.span.join(right.span);
             left = Expr {
@@ -44,6 +46,7 @@ impl Parser {
     fn parse_conj(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_comparison()?;
         while self.eat(&TokenKind::And) {
+            self.charge_node()?;
             let right = self.parse_comparison()?;
             let span = left.span.join(right.span);
             left = Expr {
@@ -66,6 +69,7 @@ impl Parser {
             _ => return Ok(left),
         };
         self.advance();
+        self.charge_node()?;
         let right = self.parse_add()?;
         let span = left.span.join(right.span);
         Ok(Expr {
@@ -83,6 +87,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.charge_node()?;
             let right = self.parse_product()?;
             let span = left.span.join(right.span);
             left = Expr {
@@ -102,6 +107,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.charge_node()?;
             let right = self.parse_unary()?;
             let span = left.span.join(right.span);
             left = Expr {
@@ -142,6 +148,7 @@ impl Parser {
     fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_primary()?;
         while self.eat(&TokenKind::Dot) {
+            self.charge_node()?;
             let (method, end) = match self.cur().kind {
                 TokenKind::Trim => (MethodKind::Trim, self.advance().span),
                 TokenKind::Lower => (MethodKind::Lower, self.advance().span),

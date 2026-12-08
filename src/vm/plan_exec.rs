@@ -1,15 +1,12 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::SecretBuf;
-use crate::ir::{Code, MacEntry, Op, Source, TableTy};
+use crate::ir::{Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use crate::plan::{PlanAnalysis, SqlGroup};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::rel::eval_shuffle_live;
-use crate::vm::stream::{
-    BatchConsumer, DedupeConsumer, DeriveConsumer, LimitConsumer, LongerConsumer, MacLookup,
-    ProjectConsumer, PseudonymizeConsumer, RedactConsumer, VmError, WhereConsumer,
-};
+use crate::vm::stream::{MacLookup, UnaryStage, VmError};
 use std::rc::Rc;
 
 pub trait LiveSinkWriter {
@@ -64,34 +61,28 @@ pub trait LiveHost {
     }
 }
 
-pub(crate) fn build_step_consumer<'a>(
+pub(crate) fn build_unary_stage<'a>(
     op: &Op,
     in_ty: &TableTy,
     out_ty: &TableTy,
     macs: MacLookup<'a>,
     batch_size: usize,
-    next: Box<dyn BatchConsumer>,
-) -> Result<Box<dyn BatchConsumer>, VmError> {
+) -> Result<Option<UnaryStage>, VmError> {
     match op {
-        Op::Where(_, pred) => Ok(Box::new(WhereConsumer::new(
-            in_ty.fields.clone(),
-            pred.clone(),
-            next,
-        ))),
-        Op::Select(..) | Op::Drop(..) => Ok(Box::new(ProjectConsumer::new(in_ty, out_ty, next)?)),
-        Op::Rename(..) | Op::Declassify(..) => Ok(next),
-        Op::Derive(_, assign) => Ok(Box::new(DeriveConsumer::new(in_ty, out_ty, assign, next)?)),
-        Op::Limit(_, n) => Ok(Box::new(LimitConsumer::new(*n, next))),
-        Op::Redact(_, cols) => Ok(Box::new(RedactConsumer::new(in_ty, out_ty, cols, next)?)),
+        Op::Where(_, pred) => Ok(Some(UnaryStage::filter(in_ty.fields.clone(), pred.clone()))),
+        Op::Select(..) | Op::Drop(..) => Ok(Some(UnaryStage::project(in_ty, out_ty)?)),
+        Op::Rename(..) | Op::Declassify(..) => Ok(None),
+        Op::Derive(_, assign) => Ok(Some(UnaryStage::derive(in_ty, out_ty, assign)?)),
+        Op::Limit(_, n) => Ok(Some(UnaryStage::limit(*n))),
+        Op::Redact(_, cols) => Ok(Some(UnaryStage::redact(in_ty, out_ty, cols)?)),
         Op::Pseudonymize(_, col, key, version) => match macs {
-            MacLookup::Table(list) => Ok(Box::new(PseudonymizeConsumer::new_table(
+            MacLookup::Table(list) => Ok(Some(UnaryStage::pseudonymize_table(
                 in_ty,
                 out_ty,
                 col,
                 key.clone(),
                 *version,
                 list,
-                next,
             )?)),
             MacLookup::Secrets(map) => {
                 let secret = Rc::clone(map.get(key).ok_or_else(|| {
@@ -99,32 +90,90 @@ pub(crate) fn build_step_consumer<'a>(
                         "missing runtime secret key '{key}' for pseudonymize"
                     ))
                 })?);
-                Ok(Box::new(PseudonymizeConsumer::new_secret(
+                Ok(Some(UnaryStage::pseudonymize_secret(
                     in_ty,
                     out_ty,
                     col,
                     key.clone(),
                     *version,
                     secret,
-                    next,
                 )?))
             }
         },
-        Op::Longer(_, cols, _, _) => Ok(Box::new(LongerConsumer::new(
+        Op::Longer(_, cols, _, _) => Ok(Some(UnaryStage::longer(
             in_ty.clone(),
             out_ty.clone(),
             cols.clone(),
-            next,
         ))),
-        Op::Distinct(_) => Ok(Box::new(DedupeConsumer::new(
-            in_ty, None, batch_size, next,
-        )?)),
-        Op::Dedupe(_, cols) => Ok(Box::new(DedupeConsumer::new(
-            in_ty,
-            Some(cols),
-            batch_size,
-            next,
-        )?)),
+        Op::Distinct(_) => Ok(Some(UnaryStage::dedupe(in_ty, None, batch_size)?)),
+        Op::Dedupe(_, cols) => Ok(Some(UnaryStage::dedupe(in_ty, Some(cols), batch_size)?)),
         _ => Err(VmError::Code(Code::Invalid)),
     }
+}
+
+fn refresh_from_plan(mut t: TableTy, plan_ty: &TableTy) -> TableTy {
+    for f in &mut t.fields {
+        if let Some(pf) = plan_ty.fields.iter().find(|pf| pf.name == f.name) {
+            *f = pf.clone();
+        }
+    }
+    t.membership = plan_ty.membership.clone();
+    t.order = plan_ty.order.clone();
+    t.grain = plan_ty.grain.clone();
+    t.outcome = plan_ty.outcome.clone();
+    t
+}
+
+pub(crate) fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec<TableTy> {
+    let mut out: Vec<TableTy> = Vec::with_capacity(p.plans.len());
+    for plan in &p.plans {
+        let ty = match &plan.1 {
+            Op::Read(src_idx, Arm::Ok) => {
+                let mut t = plan.0.clone();
+                if let Some(proj) = &opts[*src_idx].projected_source_cols {
+                    t.fields = proj.iter().map(|&ci| t.fields[ci].clone()).collect();
+                }
+                t
+            }
+            Op::Where(j, _)
+            | Op::Limit(j, _)
+            | Op::Distinct(j)
+            | Op::Dedupe(j, _)
+            | Op::Sort(j, _)
+            | Op::Shuffle(j)
+            | Op::Redact(j, _)
+            | Op::Pseudonymize(j, ..)
+            | Op::Declassify(j, _, _) => refresh_from_plan(out[*j].clone(), &plan.0),
+            Op::Rename(j, pairs) => {
+                let mut t = out[*j].clone();
+                for f in &mut t.fields {
+                    if let Some((new, _)) = pairs.iter().find(|(_, old)| *old == f.name) {
+                        f.name = new.clone();
+                    }
+                }
+                refresh_from_plan(t, &plan.0)
+            }
+            Op::Drop(j, dropped) => {
+                let mut t = out[*j].clone();
+                t.fields.retain(|f| !dropped.contains(&f.name));
+                refresh_from_plan(t, &plan.0)
+            }
+            Op::Derive(j, assigns) => {
+                let mut t = out[*j].clone();
+                for (name, _) in assigns {
+                    if let Some(f) = plan.0.fields.iter().find(|f| f.name == *name) {
+                        if let Some(pos) = t.fields.iter().position(|x| x.name == *name) {
+                            t.fields[pos] = f.clone();
+                        } else {
+                            t.fields.push(f.clone());
+                        }
+                    }
+                }
+                refresh_from_plan(t, &plan.0)
+            }
+            _ => plan.0.clone(),
+        };
+        out.push(ty);
+    }
+    out
 }

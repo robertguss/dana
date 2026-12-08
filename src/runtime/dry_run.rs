@@ -70,14 +70,13 @@ pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<Strin
     validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
     let is_protected =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
-    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, is_protected)
-        .map_err(|m| sanitize_display(&m))?;
-
-    let exec_res = execute_dry_run_live(&mut host, &unit.program, &unit.context, is_protected);
     if is_protected {
+        let _ = prepare_resources(&unit.program, cfg, true).map_err(|m| sanitize_display(&m))?;
         return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
     }
-    match exec_res {
+    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context)
+        .map_err(|m| sanitize_display(&m))?;
+    match execute_dry_run_live(&mut host, &unit.program, &unit.context) {
         Ok(rendered) => Ok(rendered),
         Err(msg) => Err(sanitize_display(&msg)),
     }
@@ -98,14 +97,12 @@ struct DryRunHost<'a> {
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     plan_analysis: PlanAnalysis,
     db_sessions: DbReadSessions,
-    is_protected: bool,
     sink_diff_allowed: Vec<bool>,
     collected: Rc<RefCell<Vec<CollectedSink>>>,
 }
 
 struct DryRunSinkWriter {
     sink_idx: usize,
-    is_protected: bool,
     collect_diff_batches: bool,
     collect_all_for_sort: bool,
     key_indices: Option<Vec<usize>>,
@@ -118,7 +115,7 @@ struct DryRunSinkWriter {
 
 impl LiveSinkWriter for DryRunSinkWriter {
     fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError> {
-        if batch.is_empty() || self.is_protected {
+        if batch.is_empty() {
             return Ok(());
         }
         if let Some(ref key_indices) = self.key_indices {
@@ -150,9 +147,6 @@ impl LiveSinkWriter for DryRunSinkWriter {
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), VmError> {
-        if self.is_protected {
-            return Ok(());
-        }
         let mut guard = self.collected.borrow_mut();
         if let Some(slot) = guard.get_mut(self.sink_idx) {
             slot.total_rows = self.total_rows;
@@ -195,7 +189,6 @@ fn prepare_dry_run_host<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
     ctx: &'a Context,
-    is_protected: bool,
 ) -> Result<DryRunHost<'a>, String> {
     let PreparedResources {
         fs_host,
@@ -207,9 +200,7 @@ fn prepare_dry_run_host<'a>(
         .sinks
         .iter()
         .map(|sink| {
-            if is_protected {
-                false
-            } else if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
+            if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
                 is_public_upsert_diff_allowed(ctx, cfg.lock.as_ref(), sink, conn, table)
             } else {
                 false
@@ -231,7 +222,6 @@ fn prepare_dry_run_host<'a>(
         secrets,
         plan_analysis,
         db_sessions: DbReadSessions::default(),
-        is_protected,
         sink_diff_allowed,
         collected,
     })
@@ -241,12 +231,8 @@ fn execute_dry_run_live(
     host: &mut DryRunHost<'_>,
     program: &Program,
     ctx: &Context,
-    is_protected: bool,
 ) -> Result<String, String> {
     execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(VmError::into_message)?;
-    if is_protected {
-        return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
-    }
 
     let empty_clearance = Vec::new();
     let collected_ref = host.collected.borrow();
@@ -523,11 +509,10 @@ impl LiveHost for DryRunHost<'_> {
             None
         };
         let empty = Vec::new();
-        let collect_all_for_sort = !self.is_protected && !sink.ty.1.order.within(&empty);
-        let collect_diff_batches = !self.is_protected && self.sink_diff_allowed[sink_idx];
+        let collect_all_for_sort = !sink.ty.1.order.within(&empty);
+        let collect_diff_batches = self.sink_diff_allowed[sink_idx];
         Ok(Box::new(DryRunSinkWriter {
             sink_idx,
-            is_protected: self.is_protected,
             collect_diff_batches,
             collect_all_for_sort,
             key_indices,

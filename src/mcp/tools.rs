@@ -6,7 +6,7 @@ use crate::frontend::{check_source, run_tests};
 use crate::host::{lock::SchemaLock, policy::Policy};
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::{scrub_error, scrub_text};
-use crate::mcp::rpc::truncate_ident;
+use crate::mcp::rpc::{MAX_RPC_LINE_BYTES, truncate_ident};
 use crate::mcp::worker::CompileTool;
 use crate::runtime::RunConfig;
 use crate::runtime::dry_run::dry_run_source_with_config;
@@ -52,14 +52,14 @@ pub fn call_tool(cfg: &McpConfig, name: &str, args: &Json) -> Result<Json, (i64,
         "explain" => run_compile_tool(cfg, CompileTool::Explain, args),
         "dry_run" => {
             let file_rel = parse_file_only_arg(args)?;
-            let res = run_dry_run(cfg, file_rel);
-            Ok(tool_result(cfg, res, true))
+            let res = run_dry_run(cfg, file_rel)?;
+            tool_result(cfg, res, true)
         }
         "test" => run_compile_tool(cfg, CompileTool::Test, args),
         "guide" => {
             parse_empty_args(args)?;
             let guide = format!("{GUIDE_REFERENCE}\n{GUIDE_PRIVACY}");
-            Ok(tool_result(cfg, Ok(guide), true))
+            tool_result(cfg, Ok(guide), true)
         }
         _ => Err((
             -32602,
@@ -79,7 +79,7 @@ fn run_compile_tool(
     let file_rel = parse_file_only_arg(args)?;
     let bytes = match cfg.read_workspace_dana(file_rel) {
         Ok((_, bytes)) => bytes,
-        Err(err) => return Ok(tool_result(cfg, Err(err), true)),
+        Err(err) => return tool_result(cfg, Err(err), true),
     };
     let result = if let Some(worker) = &cfg.worker {
         worker
@@ -88,7 +88,7 @@ fn run_compile_tool(
     } else {
         compile_source(tool, &bytes, &cfg.policy, cfg.lock.as_ref())
     };
-    Ok(tool_result(cfg, result, true))
+    tool_result(cfg, result, true)
 }
 
 pub(super) fn compile_source(
@@ -111,8 +111,19 @@ pub(super) fn compile_source(
     }
 }
 
-fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
-    let (resolved_path, bytes) = cfg.read_workspace_dana(rel)?;
+fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<Result<String, String>, (i64, String)> {
+    let (resolved_path, bytes) = match cfg.read_workspace_dana(rel) {
+        Ok(pair) => pair,
+        Err(err) => return Ok(Err(err)),
+    };
+    if let Some(worker) = &cfg.worker {
+        let checked = worker
+            .run(CompileTool::Check, &bytes)
+            .map_err(|err| (-32603, err.message().into()))?;
+        if let Err(diag) = checked {
+            return Ok(Err(diag));
+        }
+    }
     let run_cfg = RunConfig {
         file: resolved_path,
         policy: cfg.policy.clone(),
@@ -123,15 +134,22 @@ fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<String, String> {
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
-    dry_run_source_with_config(&bytes, &run_cfg)
+    Ok(dry_run_source_with_config(&bytes, &run_cfg))
 }
 
-fn tool_result(cfg: &McpConfig, res: Result<String, String>, preserve_newlines: bool) -> Json {
+fn tool_result(
+    cfg: &McpConfig,
+    res: Result<String, String>,
+    preserve_newlines: bool,
+) -> Result<Json, (i64, String)> {
     let (text, is_error) = match res {
         Ok(ok) => (scrub_text(&ok, &cfg.firewall, preserve_newlines), false),
         Err(err) => (scrub_error(&err, &cfg.firewall), true),
     };
-    Json::Object(vec![
+    if text.len() >= MAX_RPC_LINE_BYTES {
+        return Err((-32603, "tool response exceeded its output limit".into()));
+    }
+    Ok(Json::Object(vec![
         (
             "content".into(),
             Json::Array(vec![Json::Object(vec![
@@ -140,7 +158,7 @@ fn tool_result(cfg: &McpConfig, res: Result<String, String>, preserve_newlines: 
             ])]),
         ),
         ("isError".into(), Json::Bool(is_error)),
-    ])
+    ]))
 }
 
 fn parse_file_only_arg(args: &Json) -> Result<&str, (i64, String)> {

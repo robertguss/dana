@@ -21,7 +21,7 @@ impl<'a> LowerState<'a> {
         &mut self,
         parent: usize,
         verb: &'a Verb,
-        frame: Option<usize>,
+        right: Option<usize>,
     ) -> Result<usize, Diagnostic> {
         let span = verb.span;
         let op = match &verb.kind {
@@ -139,8 +139,10 @@ impl<'a> LowerState<'a> {
                 let names = check_cols_unique(&self.program.plans[parent].0, cols)?;
                 Op::Dedupe(parent, names)
             }
-            VerbKind::Join(kind, right_ref, on_cols) => {
-                let right = self.lower_ref(right_ref, frame)?;
+            VerbKind::Join(kind, _, on_cols) => {
+                let right = right.ok_or_else(|| {
+                    Diagnostic::new("E0102", Some(span), "missing right join input")
+                })?;
                 let left_ty = &self.program.plans[parent].0;
                 let right_ty = &self.program.plans[right].0;
                 let on = check_cols_unique(left_ty, on_cols)?;
@@ -210,8 +212,10 @@ impl<'a> LowerState<'a> {
                 }
                 Op::Join(*kind, parent, right, on)
             }
-            VerbKind::Union(right_ref) => {
-                let right = self.lower_ref(right_ref, frame)?;
+            VerbKind::Union(_) => {
+                let right = right.ok_or_else(|| {
+                    Diagnostic::new("E0102", Some(span), "missing right union input")
+                })?;
                 let left_ty = &self.program.plans[parent].0;
                 let right_ty = &self.program.plans[right].0;
                 if left_ty.names() != right_ty.names() {

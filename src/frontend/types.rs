@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 
 mod budget;
 pub use budget::{IrBudget, LoweredArg};
-use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_size};
+use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_metrics, term_literal_bytes};
 #[cfg(test)]
-use budget::{MAX_EXPR_NODES, MAX_PROGRAM_IR_NODES};
+use budget::{MAX_EXPR_BYTES, MAX_EXPR_NODES, MAX_PROGRAM_IR_BYTES, MAX_PROGRAM_IR_NODES};
 
 pub struct ExprLowerCtx<'a> {
     pub fields: &'a [Field],
@@ -99,6 +99,7 @@ pub fn check_all_fns(
         let mut budget = LowerBudget {
             depth: 0,
             nodes: 0,
+            bytes: 0,
             modular_fn_check: true,
         };
         let mut body =
@@ -213,10 +214,11 @@ fn lower_expr_inner(
     let mut budget = LowerBudget {
         depth: 0,
         nodes: 0,
+        bytes: 0,
         modular_fn_check: false,
     };
     let lowered = lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)?;
-    expanded_size(&lowered, expr.span)?;
+    expanded_metrics(&lowered, expr.span)?;
     Ok(lowered)
 }
 
@@ -248,7 +250,11 @@ fn lower_res_step(
 ) -> Result<IrExpr, LowerErr> {
     match &expr.kind {
         ExprKind::Paren(inner) => lower_res(inner, ctx_base, ctx, budget),
-        ExprKind::Lit(lit) => lower_lit(lit, false, expr.span, ctx_base),
+        ExprKind::Lit(lit) => {
+            let ir = lower_lit(lit, false, expr.span, ctx_base)?;
+            budget.charge_bytes(ctx.ir_budget, term_literal_bytes(&ir.term), expr.span)?;
+            Ok(ir)
+        }
         ExprKind::Var(name) => {
             let arg = ctx.vars.get(name).ok_or_else(|| {
                 Diagnostic::new(
@@ -258,6 +264,7 @@ fn lower_res_step(
                 )
             })?;
             budget.charge(ctx.ir_budget, arg.nodes - 1, expr.span)?;
+            budget.charge_bytes(ctx.ir_budget, arg.bytes, expr.span)?;
             Ok(arg.expr.clone())
         }
         ExprKind::Field(name) => {
@@ -268,6 +275,7 @@ fn lower_res_step(
                     format!("unknown column '.{name}'"),
                 ))
             })?;
+            budget.charge_bytes(ctx.ir_budget, name.len(), expr.span)?;
             Ok(IrExpr {
                 ty: f.ty,
                 label: f.label.clone(),
@@ -307,6 +315,10 @@ fn lower_res_step(
             ))
         }
         ExprKind::Interpolate(prefix, parts) => {
+            let text_bytes = parts.iter().fold(prefix.len(), |acc, (_, suffix)| {
+                acc.saturating_add(suffix.len())
+            });
+            budget.charge_bytes(ctx.ir_budget, text_bytes, expr.span)?;
             let mut ir_parts = Vec::with_capacity(parts.len());
             for (e, suffix) in parts {
                 let lowered = lower_res(e, None, ctx, budget)?;

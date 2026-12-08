@@ -164,8 +164,22 @@ pub struct Token {
     pub lexeme: String,
 }
 
+const MAX_TOKENS: usize = 131_072;
+
 fn is_letter(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn push_token(tokens: &mut Vec<Token>, token: Token) -> Result<(), Diagnostic> {
+    if tokens.len() >= MAX_TOKENS {
+        return Err(Diagnostic::new(
+            "E0001",
+            Some(token.span),
+            "source exceeds maximum token limit",
+        ));
+    }
+    tokens.push(token);
+    Ok(())
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
@@ -201,11 +215,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             let word = &src[start..pos];
             let kind = keyword_token(word).unwrap_or_else(|| TokenKind::Id(word.to_owned()));
-            tokens.push(Token {
-                kind,
-                span: Span::new(start, pos),
-                lexeme: word.to_owned(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind,
+                    span: Span::new(start, pos),
+                    lexeme: word.to_owned(),
+                },
+            )?;
             continue;
         }
 
@@ -258,27 +275,33 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             } else {
                 TokenKind::Pos(raw.to_owned())
             };
-            tokens.push(Token {
-                kind,
-                span: Span::new(start, pos),
-                lexeme: raw.to_owned(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind,
+                    span: Span::new(start, pos),
+                    lexeme: raw.to_owned(),
+                },
+            )?;
             continue;
         }
 
         if b == b'"' {
             let tok = lex_string_part(src, &mut pos, start, false, depth, &mut holes)?;
-            tokens.push(tok);
+            push_token(&mut tokens, tok)?;
             continue;
         }
 
         if b == b'{' {
             depth += 1;
-            tokens.push(Token {
-                kind: TokenKind::LBrace,
-                span: Span::new(start, pos),
-                lexeme: "{".into(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokenKind::LBrace,
+                    span: Span::new(start, pos),
+                    lexeme: "{".into(),
+                },
+            )?;
             continue;
         }
 
@@ -286,7 +309,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             if holes.last().copied() == Some(depth) {
                 holes.pop();
                 let tok = lex_string_part(src, &mut pos, start, true, depth, &mut holes)?;
-                tokens.push(tok);
+                push_token(&mut tokens, tok)?;
                 continue;
             }
             if depth == 0 {
@@ -297,21 +320,27 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 ));
             }
             depth -= 1;
-            tokens.push(Token {
-                kind: TokenKind::RBrace,
-                span: Span::new(start, pos),
-                lexeme: "}".into(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokenKind::RBrace,
+                    span: Span::new(start, pos),
+                    lexeme: "}".into(),
+                },
+            )?;
             continue;
         }
 
         if b == b'-' && bytes.get(pos) == Some(&b'-') && bytes.get(pos + 1) == Some(&b'-') {
             pos += 2;
-            tokens.push(Token {
-                kind: TokenKind::Dash,
-                span: Span::new(start, pos),
-                lexeme: "---".into(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokenKind::Dash,
+                    span: Span::new(start, pos),
+                    lexeme: "---".into(),
+                },
+            )?;
             continue;
         }
 
@@ -327,11 +356,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             _ => None,
         } {
             pos += 1;
-            tokens.push(Token {
-                kind: pair_kind,
-                span: Span::new(start, pos),
-                lexeme: src[start..pos].to_owned(),
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: pair_kind,
+                    span: Span::new(start, pos),
+                    lexeme: src[start..pos].to_owned(),
+                },
+            )?;
             continue;
         }
 
@@ -360,11 +392,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 ));
             }
         };
-        tokens.push(Token {
-            kind: single,
-            span: Span::new(start, pos),
-            lexeme: src[start..pos].to_owned(),
-        });
+        push_token(
+            &mut tokens,
+            Token {
+                kind: single,
+                span: Span::new(start, pos),
+                lexeme: src[start..pos].to_owned(),
+            },
+        )?;
     }
 
     if !holes.is_empty() {

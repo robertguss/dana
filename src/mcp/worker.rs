@@ -9,19 +9,30 @@ use crate::{
     runtime::HostConfigKind,
 };
 use std::{
+    env,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const VIRTUAL_MEMORY_KIB: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const POLICY: u8 = 0;
 const LOCK: u8 = 1;
 const SOURCE: u8 = 2;
+const WORKER_SAFE_ENV_KEYS: [&str; 7] = [
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "TZ",
+    "LC_ALL",
+    "LANG",
+];
 
 #[derive(Clone, Copy)]
 pub(super) enum CompileTool {
@@ -93,21 +104,7 @@ impl CompileWorker {
         tool: CompileTool,
         source: &[u8],
     ) -> Result<Result<String, String>, WorkerError> {
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "ulimit -v \"$1\" && shift && exec \"$@\"",
-                "dana-compiler",
-            ])
-            .arg(VIRTUAL_MEMORY_KIB.to_string())
-            .arg(&self.exe)
-            .args(["--mcp-worker", tool.arg()])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| WorkerError::Io)?;
+        let mut child = spawn_worker_process(&self.exe, tool.arg()).map_err(|_| WorkerError::Io)?;
         let output = supervise(&mut child, TIME_LIMIT, |mut stdin| {
             stdin.write_all(&self.config)?;
             write_record(&mut stdin, SOURCE, source)
@@ -121,6 +118,44 @@ impl CompileWorker {
             _ => Err(WorkerError::Io),
         }
     }
+}
+
+fn apply_safe_worker_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in WORKER_SAFE_ENV_KEYS {
+        if let Some(val) = env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_worker_process(exe: &Path, tool_arg: &str) -> io::Result<Child> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "ulimit -v \"$1\" 2>/dev/null || true; shift; exec \"$@\"",
+        "dana-compiler",
+    ])
+    .arg(VIRTUAL_MEMORY_KIB.to_string())
+    .arg(exe)
+    .args(["--mcp-worker", tool_arg]);
+    apply_safe_worker_env(&mut cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_worker_process(exe: &Path, tool_arg: &str) -> io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--mcp-worker", tool_arg]);
+    apply_safe_worker_env(&mut cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 fn supervise(

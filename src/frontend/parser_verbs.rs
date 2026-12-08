@@ -52,6 +52,7 @@ impl Parser {
     }
 
     pub(crate) fn parse_verb(&mut self) -> Result<Verb, Diagnostic> {
+        self.charge_node()?;
         let start = self.cur().span;
         let (kind, end) = match self.cur().kind {
             TokenKind::Where => {

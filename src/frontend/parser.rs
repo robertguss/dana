@@ -14,11 +14,13 @@ mod parser_io;
 mod parser_verbs;
 
 pub(crate) const MAX_PARSE_DEPTH: usize = 32;
+pub(crate) const MAX_AST_NODES: usize = 65_536;
 
 pub(crate) struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
     pub(crate) depth: usize,
+    pub(crate) nodes: usize,
 }
 
 pub fn parse(mut tokens: Vec<Token>) -> Result<Program, Diagnostic> {
@@ -34,11 +36,19 @@ pub fn parse(mut tokens: Vec<Token>) -> Result<Program, Diagnostic> {
         tokens,
         pos: 0,
         depth: 0,
+        nodes: 0,
     };
     p.parse_program()
 }
 
 impl Parser {
+    pub(crate) fn charge_node(&mut self) -> Result<(), Diagnostic> {
+        if self.nodes >= MAX_AST_NODES {
+            return Err(self.err("program exceeds maximum syntax node limit"));
+        }
+        self.nodes += 1;
+        Ok(())
+    }
     pub(crate) fn cur(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -193,6 +203,7 @@ impl Parser {
     }
 
     fn parse_decl(&mut self) -> Result<Decl, Diagnostic> {
+        self.charge_node()?;
         let start = self.cur().span;
         match self.cur().kind {
             TokenKind::Tag => {
@@ -525,6 +536,7 @@ impl Parser {
     }
 
     pub(crate) fn parse_ref(&mut self) -> Result<TableRef, Diagnostic> {
+        self.charge_node()?;
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(self.err("pipeline call nesting exceeds maximum depth"));
         }
