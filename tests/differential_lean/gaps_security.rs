@@ -675,24 +675,27 @@ fn runtime_quarantine_file() -> TestResult {
 fn release_error_code_parity_under_conflicting_violations() -> TestResult {
     let mut r_groups = base_request()?;
     let read_ty = r_groups.program.plans[0].0.clone();
+    let sum_idx = r_groups.program.plans.len();
     let sum_op = Op::Summarize(0, vec![], vec![("n".into(), Agg::Count)]);
-    let sum_ty = plan::infer(&r_groups.program, 1, &sum_op).map_err(|c| format!("{c:?}"))?;
+    let sum_ty = plan::infer(&r_groups.program, sum_idx, &sum_op).map_err(|c| format!("{c:?}"))?;
     r_groups.program.plans.push(Plan(sum_ty.clone(), sum_op));
-    r_groups
-        .program
-        .plans
-        .push(Plan(sum_ty, Op::Groups(1, 3, "id".into(), Mode::Drop)));
+    let grp_idx = r_groups.program.plans.len();
+    r_groups.program.plans.push(Plan(
+        sum_ty,
+        Op::Groups(sum_idx, 3, "id".into(), Mode::Drop),
+    ));
     r_groups
         .context
         .approvals
-        .push((2, "wrong".into(), vec!["pii".into()]));
+        .push((grp_idx, "wrong".into(), vec!["pii".into()]));
     parity(&r_groups, Result::Error(Code::Denied, bottom()))?;
 
     let mut r_declass = base_request()?;
     r_declass.context.forbid_manual = true;
+    let bad_parent = r_declass.program.plans.len() + 5;
     r_declass.program.plans.push(Plan(
         read_ty.clone(),
-        Op::Declassify(5, "id".into(), "manual".into()),
+        Op::Declassify(bad_parent, "id".into(), "manual".into()),
     ));
     parity(&r_declass, Result::Error(Code::Invalid, bottom()))?;
 
