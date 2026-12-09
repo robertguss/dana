@@ -1,0 +1,48 @@
+import "shared/common.dana"
+import "helpers.dana"
+param cutoff: Date = Date("2026-01-01")
+param offset: Int = -7
+param factor: Float = -0.5f
+param rate: Decimal = 0.075
+param required_limit: Int
+param opt_note: Text? = none
+param active: Bool = true
+param tag_bytes: Bytes = Bytes("00ff")
+param dur: Duration = Duration("-PT5S")
+param ts: Timestamp = Timestamp("2026-01-01T00:00:00Z")
+schema Order {
+  id: Int
+  day: Date where let start = cutoff + offset in .day >= start
+  qty: Int
+  price: Decimal
+  key(.id)
+}
+fn tier(x: Decimal) -> Text {
+  let scaled = x * (1.00 + rate) in
+  if scaled >= 100.00 {
+    "high"
+  } else if scaled >= 50.00 {
+    "mid"
+  } else if scaled > 0.00 {
+    "low"
+  } else {
+    "zero"
+  }
+}
+source orders = file("orders.csv") as Order
+pipeline scored = orders.ok
+  |> where(let ok = active and .qty > 0 in ok)
+  |> derive(
+    net: let gross = to_decimal(.qty) * .price in let tax = gross * rate in gross + tax,
+    band: tier(.price),
+    fallback: (let d = opt_note in d) ?? "default",
+    rhs_let: opt_note ?? let d = "fallback" in d
+  )
+  |> summarize(
+    total: sum(let line = to_decimal(.qty) * .price in line)
+  )
+test "slice 1d grammar" {
+  assert tier(120.00) == "high"
+  assert (let a = 2 in let b = a + 3 in a * b) + 1 == 11
+  assert if false { 1 } else if true { 2 } else { 3 } == 2
+}
