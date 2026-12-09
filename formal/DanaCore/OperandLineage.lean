@@ -200,7 +200,7 @@ def alignedFields (fs : List Field) (rows : Rows) (deps : Dependencies) : Prop :
 
 def operands : Term → List Expr
   | .lit _ | .field _ => []
-  | .if c a b => [c,a,b]
+  | .if c a b | .ter _ c a b => [c,a,b]
   | .un _ x | .bucket x _ | .round x _ => [x]
   | .bin _ x y => [x,y]
   | .interpolate _ parts => parts.map Prod.fst

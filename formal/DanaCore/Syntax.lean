@@ -37,15 +37,33 @@ inductive Unary where
   | not
   | trim
   | lower
+  | upper
+  | len
   | empty
   | coarsen
+  | year
+  | month
+  | day
+  | hour
+  | dow
+  | toDate
+  | abs
+  | floor
+  | ceil
   | validateToken
   | toDecimal
+  | tryParseInt
+  | tryParseDecimal
+  | tryParseFloat
+  | tryParseBool
+  | tryParseDate
+  | tryParseTimestamp
   deriving Repr, DecidableEq
 
 inductive Binary where
   | mul
   | div
+  | mod
   | add
   | sub
   | eq
@@ -58,6 +76,20 @@ inductive Binary where
   | or
   | default
   | contains
+  | startsWith
+  | endsWith
+  deriving Repr, DecidableEq
+
+inductive Ternary where
+  | replace
+  | slice
+  | split
+  deriving Repr, DecidableEq
+
+inductive ExtraColumns where
+  | reject
+  | ignore
+  | quarantine
   deriving Repr, DecidableEq
 
 inductive Arm where
@@ -139,7 +171,7 @@ structure TableTy where
 
 inductive Adapter where
   | db (x0 : String) (x1 : String)
-  | file (x0 : String)
+  | file (x0 : String) (x1 : ExtraColumns)
   deriving Repr, DecidableEq
 
 inductive Destination where
@@ -191,6 +223,7 @@ inductive Term where
   | «if» (condition yes no : Expr)
   | un (op : Unary) (arg : Expr)
   | bin (op : Binary) (left right : Expr)
+  | ter (op : Ternary) (first second third : Expr)
   | interpolate (start : String) (parts : List (Expr × String))
   | bucket (arg : Expr) (width : Nat)
   | round (arg : Expr) (scale : Nat)

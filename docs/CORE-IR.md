@@ -34,11 +34,17 @@ Scalar flag means nullable. Absent needs it. Int uses Z, Decimal signed scaled c
 Expr = (e ScalarTy Label Label ColGrain Term)
 Term = (lit Value) | (field N) | (if Expr Expr Expr)
      | (un Unary Expr) | (bin Binary Expr Expr)
+     | (ter Ternary Expr Expr Expr)
      | (interpolate S [(Expr S)])
      | (bucket Expr U) | (round Expr U)
-Unary = neg | not | trim | lower | empty | coarsen | validate-token | to-decimal
-Binary = mul | div | add | sub | eq | ne | lt | le | gt | ge
-       | and | or | default | contains
+Unary = neg | not | trim | lower | upper | len | empty | coarsen
+      | year | month | day | hour | dow | to-date
+      | abs | floor | ceil | validate-token | to-decimal
+      | try-parse-int | try-parse-decimal | try-parse-float
+      | try-parse-bool | try-parse-date | try-parse-timestamp
+Binary = mul | div | mod | add | sub | eq | ne | lt | le | gt | ge
+       | and | or | default | contains | starts-with | ends-with
+Ternary = replace | slice | split
 ```
 
 Labels are value and possible failure. Closed expressions use empty row context. Constants start with empty origins, acquiring current row identity when materialized. Inline pure helpers by capture-free substitution with call-by-need argument semantics. Expand parameterized pipelines at actual types. Resolve aliases once. Interpolation stores prefix then expression/suffix pairs. Preserve evaluation order, laziness and optional lifting from the reference. The wire names neg, sub, mul, div, add, eq, ne, lt, le, gt, ge and default denote unary minus, subtraction, multiplication, division, addition, the six comparisons in reference order and optional fallback respectively. There is no separate expression language inside an aggregate, constraint or assertion.
@@ -49,7 +55,8 @@ Labels are value and possible failure. Closed expressions use empty row context.
 Program = (dana-ir 2.1 TagSet [Source] [Plan] [Sink] [Test])
 Source = (N SourceTy [Column] [Key])
 Column = (N S ScalarTy Label Risk B ?Expr)
-Adapter = (db N S) | (file S)
+Adapter = (db N S) | (file S ExtraColumns)
+ExtraColumns = reject | ignore | quarantine
 Destination = stdout | (file S B B) | (db-upsert N S [N])
 Sink = (N SinkTy U)
 Plan = (p TableTy Op)
@@ -127,7 +134,7 @@ Write Γ ⊢ P : T for successful independent checking under fixed policy, `sche
 |---|---|
 | [`schema_soundness`](../formal/DanaCore/Soundness.lean) | Typed evaluated bags, specified rejection and conforming successful intents under a successful check, compatible test count and successful source preparation. |
 | [`confidentiality`](../formal/DanaCore/Confidentiality.lean), [`released_observer_noninterference`](../formal/DanaCore/Confidentiality.lean) | Relations between observations and authorized release views, including termination-insensitive non-interference for `observeReleased` over `.ok` runs using `residualOutcome` (keeping errors withheld under `jobOutcome`). Premises include prepared sources, low-equivalent inputs and fixed MAC inputs. The deterministic branch additionally assumes equal permutations, matching test count, no shuffle order clearance, and equal release traces. Shuffle statements specify their own schedule and release premises. |
-| [`integrity`](../formal/DanaCore/Integrity.lean) | Safety of modeled executions. Equality of interpreting behavior assumes trusted control, conforming DB inputs, and matching constraint, validation and plan traces, in addition to the paired-input premises. |
+| [`integrity`](../formal/DanaCore/Integrity.lean) | Safety of modeled executions, including integrity discharge for both `validate-token` and `try-parse-*` via generalized `Payload` validation events. Equality of interpreting behavior assumes trusted control, conforming DB inputs, and matching constraint, validation and plan traces, in addition to the paired-input premises. |
 | [`grain_soundness`](../formal/DanaCore/Grain.lean) | Evaluated key uniqueness and singleton bounds, valid contributor history and bounds for checked reductions on live and offline evaluated prefixes with the stated preparation premises. |
 
 1. **Schema and type soundness.** Γ ⊢ P : T ∧ E ⊨ Γ implies Eval(P,E) yields either a specified labeled domain failure or values V with V ⊨ T. At every successful subderivation, each row has exactly the ordered fields, scalar domains and optionality inferred, quarantine has its declared shape and every intent satisfies its destination contract. Prove progress on valid defined inputs, including every pure operator. No stuck or unmodeled outcome.

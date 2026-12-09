@@ -28,24 +28,67 @@ def introIndex (p : Program) (i : Nat) (arm : Arm) : Option Nat :=
 
 def numeric (b : Base) := [Base.int,.decimal,.float].contains b
 
+def isTryParse : Unary → Bool
+  | .tryParseInt | .tryParseDecimal | .tryParseFloat
+  | .tryParseBool | .tryParseDate | .tryParseTimestamp => true
+  | _ => false
+
+def unaryArithFallible (op : Unary) (b : Base) : Bool :=
+  match op,b with
+  | .neg,.int | .neg,.duration | .abs,.int
+  | .floor,.decimal | .ceil,.decimal => true
+  | _,_ => false
+
+def binaryArithFallible (op : Binary) : Bool :=
+  [Binary.add,.sub,.mul,.div,.mod].contains op
+
 def unaryType (op : Unary) (t : ScalarTy) : Option ScalarTy :=
   match op,t.base with
-  | .neg,.int | .neg,.decimal | .neg,.float | .not,.bool
-  | .trim,.text | .lower,.text | .validateToken,.text | .coarsen,.date => some t
+  | .neg,.int | .neg,.decimal | .neg,.float | .neg,.duration
+  | .abs,.int | .abs,.decimal | .abs,.float
+  | .floor,.decimal | .floor,.float | .ceil,.decimal | .ceil,.float
+  | .not,.bool | .trim,.text | .lower,.text | .upper,.text
+  | .validateToken,.text | .coarsen,.date => some t
   | .empty,.text => some ⟨.bool,t.nullable⟩
+  | .len,.text | .year,.date | .year,.timestamp | .month,.date | .month,.timestamp
+  | .day,.date | .day,.timestamp | .dow,.date | .dow,.timestamp
+  | .hour,.timestamp => some ⟨.int,t.nullable⟩
+  | .toDate,.timestamp => some ⟨.date,t.nullable⟩
   | .toDecimal,.int => some ⟨.decimal,t.nullable⟩
+  | .tryParseInt,.text => some ⟨.int,true⟩
+  | .tryParseDecimal,.text => some ⟨.decimal,true⟩
+  | .tryParseFloat,.text => some ⟨.float,true⟩
+  | .tryParseBool,.text => some ⟨.bool,true⟩
+  | .tryParseDate,.text => some ⟨.date,true⟩
+  | .tryParseTimestamp,.text => some ⟨.timestamp,true⟩
   | _,_ => none
 
 def binaryType (op : Binary) (a b : ScalarTy) : Option ScalarTy :=
-  if a.base != b.base then none else
   let nullable := a.nullable || b.nullable
-  match op with
-  | .add | .sub | .mul | .div => if numeric a.base then some ⟨a.base,nullable⟩ else none
-  | .eq | .ne => some ⟨.bool,false⟩
-  | .lt | .le | .gt | .ge => some ⟨.bool,nullable⟩
-  | .contains => if a.base == .text then some ⟨.bool,nullable⟩ else none
-  | .and | .or => if a.base == .bool && !nullable then some a else none
-  | .default => if a.nullable then some b else none
+  match op,a.base,b.base with
+  | .add,.date,.int | .sub,.date,.int => some ⟨.date,nullable⟩
+  | .sub,.date,.date => some ⟨.int,nullable⟩
+  | .add,.timestamp,.duration | .sub,.timestamp,.duration => some ⟨.timestamp,nullable⟩
+  | .sub,.timestamp,.timestamp | .add,.duration,.duration | .sub,.duration,.duration =>
+      some ⟨.duration,nullable⟩
+  | .add,x,y | .sub,x,y | .mul,x,y | .div,x,y =>
+      if x == y && numeric x then some ⟨x,nullable⟩ else none
+  | .mod,.int,.int => some ⟨.int,nullable⟩
+  | .mod,.decimal,.decimal => some ⟨.decimal,nullable⟩
+  | .eq,x,y | .ne,x,y => if x == y then some ⟨.bool,false⟩ else none
+  | .lt,x,y | .le,x,y | .gt,x,y | .ge,x,y => if x == y then some ⟨.bool,nullable⟩ else none
+  | .contains,.text,.text | .startsWith,.text,.text | .endsWith,.text,.text =>
+      some ⟨.bool,nullable⟩
+  | .and,.bool,.bool | .or,.bool,.bool => if !nullable then some a else none
+  | .default,x,y => if x == y && a.nullable then some b else none
+  | _,_,_ => none
+
+def ternaryType (op : Ternary) (a b c : ScalarTy) : Option ScalarTy :=
+  let nullable := a.nullable || b.nullable || c.nullable
+  match op,a.base,b.base,c.base with
+  | .replace,.text,.text,.text | .slice,.text,.int,.int => some ⟨.text,nullable⟩
+  | .split,.text,.text,.int => some ⟨.text,true⟩
+  | _,_,_,_ => none
 
 def Expr.ty : Expr → ScalarTy | .e t .. => t
 def Expr.label : Expr → Label | .e _ l .. => l
@@ -55,7 +98,7 @@ def Expr.literal : Expr → Bool | .e _ _ _ _ (.lit _) => true | _ => false
 
 def exprUnvalidatedFail (e : Expr) : Bool × Trust :=
   match e with
-  | .e ty _ _ _ term =>
+  | .e _ _ _ _ term =>
     match term with
     | .lit _ | .field _ => (false,.trusted)
     | .if c a b =>
@@ -66,17 +109,20 @@ def exprUnvalidatedFail (e : Expr) : Bool × Trust :=
       (cc || may, maxTrust tc (maxTrust ta (maxTrust tb (if may then c.label.trust else .trusted))))
     | .un op x =>
       let (cx,tx) := exprUnvalidatedFail x
-      match op with
-      | .neg => if ty.base == .int then (true,maxTrust tx x.label.trust) else (cx,tx)
-      | _ => (cx,tx)
+      if unaryArithFallible op x.ty.base then (true,maxTrust tx x.label.trust) else (cx,tx)
     | .bin op x y =>
       let (cx,tx) := exprUnvalidatedFail x
       let (cy,ty') := exprUnvalidatedFail y
-      if [Binary.add,.sub,.mul,.div].contains op then
+      if binaryArithFallible op then
         (true,maxTrust tx (maxTrust ty' (maxTrust x.label.trust y.label.trust)))
       else if [Binary.and,.or,.default].contains op then
         (cx || cy,maxTrust tx (maxTrust ty' (if cy then x.label.trust else .trusted)))
       else (cx || cy,maxTrust tx ty')
+    | .ter _ a b c =>
+      let (ca,ta) := exprUnvalidatedFail a
+      let (cb,tb) := exprUnvalidatedFail b
+      let (cc,tc) := exprUnvalidatedFail c
+      (ca || cb || cc,maxTrust ta (maxTrust tb tc))
     | .bucket x _ | .round x _ =>
       let (_,tx) := exprUnvalidatedFail x
       (true,maxTrust tx x.label.trust)
@@ -104,6 +150,7 @@ def termType (fields : List Field) : Term → Option ScalarTy
       some ⟨a.ty.base,a.ty.nullable || b.ty.nullable⟩ else none
   | .un op x => unaryType op x.ty
   | .bin op x y => binaryType op x.ty y.ty
+  | .ter op a b c => ternaryType op a.ty b.ty c.ty
   | .interpolate .. => some ⟨.text,false⟩
   | .bucket x w => if x.ty.base == .int && w > 0 then some x.ty else none
   | .round x n => if x.ty.base == .decimal && n ≤ 18 then some x.ty else none
@@ -127,12 +174,14 @@ def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : L
   let g := ColGrain.mk risk origins
   match term with
   | .if c .. | .bin .and c _ | .bin .or c _ | .bin .default c _ => return (l,f.join c.label,g)
-  | .un .validateToken x => return (if t.nullable then l else ⟨l.tags,x.failure.trust⟩,f.join l,g)
-  | .un .neg _ => return (l,if t.base == .int then f.join l else f,g)
+  | .un op x =>
+    let outL := if (op == .validateToken && !t.nullable) || isTryParse op then ⟨l.tags,x.failure.trust⟩ else l
+    let outF := if op == .validateToken || unaryArithFallible op x.ty.base then f.join l else f
+    return (outL,outF,g)
   | .bucket .. | .round .. => return (l,f.join l,g)
   | .bin op _ y =>
     let nonlinear := op == .div && !y.literal
-    let fail := if [Binary.add,.sub,.mul,.div].contains op then f.join l else f
+    let fail := if binaryArithFallible op then f.join l else f
     return (l,fail,if nonlinear then {g with risk := .nonAdditive} else g)
   | _ => return (l,f,g)
 
@@ -156,7 +205,7 @@ def validExpr (fields : List Field) (e : Expr) : Bool :=
   | .e ty l f g term =>
     let children := match term with
       | .lit _ | .field _ => []
-      | .if c a b => [c,a,b]
+      | .if c a b | .ter _ c a b => [c,a,b]
       | .un _ x | .bucket x _ | .round x _ => [x]
       | .bin _ x y => [x,y]
       | .interpolate _ parts => parts.map Prod.fst
@@ -164,7 +213,7 @@ def validExpr (fields : List Field) (e : Expr) : Bool :=
       match term with
       | .lit v => decide (conforms v.ty v.payload)
       | .field _ => true
-      | .if c a b => validExpr fields c && validExpr fields a && validExpr fields b
+      | .if c a b | .ter _ c a b => validExpr fields c && validExpr fields a && validExpr fields b
       | .un _ x | .bucket x _ | .round x _ => validExpr fields x
       | .bin _ x y => validExpr fields x && validExpr fields y
       | .interpolate _ parts => parts.attach.all fun pair => validExpr fields pair.val.1

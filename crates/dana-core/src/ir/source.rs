@@ -133,7 +133,7 @@ pub fn source(
     }
     if let Some(c) = ctx {
         let target = match adapter {
-            Adapter::File(path) => Target::File(path.clone()),
+            Adapter::File(path, _) => Target::File(path.clone()),
             Adapter::Db(db, table) => Target::Db(db.clone(), table.clone()),
         };
         if !c

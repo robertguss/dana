@@ -107,7 +107,7 @@ theorem checkSource_facts {p i s ctx} (hchk : checkSource p i s ctx = .ok ()) :
     split at hord <;> try cases hord
     rename_i hjo
     exact ⟨hfs,hq,hnodup,fun _ _ _ => ⟨kl,hkl,hjo⟩,fun hndb => absurd rfl (hndb d n)⟩
-  | file path =>
+  | file path _ =>
     simp only [had] at hchk
     obtain ⟨_,hkeys,hchk⟩ := ok_bind hchk
     obtain ⟨_,hcols,_⟩ := ok_bind hchk
@@ -473,7 +473,7 @@ theorem admitRows_low {L : TagSet} {p : Program} {i : Nat} {s : Source} {ctx : O
       intro u hu v hv u' hu' v' hv' eu ev
       rw [projRow_rowOrder (confLevel L) hord_lab hkl_vis (hraw_len raw₁ hl₁ u hu) (hraw_len raw₂ hl₂ u' hu')
         (hraw_len raw₁ hl₁ v hv) (hraw_len raw₂ hl₂ v' hv') eu ev]
-  | file path =>
+  | file path _ =>
     apply hnon_db (fun _ _ h => by rw [had] at h; cases h)
       (by unfold admitRows at ha; rw [had] at ha; exact ha)
       (by unfold admitRows at hb; rw [had] at hb; exact hb)

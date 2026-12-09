@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::Span;
-use crate::ir::{Arm, Base, Kind, Mode, ScalarTy};
+use crate::ir::{Arm, Base, ExtraColumns, Kind, Mode, ScalarTy};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ident {
@@ -65,6 +65,7 @@ pub enum InputSpec {
     },
     File {
         path: String,
+        extra_columns: Option<ExtraColumns>,
         span: Span,
     },
 }
@@ -276,6 +277,7 @@ impl Drop for Expr {
                 | ExprKind::Coarsen(mut x)
                 | ExprKind::ValidateToken(mut x)
                 | ExprKind::ToDecimal(mut x)
+                | ExprKind::TryParse(_, mut x)
                 | ExprKind::Un(_, mut x) => stack.push(take(&mut x)),
                 ExprKind::If(mut c, mut a, mut b) => {
                     stack.push(take(&mut c));
@@ -289,8 +291,17 @@ impl Drop for Expr {
                 }
                 ExprKind::Method(mut x, mut m) => {
                     stack.push(take(&mut x));
-                    if let MethodKind::Contains(arg) = &mut m {
-                        stack.push(take(arg));
+                    match &mut m {
+                        MethodKind::Contains(arg)
+                        | MethodKind::StartsWith(arg)
+                        | MethodKind::EndsWith(arg) => stack.push(take(arg)),
+                        MethodKind::Replace(a, b)
+                        | MethodKind::Slice(a, b)
+                        | MethodKind::Split(a, b) => {
+                            stack.push(take(a));
+                            stack.push(take(b));
+                        }
+                        _ => (),
                     }
                 }
                 ExprKind::Bin(_, mut a, mut b) => {
@@ -315,6 +326,7 @@ pub enum ExprKind {
     Coarsen(Box<Expr>),
     ValidateToken(Box<Expr>),
     ToDecimal(Box<Expr>),
+    TryParse(Base, Box<Expr>),
     Method(Box<Expr>, MethodKind),
     Un(UnOp, Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
@@ -335,8 +347,24 @@ pub enum Lit {
 pub enum MethodKind {
     Trim,
     Lower,
+    Upper,
+    Len,
     Empty,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Dow,
+    DatePart,
+    Abs,
+    Floor,
+    Ceil,
     Contains(Box<Expr>),
+    StartsWith(Box<Expr>),
+    EndsWith(Box<Expr>),
+    Replace(Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Box<Expr>),
+    Split(Box<Expr>, Box<Expr>),
     RoundTo(RawNum),
 }
 
@@ -350,6 +378,7 @@ pub enum UnOp {
 pub enum BinOp {
     Mul,
     Div,
+    Mod,
     Add,
     Sub,
     Eq,

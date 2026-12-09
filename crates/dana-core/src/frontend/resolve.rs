@@ -344,7 +344,7 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
                 ));
             }
         }
-        InputSpec::File { path, span } => {
+        InputSpec::File { path, span, .. } => {
             if !is_supported_file_path(path) {
                 return Err(Diagnostic::new(
                     "E0203",

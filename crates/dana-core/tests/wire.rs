@@ -168,3 +168,165 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
     }
     fs::remove_file(path)
 }
+
+#[test]
+fn slice1c_wire_roundtrip_and_rejections() -> std::io::Result<()> {
+    use std::{fs, process::Command};
+    let request = include_str!("../../../formal/DanaCore/witnesses.sexpr")
+        .lines()
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing request"))?;
+    let path = std::env::temp_dir().join(format!("dana-wire-1c-{}", std::process::id()));
+    let lean_bin = repo_root().join("formal/.lake/build/bin/danacore");
+    let oracle_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dana-oracle"));
+
+    let t = |s: &str| {
+        format!(
+            r#"(e (text false) (() trusted) (() trusted) (current ()) (lit ((text false) "{s}")))"#
+        )
+    };
+    let i = |n: i64| {
+        format!("(e (int false) (() trusted) (() trusted) (current ()) (lit ((int false) {n})))")
+    };
+    let valid_exprs = [
+        format!(
+            "(e (text false) (() trusted) (() trusted) (current ()) (ter replace {} {} {}))",
+            t("abc"),
+            t("b"),
+            t("z")
+        ),
+        format!(
+            "(e (text false) (() trusted) (() trusted) (current ()) (ter slice {} {} {}))",
+            t("abc"),
+            i(0),
+            i(2)
+        ),
+        format!(
+            "(e (text true) (() trusted) (() trusted) (current ()) (ter split {} {} {}))",
+            t("a,b"),
+            t(","),
+            i(1)
+        ),
+        format!(
+            "(e (int true) (() trusted) (() trusted) (current ()) (un try-parse-int {}))",
+            t("42")
+        ),
+        format!(
+            "(e (bool false) (() trusted) (() trusted) (current ()) (bin starts-with {} {}))",
+            t("abc"),
+            t("a")
+        ),
+        format!(
+            "(e (int false) (() trusted) (() trusted) (current ()) (bin mod {} {}))",
+            i(7),
+            i(3)
+        ),
+    ];
+    for expr_s in &valid_exprs {
+        let msg = format!("{expr_s}\n");
+        let parsed = decode::<Expr>(msg.as_bytes()).map_err(|_| std::io::Error::other("decode"))?;
+        assert_eq!(encode(&parsed), msg.as_bytes());
+    }
+
+    for mode in ["reject", "ignore", "quarantine"] {
+        let req = format!(
+            "{}\n",
+            request.replacen(
+                r#"(file "source.jsonl" reject)"#,
+                &format!(r#"(file "source.jsonl" {mode})"#),
+                1
+            )
+        );
+        fs::write(&path, &req)?;
+        for bin in [&lean_bin, &oracle_bin] {
+            let out = Command::new(bin).arg("fmt").arg(&path).output()?;
+            assert!(out.status.success(), "{} fmt {mode}", bin.display());
+            assert_eq!(out.stdout, req.as_bytes());
+        }
+    }
+
+    let bad_cases = [
+        format!(
+            "{}\n",
+            request.replacen(
+                r#"(file "source.jsonl" reject)"#,
+                r#"(file "source.jsonl")"#,
+                1
+            )
+        ),
+        format!(
+            "{}\n",
+            request.replacen(
+                r#"(file "source.jsonl" reject)"#,
+                r#"(file "source.jsonl" drop)"#,
+                1
+            )
+        ),
+        format!(
+            "{}\n",
+            request.replacen(
+                "(read 0 ok)",
+                &format!(
+                    r#"(derive 0 (("x" (e (text false) (() trusted) (() trusted) (current ()) (ter unknown {} {} {})))))"#,
+                    t("a"),
+                    t("b"),
+                    t("c")
+                ),
+                1
+            )
+        ),
+        format!(
+            "{}\n",
+            request.replacen(
+                "(read 0 ok)",
+                &format!(
+                    r#"(derive 0 (("x" (e (text false) (() trusted) (() trusted) (current ()) (ter replace {} {})))))"#,
+                    t("a"),
+                    t("b")
+                ),
+                1
+            )
+        ),
+        format!(
+            "{}\n",
+            request.replacen(
+                "(read 0 ok)",
+                &format!(
+                    r#"(derive 0 (("x" (e (text false) (() trusted) (() trusted) (current ()) (ter replace {} {} {} {})))))"#,
+                    t("a"),
+                    t("b"),
+                    t("c"),
+                    t("d")
+                ),
+                1
+            )
+        ),
+        format!(
+            "{}\n",
+            request.replacen(
+                "(read 0 ok)",
+                &format!(
+                    r#"(derive 0 (("x" (e (int true) (() trusted) (() trusted) (current ()) (un try-parse-bogus {})))))"#,
+                    t("1")
+                ),
+                1
+            )
+        ),
+    ];
+    for bad in bad_cases {
+        fs::write(&path, bad)?;
+        for bin in [&lean_bin, &oracle_bin] {
+            for cmd in ["fmt", "check", "eval"] {
+                let out = Command::new(bin).arg(cmd).arg(&path).output()?;
+                assert_eq!(out.status.code(), Some(1), "{} {cmd}", bin.display());
+                assert_eq!(
+                    out.stdout,
+                    b"(error 2.1 invalid (() trusted))\n",
+                    "{} {cmd}",
+                    bin.display()
+                );
+            }
+        }
+    }
+    fs::remove_file(path)
+}

@@ -40,7 +40,7 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
     if let some c := ctx then
       let target := match s.ty.adapter with
         | .db d n => Target.db d n
-        | .file path => Target.file path
+        | .file path _ => Target.file path
       unless c.grants.any (fun | .allowRead x ts => target == x && a.within ts | _ => false) do throw .denied
 
 def asciiLower (s : String) : String :=

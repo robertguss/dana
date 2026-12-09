@@ -313,7 +313,7 @@ pub(crate) fn is_stream_unary(op: &Op) -> bool {
 pub(crate) fn compute_parquet_opts(p: &Program) -> Vec<ParquetScanOpt> {
     (0..p.sources.len())
         .map(|si| {
-            if matches!(p.sources[si].ty.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
+            if matches!(p.sources[si].ty.0, Adapter::File(ref path, _) if path.to_ascii_lowercase().ends_with(".parquet"))
             {
                 optimize_parquet_read(p, si)
             } else {

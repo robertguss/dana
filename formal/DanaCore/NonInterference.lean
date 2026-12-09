@@ -218,8 +218,10 @@ end DanaCore
 
 namespace DanaCore
 
+abbrev ExprValEvents := List (List Nat × Except Code Payload)
+
 def exprValidations (path : List Nat) (row : List (String × Value)) (e : Expr) :
-    List (List Nat × Except Code String) :=
+    ExprValEvents :=
   match e with
   | .e _ _ _ _ term =>
     match term with
@@ -229,16 +231,25 @@ def exprValidations (path : List Nat) (row : List (String × Value)) (e : Expr) 
       | .ok ⟨_,.bool true⟩ => exprValidations (path ++ [0]) row c ++ exprValidations (path ++ [1]) row a
       | .ok ⟨_,.bool false⟩ => exprValidations (path ++ [0]) row c ++ exprValidations (path ++ [2]) row b
       | _ => exprValidations (path ++ [0]) row c
-    | .un .validateToken x =>
+    | .un op x =>
       let prior := exprValidations (path ++ [0]) row x
-      match evalExpr row x with
-      | .error _ => prior
-      | .ok v =>
-        match unary .validateToken v.payload with
-        | .ok (.text s) => prior ++ [(path,.ok s)]
-        | .error code => prior ++ [(path,.error code)]
-        | _ => prior
-    | .un _ x | .bucket x _ | .round x _ => exprValidations (path ++ [0]) row x
+      if op == .validateToken then
+        match evalExpr row x with
+        | .error _ => prior
+        | .ok v =>
+          match unary .validateToken v.payload with
+          | .ok (.text s) => prior ++ [(path,.ok (.text s))]
+          | .error code => prior ++ [(path,.error code)]
+          | _ => prior
+      else if isTryParse op then
+        match evalExpr row x with
+        | .error _ => prior
+        | .ok v =>
+          match unary op v.payload with
+          | .ok p => prior ++ [(path,.ok p)]
+          | .error code => prior ++ [(path,.error code)]
+      else prior
+    | .bucket x _ | .round x _ => exprValidations (path ++ [0]) row x
     | .bin op x y =>
       let left := exprValidations (path ++ [0]) row x
       match evalExpr row x with
@@ -247,8 +258,17 @@ def exprValidations (path : List Nat) (row : List (String × Value)) (e : Expr) 
         if (op == .and && v.payload == .bool false) || (op == .or && v.payload == .bool true) ||
             (op == .default && v.payload != .none) then left
         else left ++ exprValidations (path ++ [1]) row y
+    | .ter _ a b c =>
+      let va := exprValidations (path ++ [0]) row a
+      match evalExpr row a with
+      | .error _ => va
+      | .ok _ =>
+        let vb := exprValidations (path ++ [1]) row b
+        match evalExpr row b with
+        | .error _ => va ++ vb
+        | .ok _ => va ++ vb ++ exprValidations (path ++ [2]) row c
     | .interpolate _ parts =>
-      (parts.zipIdx.attach.foldl (fun (acc : Bool × List (List Nat × Except Code String)) item =>
+      (parts.zipIdx.attach.foldl (fun (acc : Bool × ExprValEvents) item =>
         if acc.1 then acc else
         let x := item.val.1.1
         let idx := item.val.2
@@ -289,10 +309,9 @@ theorem exprValidations_prefix (path row e) :
     | un op x =>
       intro pair mem
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
-      cases op with
-      | validateToken =>
-        rw [exprValidations] at mem
-        split at mem
+      rw [exprValidations] at mem
+      split at mem
+      · split at mem
         · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair mem)
         · split at mem
           · rcases List.mem_append.mp mem with h|h
@@ -302,9 +321,17 @@ theorem exprValidations_prefix (path row e) :
             · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair h)
             · simp at h; rw [h]; exact List.prefix_refl _
           · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair mem)
-      | _ =>
-        simp [exprValidations] at mem
-        exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair mem)
+      · split at mem
+        · split at mem
+          · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair mem)
+          · split at mem
+            · rcases List.mem_append.mp mem with h|h
+              · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair h)
+              · simp at h; rw [h]; exact List.prefix_refl _
+            · rcases List.mem_append.mp mem with h|h
+              · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair h)
+              · simp at h; rw [h]; exact List.prefix_refl _
+        · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair mem)
     | bucket x w =>
       intro pair mem
       rw [exprValidations] at mem
@@ -327,12 +354,30 @@ theorem exprValidations_prefix (path row e) :
         · rcases List.mem_append.mp mem with h|h
           · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih x hx (path ++ [0]) pair h)
           · exact List.IsPrefix.trans (List.prefix_append path [1]) (ih y hy (path ++ [1]) pair h)
+    | ter op a b c =>
+      intro pair mem
+      rw [exprValidations] at mem
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      dsimp only at mem
+      split at mem
+      · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih a ha (path ++ [0]) pair mem)
+      · split at mem
+        · rcases List.mem_append.mp mem with h|h
+          · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih a ha (path ++ [0]) pair h)
+          · exact List.IsPrefix.trans (List.prefix_append path [1]) (ih b hb (path ++ [1]) pair h)
+        · rcases List.mem_append.mp mem with h|h
+          · rcases List.mem_append.mp h with h1|h2
+            · exact List.IsPrefix.trans (List.prefix_append path [0]) (ih a ha (path ++ [0]) pair h1)
+            · exact List.IsPrefix.trans (List.prefix_append path [1]) (ih b hb (path ++ [1]) pair h2)
+          · exact List.IsPrefix.trans (List.prefix_append path [2]) (ih c hc (path ++ [2]) pair h)
     | interpolate s parts =>
       intro pair mem
       rw [exprValidations] at mem
-      have step : ∀ (items : List {z // z ∈ parts.zipIdx}) (init : Bool × List (List Nat × Except Code String)),
+      have step : ∀ (items : List {z // z ∈ parts.zipIdx}) (init : Bool × ExprValEvents),
           (∀ q ∈ init.2, path <+: q.1) →
-          ∀ q ∈ (items.foldl (fun (acc : Bool × List (List Nat × Except Code String)) item =>
+          ∀ q ∈ (items.foldl (fun (acc : Bool × ExprValEvents) item =>
             if acc.1 then acc else
             let x := item.val.1.1
             let idx := item.val.2
@@ -374,13 +419,13 @@ theorem prefix_disjoint {p : List Nat} {a b : Nat} (ne : a ≠ b) {xs : List Nat
   simp only [List.append_assoc,List.append_cancel_left_eq,List.cons_append,List.nil_append,List.cons.injEq] at eq
   exact ne eq.1
 
-theorem filter_prefix_self {p : List Nat} {xs : List (List Nat × Except Code String)}
+theorem filter_prefix_self {p : List Nat} {xs : ExprValEvents}
     (all : ∀ pair ∈ xs, p <+: pair.1) :
     xs.filter (fun pair => p.isPrefixOf pair.1) = xs :=
   List.filter_eq_self.mpr fun pair mem => List.isPrefixOf_iff_prefix.mpr (all pair mem)
 
 theorem filter_prefix_empty {p : List Nat} {a b : Nat} (ne : a ≠ b)
-    {xs : List (List Nat × Except Code String)}
+    {xs : ExprValEvents}
     (all : ∀ pair ∈ xs, p ++ [b] <+: pair.1) :
     xs.filter (fun pair => (p ++ [a]).isPrefixOf pair.1) = [] := by
   apply List.filter_eq_nil_iff.mpr
@@ -388,7 +433,7 @@ theorem filter_prefix_empty {p : List Nat} {a b : Nat} (ne : a ≠ b)
   simp [List.isPrefixOf_iff_prefix,prefix_disjoint ne (all pair mem)]
 
 theorem filter_exact_child {p : List Nat} {k : Nat}
-    {xs : List (List Nat × Except Code String)}
+    {xs : ExprValEvents}
     (all : ∀ pair ∈ xs, p ++ [k] <+: pair.1) :
     xs.filter (fun pair => pair.1 == p) = [] := by
   apply List.filter_eq_nil_iff.mpr

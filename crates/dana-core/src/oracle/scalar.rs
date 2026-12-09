@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
+use super::parse;
 use crate::ir::{bigint::BigInt, *};
 use std::cmp::Ordering;
 
 pub const SCALE: i128 = 1_000_000_000_000_000_000;
 const DAY: i64 = 86_400_000_000;
+const MIN_DATE: i128 = -719_162;
+const MAX_DATE: i128 = 2_932_896;
+const MIN_TIMESTAMP: i128 = -62_135_596_800_000_000;
+const MAX_TIMESTAMP_EXCL: i128 = 253_402_300_800_000_000;
 
 fn year_start(y: i32) -> i32 {
     let n = y - 1;
@@ -99,18 +104,79 @@ pub fn float(x: f64) -> Parsed<Payload> {
     }
     Ok(Payload::Float(if x == 0.0 { 0 } else { x.to_bits() }))
 }
-fn unary(op: Unary, x: Payload) -> Parsed<Payload> {
+fn date_result(n: i128) -> Parsed<Payload> {
+    if (MIN_DATE..=MAX_DATE).contains(&n) {
+        Ok(Payload::Date(n as i32))
+    } else {
+        Err(Code::Arithmetic)
+    }
+}
+
+fn timestamp_result(n: i128) -> Parsed<Payload> {
+    if (MIN_TIMESTAMP..MAX_TIMESTAMP_EXCL).contains(&n) {
+        Ok(Payload::Timestamp(n as i64))
+    } else {
+        Err(Code::Arithmetic)
+    }
+}
+
+fn decimal_floor(x: i128) -> Parsed<i128> {
+    x.div_euclid(SCALE)
+        .checked_mul(SCALE)
+        .filter(|&v| v != i128::MIN)
+        .ok_or(Code::Arithmetic)
+}
+
+fn decimal_ceil(x: i128) -> Parsed<i128> {
+    let neg_floor = (-x).div_euclid(SCALE);
+    neg_floor
+        .checked_neg()
+        .and_then(|q| q.checked_mul(SCALE))
+        .filter(|&v| v != i128::MIN)
+        .ok_or(Code::Arithmetic)
+}
+
+fn text_slice(s: &str, start: i64, len: i64) -> String {
+    if len <= 0 {
+        return String::new();
+    }
+    let skip = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+    let take = usize::try_from(len).unwrap_or(usize::MAX);
+    s.chars().skip(skip).take(take).collect()
+}
+
+pub fn eval_unary(op: Unary, x: Payload) -> Parsed<Payload> {
     use Payload::*;
     Ok(match (op, x) {
         (_, None) => None,
         (Unary::Neg, Int(i)) => Int(i.checked_neg().ok_or(Code::Arithmetic)?),
         (Unary::Neg, Decimal(i)) => Decimal(-i),
         (Unary::Neg, Float(f)) => return float(-f64::from_bits(f)),
+        (Unary::Neg, Duration(i)) => Duration(i.checked_neg().ok_or(Code::Arithmetic)?),
         (Unary::Not, Bool(b)) => Bool(!b),
         (Unary::Trim, Text(s)) => Text(s.trim_matches([' ', '\t', '\r', '\n']).into()),
         (Unary::Lower, Text(s)) => Text(s.to_ascii_lowercase()),
+        (Unary::Upper, Text(s)) => Text(s.to_ascii_uppercase()),
+        (Unary::Len, Text(s)) => Int(s.chars().count().min(i64::MAX as usize) as i64),
         (Unary::Empty, Text(s)) => Bool(s.is_empty()),
         (Unary::Coarsen, Date(d)) => Date(d - calendar(d).2 + 1),
+        (Unary::Year, Date(d)) => Int(i64::from(calendar(d).0)),
+        (Unary::Year, Timestamp(t)) => Int(i64::from(calendar(t.div_euclid(DAY) as i32).0)),
+        (Unary::Month, Date(d)) => Int(calendar(d).1 as i64),
+        (Unary::Month, Timestamp(t)) => Int(calendar(t.div_euclid(DAY) as i32).1 as i64),
+        (Unary::Day, Date(d)) => Int(i64::from(calendar(d).2)),
+        (Unary::Day, Timestamp(t)) => Int(i64::from(calendar(t.div_euclid(DAY) as i32).2)),
+        (Unary::Hour, Timestamp(t)) => Int(t.rem_euclid(DAY) / 3_600_000_000),
+        (Unary::Dow, Date(d)) => Int(i64::from((d + 3).rem_euclid(7) + 1)),
+        (Unary::Dow, Timestamp(t)) => Int((t.div_euclid(DAY) + 3).rem_euclid(7) + 1),
+        (Unary::ToDate, Timestamp(t)) => Date(t.div_euclid(DAY) as i32),
+        (Unary::Abs, Int(i)) => Int(i.checked_abs().ok_or(Code::Arithmetic)?),
+        (Unary::Abs, Decimal(i)) => Decimal(i.abs()),
+        (Unary::Abs, Float(f)) => return float(f64::from_bits(f).abs()),
+        (Unary::Floor, Decimal(i)) => Decimal(decimal_floor(i)?),
+        (Unary::Floor, Float(f)) => return float(f64::from_bits(f).floor()),
+        (Unary::Ceil, Decimal(i)) => Decimal(decimal_ceil(i)?),
+        (Unary::Ceil, Float(f)) => return float(f64::from_bits(f).ceil()),
         (Unary::ToDecimal, Int(i)) => Decimal(i128::from(i) * SCALE),
         (Unary::ValidateToken, Text(s)) => {
             if !(1..=64).contains(&s.len())
@@ -120,10 +186,16 @@ fn unary(op: Unary, x: Payload) -> Parsed<Payload> {
             }
             Text(s)
         }
+        (Unary::TryParseInt, Text(s)) => parse::try_parse_int(&s),
+        (Unary::TryParseDecimal, Text(s)) => parse::try_parse_decimal(&s),
+        (Unary::TryParseFloat, Text(s)) => parse::try_parse_float(&s),
+        (Unary::TryParseBool, Text(s)) => parse::try_parse_bool(&s),
+        (Unary::TryParseDate, Text(s)) => parse::try_parse_date(&s),
+        (Unary::TryParseTimestamp, Text(s)) => parse::try_parse_timestamp(&s),
         _ => return Err(Code::Invalid),
     })
 }
-fn binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
+pub fn eval_binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
     use Binary::*;
     use Payload::*;
     Ok(match (op, a, b) {
@@ -137,8 +209,30 @@ fn binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
         (Gt, x, y) => Bool(compare(&x, &y).is_gt()),
         (Ge, x, y) => Bool(compare(&x, &y).is_ge()),
         (Contains, Text(x), Text(y)) => Bool(x.contains(&y)),
+        (StartsWith, Text(x), Text(y)) => Bool(x.starts_with(&y)),
+        (EndsWith, Text(x), Text(y)) => Bool(x.ends_with(&y)),
         (And, Bool(x), Bool(y)) => Bool(x && y),
         (Or, Bool(x), Bool(y)) => Bool(x || y),
+        (Add, Date(d), Int(n)) => return date_result(i128::from(d) + i128::from(n)),
+        (Sub, Date(d), Int(n)) => return date_result(i128::from(d) - i128::from(n)),
+        (Sub, Date(x), Date(y)) => Int(i64::from(x) - i64::from(y)),
+        (Add, Timestamp(t), Duration(d)) => return timestamp_result(i128::from(t) + i128::from(d)),
+        (Sub, Timestamp(t), Duration(d)) => return timestamp_result(i128::from(t) - i128::from(d)),
+        (Sub, Timestamp(x), Timestamp(y)) => Duration(x.checked_sub(y).ok_or(Code::Arithmetic)?),
+        (Add, Duration(x), Duration(y)) => Duration(x.checked_add(y).ok_or(Code::Arithmetic)?),
+        (Sub, Duration(x), Duration(y)) => Duration(x.checked_sub(y).ok_or(Code::Arithmetic)?),
+        (Mod, Int(x), Int(y)) => {
+            if y == 0 {
+                return Err(Code::Arithmetic);
+            }
+            Int(x.checked_rem(y).unwrap_or(0))
+        }
+        (Mod, Decimal(x), Decimal(y)) => {
+            if y == 0 {
+                return Err(Code::Arithmetic);
+            }
+            Decimal(x % y)
+        }
         (op, Int(x), Int(y)) => Int(match op {
             Add => x.checked_add(y),
             Sub => x.checked_sub(y),
@@ -173,7 +267,30 @@ fn binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
         _ => return Err(Code::Invalid),
     })
 }
-fn bucket(x: Payload, width: usize) -> Parsed<Payload> {
+pub fn eval_ternary(op: Ternary, a: Payload, b: Payload, c: Payload) -> Parsed<Payload> {
+    use Payload::*;
+    Ok(match (op, a, b, c) {
+        (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => None,
+        (Ternary::Replace, Text(s), Text(old), Text(new)) => Text(if old.is_empty() {
+            s
+        } else {
+            s.replace(&old, &new)
+        }),
+        (Ternary::Slice, Text(s), Int(start), Int(len)) => Text(text_slice(&s, start, len)),
+        (Ternary::Split, Text(s), Text(sep), Int(idx)) => {
+            if sep.is_empty() || idx < 0 {
+                None
+            } else {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| s.split(&sep).nth(i))
+                    .map_or(None, |seg| Text(seg.to_owned()))
+            }
+        }
+        _ => return Err(Code::Invalid),
+    })
+}
+pub fn eval_bucket(x: Payload, width: usize) -> Parsed<Payload> {
     match x {
         Payload::None => Ok(Payload::None),
         Payload::Int(i) if width > 0 => {
@@ -188,7 +305,7 @@ fn bucket(x: Payload, width: usize) -> Parsed<Payload> {
     }
 }
 
-fn round(x: Payload, n: usize) -> Parsed<Payload> {
+pub fn eval_round(x: Payload, n: usize) -> Parsed<Payload> {
     match x {
         Payload::None => Ok(Payload::None),
         Payload::Decimal(i) if n <= 18 => {
@@ -208,6 +325,9 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
         Unary(Unary),
         Right(Binary, &'a Expr),
         Combine(Binary, Payload),
+        TerMid(Ternary, &'a Expr, &'a Expr),
+        TerRight(Ternary, Payload, &'a Expr),
+        TerCombine(Ternary, Payload, Payload),
         Append(String, &'a [Suffix]),
         Bucket(usize),
         Round(usize),
@@ -233,6 +353,7 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
                 Term::If(c, a, b) => steps.extend([Step::Choose(a, b), Step::Visit(c)]),
                 Term::Un(op, a) => steps.extend([Step::Unary(*op), Step::Visit(a)]),
                 Term::Bin(op, a, b) => steps.extend([Step::Right(*op, b), Step::Visit(a)]),
+                Term::Ter(op, a, b, c) => steps.extend([Step::TerMid(*op, b, c), Step::Visit(a)]),
                 Term::Interpolate(s, parts) => match parts.first() {
                     None => value = Payload::Text(s.clone()),
                     Some((x, _)) => steps.extend([Step::Append(s.clone(), parts), Step::Visit(x)]),
@@ -246,7 +367,7 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
                 };
                 steps.push(Step::Visit(if test { a } else { b }));
             }
-            Step::Unary(op) => value = unary(op, value)?,
+            Step::Unary(op) => value = eval_unary(op, value)?,
             Step::Right(op, b) => match (op, &value) {
                 (Binary::And, Payload::Bool(false)) | (Binary::Or, Payload::Bool(true)) => (),
                 (Binary::Default, p) if *p != Payload::None => (),
@@ -255,7 +376,16 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
                     Step::Visit(b),
                 ]),
             },
-            Step::Combine(op, a) => value = binary(op, a, value)?,
+            Step::Combine(op, a) => value = eval_binary(op, a, value)?,
+            Step::TerMid(op, b, c) => steps.extend([
+                Step::TerRight(op, std::mem::replace(&mut value, Payload::None), c),
+                Step::Visit(b),
+            ]),
+            Step::TerRight(op, a, c) => steps.extend([
+                Step::TerCombine(op, a, std::mem::replace(&mut value, Payload::None)),
+                Step::Visit(c),
+            ]),
+            Step::TerCombine(op, a, b) => value = eval_ternary(op, a, b, value)?,
             Step::Append(mut s, parts) => {
                 let ((_, suffix), tail) = parts.split_first().ok_or(Code::Invalid)?;
                 s.push_str(&display(&value));
@@ -266,8 +396,8 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
                     value = Payload::Text(s);
                 }
             }
-            Step::Bucket(w) => value = bucket(value, w)?,
-            Step::Round(n) => value = round(value, n)?,
+            Step::Bucket(w) => value = eval_bucket(value, w)?,
+            Step::Round(n) => value = eval_round(value, n)?,
         }
     }
     Ok(Value(e.ty, value))

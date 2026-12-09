@@ -343,11 +343,18 @@ pub(crate) fn check_expr_scope(
             | ExprKind::Coarsen(x)
             | ExprKind::ValidateToken(x)
             | ExprKind::ToDecimal(x)
+            | ExprKind::TryParse(_, x)
             | ExprKind::Un(_, x) => stack.push(x),
             ExprKind::Method(x, m) => {
                 stack.push(x);
-                if let MethodKind::Contains(arg) = m {
-                    stack.push(arg);
+                match m {
+                    MethodKind::Contains(arg)
+                    | MethodKind::StartsWith(arg)
+                    | MethodKind::EndsWith(arg) => stack.push(arg),
+                    MethodKind::Replace(a, b)
+                    | MethodKind::Slice(a, b)
+                    | MethodKind::Split(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+                    _ => (),
                 }
             }
             ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),
@@ -393,11 +400,18 @@ fn helper_dependencies(body: &Expr) -> Vec<&str> {
             | ExprKind::Coarsen(x)
             | ExprKind::ValidateToken(x)
             | ExprKind::ToDecimal(x)
+            | ExprKind::TryParse(_, x)
             | ExprKind::Un(_, x) => stack.push(x),
             ExprKind::Method(x, m) => {
                 stack.push(x);
-                if let MethodKind::Contains(arg) = m {
-                    stack.push(arg);
+                match m {
+                    MethodKind::Contains(arg)
+                    | MethodKind::StartsWith(arg)
+                    | MethodKind::EndsWith(arg) => stack.push(arg),
+                    MethodKind::Replace(a, b)
+                    | MethodKind::Slice(a, b)
+                    | MethodKind::Split(a, b) => stack.extend([a.as_ref(), b.as_ref()]),
+                    _ => (),
                 }
             }
             ExprKind::If(c, a, b) => stack.extend([c.as_ref(), a.as_ref(), b.as_ref()]),

@@ -79,6 +79,7 @@ pub fn eval(
 pub mod aggregate;
 pub mod fixtures;
 pub mod observer;
+pub mod parse;
 pub mod reshape;
 pub mod scalar;
 pub mod sink;

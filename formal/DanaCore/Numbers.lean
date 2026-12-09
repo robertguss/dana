@@ -16,6 +16,35 @@ def intResult (n : Int) : Except Code Payload :=
 def decimalResult (n : Int) : Except Code Payload :=
   if n.natAbs < 2^127 then .ok (.decimal n) else .error .arithmetic
 
+def dateResult (n : Int) : Except Code Payload :=
+  if -719162 ≤ n && n ≤ 2932896 then .ok (.date n) else .error .arithmetic
+
+def timestampResult (n : Int) : Except Code Payload :=
+  if -62135596800000000 ≤ n && n < 253402300800000000 then .ok (.timestamp n) else .error .arithmetic
+
+def durationResult (n : Int) : Except Code Payload :=
+  if -(2^63) ≤ n && n < 2^63 then .ok (.duration n) else .error .arithmetic
+
+def floatRoundInt (up : Bool) (b : UInt64) : UInt64 :=
+  let x := b.toNat
+  let neg := x ≥ 2^63
+  let e := x / 2^52 % 2048
+  let m := x % 2^52
+  if e ≥ 1075 then b
+  else if e < 1023 then
+    if x == 0 then 0
+    else if up then
+      if neg then 0 else UInt64.ofNat (1023 * 2^52)
+    else
+      if neg then UInt64.ofNat (2^63 + 1023 * 2^52) else 0
+  else
+    let step := 2 ^ (1075 - e)
+    let rem := m % step
+    if rem == 0 then b
+    else
+      let trunc := x - rem
+      if up != neg then UInt64.ofNat (trunc + step) else UInt64.ofNat trunc
+
 def floatUnits (b : UInt64) : Int :=
   let x := b.toNat
   let e := x / 2^52 % 2048
@@ -40,6 +69,7 @@ def arithmetic (op : Binary) (a b : Payload) : Except Code Payload := do
     | .sub => intResult (x-y)
     | .mul => intResult (x*y)
     | .div => if y == 0 then throw .arithmetic else intResult (x.tdiv y)
+    | .mod => if y == 0 then throw .arithmetic else intResult (x.tmod y)
     | _ => throw .invalid
   | .decimal x,.decimal y =>
     match op with
@@ -47,6 +77,7 @@ def arithmetic (op : Binary) (a b : Payload) : Except Code Payload := do
     | .sub => decimalResult (x-y)
     | .mul => decimalResult (roundEven (x*y) scale)
     | .div => if y == 0 then throw .arithmetic else decimalResult (roundEven (x*scale) y)
+    | .mod => if y == 0 then throw .arithmetic else decimalResult (x.tmod y)
     | _ => throw .invalid
   | .float u,.float v =>
     let x := floatUnits u
@@ -56,6 +87,29 @@ def arithmetic (op : Binary) (a b : Payload) : Except Code Payload := do
     | .sub => floatResult (x-y) 1
     | .mul => floatResult (x*y) (2^1074)
     | .div => floatResult (x*2^1074) y
+    | _ => throw .invalid
+  | .date d,.int n =>
+    match op with
+    | .add => dateResult (d+n)
+    | .sub => dateResult (d-n)
+    | _ => throw .invalid
+  | .date x,.date y =>
+    match op with
+    | .sub => intResult (x-y)
+    | _ => throw .invalid
+  | .timestamp t,.duration d =>
+    match op with
+    | .add => timestampResult (t+d)
+    | .sub => timestampResult (t-d)
+    | _ => throw .invalid
+  | .timestamp x,.timestamp y =>
+    match op with
+    | .sub => durationResult (x-y)
+    | _ => throw .invalid
+  | .duration x,.duration y =>
+    match op with
+    | .add => durationResult (x+y)
+    | .sub => durationResult (x-y)
     | _ => throw .invalid
   | _,_ => throw .invalid
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use super::Parser;
 use crate::frontend::{Diagnostic, ast::*, lexer::TokenKind};
+use crate::ir::ExtraColumns;
 
 impl Parser {
     pub(crate) fn parse_source(&mut self) -> Result<SourceDecl, Diagnostic> {
@@ -39,9 +40,28 @@ impl Parser {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
                 let (path, _) = self.expect_str()?;
+                let extra_columns = if self.eat(&TokenKind::Comma) {
+                    self.expect(&TokenKind::ExtraColumns, "'extra_columns'")?;
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    let mode = match self.cur().kind {
+                        TokenKind::Reject => ExtraColumns::Reject,
+                        TokenKind::Ignore => ExtraColumns::Ignore,
+                        TokenKind::Quarantine => ExtraColumns::Quarantine,
+                        _ => {
+                            return Err(self.err(
+                                "expected extra_columns mode 'reject', 'ignore', or 'quarantine'",
+                            ));
+                        }
+                    };
+                    self.advance();
+                    Some(mode)
+                } else {
+                    None
+                };
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 Ok(InputSpec::File {
                     path,
+                    extra_columns,
                     span: start.join(end),
                 })
             }

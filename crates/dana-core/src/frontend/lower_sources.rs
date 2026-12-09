@@ -12,8 +12,8 @@ use crate::{
         policy::Policy,
     },
     ir::{
-        Adapter, Arm, Base, ColGrain, Column, Context, Field, Gen, Grain, Label, Op, Plan, Program,
-        Risk, ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
+        Adapter, Arm, Base, ColGrain, Column, Context, ExtraColumns, Field, Gen, Grain, Label, Op,
+        Plan, Program, Risk, ScalarTy, Source, SourceTy, TableTy, Target, Test, Trust, Wire,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -617,7 +617,11 @@ pub(super) fn build_source(
 
     let adapter = match &s.input {
         InputSpec::Db { conn, table, .. } => Adapter::Db(conn.name.clone(), table.clone()),
-        InputSpec::File { path, .. } => Adapter::File(path.clone()),
+        InputSpec::File {
+            path,
+            extra_columns,
+            ..
+        } => Adapter::File(path.clone(), extra_columns.unwrap_or(ExtraColumns::Reject)),
     };
 
     Ok(Source {

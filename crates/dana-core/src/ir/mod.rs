@@ -193,15 +193,54 @@ pub enum Unary {
     Not,
     Trim,
     Lower,
+    Upper,
+    Len,
     Empty,
     Coarsen,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Dow,
+    ToDate,
+    Abs,
+    Floor,
+    Ceil,
     ValidateToken,
     ToDecimal,
+    TryParseInt,
+    TryParseDecimal,
+    TryParseFloat,
+    TryParseBool,
+    TryParseDate,
+    TryParseTimestamp,
+}
+impl Unary {
+    pub const fn is_try_parse(self) -> bool {
+        matches!(
+            self,
+            Self::TryParseInt
+                | Self::TryParseDecimal
+                | Self::TryParseFloat
+                | Self::TryParseBool
+                | Self::TryParseDate
+                | Self::TryParseTimestamp
+        )
+    }
+    pub const fn is_arith_fallible(self, base: Base) -> bool {
+        matches!(
+            (self, base),
+            (Self::Neg, Base::Int | Base::Duration)
+                | (Self::Abs, Base::Int)
+                | (Self::Floor | Self::Ceil, Base::Decimal)
+        )
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
 pub enum Binary {
     Mul,
     Div,
+    Mod,
     Add,
     Sub,
     Eq,
@@ -214,6 +253,28 @@ pub enum Binary {
     Or,
     Default,
     Contains,
+    StartsWith,
+    EndsWith,
+}
+impl Binary {
+    pub const fn is_arith_fallible(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
+pub enum Ternary {
+    Replace,
+    Slice,
+    Split,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
+pub enum ExtraColumns {
+    Reject,
+    Ignore,
+    Quarantine,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
 pub enum Arm {
@@ -256,6 +317,7 @@ pub enum Term {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Un(Unary, Box<Expr>),
     Bin(Binary, Box<Expr>, Box<Expr>),
+    Ter(Ternary, Box<Expr>, Box<Expr>, Box<Expr>),
     Interpolate(String, Vec<Suffix>),
     Bucket(Box<Expr>, usize),
     Round(Box<Expr>, usize),
@@ -263,7 +325,7 @@ pub enum Term {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Adapter {
     Db(String, String),
-    File(String),
+    File(String, ExtraColumns),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Destination {

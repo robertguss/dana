@@ -4,7 +4,7 @@ namespace DanaCore
 
 def exprChildren : Term → List Expr
   | .lit _ | .field _ => []
-  | .if c a b => [c,a,b]
+  | .if c a b | .ter _ c a b => [c,a,b]
   | .un _ x | .bucket x _ | .round x _ => [x]
   | .bin _ x y => [x,y]
   | .interpolate _ parts => parts.map Prod.fst
@@ -36,7 +36,7 @@ theorem validExpr_parts {fs ty l f g term}
     (match term with
      | .lit v => conforms v.ty v.payload
      | .field _ => True
-     | .if c a b => validExpr fs c = true ∧ validExpr fs a = true ∧ validExpr fs b = true
+     | .if c a b | .ter _ c a b => validExpr fs c = true ∧ validExpr fs a = true ∧ validExpr fs b = true
      | .un _ x | .bucket x _ | .round x _ => validExpr fs x = true
      | .bin _ x y => validExpr fs x = true ∧ validExpr fs y = true
      | .interpolate _ parts => ∀ p ∈ parts, validExpr fs p.1 = true) := by
@@ -46,7 +46,7 @@ theorem validExpr_parts {fs ty l f g term}
   cases term with
   | lit v => simpa using valid.2
   | field _ => trivial
-  | «if» c a b => simpa [Bool.and_eq_true,and_assoc] using valid.2
+  | «if» c a b | ter _ c a b => simpa [Bool.and_eq_true,and_assoc] using valid.2
   | un _ x | bucket x _ | round x _ => exact valid.2
   | bin _ x y => simpa [Bool.and_eq_true] using valid.2
   | interpolate _ parts =>
@@ -160,6 +160,28 @@ theorem evalExpr_bin (row ty l f g op x y) :
       | error e => simp
       | ok vy =>
         cases binary op vx.payload vy.payload <;> simp [Pure.pure,Except.pure,Except.map]
+
+theorem evalExpr_ter (row ty l f g op a b c) :
+    evalExpr row (.e ty l f g (.ter op a b c)) =
+      match evalExpr row a with
+      | .error e => .error e
+      | .ok va => match evalExpr row b with
+        | .error e => .error e
+        | .ok vb => match evalExpr row c with
+          | .error e => .error e
+          | .ok vc => (ternary op va.payload vb.payload vc.payload).map fun p => ⟨ty,p⟩ := by
+  rw [evalExpr.eq_def]
+  cases ha : evalExpr row a with
+  | error e => simp [ha,Bind.bind,Except.bind]
+  | ok va =>
+    simp only [ha,Bind.bind,Except.bind]
+    cases evalExpr row b with
+    | error e => simp
+    | ok vb =>
+      cases evalExpr row c with
+      | error e => simp
+      | ok vc =>
+        cases ternary op va.payload vb.payload vc.payload <;> simp [Pure.pure,Except.pure,Except.map]
 
 theorem evalExpr_interpolate (row ty l f g s parts) :
     evalExpr row (.e ty l f g (.interpolate s parts)) =
@@ -296,35 +318,40 @@ private theorem coarsen_ok {d : Int} (lo : -719162 ≤ d) (hi : d ≤ 2932896) :
 
 theorem unary_non_arith_ok {op : Unary} {t out : ScalarTy} {p : Payload}
     (ht : unaryType op t = some out) (hc : conforms t p)
-    (notNegInt : ¬(op = .neg ∧ t.base = .int)) (notVal : op ≠ .validateToken) :
+    (notArith : unaryArithFallible op t.base = false) (notVal : op ≠ .validateToken) :
     ∃ q, unary op p = .ok q := by
-  cases op with
-  | validateToken => exact absurd rfl notVal
-  | neg =>
-    simp [unaryType] at ht
-    cases hb : t.base <;> simp [hb] at ht
-    · exact absurd ⟨rfl,hb⟩ notNegInt
-    · cases p <;> simp [conforms,hb] at hc <;> simp [unary]
-    · cases p <;> simp [conforms,hb] at hc <;> simp [unary]
-      obtain ⟨w,hw⟩ := float_neg_ok hc.1
-      exact ⟨.float w,hw⟩
-  | coarsen =>
-    cases hb : t.base <;> simp [unaryType,hb] at ht
-    cases p <;> simp [conforms,hb] at hc <;> simp [unary]
-    obtain ⟨c1,c2⟩ := coarsen_ok hc.1 hc.2
-    simp [c1,c2]
-  | not | lower | trim | empty | toDecimal =>
-    simp [unaryType] at ht
-    cases p <;> simp [conforms] at hc <;> simp [unary] <;> grind
+  cases p with
+  | none => exact ⟨.none,by cases op <;> rfl⟩
+  | _ =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,hb] at ht notArith
+    all_goals try exact absurd rfl notVal
+    all_goals simp [conforms,hb] at hc
+    all_goals simp only [unary]
+    all_goals first
+      | exact ⟨_,rfl⟩
+      | (obtain ⟨w,hw⟩ := float_neg_ok hc.1; exact ⟨.float w,hw⟩)
+      | (obtain ⟨c1,c2⟩ := coarsen_ok hc.1 hc.2; simp [c1,c2])
 
 theorem binary_non_arith_ok {op : Binary} {a b out : ScalarTy} {p q : Payload}
     (ht : binaryType op a b = some out) (hp : conforms a p) (hq : conforms b q)
-    (notArith : ![Binary.add,.sub,.mul,.div].contains op) :
+    (notArith : binaryArithFallible op = false) :
     ∃ r, binary op p q = .ok r := by
-  cases op <;> simp at notArith
+  cases op <;> simp [binaryArithFallible] at notArith
   all_goals
-    simp [binaryType] at ht
-    cases p <;> cases q <;> simp [conforms] at hp hq <;> simp [binary] <;> grind
+    cases ha : a.base <;> cases hb : b.base <;> simp [binaryType,ha,hb] at ht
+    all_goals cases p <;> cases q <;> simp [conforms,ha,hb] at hp hq <;> simp [binary]
+
+theorem ternary_ok {op : Ternary} {a b c out : ScalarTy} {pa pb pc : Payload}
+    (ht : ternaryType op a b c = some out)
+    (ha : conforms a pa) (hb : conforms b pb) (hc : conforms c pc) :
+    ∃ r, ternary op pa pb pc = .ok r := by
+  cases op <;> cases hba : a.base <;> cases hbb : b.base <;> cases hbc : c.base <;>
+    simp [ternaryType,hba,hbb,hbc] at ht
+  all_goals
+    cases pa <;> cases pb <;> cases pc <;> simp [conforms,hba,hbb,hbc] at ha hb hc
+    all_goals simp [ternary]
+    all_goals split <;> try exact ⟨_,rfl⟩
+    all_goals split <;> exact ⟨_,rfl⟩
 
 theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e = true)
     (noArith : (exprUnvalidatedFail e).1 = false) :
@@ -367,15 +394,15 @@ theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e 
         | _ => have := sc.2; rw [hty.1.1,vp] at this; simp [conforms] at this
     | un op x =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
+      rw [exprUnvalidatedFail.eq_def] at noArith
+      have hna : unaryArithFallible op x.ty.base = false := by
+        cases huf : unaryArithFallible op x.ty.base <;> simp [huf] at noArith ⊢
+      have nx : (exprUnvalidatedFail x).1 = false := by
+        simpa [hna] using noArith
       rw [evalExpr_un] at err
       cases ex : evalExpr ((fs.map Field.name).zip r) x with
       | error code =>
         simp only [ex] at err; cases err
-        rw [exprUnvalidatedFail.eq_def] at noArith
-        have nx : (exprUnvalidatedFail x).1 = false := by
-          cases op <;> simp at noArith
-          · split at noArith <;> simp_all
-          all_goals exact noArith
         exact ih x hx hsub nx ex
       | ok vx =>
         have sx := safe_value (expression_sound _ _ (aligned_bindings h) x hsub) ex
@@ -384,20 +411,11 @@ theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e 
         | ok _ => simp only [eu] at err; cases err
         | error code =>
           simp only [eu] at err; cases err
-          cases op with
-          | validateToken =>
+          by_cases hv : op = .validateToken
+          · subst hv
             cases vp : vx.payload <;> rw [vp] at eu <;> simp [unary] at eu
-            · split at eu <;> cases eu
-          | neg =>
-            have notInt : ¬(Unary.neg = .neg ∧ x.ty.base = .int) := by
-              rintro ⟨_,hb⟩
-              simp [termType,unaryType,hb] at hty
-              rw [exprUnvalidatedFail.eq_def] at noArith
-              subst ty; simp [hb] at noArith
-            obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 notInt (by intro h'; cases h')
-            rw [hok] at eu; cases eu
-          | not | lower | trim | empty | toDecimal | coarsen =>
-            obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 (by rintro ⟨h',_⟩; cases h') (by intro h'; cases h')
+            split at eu <;> cases eu
+          · obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna hv
             rw [hok] at eu; cases eu
     | bucket x w => rw [exprUnvalidatedFail.eq_def] at noArith; simp at noArith
     | round x n => rw [exprUnvalidatedFail.eq_def] at noArith; simp at noArith
@@ -405,10 +423,11 @@ theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e 
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       have hy : sizeOf y < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       rw [exprUnvalidatedFail.eq_def] at noArith
-      have notArithOp : ![Binary.add,.sub,.mul,.div].contains op := by
-        cases op <;> simp at noArith ⊢
+      have notArithOp : binaryArithFallible op = false := by
+        cases hba : binaryArithFallible op <;> simp [hba] at noArith ⊢
       have nxy : (exprUnvalidatedFail x).1 = false ∧ (exprUnvalidatedFail y).1 = false := by
-        cases op <;> simp at noArith notArithOp <;> exact noArith
+        simp only [notArithOp,Bool.false_eq_true,↓reduceIte] at noArith
+        split at noArith <;> simpa [Bool.or_eq_false_iff] using noArith
       rw [evalExpr_bin] at err
       cases ex : evalExpr ((fs.map Field.name).zip r) x with
       | error code => simp only [ex] at err; cases err; exact ih x hx hsub.1 nxy.1 ex
@@ -423,6 +442,30 @@ theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e 
             have sx := safe_value (expression_sound _ _ (aligned_bindings h) x hsub.1) ex
             have sy := safe_value (expression_sound _ _ (aligned_bindings h) y hsub.2) ey
             obtain ⟨_,hok⟩ := binary_non_arith_ok hty sx.2 sy.2 notArithOp
+            rw [hok] at err; cases err
+    | ter op a b c =>
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      rw [exprUnvalidatedFail.eq_def] at noArith
+      simp [Bool.or_eq_false_iff] at noArith
+      rw [evalExpr_ter] at err
+      cases ea : evalExpr ((fs.map Field.name).zip r) a with
+      | error code => simp only [ea] at err; cases err; exact ih a ha hsub.1 noArith.1.1 ea
+      | ok va =>
+        simp only [ea] at err
+        cases eb : evalExpr ((fs.map Field.name).zip r) b with
+        | error code => simp only [eb] at err; cases err; exact ih b hb hsub.2.1 noArith.1.2 eb
+        | ok vb =>
+          simp only [eb] at err
+          cases ec : evalExpr ((fs.map Field.name).zip r) c with
+          | error code => simp only [ec] at err; cases err; exact ih c hc hsub.2.2 noArith.2 ec
+          | ok vc =>
+            simp only [ec] at err
+            have sa := safe_value (expression_sound _ _ (aligned_bindings h) a hsub.1) ea
+            have sb := safe_value (expression_sound _ _ (aligned_bindings h) b hsub.2.1) eb
+            have sc := safe_value (expression_sound _ _ (aligned_bindings h) c hsub.2.2) ec
+            obtain ⟨_,hok⟩ := ternary_ok hty sa.2 sb.2 sc.2
             rw [hok] at err; cases err
     | interpolate s parts =>
       rw [exprUnvalidatedFail.eq_def] at noArith

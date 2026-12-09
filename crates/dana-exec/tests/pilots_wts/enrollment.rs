@@ -29,7 +29,10 @@ fn enrollment_verify_source() -> Source {
     Source {
         name: "verify".into(),
         ty: SourceTy(
-            Adapter::File("reports/enrollment.parquet".into()),
+            Adapter::File(
+                "reports/enrollment.parquet".into(),
+                dana_core::ir::ExtraColumns::Reject,
+            ),
             TableTy {
                 fields: vec![],
                 membership: Label {

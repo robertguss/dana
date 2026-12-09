@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
-use dana_core::ir::bigint::BigInt;
-use dana_core::ir::{Base, Binary, Code, Expr, Field, Parsed, Payload, ScalarTy, Term, Unary};
-use dana_core::oracle::scalar::{SCALE, compare, display, float};
+use dana_core::ir::{
+    Base, Binary, Code, Expr, Field, Parsed, Payload, ScalarTy, Term, Ternary, Unary,
+};
+use dana_core::oracle::scalar::{
+    SCALE, display, eval_binary, eval_bucket, eval_round, eval_ternary, eval_unary, float,
+};
 
 #[derive(Clone, Debug)]
 pub struct CompiledExpr {
@@ -18,9 +21,15 @@ pub enum CompiledTerm {
     If(Box<CompiledExpr>, Box<CompiledExpr>, Box<CompiledExpr>),
     Un(Unary, Box<CompiledExpr>),
     Bin(Binary, Box<CompiledExpr>, Box<CompiledExpr>),
+    Ter(
+        Ternary,
+        Box<CompiledExpr>,
+        Box<CompiledExpr>,
+        Box<CompiledExpr>,
+    ),
     Interpolate(String, Vec<(CompiledExpr, String)>),
     Bucket(Box<CompiledExpr>, usize),
-    Round(Box<CompiledExpr>, usize, i128),
+    Round(Box<CompiledExpr>, usize),
 }
 
 pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
@@ -44,6 +53,12 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
             Box::new(compile_expr(a, fields)?),
             Box::new(compile_expr(b, fields)?),
         ),
+        Term::Ter(op, a, b, c) => CompiledTerm::Ter(
+            *op,
+            Box::new(compile_expr(a, fields)?),
+            Box::new(compile_expr(b, fields)?),
+            Box::new(compile_expr(c, fields)?),
+        ),
         Term::Interpolate(prefix, parts) => {
             let mut compiled_parts = Vec::with_capacity(parts.len());
             for (expr, suffix) in parts {
@@ -52,14 +67,7 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
             CompiledTerm::Interpolate(prefix.clone(), compiled_parts)
         }
         Term::Bucket(a, w) => CompiledTerm::Bucket(Box::new(compile_expr(a, fields)?), *w),
-        Term::Round(a, n) => {
-            let unit = if *n <= 18 {
-                10i128.pow(18 - *n as u32)
-            } else {
-                0
-            };
-            CompiledTerm::Round(Box::new(compile_expr(a, fields)?), *n, unit)
-        }
+        Term::Round(a, n) => CompiledTerm::Round(Box::new(compile_expr(a, fields)?), *n),
     };
     Ok(CompiledExpr { ty: e.ty, root })
 }
@@ -68,22 +76,13 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
 pub fn expr_can_error(e: &Expr) -> bool {
     match &e.term {
         Term::Lit(_) | Term::Field(_) => false,
-        Term::If(c, t, f) => expr_can_error(c) || expr_can_error(t) || expr_can_error(f),
+        Term::If(c, t, f) | Term::Ter(_, c, t, f) => {
+            expr_can_error(c) || expr_can_error(t) || expr_can_error(f)
+        }
         Term::Un(op, a) => {
-            matches!(
-                op,
-                Unary::Neg | Unary::ValidateToken | Unary::ToDecimal | Unary::Coarsen
-            ) && (match op {
-                Unary::Neg => a.ty.base == Base::Int,
-                Unary::ValidateToken => true,
-                Unary::ToDecimal | Unary::Coarsen => false,
-                _ => false,
-            }) || expr_can_error(a)
+            *op == Unary::ValidateToken || op.is_arith_fallible(a.ty.base) || expr_can_error(a)
         }
-        Term::Bin(op, a, b) => {
-            let op_err = matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div);
-            op_err || expr_can_error(a) || expr_can_error(b)
-        }
+        Term::Bin(op, a, b) => op.is_arith_fallible() || expr_can_error(a) || expr_can_error(b),
         Term::Interpolate(_, parts) => parts.iter().any(|(x, _)| expr_can_error(x)),
         Term::Bucket(a, w) => *w != 1 || expr_can_error(a),
         Term::Round(a, n) => *n > 18 || a.ty.base == Base::Decimal || expr_can_error(a),
@@ -123,7 +122,7 @@ fn eval_term_row(term: &CompiledTerm, batch: &ColumnBatch, row: usize) -> Parsed
                 return eval_unary_col_fast(*op, &batch.cols[*idx], row);
             }
             let val = eval_term_row(&a.root, batch, row)?;
-            unary(*op, val)
+            eval_unary(*op, val)
         }
         CompiledTerm::Bin(op, a, b) => {
             if matches!(
@@ -142,7 +141,13 @@ fn eval_term_row(term: &CompiledTerm, batch: &ColumnBatch, row: usize) -> Parsed
                 _ => {}
             }
             let right = eval_term_row(&b.root, batch, row)?;
-            binary(*op, left, right)
+            eval_binary(*op, left, right)
+        }
+        CompiledTerm::Ter(op, a, b, c) => {
+            let va = eval_term_row(&a.root, batch, row)?;
+            let vb = eval_term_row(&b.root, batch, row)?;
+            let vc = eval_term_row(&c.root, batch, row)?;
+            eval_ternary(*op, va, vb, vc)
         }
         CompiledTerm::Interpolate(prefix, parts) => {
             let mut out = prefix.clone();
@@ -155,11 +160,11 @@ fn eval_term_row(term: &CompiledTerm, batch: &ColumnBatch, row: usize) -> Parsed
         }
         CompiledTerm::Bucket(a, w) => {
             let val = eval_term_row(&a.root, batch, row)?;
-            bucket(val, *w)
+            eval_bucket(val, *w)
         }
-        CompiledTerm::Round(a, n, unit) => {
+        CompiledTerm::Round(a, n) => {
             let val = eval_term_row(&a.root, batch, row)?;
-            round(val, *n, *unit)
+            eval_round(val, *n)
         }
     }
 }
@@ -174,9 +179,17 @@ fn eval_unary_col_fast(op: Unary, col: &Column, row: usize) -> Parsed<Payload> {
         }
         (Unary::Neg, ColumnData::Decimal(v)) => Ok(Payload::Decimal(-v[row])),
         (Unary::Neg, ColumnData::Float(v)) => float(-f64::from_bits(v[row])),
+        (Unary::Neg, ColumnData::Duration(v)) => Ok(Payload::Duration(
+            v[row].checked_neg().ok_or(Code::Arithmetic)?,
+        )),
+        (Unary::Abs, ColumnData::Int(v)) => {
+            Ok(Payload::Int(v[row].checked_abs().ok_or(Code::Arithmetic)?))
+        }
+        (Unary::Abs, ColumnData::Decimal(v)) => Ok(Payload::Decimal(v[row].abs())),
+        (Unary::Abs, ColumnData::Float(v)) => float(f64::from_bits(v[row]).abs()),
         (Unary::Not, ColumnData::Bool(v)) => Ok(Payload::Bool(v[row] == 0)),
         (Unary::ToDecimal, ColumnData::Int(v)) => Ok(Payload::Decimal(i128::from(v[row]) * SCALE)),
-        _ => unary(op, col.get_payload(row)),
+        _ => eval_unary(op, col.get_payload(row)),
     }
 }
 
@@ -237,137 +250,4 @@ fn ord_match(op: Binary, ord: std::cmp::Ordering) -> bool {
         Binary::Ge => ord.is_ge(),
         _ => false,
     }
-}
-
-fn unary(op: Unary, x: Payload) -> Parsed<Payload> {
-    Ok(match (op, x) {
-        (_, Payload::None) => Payload::None,
-        (Unary::Neg, Payload::Int(i)) => Payload::Int(i.checked_neg().ok_or(Code::Arithmetic)?),
-        (Unary::Neg, Payload::Decimal(i)) => Payload::Decimal(-i),
-        (Unary::Neg, Payload::Float(f)) => return float(-f64::from_bits(f)),
-        (Unary::Not, Payload::Bool(b)) => Payload::Bool(!b),
-        (Unary::Trim, Payload::Text(s)) => {
-            Payload::Text(s.trim_matches([' ', '\t', '\r', '\n']).into())
-        }
-        (Unary::Lower, Payload::Text(s)) => Payload::Text(s.to_ascii_lowercase()),
-        (Unary::Empty, Payload::Text(s)) => Payload::Bool(s.is_empty()),
-        (Unary::Coarsen, Payload::Date(d)) => Payload::Date(coarsen_date(d)),
-        (Unary::ToDecimal, Payload::Int(i)) => Payload::Decimal(i128::from(i) * SCALE),
-        (Unary::ValidateToken, Payload::Text(s)) => {
-            if !(1..=64).contains(&s.len())
-                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(Code::Validation);
-            }
-            Payload::Text(s)
-        }
-        _ => return Err(Code::Invalid),
-    })
-}
-
-fn binary(op: Binary, a: Payload, b: Payload) -> Parsed<Payload> {
-    use Binary::*;
-    Ok(match (op, a, b) {
-        (Eq, x, y) => Payload::Bool(x == y),
-        (Ne, x, y) => Payload::Bool(x != y),
-        (Default, Payload::None, y) => y,
-        (Default, x, _) => x,
-        (_, Payload::None, _) | (_, _, Payload::None) => Payload::None,
-        (Lt, x, y) => Payload::Bool(compare(&x, &y).is_lt()),
-        (Le, x, y) => Payload::Bool(compare(&x, &y).is_le()),
-        (Gt, x, y) => Payload::Bool(compare(&x, &y).is_gt()),
-        (Ge, x, y) => Payload::Bool(compare(&x, &y).is_ge()),
-        (Contains, Payload::Text(x), Payload::Text(y)) => Payload::Bool(x.contains(&y)),
-        (And, Payload::Bool(x), Payload::Bool(y)) => Payload::Bool(x && y),
-        (Or, Payload::Bool(x), Payload::Bool(y)) => Payload::Bool(x || y),
-        (op, Payload::Int(x), Payload::Int(y)) => Payload::Int(
-            match op {
-                Add => x.checked_add(y),
-                Sub => x.checked_sub(y),
-                Mul => x.checked_mul(y),
-                Div => x.checked_div(y),
-                _ => return Err(Code::Invalid),
-            }
-            .ok_or(Code::Arithmetic)?,
-        ),
-        (op, Payload::Decimal(x), Payload::Decimal(y)) => {
-            let (x, y, s) = (BigInt::from(x), BigInt::from(y), BigInt::from(SCALE));
-            Payload::Decimal(
-                match op {
-                    Add => x.add(&y),
-                    Sub => x.sub(&y),
-                    Mul => x.mul(&y).round_div(&s)?,
-                    Div => x.mul(&s).round_div(&y)?,
-                    _ => return Err(Code::Invalid),
-                }
-                .coefficient()?,
-            )
-        }
-        (op, Payload::Float(x), Payload::Float(y)) => {
-            let (x, y) = (f64::from_bits(x), f64::from_bits(y));
-            return float(match op {
-                Add => x + y,
-                Sub => x - y,
-                Mul => x * y,
-                Div => x / y,
-                _ => return Err(Code::Invalid),
-            });
-        }
-        _ => return Err(Code::Invalid),
-    })
-}
-
-fn bucket(x: Payload, width: usize) -> Parsed<Payload> {
-    match x {
-        Payload::None => Ok(Payload::None),
-        Payload::Int(i) if width > 0 => {
-            let w = width as i128;
-            Ok(Payload::Int(
-                (i128::from(i).div_euclid(w) * w)
-                    .try_into()
-                    .map_err(|_| Code::Arithmetic)?,
-            ))
-        }
-        _ => Err(Code::Invalid),
-    }
-}
-
-fn round(x: Payload, n: usize, unit: i128) -> Parsed<Payload> {
-    match x {
-        Payload::None => Ok(Payload::None),
-        Payload::Decimal(i) if n <= 18 => Ok(Payload::Decimal(
-            BigInt::from(i)
-                .round_div(&BigInt::from(unit))?
-                .mul(&BigInt::from(unit))
-                .coefficient()?,
-        )),
-        _ => Err(Code::Invalid),
-    }
-}
-
-fn year_start(y: i32) -> i32 {
-    let n = y - 1;
-    365 * n + n / 4 - n / 100 + n / 400 - 719162
-}
-
-fn coarsen_date(day: i32) -> i32 {
-    let mut lo = 1;
-    let mut hi = 10000;
-    while hi - lo > 1 {
-        let mid = (hi + lo) / 2;
-        if year_start(mid) <= day {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut d = day - year_start(lo) + 1;
-    let feb = year_start(lo + 1) - year_start(lo) - 337;
-    for length in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
-        if d <= length {
-            break;
-        }
-        d -= length;
-    }
-    day - d + 1
 }

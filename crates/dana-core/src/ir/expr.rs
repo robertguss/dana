@@ -4,36 +4,114 @@ use super::{check::*, *};
 fn numeric(b: Base) -> bool {
     matches!(b, Base::Int | Base::Decimal | Base::Float)
 }
-fn unary(op: Unary, t: ScalarTy) -> Parsed<Base> {
+fn unary(op: Unary, t: ScalarTy) -> Parsed<ScalarTy> {
+    use Unary::*;
+    let opt = t.nullable;
     Ok(match (op, t.base) {
-        (Unary::Neg, b) if numeric(b) => b,
-        (Unary::Not, Base::Bool) | (Unary::Empty, Base::Text) => Base::Bool,
-        (Unary::Trim | Unary::Lower | Unary::ValidateToken, Base::Text) => Base::Text,
-        (Unary::Coarsen, Base::Date) => Base::Date,
-        (Unary::ToDecimal, Base::Int) => Base::Decimal,
+        (Neg, b) if numeric(b) || b == Base::Duration => ScalarTy {
+            base: b,
+            nullable: opt,
+        },
+        (Abs, b) if numeric(b) => ScalarTy {
+            base: b,
+            nullable: opt,
+        },
+        (Floor | Ceil, Base::Decimal | Base::Float) => ScalarTy {
+            base: t.base,
+            nullable: opt,
+        },
+        (Not, Base::Bool) | (Empty, Base::Text) => ScalarTy {
+            base: Base::Bool,
+            nullable: opt,
+        },
+        (Trim | Lower | Upper | ValidateToken, Base::Text) => ScalarTy {
+            base: Base::Text,
+            nullable: opt,
+        },
+        (Len, Base::Text) => ScalarTy {
+            base: Base::Int,
+            nullable: opt,
+        },
+        (Coarsen, Base::Date) | (ToDate, Base::Timestamp) => ScalarTy {
+            base: Base::Date,
+            nullable: opt,
+        },
+        (Year | Month | Day | Dow, Base::Date | Base::Timestamp) | (Hour, Base::Timestamp) => {
+            ScalarTy {
+                base: Base::Int,
+                nullable: opt,
+            }
+        }
+        (ToDecimal, Base::Int) => ScalarTy {
+            base: Base::Decimal,
+            nullable: opt,
+        },
+        (TryParseInt, Base::Text) => ScalarTy::optional(Base::Int),
+        (TryParseDecimal, Base::Text) => ScalarTy::optional(Base::Decimal),
+        (TryParseFloat, Base::Text) => ScalarTy::optional(Base::Float),
+        (TryParseBool, Base::Text) => ScalarTy::optional(Base::Bool),
+        (TryParseDate, Base::Text) => ScalarTy::optional(Base::Date),
+        (TryParseTimestamp, Base::Text) => ScalarTy::optional(Base::Timestamp),
         _ => return Err(Code::Invalid),
     })
 }
 fn binary(op: Binary, a: ScalarTy, b: ScalarTy) -> Parsed<ScalarTy> {
     use Binary::*;
-    require(a.base == b.base)?;
     let optional = a.nullable || b.nullable;
-    Ok(match op {
-        Add | Sub | Mul | Div if numeric(a.base) => ScalarTy {
-            base: a.base,
+    Ok(match (op, a.base, b.base) {
+        (Add, Base::Date, Base::Int) | (Sub, Base::Date, Base::Int) => ScalarTy {
+            base: Base::Date,
             nullable: optional,
         },
-        Eq | Ne => ScalarTy::required(Base::Bool),
-        Lt | Le | Gt | Ge => ScalarTy {
+        (Sub, Base::Date, Base::Date) => ScalarTy {
+            base: Base::Int,
+            nullable: optional,
+        },
+        (Add | Sub, Base::Timestamp, Base::Duration) => ScalarTy {
+            base: Base::Timestamp,
+            nullable: optional,
+        },
+        (Sub, Base::Timestamp, Base::Timestamp) | (Add | Sub, Base::Duration, Base::Duration) => {
+            ScalarTy {
+                base: Base::Duration,
+                nullable: optional,
+            }
+        }
+        (Add | Sub | Mul | Div, x, y) if x == y && numeric(x) => ScalarTy {
+            base: x,
+            nullable: optional,
+        },
+        (Mod, Base::Int, Base::Int) => ScalarTy {
+            base: Base::Int,
+            nullable: optional,
+        },
+        (Mod, Base::Decimal, Base::Decimal) => ScalarTy {
+            base: Base::Decimal,
+            nullable: optional,
+        },
+        (Eq | Ne, x, y) if x == y => ScalarTy::required(Base::Bool),
+        (Lt | Le | Gt | Ge, x, y) if x == y => ScalarTy {
             base: Base::Bool,
             nullable: optional,
         },
-        Contains if a.base == Base::Text => ScalarTy {
+        (Contains | StartsWith | EndsWith, Base::Text, Base::Text) => ScalarTy {
             base: Base::Bool,
             nullable: optional,
         },
-        And | Or if a.base == Base::Bool && !optional => a,
-        Default if a.nullable => b,
+        (And | Or, Base::Bool, Base::Bool) if !optional => a,
+        (Default, x, y) if x == y && a.nullable => b,
+        _ => return Err(Code::Invalid),
+    })
+}
+fn ternary(op: Ternary, a: ScalarTy, b: ScalarTy, c: ScalarTy) -> Parsed<ScalarTy> {
+    let optional = a.nullable || b.nullable || c.nullable;
+    Ok(match (op, a.base, b.base, c.base) {
+        (Ternary::Replace, Base::Text, Base::Text, Base::Text)
+        | (Ternary::Slice, Base::Text, Base::Int, Base::Int) => ScalarTy {
+            base: Base::Text,
+            nullable: optional,
+        },
+        (Ternary::Split, Base::Text, Base::Text, Base::Int) => ScalarTy::optional(Base::Text),
         _ => return Err(Code::Invalid),
     })
 }
@@ -74,16 +152,12 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         }
         Term::Un(op, x) => {
             let t = child(x)?;
-            fallible =
-                matches!(op, Unary::ValidateToken) || *op == Unary::Neg && t.base == Base::Int;
-            ScalarTy {
-                base: unary(*op, t)?,
-                nullable: t.nullable,
-            }
+            fallible = *op == Unary::ValidateToken || op.is_arith_fallible(t.base);
+            unary(*op, t)?
         }
         Term::Bin(op, x, y) => {
             let t = binary(*op, child(x)?, child(y)?)?;
-            fallible = matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div);
+            fallible = op.is_arith_fallible();
             if matches!(op, Binary::And | Binary::Or | Binary::Default) {
                 failure = failure.join(&x.label)
             }
@@ -92,6 +166,7 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
             }
             t
         }
+        Term::Ter(op, x, y, z) => ternary(*op, child(x)?, child(y)?, child(z)?)?,
         Term::Interpolate(_, parts) => {
             for (x, _) in parts {
                 child(x)?;
@@ -117,8 +192,8 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
     if fallible {
         failure = failure.join(&label)
     }
-    if let Term::Un(Unary::ValidateToken, x) = &e.term
-        && !ty.nullable
+    if let Term::Un(op, x) = &e.term
+        && ((*op == Unary::ValidateToken && !ty.nullable) || op.is_try_parse())
     {
         label.trust = x.failure.trust;
     }
@@ -130,7 +205,7 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
 fn children(e: &Expr) -> Vec<&Expr> {
     match &e.term {
         Term::Lit(_) | Term::Field(_) => vec![],
-        Term::If(c, a, b) => vec![c, a, b],
+        Term::If(c, a, b) | Term::Ter(_, c, a, b) => vec![c, a, b],
         Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => vec![a],
         Term::Bin(_, a, b) => vec![a, b],
         Term::Interpolate(_, parts) => parts.iter().map(|p| &p.0).collect(),
@@ -160,6 +235,12 @@ fn rebuild<E>(
             ),
             Term::Un(op, _) => Term::Un(*op, Box::new(args.remove(0))),
             Term::Bin(op, ..) => Term::Bin(*op, Box::new(args.remove(0)), Box::new(args.remove(0))),
+            Term::Ter(op, ..) => Term::Ter(
+                *op,
+                Box::new(args.remove(0)),
+                Box::new(args.remove(0)),
+                Box::new(args.remove(0)),
+            ),
             Term::Bucket(_, n) => Term::Bucket(Box::new(args.remove(0)), *n),
             Term::Round(_, n) => Term::Round(Box::new(args.remove(0)), *n),
             Term::Interpolate(s, parts) => Term::Interpolate(

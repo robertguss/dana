@@ -4,8 +4,6 @@ import DanaCore.ConfHelpers
 
 namespace DanaCore
 
-abbrev ExprValEvents := List (List Nat × Except Code String)
-
 def opExprs : Op → List Expr
   | .where _ e => [e]
   | .derive _ xs => xs.map Prod.snd

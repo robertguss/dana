@@ -104,6 +104,7 @@ impl Parser {
             let op = match self.cur().kind {
                 TokenKind::Star => BinOp::Mul,
                 TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Mod,
                 _ => break,
             };
             self.advance();
@@ -152,13 +153,43 @@ impl Parser {
             let (method, end) = match self.cur().kind {
                 TokenKind::Trim => (MethodKind::Trim, self.advance().span),
                 TokenKind::Lower => (MethodKind::Lower, self.advance().span),
+                TokenKind::Upper => (MethodKind::Upper, self.advance().span),
+                TokenKind::Len => (MethodKind::Len, self.advance().span),
                 TokenKind::Empty => (MethodKind::Empty, self.advance().span),
-                TokenKind::Contains => {
-                    self.advance();
+                TokenKind::Year => (MethodKind::Year, self.advance().span),
+                TokenKind::Month => (MethodKind::Month, self.advance().span),
+                TokenKind::Day => (MethodKind::Day, self.advance().span),
+                TokenKind::Hour => (MethodKind::Hour, self.advance().span),
+                TokenKind::Dow => (MethodKind::Dow, self.advance().span),
+                TokenKind::DatePart => (MethodKind::DatePart, self.advance().span),
+                TokenKind::Abs => (MethodKind::Abs, self.advance().span),
+                TokenKind::Floor => (MethodKind::Floor, self.advance().span),
+                TokenKind::Ceil => (MethodKind::Ceil, self.advance().span),
+                TokenKind::Contains | TokenKind::StartsWith | TokenKind::EndsWith => {
+                    let kind = self.advance().kind;
                     self.expect(&TokenKind::LParen, "'('")?;
                     let arg = self.parse_expr()?;
                     let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                    (MethodKind::Contains(Box::new(arg)), end)
+                    let m = match kind {
+                        TokenKind::Contains => MethodKind::Contains(Box::new(arg)),
+                        TokenKind::StartsWith => MethodKind::StartsWith(Box::new(arg)),
+                        _ => MethodKind::EndsWith(Box::new(arg)),
+                    };
+                    (m, end)
+                }
+                TokenKind::Replace | TokenKind::Slice | TokenKind::Split => {
+                    let kind = self.advance().kind;
+                    self.expect(&TokenKind::LParen, "'('")?;
+                    let a = self.parse_expr()?;
+                    self.expect(&TokenKind::Comma, "','")?;
+                    let b = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RParen, "')'")?.span;
+                    let m = match kind {
+                        TokenKind::Replace => MethodKind::Replace(Box::new(a), Box::new(b)),
+                        TokenKind::Slice => MethodKind::Slice(Box::new(a), Box::new(b)),
+                        _ => MethodKind::Split(Box::new(a), Box::new(b)),
+                    };
+                    (m, end)
                 }
                 TokenKind::RoundTo => {
                     self.advance();
@@ -322,7 +353,15 @@ impl Parser {
                     span: tok.span.join(end),
                 })
             }
-            TokenKind::Coarsen | TokenKind::ValidateToken | TokenKind::ToDecimal => {
+            TokenKind::Coarsen
+            | TokenKind::ValidateToken
+            | TokenKind::ToDecimal
+            | TokenKind::TryParseInt
+            | TokenKind::TryParseDecimal
+            | TokenKind::TryParseFloat
+            | TokenKind::TryParseBool
+            | TokenKind::TryParseDate
+            | TokenKind::TryParseTimestamp => {
                 let kind = self.advance().kind;
                 self.expect(&TokenKind::LParen, "'('")?;
                 let e = self.parse_expr()?;
@@ -330,7 +369,13 @@ impl Parser {
                 let expr_kind = match kind {
                     TokenKind::Coarsen => ExprKind::Coarsen(Box::new(e)),
                     TokenKind::ValidateToken => ExprKind::ValidateToken(Box::new(e)),
-                    _ => ExprKind::ToDecimal(Box::new(e)),
+                    TokenKind::ToDecimal => ExprKind::ToDecimal(Box::new(e)),
+                    TokenKind::TryParseInt => ExprKind::TryParse(Base::Int, Box::new(e)),
+                    TokenKind::TryParseDecimal => ExprKind::TryParse(Base::Decimal, Box::new(e)),
+                    TokenKind::TryParseFloat => ExprKind::TryParse(Base::Float, Box::new(e)),
+                    TokenKind::TryParseBool => ExprKind::TryParse(Base::Bool, Box::new(e)),
+                    TokenKind::TryParseDate => ExprKind::TryParse(Base::Date, Box::new(e)),
+                    _ => ExprKind::TryParse(Base::Timestamp, Box::new(e)),
                 };
                 Ok(Expr {
                     kind: expr_kind,

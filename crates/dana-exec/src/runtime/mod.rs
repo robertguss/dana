@@ -210,7 +210,7 @@ impl LiveHost for PreflightEnv<'_> {
         };
 
         let res = match &source.ty.0 {
-            Adapter::File(rel) => {
+            Adapter::File(rel, _) => {
                 let host = self
                     .fs_host
                     .as_ref()

@@ -41,16 +41,16 @@ theorem short_sound {op t u out x} (typed : binaryType op t u = some out)
     (hx : conforms t x)
     (short : (op == .and && x == .bool false || op == .or && x == .bool true ||
       op == .default && x != .none) = true) : conforms out x := by
+  obtain ⟨bt,nt⟩ := t
+  obtain ⟨bu,nu⟩ := u
   simp at short
   rcases short with (⟨rfl,rfl⟩|⟨rfl,rfl⟩)|⟨rfl,ne⟩
-  · simp [binaryType] at typed
-    exact typed.2.2 ▸ hx
-  · simp [binaryType] at typed
-    exact typed.2.2 ▸ hx
-  · unfold binaryType at typed
-    split at typed <;> simp at typed
-    obtain ⟨_,rfl⟩ := typed
-    cases x <;> simp_all [conforms]
+  · cases bt <;> cases bu <;> simp [binaryType] at typed
+    obtain ⟨_,rfl⟩ := typed; exact hx
+  · cases bt <;> cases bu <;> simp [binaryType] at typed
+    obtain ⟨_,rfl⟩ := typed; exact hx
+  · cases bt <;> cases bu <;> simp [binaryType] at typed
+    all_goals obtain ⟨_,rfl⟩ := typed; cases x <;> simp_all [conforms]
 
 theorem widen {a b : ScalarTy} {x} (h : conforms a x) (base : a.base = b.base)
     (opt : a.nullable = true → b.nullable = true) : conforms b x := by
@@ -91,6 +91,13 @@ theorem expression_sound (fs row) (bound : bindings fs row) (e : Expr)
         · exact short_sound typed hv.2 (by assumption)
         · apply safeBind (ih y (by change sizeOf y < _; simp; omega) children.2)
           exact fun _ h => scalar_safe (binary_sound typed hv.2 h.2)
+      case ter op a b c =>
+        apply safeBind (ih a (by change sizeOf a < _; simp; omega) children.1.1)
+        intro va hva
+        apply safeBind (ih b (by change sizeOf b < _; simp; omega) children.1.2)
+        intro vb hvb
+        apply safeBind (ih c (by change sizeOf c < _; simp; omega) children.2)
+        exact fun _ hvc => scalar_safe (ternary_sound typed hva.2 hvb.2 hvc.2)
       case «if» c a b =>
         simp at typed
         obtain ⟨⟨ct,eq⟩,rfl⟩ := typed
