@@ -388,7 +388,11 @@ table "items" {
     let err = run_with_config(&cfg_export)
         .err()
         .ok_or_else(|| "missing sqlite db must fail".to_owned())?;
-    assert_eq!(err, "execution failed (protected transcript withheld)");
+    assert!(
+        err.starts_with("execution failed [stage=preflight]:"),
+        "expected structured operator preflight error, got: {err}"
+    );
+    assert!(err.contains("SQLite"), "{err}");
 
     Ok(())
 }

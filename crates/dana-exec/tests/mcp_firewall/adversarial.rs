@@ -2,13 +2,12 @@
 
 use crate::{extract_tool_text, send_rpc_batch, temp_dir, write_mode_0600};
 use dana_core::frontend::json::{self, Json};
-use dana_core::host::lock::parse_lock;
-use dana_core::host::policy::{Policy, parse_policy};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
-use dana_exec::mcp::firewall::{FirewallContext, scrub_error, scrub_text, untrusted_handle};
+use dana_core::host::policy::Policy;
+use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::formats::fs_safe::host_file_identity;
+use dana_exec::mcp::firewall::{FirewallContext, scrub_error, scrub_text};
 use dana_exec::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};
 use dana_exec::mcp::{McpConfig, parse_mcp_args};
-use dana_exec::runtime::dry_run::PROTECTED_DRY_RUN_ACK;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Cursor, Read, Write};
@@ -16,48 +15,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[test]
-fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> Result<(), String> {
+fn host_isolation_rejects_host_files_hardlinks_atomic_rename_and_oversized_files()
+-> Result<(), String> {
     let dir = temp_dir("isolation")?;
     let ws = dir.join("ws");
-    let nested_root = ws.join("data");
-    let outer_root = dir.join("root");
-    let ws_in_root = outer_root.join("ws_child");
-    fs::create_dir_all(&nested_root).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&ws_in_root).map_err(|e| e.to_string())?;
-
-    assert!(
-        McpConfig::new(
-            ws.clone(),
-            Policy::default(),
-            None,
-            Some(ws.clone()),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .is_err()
-    );
-    assert!(
-        McpConfig::new(
-            ws.clone(),
-            Policy::default(),
-            None,
-            Some(nested_root),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .is_err()
-    );
-    assert!(
-        McpConfig::new(
-            ws_in_root,
-            Policy::default(),
-            None,
-            Some(outer_root),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .is_err()
-    );
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
 
     let ws_pol = ws.join("host.policy");
     fs::write(&ws_pol, "min_group_size 5\n").map_err(|e| e.to_string())?;
@@ -87,105 +49,91 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
         .is_err()
     );
 
-    let ws_sec = ws.join("sec.key");
-    write_mode_0600(&ws_sec, b"SUPER_SECRET_INSIDE_WORKSPACE_1234567890")?;
-    let mut bad_sec = BTreeMap::new();
-    bad_sec.insert("k".into(), ws_sec);
-    assert!(
-        McpConfig::new(
-            ws.clone(),
-            Policy::default(),
-            None,
-            None,
-            BTreeMap::new(),
-            bad_sec,
-        )
-        .is_err()
-    );
-
-    let ws_db = ws.join("prod.sqlite");
-    fs::write(&ws_db, b"").map_err(|e| e.to_string())?;
-    let mut bad_db = BTreeMap::new();
-    bad_db.insert("Store".into(), ws_db.to_string_lossy().into());
-    assert!(
-        McpConfig::new(
-            ws.clone(),
-            Policy::default(),
-            None,
-            None,
-            bad_db,
-            BTreeMap::new(),
-        )
-        .is_err()
-    );
-
-    let mut bad_pg_pw = BTreeMap::new();
-    bad_pg_pw.insert(
-        "Pg".into(),
-        format!(
-            "postgres://u@db.example:5432/prod?password_file={}",
-            ws.join("pg.pw").display()
-        ),
-    );
-    assert!(
-        McpConfig::new(
-            ws.clone(),
-            Policy::default(),
-            None,
-            None,
-            bad_pg_pw,
-            BTreeMap::new(),
-        )
-        .is_err()
-    );
-
-    assert!(
-        parse_mcp_args(&[
-            "--workspace".into(),
-            ws.to_string_lossy().into(),
-            "--allow-export=true".into(),
-        ])
-        .is_err()
-    );
+    for bad_flag in [
+        "--allow-export=true",
+        "--allow-preview=true",
+        "--root=/tmp",
+        "--db=Store=/tmp/a.sqlite",
+        "--secret-file=k=/tmp/s.key",
+    ] {
+        assert!(
+            parse_mcp_args(&[
+                "--workspace".into(),
+                ws.to_string_lossy().into(),
+                bad_flag.into(),
+            ])
+            .is_err(),
+            "flag must be rejected: {bad_flag}"
+        );
+    }
 
     let host_dir = dir.join("host_private");
     fs::create_dir_all(&host_dir).map_err(|e| e.to_string())?;
-    let host_sec = host_dir.join("key.bin");
-    write_mode_0600(
-        &host_sec,
-        b"HOST_SECRET_KEY_VALUE_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    )?;
-    let hardlinked = ws.join("aliased.dana");
-    fs::hard_link(&host_sec, &hardlinked).map_err(|e| e.to_string())?;
+    let host_pol = host_dir.join("dana.policy");
+    fs::write(&host_pol, "min_group_size 5\n").map_err(|e| e.to_string())?;
+
+    let external_file = host_dir.join("untracked_external.txt");
+    fs::write(&external_file, "schema Leaked { x: Int }\n").map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        fs::hard_link(&host_pol, ws.join("aliased_pol.dana")).map_err(|e| e.to_string())?;
+        fs::hard_link(&external_file, ws.join("hardlinked_ext.dana")).map_err(|e| e.to_string())?;
+    }
 
     fs::write(ws.join(".dana"), "schema S { x: Int }\n").map_err(|e| e.to_string())?;
     fs::write(ws.join("huge.dana"), "a".repeat(MAX_RPC_LINE_BYTES + 16))
         .map_err(|e| e.to_string())?;
 
-    let mut sec_map = BTreeMap::new();
-    sec_map.insert("k".into(), host_sec);
-    let cfg = McpConfig::new(
+    let cfg = McpConfig::with_host_files(
         ws.clone(),
         Policy::default(),
         None,
+        std::slice::from_ref(&host_pol),
         None,
-        BTreeMap::new(),
-        sec_map,
     )?;
+
+    let rotated_tmp = host_dir.join("dana.policy.new");
+    fs::write(&rotated_tmp, "min_group_size 6\n").map_err(|e| e.to_string())?;
+    fs::rename(&rotated_tmp, &host_pol).map_err(|e| e.to_string())?;
+    if let Some(new_id) = host_file_identity(&host_pol) {
+        assert!(
+            cfg.is_forbidden_host_identity(new_id),
+            "re-stat must catch post-startup atomic-rename inode rotation"
+        );
+    }
+    #[cfg(unix)]
+    fs::hard_link(&host_pol, ws.join("rotated_pol.dana")).map_err(|e| e.to_string())?;
 
     let resps = send_rpc_batch(
         &cfg,
         &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check","arguments":{"file":"aliased.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check","arguments":{"file":".dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check","arguments":{"file":"sub\\x.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check","arguments":{"file":"huge.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check","arguments":{"file":"aliased_pol.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check","arguments":{"file":"rotated_pol.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check","arguments":{"file":"hardlinked_ext.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check","arguments":{"file":".dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"check","arguments":{"file":"sub\\x.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check","arguments":{"file":"huge.dana"}}}"#,
         ],
     )?;
     for resp in &resps {
         let (txt, is_err) = extract_tool_text(resp)?;
         assert!(is_err, "expected rejection: {txt}");
-        assert!(!txt.contains("HOST_SECRET_KEY_VALUE"));
+        assert!(!txt.contains("min_group_size"));
+        assert!(!txt.contains("Leaked"));
+    }
+    #[cfg(unix)]
+    {
+        let (rot_txt, _) = extract_tool_text(&resps[1])?;
+        assert!(
+            rot_txt.contains("host-protected"),
+            "expected re-stat host-protected denial on rotated inode, got: {rot_txt}"
+        );
+        let (hl_txt, _) = extract_tool_text(&resps[2])?;
+        assert!(
+            hl_txt.contains("hardlinks are forbidden"),
+            "expected nlink > 1 denial on untracked hardlink, got: {hl_txt}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -193,7 +141,7 @@ fn host_isolation_rejects_overlap_host_files_hardlinks_and_oversized_files() -> 
 }
 
 #[test]
-fn relative_paths_uri_punctuation_trimmed_secrets_and_debug_scrubbing() -> Result<(), String> {
+fn relative_paths_uri_punctuation_trimmed_secrets_and_min_len_threshold() -> Result<(), String> {
     let dir = temp_dir("scrub")?;
     let ws = dir.join("ws");
     let host_dir = dir.join("host");
@@ -205,7 +153,10 @@ fn relative_paths_uri_punctuation_trimmed_secrets_and_debug_scrubbing() -> Resul
     fw.add_path(Path::new("/"));
     fw.add_path(Path::new("data"));
     fw.add_path(Path::new("ws"));
-    let prose = "Dana v2.0 reads data/rows.csv from ws and returns 4.00.";
+    fw.add_secret_value(b"test");
+    fw.add_secret_value(b"none");
+    fw.add_secret_value(b"rows");
+    let prose = "Dana v2.0 reads data/rows.csv from ws in test mode with none and returns 4.00.";
     assert_eq!(scrub_text(prose, &fw, true), prose);
 
     let sec_file = host_dir.join("bearer.secret");
@@ -228,12 +179,7 @@ fn relative_paths_uri_punctuation_trimmed_secrets_and_debug_scrubbing() -> Resul
     let mut secs = BTreeMap::new();
     secs.insert("tok".into(), sec_file);
 
-    let cfg = McpConfig::new(ws.clone(), Policy::default(), None, None, dbs, secs)?;
-
-    let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("p,a)ss_word"));
-    assert!(!dbg.contains("TRIMMED_BEARER_TOKEN_987654"));
-    assert!(!dbg.contains("PG_FILE_SECRET_55555"));
+    let host_fw = FirewallContext::from_host_bindings(&ws, &ws, None, &[], None, &dbs, &secs);
 
     let raw = format!(
         "err1='postgres://admin:p,a)ss_word@db.internal:5432/prod', \
@@ -246,7 +192,7 @@ fn relative_paths_uri_punctuation_trimmed_secrets_and_debug_scrubbing() -> Resul
          path={}",
         pg_pw_file.display()
     );
-    let clean = scrub_error(&raw, &cfg.firewall);
+    let clean = scrub_error(&raw, &host_fw);
     for forbidden in [
         "p,a)ss_word",
         "secret99",
@@ -304,14 +250,7 @@ fn jsonrpc_protocol_hardening_notifications_params_ids_and_recovery() -> Result<
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     fs::write(ws.join("a.dana"), "schema S { x: Int }\n").map_err(|e| e.to_string())?;
 
-    let cfg = McpConfig::new(
-        ws.clone(),
-        Policy::default(),
-        None,
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )?;
+    let cfg = McpConfig::new(ws.clone(), Policy::default(), None)?;
 
     let long_id = format!(
         r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#,
@@ -401,125 +340,46 @@ fn jsonrpc_protocol_hardening_notifications_params_ids_and_recovery() -> Result<
 }
 
 #[test]
-fn dry_run_sqlite_indistinguishability_zero_writes_and_env_scrubbing() -> Result<(), String> {
-    let dir = temp_dir("sqlite_mcp")?;
+fn env_host_paths_hardlinks_blocked_and_dry_run_removed() -> Result<(), String> {
+    let dir = temp_dir("env_mcp")?;
     let ws = dir.join("ws");
     let host = dir.join("host");
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     fs::create_dir_all(&host).map_err(|e| e.to_string())?;
 
     let sq_a = host.join("a.sqlite");
-    let sq_b = host.join("b.sqlite");
-    for (path, val) in [(&sq_a, 42i64), (&sq_b, 99i64)] {
-        let conn = SqliteConn::open_nofollow(
-            path.to_str().ok_or("non-utf8")?,
-            SqliteOpenMode::ReadWriteCreate,
-        )
+    let conn = SqliteConn::open_nofollow(
+        sq_a.to_str().ok_or("non-utf8")?,
+        SqliteOpenMode::ReadWriteCreate,
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch("CREATE TABLE rec (id INTEGER PRIMARY KEY NOT NULL);")
         .map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "CREATE TABLE rec (id INTEGER PRIMARY KEY NOT NULL, secret_num INTEGER NOT NULL);\
-             CREATE TABLE pub_src (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);\
-             CREATE TABLE pub_dst (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);",
-        )
-        .map_err(|e| e.to_string())?;
-        let mut st = conn
-            .prepare("INSERT INTO rec VALUES (?, ?)")
-            .map_err(|e| e.to_string())?;
-        st.bind_int64(1, 1).map_err(|e| e.to_string())?;
-        st.bind_int64(2, val).map_err(|e| e.to_string())?;
-        assert_eq!(st.step().map_err(|e| e.to_string())?, StepResult::Done);
-
-        let mut st2 = conn
-            .prepare("INSERT INTO pub_src VALUES (?, ?)")
-            .map_err(|e| e.to_string())?;
-        st2.bind_int64(1, 1).map_err(|e| e.to_string())?;
-        st2.bind_text(2, "PROMPT_INJECTION_PAYLOAD")
-            .map_err(|e| e.to_string())?;
-        assert_eq!(st2.step().map_err(|e| e.to_string())?, StepResult::Done);
-    }
 
     let prot_src = r#"
 schema Rec {
-  id: Int
-  secret_num: Int [pii]
+  id: Int [pii]
   key(.id)
 }
 source r = db(Store, "rec") as Rec
-pipeline div_oracle = r |> derive(q: 100 / (.secret_num - 42)) |> select(.id, .q)
-sink out = stdout from div_oracle
-"#;
-    let pub_src = r#"
-schema Note {
-  id: Int
-  note: Text [untrusted]
-  key(.id)
-}
-source n = db(Store, "pub_src") as Note
-sink up = db_upsert(Store, "pub_dst", key: .id, allows: []) from n
+sink out = stdout from r
 "#;
     fs::write(ws.join("prot.dana"), prot_src).map_err(|e| e.to_string())?;
-    fs::write(ws.join("pub.dana"), pub_src).map_err(|e| e.to_string())?;
 
     let lock_txt = "\
 database Store sqlite\n\
-table \"pub_dst\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\n\
-table \"pub_src\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\n\
-table \"rec\" {\n  row []\n  order []\n  id: bigint []\n  secret_num: bigint [pii]\n  key(.id)\n}\n";
-    let pol_txt = "\
-allow read db Store \"rec\" [pii]\n\
-allow read db Store \"pub_src\" []\n\
-allow read db Store \"pub_dst\" []\n\
-allow write db Store \"pub_dst\" []\n";
-
-    let policy = parse_policy(pol_txt.as_bytes()).map_err(|e| e.to_string())?;
-    let lock = parse_lock(lock_txt.as_bytes()).map_err(|e| e.to_string())?;
-
-    let mut dbs_a = BTreeMap::new();
-    dbs_a.insert("Store".into(), sq_a.to_string_lossy().into());
-    let mut dbs_b = BTreeMap::new();
-    dbs_b.insert("Store".into(), sq_b.to_string_lossy().into());
-
-    let cfg_a = McpConfig::new(
-        ws.clone(),
-        policy.clone(),
-        Some(lock.clone()),
-        None,
-        dbs_a,
-        BTreeMap::new(),
-    )?;
-    let cfg_b = McpConfig::new(ws.clone(), policy, Some(lock), None, dbs_b, BTreeMap::new())?;
-
-    let req_prot = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"prot.dana"}}}"#;
-    let resp_a = send_rpc_batch(&cfg_a, &[req_prot])?;
-    let resp_b = send_rpc_batch(&cfg_b, &[req_prot])?;
-    assert_eq!(resp_a, resp_b);
-    let (txt_a, err_a) = extract_tool_text(&resp_a[0])?;
-    assert!(!err_a);
-    assert_eq!(txt_a, PROTECTED_DRY_RUN_ACK);
-
-    let req_pub = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"pub.dana"}}}"#;
-    let resp_pub = send_rpc_batch(&cfg_a, &[req_pub])?;
-    let (pub_txt, pub_err) = extract_tool_text(&resp_pub[0])?;
-    assert!(!pub_err, "unexpected error: {pub_txt}");
-    assert!(pub_txt.contains("diff: inserts=1 updates=0 unchanged=0"));
-    assert!(!pub_txt.contains("PROMPT_INJECTION_PAYLOAD"));
-    assert!(pub_txt.contains(&untrusted_handle(b"PROMPT_INJECTION_PAYLOAD")));
-
-    let verify_conn =
-        SqliteConn::open_nofollow(sq_a.to_str().ok_or("non-utf8")?, SqliteOpenMode::ReadOnly)
-            .map_err(|e| e.to_string())?;
-    let mut cnt_st = verify_conn
-        .prepare("SELECT COUNT(*) FROM pub_dst")
-        .map_err(|e| e.to_string())?;
-    assert_eq!(cnt_st.step().map_err(|e| e.to_string())?, StepResult::Row);
-    assert_eq!(cnt_st.column_int64(0), 0);
+table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
+    let pol_txt = "allow read db Store \"rec\" [pii]\n";
 
     let env_pol = host.join("env.policy");
     let env_lock = host.join("env.lock");
     fs::write(&env_pol, pol_txt).map_err(|e| e.to_string())?;
     fs::write(&env_lock, lock_txt).map_err(|e| e.to_string())?;
-    fs::hard_link(&env_pol, ws.join("env_pol_alias.dana")).map_err(|e| e.to_string())?;
-    fs::hard_link(&sq_a, ws.join("env_db_alias.dana")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        fs::hard_link(&env_pol, ws.join("env_pol_alias.dana")).map_err(|e| e.to_string())?;
+        fs::hard_link(&sq_a, ws.join("env_db_alias.dana")).map_err(|e| e.to_string())?;
+    }
 
     let bin = env!("CARGO_BIN_EXE_dana");
     let mut child = Command::new(bin)
@@ -550,6 +410,11 @@ allow write db Store \"pub_dst\" []\n";
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"dry_run","arguments":{{"file":"prot.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"prot.dana"}}}}}}"#
+        )
+        .map_err(|e| e.to_string())?;
     }
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     assert!(
@@ -563,14 +428,18 @@ allow write db Store \"pub_dst\" []\n";
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(resps.len(), 3);
+    assert_eq!(resps.len(), 4);
     let (r0, e0) = extract_tool_text(&resps[0])?;
     assert!(e0, "env policy hardlink must be rejected: {r0}");
     let (r1, e1) = extract_tool_text(&resps[1])?;
     assert!(e1, "env db hardlink must be rejected: {r1}");
-    let (r2, e2) = extract_tool_text(&resps[2])?;
-    assert!(!e2, "env-bound protected dry_run should succeed: {r2}");
-    assert_eq!(r2, PROTECTED_DRY_RUN_ACK);
+    assert!(
+        resps[2].obj_get("error").is_some(),
+        "dry_run must be rejected"
+    );
+    let (r3, e3) = extract_tool_text(&resps[3])?;
+    assert!(!e3, "check should succeed: {r3}");
+    assert!(r3.starts_with("ok (digest: "));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

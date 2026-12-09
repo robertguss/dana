@@ -653,8 +653,9 @@ test \"div zero inprotected fixture\" {
         .err()
         .ok_or("expected runtime failure")?;
     let div_txt = div_err.render(Some(pii_div));
-    assert!(div_txt.contains("withheld"), "{div_txt}");
-    assert!(!div_txt.contains("arithmetic"), "{div_txt}");
+    assert!(div_txt.contains("E0301"), "{div_txt}");
+    assert!(div_txt.contains("fixture stage"), "{div_txt}");
+    assert!(div_txt.contains("arithmetic"), "{div_txt}");
 
     let san_parquet = "\
 schema R { x: Text }

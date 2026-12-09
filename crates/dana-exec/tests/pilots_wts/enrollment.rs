@@ -249,23 +249,20 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_no_host_paths("enr-dry-run", &dry, &host_paths);
     assert!(!root.join("reports/enrollment.parquet").exists());
 
-    let mcp_cfg = McpConfig::new(
-        ws.clone(),
-        policy.clone(),
-        Some(lock.clone()),
-        Some(root.clone()),
-        db_bindings,
-        BTreeMap::new(),
-    )?;
-    for tool in ["check", "explain", "test", "dry_run"] {
+    let mcp_cfg = McpConfig::new(ws.clone(), policy.clone(), Some(lock.clone()))?;
+    for tool in [
+        "check",
+        "explain",
+        "test",
+        "column_lineage",
+        "quarantine_stub",
+    ] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "enrollment_report.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("enr-mcp-{tool}"), &txt, &sentinels);
         assert_no_host_paths(&format!("enr-mcp-{tool}"), &txt, &host_paths);
-        if tool == "dry_run" {
-            assert_eq!(txt, PROTECTED_DRY_RUN_ACK);
-        }
     }
+    let _ = db_bindings;
     assert!(!root.join("reports/enrollment.parquet").exists());
 
     let mut cfg_enr_export = cfg_enr;
@@ -371,14 +368,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
     let lock = parse_lock(&fs::read(repo.join("examples/schema.lock")).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
 
-    let mcp_cfg = McpConfig::new(
-        ws.clone(),
-        policy.clone(),
-        Some(lock.clone()),
-        Some(root.clone()),
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )?;
+    let mcp_cfg = McpConfig::new(ws.clone(), policy.clone(), Some(lock.clone()))?;
     let explain_exp = explain_source(exp_src.as_bytes(), &policy, Some(&lock))?;
     assert!(explain_exp.contains("(public)"));
     assert!(explain_exp.contains("export_gate=not_required"));
@@ -398,20 +388,26 @@ fn pilot_expenses_e2e() -> Result<(), String> {
     assert!(exp_out.contains("Travel,0.3\n"));
     assert!(exp_out.contains("3,amount,constraint\n"));
 
-    for tool in ["check", "explain", "test", "dry_run"] {
+    let dry_exp = dry_run_with_config(&cfg_exp)?;
+    let expected_total = Value(
+        ScalarTy::required(Base::Decimal),
+        Payload::Decimal(300_000_000_000_000_000),
+    )
+    .render();
+    assert!(dry_exp.contains("Travel"));
+    assert!(dry_exp.contains(&expected_total));
+    assert!(dry_exp.contains("constraint"));
+
+    for tool in [
+        "check",
+        "explain",
+        "test",
+        "column_lineage",
+        "quarantine_stub",
+    ] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "expenses.dana")?;
         assert!(!is_err, "MCP expenses {tool} failed: {txt}");
         assert_no_host_paths(&format!("exp-mcp-{tool}"), &txt, &host_paths);
-        if tool == "dry_run" {
-            let expected_total = Value(
-                ScalarTy::required(Base::Decimal),
-                Payload::Decimal(300_000_000_000_000_000),
-            )
-            .render();
-            assert!(txt.contains("Travel"));
-            assert!(txt.contains(&expected_total));
-            assert!(txt.contains("constraint"));
-        }
     }
 
     Ok(())

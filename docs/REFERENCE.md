@@ -140,7 +140,7 @@ test "one purchase" {
 }
 ```
 
-Before one or more assertions bind each accessed source exactly once. File and DB doubles take source name and pre-constraint table with logical headers. Bind each used pseudonymization key with `fake_secret("name","value")`. No live fallback. Simulate reachable sinks in memory, fixed test randomness, no writes. Require closed required Bool assertions or exact ordered table equality against a literal typed by the actual schema. Each pipe-bounded header, separator (one triple dash per column) and zero or more expression rows has identical positive width. Whitespace can wrap rows. Fail on missing fixtures or mismatches. Protect failure output.
+Before one or more assertions bind each accessed source exactly once. File and DB doubles take source name and pre-constraint table with logical headers. Bind each used pseudonymization key with `fake_secret("name","value")`. No live fallback. Simulate reachable sinks in memory, fixed test randomness, no writes. Require closed required Bool assertions or exact ordered table equality against a literal typed by the actual schema. Each pipe-bounded header, separator (one triple dash per column) and zero or more expression rows has identical positive width. Whitespace can wrap rows. Fail on missing fixtures or mismatches, reporting exact assertion spans and bounded synthetic scalar diffs (up to 10 differing rows) on all schemas since test fixtures are 100% author-supplied synthetic literals.
 
 ## Host contracts
 
@@ -168,13 +168,13 @@ Use `dana COMMAND FILE` unless specified. `check`, `run`, `dry-run`, `explain` a
 | Command | Contract |
 |---|---|
 | check | Resolve, type and policy check offline against approved metadata. |
-| run | Check then execute. Only host-authorized run accepts `--allow-export`. |
-| dry-run | Check and preview protected changes, no writes. |
-| explain | Show checked dependencies, labels, keys, releases and pushdown decisions without values. |
-| test | Run isolated fixtures. |
+| run | Check then execute. Only host-authorized run accepts `--allow-export` (reporting credential-redacted preflight/commit diagnostics and structured `stage + step/sink + error code` without raw cell values on failure; unapproved protected runs stay fail-closed). |
+| dry-run | Check and preview changes with zero writes. Bare `dry-run` stays fail-closed on protected jobs (`dry-run: protected transcript withheld`); pass `--allow-preview` (human CLI only, forbidden on `dana mcp` and other subcommands) for readable previews and real read-only `db_upsert` insert/update/unchanged diffs. |
+| explain | Show checked dependencies, labels, keys, releases and pushdown decisions without values; pass `--json` for a structured JSON `ExplainReport`. |
+| test | Run isolated synthetic fixtures with exact assertion spans and full bounded synthetic diffs. |
 | format | Print deterministic equivalent source, idempotently. |
 | schema-sync | Propose lock from approved catalog, require independent human installation. |
 | infer-schema | Propose schema from authorized metadata without samples or lowering floors. |
 | guide | No file. Print embedded reference. |
 
-`dana mcp` is a separate stdio interface to check, explain, dry-run, test and guide only (`check`, `explain` and `test` accept optional `params` string maps and resolve workspace-confined imports). Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.
+`dana mcp` is a separate zero-live-data stdio interface that explicitly rejects `--root`, `--db`, `--secret-file`, `--allow-export` and `--allow-preview`, removes `dry_run`, and exposes exactly 7 read-only/synthetic tools (`additionalProperties: false`): `check` (`{ file, params? }`), JSON `explain` (`{ file, params? }`), `test` (`{ file, params? }`), `lock_catalog` (`{ kind?, database?, name? }`), `column_lineage` (`{ file, sink?, plan?, params? }`), `quarantine_stub` (`{ file, source?, params? }`) and `guide` (`{}`). Constrain paths to approved workspace inputs (blocking symlinks, post-startup host-file inode rotation and Unix `nlink > 1` hardlinks), prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.

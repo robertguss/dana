@@ -599,9 +599,12 @@ test \"leaks withheld\" {
         .err()
         .ok_or("expected protected test failure")?;
     let rendered = err.render(Some(protected_fail));
-    assert!(rendered.contains("withheld"), "{rendered}");
-    assert!(!rendered.contains("alice_secret_address"), "{rendered}");
-    assert!(!rendered.contains("different@example.org"), "{rendered}");
+    assert!(rendered.contains("E0301"), "{rendered}");
+    assert!(
+        rendered.contains("alice_secret_address@example.org"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("different@example.org"), "{rendered}");
     Ok(())
 }
 

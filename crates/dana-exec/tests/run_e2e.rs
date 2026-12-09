@@ -406,11 +406,10 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
     )?;
     let prot_err = assert_err(&prot_fail, "protected division by zero")?;
     assert!(
-        prot_err.contains("protected transcript withheld"),
-        "protected error leaked: {prot_err}"
+        prot_err.contains("stage=exec") && prot_err.contains("code=arithmetic"),
+        "expected structured operator exec error: {prot_err}"
     );
-    assert!(!prot_err.contains("sec.csv"));
-    assert!(!prot_err.contains("arithmetic"));
+    assert!(!prot_err.contains("sec.csv"), "{prot_err}");
     assert!(!tmp.path.join("out.csv").exists());
     Ok(())
 }

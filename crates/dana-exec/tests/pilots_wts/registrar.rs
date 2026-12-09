@@ -152,23 +152,20 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
         vec![(1001, "alice.existing@wts.edu".into(), "MDiv".into())]
     );
 
-    let mcp_cfg = McpConfig::new(
-        ws.clone(),
-        policy,
-        Some(lock),
-        Some(root.clone()),
-        db_bindings,
-        secret_files,
-    )?;
-    for tool in ["check", "explain", "test", "dry_run"] {
+    let mcp_cfg = McpConfig::new(ws.clone(), policy, Some(lock))?;
+    for tool in [
+        "check",
+        "explain",
+        "test",
+        "column_lineage",
+        "quarantine_stub",
+    ] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "registrar_sync.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("mcp-{tool}"), &txt, &sentinels);
         assert_no_host_paths(&format!("mcp-{tool}"), &txt, &host_paths);
-        if tool == "dry_run" {
-            assert_eq!(txt, PROTECTED_DRY_RUN_ACK);
-        }
     }
+    let _ = (db_bindings, secret_files);
     assert!(!root.join("reports/rejected.jsonl").exists());
     assert_eq!(
         fetch_students(&mut client)?,
