@@ -12,7 +12,9 @@ use compress::CompressionKind;
 use dana_core::frontend::literal::{
     parse_date, parse_decimal_lit, parse_duration, parse_int_lit, parse_timestamp,
 };
-use dana_core::ir::{Base, Code, Parsed, Payload, ScalarTy, Source, Value, hex, unhex};
+use dana_core::ir::{
+    Adapter, Base, Code, ExtraColumns, Parsed, Payload, ScalarTy, Source, Value, hex, unhex,
+};
 use dana_core::oracle::scalar::{SCALE, display, eval_expr};
 use std::collections::{BTreeSet, HashSet};
 
@@ -389,22 +391,24 @@ pub fn encode_col_key(col: &Column, row: usize, out: &mut Vec<u8>) -> bool {
     true
 }
 
-pub fn exact_header_permutation(
+#[must_use]
+pub fn source_extra_columns(source: &Source) -> ExtraColumns {
+    match &source.ty.0 {
+        Adapter::File(_, extra) => *extra,
+        Adapter::Db(..) => ExtraColumns::Reject,
+    }
+}
+
+pub fn header_permutation(
     expected_raw: &[&str],
     actual_headers: &[&str],
-) -> Result<Vec<usize>, String> {
+    extra: ExtraColumns,
+) -> Result<(Vec<usize>, bool), String> {
     let mut seen = BTreeSet::new();
     for &h in actual_headers {
         if !seen.insert(h) {
             return Err("duplicate header column in input".into());
         }
-    }
-    if actual_headers.len() != expected_raw.len() {
-        return Err(format!(
-            "header column count mismatch: expected {}, got {}",
-            expected_raw.len(),
-            actual_headers.len()
-        ));
     }
     let mut perm = Vec::with_capacity(expected_raw.len());
     for &raw in expected_raw {
@@ -413,7 +417,22 @@ pub fn exact_header_permutation(
         };
         perm.push(pos);
     }
-    Ok(perm)
+    let has_extra = actual_headers.len() > expected_raw.len();
+    if has_extra && extra == ExtraColumns::Reject {
+        return Err(format!(
+            "header column count mismatch: expected {}, got {}",
+            expected_raw.len(),
+            actual_headers.len()
+        ));
+    }
+    Ok((perm, has_extra))
+}
+
+pub fn exact_header_permutation(
+    expected_raw: &[&str],
+    actual_headers: &[&str],
+) -> Result<Vec<usize>, String> {
+    header_permutation(expected_raw, actual_headers, ExtraColumns::Reject).map(|(perm, _)| perm)
 }
 
 pub fn parse_decimal_strict(raw: &str) -> Parsed<i128> {

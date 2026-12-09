@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod codec;
+mod codec_text;
 pub mod upsert;
 pub mod wire;
 
@@ -13,6 +14,7 @@ use crate::formats::ExactKeySet;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
 use auth::complete_auth;
 use codec::{decode_pg_cell, encode_pg_param, oid_compatible_with_base, pg_binary_supported};
+use dana_core::host::lock::{EntryLock, NativeType};
 use dana_core::ir::{Base, Payload, ScalarTy, Source, Value};
 use dana_core::oracle::scalar::eval_expr;
 use wire::{
@@ -151,8 +153,10 @@ impl PostgresClient {
             p.extend_from_slice(&0i16.to_be_bytes());
             append_tagged(&mut wire_buf, b'P', &p)?;
         }
-        let need_describe =
-            expected_tys.is_some() || params.iter().any(|p| matches!(p, SqlParam::Duration(_)));
+        let need_describe = expected_tys.is_some()
+            || params
+                .iter()
+                .any(|p| matches!(p, SqlParam::Duration(_) | SqlParam::Timestamp(_)));
         let (param_oids, result_formats) = if need_describe {
             append_tagged(&mut wire_buf, b'D', &[b'S', 0])?;
             append_tagged(&mut wire_buf, b'S', &[])?;
@@ -332,10 +336,11 @@ pub(crate) fn query_postgres_sql_group_in_tx(
 pub(crate) fn query_postgres_source_in_tx(
     client: &mut PostgresClient,
     table: &str,
+    lock: &EntryLock,
     source: &Source,
     on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
 ) -> Result<(), String> {
-    scan_postgres_source_in_tx(client, table, source, Some(on_batch))
+    scan_postgres_source_in_tx(client, table, Some(lock), source, Some(on_batch))
 }
 
 pub(crate) fn admit_postgres_source_in_tx(
@@ -343,12 +348,13 @@ pub(crate) fn admit_postgres_source_in_tx(
     table: &str,
     source: &Source,
 ) -> Result<(), String> {
-    scan_postgres_source_in_tx(client, table, source, None)
+    scan_postgres_source_in_tx(client, table, None, source, None)
 }
 
 fn scan_postgres_source_in_tx(
     client: &mut PostgresClient,
     table: &str,
+    lock: Option<&EntryLock>,
     source: &Source,
     mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<(), String>>,
 ) -> Result<(), String> {
@@ -380,8 +386,12 @@ fn scan_postgres_source_in_tx(
         let order_parts: Vec<String> = key_col_indices
             .iter()
             .map(|&ci| {
-                let q = quote_sql_ident(&source.columns[ci].raw)?;
-                if source.columns[ci].ty.base == Base::Text {
+                let col = &source.columns[ci];
+                let q = quote_sql_ident(&col.raw)?;
+                let is_uuid = lock
+                    .and_then(|lk| lk.col(&col.raw))
+                    .is_some_and(|c| c.native_type == NativeType::Uuid);
+                if col.ty.base == Base::Text && !is_uuid {
                     Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
                 } else {
                     Ok(format!("{q} ASC NULLS LAST"))

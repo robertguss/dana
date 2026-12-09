@@ -21,11 +21,14 @@ pub enum NativeType {
     Boolean,
     Text,
     TextSized(u32),
+    Uuid,
     Blob,
     Bytea,
     Date,
     Timestamptz,
     TimestamptzSized(u8),
+    Timestamp,
+    TimestampSized(u8),
     DurationUs,
 }
 
@@ -36,10 +39,13 @@ impl NativeType {
             Self::Numeric | Self::NumericSized { .. } => Base::Decimal,
             Self::Double | Self::Real => Base::Float,
             Self::Boolean => Base::Bool,
-            Self::Text | Self::TextSized(_) => Base::Text,
+            Self::Text | Self::TextSized(_) | Self::Uuid => Base::Text,
             Self::Blob | Self::Bytea => Base::Bytes,
             Self::Date => Base::Date,
-            Self::Timestamptz | Self::TimestamptzSized(_) => Base::Timestamp,
+            Self::Timestamptz
+            | Self::TimestamptzSized(_)
+            | Self::Timestamp
+            | Self::TimestampSized(_) => Base::Timestamp,
             Self::DurationUs => Base::Duration,
         }
     }
@@ -47,12 +53,22 @@ impl NativeType {
     #[must_use]
     pub fn narrows_postgres_write(self) -> bool {
         match self {
-            Self::Integer | Self::Smallint | Self::Real | Self::TextSized(_) => true,
-            Self::TimestamptzSized(precision) => precision < 6,
+            Self::Integer | Self::Smallint | Self::Real | Self::TextSized(_) | Self::Uuid => true,
+            Self::TimestamptzSized(precision) | Self::TimestampSized(precision) => precision < 6,
             Self::NumericSized { precision, scale } => {
                 scale < 18 || i32::from(precision) - i32::from(scale) < 21
             }
-            _ => false,
+            Self::Bigint
+            | Self::Numeric
+            | Self::Double
+            | Self::Boolean
+            | Self::Text
+            | Self::Blob
+            | Self::Bytea
+            | Self::Date
+            | Self::Timestamptz
+            | Self::Timestamp
+            | Self::DurationUs => false,
         }
     }
 }
@@ -415,10 +431,12 @@ fn parse_native_type(
         "real" => NativeType::Real,
         "boolean" => NativeType::Boolean,
         "text" => NativeType::Text,
+        "uuid" => NativeType::Uuid,
         "blob" => NativeType::Blob,
         "bytea" => NativeType::Bytea,
         "date" => NativeType::Date,
         "timestamptz" => NativeType::Timestamptz,
+        "timestamp" => NativeType::Timestamp,
         "duration_us" => NativeType::DurationUs,
         _ => {
             return Err(HostError::new(
@@ -444,6 +462,18 @@ fn parse_native_type(
             return Err(HostError::new(
                 s.line,
                 "native type 'smallint' is only valid in postgres lock entries",
+            ));
+        }
+        (Some(DbEngine::Sqlite) | None, NativeType::Uuid) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'uuid' is only valid in postgres lock entries",
+            ));
+        }
+        (Some(DbEngine::Sqlite) | None, NativeType::Timestamp) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'timestamp' is only valid in postgres lock entries",
             ));
         }
         _ => {}
@@ -476,6 +506,16 @@ fn parse_native_type(
                     ));
                 }
                 NativeType::TimestamptzSized(precision as u8)
+            }
+            NativeType::Timestamp => {
+                let precision = read_pg_type_modifier(s)?;
+                if !(0..=6).contains(&precision) {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL timestamp precision out of range",
+                    ));
+                }
+                NativeType::TimestampSized(precision as u8)
             }
             NativeType::Text => {
                 s.skip_hspace();

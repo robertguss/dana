@@ -4,7 +4,7 @@ use crate::db::postgres::PostgresClient;
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
-use dana_core::host::lock::EntryLock;
+use dana_core::host::lock::{EntryLock, NativeType};
 use dana_core::ir::Field;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -13,6 +13,7 @@ pub struct PostgresUpsertTx {
     client: Box<PostgresClient>,
     quoted_table: String,
     quoted_cols: Vec<String>,
+    col_casts: Vec<&'static str>,
     quoted_keys: Vec<String>,
     update_clause: Option<String>,
     fields: Vec<Field>,
@@ -39,6 +40,7 @@ impl PostgresUpsertTx {
             return Err("db_upsert requires at least one key column".into());
         }
         let mut seen_fields = BTreeSet::new();
+        let mut col_casts = Vec::with_capacity(fields.len());
         for f in fields {
             if !seen_fields.insert(&f.name) {
                 return Err(format!("duplicate column '{}' in db_upsert", f.name));
@@ -52,6 +54,10 @@ impl PostgresUpsertTx {
                     f.name
                 ));
             }
+            col_casts.push(match target.native_type {
+                NativeType::Timestamp | NativeType::TimestampSized(_) => "::timestamp",
+                _ => "",
+            });
         }
         let mut seen_key_names = BTreeSet::new();
         for k in keys {
@@ -90,7 +96,8 @@ impl PostgresUpsertTx {
 
         let mut client = PostgresClient::connect(uri)?;
         client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])?;
-        if let Err(e) = client.verify_table_lock(table, lock) {
+        let write_cols: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+        if let Err(e) = client.verify_table_lock_for_upsert(table, lock, &write_cols) {
             let _ = client.execute("ROLLBACK", &[]);
             return Err(e);
         }
@@ -99,6 +106,7 @@ impl PostgresUpsertTx {
             client: Box::new(client),
             quoted_table,
             quoted_cols,
+            col_casts,
             quoted_keys,
             update_clause,
             fields: fields.to_vec(),
@@ -149,7 +157,8 @@ impl PostgresUpsertTx {
                     if ci > 0 {
                         sql.push_str(", ");
                     }
-                    let _ = write!(sql, "${p_idx}");
+                    let cast = self.col_casts[ci];
+                    let _ = write!(sql, "${p_idx}{cast}");
                     p_idx += 1;
                     params.push(col_cell_to_param(col, r));
                 }

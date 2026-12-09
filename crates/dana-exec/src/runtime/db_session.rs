@@ -6,7 +6,7 @@ use crate::db::postgres::{
 };
 use crate::db::sqlite::{
     admit_sqlite_source_in_tx, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
-    verify_sqlite_table_lock,
+    verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert,
 };
 use crate::db::sqlite_ext::query_sqlite_sql_group_in_tx;
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
@@ -81,6 +81,25 @@ impl ReadSession {
         }
         Ok(())
     }
+
+    fn verify_upsert(
+        &mut self,
+        table: &str,
+        lock: &EntryLock,
+        write_cols: &[String],
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite { conn, .. } => {
+                conn.set_read_authorizer(false).map_err(map_sqlite_err)?;
+                let res = verify_sqlite_table_lock_for_upsert(conn, table, lock, write_cols);
+                conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
+                res
+            }
+            Self::Postgres { client, .. } => {
+                client.verify_table_lock_for_upsert(table, lock, write_cols)
+            }
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -136,7 +155,7 @@ impl DbReadSessions {
                 query_sqlite_source_in_tx(conn, target.table, source, on_batch)?;
             }
             ReadSession::Postgres { client, .. } => {
-                query_postgres_source_in_tx(client, target.table, source, on_batch)?;
+                query_postgres_source_in_tx(client, target.table, target.lock, source, on_batch)?;
             }
         }
         self.admitted
@@ -196,19 +215,20 @@ impl DbReadSessions {
         }
     }
 
-    pub fn verify_table(
+    pub fn verify_upsert_target(
         &self,
         conn_name: &str,
         binding: &DbBinding,
         table: &str,
         lock: &EntryLock,
+        write_cols: &[String],
     ) -> Result<(), String> {
         let mut guard = self
             .sessions
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, conn_name, binding)?;
-        session.ensure_verified(conn_name, &[(table, lock)])
+        session.verify_upsert(table, lock, write_cols)
     }
 
     pub fn read_table_rows_readonly(
@@ -300,6 +320,7 @@ fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
                 | NativeType::Boolean
                 | NativeType::Text
                 | NativeType::TextSized(_)
+                | NativeType::Uuid
                 | NativeType::Bytea
         );
         if !domain_total {

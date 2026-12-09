@@ -14,6 +14,13 @@ struct PgLiveCol {
     type_modifier: i32,
     notnull: bool,
     generated: String,
+    has_default: bool,
+    identity: String,
+}
+
+enum PgLockMode<'a> {
+    Read,
+    Upsert { write_cols: &'a [String] },
 }
 
 #[derive(Clone, Debug)]
@@ -35,14 +42,37 @@ pub struct PgIntrospectedTable {
 
 impl PostgresClient {
     pub fn verify_table_lock(&mut self, table: &str, lock: &EntryLock) -> Result<(), String> {
-        let table_oid = self.resolve_table_oid(table)?;
+        self.verify_table_lock_inner(table, lock, PgLockMode::Read)
+    }
+
+    pub fn verify_table_lock_for_upsert(
+        &mut self,
+        table: &str,
+        lock: &EntryLock,
+        write_cols: &[String],
+    ) -> Result<(), String> {
+        self.verify_table_lock_inner(table, lock, PgLockMode::Upsert { write_cols })
+    }
+
+    fn verify_table_lock_inner(
+        &mut self,
+        table: &str,
+        lock: &EntryLock,
+        mode: PgLockMode<'_>,
+    ) -> Result<(), String> {
+        let (table_oid, relkind) = self.resolve_table_oid_and_kind(table)?;
+        if matches!(mode, PgLockMode::Upsert { .. }) && !matches!(relkind.as_str(), "r" | "p") {
+            return Err(format!(
+                "PostgreSQL db_upsert target '{table}' is a view or materialized view (read-only)"
+            ));
+        }
         let mut live_cols: Vec<PgLiveCol> = Vec::new();
-        let attr_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, a.attnotnull, a.attgenerated::text, a.atttypmod \
+        let attr_sql = "SELECT a.attnum, a.attname, a.atttypid::bigint, a.attnotnull, a.attgenerated::text, a.atttypmod, a.atthasdef, a.attidentity::text \
                         FROM pg_catalog.pg_attribute a \
                         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
                         ORDER BY a.attnum";
         self.query_rows_text(attr_sql, &[SqlParam::Int(table_oid)], |_, cells| {
-            if cells.len() != 6 {
+            if cells.len() != 8 {
                 return Err("PostgreSQL pg_attribute returned unexpected columns".into());
             }
             let attnum = decode_utf8(cells[0])?
@@ -55,6 +85,8 @@ impl PostgresClient {
             let notnull = matches!(decode_utf8(cells[3])?.as_str(), "t" | "true");
             let generated = decode_utf8(cells[4])?;
             let type_modifier = decode_type_modifier(cells[5])?;
+            let has_default = matches!(decode_utf8(cells[6])?.as_str(), "t" | "true");
+            let identity = decode_utf8(cells[7])?;
             live_cols.push(PgLiveCol {
                 attnum,
                 name,
@@ -62,33 +94,30 @@ impl PostgresClient {
                 type_modifier,
                 notnull,
                 generated,
+                has_default,
+                identity,
             });
             Ok(())
         })?;
 
+        let mut attnum_to_name: BTreeMap<i16, String> = BTreeMap::new();
+        let mut live_by_name: BTreeMap<&str, &PgLiveCol> = BTreeMap::new();
         for c in &live_cols {
-            if !c.generated.is_empty() {
-                return Err(format!(
-                    "PostgreSQL schema drift: generated column '{}' in '{}' is unsupported",
-                    c.name, table
-                ));
-            }
-        }
-        if live_cols.len() != lock.columns.len() {
-            return Err(format!(
-                "PostgreSQL schema drift on '{table}': expected {} columns, found {}",
-                lock.columns.len(),
-                live_cols.len()
-            ));
+            attnum_to_name.insert(c.attnum, c.name.clone());
+            live_by_name.insert(c.name.as_str(), c);
         }
 
-        let mut attnum_to_name: BTreeMap<i16, String> = BTreeMap::new();
-        for (live, lk) in live_cols.iter().zip(&lock.columns) {
-            attnum_to_name.insert(live.attnum, live.name.clone());
-            if live.name != lk.name {
+        for lk in &lock.columns {
+            let Some(live) = live_by_name.get(lk.name.as_str()).copied() else {
                 return Err(format!(
-                    "PostgreSQL schema drift on '{table}': expected column '{}', found '{}'",
-                    lk.name, live.name
+                    "PostgreSQL schema drift on '{table}': locked column '{}' is missing",
+                    lk.name
+                ));
+            };
+            if !live.generated.is_empty() {
+                return Err(format!(
+                    "PostgreSQL schema drift: generated column '{}' in '{table}' is unsupported",
+                    lk.name
                 ));
             }
             if !oid_matches_native_type(live.type_oid, lk.native_type) {
@@ -99,7 +128,7 @@ impl PostgresClient {
             }
             if matches!(
                 live.type_oid,
-                oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT
+                oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT
             ) && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
             {
                 return Err(format!(
@@ -113,6 +142,23 @@ impl PostgresClient {
                     "PostgreSQL schema drift on '{table}.{}': expected NOT NULL={expected_notnull}, found {}",
                     lk.name, live.notnull
                 ));
+            }
+        }
+
+        if let PgLockMode::Upsert { write_cols } = mode {
+            let written: BTreeSet<&str> = write_cols.iter().map(String::as_str).collect();
+            for live in &live_cols {
+                if live.generated.is_empty()
+                    && !written.contains(live.name.as_str())
+                    && live.notnull
+                    && !live.has_default
+                    && live.identity.is_empty()
+                {
+                    return Err(format!(
+                        "PostgreSQL db_upsert target '{table}' has unprojected non-nullable column '{}' without default",
+                        live.name
+                    ));
+                }
             }
         }
 
@@ -195,7 +241,7 @@ impl PostgresClient {
             "SELECT c.oid::bigint, n.nspname, c.relname \
              FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p') AND n.nspname IN ({}) \
+             WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname IN ({}) \
              ORDER BY n.nspname, c.relname",
             placeholders.join(", ")
         );
@@ -314,14 +360,14 @@ impl PostgresClient {
         Ok(tables)
     }
 
-    fn resolve_table_oid(&mut self, table: &str) -> Result<i64, String> {
-        let mut oids: Vec<i64> = Vec::new();
+    fn resolve_table_oid_and_kind(&mut self, table: &str) -> Result<(i64, String), String> {
+        let mut found: Vec<(i64, String)> = Vec::new();
         match split_pg_table_ref(table) {
             (Some(schema), name) => {
-                let sql = "SELECT c.oid::bigint \
+                let sql = "SELECT c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                           WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')";
+                           WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(
                     sql,
                     &[
@@ -329,41 +375,39 @@ impl PostgresClient {
                         SqlParam::Text(name.to_owned()),
                     ],
                     |_, cells| {
-                        if let Some(raw) = cells.first().copied().flatten() {
-                            let s = std::str::from_utf8(raw)
-                                .map_err(|_| "invalid UTF-8 in pg_class.oid".to_owned())?;
-                            oids.push(
-                                s.parse::<i64>()
-                                    .map_err(|_| "invalid oid integer".to_owned())?,
-                            );
+                        if cells.len() >= 2 {
+                            let oid = decode_utf8(cells[0])?
+                                .parse::<i64>()
+                                .map_err(|_| "invalid oid integer".to_owned())?;
+                            let relkind = decode_utf8(cells[1])?;
+                            found.push((oid, relkind));
                         }
                         Ok(())
                     },
                 )?;
             }
             (None, name) => {
-                let sql = "SELECT c.oid::bigint \
+                let sql = "SELECT c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
                            WHERE pg_catalog.pg_table_is_visible(c.oid) \
-                             AND c.relname = $1 AND c.relkind IN ('r', 'p')";
+                             AND c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(sql, &[SqlParam::Text(name.to_owned())], |_, cells| {
-                    if let Some(raw) = cells.first().copied().flatten() {
-                        let s = std::str::from_utf8(raw)
-                            .map_err(|_| "invalid UTF-8 in pg_class.oid".to_owned())?;
-                        oids.push(
-                            s.parse::<i64>()
-                                .map_err(|_| "invalid oid integer".to_owned())?,
-                        );
+                    if cells.len() >= 2 {
+                        let oid = decode_utf8(cells[0])?
+                            .parse::<i64>()
+                            .map_err(|_| "invalid oid integer".to_owned())?;
+                        let relkind = decode_utf8(cells[1])?;
+                        found.push((oid, relkind));
                     }
                     Ok(())
                 })?;
             }
         }
-        match oids.len() {
+        match found.len() {
             0 => Err(format!(
                 "PostgreSQL schema drift: table '{table}' does not exist"
             )),
-            1 => Ok(oids[0]),
+            1 => Ok(found.remove(0)),
             _ => Err(format!(
                 "PostgreSQL schema drift: ambiguous table '{table}' in search_path"
             )),
@@ -398,6 +442,7 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
             Ok(Some(NativeType::NumericSized { precision, scale }))
         }
         (oid::TIMESTAMPTZ, 0..=6) => Ok(Some(NativeType::TimestamptzSized(modifier as u8))),
+        (oid::TIMESTAMP, 0..=6) => Ok(Some(NativeType::TimestampSized(modifier as u8))),
         (oid::VARCHAR, m) if m >= 5 => {
             let max_len = u32::try_from(m - 4)
                 .map_err(|_| "invalid PostgreSQL varchar modifier".to_owned())?;
@@ -406,7 +451,9 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
             }
             Ok(Some(NativeType::TextSized(max_len)))
         }
-        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::VARCHAR | oid::TEXT, m) if m != -1 => {
+        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT, m)
+            if m != -1 =>
+        {
             Err("invalid PostgreSQL type modifier".into())
         }
         _ => Ok(native_type_from_pg_oid(oid)),

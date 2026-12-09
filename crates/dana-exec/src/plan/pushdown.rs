@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::db::SqlDialect;
-use crate::plan::sql_gen::compile_sql_group;
+use crate::plan::sql_gen::{SqlGroupSpec, compile_sql_group};
 use crate::plan::{PlanAnalysis, SqlGroup, StepDecision};
 use dana_core::host::lock::{DbEngine, EntryLock, SchemaLock};
 use dana_core::ir::fixtures::sink_steps;
@@ -237,15 +237,16 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
             .iter()
             .map(|(&si, name)| (name.clone(), si))
             .collect();
-        match compile_sql_group(
+        match compile_sql_group(&SqlGroupSpec {
             program,
-            i,
-            &cand.db_conn,
-            cand.dialect,
-            &tables,
-            &pushed_steps,
-            cand.has_fallible,
-        ) {
+            root_step: i,
+            db_conn: &cand.db_conn,
+            dialect: cand.dialect,
+            lock,
+            tables: &tables,
+            pushed_steps: &pushed_steps,
+            materialize_ctes: cand.has_fallible,
+        }) {
             Ok(group) => {
                 group_roots.insert(i);
                 for &s in &pushed_steps {

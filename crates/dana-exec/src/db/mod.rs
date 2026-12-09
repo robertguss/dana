@@ -3,6 +3,7 @@
 pub mod postgres;
 pub mod sqlite;
 pub mod sqlite_ext;
+mod sqlite_lock;
 
 use crate::ffi::SecretBuf;
 use crate::formats::fs_safe::{FileIdentity, read_private_secret_file};

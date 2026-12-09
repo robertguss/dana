@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
-use super::ParquetCompression;
 use super::decode::{
     ColDecodeSpec, DictValues, LeafSpec, decode_plain_dictionary, decode_plain_values,
 };
+use super::delta::{
+    decode_delta_binary_packed_values, decode_delta_byte_array_values,
+    decode_delta_length_byte_array_values,
+};
 use super::rle::decode_rle_hybrid;
-use super::thrift::{ColumnChunk, CompactReader, Encoding, PageHeader, PageType};
+use super::snappy::snappy_decompress;
+use super::thrift::{ColumnChunk, CompactReader, CompressionCodec, Encoding, PageHeader, PageType};
 use crate::ffi::{gzip_decompress_block, zstd_decompress_block};
 use dana_core::ir::Payload;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -23,8 +27,7 @@ pub(super) fn read_column_chunk<R: Read + Seek>(
         .meta_data
         .as_ref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ColumnMetaData"))?;
-    let comp = ParquetCompression::from_codec(cm.codec)
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    let comp = validate_read_codec(cm.codec)?;
     let start_off = match cm.dictionary_page_offset {
         Some(d) if d > 0 && d < cm.data_page_offset => d,
         _ => cm.data_page_offset,
@@ -199,7 +202,9 @@ pub(super) fn read_column_chunk<R: Read + Seek>(
                 let is_comp = dph2.is_compressed.unwrap_or(true);
                 let val_comp = &raw_comp[def_len..];
                 let val_uncomp_sz = uncomp_sz - def_len;
-                let val_bytes = if is_comp {
+                let val_bytes = if val_uncomp_sz == 0 && val_comp.is_empty() {
+                    Vec::new()
+                } else if is_comp {
                     decompress_page(val_comp, val_uncomp_sz, comp)?
                 } else {
                     if val_comp.len() != val_uncomp_sz {
@@ -314,6 +319,15 @@ fn decode_page_values(req: PageDecodeReq<'_>, out: &mut Vec<Payload>) -> io::Res
                 bits.into_iter().map(|b| Payload::Bool(b != 0)).collect()
             }
         }
+        Encoding::DeltaBinaryPacked => {
+            decode_delta_binary_packed_values(req.spec, req.val_bytes, req.present_count)?
+        }
+        Encoding::DeltaLengthByteArray => {
+            decode_delta_length_byte_array_values(req.spec, req.val_bytes, req.present_count)?
+        }
+        Encoding::DeltaByteArray => {
+            decode_delta_byte_array_values(req.spec, req.val_bytes, req.present_count)?
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -383,13 +397,28 @@ fn read_next_page_header<R: Read + Seek>(reader: &mut R) -> io::Result<PageHeade
     }
 }
 
+fn validate_read_codec(codec: CompressionCodec) -> io::Result<CompressionCodec> {
+    match codec {
+        CompressionCodec::Uncompressed
+        | CompressionCodec::Snappy
+        | CompressionCodec::Gzip
+        | CompressionCodec::Zstd => Ok(codec),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported Parquet compression codec {other:?} (only UNCOMPRESSED, SNAPPY, GZIP, ZSTD are supported)"
+            ),
+        )),
+    }
+}
+
 fn decompress_page(
     compressed: &[u8],
     expected_uncompressed: usize,
-    codec: ParquetCompression,
+    codec: CompressionCodec,
 ) -> io::Result<Vec<u8>> {
     let out = match codec {
-        ParquetCompression::Uncompressed => {
+        CompressionCodec::Uncompressed => {
             if compressed.len() != expected_uncompressed {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -401,7 +430,12 @@ fn decompress_page(
             }
             compressed.to_vec()
         }
-        ParquetCompression::Gzip => {
+        CompressionCodec::Snappy => snappy_decompress(
+            compressed,
+            expected_uncompressed,
+            MAX_PAGE_UNCOMPRESSED_BYTES,
+        )?,
+        CompressionCodec::Gzip => {
             let raw = gzip_decompress_block(compressed, MAX_PAGE_UNCOMPRESSED_BYTES)?;
             if raw.len() != expected_uncompressed {
                 return Err(io::Error::new(
@@ -414,11 +448,17 @@ fn decompress_page(
             }
             raw
         }
-        ParquetCompression::Zstd => zstd_decompress_block(
+        CompressionCodec::Zstd => zstd_decompress_block(
             compressed,
             expected_uncompressed,
             MAX_PAGE_UNCOMPRESSED_BYTES,
         )?,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported Parquet compression codec {other:?}"),
+            ));
+        }
     };
     Ok(out)
 }

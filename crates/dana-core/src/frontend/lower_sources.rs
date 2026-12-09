@@ -340,22 +340,15 @@ pub(super) fn build_source(
     schema: &SchemaDecl,
     lock: &EntryLock,
 ) -> Result<Source, Diagnostic> {
-    let schema_raws: BTreeSet<&str> = schema
-        .fields
-        .iter()
-        .map(|f| f.alias.as_deref().unwrap_or(f.name.name.as_str()))
-        .collect();
-    for lock_col in &lock.columns {
-        if !schema_raws.contains(lock_col.name.as_str()) {
-            return Err(Diagnostic::new(
-                "E0203",
-                Some(s.span),
-                format!(
-                    "schema '{}' is missing locked column '{}'",
-                    schema.name.name, lock_col.name
-                ),
-            ));
-        }
+    if schema.fields.is_empty() {
+        return Err(Diagnostic::new(
+            "E0203",
+            Some(s.span),
+            format!(
+                "schema '{}' must declare at least one column",
+                schema.name.name
+            ),
+        ));
     }
 
     let is_db = matches!(s.input, InputSpec::Db { .. });

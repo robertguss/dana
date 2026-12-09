@@ -2,20 +2,35 @@
 
 use crate::db::{SqlDialect, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::plan::SqlGroup;
-use crate::plan::sql_expr::{DEDUP_ALIAS, ORD_COL, RN_COL, SqlGen};
-use crate::plan::window_post::{INT_SPLIT_RADIX, WindowPostOp};
-use dana_core::ir::{Adapter, Agg, Base, Kind, Op, Order, Program, ScalarTy, TableTy, Win};
-use std::fmt::Write as _;
+use crate::plan::sql_agg::{compile_summarize, compile_window, select_quoted_cols};
+use crate::plan::sql_expr::{DEDUP_ALIAS, ORD_COL, PgColKind, RN_COL, SqlGen};
+use crate::plan::window_post::WindowPostOp;
+use dana_core::host::lock::{NativeType, SchemaLock};
+use dana_core::ir::{Adapter, Base, Kind, Op, Program, ScalarTy};
+use std::collections::BTreeMap;
 
-pub fn compile_sql_group(
-    program: &Program,
-    root_step: usize,
-    db_conn: &str,
-    dialect: SqlDialect,
-    tables: &[(String, usize)],
-    pushed_steps: &[usize],
-    materialize_ctes: bool,
-) -> Result<SqlGroup, String> {
+pub struct SqlGroupSpec<'a> {
+    pub program: &'a Program,
+    pub root_step: usize,
+    pub db_conn: &'a str,
+    pub dialect: SqlDialect,
+    pub lock: Option<&'a SchemaLock>,
+    pub tables: &'a [(String, usize)],
+    pub pushed_steps: &'a [usize],
+    pub materialize_ctes: bool,
+}
+
+pub fn compile_sql_group(spec: &SqlGroupSpec<'_>) -> Result<SqlGroup, String> {
+    let SqlGroupSpec {
+        program,
+        root_step,
+        db_conn,
+        dialect,
+        lock,
+        tables,
+        pushed_steps,
+        materialize_ctes,
+    } = *spec;
     for &step in pushed_steps {
         for f in &program.plans[step].0.fields {
             if f.name.contains('$') {
@@ -32,31 +47,49 @@ pub fn compile_sql_group(
     let mut final_sql_cols: Vec<String> = Vec::new();
     let mut sql_col_tys: Vec<ScalarTy> = Vec::new();
     let mut post_ops: Vec<WindowPostOp> = Vec::new();
+    let mut step_kinds: BTreeMap<usize, BTreeMap<String, PgColKind>> = BTreeMap::new();
 
     for &step in pushed_steps {
         let plan = &program.plans[step];
         let is_root = step == root_step;
+        let mut out_kinds: BTreeMap<String, PgColKind> = BTreeMap::new();
         let cte_body = match &plan.1 {
-            Op::Read(src_idx, _) => compile_read(&g, program, *src_idx)?,
+            Op::Read(src_idx, _) => {
+                out_kinds = pg_read_col_kinds(dialect, program, *src_idx, lock);
+                compile_read(&g, program, *src_idx, &out_kinds)?
+            }
             Op::Where(j, pred) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
                 let cols = select_quoted_cols(&plan.0)?;
                 let sp = g.compile_expr(pred)?;
+                out_kinds = parent_kinds;
                 format!(
                     "SELECT {cols}, {ORD_COL} FROM {} WHERE ({sp})",
                     SqlGen::cte_name(*j)
                 )
             }
             Op::Select(j, _) | Op::Drop(j, _) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                for f in &plan.0.fields {
+                    if let Some(&k) = parent_kinds.get(&f.name) {
+                        out_kinds.insert(f.name.clone(), k);
+                    }
+                }
                 let cols = select_quoted_cols(&plan.0)?;
                 format!("SELECT {cols}, {ORD_COL} FROM {}", SqlGen::cte_name(*j))
             }
             Op::Rename(j, pairs) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
                 let mut proj = Vec::with_capacity(plan.0.fields.len());
                 for f in &plan.0.fields {
                     let old_name = pairs
                         .iter()
                         .find(|(new_n, _)| *new_n == f.name)
                         .map_or(f.name.as_str(), |(_, old_n)| old_n.as_str());
+                    if let Some(&k) = parent_kinds.get(old_name) {
+                        out_kinds.insert(f.name.clone(), k);
+                    }
                     let q_old = quote_sql_ident(old_name)?;
                     let q_new = quote_sql_ident(&f.name)?;
                     if old_name == f.name {
@@ -72,6 +105,8 @@ pub fn compile_sql_group(
                 )
             }
             Op::Derive(j, assigns) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
                 let mut proj = Vec::with_capacity(plan.0.fields.len());
                 for f in &plan.0.fields {
                     let q = quote_sql_ident(&f.name)?;
@@ -79,6 +114,9 @@ pub fn compile_sql_group(
                         let se = g.compile_expr(expr)?;
                         proj.push(format!("({se}) AS {q}"));
                     } else {
+                        if let Some(&k) = parent_kinds.get(&f.name) {
+                            out_kinds.insert(f.name.clone(), k);
+                        }
                         proj.push(q);
                     }
                 }
@@ -89,9 +127,12 @@ pub fn compile_sql_group(
                 )
             }
             Op::Sort(j, orders) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
                 let cols = select_quoted_cols(&plan.0)?;
                 let mut parts = g.format_orders(&program.plans[*j].0, orders)?;
                 parts.push(format!("{ORD_COL} ASC"));
+                out_kinds = parent_kinds;
                 format!(
                     "SELECT {cols}, ROW_NUMBER() OVER (ORDER BY {}) AS {ORD_COL} FROM {}",
                     parts.join(", "),
@@ -99,6 +140,7 @@ pub fn compile_sql_group(
                 )
             }
             Op::Limit(j, n_val) => {
+                out_kinds = step_kinds.get(j).cloned().unwrap_or_default();
                 let cols = select_quoted_cols(&plan.0)?;
                 let lim_i64 = i64::try_from(*n_val).map_err(|_| "limit overflow".to_owned())?;
                 let lim_param = g.bind(SqlParam::Int(lim_i64), ScalarTy::required(Base::Int), true);
@@ -108,6 +150,8 @@ pub fn compile_sql_group(
                 )
             }
             Op::Distinct(j) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
                 let cols = select_quoted_cols(&plan.0)?;
                 let part_exprs: Vec<String> = plan
                     .0
@@ -115,6 +159,7 @@ pub fn compile_sql_group(
                     .iter()
                     .map(|f| g.col_with_collate(&f.name, f.ty.base, None))
                     .collect::<Result<Vec<_>, _>>()?;
+                out_kinds = parent_kinds;
                 format!(
                     "SELECT {cols}, {ORD_COL} FROM (\
                      SELECT {cols}, {ORD_COL}, \
@@ -125,6 +170,8 @@ pub fn compile_sql_group(
                 )
             }
             Op::Dedupe(j, key_cols) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
                 let cols = select_quoted_cols(&plan.0)?;
                 let part_exprs: Vec<String> = key_cols
                     .iter()
@@ -139,6 +186,7 @@ pub fn compile_sql_group(
                         g.col_with_collate(k, base, None)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                out_kinds = parent_kinds;
                 format!(
                     "SELECT {cols}, {ORD_COL} FROM (\
                      SELECT {cols}, {ORD_COL}, \
@@ -148,8 +196,31 @@ pub fn compile_sql_group(
                     SqlGen::cte_name(*j)
                 )
             }
-            Op::Join(kind, a, b, keys) => compile_join(&g, program, *kind, *a, *b, keys)?,
+            Op::Join(kind, a, b, keys) => {
+                let left_kinds = step_kinds.get(a).cloned().unwrap_or_default();
+                let right_kinds = step_kinds.get(b).cloned().unwrap_or_default();
+                out_kinds = join_output_kinds(program, *kind, *b, keys, &left_kinds, &right_kinds);
+                compile_join(
+                    &g,
+                    &JoinCompileCtx {
+                        program,
+                        kind: *kind,
+                        a: *a,
+                        b: *b,
+                        keys,
+                        left_kinds: &left_kinds,
+                        right_kinds: &right_kinds,
+                    },
+                )?
+            }
             Op::Summarize(j, keys, aggs) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
+                for k in keys {
+                    if let Some(&kind) = parent_kinds.get(k) {
+                        out_kinds.insert(k.clone(), kind);
+                    }
+                }
                 let (body, sum_sql_cols, sum_sql_tys, sum_post) =
                     compile_summarize(&mut g, &program.plans[*j].0, &plan.0, *j, keys, aggs)?;
                 if !sum_post.is_empty() {
@@ -163,6 +234,9 @@ pub fn compile_sql_group(
                 body
             }
             Op::Window(j, parts, orders, wins) => {
+                let parent_kinds = step_kinds.get(j).cloned().unwrap_or_default();
+                g.set_pg_col_kinds(parent_kinds.clone());
+                out_kinds = parent_kinds;
                 let (body, win_sql_cols, win_sql_tys, win_post) = compile_window(
                     &mut g,
                     &program.plans[*j].0,
@@ -185,6 +259,7 @@ pub fn compile_sql_group(
             _ => return Err("unsupported operator in SQL group".to_owned()),
         };
 
+        step_kinds.insert(step, out_kinds);
         let mat_kw = if materialize_ctes && !is_root {
             "AS MATERIALIZED "
         } else {
@@ -225,16 +300,70 @@ pub fn compile_sql_group(
     })
 }
 
-fn select_quoted_cols(ty: &TableTy) -> Result<String, String> {
-    let cols: Vec<String> = ty
-        .fields
-        .iter()
-        .map(|f| quote_sql_ident(&f.name))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(cols.join(", "))
+fn pg_read_col_kinds(
+    dialect: SqlDialect,
+    program: &Program,
+    src_idx: usize,
+    lock: Option<&SchemaLock>,
+) -> BTreeMap<String, PgColKind> {
+    let mut kinds = BTreeMap::new();
+    if dialect != SqlDialect::Postgres {
+        return kinds;
+    }
+    let Some(lock) = lock else {
+        return kinds;
+    };
+    let source = &program.sources[src_idx];
+    let Adapter::Db(conn, table) = &source.ty.0 else {
+        return kinds;
+    };
+    let Some(entry) = lock.lookup_db(conn, table) else {
+        return kinds;
+    };
+    for col in &source.columns {
+        if let Some(col_lock) = entry.col(&col.raw) {
+            match col_lock.native_type {
+                NativeType::Uuid => {
+                    kinds.insert(col.name.clone(), PgColKind::Uuid);
+                }
+                NativeType::Timestamp | NativeType::TimestampSized(_) => {
+                    kinds.insert(col.name.clone(), PgColKind::NaiveTimestamp);
+                }
+                _ => {}
+            }
+        }
+    }
+    kinds
 }
 
-fn compile_read(g: &SqlGen, program: &Program, src_idx: usize) -> Result<String, String> {
+fn join_output_kinds(
+    program: &Program,
+    kind: Kind,
+    b: usize,
+    keys: &[String],
+    left_kinds: &BTreeMap<String, PgColKind>,
+    right_kinds: &BTreeMap<String, PgColKind>,
+) -> BTreeMap<String, PgColKind> {
+    let mut out = left_kinds.clone();
+    if matches!(kind, Kind::Semi | Kind::Anti) {
+        return out;
+    }
+    for f in &program.plans[b].0.fields {
+        if !keys.contains(&f.name)
+            && let Some(&k) = right_kinds.get(&f.name)
+        {
+            out.insert(f.name.clone(), k);
+        }
+    }
+    out
+}
+
+fn compile_read(
+    g: &SqlGen,
+    program: &Program,
+    src_idx: usize,
+    read_kinds: &BTreeMap<String, PgColKind>,
+) -> Result<String, String> {
     let source = &program.sources[src_idx];
     let Adapter::Db(_, table) = &source.ty.0 else {
         return Err("non-DB source in compile_read".to_owned());
@@ -270,7 +399,12 @@ fn compile_read(g: &SqlGen, program: &Program, src_idx: usize) -> Result<String,
             .iter()
             .find(|c| c.name == *logical)
             .ok_or_else(|| format!("missing key column '{logical}'"))?;
-        let raw_expr = g.col_with_collate(&col.raw, col.ty.base, None)?;
+        let raw_expr = g.col_with_collate_kind(
+            &col.raw,
+            col.ty.base,
+            None,
+            read_kinds.get(&col.name).copied(),
+        )?;
         order_parts.push(format!("{raw_expr} ASC NULLS LAST"));
     }
 
@@ -281,14 +415,26 @@ fn compile_read(g: &SqlGen, program: &Program, src_idx: usize) -> Result<String,
     ))
 }
 
-fn compile_join(
-    g: &SqlGen,
-    program: &Program,
+struct JoinCompileCtx<'a> {
+    program: &'a Program,
     kind: Kind,
     a: usize,
     b: usize,
-    keys: &[String],
-) -> Result<String, String> {
+    keys: &'a [String],
+    left_kinds: &'a BTreeMap<String, PgColKind>,
+    right_kinds: &'a BTreeMap<String, PgColKind>,
+}
+
+fn compile_join(g: &SqlGen, ctx: &JoinCompileCtx<'_>) -> Result<String, String> {
+    let JoinCompileCtx {
+        program,
+        kind,
+        a,
+        b,
+        keys,
+        left_kinds,
+        right_kinds,
+    } = *ctx;
     let left_ty = &program.plans[a].0;
     let right_ty = &program.plans[b].0;
     let left_cte = SqlGen::cte_name(a);
@@ -302,8 +448,23 @@ fn compile_join(
             .find(|f| f.name == *k)
             .map(|f| f.ty.base)
             .ok_or_else(|| format!("missing join key '{k}'"))?;
-        let l_expr = g.col_with_collate(k, base, Some("l"))?;
-        let r_expr = g.col_with_collate(k, base, Some("r"))?;
+        let lk = left_kinds.get(k).copied();
+        let rk = right_kinds.get(k).copied();
+        let (l_expr, r_expr) = if g.dialect == SqlDialect::Postgres && lk != rk {
+            let qk = quote_sql_ident(k)?;
+            let format_side = |alias: &str, sk: Option<PgColKind>| match sk {
+                Some(PgColKind::Uuid) => format!("CAST({alias}.{qk} AS TEXT) {}", g.collate()),
+                Some(PgColKind::NaiveTimestamp) => format!("({alias}.{qk} AT TIME ZONE 'UTC')"),
+                None if base == Base::Text => format!("{alias}.{qk} {}", g.collate()),
+                None => format!("{alias}.{qk}"),
+            };
+            (format_side("l", lk), format_side("r", rk))
+        } else {
+            (
+                g.col_with_collate_kind(k, base, Some("l"), lk)?,
+                g.col_with_collate_kind(k, base, Some("r"), rk)?,
+            )
+        };
         cond_parts.push(format!("({l_expr} = {r_expr})"));
     }
     let cond = cond_parts.join(" AND ");
@@ -348,361 +509,4 @@ fn compile_join(
             ))
         }
     }
-}
-
-type PostCompileOut = (String, Vec<String>, Vec<ScalarTy>, Vec<WindowPostOp>);
-
-fn compile_summarize(
-    g: &mut SqlGen,
-    in_ty: &TableTy,
-    out_ty: &TableTy,
-    j: usize,
-    keys: &[String],
-    aggs: &[(String, Agg)],
-) -> Result<PostCompileOut, String> {
-    let has_sqlite_split_sum = g.dialect == SqlDialect::Sqlite
-        && aggs
-            .iter()
-            .any(|(_, a)| matches!(a, Agg::Sum(e) if e.ty.base == Base::Int));
-
-    let mut select_parts = Vec::with_capacity(keys.len() + aggs.len() * 2 + 1);
-    let mut group_parts = Vec::with_capacity(keys.len());
-    let mut final_cols = Vec::new();
-    let mut sql_tys = Vec::new();
-    let mut post_ops = Vec::new();
-
-    for (ki, k) in keys.iter().enumerate() {
-        let base = in_ty
-            .fields
-            .iter()
-            .find(|f| f.name == *k)
-            .map(|f| f.ty.base)
-            .ok_or_else(|| format!("missing group key '{k}'"))?;
-        let q = quote_sql_ident(k)?;
-        let grp_expr = g.col_with_collate(k, base, None)?;
-        if base == Base::Text {
-            select_parts.push(format!("{grp_expr} AS {q}"));
-        } else {
-            select_parts.push(q.clone());
-        }
-        group_parts.push(grp_expr);
-        if has_sqlite_split_sum {
-            let sql_idx = final_cols.len();
-            final_cols.push(q);
-            sql_tys.push(out_ty.fields[ki].ty);
-            post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-        }
-    }
-
-    for (ai, (name, agg)) in aggs.iter().enumerate() {
-        let q = quote_sql_ident(name)?;
-        let out_field_ty = out_ty.fields[keys.len() + ai].ty;
-        if has_sqlite_split_sum && matches!(agg, Agg::Sum(e) if e.ty.base == Base::Int) {
-            let arg_alias = format!("\"__dana$arg_{ai}\"");
-            let hi_alias = format!("\"__dana$sum_hi_{ai}\"");
-            let lo_alias = format!("\"__dana$sum_lo_{ai}\"");
-            let hi_idx = final_cols.len();
-            let lo_idx = hi_idx + 1;
-            select_parts.push(format!(
-                "COALESCE(SUM({arg_alias} / {INT_SPLIT_RADIX}), 0) AS {hi_alias}"
-            ));
-            select_parts.push(format!(
-                "COALESCE(SUM({arg_alias} % {INT_SPLIT_RADIX}), 0) AS {lo_alias}"
-            ));
-            final_cols.push(hi_alias);
-            sql_tys.push(ScalarTy::required(Base::Int));
-            final_cols.push(lo_alias);
-            sql_tys.push(ScalarTy::required(Base::Int));
-            post_ops.push(WindowPostOp::SumIntSplit {
-                hi_col: hi_idx,
-                lo_col: lo_idx,
-            });
-            continue;
-        }
-        let expr_sql = match agg {
-            Agg::Count => "COUNT(*)".to_owned(),
-            Agg::CountDistinct(e) => {
-                let se = g.expr_with_collate(e)?;
-                format!("COUNT(DISTINCT {se})")
-            }
-            Agg::CountIf(e) => {
-                let se = g.compile_expr(e)?;
-                format!("COALESCE(SUM(CASE WHEN ({se}) THEN 1 ELSE 0 END), 0)")
-            }
-            Agg::Sum(e) => {
-                let se = g.compile_expr(e)?;
-                match (g.dialect, e.ty.base) {
-                    (SqlDialect::Postgres, Base::Int) => {
-                        format!("CAST(COALESCE(SUM({se}), 0) AS BIGINT)")
-                    }
-                    (SqlDialect::Postgres, Base::Decimal) => {
-                        format!("COALESCE(SUM({se}), 0::numeric)")
-                    }
-                    _ => format!("COALESCE(SUM({se}), 0)"),
-                }
-            }
-            Agg::Min(e) => {
-                let se = g.expr_with_collate(e)?;
-                if g.dialect == SqlDialect::Postgres && e.ty.base == Base::Bool {
-                    format!("BOOL_AND({se})")
-                } else {
-                    format!("MIN({se})")
-                }
-            }
-            Agg::Max(e) => {
-                let se = g.expr_with_collate(e)?;
-                if g.dialect == SqlDialect::Postgres && e.ty.base == Base::Bool {
-                    format!("BOOL_OR({se})")
-                } else {
-                    format!("MAX({se})")
-                }
-            }
-            _ => return Err("unsupported aggregate in SQL summarize".to_owned()),
-        };
-        select_parts.push(format!("{expr_sql} AS {q}"));
-        if has_sqlite_split_sum {
-            let sql_idx = final_cols.len();
-            final_cols.push(q);
-            sql_tys.push(out_field_ty);
-            post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-        }
-    }
-
-    let from_clause = if has_sqlite_split_sum {
-        let mut inner_extras = Vec::new();
-        for (ai, (_, agg)) in aggs.iter().enumerate() {
-            if let Agg::Sum(e) = agg
-                && e.ty.base == Base::Int
-            {
-                let se = g.compile_expr(e)?;
-                inner_extras.push(format!("({se}) AS \"__dana$arg_{ai}\""));
-            }
-        }
-        let in_cols = select_quoted_cols(in_ty)?;
-        format!(
-            "(SELECT {in_cols}, {ORD_COL}, {} FROM {}) \"__dana$agg_in\"",
-            inner_extras.join(", "),
-            SqlGen::cte_name(j)
-        )
-    } else {
-        SqlGen::cte_name(j)
-    };
-
-    let body = if group_parts.is_empty() {
-        select_parts.push(format!("1 AS {ORD_COL}"));
-        format!("SELECT {} FROM {from_clause}", select_parts.join(", "))
-    } else {
-        select_parts.push(format!(
-            "ROW_NUMBER() OVER (ORDER BY MIN({ORD_COL}) ASC) AS {ORD_COL}"
-        ));
-        format!(
-            "SELECT {} FROM {from_clause} GROUP BY {}",
-            select_parts.join(", "),
-            group_parts.join(", ")
-        )
-    };
-    Ok((body, final_cols, sql_tys, post_ops))
-}
-
-fn compile_window(
-    g: &mut SqlGen,
-    in_ty: &TableTy,
-    out_ty: &TableTy,
-    j: usize,
-    parts: &[String],
-    orders: &[Order],
-    wins: &[(String, Win)],
-) -> Result<PostCompileOut, String> {
-    let mut part_exprs = Vec::with_capacity(parts.len());
-    for p in parts {
-        let base = in_ty
-            .fields
-            .iter()
-            .find(|f| f.name == *p)
-            .map(|f| f.ty.base)
-            .ok_or_else(|| format!("missing window partition column '{p}'"))?;
-        part_exprs.push(g.col_with_collate(p, base, None)?);
-    }
-    let part_clause = if part_exprs.is_empty() {
-        String::new()
-    } else {
-        format!("PARTITION BY {} ", part_exprs.join(", "))
-    };
-    let peer_ord = g.format_orders(in_ty, orders)?.join(", ");
-    let stable_ord = format!("{peer_ord}, {ORD_COL} ASC");
-
-    let has_rolling_mean = wins.iter().any(|(_, w)| matches!(w, Win::RollingMean(..)));
-    let has_sqlite_rm = g.dialect == SqlDialect::Sqlite && has_rolling_mean;
-
-    let mut select_parts = Vec::with_capacity(in_ty.fields.len() + wins.len() * 3 + 1);
-    let mut final_cols = Vec::new();
-    let mut sql_tys = Vec::new();
-    let mut post_ops = Vec::new();
-
-    for f in &in_ty.fields {
-        let q = quote_sql_ident(&f.name)?;
-        select_parts.push(q.clone());
-        if has_rolling_mean {
-            let sql_idx = final_cols.len();
-            final_cols.push(q);
-            sql_tys.push(f.ty);
-            post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-        }
-    }
-
-    for (wi, (w_name, w)) in wins.iter().enumerate() {
-        let q = quote_sql_ident(w_name)?;
-        let out_field_ty = out_ty.fields[in_ty.fields.len() + wi].ty;
-        match w {
-            Win::RowNumber => {
-                select_parts.push(format!(
-                    "ROW_NUMBER() OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
-                ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
-            }
-            Win::Rank => {
-                select_parts.push(format!(
-                    "RANK() OVER ({part_clause}ORDER BY {peer_ord}) AS {q}"
-                ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
-            }
-            Win::Lag(e) => {
-                let se = g.compile_expr(e)?;
-                select_parts.push(format!(
-                    "LAG(({se}), 1) OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
-                ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
-            }
-            Win::Lead(e) => {
-                let se = g.compile_expr(e)?;
-                select_parts.push(format!(
-                    "LEAD(({se}), 1) OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
-                ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
-            }
-            Win::RunningSum(e) => {
-                let se = g.compile_expr(e)?;
-                let sum_over = format!(
-                    "SUM({se}) OVER ({part_clause}ORDER BY {stable_ord} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
-                );
-                let expr_sql = match (g.dialect, e.ty.base) {
-                    (SqlDialect::Postgres, Base::Int) => {
-                        format!("CAST(COALESCE({sum_over}, 0) AS BIGINT)")
-                    }
-                    (SqlDialect::Postgres, Base::Decimal) => {
-                        format!("COALESCE({sum_over}, 0::numeric)")
-                    }
-                    _ => format!("COALESCE({sum_over}, 0)"),
-                };
-                select_parts.push(format!("{expr_sql} AS {q}"));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
-            }
-            Win::RollingMean(e, n) => {
-                let mut frame = String::new();
-                if *n == 1 {
-                    frame.push_str("ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
-                } else {
-                    let _ = write!(frame, "ROWS BETWEEN {} PRECEDING AND CURRENT ROW", n - 1);
-                }
-                match g.dialect {
-                    SqlDialect::Sqlite => {
-                        let arg_alias = format!("\"__dana$arg_{wi}\"");
-                        let hi_alias = format!("\"__dana$rm_hi_{wi}\"");
-                        let lo_alias = format!("\"__dana$rm_lo_{wi}\"");
-                        let cnt_alias = format!("\"__dana$rm_cnt_{wi}\"");
-                        let hi_col_idx = final_cols.len();
-                        let lo_col_idx = hi_col_idx + 1;
-                        let count_col_idx = hi_col_idx + 2;
-                        select_parts.push(format!(
-                            "SUM({arg_alias} / {INT_SPLIT_RADIX}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {hi_alias}"
-                        ));
-                        select_parts.push(format!(
-                            "SUM({arg_alias} % {INT_SPLIT_RADIX}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {lo_alias}"
-                        ));
-                        select_parts.push(format!(
-                            "COUNT({arg_alias}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {cnt_alias}"
-                        ));
-                        final_cols.push(hi_alias);
-                        sql_tys.push(ScalarTy::optional(Base::Int));
-                        final_cols.push(lo_alias);
-                        sql_tys.push(ScalarTy::optional(Base::Int));
-                        final_cols.push(cnt_alias);
-                        sql_tys.push(ScalarTy::required(Base::Int));
-                        post_ops.push(WindowPostOp::RollingMeanIntSplit {
-                            hi_col: hi_col_idx,
-                            lo_col: lo_col_idx,
-                            count_col: count_col_idx,
-                        });
-                    }
-                    SqlDialect::Postgres => {
-                        let se = g.compile_expr(e)?;
-                        let sum_alias = format!("\"__dana$rm_sum_{wi}\"");
-                        let cnt_alias = format!("\"__dana$rm_cnt_{wi}\"");
-                        let sum_col_idx = final_cols.len();
-                        let count_col_idx = sum_col_idx + 1;
-                        select_parts.push(format!(
-                            "CAST(SUM({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS TEXT) AS {sum_alias}"
-                        ));
-                        select_parts.push(format!(
-                            "COUNT({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {cnt_alias}"
-                        ));
-                        final_cols.push(sum_alias);
-                        sql_tys.push(ScalarTy::optional(Base::Text));
-                        final_cols.push(cnt_alias);
-                        sql_tys.push(ScalarTy::required(Base::Int));
-                        post_ops.push(WindowPostOp::RollingMeanNumericText {
-                            sum_col: sum_col_idx,
-                            count_col: count_col_idx,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    select_parts.push(ORD_COL.to_owned());
-    let from_clause = if has_sqlite_rm {
-        let mut inner_extras = Vec::new();
-        for (wi, (_, w)) in wins.iter().enumerate() {
-            if let Win::RollingMean(e, _) = w {
-                let se = g.compile_expr(e)?;
-                inner_extras.push(format!("({se}) AS \"__dana$arg_{wi}\""));
-            }
-        }
-        let in_cols = select_quoted_cols(in_ty)?;
-        format!(
-            "(SELECT {in_cols}, {ORD_COL}, {} FROM {}) \"__dana$win_in\"",
-            inner_extras.join(", "),
-            SqlGen::cte_name(j)
-        )
-    } else {
-        SqlGen::cte_name(j)
-    };
-    let body = format!("SELECT {} FROM {from_clause}", select_parts.join(", "));
-    Ok((body, final_cols, sql_tys, post_ops))
 }

@@ -271,8 +271,10 @@ impl LiveHost for PreflightEnv<'_> {
                 let defer = matches!(binding, DbBinding::SqlitePath(_))
                     && maybe_id.is_some_and(|id| self.sqlite_read_ids.contains(&id));
                 if defer {
+                    let write_cols: Vec<String> =
+                        sink.ty.1.fields.iter().map(|f| f.name.clone()).collect();
                     self.db_sessions
-                        .verify_table(conn, binding, table, lock)
+                        .verify_upsert_target(conn, binding, table, lock, &write_cols)
                         .map_err(VmError::Host)?;
                 }
                 (Some((binding, lock)), defer)

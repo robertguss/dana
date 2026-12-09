@@ -17,7 +17,7 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use dana_core::host::lock::DbEngine;
 use dana_core::ir::fixtures::sink_steps;
-use dana_core::ir::{Adapter, Destination, ExtraColumns, Op, Program, Source, Wire};
+use dana_core::ir::{Adapter, Destination, Op, Program, Source};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::BufReader;
@@ -74,14 +74,8 @@ pub(super) fn validate_supported_adapters(
             Adapter::Db(conn, table) => {
                 check_db(conn, table, &format!("database source '{conn}.{table}'"))?;
             }
-            Adapter::File(rel, extra) => {
+            Adapter::File(rel, _) => {
                 let _ = detect_file_format(rel)?;
-                if *extra != ExtraColumns::Reject {
-                    return Err(format!(
-                        "file source '{rel}' uses extra_columns: {} which is not yet supported by runtime file readers",
-                        extra.render()
-                    ));
-                }
             }
         }
     }
@@ -433,14 +427,6 @@ where
     FOk: FnMut(ColumnBatch) -> Result<(), String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
-    if let Adapter::File(_, extra) = &source.ty.0
-        && *extra != ExtraColumns::Reject
-    {
-        return Err(format!(
-            "file source '{rel}' uses extra_columns: {} which is not yet supported by runtime file readers",
-            extra.render()
-        ));
-    }
     let (fmt, comp) = detect_file_format(rel)?;
     let (file, _, _) = fs_host.open_read(rel)?;
     match fmt {

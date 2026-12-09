@@ -11,8 +11,14 @@ use dana_exec::formats::StreamSinks;
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::json_io::{stream_json_array_source, stream_jsonl_source};
+use dana_exec::formats::parquet::decode::ColDecodeSpec;
+use dana_exec::formats::parquet::delta::{
+    decode_delta_binary_packed_values, decode_delta_byte_array_values,
+    decode_delta_length_byte_array_values,
+};
 use dana_exec::formats::parquet::reader::{read_parquet_batches, read_parquet_metadata};
 use dana_exec::formats::parquet::rle::decode_rle_hybrid;
+use dana_exec::formats::parquet::snappy::snappy_decompress;
 use dana_exec::formats::parquet::thrift::CompactReader;
 use dana_exec::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use std::error::Error;
@@ -299,6 +305,12 @@ fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
         let bw = (rng.next_u64() % 35) as u8;
         let count = (rng.next_u64() % 128) as usize;
         let _ = decode_rle_hybrid(&buf, bw, count);
+        let _ = snappy_decompress(&buf, count, 64 * 1024);
+        let _ = decode_delta_binary_packed_values(ColDecodeSpec::Int32, &buf, count);
+        let _ = decode_delta_binary_packed_values(ColDecodeSpec::Int64, &buf, count);
+        let _ = decode_delta_length_byte_array_values(ColDecodeSpec::Bytes, &buf, count);
+        let _ = decode_delta_byte_array_values(ColDecodeSpec::Text, &buf, count);
+        let _ = decode_delta_byte_array_values(ColDecodeSpec::DecimalFixed(8, 2), &buf, count);
     }
     Ok(())
 }

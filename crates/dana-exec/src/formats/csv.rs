@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-use crate::formats::{AdmissionState, StreamSinks, exact_header_permutation, parse_csv_scalar};
+use crate::formats::{
+    AdmissionState, StreamSinks, header_permutation, parse_csv_scalar, source_extra_columns,
+};
 use crate::vm::batch::ColumnBatch;
-use dana_core::ir::{Payload, Source};
+use dana_core::ir::{ExtraColumns, Payload, Source};
 use std::io::{self, BufRead, BufReader, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,9 +313,11 @@ where
             source.name
         ));
     };
+    let extra = source_extra_columns(source);
     let expected_raw: Vec<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
     let actual_headers: Vec<&str> = header.iter().map(|f| f.text.as_str()).collect();
-    let perm = exact_header_permutation(&expected_raw, &actual_headers)?;
+    let (perm, has_extra) = header_permutation(&expected_raw, &actual_headers, extra)?;
+    let quarantine_all_extra = has_extra && extra == ExtraColumns::Quarantine;
 
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
     let mut payloads = vec![Payload::None; source.columns.len()];
@@ -341,7 +345,7 @@ where
             FastCsvRow::UnquotedSlice => scratch_ranges.len(),
             FastCsvRow::Parsed => scratch_fallback.as_ref().map_or(0, Vec::len),
         };
-        if field_count != expected_raw.len() {
+        if quarantine_all_extra || field_count != actual_headers.len() {
             admit.push_shape_error(rec_line, sinks.on_bad)?;
             continue;
         }
