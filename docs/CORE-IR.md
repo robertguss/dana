@@ -1,4 +1,4 @@
-# One typed core, wire version 2.0
+# One typed core, wire version 2.1
 
 This is the implementation contract for the shared wire IR in Rust `src/ir/` and Lean `formal/`. The frontend lowers to typed IR, and the Core IR checker independently verifies it. The row oracle evaluates the IR directly. SQL planning and the batch VM consume the same representation. The authored frontend maps checker failures to source spans. Live jobs and authored offline fixtures use the same batch executor. Fast paths must preserve logical semantics, including source admission and failure behavior. The [guarantee ledger](GUARANTEE-LEDGER.md) tracks tested parity and remaining gaps.
 
@@ -17,7 +17,7 @@ Label = (TagSet Trust)
 Key = [N]
 Grain = ([Key] B)
 Risk = current | fanned-out | non-additive
-Origin = (U [N])
+Origin = (U U [N])
 ColGrain = (Risk [Origin])
 Gen = raw | bucketed | coarsened | rounded
 Field = (N ScalarTy Label ColGrain Gen)
@@ -26,7 +26,7 @@ SourceTy = (Adapter TableTy ?TableTy)
 SinkTy = (Destination TableTy TagSet)
 ```
 
-Scalar flag means nullable. Absent needs it. Int uses Z, Decimal signed scaled coefficient Z, Float H of eight big-endian IEEE bytes (finite, positive zero only), Bool B, Text S, Bytes H, Date Z days since 1970-01-01, Timestamp Z UTC microseconds since that epoch, Duration Z microseconds. Enforce reference bounds. TagSet, minimal keys, key members and origins are sets here. Operational column lists below retain order. Grain flag is atMostOne. Origin names the introducing plan index and ordered surviving determinant names (empty if unavailable). Gen records direct generalization provenance (`bucket`, `coarsen`, `.round_to`, or `raw`) so suppression clearance checks in Lean are self-contained. Reconstruct full ancestry and equality witnesses by induction over the checked graph. An empty determinant alone never proves recovery. Table labels after fields are membership, order and outcome in that order. Source tables are accepted and optional quarantine. Sink carries expected input and explicit allows.
+Scalar flag means nullable. Absent needs it. Int uses Z, Decimal signed scaled coefficient Z, Float H of eight big-endian IEEE bytes (finite, positive zero only), Bool B, Text S, Bytes H, Date Z days since 1970-01-01, Timestamp Z UTC microseconds since that epoch, Duration Z microseconds. Enforce reference bounds. TagSet, minimal keys, key members and origins are sets here. Operational column lists below retain order. Grain flag is atMostOne. Origin names the introducing plan index, stream identifier (0 on fresh introductions; shifted on the right input of join and union and canonically renumbered to 0..k-1 across output fields), and ordered surviving determinant names (empty if unavailable). Gen records direct generalization provenance (`bucket`, `coarsen`, `.round_to`, or `raw`) so suppression clearance checks in Lean are self-contained. Reconstruct full ancestry and equality witnesses by induction over the checked graph. An empty determinant alone never proves recovery. Table labels after fields are membership, order and outcome in that order. Source tables are accepted and optional quarantine. Sink carries expected input and explicit allows.
 
 ## Pure expressions
 
@@ -46,7 +46,7 @@ Labels are value and possible failure. Closed expressions use empty row context.
 ## Typed plans and boundaries
 
 ```text
-Program = (dana-ir 2.0 TagSet [Source] [Plan] [Sink] [Test])
+Program = (dana-ir 2.1 TagSet [Source] [Plan] [Sink] [Test])
 Source = (N SourceTy [Column] [Key])
 Column = (N S ScalarTy Label Risk B ?Expr)
 Adapter = (db N S) | (file S)
@@ -86,7 +86,7 @@ Number nodes by first completed visit in depth-first left-to-right traversal of 
 Example of an entire closed message (the code block's final newline belongs to it):
 
 ```text
-(dana-ir 2.0 ("ferpa" "financial" "health" "pii" "secret") () () () (("truth" () ((assert (e (bool false) (() trusted) (() trusted) (current ()) (lit ((bool false) true))))))))
+(dana-ir 2.1 ("ferpa" "financial" "health" "pii" "secret") () () () (("truth" () ((assert (e (bool false) (() trusted) (() trusted) (current ()) (lit ((bool false) true))))))))
 ```
 
 ## Evaluation and parity
@@ -98,7 +98,7 @@ Use the [reference](REFERENCE.md) as the denotation of every constructor and [pr
 Differential envelopes use the same codec. Keep these private to synthetic verification.
 
 ```text
-Request = (eval 2.0 Program Context Environment [Environment])
+Request = (eval 2.1 Program Context Environment [Environment])
 Environment = ([Input] [(PlanIdx U [U])] [MacEntry])
 MacEntry = (S U N Value H)
 Context = (U B B [Grant] [(PlanIdx S TagSet)] [(PlanIdx [N])])
@@ -109,7 +109,7 @@ Grant = (allow-read Target TagSet)
       | (allow-secret S)
 Input = (rows-input U [Record])
 Record = (row [Value]) | (invalid S S)
-Result = (ok 2.0 [(U [[Value]])] [Intent] [B]) | (error 2.0 Code Label)
+Result = (ok 2.1 [(U [[Value]])] [Intent] [B]) | (error 2.1 Code Label)
 Intent = (U [[Value]])
 Code = invalid | denied | shape | decode | constraint | duplicate | arithmetic
      | validation | pivot | assertion
@@ -126,14 +126,14 @@ Write Γ ⊢ P : T for successful independent checking under fixed policy, `sche
 | Lean theorem | Scope in the current model |
 |---|---|
 | [`schema_soundness`](../formal/DanaCore/Soundness.lean) | Typed evaluated bags, specified rejection and conforming successful intents under a successful check, compatible test count and successful source preparation. |
-| [`confidentiality`](../formal/DanaCore/Confidentiality.lean) | Relations between observations and authorized release views. Premises include prepared sources, low-equivalent inputs and fixed MAC inputs. The deterministic branch additionally assumes equal permutations, matching test count, no shuffle order clearance, and equal release traces. Shuffle statements specify their own schedule and release premises. |
+| [`confidentiality`](../formal/DanaCore/Confidentiality.lean), [`released_observer_noninterference`](../formal/DanaCore/Confidentiality.lean) | Relations between observations and authorized release views, including termination-insensitive non-interference for `observeReleased` over `.ok` runs using `residualOutcome` (keeping errors withheld under `jobOutcome`). Premises include prepared sources, low-equivalent inputs and fixed MAC inputs. The deterministic branch additionally assumes equal permutations, matching test count, no shuffle order clearance, and equal release traces. Shuffle statements specify their own schedule and release premises. |
 | [`integrity`](../formal/DanaCore/Integrity.lean) | Safety of modeled executions. Equality of interpreting behavior assumes trusted control, conforming DB inputs, and matching constraint, validation and plan traces, in addition to the paired-input premises. |
 | [`grain_soundness`](../formal/DanaCore/Grain.lean) | Evaluated key uniqueness and singleton bounds, valid contributor history and bounds for checked reductions on live and offline evaluated prefixes with the stated preparation premises. |
 
 1. **Schema and type soundness.** Γ ⊢ P : T ∧ E ⊨ Γ implies Eval(P,E) yields either a specified labeled domain failure or values V with V ⊨ T. At every successful subderivation, each row has exactly the ordered fields, scalar domains and optionality inferred, quarantine has its declared shape and every intent satisfies its destination contract. Prove progress on valid defined inputs, including every pure operator. No stuck or unmodeled outcome.
 2. **Confidentiality non-interference modulo release.** For any tag clearance L, define low equality by matching public metadata, hiding tables with R.C ⊈ L, deleting fields with F.C ⊈ L, and comparing remaining sequences when O.C ⊆ L or bags otherwise. Apply equivalent outcome erasure and include visible failure, intent occurrence and rendered transcript. If E₁ ≈L E₂ and the two explicitly authorized release traces visible at L agree, then ObsL(Eval(P,E₁)) = ObsL(Eval(P,E₂)) for deterministic operations, equality in distribution under independent uniform shuffle. Couple by visible bag bijections when order is hidden. Release trace contains only exact approved projections at their release points, never entire inputs or final outputs by fiat. With no approvals it is empty. The agent has **L = ∅**, irrespective of integrity.
 3. **Integrity non-interference modulo validation.** Hold trusted input projections, policy and primitive environment equal. Vary all Untrusted payloads, membership and ordering. Every influence path into an interpreting argument or its control must cross a successful domain validator authorized at that exact position. Formally, equal ordered validation events (target, canonical result and authorized transition) imply equal interpreting traces (occurrence, target, syntax, interpreted arguments). The interpreting trace consists of interpreting sink intents. Every emitted intent must satisfy the target predicate. Bound data slots are opaque to interpretation. Include rejection and absence of effects. Thus an unvalidated conditional effect cannot pass by validating only its payload. Prove by dependency induction, independently of L.
-4. **Semantic grain soundness.** For each successful subplan with evaluated bag Q of indexed occurrences, every inferred key K satisfies ∀i,j∈Q, Qᵢ[K]=Qⱼ[K] ⇒ i=j. Singleton implies |Q|≤1. Equip each measure dependency with the multiset of contributing base occurrence IDs, preserving IDs across aliases and copies. Fresh row counts use the counted occurrence domain explicitly. For each accepted repetition-sensitive reduction, each actual group or window frame G and each additive origin domain d, let m(d,u,G)=Σᵢ∈G multiplicity(u, lineageᵈ(i)) over contributing nonabsent inputs. Prove ∀u, m(d,u,G)≤1, including recursively combined additive totals. Current certifies this bound over its eligible input bag. FannedOut and NonAdditive supply no such reduction permission. In the join induction a left occurrence contributes exactly its matching right multiplicity (max with one on left extension), symmetrically on matched right, and zero or one on existence filters. Use uniqueness to bound this number, prove partition disjointness, padding exclusion and dedupe recovery on evaluated witnesses. Never replace duplicate lineage with a set before counting. This proves absence of the specified accidental repetition, without claiming business correctness.
+4. **Semantic grain soundness.** For each successful subplan with evaluated bag Q of indexed occurrences, every inferred key K satisfies ∀i,j∈Q, Qᵢ[K]=Qⱼ[K] ⇒ i=j. Singleton implies |Q|≤1. Equip each measure dependency with the multiset of contributing base occurrence IDs, preserving IDs across aliases and copies (deduplicating within-row operand occurrence merges). Fresh row counts use the counted occurrence domain explicitly. Track per-origin stream IDs (`stream: 0` on fresh introductions, right-shifted and bijectively canonicalized across `join` and `union`), proving pairwise stream alignment (`alignedFields`) on `Current` fields so intra-row expressions with stream-coherent origins (`o₁.plan = o₂.plan ⇒ o₁.stream = o₂.stream`, excluding variable division), disjoint-source `union`, same-source `union |> dedupe_by` on identical certified `(domain, orig_key)` paths, and re-summed `count_if` preserve multiplicity ≤1. For each accepted repetition-sensitive reduction, each actual group or window frame G and each additive origin domain d, let m(d,u,G)=Σᵢ∈G multiplicity(u, lineageᵈ(i)) over contributing nonabsent inputs. Prove ∀u, m(d,u,G)≤1, including recursively combined additive totals. Current certifies this bound over its eligible input bag. FannedOut and NonAdditive supply no such reduction permission. In the join induction a left occurrence contributes exactly its matching right multiplicity (max with one on left extension), symmetrically on matched right, and zero or one on existence filters. Use uniqueness to bound this number, prove partition disjointness, padding exclusion and dedupe recovery on evaluated witnesses. Never replace duplicate lineage across rows with a set before counting. This proves absence of the specified accidental repetition, without claiming business correctness.
 
 Interpretation includes pre-bound sink targets and their interpreting arguments. Data-dependent row batches, private commit status and bound values are data slots only when the adapter cannot reinterpret them. Reject an effect when unvalidated control can select an interpreting sink effect. Trusted approval, adapter isolation and honest validation implementations are explicit premises. Lean does not certify scheduling, machine termination, timing, cryptography, file/wire parsing or OS effects. Differential tests and fuzzing must cover those interfaces where applicable.
 
