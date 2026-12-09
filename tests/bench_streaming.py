@@ -84,7 +84,7 @@ def count_csv_data_rows(path: Path) -> int:
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     subprocess.run(
-        ["cargo", "build", "--locked", "--release", "--bin", "dana"],
+        ["cargo", "build", "--locked", "--release", "-p", "dana-exec", "--bin", "dana"],
         cwd=str(repo),
         check=True,
     )
