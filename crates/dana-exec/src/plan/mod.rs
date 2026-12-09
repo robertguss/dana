@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod pushdown;
+mod sql_agg;
 mod sql_expr;
 pub mod sql_gen;
 pub mod window_post;

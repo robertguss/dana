@@ -250,8 +250,9 @@ fn execute_dry_run_live(
                 .lock
                 .and_then(|l| l.lookup_db(conn, table))
                 .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
+            let write_cols: Vec<String> = sink.ty.1.fields.iter().map(|f| f.name.clone()).collect();
             host.db_sessions
-                .verify_table(conn, binding, table, entry_lock)?;
+                .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)?;
             if host.sink_diff_allowed[si]
                 && is_public_upsert_diff_allowed(ctx, host.lock, sink, conn, table)
             {

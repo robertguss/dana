@@ -1,0 +1,234 @@
+#![forbid(unsafe_code)]
+
+use super::quote_sql_ident;
+use super::sqlite::map_sqlite_err;
+use crate::ffi::{SqliteConn, SqliteValueType, StepResult};
+use dana_core::host::lock::{EntryLock, NativeType};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+struct LiveColInfo {
+    name: String,
+    declared_type: String,
+    notnull: bool,
+    has_default: bool,
+    pk: i64,
+    hidden: i64,
+}
+
+enum SqliteLockMode<'a> {
+    Read,
+    Upsert { write_cols: &'a [String] },
+}
+
+fn check_declared_type_lossless(
+    declared: &str,
+    nt: NativeType,
+    col_name: &str,
+) -> Result<(), String> {
+    let up = declared.trim().to_ascii_uppercase();
+    let ok = match nt {
+        NativeType::Bigint | NativeType::Integer => up.contains("INT"),
+        NativeType::Numeric => up.contains("TEXT") || up.contains("CHAR") || up.contains("CLOB"),
+        NativeType::Double | NativeType::Real => {
+            up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB")
+        }
+        NativeType::Boolean => up.contains("BOOL") || up.contains("INT"),
+        NativeType::Text => up.contains("TEXT") || up.contains("CHAR") || up.contains("CLOB"),
+        NativeType::Blob | NativeType::Bytea => up.contains("BLOB"),
+        NativeType::Date => {
+            up.contains("DATE") || up.contains("TEXT") || up.contains("CHAR") || up.contains("CLOB")
+        }
+        NativeType::Timestamptz => {
+            up.contains("TIMESTAMP")
+                || up.contains("DATETIME")
+                || up.contains("TEXT")
+                || up.contains("CHAR")
+                || up.contains("CLOB")
+        }
+        NativeType::DurationUs => up.contains("DURATION") || up.contains("INT"),
+        NativeType::Smallint
+        | NativeType::TextSized(_)
+        | NativeType::Uuid
+        | NativeType::NumericSized { .. }
+        | NativeType::TimestamptzSized(_)
+        | NativeType::Timestamp
+        | NativeType::TimestampSized(_) => false,
+    };
+    if !ok {
+        return Err(format!(
+            "SQLite schema drift on column '{col_name}': declared type '{declared}' is not lossless for locked {nt:?}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_sqlite_table_lock(
+    conn: &SqliteConn,
+    table: &str,
+    lock: &EntryLock,
+) -> Result<(), String> {
+    verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Read)
+}
+
+pub fn verify_sqlite_table_lock_for_upsert(
+    conn: &SqliteConn,
+    table: &str,
+    lock: &EntryLock,
+    write_cols: &[String],
+) -> Result<(), String> {
+    verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Upsert { write_cols })
+}
+
+fn verify_sqlite_table_lock_inner(
+    conn: &SqliteConn,
+    table: &str,
+    lock: &EntryLock,
+    mode: SqliteLockMode<'_>,
+) -> Result<(), String> {
+    let rel_type = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type FROM main.sqlite_master \
+                 WHERE type IN ('table', 'view') AND name = ? LIMIT 1",
+            )
+            .map_err(map_sqlite_err)?;
+        stmt.bind_text(1, table).map_err(map_sqlite_err)?;
+        if stmt.step().map_err(map_sqlite_err)? != StepResult::Row {
+            return Err(format!(
+                "SQLite schema drift: table '{table}' does not exist"
+            ));
+        }
+        stmt.column_text(0).map_err(map_sqlite_err)?
+    };
+
+    if matches!(mode, SqliteLockMode::Upsert { .. }) && rel_type == "view" {
+        return Err(format!(
+            "SQLite db_upsert target '{table}' is a view (read-only)"
+        ));
+    }
+
+    let quoted_table = quote_sql_ident(table)?;
+    let mut live_cols = Vec::new();
+    {
+        let pragma = format!("PRAGMA main.table_xinfo({quoted_table})");
+        let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+            let name = stmt.column_text(1).map_err(map_sqlite_err)?;
+            let declared_type = stmt.column_text(2).map_err(map_sqlite_err)?;
+            let notnull = stmt.column_int64(3) != 0;
+            let has_default = stmt.column_type(4) != SqliteValueType::Null;
+            let pk = stmt.column_int64(5);
+            let hidden = stmt.column_int64(6);
+            live_cols.push(LiveColInfo {
+                name,
+                declared_type,
+                notnull,
+                has_default,
+                pk,
+                hidden,
+            });
+        }
+    }
+
+    let live_by_name: BTreeMap<&str, &LiveColInfo> = live_cols
+        .iter()
+        .map(|col| (col.name.as_str(), col))
+        .collect();
+
+    for lk in &lock.columns {
+        let Some(live) = live_by_name.get(lk.name.as_str()).copied() else {
+            return Err(format!(
+                "SQLite schema drift on '{table}': locked column '{}' is missing",
+                lk.name
+            ));
+        };
+        if live.hidden != 0 {
+            return Err(format!(
+                "SQLite schema drift: hidden/generated column '{}' in '{table}' is unsupported",
+                lk.name
+            ));
+        }
+        check_declared_type_lossless(&live.declared_type, lk.native_type, &lk.name)?;
+        let expected_notnull = !lk.nullable;
+        if live.notnull != expected_notnull {
+            return Err(format!(
+                "SQLite schema drift on '{table}.{}': expected NOT NULL={expected_notnull}, found {}",
+                lk.name, live.notnull
+            ));
+        }
+    }
+
+    if let SqliteLockMode::Upsert { write_cols } = mode {
+        let written: BTreeSet<&str> = write_cols.iter().map(String::as_str).collect();
+        for live in &live_cols {
+            if live.hidden == 0
+                && !written.contains(live.name.as_str())
+                && live.notnull
+                && !live.has_default
+            {
+                return Err(format!(
+                    "SQLite db_upsert target '{table}' has unprojected non-nullable column '{}' without default",
+                    live.name
+                ));
+            }
+        }
+    }
+
+    if !lock.keys.is_empty() {
+        let mut unique_sets: Vec<BTreeSet<String>> = Vec::new();
+        let pk_cols: BTreeSet<String> = live_cols
+            .iter()
+            .filter(|c| c.pk > 0)
+            .map(|c| c.name.clone())
+            .collect();
+        if !pk_cols.is_empty() {
+            unique_sets.push(pk_cols);
+        }
+
+        let mut idx_names = Vec::new();
+        {
+            let pragma = format!("PRAGMA main.index_list({quoted_table})");
+            let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
+                let unique = stmt.column_int64(2) != 0;
+                let partial = stmt.column_int64(4) != 0;
+                if unique && !partial {
+                    idx_names.push(idx_name);
+                }
+            }
+        }
+        for idx_name in idx_names {
+            let quoted_idx = quote_sql_ident(&idx_name)?;
+            let pragma = format!("PRAGMA main.index_info({quoted_idx})");
+            let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
+            let mut cols = BTreeSet::new();
+            let mut valid = true;
+            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let cid = stmt.column_int64(1);
+                if cid < 0 {
+                    valid = false;
+                    break;
+                }
+                let col_name = stmt.column_text(2).map_err(map_sqlite_err)?;
+                cols.insert(col_name);
+            }
+            if valid && !cols.is_empty() {
+                unique_sets.push(cols);
+            }
+        }
+
+        for locked_key in &lock.keys {
+            let wanted: BTreeSet<String> = locked_key.iter().cloned().collect();
+            if !unique_sets.contains(&wanted) {
+                return Err(format!(
+                    "SQLite schema drift on '{table}': locked unique key ({}) is not enforced by PRIMARY KEY or non-partial UNIQUE index",
+                    locked_key.join(", ")
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}

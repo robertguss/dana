@@ -133,7 +133,19 @@ pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, Strin
 }
 
 pub fn run_schema_sync(cfg: &SchemaSyncConfig) -> Result<String, String> {
+    let (formatted, notices) = run_schema_sync_with_notices(cfg)?;
+    let mut stderr = io::stderr();
+    for notice in notices {
+        let _ = writeln!(stderr, "{notice}");
+    }
+    Ok(formatted)
+}
+
+pub fn run_schema_sync_with_notices(
+    cfg: &SchemaSyncConfig,
+) -> Result<(String, Vec<String>), String> {
     let mut result = cfg.existing_lock.clone().unwrap_or_default();
+    let mut notices = Vec::new();
 
     for (db_name, spec) in &cfg.db_bindings {
         if !is_ident(db_name) {
@@ -154,9 +166,16 @@ pub fn run_schema_sync(cfg: &SchemaSyncConfig) -> Result<String, String> {
                 prev_sec,
                 cfg.policy.as_ref(),
                 &cfg.pg_schemas,
+                &mut notices,
             )?
         } else {
-            sync_sqlite_db(db_name, Path::new(spec), prev_sec, cfg.policy.as_ref())?
+            sync_sqlite_db(
+                db_name,
+                Path::new(spec),
+                prev_sec,
+                cfg.policy.as_ref(),
+                &mut notices,
+            )?
         };
         if new_sec.tables.is_empty() {
             return Err(format!(
@@ -169,7 +188,7 @@ pub fn run_schema_sync(cfg: &SchemaSyncConfig) -> Result<String, String> {
     let formatted = format_lock(&result);
     parse_lock(formatted.as_bytes())
         .map_err(|e| format!("internal error: generated non-canonical lock: {e}"))?;
-    Ok(formatted)
+    Ok((formatted, notices))
 }
 
 fn table_permitted_by_policy(policy: Option<&Policy>, db_name: &str, table: &str) -> bool {
@@ -190,11 +209,56 @@ fn validate_catalog_name(kind: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn select_synced_columns(
+    engine_label: &str,
+    table_name: &str,
+    prev_entry: Option<&EntryLock>,
+    mut live_supported: BTreeMap<String, ColLock>,
+    live_order: Vec<String>,
+    notices: &mut Vec<String>,
+) -> Result<Vec<ColLock>, String> {
+    if let Some(prev) = prev_entry {
+        let mut projected = Vec::with_capacity(prev.columns.len());
+        for prev_col in &prev.columns {
+            if let Some(live_col) = live_supported.remove(&prev_col.name) {
+                projected.push(live_col);
+            } else {
+                notices.push(format!(
+                    "notice: dropped unavailable projected {engine_label} column '{}.{}'",
+                    sanitize_display(table_name),
+                    sanitize_display(&prev_col.name)
+                ));
+            }
+        }
+        if projected.is_empty() {
+            return Err(format!(
+                "{engine_label} table '{}' existing lock projection matches zero supported live columns",
+                sanitize_display(table_name)
+            ));
+        }
+        return Ok(projected);
+    }
+    let mut cols = Vec::with_capacity(live_order.len());
+    for name in live_order {
+        if let Some(col) = live_supported.remove(&name) {
+            cols.push(col);
+        }
+    }
+    if cols.is_empty() {
+        return Err(format!(
+            "{engine_label} table '{}' has zero supported columns",
+            sanitize_display(table_name)
+        ));
+    }
+    Ok(cols)
+}
+
 fn sync_sqlite_db(
     db_name: &str,
     db_path: &Path,
     prev_sec: Option<&DbSection>,
     policy: Option<&Policy>,
+    notices: &mut Vec<String>,
 ) -> Result<DbSection, String> {
     if let Some(prev) = prev_sec
         && prev.engine != DbEngine::Sqlite
@@ -212,43 +276,52 @@ fn sync_sqlite_db(
         }
         validate_catalog_name("SQLite table", &tbl.name)?;
         let prev_entry = prev_sec.and_then(|s| s.tables.get(&tbl.name));
-        let mut cols = Vec::with_capacity(tbl.columns.len());
+        let mut live_supported = BTreeMap::new();
+        let mut live_order = Vec::with_capacity(tbl.columns.len());
         for col in tbl.columns {
-            validate_catalog_name("SQLite column", &col.name)?;
             if col.hidden != 0 {
-                return Err(format!(
-                    "SQLite hidden/generated column '{}.{}' is unsupported",
+                notices.push(format!(
+                    "notice: skipped hidden/generated SQLite column '{}.{}'",
                     sanitize_display(&tbl.name),
                     sanitize_display(&col.name)
                 ));
+                continue;
             }
             let Some(detected_nt) = col.native_type else {
-                return Err(format!(
-                    "ambiguous or unsupported SQLite column type '{}' on '{}.{}'",
-                    sanitize_display(&col.declared_type),
+                notices.push(format!(
+                    "notice: skipped unsupported SQLite column '{}.{}' (declared type '{}')",
                     sanitize_display(&tbl.name),
-                    sanitize_display(&col.name)
+                    sanitize_display(&col.name),
+                    sanitize_display(&col.declared_type)
                 ));
+                continue;
             };
+            validate_catalog_name("SQLite column", &col.name)?;
             let nt =
                 preserve_sqlite_native_type(prev_entry.and_then(|e| e.col(&col.name)), detected_nt);
-            cols.push(ColLock {
-                name: col.name,
-                native_type: nt,
-                base: nt.base(),
-                nullable: col.nullable,
-                tags: Vec::new(),
-                trust_override: None,
-                person_id: false,
-                non_additive: false,
-            });
+            live_order.push(col.name.clone());
+            live_supported.insert(
+                col.name.clone(),
+                ColLock {
+                    name: col.name,
+                    native_type: nt,
+                    base: nt.base(),
+                    nullable: col.nullable,
+                    tags: Vec::new(),
+                    trust_override: None,
+                    person_id: false,
+                    non_additive: false,
+                },
+            );
         }
-        if cols.is_empty() {
-            return Err(format!(
-                "SQLite table '{}' has zero columns",
-                sanitize_display(&tbl.name)
-            ));
-        }
+        let cols = select_synced_columns(
+            "SQLite",
+            &tbl.name,
+            prev_entry,
+            live_supported,
+            live_order,
+            notices,
+        )?;
         let proposed = EntryLock {
             row: Vec::new(),
             order: Vec::new(),
@@ -291,6 +364,7 @@ fn sync_postgres_db(
     prev_sec: Option<&DbSection>,
     policy: Option<&Policy>,
     pg_schemas: &[String],
+    notices: &mut Vec<String>,
 ) -> Result<DbSection, String> {
     if let Some(prev) = prev_sec
         && prev.engine != DbEngine::Postgres
@@ -361,25 +435,28 @@ fn sync_postgres_db(
             }
         }
         let prev_entry = prev_sec.and_then(|s| s.tables.get(&tbl.qualified_name));
-        let mut cols = Vec::with_capacity(tbl.columns.len());
+        let mut live_supported = BTreeMap::new();
+        let mut live_order = Vec::with_capacity(tbl.columns.len());
         for col in tbl.columns {
-            validate_catalog_name("PostgreSQL column", &col.name)?;
             if col.generated {
-                return Err(format!(
-                    "PostgreSQL generated column '{}.{}' is unsupported",
+                notices.push(format!(
+                    "notice: skipped generated PostgreSQL column '{}.{}'",
                     sanitize_display(&tbl.qualified_name),
                     sanitize_display(&col.name)
                 ));
+                continue;
             }
             let Some(detected_nt) = col.native_type else {
-                return Err(format!(
-                    "ambiguous or unsupported PostgreSQL column type '{}' (OID {}) on '{}.{}'",
-                    sanitize_display(&col.type_name),
-                    col.type_oid,
+                notices.push(format!(
+                    "notice: skipped unsupported PostgreSQL column '{}.{}' (type '{}', OID {})",
                     sanitize_display(&tbl.qualified_name),
-                    sanitize_display(&col.name)
+                    sanitize_display(&col.name),
+                    sanitize_display(&col.type_name),
+                    col.type_oid
                 ));
+                continue;
             };
+            validate_catalog_name("PostgreSQL column", &col.name)?;
             let nt = if col.type_oid == oid::INT8
                 && prev_entry
                     .and_then(|e| e.col(&col.name))
@@ -389,23 +466,29 @@ fn sync_postgres_db(
             } else {
                 detected_nt
             };
-            cols.push(ColLock {
-                name: col.name,
-                native_type: nt,
-                base: nt.base(),
-                nullable: col.nullable,
-                tags: Vec::new(),
-                trust_override: None,
-                person_id: false,
-                non_additive: false,
-            });
+            live_order.push(col.name.clone());
+            live_supported.insert(
+                col.name.clone(),
+                ColLock {
+                    name: col.name,
+                    native_type: nt,
+                    base: nt.base(),
+                    nullable: col.nullable,
+                    tags: Vec::new(),
+                    trust_override: None,
+                    person_id: false,
+                    non_additive: false,
+                },
+            );
         }
-        if cols.is_empty() {
-            return Err(format!(
-                "PostgreSQL table '{}' has zero columns",
-                sanitize_display(&tbl.qualified_name)
-            ));
-        }
+        let cols = select_synced_columns(
+            "PostgreSQL",
+            &tbl.qualified_name,
+            prev_entry,
+            live_supported,
+            live_order,
+            notices,
+        )?;
         let proposed = EntryLock {
             row: Vec::new(),
             order: Vec::new(),

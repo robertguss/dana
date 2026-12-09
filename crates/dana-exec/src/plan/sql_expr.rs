@@ -1,15 +1,24 @@
 #![forbid(unsafe_code)]
 
+use crate::db::postgres::codec::is_canonical_lowercase_uuid;
 use crate::db::{SqlDialect, SqlParam, quote_sql_ident};
 use dana_core::ir::{Base, Binary, Expr, Order, Payload, ScalarTy, TableTy, Term, Unary};
+use std::collections::BTreeMap;
 
 pub(crate) const ORD_COL: &str = "\"__dana$ord\"";
 pub(crate) const RN_COL: &str = "\"__dana$rn\"";
 pub(crate) const DEDUP_ALIAS: &str = "\"__dana$dedup\"";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PgColKind {
+    Uuid,
+    NaiveTimestamp,
+}
+
 pub(crate) struct SqlGen {
     pub dialect: SqlDialect,
     pub params: Vec<SqlParam>,
+    pg_col_kinds: BTreeMap<String, PgColKind>,
 }
 
 impl SqlGen {
@@ -17,7 +26,17 @@ impl SqlGen {
         Self {
             dialect,
             params: Vec::new(),
+            pg_col_kinds: BTreeMap::new(),
         }
+    }
+
+    pub fn set_pg_col_kinds(&mut self, kinds: BTreeMap<String, PgColKind>) {
+        self.pg_col_kinds = kinds;
+    }
+
+    #[must_use]
+    pub fn col_kind(&self, col: &str) -> Option<PgColKind> {
+        self.pg_col_kinds.get(col).copied()
     }
 
     pub fn collate(&self) -> &'static str {
@@ -52,6 +71,12 @@ impl SqlGen {
         }
     }
 
+    pub fn bind_pg_typed(&mut self, param: SqlParam, pg_ty: &'static str) -> String {
+        self.params.push(param);
+        let idx = self.params.len();
+        format!("${idx}::{pg_ty}")
+    }
+
     pub fn cte_name(step: usize) -> String {
         format!("\"__dana$s{step}\"")
     }
@@ -71,16 +96,137 @@ impl SqlGen {
         base: Base,
         alias: Option<&str>,
     ) -> Result<String, String> {
+        self.col_with_collate_kind(col, base, alias, self.col_kind(col))
+    }
+
+    pub fn col_with_collate_kind(
+        &self,
+        col: &str,
+        base: Base,
+        alias: Option<&str>,
+        kind: Option<PgColKind>,
+    ) -> Result<String, String> {
         let q = quote_sql_ident(col)?;
         let qualified = match alias {
             Some(a) => format!("{a}.{q}"),
             None => q,
         };
-        if base == Base::Text {
+        if base == Base::Text
+            && !(self.dialect == SqlDialect::Postgres && kind == Some(PgColKind::Uuid))
+        {
             Ok(format!("{qualified} {}", self.collate()))
         } else {
             Ok(qualified)
         }
+    }
+
+    fn field_pg_kind<'a>(&self, expr: &'a Expr) -> Option<(&'a str, PgColKind)> {
+        if self.dialect != SqlDialect::Postgres {
+            return None;
+        }
+        if let Term::Field(name) = &expr.term {
+            return self.col_kind(name).map(|k| (name.as_str(), k));
+        }
+        None
+    }
+
+    fn try_compile_pg_native_cmp(
+        &mut self,
+        op: Binary,
+        a: &Expr,
+        b: &Expr,
+    ) -> Result<Option<String>, String> {
+        if self.dialect != SqlDialect::Postgres {
+            return Ok(None);
+        }
+        let ka = self.field_pg_kind(a);
+        let kb = self.field_pg_kind(b);
+        if let (Some((na, kind_a)), Some((nb, kind_b))) = (ka, kb)
+            && kind_a == kind_b
+        {
+            let qa = quote_sql_ident(na)?;
+            let qb = quote_sql_ident(nb)?;
+            let sql = match op {
+                Binary::Eq if !a.ty.nullable && !b.ty.nullable => format!("(({qa}) = ({qb}))"),
+                Binary::Eq => format!("(({qa}) IS NOT DISTINCT FROM ({qb}))"),
+                Binary::Ne if !a.ty.nullable && !b.ty.nullable => format!("(({qa}) <> ({qb}))"),
+                Binary::Ne => format!("(({qa}) IS DISTINCT FROM ({qb}))"),
+                Binary::Lt => format!("(({qa}) < ({qb}))"),
+                Binary::Le => format!("(({qa}) <= ({qb}))"),
+                Binary::Gt => format!("(({qa}) > ({qb}))"),
+                Binary::Ge => format!("(({qa}) >= ({qb}))"),
+                _ => return Ok(None),
+            };
+            return Ok(Some(sql));
+        }
+
+        let (field_on_left, field_name, kind, field_nullable, lit_val) = match (ka, &b.term) {
+            (Some((name, kind)), Term::Lit(v)) => (true, name, kind, a.ty.nullable, v),
+            _ => match (&a.term, kb) {
+                (Term::Lit(v), Some((name, kind))) => (false, name, kind, b.ty.nullable, v),
+                _ => return Ok(None),
+            },
+        };
+
+        let q = quote_sql_ident(field_name)?;
+        if lit_val.1 == Payload::None {
+            let null_ty = match kind {
+                PgColKind::Uuid => "uuid",
+                PgColKind::NaiveTimestamp => "timestamp",
+            };
+            let null_expr = format!("CAST(NULL AS {null_ty})");
+            let sql = match op {
+                Binary::Eq => format!("(({q}) IS NULL)"),
+                Binary::Ne => format!("(({q}) IS NOT NULL)"),
+                Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                    let sym = cmp_sym(op);
+                    if field_on_left {
+                        format!("(({q}) {sym} ({null_expr}))")
+                    } else {
+                        format!("(({null_expr}) {sym} ({q}))")
+                    }
+                }
+                _ => return Ok(None),
+            };
+            return Ok(Some(sql));
+        }
+
+        let lit_sql = match (kind, &lit_val.1) {
+            (PgColKind::Uuid, Payload::Text(txt)) if is_canonical_lowercase_uuid(txt) => {
+                self.bind_pg_typed(SqlParam::Text(txt.clone()), "uuid")
+            }
+            (PgColKind::NaiveTimestamp, Payload::Timestamp(us)) => {
+                self.bind_pg_typed(SqlParam::Timestamp(*us), "timestamp")
+            }
+            _ => return Ok(None),
+        };
+
+        let sql = match op {
+            Binary::Eq => {
+                if field_nullable {
+                    format!("(({q}) IS NOT NULL AND ({q}) = ({lit_sql}))")
+                } else {
+                    format!("(({q}) = ({lit_sql}))")
+                }
+            }
+            Binary::Ne => {
+                if field_nullable {
+                    format!("(({q}) IS NULL OR ({q}) <> ({lit_sql}))")
+                } else {
+                    format!("(({q}) <> ({lit_sql}))")
+                }
+            }
+            Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                let sym = cmp_sym(op);
+                if field_on_left {
+                    format!("(({q}) {sym} ({lit_sql}))")
+                } else {
+                    format!("(({lit_sql}) {sym} ({q}))")
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(sql))
     }
 
     pub fn compile_expr(&mut self, expr: &Expr) -> Result<String, String> {
@@ -114,7 +260,19 @@ impl SqlGen {
                 }
                 Ok(self.bind(SqlParam::from_payload(&v.1), v.0, true))
             }
-            Term::Field(name) => quote_sql_ident(name),
+            Term::Field(name) => {
+                let q = quote_sql_ident(name)?;
+                if self.dialect == SqlDialect::Postgres {
+                    match self.col_kind(name) {
+                        Some(PgColKind::Uuid) => return Ok(format!("CAST({q} AS TEXT)")),
+                        Some(PgColKind::NaiveTimestamp) => {
+                            return Ok(format!("({q} AT TIME ZONE 'UTC')"));
+                        }
+                        None => {}
+                    }
+                }
+                Ok(q)
+            }
             Term::If(c, a, b) => {
                 let sc = self.compile_expr(c)?;
                 let sa = self.compile_expr(a)?;
@@ -169,6 +327,9 @@ impl SqlGen {
             }
             Term::Bin(op, a, b) => match op {
                 Binary::Eq => {
+                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
+                        return Ok(native);
+                    }
                     let sa = self.expr_with_collate(a)?;
                     let sb = self.expr_with_collate(b)?;
                     match self.dialect {
@@ -177,6 +338,9 @@ impl SqlGen {
                     }
                 }
                 Binary::Ne => {
+                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
+                        return Ok(native);
+                    }
                     let sa = self.expr_with_collate(a)?;
                     let sb = self.expr_with_collate(b)?;
                     match self.dialect {
@@ -185,15 +349,12 @@ impl SqlGen {
                     }
                 }
                 Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
+                        return Ok(native);
+                    }
                     let sa = self.expr_with_collate(a)?;
                     let sb = self.expr_with_collate(b)?;
-                    let sym = match op {
-                        Binary::Lt => "<",
-                        Binary::Le => "<=",
-                        Binary::Gt => ">",
-                        Binary::Ge => ">=",
-                        _ => "=",
-                    };
+                    let sym = cmp_sym(*op);
                     Ok(format!("(({sa}) {sym} ({sb}))"))
                 }
                 Binary::And => {
@@ -263,5 +424,15 @@ impl SqlGen {
             parts.push(format!("{expr} {dir} NULLS LAST"));
         }
         Ok(parts)
+    }
+}
+
+fn cmp_sym(op: Binary) -> &'static str {
+    match op {
+        Binary::Lt => "<",
+        Binary::Le => "<=",
+        Binary::Gt => ">",
+        Binary::Ge => ">=",
+        _ => "=",
     }
 }

@@ -46,7 +46,7 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
         let mut stmt = conn
             .prepare(
                 "SELECT name, sql FROM main.sqlite_master \
-                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
                  ORDER BY name",
             )
             .map_err(map_sqlite_err)?;
