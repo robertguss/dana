@@ -3,6 +3,7 @@
 use crate::mcp::McpConfig;
 use crate::mcp::firewall::scrub_error;
 use crate::mcp::tools::{call_tool, tool_definitions};
+pub use dana_core::frontend::json::encode_json;
 use dana_core::frontend::json::{self, Json};
 use std::io::{self, BufRead, Write};
 
@@ -266,38 +267,6 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Json) -> Result<(), String>
         .write_all(out.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|e| format!("MCP stdout write error: {e}"))
-}
-
-pub fn encode_json(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(true) => out.push_str("true"),
-        Json::Bool(false) => out.push_str("false"),
-        Json::Number(n) => out.push_str(n),
-        Json::String(s) => json::write_string(out, s, true),
-        Json::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                encode_json(item, out);
-            }
-            out.push(']');
-        }
-        Json::Object(entries) => {
-            out.push('{');
-            for (i, (k, v)) in entries.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                json::write_string(out, k, true);
-                out.push(':');
-                encode_json(v, out);
-            }
-            out.push('}');
-        }
-    }
 }
 
 enum LineState {
