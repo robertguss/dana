@@ -1,24 +1,25 @@
 # FFI Safety Proofs
 
-Every Rust module outside the five allowlisted leaf FFI modules compiles under `#![forbid(unsafe_code)]` (with `#![deny(unsafe_code)]` and declaration-only contents on the two module tree roots `src/lib.rs` and `src/ffi/mod.rs` because Rust's `E0453` prohibits `#![forbid(unsafe_code)]` on ancestor modules of `#![expect(unsafe_code)]` leaves):
+Every Rust module outside the five allowlisted leaf FFI modules compiles under `#![forbid(unsafe_code)]` (with `#![deny(unsafe_code)]` and declaration-only contents on the two module tree roots `crates/dana-exec/src/lib.rs` and `crates/dana-exec/src/ffi/mod.rs` because Rust's `E0453` prohibits `#![forbid(unsafe_code)]` on ancestor modules of `#![expect(unsafe_code)]` leaves):
 
-- `build.rs` (`#![forbid(unsafe_code)]`)
-- `src/lib.rs` (`#![deny(unsafe_code)]`, module declarations only)
-- `src/ffi/mod.rs` (`#![deny(unsafe_code)]`, module declarations and safe re-exports only)
-- All `src/**` outside `src/ffi/{sqlite,zlib,zstd,crypto,tls}.rs` (`#![forbid(unsafe_code)]`)
-- All `tests/**` (`#![forbid(unsafe_code)]`)
+- All `crates/dana-core/src/**` and `crates/dana-core/tests/**` (`#![forbid(unsafe_code)]`, zero external crates, no `build.rs`)
+- `crates/dana-exec/build.rs` (`#![forbid(unsafe_code)]`)
+- `crates/dana-exec/src/lib.rs` (`#![deny(unsafe_code)]`, module declarations only)
+- `crates/dana-exec/src/ffi/mod.rs` (`#![deny(unsafe_code)]`, module declarations and safe re-exports only)
+- All `crates/dana-exec/src/**` outside `crates/dana-exec/src/ffi/{sqlite,zlib,zstd,crypto,tls}.rs` (`#![forbid(unsafe_code)]`)
+- All `crates/dana-exec/tests/**` (`#![forbid(unsafe_code)]`)
 
 Only the five allowlisted modules below use `#![expect(unsafe_code, ...)]` and `unsafe` calls against allowlisted native libraries (`third_party/sqlite` 3.54.1 SHA-256-verified static amalgamation, system `zlib`, system `libzstd`, and OpenSSL 3 `libssl` + `libcrypto`).
 
-## `src/ffi/crypto.rs`
+## `crates/dana-exec/src/ffi/crypto.rs`
 
 1. `unsafe extern "C"` (`RAND_bytes`, `OPENSSL_cleanse`): Exact C ABI signatures matching `<openssl/rand.h>` and `<openssl/crypto.h>` in OpenSSL 3 `libcrypto`.
 2. `os_random_bytes`: `len` is bounds-checked via `c_int::try_from(out.len())` and early-returns for zero-length slices; `out.as_mut_ptr()` points to `len` uniquely owned writable bytes for the call duration.
 3. `cleanse`: Guarded by `!bytes.is_empty()`, passing `bytes.as_mut_ptr().cast()` and exact `bytes.len()` writable bytes to `OPENSSL_cleanse`.
 
-## `src/ffi/sqlite.rs`
+## `crates/dana-exec/src/ffi/sqlite.rs`
 
-1. `unsafe extern "C"`: Exact C ABI signatures matching `third_party/sqlite/sqlite3.h` (SQLite 3.54.1, SHA-256 verified by `build.rs` and `tests/audit_sources.py`).
+1. `unsafe extern "C"`: Exact C ABI signatures matching `third_party/sqlite/sqlite3.h` (SQLite 3.54.1, SHA-256 verified by `crates/dana-exec/build.rs` and `tests/audit_sources.py`).
 2. `unsafe impl Send for SqliteConn`: Connections are always opened with `SQLITE_OPEN_FULLMUTEX` (serialized mode). `SqliteConn` is `!Clone` and `!Sync`, owns `db: *mut Sqlite3` uniquely, and `SqliteStmt<'conn>` retains the connection through either a borrow or exclusive ownership. A prepared upsert moves the connection wrapper into the statement. The underlying SQLite allocation stays at the same address.
 3. `SqliteConn::libversion`: `sqlite3_libversion()` returns a static NUL-terminated ASCII string literal valid for the process lifetime.
 4. `SqliteConn::open_with_flags`: `c_path` is a live `CString` with no interior NULs; `db` is a valid stack out-pointer; failed non-null error handles read `sqlite3_errmsg(db)` while `db` is valid and close via `sqlite3_close_v2(db)` before returning. `sqlite3_db_config` calls pass two `c_int` arguments (`op`, `val`) and `ptr::null_mut::<c_int>()` matching SQLite's variadic contract.
@@ -29,7 +30,7 @@ Only the five allowlisted modules below use `#![expect(unsafe_code, ...)]` and `
 9. `SqliteStmt` step/reset/clear/column methods (`step`, `reset`, `clear_bindings`, `column_count`, `column_name`, `column_type`, `column_int64`, `column_double`, `column_text`, `column_blob`): `self.stmt` is live; `column_name` checks null before `CStr::from_ptr`; `column_text` and `column_blob` call `sqlite3_column_text` / `sqlite3_column_blob` BEFORE `sqlite3_column_bytes` per SQLite API rules, verify non-null and non-negative length, copy out via `slice::from_raw_parts` immediately while `self.stmt` is unmutated, and validate UTF-8 for text.
 10. `SqliteStmt::drop`: Finalizes `self.stmt` via `sqlite3_finalize` once and nulls `self.stmt` before a borrowed connection can end or its owned connection field is dropped.
 
-## `src/ffi/zlib.rs`
+## `crates/dana-exec/src/ffi/zlib.rs`
 
 1. `unsafe extern "C"`: Exact C ABI signatures matching `<zlib.h>` (`z_stream_s` layout verified via `size_of::<ZStream>()` passed to `inflateInit2_` / `deflateInit2_`).
 2. `zeroed_zstream`: `ZStream` is a `#[repr(C)]` C POD struct; zero-initialization sets `zalloc`/`zfree`/`opaque` and pointers to zero as required by `zlib` before `inflateInit2_` / `deflateInit2_`. `Box<ZStream>` keeps the struct address stable across moves.
@@ -37,7 +38,7 @@ Only the five allowlisted modules below use `#![expect(unsafe_code, ...)]` and `
 4. `GzipReader::new` / `read` / `inflateReset` / `drop`: `self.strm` is initialized once via `inflateInit2_` and released once in `Drop` via `inflateEnd`. During `inflate`, `next_in` (when `avail_in > 0`) points into `self.in_buf` and `next_out` points into `out`, which are disjoint slices; pointers are cleared to null immediately after `inflate` returns.
 5. `GzipWriter::with_level` / `pump_deflate` / `drop`: `self.strm` is initialized once via `deflateInit2_` and released once in `Drop` via `deflateEnd`. During `deflate`, `next_in` points into `input` and `next_out` points into `self.out_buf`, which are disjoint; pointers are cleared immediately after `deflate` returns.
 
-## `src/ffi/zstd.rs`
+## `crates/dana-exec/src/ffi/zstd.rs`
 
 1. `unsafe extern "C"`: Exact C ABI signatures matching `<zstd.h>` (`ZSTD_inBuffer`, `ZSTD_outBuffer`, `ZSTD_DStream`, `ZSTD_CStream`).
 2. `check_zstd`: `ZSTD_isError` and `ZSTD_getErrorName` accept any `usize` status returned by libzstd and return a static NUL-terminated ASCII string on error.
@@ -45,7 +46,7 @@ Only the five allowlisted modules below use `#![expect(unsafe_code, ...)]` and `
 4. `ZstdWriter::with_level` / `pump_compress` / `drop`: `cstream` is allocated by `ZSTD_createCStream()`, checked non-null, freed on error or once in `Drop` via `ZSTD_freeCStream`. `ZSTD_CStreamOutSize()` is a pure constant query. `z_in` and `z_out` reference disjoint buffers (`input` and `self.out_buf`).
 5. `zstd_compress_block` & `zstd_decompress_block`: `ZSTD_compressBound` is a pure calculation; `ZstdCctxGuard` guarantees `ZSTD_freeCStream` on all paths; `ZSTD_compress2` and `ZSTD_decompress` operate on disjoint slices whose capacities (`out.len() >= bound` / `expected_size`) are verified before the call. `ZSTD_getFrameContentSize` and `ZSTD_findFrameCompressedSize` only read within `[src_ptr, src_ptr + input.len()]`. Decompression enforces `max_output_bytes` and exact `expected_size`.
 
-## `src/ffi/tls.rs`
+## `crates/dana-exec/src/ffi/tls.rs`
 
 1. `unsafe extern "C"`: Exact C ABI signatures matching `<openssl/ssl.h>`, `<openssl/err.h>`, `<openssl/x509v3.h>` in OpenSSL 3 `libssl` and `libcrypto`, plus `<errno.h>` thread-local `errno` accessors (`__errno_location` on Linux, `__error` on macOS). Opaque C types (`SslMethod`, `SslCtx`, `Ssl`, `X509VerifyParam`) are zero-sized `#[repr(C)]` markers never dereferenced in Rust.
 2. `clear_os_errno`, `clear_openssl_errors` & `drain_openssl_errors`: `clear_os_errno()` writes `0` to the thread-local `errno` pointer before `SSL_connect`/`SSL_read`/`SSL_write` so stale `errno` cannot misclassify TLS EOFs. `ERR_peek_error()` and `ERR_get_error()` access OpenSSL's thread-local error queue with no pointers. `ERR_error_string_n` writes a NUL-terminated ASCII string within stack buffer `buf` (`256` bytes), so `CStr::from_ptr(buf.as_ptr())` reads within `buf` up to the NUL terminator.

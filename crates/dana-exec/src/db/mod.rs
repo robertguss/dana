@@ -1,0 +1,438 @@
+#![forbid(unsafe_code)]
+
+pub mod postgres;
+pub mod sqlite;
+pub mod sqlite_ext;
+
+use crate::ffi::SecretBuf;
+use crate::formats::fs_safe::{FileIdentity, read_private_secret_file};
+use dana_core::firewall::hex_nibble;
+pub use dana_core::firewall::{is_postgres_uri, redact_uri_credentials};
+use dana_core::ir::Payload;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SqlDialect {
+    Sqlite,
+    Postgres,
+}
+
+impl SqlDialect {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SqlParam {
+    Null,
+    Int(i64),
+    Decimal(i128),
+    Float(u64),
+    Bool(bool),
+    Text(String),
+    Bytes(Vec<u8>),
+    Date(i32),
+    Timestamp(i64),
+    Duration(i64),
+}
+
+impl SqlParam {
+    #[must_use]
+    pub fn from_payload(p: &Payload) -> Self {
+        match p {
+            Payload::None => Self::Null,
+            Payload::Int(v) => Self::Int(*v),
+            Payload::Decimal(v) => Self::Decimal(*v),
+            Payload::Float(v) => Self::Float(*v),
+            Payload::Bool(v) => Self::Bool(*v),
+            Payload::Text(v) => Self::Text(v.clone()),
+            Payload::Bytes(v) => Self::Bytes(v.clone()),
+            Payload::Date(v) => Self::Date(*v),
+            Payload::Timestamp(v) => Self::Timestamp(*v),
+            Payload::Duration(v) => Self::Duration(*v),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlQuery {
+    pub sql: String,
+    pub params: Vec<SqlParam>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    #[default]
+    VerifyFull,
+}
+
+impl SslMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "disable" => Ok(Self::Disable),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            other => Err(format!(
+                "unsupported sslmode '{other}' (expected disable, prefer, require, verify-ca, or verify-full)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PostgresUri {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: Option<Rc<SecretBuf>>,
+    pub password_file_identity: Option<(PathBuf, FileIdentity)>,
+    pub database: String,
+    pub sslmode: SslMode,
+    pub sslrootcert: Option<String>,
+    pub search_path: Option<String>,
+    pub connect_timeout_secs: Option<u64>,
+    pub io_timeout_secs: Option<u64>,
+}
+
+impl PartialEq for PostgresUri {
+    fn eq(&self, other: &Self) -> bool {
+        let pw_eq = match (&self.password, &other.password) {
+            (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+            (None, None) => true,
+            _ => false,
+        };
+        self.host == other.host
+            && self.port == other.port
+            && self.user == other.user
+            && pw_eq
+            && self.database == other.database
+            && self.sslmode == other.sslmode
+            && self.sslrootcert == other.sslrootcert
+            && self.search_path == other.search_path
+            && self.connect_timeout_secs == other.connect_timeout_secs
+            && self.io_timeout_secs == other.io_timeout_secs
+    }
+}
+
+impl Eq for PostgresUri {}
+
+impl fmt::Debug for PostgresUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresUri")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field(
+                "password",
+                &self.password.as_ref().map(|_| "[REDACTED:secret]"),
+            )
+            .field("database", &self.database)
+            .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .field("search_path", &self.search_path)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("io_timeout_secs", &self.io_timeout_secs)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DbBinding {
+    SqlitePath(PathBuf),
+    PostgresUri(PostgresUri),
+}
+
+pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('#') {
+        return Err("PostgreSQL URI fragment is unsupported".into());
+    }
+    let rest = trimmed
+        .strip_prefix("postgres://")
+        .or_else(|| trimmed.strip_prefix("postgresql://"))
+        .ok_or_else(|| {
+            format!(
+                "invalid PostgreSQL URI scheme in '{}'",
+                redact_uri_credentials(trimmed)
+            )
+        })?;
+
+    let (before_query, query_part) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path_part) = match before_query.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (before_query, None),
+    };
+
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+
+    let (mut user, mut password) = if let Some(ui) = userinfo {
+        match ui.split_once(':') {
+            Some((u, p)) => {
+                let u_dec = percent_decode(u)?;
+                let p_dec = percent_decode(p)?;
+                (u_dec, Some(Rc::new(SecretBuf::new(p_dec.into_bytes()))))
+            }
+            None => (percent_decode(ui)?, None),
+        }
+    } else {
+        (String::new(), None)
+    };
+
+    let (host, port) = parse_host_port(hostport)?;
+    if host.is_empty() {
+        return Err("PostgreSQL URI missing host".into());
+    }
+
+    let mut database = match path_part {
+        Some(p) if !p.is_empty() => percent_decode(p)?,
+        _ => String::new(),
+    };
+
+    let mut sslmode = SslMode::VerifyFull;
+    let mut sslrootcert: Option<String> = None;
+    let mut search_path: Option<String> = None;
+    let mut connect_timeout_secs: Option<u64> = None;
+    let mut io_timeout_secs: Option<u64> = None;
+    let mut password_file: Option<PathBuf> = None;
+    let mut seen_params: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(q) = query_part {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode(k_raw)?;
+            let val = percent_decode(v_raw)?;
+            if !seen_params.insert(key.clone()) {
+                return Err(format!("duplicate PostgreSQL URI parameter '{key}'"));
+            }
+            match key.as_str() {
+                "sslmode" => sslmode = SslMode::parse(&val)?,
+                "sslrootcert" => {
+                    if val.is_empty() {
+                        return Err("empty sslrootcert in PostgreSQL URI".into());
+                    }
+                    sslrootcert = Some(val);
+                }
+                "connect_timeout" => {
+                    let secs = val
+                        .parse::<u64>()
+                        .map_err(|_| "invalid connect_timeout in PostgreSQL URI".to_owned())?;
+                    if secs == 0 {
+                        return Err("connect_timeout must be at least 1 second".into());
+                    }
+                    connect_timeout_secs = Some(secs);
+                }
+                "io_timeout" => {
+                    let secs = val
+                        .parse::<u64>()
+                        .map_err(|_| "invalid io_timeout in PostgreSQL URI".to_owned())?;
+                    if secs == 0 {
+                        return Err("io_timeout must be at least 1 second".into());
+                    }
+                    io_timeout_secs = Some(secs);
+                }
+                "search_path" => {
+                    if val.is_empty() {
+                        return Err("empty search_path in PostgreSQL URI".into());
+                    }
+                    search_path = Some(val);
+                }
+                "user" => {
+                    if val.is_empty() {
+                        return Err("empty user in PostgreSQL URI".into());
+                    }
+                    if !user.is_empty() && user != val {
+                        return Err("conflicting user in PostgreSQL URI authority and query".into());
+                    }
+                    user = val;
+                }
+                "dbname" => {
+                    if val.is_empty() {
+                        return Err("empty dbname in PostgreSQL URI".into());
+                    }
+                    if !database.is_empty() && database != val {
+                        return Err("conflicting database in PostgreSQL URI path and query".into());
+                    }
+                    database = val;
+                }
+                "password_file" => {
+                    if val.is_empty() {
+                        return Err("empty password_file in PostgreSQL URI".into());
+                    }
+                    password_file = Some(PathBuf::from(val));
+                }
+                "password" => {
+                    return Err(
+                        "password query parameter is unsupported in PostgreSQL URI; use password_file"
+                            .into(),
+                    );
+                }
+                other => {
+                    return Err(format!("unsupported PostgreSQL URI parameter '{other}'"));
+                }
+            }
+        }
+    }
+
+    if sslrootcert.is_some() && !matches!(sslmode, SslMode::VerifyCa | SslMode::VerifyFull) {
+        return Err(
+            "sslrootcert requires sslmode=verify-ca or sslmode=verify-full in PostgreSQL URI"
+                .into(),
+        );
+    }
+
+    let mut password_file_identity = None;
+    if let Some(pf) = password_file {
+        if password.is_some() {
+            return Err("PostgreSQL URI specifies both inline password and password_file".into());
+        }
+        let (mut raw_pw, id) = read_private_secret_file(&pf)?;
+        let canon = fs::canonicalize(&pf).unwrap_or(pf);
+        password_file_identity = Some((canon, id));
+        while matches!(raw_pw.last(), Some(b'\n' | b'\r')) {
+            raw_pw.pop();
+        }
+        password = Some(Rc::new(SecretBuf::new(raw_pw)));
+    }
+
+    if user.is_empty() {
+        user = std::env::var("PGUSER")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "postgres".to_owned());
+    }
+    if database.is_empty() {
+        database = user.clone();
+    }
+
+    Ok(PostgresUri {
+        host,
+        port,
+        user,
+        password,
+        password_file_identity,
+        database,
+        sslmode,
+        sslrootcert,
+        search_path,
+        connect_timeout_secs,
+        io_timeout_secs,
+    })
+}
+
+fn parse_host_port(hostport: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return Err("unclosed IPv6 bracket in PostgreSQL URI".into());
+        };
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|_| "invalid PostgreSQL port".to_owned())?;
+            if p == 0 {
+                return Err("PostgreSQL port must be non-zero".into());
+            }
+            p
+        } else if after.is_empty() {
+            5432
+        } else {
+            return Err("invalid characters after IPv6 host in PostgreSQL URI".into());
+        };
+        return Ok((ip.to_owned(), port));
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p_str)) => {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| "invalid PostgreSQL port".to_owned())?;
+            if port == 0 {
+                return Err("PostgreSQL port must be non-zero".into());
+            }
+            Ok((percent_decode(h)?, port))
+        }
+        None => Ok((percent_decode(hostport)?, 5432)),
+    }
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-escape in PostgreSQL URI".into());
+            }
+            let hi = hex_nibble(bytes[i + 1])
+                .ok_or_else(|| "invalid percent-escape in PostgreSQL URI".to_owned())?;
+            let lo = hex_nibble(bytes[i + 2])
+                .ok_or_else(|| "invalid percent-escape in PostgreSQL URI".to_owned())?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in PostgreSQL URI".to_owned())
+}
+
+pub fn quote_sql_ident(ident: &str) -> Result<String, String> {
+    if ident.is_empty() || ident.contains('\0') {
+        return Err("invalid SQL identifier".into());
+    }
+    let mut out = String::with_capacity(ident.len() + 2);
+    out.push('"');
+    for ch in ident.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+pub fn split_pg_table_ref(table: &str) -> (Option<&str>, &str) {
+    if let Some((schema, name)) = table.split_once('.')
+        && !schema.is_empty()
+        && !name.is_empty()
+        && !name.contains('.')
+    {
+        return (Some(schema), name);
+    }
+    (None, table)
+}
+
+pub fn quote_pg_table_ref(table: &str) -> Result<String, String> {
+    match split_pg_table_ref(table) {
+        (Some(schema), name) => Ok(format!(
+            "{}.{}",
+            quote_sql_ident(schema)?,
+            quote_sql_ident(name)?
+        )),
+        (None, name) => quote_sql_ident(name),
+    }
+}

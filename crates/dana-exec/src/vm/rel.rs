@@ -1,0 +1,562 @@
+#![forbid(unsafe_code)]
+
+use crate::ffi::os_random_bytes;
+use crate::formats::{encode_batch_key_row, encode_col_key};
+use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
+use crate::vm::expr::{compile_expr, eval_expr_row};
+use crate::vm::window_sum::WindowSum;
+use dana_core::ir::{Code, Field, Kind, NamedWin, Order, Parsed, Payload, ScalarTy, TableTy, Win};
+use dana_core::oracle::scalar::compare;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+pub(crate) fn col_pos(t: &TableTy, name: &str) -> Parsed<usize> {
+    t.fields
+        .iter()
+        .position(|f| f.name == name)
+        .ok_or(Code::Invalid)
+}
+
+pub(crate) fn col_indices(t: &TableTy, names: &[String]) -> Parsed<Vec<usize>> {
+    names.iter().map(|n| col_pos(t, n)).collect()
+}
+
+pub fn eval_sort(
+    batches: &[ColumnBatch],
+    in_ty: &TableTy,
+    orders: &[Order],
+    batch_size: usize,
+) -> Parsed<Vec<ColumnBatch>> {
+    let ord_specs: Vec<(usize, bool)> = orders
+        .iter()
+        .map(|o| {
+            let name = match o {
+                Order::Asc(n) | Order::Desc(n) => n,
+            };
+            Ok((col_pos(in_ty, name)?, matches!(o, Order::Desc(_))))
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+
+    let total: usize = batches.iter().map(|b| b.len).sum();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut flat_refs: Vec<(usize, usize)> = Vec::with_capacity(total);
+    for (bi, b) in batches.iter().enumerate() {
+        for r in 0..b.len {
+            flat_refs.push((bi, r));
+        }
+    }
+
+    flat_refs.sort_by(|&(bi_a, ra), &(bi_b, rb)| {
+        for &(ci, desc) in &ord_specs {
+            let ord = cmp_col_cells(
+                &batches[bi_a].cols[ci],
+                ra,
+                &batches[bi_b].cols[ci],
+                rb,
+                desc,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+
+    emit_reordered(batches, &in_ty.fields, &flat_refs, batch_size)
+}
+
+fn cmp_col_cells(col_a: &Column, ra: usize, col_b: &Column, rb: usize, desc: bool) -> Ordering {
+    let va = col_a.is_valid(ra);
+    let vb = col_b.is_valid(rb);
+    match (va, vb) {
+        (false, false) => Ordering::Equal,
+        (false, true) => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        (true, true) => {
+            let ord = compare(&col_a.get_payload(ra), &col_b.get_payload(rb));
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
+fn emit_reordered(
+    batches: &[ColumnBatch],
+    fields: &[Field],
+    refs: &[(usize, usize)],
+    batch_size: usize,
+) -> Parsed<Vec<ColumnBatch>> {
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(tys, batch_size.max(1));
+    let mut out = Vec::new();
+    for &(bi, r) in refs {
+        bb.push_batch_row(&batches[bi], r);
+        if bb.is_full()
+            && let Some(b) = bb.flush()
+        {
+            out.push(b);
+        }
+    }
+    if let Some(b) = bb.flush() {
+        out.push(b);
+    }
+    Ok(out)
+}
+
+pub fn eval_shuffle_checked(
+    batches: &[ColumnBatch],
+    in_ty: &TableTy,
+    perm: &[usize],
+    batch_size: usize,
+) -> Parsed<Vec<ColumnBatch>> {
+    let total: usize = batches.iter().map(|b| b.len).sum();
+    if perm.len() != total {
+        return Err(Code::Invalid);
+    }
+    let mut refs = Vec::with_capacity(total);
+    let mut flat_map: Vec<(usize, usize)> = Vec::with_capacity(total);
+    for (bi, b) in batches.iter().enumerate() {
+        for r in 0..b.len {
+            flat_map.push((bi, r));
+        }
+    }
+    let mut seen = vec![false; total];
+    for &p in perm {
+        let Some(slot) = seen.get_mut(p) else {
+            return Err(Code::Invalid);
+        };
+        if *slot {
+            return Err(Code::Invalid);
+        }
+        *slot = true;
+        refs.push(flat_map[p]);
+    }
+    emit_reordered(batches, &in_ty.fields, &refs, batch_size)
+}
+
+pub fn eval_shuffle_live(
+    batches: &[ColumnBatch],
+    in_ty: &TableTy,
+    batch_size: usize,
+) -> Result<Vec<ColumnBatch>, String> {
+    let total: usize = batches.iter().map(|b| b.len).sum();
+    let mut refs: Vec<(usize, usize)> = Vec::with_capacity(total);
+    for (bi, b) in batches.iter().enumerate() {
+        for r in 0..b.len {
+            refs.push((bi, r));
+        }
+    }
+    for i in (1..refs.len()).rev() {
+        let j = random_usize_below(i + 1)?;
+        refs.swap(i, j);
+    }
+    emit_reordered(batches, &in_ty.fields, &refs, batch_size)
+        .map_err(|code| format!("shuffle failed: {}", dana_core::ir::Wire::render(&code)))
+}
+
+fn random_usize_below(bound: usize) -> Result<usize, String> {
+    let bound_u64 = bound as u64;
+    let limit = u64::MAX - (u64::MAX % bound_u64);
+    let mut raw = [0u8; 8];
+    loop {
+        os_random_bytes(&mut raw).map_err(|e| format!("CSPRNG failed during shuffle: {e}"))?;
+        let val = u64::from_le_bytes(raw);
+        if val < limit {
+            return Ok((val % bound_u64) as usize);
+        }
+    }
+}
+
+pub struct RightJoinIndex {
+    kind: Kind,
+    right_batches: Rc<Vec<ColumnBatch>>,
+    l_idx: Vec<usize>,
+    r_rest: Vec<usize>,
+    r_map: HashMap<Box<[u8]>, Vec<(usize, usize)>>,
+    out_tys: Vec<ScalarTy>,
+    left_len: usize,
+    batch_size: usize,
+}
+
+impl RightJoinIndex {
+    pub fn build(
+        kind: Kind,
+        right_batches: impl Into<Rc<Vec<ColumnBatch>>>,
+        left_ty: &TableTy,
+        right_ty: &TableTy,
+        out_ty: &TableTy,
+        key_names: &[String],
+        batch_size: usize,
+    ) -> Parsed<Self> {
+        let right_batches = right_batches.into();
+        let l_idx = col_indices(left_ty, key_names)?;
+        let r_idx = col_indices(right_ty, key_names)?;
+        let r_rest: Vec<usize> = (0..right_ty.fields.len())
+            .filter(|j| !r_idx.contains(j))
+            .collect();
+
+        let mut r_map: HashMap<Box<[u8]>, Vec<(usize, usize)>> = HashMap::new();
+        let mut key_buf = Vec::with_capacity(64);
+        for (rbi, rb) in right_batches.iter().enumerate() {
+            for rr in 0..rb.len {
+                key_buf.clear();
+                if encode_batch_key_row(&rb.cols, &r_idx, rr, &mut key_buf) {
+                    r_map
+                        .entry(key_buf.as_slice().into())
+                        .or_default()
+                        .push((rbi, rr));
+                }
+            }
+        }
+        let out_tys = out_ty.fields.iter().map(|f| f.ty).collect();
+        Ok(Self {
+            kind,
+            right_batches,
+            l_idx,
+            r_rest,
+            r_map,
+            out_tys,
+            left_len: left_ty.fields.len(),
+            batch_size: batch_size.max(1),
+        })
+    }
+
+    pub fn probe(&self, left_batches: &[ColumnBatch]) -> Parsed<Vec<ColumnBatch>> {
+        let mut bb = BatchBuilder::new(self.out_tys.clone(), self.batch_size);
+        let mut out = Vec::new();
+        let mut key_buf = Vec::with_capacity(64);
+        let mut row_buf = Vec::with_capacity(self.out_tys.len());
+        let mut left_row_cache = Vec::with_capacity(self.left_len);
+
+        for lb in left_batches {
+            for lr in 0..lb.len {
+                key_buf.clear();
+                let valid_key = encode_batch_key_row(&lb.cols, &self.l_idx, lr, &mut key_buf);
+                let matches = if valid_key {
+                    self.r_map.get(key_buf.as_slice()).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                let matched = matches.is_some_and(|m| !m.is_empty());
+
+                match self.kind {
+                    Kind::Semi => {
+                        if matched {
+                            bb.push_batch_row(lb, lr);
+                        }
+                    }
+                    Kind::Anti => {
+                        if !matched {
+                            bb.push_batch_row(lb, lr);
+                        }
+                    }
+                    _ => {
+                        left_row_cache.clear();
+                        for col in &lb.cols {
+                            left_row_cache.push(col.get_payload(lr));
+                        }
+                        if let Some(ms) = matches {
+                            for &(rbi, rr) in ms {
+                                row_buf.clear();
+                                row_buf.extend(left_row_cache.iter().cloned());
+                                for &rj in &self.r_rest {
+                                    row_buf.push(self.right_batches[rbi].cols[rj].get_payload(rr));
+                                }
+                                bb.push_payloads(&row_buf);
+                                if bb.is_full()
+                                    && let Some(full) = bb.flush()
+                                {
+                                    out.push(full);
+                                }
+                            }
+                        } else if self.kind.outer() {
+                            row_buf.clear();
+                            row_buf.extend(left_row_cache.iter().cloned());
+                            row_buf.resize(self.left_len + self.r_rest.len(), Payload::None);
+                            bb.push_payloads(&row_buf);
+                        }
+                    }
+                }
+                if bb.is_full()
+                    && let Some(full) = bb.flush()
+                {
+                    out.push(full);
+                }
+            }
+        }
+        if let Some(rem) = bb.flush() {
+            out.push(rem);
+        }
+        Ok(out)
+    }
+}
+
+pub fn eval_wider(
+    batches: &[ColumnBatch],
+    in_ty: &TableTy,
+    out_ty: &TableTy,
+    name_col: &str,
+    val_col: &str,
+    pivot_cols: &[String],
+    batch_size: usize,
+) -> Parsed<Vec<ColumnBatch>> {
+    let a = col_pos(in_ty, name_col)?;
+    let b = col_pos(in_ty, val_col)?;
+    let keep: Vec<usize> = (0..in_ty.fields.len())
+        .filter(|&i| i != a && i != b)
+        .collect();
+
+    let mut group_map: HashMap<Box<[u8]>, usize> = HashMap::new();
+    let mut rows_out: Vec<Vec<Payload>> = Vec::new();
+    let mut seen_cells: HashSet<(usize, usize)> = HashSet::new();
+    let mut key_buf = Vec::with_capacity(64);
+
+    for batch in batches {
+        for r in 0..batch.len {
+            let Payload::Text(col_name) = batch.cols[a].get_payload(r) else {
+                return Err(Code::Pivot);
+            };
+            let pj = pivot_cols
+                .iter()
+                .position(|c| *c == col_name)
+                .ok_or(Code::Pivot)?;
+            key_buf.clear();
+            let _ = encode_batch_key_row(&batch.cols, &keep, r, &mut key_buf);
+            let gi = if let Some(&idx) = group_map.get(key_buf.as_slice()) {
+                idx
+            } else {
+                let mut row = Vec::with_capacity(keep.len() + pivot_cols.len());
+                for &ki in &keep {
+                    row.push(batch.cols[ki].get_payload(r));
+                }
+                row.resize(keep.len() + pivot_cols.len(), Payload::None);
+                let idx = rows_out.len();
+                group_map.insert(key_buf.as_slice().into(), idx);
+                rows_out.push(row);
+                idx
+            };
+            if !seen_cells.insert((gi, pj)) {
+                return Err(Code::Pivot);
+            }
+            rows_out[gi][keep.len() + pj] = batch.cols[b].get_payload(r);
+        }
+    }
+
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(out_tys, batch_size.max(1));
+    let mut out = Vec::new();
+    for r in rows_out {
+        bb.push_payloads(&r);
+        if bb.is_full()
+            && let Some(full) = bb.flush()
+        {
+            out.push(full);
+        }
+    }
+    if let Some(rem) = bb.flush() {
+        out.push(rem);
+    }
+    Ok(out)
+}
+
+pub fn eval_longer_batch(
+    batch: &ColumnBatch,
+    in_ty: &TableTy,
+    out_ty: &TableTy,
+    melt_cols: &[String],
+) -> Parsed<Vec<ColumnBatch>> {
+    let idx = col_indices(in_ty, melt_cols)?;
+    let keep: Vec<usize> = (0..in_ty.fields.len())
+        .filter(|i| !idx.contains(i))
+        .collect();
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(out_tys, (batch.len * melt_cols.len()).max(1));
+    let mut out = Vec::new();
+    let mut row_buf = Vec::with_capacity(keep.len() + 2);
+    for r in 0..batch.len {
+        for (name, &ci) in melt_cols.iter().zip(&idx) {
+            row_buf.clear();
+            for &ki in &keep {
+                row_buf.push(batch.cols[ki].get_payload(r));
+            }
+            row_buf.push(Payload::Text(name.clone()));
+            row_buf.push(batch.cols[ci].get_payload(r));
+            bb.push_payloads(&row_buf);
+            if bb.is_full()
+                && let Some(full) = bb.flush()
+            {
+                out.push(full);
+            }
+        }
+    }
+    if let Some(rem) = bb.flush() {
+        out.push(rem);
+    }
+    Ok(out)
+}
+
+pub fn eval_window(
+    batches: &[ColumnBatch],
+    in_ty: &TableTy,
+    out_ty: &TableTy,
+    part_names: &[String],
+    orders: &[Order],
+    wins: &[NamedWin],
+    batch_size: usize,
+) -> Parsed<Vec<ColumnBatch>> {
+    let keys = col_indices(in_ty, part_names)?;
+    let ord_specs: Vec<(usize, bool)> = orders
+        .iter()
+        .map(|o| {
+            let name = match o {
+                Order::Asc(n) | Order::Desc(n) => n,
+            };
+            Ok((col_pos(in_ty, name)?, matches!(o, Order::Desc(_))))
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+
+    let compiled_args: Vec<Option<_>> = wins
+        .iter()
+        .map(|(_, w)| match w.arg() {
+            Some(e) => Ok(Some(compile_expr(e, &in_ty.fields)?)),
+            None => Ok(None),
+        })
+        .collect::<Parsed<Vec<_>>>()?;
+
+    let total: usize = batches.iter().map(|b| b.len).sum();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut flat_refs: Vec<(usize, usize)> = Vec::with_capacity(total);
+    let mut args: Vec<Vec<Payload>> = Vec::with_capacity(total);
+    let mut part_map: HashMap<Box<[u8]>, Vec<usize>> = HashMap::new();
+    let mut key_buf = Vec::with_capacity(64);
+
+    for (bi, b) in batches.iter().enumerate() {
+        for r in 0..b.len {
+            let mut row_args = Vec::with_capacity(wins.len());
+            for ce_opt in &compiled_args {
+                let p = match ce_opt {
+                    Some(ce) => eval_expr_row(ce, b, r)?,
+                    None => Payload::None,
+                };
+                row_args.push(p);
+            }
+            let flat_idx = flat_refs.len();
+            flat_refs.push((bi, r));
+            args.push(row_args);
+
+            key_buf.clear();
+            for &ki in &keys {
+                let _ = encode_col_key(&b.cols[ki], r, &mut key_buf);
+            }
+            part_map
+                .entry(key_buf.as_slice().into())
+                .or_default()
+                .push(flat_idx);
+        }
+    }
+
+    let mut win_results: Vec<Vec<Payload>> = vec![vec![Payload::None; wins.len()]; total];
+    let need_rank = wins.iter().any(|(_, w)| matches!(w, Win::Rank));
+    for (_, mut group) in part_map {
+        let compare_rows = |ga: usize, gb: usize| {
+            let (bi_a, ra) = flat_refs[ga];
+            let (bi_b, rb) = flat_refs[gb];
+            for &(ci, desc) in &ord_specs {
+                let ord = cmp_col_cells(
+                    &batches[bi_a].cols[ci],
+                    ra,
+                    &batches[bi_b].cols[ci],
+                    rb,
+                    desc,
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        };
+        group.sort_by(|&a, &b| compare_rows(a, b));
+        let mut rank = 1;
+        let mut sums = wins
+            .iter()
+            .map(|(_, win)| match win {
+                Win::RunningSum(e) | Win::RollingMean(e, _) => {
+                    Ok(Some((WindowSum::new(e.ty.base)?, 0usize)))
+                }
+                _ => Ok(None),
+            })
+            .collect::<Parsed<Vec<_>>>()?;
+
+        for (k, &flat_i) in group.iter().enumerate() {
+            if need_rank && k > 0 && compare_rows(group[k - 1], flat_i) != Ordering::Equal {
+                rank = k + 1;
+            }
+            for (j, (_, w)) in wins.iter().enumerate() {
+                let val = match w {
+                    Win::RowNumber => {
+                        Payload::Int((k + 1).try_into().map_err(|_| Code::Arithmetic)?)
+                    }
+                    Win::Rank => Payload::Int(rank.try_into().map_err(|_| Code::Arithmetic)?),
+                    Win::Lag(_) => {
+                        if k == 0 {
+                            Payload::None
+                        } else {
+                            args[group[k - 1]][j].clone()
+                        }
+                    }
+                    Win::Lead(_) => group
+                        .get(k + 1)
+                        .map_or(Payload::None, |&a| args[a][j].clone()),
+                    Win::RunningSum(_) => {
+                        let (sum, _) = sums[j].as_mut().ok_or(Code::Invalid)?;
+                        sum.add(&args[flat_i][j])?;
+                        sum.sum()?
+                    }
+                    Win::RollingMean(_, width) => {
+                        if *width == 0 {
+                            return Err(Code::Invalid);
+                        }
+                        let (sum, count) = sums[j].as_mut().ok_or(Code::Invalid)?;
+                        if k >= *width {
+                            let expired = &args[group[k - width]][j];
+                            sum.remove(expired)?;
+                            *count -= usize::from(*expired != Payload::None);
+                        }
+                        let next = &args[flat_i][j];
+                        sum.add(next)?;
+                        *count += usize::from(*next != Payload::None);
+                        sum.mean(*count)?
+                    }
+                };
+                win_results[flat_i][j] = val;
+            }
+        }
+    }
+
+    let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(out_tys, batch_size.max(1));
+    let mut out = Vec::new();
+    let mut row_buf = Vec::with_capacity(out_ty.fields.len());
+    for (flat_i, &(bi, r)) in flat_refs.iter().enumerate() {
+        row_buf.clear();
+        for col in &batches[bi].cols {
+            row_buf.push(col.get_payload(r));
+        }
+        row_buf.extend(win_results[flat_i].iter().cloned());
+        bb.push_payloads(&row_buf);
+        if bb.is_full()
+            && let Some(full) = bb.flush()
+        {
+            out.push(full);
+        }
+    }
+    if let Some(rem) = bb.flush() {
+        out.push(rem);
+    }
+    Ok(out)
+}

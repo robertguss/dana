@@ -1,0 +1,336 @@
+#![forbid(unsafe_code)]
+
+pub(crate) mod args;
+mod db_session;
+pub mod dry_run;
+pub mod explain;
+pub mod infer_schema;
+mod preflight;
+pub mod schema_sync;
+pub mod sinks;
+
+pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
+pub use args::{
+    RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args, parse_source_args,
+};
+
+use crate::db::DbBinding;
+use crate::ffi::SecretBuf;
+use crate::formats::StreamSinks;
+use crate::formats::fs_safe::{FileIdentity, HostFs};
+use crate::formats::parquet::ParquetCompression;
+use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
+use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::optimize::ParquetScanOpt;
+use crate::vm::stream::VmError;
+use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
+use dana_core::frontend::check_source_with_export;
+use dana_core::host::lock::{EntryLock, SchemaLock};
+use dana_core::host::sanitize_display;
+use dana_core::ir::fixtures::sink_steps;
+use dana_core::ir::integrity::job_outcome;
+use dana_core::ir::{Adapter, Destination, Op, Program, Source};
+use db_session::{DbReadSessions, DbTableTarget};
+use preflight::{
+    PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
+};
+use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write};
+use std::rc::Rc;
+
+pub fn run_cli(rest: &[String]) -> Result<(), String> {
+    let cfg = parse_run_args(rest)?;
+    let out = run_with_config(&cfg)?;
+    if !out.is_empty() {
+        io::stdout()
+            .write_all(out.as_bytes())
+            .map_err(|e| format!("write error: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
+    run_with_config_opts(cfg, true)
+}
+
+pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
+    let bytes = fs::read(&cfg.file)
+        .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
+    let unit = check_source_with_export(&bytes, &cfg.policy, cfg.lock.as_ref(), cfg.allow_export)
+        .map_err(|d| {
+        let txt = std::str::from_utf8(&bytes).ok();
+        d.render(txt)
+    })?;
+
+    let is_protected =
+        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
+    if is_protected && !cfg.allow_export {
+        return Err("export denied: regulated job requires --allow-export".into());
+    }
+    validate_supported_adapters(&unit.program, cfg)?;
+    let res = execute_checked(cfg, &unit.program, is_protected, enable_pushdown);
+    match res {
+        Ok(out) => Ok(out),
+        Err(msg) => {
+            if is_protected {
+                Err("execution failed (protected transcript withheld)".into())
+            } else {
+                Err(sanitize_display(&msg))
+            }
+        }
+    }
+}
+
+struct PreflightEnv<'a> {
+    program: &'a Program,
+    fs_host: Option<HostFs>,
+    lock: Option<&'a SchemaLock>,
+    db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    sqlite_read_ids: BTreeSet<FileIdentity>,
+    secrets: BTreeMap<String, Rc<SecretBuf>>,
+    parquet_compression: ParquetCompression,
+    is_protected: bool,
+    plan_analysis: Option<PlanAnalysis>,
+    db_sessions: DbReadSessions,
+    pending: Rc<RefCell<PendingCommits>>,
+}
+
+fn prepare_runtime_env<'a>(
+    cfg: &'a RunConfig,
+    program: &'a Program,
+    is_protected: bool,
+    enable_pushdown: bool,
+) -> Result<PreflightEnv<'a>, String> {
+    let PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
+    } = prepare_resources(program, cfg, false)?;
+
+    let mut sqlite_read_ids = BTreeSet::new();
+    for step in sink_steps(program) {
+        if let Op::Read(src_idx, _) = program.plans[step].1
+            && let Adapter::Db(conn, _) = &program.sources[src_idx].ty.0
+            && let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
+        {
+            sqlite_read_ids.insert(*id);
+        }
+    }
+    let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
+    let pending = Rc::new(RefCell::new(PendingCommits::new(program.sinks.len())));
+    Ok(PreflightEnv {
+        program,
+        fs_host,
+        lock: cfg.lock.as_ref(),
+        db_resolved,
+        sqlite_read_ids,
+        secrets,
+        parquet_compression: cfg.parquet_compression,
+        is_protected,
+        plan_analysis,
+        db_sessions: DbReadSessions::default(),
+        pending,
+    })
+}
+
+fn execute_checked(
+    cfg: &RunConfig,
+    program: &Program,
+    is_protected: bool,
+    enable_pushdown: bool,
+) -> Result<String, String> {
+    let mut env = prepare_runtime_env(cfg, program, is_protected, enable_pushdown)?;
+    let pending = Rc::clone(&env.pending);
+    let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
+    if let Err(err) = exec_res {
+        pending.borrow_mut().rollback_and_cleanup();
+        return Err(err.into_message());
+    }
+    let pending_owned = Rc::clone(&env.pending);
+    drop(env);
+    let taken = {
+        let mut guard = pending_owned.borrow_mut();
+        let placeholder = PendingCommits::new(0);
+        std::mem::replace(&mut *guard, placeholder)
+    };
+    taken.commit_all(is_protected)
+}
+
+impl LiveHost for PreflightEnv<'_> {
+    fn read_source(
+        &self,
+        source_idx: usize,
+        source: &Source,
+        opt: &ParquetScanOpt,
+        callbacks: SourceCallbacks<'_>,
+    ) -> Result<(), VmError> {
+        let cb_err: RefCell<Option<VmError>> = RefCell::new(None);
+        let mut on_ok = callbacks.on_ok;
+        let mut on_bad = callbacks.on_bad;
+        let collect_ok = on_ok.is_some();
+        let collect_bad = on_bad.is_some();
+
+        let mut forward_ok = |batch: ColumnBatch| -> Result<(), String> {
+            if let Some(ref mut cb) = on_ok
+                && let Err(e) = cb(batch)
+            {
+                let msg = e.clone().into_message();
+                *cb_err.borrow_mut() = Some(e);
+                return Err(msg);
+            }
+            Ok(())
+        };
+        let mut forward_bad = |batch: ColumnBatch| -> Result<(), String> {
+            if let Some(ref mut cb) = on_bad
+                && let Err(e) = cb(batch)
+            {
+                let msg = e.clone().into_message();
+                *cb_err.borrow_mut() = Some(e);
+                return Err(msg);
+            }
+            Ok(())
+        };
+
+        let mut sinks = StreamSinks {
+            collect_ok,
+            collect_bad,
+            on_ok: &mut forward_ok,
+            on_bad: &mut forward_bad,
+        };
+
+        let res = match &source.ty.0 {
+            Adapter::File(rel) => {
+                let host = self
+                    .fs_host
+                    .as_ref()
+                    .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
+                read_file_source(host, rel, source, opt, &mut sinks)
+            }
+            Adapter::Db(conn, table) => {
+                let Some((binding, _)) = self.db_resolved.get(conn) else {
+                    return Err(VmError::Host(format!("missing DB binding for '{conn}'")));
+                };
+                let Some(entry_lock) = self.lock.and_then(|l| l.lookup_db(conn, table)) else {
+                    return Err(VmError::Host(format!(
+                        "missing schema.lock entry for '{conn}.{table}'"
+                    )));
+                };
+                self.db_sessions.read_source(
+                    source_idx,
+                    DbTableTarget {
+                        conn_name: conn,
+                        table,
+                        binding,
+                        lock: entry_lock,
+                    },
+                    source,
+                    sinks.on_ok,
+                )
+            }
+        };
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(cb_err.into_inner().unwrap_or(VmError::Host(msg))),
+        }
+    }
+
+    fn open_sink(&mut self, sink_idx: usize) -> Result<Box<dyn LiveSinkWriter>, VmError> {
+        let sink = self
+            .program
+            .sinks
+            .get(sink_idx)
+            .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
+        let (db_resolved, defer_sqlite_write): (Option<(&DbBinding, &EntryLock)>, bool) =
+            if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
+                let (binding, maybe_id) = self
+                    .db_resolved
+                    .get(conn)
+                    .ok_or_else(|| VmError::Host(format!("missing DB binding for '{conn}'")))?;
+                let lock = self
+                    .lock
+                    .and_then(|l| l.lookup_db(conn, table))
+                    .ok_or_else(|| {
+                        VmError::Host(format!("missing schema.lock entry for '{conn}.{table}'"))
+                    })?;
+                let defer = matches!(binding, DbBinding::SqlitePath(_))
+                    && maybe_id.is_some_and(|id| self.sqlite_read_ids.contains(&id));
+                if defer {
+                    self.db_sessions
+                        .verify_table(conn, binding, table, lock)
+                        .map_err(VmError::Host)?;
+                }
+                (Some((binding, lock)), defer)
+            } else {
+                (None, false)
+            };
+        let open_ctx = SinkOpenCtx {
+            fs_host: self.fs_host.as_ref(),
+            parquet_compression: self.parquet_compression,
+            is_protected: self.is_protected,
+            defer_sqlite_write,
+            pending: Rc::clone(&self.pending),
+        };
+        let w = RuntimeSinkWriter::open(sink_idx, sink, db_resolved, &open_ctx)?;
+        Ok(Box::new(w))
+    }
+
+    fn secret(&self, key_name: &str) -> Option<Rc<SecretBuf>> {
+        self.secrets.get(key_name).cloned()
+    }
+
+    fn sql_plan(&self) -> Option<&PlanAnalysis> {
+        self.plan_analysis.as_ref()
+    }
+
+    fn execute_sql_group(
+        &self,
+        group: &SqlGroup,
+        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        let Some((binding, _)) = self.db_resolved.get(&group.db_conn) else {
+            return Err(VmError::Host(format!(
+                "missing DB binding for '{}'",
+                group.db_conn
+            )));
+        };
+        let mut locks: Vec<(&str, &EntryLock)> = Vec::with_capacity(group.tables.len());
+        for (tbl, _) in &group.tables {
+            let entry_lock = self
+                .lock
+                .and_then(|l| l.lookup_db(&group.db_conn, tbl))
+                .ok_or_else(|| {
+                    VmError::Host(format!(
+                        "missing schema.lock entry for '{}.{tbl}'",
+                        group.db_conn
+                    ))
+                })?;
+            locks.push((tbl.as_str(), entry_lock));
+        }
+
+        let cb_err: RefCell<Option<VmError>> = RefCell::new(None);
+        let mut forward = |batch: ColumnBatch| -> Result<(), String> {
+            if let Err(e) = on_batch(batch) {
+                let msg = e.clone().into_message();
+                *cb_err.borrow_mut() = Some(e);
+                return Err(msg);
+            }
+            Ok(())
+        };
+
+        let res = self.db_sessions.execute_sql_group(
+            binding,
+            &locks,
+            &self.program.sources,
+            group,
+            &mut forward,
+        );
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(cb_err.into_inner().unwrap_or(VmError::Host(msg))),
+        }
+    }
+}

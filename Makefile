@@ -27,13 +27,13 @@ formal: lean-bin
 oracle: lean-bin
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
-	cargo clippy --locked --all-targets -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-	cargo test --locked --all-targets
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+	cargo test --workspace --locked --all-targets
 
 frontend: grammar
-	cargo build --locked --bin dana
-	DANA_REQUIRE_BISON=1 cargo test --locked --test frontend_grammar
+	cargo build --locked -p dana-exec --bin dana
+	DANA_REQUIRE_BISON=1 cargo test --locked -p dana-core --test frontend_grammar
 	mkdir -p build
 	./target/debug/dana guide > /dev/null
 	set -e; for f in examples/expenses.dana examples/enrollment_report.dana examples/registrar_sync.dana; do \
@@ -52,32 +52,32 @@ check-phase2: grammar formal oracle frontend
 check-phase3: lean-bin
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
-	cargo clippy --locked --all-targets -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-	cargo test --locked --test ffi_smoke
-	cargo test --locked --test codec_interop
-	cargo test --locked --test fuzz_parsers
-	cargo test --locked --test vm_differential
-	cargo test --locked --test run_e2e
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+	cargo test --locked -p dana-exec --test ffi_smoke
+	cargo test --locked -p dana-exec --test codec_interop
+	cargo test --locked -p dana-exec --test fuzz_parsers
+	cargo test --locked -p dana-exec --test vm_differential
+	cargo test --locked -p dana-exec --test run_e2e
 	python3 -B tests/bench_streaming.py
 
 check-phase4: lean-bin
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
-	cargo clippy --locked --all-targets -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-	cargo test --locked --test postgres_driver
-	cargo test --locked --test postgres_security
-	cargo test --locked --test db_differential
-	cargo test --locked --test schema_tools
-	cargo test --locked --test preview_leaks
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+	cargo test --locked -p dana-exec --test postgres_driver
+	cargo test --locked -p dana-exec --test postgres_security
+	cargo test --locked -p dana-exec --test db_differential
+	cargo test --locked -p dana-exec --test schema_tools
+	cargo test --locked -p dana-exec --test preview_leaks
 
 check-phase5: lean-bin
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
-	cargo clippy --locked --all-targets -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-	cargo build --locked --bin dana
-	cargo test --locked --test mcp_firewall
-	cargo test --locked --test pilots_wts
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+	cargo build --locked -p dana-exec --bin dana
+	cargo test --locked -p dana-exec --test mcp_firewall
+	cargo test --locked -p dana-exec --test pilots_wts
 	python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
