@@ -171,7 +171,9 @@ fn format_native_type(nt: NativeType) -> String {
     let base = native_type_spelling(nt);
     match nt {
         NativeType::NumericSized { precision, scale } => format!("{base}({precision},{scale})"),
-        NativeType::TimestamptzSized(precision) => format!("{base}({precision})"),
+        NativeType::TimestamptzSized(precision) | NativeType::TimestampSized(precision) => {
+            format!("{base}({precision})")
+        }
         NativeType::TextSized(max_len) => format!("{base}({max_len})"),
         _ => base.to_owned(),
     }

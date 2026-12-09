@@ -182,6 +182,7 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
         root: None,
         db_bindings: dbs.clone(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -234,6 +235,7 @@ sink bad = db_upsert(App, "dst_missing_req", key: .id, allows: []) from wide
         root: None,
         db_bindings: dbs.clone(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -293,6 +295,7 @@ sink bad = db_upsert(App, "active_items", key: .id, allows: []) from wide
         root: None,
         db_bindings: dbs.clone(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -661,6 +664,7 @@ sink dst = db_upsert(Pg, "upsert_ts", key: .id, allows: []) from to_write
         root: None,
         db_bindings: pg_dbs,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
