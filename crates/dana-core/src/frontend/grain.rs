@@ -53,7 +53,9 @@ pub fn first_expr_cause(
                     return Some(c.clone());
                 }
             }
-            Term::If(c, a, b) => stack.extend([b.as_ref(), a.as_ref(), c.as_ref()]),
+            Term::If(c, a, b) | Term::Ter(_, c, a, b) => {
+                stack.extend([b.as_ref(), a.as_ref(), c.as_ref()])
+            }
             Term::Un(_, x) | Term::Bucket(x, _) | Term::Round(x, _) => stack.push(x),
             Term::Bin(_, a, b) => stack.extend([b.as_ref(), a.as_ref()]),
             Term::Interpolate(_, parts) => {
@@ -82,7 +84,7 @@ pub fn explain_non_additive_expr(expr: &Expr) -> &'static str {
                 }
                 stack.extend([b.as_ref(), a.as_ref()]);
             }
-            Term::If(c, a, b) => {
+            Term::If(c, a, b) | Term::Ter(_, c, a, b) => {
                 let mut combined = c.grain.origins.clone();
                 combined.extend_from_slice(&a.grain.origins);
                 combined.extend_from_slice(&b.grain.origins);

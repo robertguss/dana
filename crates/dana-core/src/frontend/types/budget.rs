@@ -180,7 +180,9 @@ pub(super) fn expanded_metrics(expr: &IrExpr, span: Span) -> Result<(usize, usiz
         let next = depth + 1;
         match &node.term {
             Term::Lit(_) | Term::Field(_) => (),
-            Term::If(c, a, b) => pending.extend([(c.as_ref(), next), (a, next), (b, next)]),
+            Term::If(c, a, b) | Term::Ter(_, c, a, b) => {
+                pending.extend([(c.as_ref(), next), (a, next), (b, next)])
+            }
             Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => pending.push((a, next)),
             Term::Bin(_, a, b) => pending.extend([(a.as_ref(), next), (b, next)]),
             Term::Interpolate(_, parts) => pending.extend(parts.iter().map(|p| (&p.0, next))),

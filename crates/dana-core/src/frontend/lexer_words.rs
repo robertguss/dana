@@ -6,17 +6,21 @@ impl TokenKind {
         matches!(
             self,
             Self::Id(_)
+                | Self::Abs
                 | Self::Allows
                 | Self::AntiJoin
                 | Self::Asc
                 | Self::Bad
                 | Self::Bucket
+                | Self::Ceil
                 | Self::Coarsen
                 | Self::Columns
                 | Self::Contains
                 | Self::Count
                 | Self::CountDistinct
                 | Self::CountIf
+                | Self::DatePart
+                | Self::Day
                 | Self::Db
                 | Self::DbUpsert
                 | Self::Declassify
@@ -25,13 +29,19 @@ impl TokenKind {
                 | Self::Desc
                 | Self::Distinct
                 | Self::DistinctBy
+                | Self::Dow
                 | Self::Drop
                 | Self::Empty
+                | Self::EndsWith
+                | Self::ExtraColumns
                 | Self::FakeDb
                 | Self::FakeFile
                 | Self::FakeSecret
                 | Self::FileKw
+                | Self::Floor
                 | Self::GroupBy
+                | Self::Hour
+                | Self::Ignore
                 | Self::JoinMany
                 | Self::JoinManyToOne
                 | Self::JoinOne
@@ -40,6 +50,7 @@ impl TokenKind {
                 | Self::LeftJoinMany
                 | Self::LeftJoinManyToOne
                 | Self::LeftJoinOne
+                | Self::Len
                 | Self::Limit
                 | Self::Lower
                 | Self::Mask
@@ -48,6 +59,7 @@ impl TokenKind {
                 | Self::Median
                 | Self::Min
                 | Self::Mode
+                | Self::Month
                 | Self::Names
                 | Self::OkKw
                 | Self::On
@@ -58,10 +70,13 @@ impl TokenKind {
                 | Self::PivotWider
                 | Self::Private
                 | Self::Pseudonymize
+                | Self::Quarantine
                 | Self::Rank
                 | Self::Reason
                 | Self::Redact
+                | Self::Reject
                 | Self::Rename
+                | Self::Replace
                 | Self::RollingMean
                 | Self::RoundTo
                 | Self::RowNumber
@@ -71,7 +86,10 @@ impl TokenKind {
                 | Self::Select
                 | Self::SemiJoin
                 | Self::Shuffle
+                | Self::Slice
                 | Self::Sort
+                | Self::Split
+                | Self::StartsWith
                 | Self::Stddev
                 | Self::Stdout
                 | Self::Sum
@@ -80,12 +98,20 @@ impl TokenKind {
                 | Self::SuppressSmallGroups
                 | Self::ToDecimal
                 | Self::Trim
+                | Self::TryParseBool
+                | Self::TryParseDate
+                | Self::TryParseDecimal
+                | Self::TryParseFloat
+                | Self::TryParseInt
+                | Self::TryParseTimestamp
                 | Self::Union
+                | Self::Upper
                 | Self::ValidateToken
                 | Self::Values
                 | Self::Variance
                 | Self::Version
                 | Self::Window
+                | Self::Year
         )
     }
 
@@ -105,7 +131,16 @@ impl TokenKind {
         self.is_name()
             && !matches!(
                 self,
-                Self::Bucket | Self::Coarsen | Self::ValidateToken | Self::ToDecimal
+                Self::Bucket
+                    | Self::Coarsen
+                    | Self::ValidateToken
+                    | Self::ToDecimal
+                    | Self::TryParseBool
+                    | Self::TryParseDate
+                    | Self::TryParseDecimal
+                    | Self::TryParseFloat
+                    | Self::TryParseInt
+                    | Self::TryParseTimestamp
             )
     }
 }
@@ -113,6 +148,7 @@ impl TokenKind {
 pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
     use TokenKind::*;
     Some(match word {
+        "abs" => Abs,
         "allows" => Allows,
         "and" => And,
         "anti_join" => AntiJoin,
@@ -123,13 +159,16 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "Bool" => TyBool,
         "bucket" => Bucket,
         "Bytes" => TyBytes,
+        "ceil" => Ceil,
         "coarsen" => Coarsen,
         "columns" => Columns,
         "contains" => Contains,
         "count" => Count,
         "count_distinct" => CountDistinct,
         "count_if" => CountIf,
+        "date" => DatePart,
         "Date" => TyDate,
+        "day" => Day,
         "db" => Db,
         "db_upsert" => DbUpsert,
         "Decimal" => TyDecimal,
@@ -139,20 +178,26 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "desc" => Desc,
         "distinct" => Distinct,
         "distinct_by" => DistinctBy,
+        "dow" => Dow,
         "drop" => Drop,
         "Duration" => TyDuration,
         "else" => Else,
         "empty" => Empty,
+        "ends_with" => EndsWith,
+        "extra_columns" => ExtraColumns,
         "fake_db" => FakeDb,
         "fake_file" => FakeFile,
         "fake_secret" => FakeSecret,
         "false" => False,
         "file" => FileKw,
         "Float" => TyFloat,
+        "floor" => Floor,
         "fn" => Fn,
         "from" => From,
         "group_by" => GroupBy,
+        "hour" => Hour,
         "if" => If,
+        "ignore" => Ignore,
         "Int" => TyInt,
         "join_many" => JoinMany,
         "join_many_to_one" => JoinManyToOne,
@@ -163,6 +208,7 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "left_join_many" => LeftJoinMany,
         "left_join_many_to_one" => LeftJoinManyToOne,
         "left_join_one" => LeftJoinOne,
+        "len" => Len,
         "limit" => Limit,
         "lower" => Lower,
         "mask" => Mask,
@@ -171,6 +217,7 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "median" => Median,
         "min" => Min,
         "mode" => Mode,
+        "month" => Month,
         "names" => Names,
         "none" => NoneKw,
         "not" => Not,
@@ -185,10 +232,13 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "pivot_wider" => PivotWider,
         "private" => Private,
         "pseudonymize" => Pseudonymize,
+        "quarantine" => Quarantine,
         "rank" => Rank,
         "reason" => Reason,
         "redact" => Redact,
+        "reject" => Reject,
         "rename" => Rename,
+        "replace" => Replace,
         "rolling_mean" => RollingMean,
         "round_to" => RoundTo,
         "row_number" => RowNumber,
@@ -200,8 +250,11 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "semi_join" => SemiJoin,
         "shuffle" => Shuffle,
         "sink" => Sink,
+        "slice" => Slice,
         "sort" => Sort,
         "source" => Source,
+        "split" => Split,
+        "starts_with" => StartsWith,
         "stddev" => Stddev,
         "stdout" => Stdout,
         "sum" => Sum,
@@ -217,14 +270,22 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "to_decimal" => ToDecimal,
         "trim" => Trim,
         "true" => True,
+        "try_parse_bool" => TryParseBool,
+        "try_parse_date" => TryParseDate,
+        "try_parse_decimal" => TryParseDecimal,
+        "try_parse_float" => TryParseFloat,
+        "try_parse_int" => TryParseInt,
+        "try_parse_timestamp" => TryParseTimestamp,
         "union" => Union,
         "untrusted" => Untrusted,
+        "upper" => Upper,
         "validate_token" => ValidateToken,
         "values" => Values,
         "variance" => Variance,
         "version" => Version,
         "where" => Where,
         "window" => Window,
+        "year" => Year,
         _ => return None,
     })
 }

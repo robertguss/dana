@@ -7,7 +7,9 @@ use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use dana_core::host::sanitize_display;
 use dana_core::ir::integrity::{job_outcome, residual_outcome};
-use dana_core::ir::{Adapter, Destination, Field, Label, Op, Program, Risk, Trust, hex};
+use dana_core::ir::{
+    Adapter, Destination, ExtraColumns, Field, Label, Op, Program, Risk, Trust, Wire, hex,
+};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
@@ -81,7 +83,14 @@ fn render_explain(
         for (si, src) in program.sources.iter().enumerate() {
             let adapter = match &src.ty.0 {
                 Adapter::Db(conn, tbl) => format!("db({conn}, \"{}\")", sanitize_display(tbl)),
-                Adapter::File(path) => format!("file(\"{}\")", sanitize_display(path)),
+                Adapter::File(path, extra) => match extra {
+                    ExtraColumns::Reject => format!("file(\"{}\")", sanitize_display(path)),
+                    ExtraColumns::Ignore | ExtraColumns::Quarantine => format!(
+                        "file(\"{}\", extra_columns: {})",
+                        sanitize_display(path),
+                        extra.render()
+                    ),
+                },
             };
             let keys = fmt_keys(&src.keys);
             let _ = writeln!(

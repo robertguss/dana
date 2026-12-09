@@ -197,7 +197,7 @@ fn collect_expr_cols(e: &Expr, out: &mut BTreeSet<String>) {
         Term::Field(n) => {
             out.insert(n.clone());
         }
-        Term::If(c, t, f) => {
+        Term::If(c, t, f) | Term::Ter(_, c, t, f) => {
             collect_expr_cols(c, out);
             collect_expr_cols(t, out);
             collect_expr_cols(f, out);

@@ -24,7 +24,7 @@ pub fn verify_destination_locks(
         .sources
         .iter()
         .filter_map(|s| match &s.ty.0 {
-            Adapter::File(path) => Some(path.as_str()),
+            Adapter::File(path, _) => Some(path.as_str()),
             _ => None,
         })
         .collect();
@@ -108,7 +108,7 @@ pub(super) fn check_diagnostic(
             match err {
                 CheckErr::ReadDenied => {
                     let target = match &source.ty.0 {
-                        Adapter::File(path) => format!("file \"{path}\""),
+                        Adapter::File(path, _) => format!("file \"{path}\""),
                         Adapter::Db(conn, table) => format!("db {conn} \"{table}\""),
                     };
                     Diagnostic::new(

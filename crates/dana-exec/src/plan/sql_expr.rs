@@ -125,7 +125,8 @@ impl SqlGen {
                 let sa = self.compile_expr(a)?;
                 match op {
                     Unary::Not => Ok(format!("(NOT ({sa}))")),
-                    Unary::Neg => Ok(format!("(-({sa}))")),
+                    Unary::Neg if a.ty.base != Base::Duration => Ok(format!("(-({sa}))")),
+                    Unary::Neg => Err("Duration negation not pushable".to_owned()),
                     Unary::Trim => match self.dialect {
                         SqlDialect::Sqlite => Ok(format!(
                             "TRIM(({sa}), ' ' || char(9) || char(10) || char(13))"
@@ -146,7 +147,24 @@ impl SqlGen {
                         }
                     },
                     Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
-                    Unary::ValidateToken => Err("validate_token not pushable".to_owned()),
+                    Unary::ValidateToken
+                    | Unary::Upper
+                    | Unary::Len
+                    | Unary::Year
+                    | Unary::Month
+                    | Unary::Day
+                    | Unary::Hour
+                    | Unary::Dow
+                    | Unary::ToDate
+                    | Unary::Abs
+                    | Unary::Floor
+                    | Unary::Ceil
+                    | Unary::TryParseInt
+                    | Unary::TryParseDecimal
+                    | Unary::TryParseFloat
+                    | Unary::TryParseBool
+                    | Unary::TryParseDate
+                    | Unary::TryParseTimestamp => Err("unary operator not pushable".to_owned()),
                 }
             }
             Term::Bin(op, a, b) => match op {
@@ -202,6 +220,11 @@ impl SqlGen {
                     }
                 }
                 Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => {
+                    if !matches!(a.ty.base, Base::Int | Base::Decimal | Base::Float)
+                        || a.ty.base != b.ty.base
+                    {
+                        return Err("temporal arithmetic not pushable".to_owned());
+                    }
                     let sa = self.compile_expr(a)?;
                     let sb = self.compile_expr(b)?;
                     let sym = match op {
@@ -213,8 +236,11 @@ impl SqlGen {
                     };
                     Ok(format!("(({sa}) {sym} ({sb}))"))
                 }
+                Binary::Mod | Binary::StartsWith | Binary::EndsWith => {
+                    Err("binary operator not pushable".to_owned())
+                }
             },
-            Term::Interpolate(..) | Term::Bucket(..) | Term::Round(..) => {
+            Term::Ter(..) | Term::Interpolate(..) | Term::Bucket(..) | Term::Round(..) => {
                 Err("expression not pushable to SQL".to_owned())
             }
         }

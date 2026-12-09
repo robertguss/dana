@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 use super::ast::*;
-use crate::ir::{Arm, Base, Kind, Mode, ScalarTy};
+use crate::ir::{Arm, Base, ExtraColumns, Kind, Mode, ScalarTy};
 use std::fmt::Write;
+
+#[path = "format_expr.rs"]
+mod expr;
+pub(crate) use expr::fmt_expr;
 
 pub fn format_program(program: &Program) -> String {
     let mut out = String::new();
@@ -58,8 +62,21 @@ fn format_source(s: &SourceDecl, out: &mut String) {
         InputSpec::Db { conn, table, .. } => {
             let _ = write!(out, "db({}, {})", conn.name, fmt_str(table));
         }
-        InputSpec::File { path, .. } => {
-            let _ = write!(out, "file({})", fmt_str(path));
+        InputSpec::File {
+            path,
+            extra_columns,
+            ..
+        } => {
+            let _ = write!(out, "file({}", fmt_str(path));
+            if let Some(mode) = extra_columns {
+                let m = match mode {
+                    ExtraColumns::Reject => "reject",
+                    ExtraColumns::Ignore => "ignore",
+                    ExtraColumns::Quarantine => "quarantine",
+                };
+                let _ = write!(out, ", extra_columns: {m}");
+            }
+            out.push(')');
         }
     }
     let _ = write!(out, " as {}", s.schema.name);
@@ -453,7 +470,7 @@ pub(crate) fn fmt_str(s: &str) -> String {
     out
 }
 
-fn fmt_str_inner(s: &str, out: &mut String) {
+pub(super) fn fmt_str_inner(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     for (idx, ch) in s.char_indices() {
         match ch {
@@ -464,208 +481,6 @@ fn fmt_str_inner(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '$' if bytes.get(idx + 1) == Some(&b'{') => out.push_str("\\$"),
             _ => out.push(ch),
-        }
-    }
-}
-
-fn strip_parens(mut e: &Expr) -> &Expr {
-    while let ExprKind::Paren(inner) = &e.kind {
-        e = inner;
-    }
-    e
-}
-
-fn prec(e: &Expr) -> u8 {
-    match &strip_parens(e).kind {
-        ExprKind::Bin(op, ..) => match op {
-            BinOp::Coalesce => 0,
-            BinOp::Or => 1,
-            BinOp::And => 2,
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
-            BinOp::Add | BinOp::Sub => 4,
-            BinOp::Mul | BinOp::Div => 5,
-        },
-        ExprKind::Un(UnOp::Not, _) => 7,
-        ExprKind::Un(UnOp::Neg, _) => 8,
-        ExprKind::Method(..) => 9,
-        _ => 10,
-    }
-}
-
-pub(crate) fn fmt_expr(e: &Expr) -> String {
-    let mut out = String::new();
-    write_expr_min(e, 0, &mut out);
-    out
-}
-
-fn write_expr_min(root: &Expr, root_min_prec: u8, out: &mut String) {
-    enum Step<'a> {
-        Visit(&'a Expr, u8),
-        Raw(&'a str),
-        Esc(&'a str),
-    }
-    let mut stack = vec![Step::Visit(root, root_min_prec)];
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Raw(s) => out.push_str(s),
-            Step::Esc(s) => fmt_str_inner(s, out),
-            Step::Visit(e, min_prec) => {
-                let core = strip_parens(e);
-                let p = prec(core);
-                let wrap = p < min_prec;
-                if wrap {
-                    stack.push(Step::Raw(")"));
-                }
-                match &core.kind {
-                    ExprKind::Lit(lit) => match lit {
-                        Lit::Int(s) | Lit::Decimal(s) => stack.push(Step::Raw(s)),
-                        Lit::Float(s) => {
-                            stack.push(Step::Raw("f"));
-                            stack.push(Step::Raw(s));
-                        }
-                        Lit::Str(s) => {
-                            stack.push(Step::Raw("\""));
-                            stack.push(Step::Esc(s));
-                            stack.push(Step::Raw("\""));
-                        }
-                        Lit::Bool(true) => stack.push(Step::Raw("true")),
-                        Lit::Bool(false) => stack.push(Step::Raw("false")),
-                        Lit::None => stack.push(Step::Raw("none")),
-                        Lit::Typed(base, payload) => {
-                            let name = match base {
-                                Base::Bytes => "Bytes",
-                                Base::Date => "Date",
-                                Base::Timestamp => "Timestamp",
-                                Base::Duration => "Duration",
-                                _ => "",
-                            };
-                            stack.push(Step::Raw("\")"));
-                            stack.push(Step::Esc(payload));
-                            stack.push(Step::Raw("(\""));
-                            stack.push(Step::Raw(name));
-                        }
-                    },
-                    ExprKind::Var(n) => stack.push(Step::Raw(n)),
-                    ExprKind::Field(n) => {
-                        stack.push(Step::Raw(n));
-                        stack.push(Step::Raw("."));
-                    }
-                    ExprKind::Paren(_) => {}
-                    ExprKind::Call(name, args) => {
-                        stack.push(Step::Raw(")"));
-                        for (idx, arg) in args.iter().enumerate().rev() {
-                            stack.push(Step::Visit(arg, 0));
-                            if idx > 0 {
-                                stack.push(Step::Raw(", "));
-                            }
-                        }
-                        stack.push(Step::Raw("("));
-                        stack.push(Step::Raw(name));
-                    }
-                    ExprKind::If(c, a, b) => {
-                        stack.push(Step::Raw(" }"));
-                        stack.push(Step::Visit(b, 0));
-                        stack.push(Step::Raw(" } else { "));
-                        stack.push(Step::Visit(a, 0));
-                        stack.push(Step::Raw(" { "));
-                        stack.push(Step::Visit(c, 0));
-                        stack.push(Step::Raw("if "));
-                    }
-                    ExprKind::Interpolate(prefix, parts) => {
-                        stack.push(Step::Raw("\""));
-                        for (x, suffix) in parts.iter().rev() {
-                            stack.push(Step::Esc(suffix));
-                            stack.push(Step::Raw("}"));
-                            stack.push(Step::Visit(x, 0));
-                            stack.push(Step::Raw("${"));
-                        }
-                        stack.push(Step::Esc(prefix));
-                        stack.push(Step::Raw("\""));
-                    }
-                    ExprKind::Bucket(x, w) => {
-                        stack.push(Step::Raw(")"));
-                        stack.push(Step::Raw(&w.raw));
-                        stack.push(Step::Raw(", "));
-                        stack.push(Step::Visit(x, 0));
-                        stack.push(Step::Raw("bucket("));
-                    }
-                    ExprKind::Coarsen(x) => {
-                        stack.push(Step::Raw(")"));
-                        stack.push(Step::Visit(x, 0));
-                        stack.push(Step::Raw("coarsen("));
-                    }
-                    ExprKind::ValidateToken(x) => {
-                        stack.push(Step::Raw(")"));
-                        stack.push(Step::Visit(x, 0));
-                        stack.push(Step::Raw("validate_token("));
-                    }
-                    ExprKind::ToDecimal(x) => {
-                        stack.push(Step::Raw(")"));
-                        stack.push(Step::Visit(x, 0));
-                        stack.push(Step::Raw("to_decimal("));
-                    }
-                    ExprKind::Method(recv, m) => {
-                        match m {
-                            MethodKind::Trim => stack.push(Step::Raw(".trim")),
-                            MethodKind::Lower => stack.push(Step::Raw(".lower")),
-                            MethodKind::Empty => stack.push(Step::Raw(".empty")),
-                            MethodKind::Contains(arg) => {
-                                stack.push(Step::Raw(")"));
-                                stack.push(Step::Visit(arg, 0));
-                                stack.push(Step::Raw(".contains("));
-                            }
-                            MethodKind::RoundTo(s) => {
-                                stack.push(Step::Raw(")"));
-                                stack.push(Step::Raw(&s.raw));
-                                stack.push(Step::Raw(".round_to("));
-                            }
-                        }
-                        stack.push(Step::Visit(recv, 9));
-                    }
-                    ExprKind::Un(UnOp::Neg, x) => {
-                        let neg_paren = matches!(x.kind, ExprKind::Paren(_))
-                            && matches!(
-                                strip_parens(x).kind,
-                                ExprKind::Lit(Lit::Int(_) | Lit::Decimal(_) | Lit::Float(_))
-                            );
-                        if neg_paren {
-                            stack.push(Step::Raw(")"));
-                            stack.push(Step::Visit(x, 9));
-                            stack.push(Step::Raw("-("));
-                        } else {
-                            stack.push(Step::Visit(x, 9));
-                            stack.push(Step::Raw("-"));
-                        }
-                    }
-                    ExprKind::Un(UnOp::Not, x) => {
-                        stack.push(Step::Visit(x, 7));
-                        stack.push(Step::Raw("not "));
-                    }
-                    ExprKind::Bin(op, a, b) => {
-                        let (sym, l_min, r_min) = match op {
-                            BinOp::Coalesce => (" ?? ", 1, 0),
-                            BinOp::Or => (" or ", 1, 2),
-                            BinOp::And => (" and ", 2, 3),
-                            BinOp::Eq => (" == ", 4, 4),
-                            BinOp::Ne => (" != ", 4, 4),
-                            BinOp::Lt => (" < ", 4, 4),
-                            BinOp::Le => (" <= ", 4, 4),
-                            BinOp::Gt => (" > ", 4, 4),
-                            BinOp::Ge => (" >= ", 4, 4),
-                            BinOp::Add => (" + ", 4, 5),
-                            BinOp::Sub => (" - ", 4, 5),
-                            BinOp::Mul => (" * ", 5, 7),
-                            BinOp::Div => (" / ", 5, 7),
-                        };
-                        stack.push(Step::Visit(b, r_min));
-                        stack.push(Step::Raw(sym));
-                        stack.push(Step::Visit(a, l_min));
-                    }
-                }
-                if wrap {
-                    stack.push(Step::Raw("("));
-                }
-            }
         }
     }
 }

@@ -8,6 +8,7 @@ enum Frame {
     If,
     Un(Unary),
     Bin(Binary),
+    Ter(Ternary),
     Bucket,
     Round,
     Parts(String, Vec<(Expr, String)>),
@@ -33,6 +34,12 @@ impl Wire for Expr {
                         "if" => stack.extend([Frame::If, Frame::Start, Frame::Start, Frame::Start]),
                         "un" => stack.extend([Frame::Un(r.read()?), Frame::Start]),
                         "bin" => stack.extend([Frame::Bin(r.read()?), Frame::Start, Frame::Start]),
+                        "ter" => stack.extend([
+                            Frame::Ter(r.read()?),
+                            Frame::Start,
+                            Frame::Start,
+                            Frame::Start,
+                        ]),
                         "bucket" => stack.extend([Frame::Bucket, Frame::Start]),
                         "round" => stack.extend([Frame::Round, Frame::Start]),
                         "interpolate" => {
@@ -64,6 +71,11 @@ impl Wire for Expr {
                 Frame::Bin(op) => {
                     let b = pop(&mut values)?;
                     term = Some(Term::Bin(op, pop(&mut values)?, b))
+                }
+                Frame::Ter(op) => {
+                    let c = pop(&mut values)?;
+                    let b = pop(&mut values)?;
+                    term = Some(Term::Ter(op, pop(&mut values)?, b, c))
                 }
                 Frame::If => {
                     let c = pop(&mut values)?;
@@ -135,6 +147,14 @@ impl Wire for Expr {
                             Node(a),
                             Text(format!("bin {} ", op.render())),
                         ]),
+                        Term::Ter(op, a, b, c) => stack.extend([
+                            Node(c),
+                            Raw(" "),
+                            Node(b),
+                            Raw(" "),
+                            Node(a),
+                            Text(format!("ter {} ", op.render())),
+                        ]),
                         Term::Bucket(a, n) | Term::Round(a, n) => stack.extend([
                             Text(format!(" {n}")),
                             Node(a),
@@ -170,7 +190,7 @@ impl Drop for Expr {
                 return;
             }
             match std::mem::replace(&mut e.term, Term::Field(String::new())) {
-                Term::If(a, b, c) => stack.extend([*a, *b, *c]),
+                Term::If(a, b, c) | Term::Ter(_, a, b, c) => stack.extend([*a, *b, *c]),
                 Term::Bin(_, a, b) => stack.extend([*a, *b]),
                 Term::Un(_, a) | Term::Bucket(a, _) | Term::Round(a, _) => stack.push(*a),
                 Term::Interpolate(_, parts) => stack.extend(parts.into_iter().map(|p| p.0)),

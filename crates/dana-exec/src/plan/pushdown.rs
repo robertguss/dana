@@ -550,7 +550,7 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
 fn expr_can_fail(expr: &Expr, dialect: SqlDialect) -> bool {
     match &expr.term {
         Term::Lit(_) | Term::Field(_) => false,
-        Term::If(c, a, b) => {
+        Term::If(c, a, b) | Term::Ter(_, c, a, b) => {
             expr_can_fail(c, dialect) || expr_can_fail(a, dialect) || expr_can_fail(b, dialect)
         }
         Term::Un(op, a) => {
@@ -605,6 +605,23 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     SqlDialect::Sqlite => Err("to_decimal stays in VM on SQLite".to_owned()),
                 },
                 Unary::ValidateToken => Err("validate_token executes in columnar VM".to_owned()),
+                Unary::Upper
+                | Unary::Len
+                | Unary::Year
+                | Unary::Month
+                | Unary::Day
+                | Unary::Hour
+                | Unary::Dow
+                | Unary::ToDate
+                | Unary::Abs
+                | Unary::Floor
+                | Unary::Ceil
+                | Unary::TryParseInt
+                | Unary::TryParseDecimal
+                | Unary::TryParseFloat
+                | Unary::TryParseBool
+                | Unary::TryParseDate
+                | Unary::TryParseTimestamp => Err("operator executes in columnar VM".to_owned()),
             }
         }
         Term::Bin(op, a, b) => {
@@ -616,6 +633,10 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     check_order_base(a.ty.base, dialect, "comparison")
                 }
                 Binary::And | Binary::Or | Binary::Default | Binary::Contains => Ok(()),
+                Binary::StartsWith | Binary::EndsWith => {
+                    Err("prefix/suffix predicate executes in columnar VM".to_owned())
+                }
+                Binary::Mod => Err("remainder operator executes in columnar VM".to_owned()),
                 Binary::Add | Binary::Sub => match (a.ty.base, dialect) {
                     (Base::Int, SqlDialect::Postgres) => Ok(()),
                     (Base::Int, SqlDialect::Sqlite) => Err(
@@ -628,6 +649,9 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                         "Float arithmetic stays in VM (exact IEEE-754 finite/underflow semantics)"
                             .to_owned(),
                     ),
+                    (Base::Date | Base::Timestamp | Base::Duration, _) => {
+                        Err("temporal arithmetic executes in columnar VM".to_owned())
+                    }
                     _ => Err("unsupported arithmetic type".to_owned()),
                 },
                 Binary::Mul => match (a.ty.base, dialect) {
@@ -661,6 +685,7 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                 },
             }
         }
+        Term::Ter(..) => Err("ternary text operator executes in columnar VM".to_owned()),
         Term::Interpolate(_, _) => Err("string interpolation executes in columnar VM".to_owned()),
         Term::Bucket(_, _) => Err("bucket executes in columnar VM".to_owned()),
         Term::Round(_, _) => Err("Decimal round_to executes in columnar VM".to_owned()),

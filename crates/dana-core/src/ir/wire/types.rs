@@ -249,15 +249,33 @@ wire_enum!(Unary {
     atom "not" => Not,
     atom "trim" => Trim,
     atom "lower" => Lower,
+    atom "upper" => Upper,
+    atom "len" => Len,
     atom "empty" => Empty,
     atom "coarsen" => Coarsen,
+    atom "year" => Year,
+    atom "month" => Month,
+    atom "day" => Day,
+    atom "hour" => Hour,
+    atom "dow" => Dow,
+    atom "to-date" => ToDate,
+    atom "abs" => Abs,
+    atom "floor" => Floor,
+    atom "ceil" => Ceil,
     atom "validate-token" => ValidateToken,
     atom "to-decimal" => ToDecimal,
+    atom "try-parse-int" => TryParseInt,
+    atom "try-parse-decimal" => TryParseDecimal,
+    atom "try-parse-float" => TryParseFloat,
+    atom "try-parse-bool" => TryParseBool,
+    atom "try-parse-date" => TryParseDate,
+    atom "try-parse-timestamp" => TryParseTimestamp,
 });
 
 wire_enum!(Binary {
     atom "mul" => Mul,
     atom "div" => Div,
+    atom "mod" => Mod,
     atom "add" => Add,
     atom "sub" => Sub,
     atom "eq" => Eq,
@@ -270,6 +288,18 @@ wire_enum!(Binary {
     atom "or" => Or,
     atom "default" => Default,
     atom "contains" => Contains,
+    atom "starts-with" => StartsWith,
+    atom "ends-with" => EndsWith,
+});
+wire_enum!(Ternary {
+    atom "replace" => Replace,
+    atom "slice" => Slice,
+    atom "split" => Split,
+});
+wire_enum!(ExtraColumns {
+    atom "reject" => Reject,
+    atom "ignore" => Ignore,
+    atom "quarantine" => Quarantine,
 });
 wire_enum!(Arm {
     atom "ok" => Ok,
@@ -303,7 +333,7 @@ wire_enum!(Code {
 });
 wire_enum!(Adapter {
     list "db" => Db(x0, x1),
-    list "file" => File(x0),
+    list "file" => File(x0, x1),
 });
 wire_enum!(Destination {
     atom "stdout" => Stdout,

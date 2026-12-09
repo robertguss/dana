@@ -20,7 +20,7 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
         match step {
             Step::Visit(e) => match &e.term {
                 Term::Lit(_) | Term::Field(_) => results.push((false, Trust::Trusted)),
-                Term::If(c, a, b) => {
+                Term::If(c, a, b) | Term::Ter(_, c, a, b) => {
                     stack.push(Step::Combine(e, 3));
                     stack.push(Step::Visit(b));
                     stack.push(Step::Visit(a));
@@ -58,7 +58,7 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
                     }
                     Term::Un(op, x) => {
                         let (cx, tx) = args[0];
-                        if *op == Unary::Neg && e.ty.base == Base::Int {
+                        if op.is_arith_fallible(x.ty.base) {
                             (true, tx.max(x.label.trust))
                         } else {
                             (cx, tx)
@@ -67,7 +67,7 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
                     Term::Bucket(x, _) | Term::Round(x, _) => (true, args[0].1.max(x.label.trust)),
                     Term::Bin(op, x, y) => {
                         let [(cx, tx), (cy, ty)] = [args[0], args[1]];
-                        if matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Div) {
+                        if op.is_arith_fallible() {
                             (true, tx.max(ty).max(x.label.trust).max(y.label.trust))
                         } else if matches!(op, Binary::And | Binary::Or | Binary::Default) {
                             (
@@ -78,6 +78,10 @@ fn expr_unvalidated_fail(root: &Expr) -> (bool, Trust) {
                         } else {
                             (cx || cy, tx.max(ty))
                         }
+                    }
+                    Term::Ter(..) => {
+                        let [(ca, ta), (cb, tb), (cc, tc)] = [args[0], args[1], args[2]];
+                        (ca || cb || cc, ta.max(tb).max(tc))
                     }
                     Term::Interpolate(..) => args
                         .into_iter()

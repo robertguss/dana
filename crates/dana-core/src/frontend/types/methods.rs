@@ -6,7 +6,7 @@ use crate::frontend::{
     ast::{Expr, MethodKind, RawNum},
     literal::{parse_pos_usize, parse_usize},
 };
-use crate::ir::{Base, Binary, Expr as IrExpr, Payload, ScalarTy, Term, Unary, Value};
+use crate::ir::{Base, Binary, Expr as IrExpr, Payload, ScalarTy, Term, Ternary, Unary, Value};
 use std::collections::BTreeMap;
 
 pub(super) fn lower_bucket(
@@ -78,6 +78,34 @@ pub(super) fn lower_to_decimal(
             nullable: x.ty.nullable,
         },
         Term::Un(Unary::ToDecimal, Box::new(x)),
+    ))
+}
+
+pub(super) fn lower_try_parse(
+    target: Base,
+    inner: &Expr,
+    ctx: &ExprLowerCtx<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let x = lower_res(inner, Some(Base::Text), ctx, budget)?;
+    if x.ty.base != Base::Text {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(inner.span),
+            "try_parse_* requires Text input",
+        )));
+    }
+    let op = match target {
+        Base::Int => Unary::TryParseInt,
+        Base::Decimal => Unary::TryParseDecimal,
+        Base::Float => Unary::TryParseFloat,
+        Base::Bool => Unary::TryParseBool,
+        Base::Date => Unary::TryParseDate,
+        _ => Unary::TryParseTimestamp,
+    };
+    Ok(make_expr(
+        ScalarTy::optional(target),
+        Term::Un(op, Box::new(x)),
     ))
 }
 
@@ -171,7 +199,11 @@ pub(super) fn lower_method(
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     match method {
-        MethodKind::Trim | MethodKind::Lower | MethodKind::Empty => {
+        MethodKind::Trim
+        | MethodKind::Lower
+        | MethodKind::Upper
+        | MethodKind::Len
+        | MethodKind::Empty => {
             let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
@@ -183,6 +215,8 @@ pub(super) fn lower_method(
             let (op, out_base) = match method {
                 MethodKind::Trim => (Unary::Trim, Base::Text),
                 MethodKind::Lower => (Unary::Lower, Base::Text),
+                MethodKind::Upper => (Unary::Upper, Base::Text),
+                MethodKind::Len => (Unary::Len, Base::Int),
                 _ => (Unary::Empty, Base::Bool),
             };
             Ok(make_expr(
@@ -193,13 +227,84 @@ pub(super) fn lower_method(
                 Term::Un(op, Box::new(r)),
             ))
         }
-        MethodKind::Contains(arg) => {
+        MethodKind::Year | MethodKind::Month | MethodKind::Day | MethodKind::Dow => {
+            let r = lower_res(recv, None, ctx, budget)?;
+            if !matches!(r.ty.base, Base::Date | Base::Timestamp) {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    "temporal part requires Date or Timestamp receiver",
+                )));
+            }
+            let op = match method {
+                MethodKind::Year => Unary::Year,
+                MethodKind::Month => Unary::Month,
+                MethodKind::Day => Unary::Day,
+                _ => Unary::Dow,
+            };
+            Ok(make_expr(
+                ScalarTy {
+                    base: Base::Int,
+                    nullable: r.ty.nullable,
+                },
+                Term::Un(op, Box::new(r)),
+            ))
+        }
+        MethodKind::Hour | MethodKind::DatePart => {
+            let r = lower_res(recv, Some(Base::Timestamp), ctx, budget)?;
+            if r.ty.base != Base::Timestamp {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    "method requires Timestamp receiver",
+                )));
+            }
+            let (op, out_base) = match method {
+                MethodKind::Hour => (Unary::Hour, Base::Int),
+                _ => (Unary::ToDate, Base::Date),
+            };
+            Ok(make_expr(
+                ScalarTy {
+                    base: out_base,
+                    nullable: r.ty.nullable,
+                },
+                Term::Un(op, Box::new(r)),
+            ))
+        }
+        MethodKind::Abs => {
+            let r = lower_res(recv, None, ctx, budget)?;
+            if !matches!(r.ty.base, Base::Int | Base::Decimal | Base::Float) {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".abs requires Int, Decimal, or Float receiver",
+                )));
+            }
+            Ok(make_expr(r.ty, Term::Un(Unary::Abs, Box::new(r))))
+        }
+        MethodKind::Floor | MethodKind::Ceil => {
+            let r = lower_res(recv, None, ctx, budget)?;
+            if !matches!(r.ty.base, Base::Decimal | Base::Float) {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".floor/.ceil requires Decimal or Float receiver",
+                )));
+            }
+            let op = if matches!(method, MethodKind::Floor) {
+                Unary::Floor
+            } else {
+                Unary::Ceil
+            };
+            Ok(make_expr(r.ty, Term::Un(op, Box::new(r))))
+        }
+        MethodKind::Contains(arg) | MethodKind::StartsWith(arg) | MethodKind::EndsWith(arg) => {
             let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(recv.span),
-                    ".contains requires Text receiver",
+                    "string predicate requires Text receiver",
                 )));
             }
             let sub = lower_res(arg, Some(Base::Text), ctx, budget)?;
@@ -207,15 +312,116 @@ pub(super) fn lower_method(
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
                     Some(arg.span),
-                    ".contains requires Text argument",
+                    "string predicate requires Text argument",
                 )));
             }
+            let op = match method {
+                MethodKind::Contains(_) => Binary::Contains,
+                MethodKind::StartsWith(_) => Binary::StartsWith,
+                _ => Binary::EndsWith,
+            };
             Ok(make_expr(
                 ScalarTy {
                     base: Base::Bool,
                     nullable: r.ty.nullable || sub.ty.nullable,
                 },
-                Term::Bin(Binary::Contains, Box::new(r), Box::new(sub)),
+                Term::Bin(op, Box::new(r), Box::new(sub)),
+            ))
+        }
+        MethodKind::Replace(a, b) => {
+            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            if r.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".replace requires Text receiver",
+                )));
+            }
+            let old = lower_res(a, Some(Base::Text), ctx, budget)?;
+            if old.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(a.span),
+                    ".replace requires Text pattern argument",
+                )));
+            }
+            let rep = lower_res(b, Some(Base::Text), ctx, budget)?;
+            if rep.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(b.span),
+                    ".replace requires Text replacement argument",
+                )));
+            }
+            Ok(make_expr(
+                ScalarTy {
+                    base: Base::Text,
+                    nullable: r.ty.nullable || old.ty.nullable || rep.ty.nullable,
+                },
+                Term::Ter(Ternary::Replace, Box::new(r), Box::new(old), Box::new(rep)),
+            ))
+        }
+        MethodKind::Slice(a, b) => {
+            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            if r.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".slice requires Text receiver",
+                )));
+            }
+            let start = lower_res(a, Some(Base::Int), ctx, budget)?;
+            if start.ty.base != Base::Int {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(a.span),
+                    ".slice start must be Int",
+                )));
+            }
+            let len = lower_res(b, Some(Base::Int), ctx, budget)?;
+            if len.ty.base != Base::Int {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(b.span),
+                    ".slice length must be Int",
+                )));
+            }
+            Ok(make_expr(
+                ScalarTy {
+                    base: Base::Text,
+                    nullable: r.ty.nullable || start.ty.nullable || len.ty.nullable,
+                },
+                Term::Ter(Ternary::Slice, Box::new(r), Box::new(start), Box::new(len)),
+            ))
+        }
+        MethodKind::Split(a, b) => {
+            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            if r.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(recv.span),
+                    ".split requires Text receiver",
+                )));
+            }
+            let sep = lower_res(a, Some(Base::Text), ctx, budget)?;
+            if sep.ty.base != Base::Text {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(a.span),
+                    ".split separator must be Text",
+                )));
+            }
+            let idx = lower_res(b, Some(Base::Int), ctx, budget)?;
+            if idx.ty.base != Base::Int {
+                return Err(LowerErr::Diag(Diagnostic::new(
+                    "E0102",
+                    Some(b.span),
+                    ".split index must be Int",
+                )));
+            }
+            Ok(make_expr(
+                ScalarTy::optional(Base::Text),
+                Term::Ter(Ternary::Split, Box::new(r), Box::new(sep), Box::new(idx)),
             ))
         }
         MethodKind::RoundTo(n) => {
