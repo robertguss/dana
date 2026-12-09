@@ -13,7 +13,9 @@ use dana_exec::db::postgres::PostgresClient;
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
 use dana_exec::runtime::explain::explain_source;
 use dana_exec::runtime::infer_schema::{InferSchemaConfig, InferTarget, run_infer_schema};
-use dana_exec::runtime::schema_sync::{SchemaSyncConfig, parse_schema_sync_args, run_schema_sync};
+use dana_exec::runtime::schema_sync::{
+    SchemaSyncConfig, parse_schema_sync_args, run_schema_sync, run_schema_sync_with_notices,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -272,7 +274,22 @@ file "expenses.csv" {
             &format!("Local={}", sq_path.display()),
         ])
         .output()?;
-    assert!(!unfiltered.status.success());
+    assert!(
+        unfiltered.status.success(),
+        "mixed-column table must skip unsupported column with notice: {}",
+        String::from_utf8_lossy(&unfiltered.stderr)
+    );
+    let unfiltered_stderr = String::from_utf8_lossy(&unfiltered.stderr);
+    assert!(
+        unfiltered_stderr.contains("skipped unsupported") && unfiltered_stderr.contains("salary"),
+        "expected stderr skip notice for secret_hr.salary, got: {unfiltered_stderr}"
+    );
+    let unfiltered_lock = parse_lock(&unfiltered.stdout)?;
+    let hr_entry = unfiltered_lock
+        .lookup_db("Local", "secret_hr")
+        .ok_or("missing secret_hr")?;
+    assert_eq!(hr_entry.columns.len(), 1);
+    assert_eq!(hr_entry.columns[0].name, "id");
 
     let gen_sq_path = dir.join("gen.sqlite");
     let gen_sq = SqliteConn::open_nofollow(
@@ -280,10 +297,34 @@ file "expenses.csv" {
         SqliteOpenMode::ReadWriteCreate,
     )?;
     gen_sq.execute_batch(
-        "CREATE TABLE g (id BIGINT PRIMARY KEY NOT NULL, doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED);",
+        "CREATE TABLE g (id BIGINT PRIMARY KEY NOT NULL, doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED);\
+         CREATE VIEW g_view AS SELECT id FROM g;",
     )?;
     let mut gen_dbs = BTreeMap::new();
     gen_dbs.insert("Gen".to_owned(), gen_sq_path.to_string_lossy().into_owned());
+    let (gen_lock_txt, gen_notices) = run_schema_sync_with_notices(&SchemaSyncConfig {
+        db_bindings: gen_dbs.clone(),
+        existing_lock: None,
+        policy: None,
+        pg_schemas: vec![],
+    })?;
+    assert!(
+        gen_notices
+            .iter()
+            .any(|n| n.contains("generated") && n.contains("doubled")),
+        "expected generated skip notice, got: {gen_notices:?}"
+    );
+    let gen_lock = parse_lock(gen_lock_txt.as_bytes())?;
+    let g_entry = gen_lock.lookup_db("Gen", "g").ok_or("missing g")?;
+    assert_eq!(g_entry.columns.len(), 1);
+    assert_eq!(g_entry.columns[0].name, "id");
+    let gv_entry = gen_lock
+        .lookup_db("Gen", "g_view")
+        .ok_or("missing g_view")?;
+    assert_eq!(gv_entry.columns.len(), 1);
+    assert_eq!(gv_entry.columns[0].name, "id");
+
+    gen_sq.execute_batch("CREATE TABLE only_bad (x NUMERIC NOT NULL);")?;
     assert!(
         run_schema_sync(&SchemaSyncConfig {
             db_bindings: gen_dbs,
@@ -407,13 +448,33 @@ table "students" {
         "CREATE TABLE bad_pg (id BIGINT PRIMARY KEY NOT NULL, blob_json JSONB NOT NULL)",
         &[],
     )?;
-    let bad_pg_res = run_schema_sync(&SchemaSyncConfig {
+    let (mixed_pg_txt, mixed_notices) = run_schema_sync_with_notices(&SchemaSyncConfig {
+        db_bindings: pg_dbs.clone(),
+        existing_lock: None,
+        policy: None,
+        pg_schemas: vec!["public".to_owned()],
+    })?;
+    assert!(
+        mixed_notices
+            .iter()
+            .any(|n| n.contains("blob_json") && n.contains("skipped")),
+        "expected jsonb skip notice, got: {mixed_notices:?}"
+    );
+    let mixed_pg_lock = parse_lock(mixed_pg_txt.as_bytes())?;
+    let bad_pg_entry = mixed_pg_lock
+        .lookup_db("Seminary", "bad_pg")
+        .ok_or("missing bad_pg")?;
+    assert_eq!(bad_pg_entry.columns.len(), 1);
+    assert_eq!(bad_pg_entry.columns[0].name, "id");
+
+    pgc.execute("CREATE TABLE only_jsonb (blob_json JSONB NOT NULL)", &[])?;
+    let only_bad_res = run_schema_sync(&SchemaSyncConfig {
         db_bindings: pg_dbs.clone(),
         existing_lock: None,
         policy: None,
         pg_schemas: vec!["public".to_owned()],
     });
-    assert!(bad_pg_res.is_err());
+    assert!(only_bad_res.is_err());
 
     let pg_policy = parse_policy(br#"allow read db Seminary "students" [ferpa, financial, pii]"#)?;
     let filtered_pg = run_schema_sync(&SchemaSyncConfig {
@@ -425,6 +486,7 @@ table "students" {
     let filtered_lock = parse_lock(filtered_pg.as_bytes())?;
     assert!(filtered_lock.lookup_db("Seminary", "students").is_some());
     assert!(filtered_lock.lookup_db("Seminary", "bad_pg").is_none());
+    assert!(filtered_lock.lookup_db("Seminary", "only_jsonb").is_none());
     assert!(
         filtered_lock
             .lookup_db("Seminary", "analytics.events")

@@ -359,9 +359,12 @@ test "contextual names work" {
 }
 
 #[test]
-fn extra_columns_unimplemented_modes_rejected_at_live_runtime() -> Result<(), Box<dyn Error>> {
+fn extra_columns_modes_supported_at_live_runtime() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("extra_cols")?;
-    fs::write(dir.path.join("in.csv"), "id\n1\n")?;
+    fs::write(
+        dir.path.join("in.csv"),
+        "id,extra_col\n1,ignored\n2,also_extra\n",
+    )?;
     fs::write(
         dir.path.join("schema.lock"),
         "file \"in.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n",
@@ -371,15 +374,17 @@ fn extra_columns_unimplemented_modes_rejected_at_live_runtime() -> Result<(), Bo
         "allow read file \"in.csv\" []\n",
     )?;
 
-    for mode in ["ignore", "quarantine"] {
+    for mode in ["reject", "ignore", "quarantine"] {
         let prog = format!(
             r#"schema S {{ id: Int }}
 source s = file("in.csv", extra_columns: {mode}) as S
-pipeline p = s.ok
-sink out = stdout from p
+pipeline ok_cnt = s.ok |> summarize(n: count())
+pipeline bad_cnt = s.bad |> summarize(n: count())
+sink out_ok = stdout from ok_cnt
+sink out_bad = stdout from bad_cnt
 test "offline works" {{
   fake_file(s, table {{ | id | | --- | | 1 | }})
-  assert table(p) == table {{ | id | | --- | | 1 | }}
+  assert table(ok_cnt) == table {{ | n | | --- | | 1 | }}
 }}
 "#
         );
@@ -413,12 +418,16 @@ test "offline works" {{
             )?,
             "explain",
         )?;
-        assert!(
-            exp.contains(&format!("extra_columns: {mode}")),
-            "explain missing mode {mode}: {exp}"
-        );
+        if mode != "reject" {
+            assert!(
+                exp.contains(&format!("extra_columns: {mode}")),
+                "explain missing mode {mode}: {exp}"
+            );
+        }
         let fmt1 = expect_ok(&run_dana(&["format", &name], &dir.path)?, "fmt")?;
-        assert!(fmt1.contains(&format!("extra_columns: {mode}")));
+        if mode != "reject" {
+            assert!(fmt1.contains(&format!("extra_columns: {mode}")));
+        }
         expect_ok(
             &run_dana(
                 &[
@@ -433,46 +442,59 @@ test "offline works" {{
             )?,
             "test",
         )?;
-        let run_err = expect_err(
-            &run_dana(
-                &[
-                    "run",
-                    &name,
-                    "--policy",
-                    "dana.policy",
-                    "--lock",
-                    "schema.lock",
-                    "--root",
-                    ".",
-                ],
-                &dir.path,
-            )?,
-            "run reject",
+        let run_out = run_dana(
+            &[
+                "run",
+                &name,
+                "--policy",
+                "dana.policy",
+                "--lock",
+                "schema.lock",
+                "--root",
+                ".",
+            ],
+            &dir.path,
         )?;
-        assert!(
-            run_err.contains("extra_columns"),
-            "expected extra_columns error, got: {run_err}"
-        );
-        let dry_err = expect_err(
-            &run_dana(
-                &[
-                    "dry-run",
-                    &name,
-                    "--policy",
-                    "dana.policy",
-                    "--lock",
-                    "schema.lock",
-                    "--root",
-                    ".",
-                ],
-                &dir.path,
-            )?,
-            "dry-run reject",
+        let dry_out = run_dana(
+            &[
+                "dry-run",
+                &name,
+                "--policy",
+                "dana.policy",
+                "--lock",
+                "schema.lock",
+                "--root",
+                ".",
+            ],
+            &dir.path,
         )?;
-        assert!(
-            dry_err.contains("extra_columns"),
-            "expected extra_columns error on dry-run, got: {dry_err}"
-        );
+        if mode == "reject" {
+            let err = expect_err(&run_out, "run reject")?;
+            assert!(
+                err.contains("column count mismatch"),
+                "unexpected reject err: {err}"
+            );
+            assert!(!err.contains("extra_col"), "leaked raw extra header: {err}");
+            let derr = expect_err(&dry_out, "dry-run reject")?;
+            assert!(
+                derr.contains("column count mismatch"),
+                "unexpected dry reject err: {derr}"
+            );
+        } else if mode == "ignore" {
+            let stdout = expect_ok(&run_out, "run ignore")?;
+            assert!(
+                stdout.contains("== out_ok ==\nn\n2\n") && stdout.contains("== out_bad ==\nn\n0\n"),
+                "stdout:\n{stdout}"
+            );
+            expect_ok(&dry_out, "dry-run ignore")?;
+        } else {
+            let stdout = expect_ok(&run_out, "run quarantine")?;
+            assert!(
+                stdout.contains("== out_ok ==\nn\n0\n") && stdout.contains("== out_bad ==\nn\n2\n"),
+                "stdout:\n{stdout}"
+            );
+            expect_ok(&dry_out, "dry-run quarantine")?;
+        }
     }
     Ok(())
 }
