@@ -1,0 +1,424 @@
+#![forbid(unsafe_code)]
+
+use super::ParquetCompression;
+use super::decode::{
+    ColDecodeSpec, DictValues, LeafSpec, decode_plain_dictionary, decode_plain_values,
+};
+use super::rle::decode_rle_hybrid;
+use super::thrift::{ColumnChunk, CompactReader, Encoding, PageHeader, PageType};
+use crate::ffi::{gzip_decompress_block, zstd_decompress_block};
+use dana_core::ir::Payload;
+use std::io::{self, Read, Seek, SeekFrom};
+
+pub(super) const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) fn read_column_chunk<R: Read + Seek>(
+    reader: &mut R,
+    chunk: &ColumnChunk,
+    spec: &LeafSpec,
+    expected_rows: usize,
+) -> io::Result<Vec<Payload>> {
+    let cm = chunk
+        .meta_data
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ColumnMetaData"))?;
+    let comp = ParquetCompression::from_codec(cm.codec)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    let start_off = match cm.dictionary_page_offset {
+        Some(d) if d > 0 && d < cm.data_page_offset => d,
+        _ => cm.data_page_offset,
+    };
+    if start_off < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Parquet column chunk offset",
+        ));
+    }
+    reader.seek(SeekFrom::Start(start_off as u64))?;
+
+    let mut dict: Option<DictValues> = None;
+    let mut out = Vec::with_capacity(expected_rows.min(65_536));
+
+    while out.len() < expected_rows {
+        let ph = read_next_page_header(reader)?;
+        if ph.compressed_page_size < 0 || ph.uncompressed_page_size < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative Parquet page size",
+            ));
+        }
+        let comp_sz = ph.compressed_page_size as usize;
+        let uncomp_sz = ph.uncompressed_page_size as usize;
+        if uncomp_sz > MAX_PAGE_UNCOMPRESSED_BYTES || comp_sz > MAX_PAGE_UNCOMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Parquet page size exceeds safety cap",
+            ));
+        }
+        let mut raw_comp = vec![0u8; comp_sz];
+        reader.read_exact(&mut raw_comp)?;
+
+        match ph.page_type {
+            PageType::DictionaryPage => {
+                let dph = ph.dictionary_page_header.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing DictionaryPageHeader")
+                })?;
+                if !matches!(dph.encoding, Encoding::Plain | Encoding::PlainDictionary) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported Parquet dictionary encoding {:?}", dph.encoding),
+                    ));
+                }
+                let dict_count = usize::try_from(dph.num_values).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "negative dictionary count")
+                })?;
+                let uncomp = decompress_page(&raw_comp, uncomp_sz, comp)?;
+                dict = Some(decode_plain_dictionary(spec.decode, &uncomp, dict_count)?);
+            }
+            PageType::DataPage => {
+                let dph = ph.data_page_header.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing DataPageHeader")
+                })?;
+                let page_vals = usize::try_from(dph.num_values).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "negative page num_values")
+                })?;
+                if page_vals > expected_rows.saturating_sub(out.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Parquet DataPage num_values exceeds row group count",
+                    ));
+                }
+                let uncomp = decompress_page(&raw_comp, uncomp_sz, comp)?;
+                let mut pos = 0usize;
+                let (present_mask, present_count) = if spec.nullable_in_file {
+                    if dph.definition_level_encoding != Encoding::Rle {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unsupported definition level encoding {:?}",
+                                dph.definition_level_encoding
+                            ),
+                        ));
+                    }
+                    if pos + 4 > uncomp.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "missing definition level length",
+                        ));
+                    }
+                    let def_len =
+                        u32::from_le_bytes([uncomp[0], uncomp[1], uncomp[2], uncomp[3]]) as usize;
+                    pos += 4;
+                    let def_end = pos.checked_add(def_len).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "definition level overflow")
+                    })?;
+                    let def_slice = uncomp.get(pos..def_end).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated definition level bytes",
+                        )
+                    })?;
+                    pos = def_end;
+                    let (levels, _) = decode_rle_hybrid(def_slice, 1, page_vals)?;
+                    let mut p_cnt = 0usize;
+                    let mask: Vec<bool> = levels
+                        .into_iter()
+                        .map(|lv| {
+                            let valid = lv == 1;
+                            if valid {
+                                p_cnt += 1;
+                            }
+                            valid
+                        })
+                        .collect();
+                    (Some(mask), p_cnt)
+                } else {
+                    (None, page_vals)
+                };
+                decode_page_values(
+                    PageDecodeReq {
+                        spec: spec.decode,
+                        encoding: dph.encoding,
+                        is_v2: false,
+                        val_bytes: &uncomp[pos..],
+                        present_count,
+                        page_vals,
+                        present_mask: present_mask.as_deref(),
+                        dict: dict.as_ref(),
+                    },
+                    &mut out,
+                )?;
+            }
+            PageType::DataPageV2 => {
+                let dph2 = ph.data_page_header_v2.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing DataPageHeaderV2")
+                })?;
+                if dph2.repetition_levels_byte_length != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "repeated DataPageV2 is unsupported",
+                    ));
+                }
+                let page_vals = usize::try_from(dph2.num_values).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_values")
+                })?;
+                if page_vals > expected_rows.saturating_sub(out.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Parquet DataPageV2 num_values exceeds row group count",
+                    ));
+                }
+                let def_len =
+                    usize::try_from(dph2.definition_levels_byte_length).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative v2 def_len")
+                    })?;
+                if def_len > raw_comp.len() || def_len > uncomp_sz {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid v2 definition_levels_byte_length",
+                    ));
+                }
+                let (present_mask, present_count) = if spec.nullable_in_file {
+                    let (levels, _) = decode_rle_hybrid(&raw_comp[..def_len], 1, page_vals)?;
+                    let mut p_cnt = 0usize;
+                    let mask: Vec<bool> = levels
+                        .into_iter()
+                        .map(|lv| {
+                            let valid = lv == 1;
+                            if valid {
+                                p_cnt += 1;
+                            }
+                            valid
+                        })
+                        .collect();
+                    (Some(mask), p_cnt)
+                } else {
+                    (None, page_vals)
+                };
+                let is_comp = dph2.is_compressed.unwrap_or(true);
+                let val_comp = &raw_comp[def_len..];
+                let val_uncomp_sz = uncomp_sz - def_len;
+                let val_bytes = if is_comp {
+                    decompress_page(val_comp, val_uncomp_sz, comp)?
+                } else {
+                    if val_comp.len() != val_uncomp_sz {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "uncompressed DataPageV2 size mismatch",
+                        ));
+                    }
+                    val_comp.to_vec()
+                };
+                decode_page_values(
+                    PageDecodeReq {
+                        spec: spec.decode,
+                        encoding: dph2.encoding,
+                        is_v2: true,
+                        val_bytes: &val_bytes,
+                        present_count,
+                        page_vals,
+                        present_mask: present_mask.as_deref(),
+                        dict: dict.as_ref(),
+                    },
+                    &mut out,
+                )?;
+            }
+            PageType::IndexPage => {}
+        }
+    }
+
+    if out.len() != expected_rows {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Parquet column row count mismatch: expected {expected_rows}, got {}",
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+struct PageDecodeReq<'a> {
+    spec: ColDecodeSpec,
+    encoding: Encoding,
+    is_v2: bool,
+    val_bytes: &'a [u8],
+    present_count: usize,
+    page_vals: usize,
+    present_mask: Option<&'a [bool]>,
+    dict: Option<&'a DictValues>,
+}
+
+fn decode_page_values(req: PageDecodeReq<'_>, out: &mut Vec<Payload>) -> io::Result<()> {
+    let decoded_present = match req.encoding {
+        Encoding::Plain => decode_plain_values(req.spec, req.val_bytes, req.present_count)?,
+        Encoding::RleDictionary | Encoding::PlainDictionary => {
+            let dict = req.dict.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dictionary-encoded Parquet page missing dictionary page",
+                )
+            })?;
+            if req.present_count == 0 {
+                Vec::new()
+            } else {
+                let bw = *req.val_bytes.first().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "missing RLE dictionary bit_width",
+                    )
+                })?;
+                if bw > 32 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid RLE dictionary bit_width {bw}"),
+                    ));
+                }
+                let (indices, _) = decode_rle_hybrid(&req.val_bytes[1..], bw, req.present_count)?;
+                let mut vals = Vec::with_capacity(req.present_count.min(65_536));
+                for idx in indices {
+                    vals.push(dict.get_payload(idx as usize)?);
+                }
+                vals
+            }
+        }
+        Encoding::Rle if req.spec == ColDecodeSpec::Bool => {
+            if req.present_count == 0 {
+                Vec::new()
+            } else {
+                let slice = if req.is_v2 {
+                    req.val_bytes
+                } else {
+                    if req.val_bytes.len() < 4 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "missing RLE boolean length prefix",
+                        ));
+                    }
+                    let decl_len = u32::from_le_bytes([
+                        req.val_bytes[0],
+                        req.val_bytes[1],
+                        req.val_bytes[2],
+                        req.val_bytes[3],
+                    ]) as usize;
+                    let end = 4usize.checked_add(decl_len).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "RLE boolean length overflow")
+                    })?;
+                    req.val_bytes.get(4..end).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RLE boolean page")
+                    })?
+                };
+                let (bits, _) = decode_rle_hybrid(slice, 1, req.present_count)?;
+                bits.into_iter().map(|b| Payload::Bool(b != 0)).collect()
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported Parquet page encoding {other:?}"),
+            ));
+        }
+    };
+
+    if let Some(mask) = req.present_mask {
+        let mut it = decoded_present.into_iter();
+        for &valid in mask {
+            if valid {
+                out.push(it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "short Parquet value stream")
+                })?);
+            } else {
+                out.push(Payload::None);
+            }
+        }
+    } else {
+        if decoded_present.len() != req.page_vals {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Parquet required page count mismatch",
+            ));
+        }
+        out.extend(decoded_present);
+    }
+    Ok(())
+}
+
+fn read_next_page_header<R: Read + Seek>(reader: &mut R) -> io::Result<PageHeader> {
+    let start = reader.stream_position()?;
+    let mut cap = 4096usize;
+    loop {
+        reader.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; cap];
+        let mut read = 0usize;
+        while read < cap {
+            let n = reader.read(&mut buf[read..])?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading Parquet PageHeader",
+            ));
+        }
+        let mut cr = CompactReader::new(&buf[..read]);
+        match cr.read_page_header() {
+            Ok(ph) => {
+                reader.seek(SeekFrom::Start(start + cr.position() as u64))?;
+                return Ok(ph);
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::UnexpectedEof
+                    && read == cap
+                    && cap < MAX_FOOTER_BYTES =>
+            {
+                cap *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn decompress_page(
+    compressed: &[u8],
+    expected_uncompressed: usize,
+    codec: ParquetCompression,
+) -> io::Result<Vec<u8>> {
+    let out = match codec {
+        ParquetCompression::Uncompressed => {
+            if compressed.len() != expected_uncompressed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "uncompressed Parquet page size mismatch: expected {expected_uncompressed}, got {}",
+                        compressed.len()
+                    ),
+                ));
+            }
+            compressed.to_vec()
+        }
+        ParquetCompression::Gzip => {
+            let raw = gzip_decompress_block(compressed, MAX_PAGE_UNCOMPRESSED_BYTES)?;
+            if raw.len() != expected_uncompressed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "gzip Parquet page size mismatch: expected {expected_uncompressed}, got {}",
+                        raw.len()
+                    ),
+                ));
+            }
+            raw
+        }
+        ParquetCompression::Zstd => zstd_decompress_block(
+            compressed,
+            expected_uncompressed,
+            MAX_PAGE_UNCOMPRESSED_BYTES,
+        )?,
+    };
+    Ok(out)
+}

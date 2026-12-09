@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod cursor;
 pub mod decode;
 pub mod reader;
 pub mod rle;

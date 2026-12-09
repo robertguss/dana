@@ -2,11 +2,12 @@
 
 use crate::ffi::SecretBuf;
 use crate::plan::{PlanAnalysis, SqlGroup};
+use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
-use crate::vm::optimize::ParquetScanOpt;
-use crate::vm::rel::{col_pos, eval_shuffle_live};
+use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
+use crate::vm::rel::{col_indices, col_pos, eval_shuffle_live};
 use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, UnaryStage, VmError};
-use dana_core::ir::{Arm, Code, MacEntry, Op, Program, Source, TableTy};
+use dana_core::ir::{Adapter, Agg, Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -289,4 +290,246 @@ pub(crate) fn compute_effective_tys(p: &Program, opts: &[ParquetScanOpt]) -> Vec
         out.push(ty);
     }
     out
+}
+
+pub(crate) fn is_stream_unary(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Where(..)
+            | Op::Select(..)
+            | Op::Drop(..)
+            | Op::Rename(..)
+            | Op::Derive(..)
+            | Op::Limit(..)
+            | Op::Redact(..)
+            | Op::Pseudonymize(..)
+            | Op::Declassify(..)
+            | Op::Longer(..)
+            | Op::Distinct(..)
+            | Op::Dedupe(..)
+    )
+}
+
+pub(crate) fn compute_parquet_opts(p: &Program) -> Vec<ParquetScanOpt> {
+    (0..p.sources.len())
+        .map(|si| {
+            if matches!(p.sources[si].ty.0, Adapter::File(ref path) if path.to_ascii_lowercase().ends_with(".parquet"))
+            {
+                optimize_parquet_read(p, si)
+            } else {
+                ParquetScanOpt::default()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn load_secrets(
+    p: &Program,
+    active: &BTreeSet<usize>,
+    host: &dyn LiveHost,
+    macs: Option<&Rc<[MacEntry]>>,
+) -> Result<BTreeMap<String, Rc<SecretBuf>>, VmError> {
+    let mut secrets: BTreeMap<String, Rc<SecretBuf>> = BTreeMap::new();
+    if macs.is_some() {
+        return Ok(secrets);
+    }
+    for &step in active {
+        if let Op::Pseudonymize(_, _, key, _) = &p.plans[step].1
+            && !secrets.contains_key(key)
+        {
+            let s = host
+                .secret(key)
+                .ok_or_else(|| VmError::Host(format!("missing runtime secret key '{key}'")))?;
+            secrets.insert(key.clone(), s);
+        }
+    }
+    Ok(secrets)
+}
+
+pub(crate) fn compute_must_mat(
+    p: &Program,
+    active: &BTreeSet<usize>,
+    sql_plan: Option<&PlanAnalysis>,
+    step_consumers: &[Vec<usize>],
+) -> Vec<bool> {
+    let mut must_mat = vec![false; p.plans.len()];
+    for &pi in active {
+        let plan = &p.plans[pi];
+        if sql_plan.is_some_and(|a| a.is_absorbed(pi) || a.group_for_root(pi).is_some()) {
+            continue;
+        }
+        match &plan.1 {
+            Op::Sort(j, _)
+            | Op::Window(j, ..)
+            | Op::Wider(j, ..)
+            | Op::Shuffle(j)
+            | Op::Groups(j, ..)
+            | Op::Cells(j, ..) => {
+                must_mat[*j] = true;
+            }
+            Op::Join(_, a, b, _) | Op::Union(a, b) => {
+                must_mat[*a] = true;
+                must_mat[*b] = true;
+            }
+            _ => {}
+        }
+    }
+    for si in 0..p.sources.len() {
+        let ok_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi)
+                    && !sql_plan.is_some_and(|a| a.is_absorbed(pi))
+                    && pl.1 == Op::Read(si, Arm::Ok))
+                .then_some(pi)
+            })
+            .collect();
+        let bad_steps: Vec<usize> = p
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| {
+                (active.contains(&pi)
+                    && !sql_plan.is_some_and(|a| a.is_absorbed(pi))
+                    && pl.1 == Op::Read(si, Arm::Bad))
+                .then_some(pi)
+            })
+            .collect();
+        if ok_steps.len() > 1 {
+            for &pi in &ok_steps {
+                must_mat[pi] = true;
+            }
+        }
+        if bad_steps.len() > 1 {
+            for &pi in &bad_steps {
+                must_mat[pi] = true;
+            }
+        }
+        if let (Some(&ok_i), Some(&bad_i)) = (ok_steps.first(), bad_steps.first()) {
+            let mut ok_reach = BTreeSet::new();
+            let mut bad_reach = BTreeSet::new();
+            collect_downstream(ok_i, step_consumers, &mut ok_reach);
+            collect_downstream(bad_i, step_consumers, &mut bad_reach);
+            if ok_reach.intersection(&bad_reach).next().is_some() {
+                must_mat[bad_i] = true;
+            }
+        }
+    }
+    must_mat
+}
+
+pub(crate) fn collect_read_steps(
+    p: &Program,
+    active: &BTreeSet<usize>,
+    step_done: &[bool],
+    src_idx: usize,
+    arm: Arm,
+) -> Vec<usize> {
+    p.plans
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, pl)| {
+            (active.contains(&pi) && !step_done[pi] && pl.1 == Op::Read(src_idx, arm)).then_some(pi)
+        })
+        .collect()
+}
+
+pub(crate) fn write_batches_to_sink(
+    step_ty: &TableTy,
+    sink_ty: &TableTy,
+    writer_cell: &Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
+    batches: &[ColumnBatch],
+) -> Result<(), VmError> {
+    let proj = if step_ty.names() == sink_ty.names() {
+        None
+    } else {
+        Some(col_indices(step_ty, &sink_ty.names())?)
+    };
+    let mut guard = writer_cell.borrow_mut();
+    let w = guard
+        .as_mut()
+        .ok_or_else(|| VmError::Host("sink writer missing".to_owned()))?;
+    for b in batches {
+        if let Some(ref idxs) = proj {
+            let cols = idxs.iter().map(|&ci| b.cols[ci].clone()).collect();
+            let aligned = ColumnBatch::from_cols(cols, b.len);
+            w.write_batch(&aligned)?;
+        } else {
+            w.write_batch(b)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_step_links(
+    p: &Program,
+    active: &BTreeSet<usize>,
+) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let n_steps = p.plans.len();
+    let mut step_consumers: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
+    for &pi in active {
+        for dep in p.plans[pi].1.parents() {
+            step_consumers[dep].push(pi);
+        }
+    }
+    let mut step_sinks: Vec<Vec<usize>> = vec![Vec::new(); n_steps];
+    for (si, sink) in p.sinks.iter().enumerate() {
+        step_sinks[sink.plan].push(si);
+    }
+    (step_consumers, step_sinks)
+}
+
+pub(crate) fn exec_summarize_batches(
+    up: &[ColumnBatch],
+    in_ty: &TableTy,
+    out_ty: &TableTy,
+    keys: &[String],
+    aggs: &[(String, Agg)],
+    pcols: Vec<usize>,
+    batch_size: usize,
+) -> Result<SummaryResult, VmError> {
+    let mut st = HashAggregateState::new(in_ty, out_ty, keys, aggs, pcols, batch_size)?;
+    for b in up {
+        st.push_batch(b)?;
+    }
+    st.finish().map_err(VmError::from)
+}
+
+pub(crate) fn exec_suppress_batches(
+    p: &Program,
+    eff_tys: &[TableTy],
+    step: usize,
+    summary_step: usize,
+    summary_slot: Option<&Rc<RefCell<Option<SummaryResult>>>>,
+    batch_size: usize,
+) -> Result<Vec<ColumnBatch>, VmError> {
+    let Op::Summarize(base, keys, aggs) = &p.plans[summary_step].1 else {
+        return Err(VmError::Code(Code::Invalid));
+    };
+    let summary_ref = summary_slot.ok_or(VmError::Code(Code::Invalid))?.borrow();
+    let summary = summary_ref.as_ref().ok_or(VmError::Code(Code::Invalid))?;
+    eval_suppress(
+        &p.plans[step].1,
+        &eff_tys[*base],
+        keys.len(),
+        aggs,
+        &eff_tys[step],
+        summary,
+        batch_size,
+    )
+    .map_err(VmError::from)
+}
+
+pub(crate) fn combine_union_batches(
+    left: Rc<Vec<ColumnBatch>>,
+    right: Rc<Vec<ColumnBatch>>,
+) -> Vec<ColumnBatch> {
+    let mut combined = Rc::unwrap_or_clone(left);
+    match Rc::try_unwrap(right) {
+        Ok(rhs) => combined.extend(rhs),
+        Err(rhs) => combined.extend(rhs.iter().cloned()),
+    }
+    combined
 }
