@@ -13,6 +13,7 @@ use crate::{
     },
     ir::{Agg, Base, Kind, Mode, Op, Order, Plan, Risk, ScalarTy, Win, plan},
 };
+pub(super) use lower_meta::check_pipeline_arg_matches_schema;
 use lower_meta::{check_cols_unique, check_suppression_base, join_kw};
 use std::collections::{BTreeMap, BTreeSet};
 

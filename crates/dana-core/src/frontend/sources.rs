@@ -197,6 +197,12 @@ pub(crate) fn render_diagnostic(
         format!("error[{}]: {msg}", diag.code)
     };
 
+    if let Some(detail) = &diag.detail {
+        let clean_detail = crate::firewall::sanitize_multiline(detail);
+        out.push('\n');
+        out.push_str(&clean_detail);
+    }
+
     if let Some(hint) = &diag.hint {
         let clean_hint = sanitize_display(hint);
         out.push_str(&format!("\nhint: {clean_hint}"));

@@ -2,7 +2,7 @@
 use crate::{
     frontend::{
         Diagnostic, Span,
-        ast::{Ident, RawNum},
+        ast::{Ident, RawNum, SchemaDecl},
         grain::{RiskCause, explain_non_additive_expr, first_expr_cause},
         literal::parse_pos_usize,
         lower::LowerState,
@@ -350,4 +350,49 @@ pub(super) fn join_kw(k: Kind) -> &'static str {
         Kind::Semi => "semi_join",
         Kind::Anti => "anti_join",
     }
+}
+
+pub(in crate::frontend::lower) fn check_pipeline_arg_matches_schema(
+    actual: &TableTy,
+    schema: &SchemaDecl,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if actual.fields.len() != schema.fields.len() {
+        return Err(Diagnostic::new(
+            "E0102",
+            Some(span),
+            format!(
+                "pipeline argument has {} columns, expected schema '{}' with {}",
+                actual.fields.len(),
+                schema.name.name,
+                schema.fields.len()
+            ),
+        ));
+    }
+    for (f, sf) in actual.fields.iter().zip(&schema.fields) {
+        if f.name != sf.name.name || f.ty != sf.ty {
+            return Err(Diagnostic::new(
+                "E0102",
+                Some(span),
+                format!(
+                    "pipeline argument column '{}' does not match schema '{}' field '{}'",
+                    f.name, schema.name.name, sf.name.name
+                ),
+            ));
+        }
+    }
+    for (k, _) in &schema.keys {
+        let key_names: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
+        if !actual.grain.covers(&key_names) {
+            return Err(Diagnostic::new(
+                "E0204",
+                Some(span),
+                format!(
+                    "pipeline argument does not guarantee schema '{}' key",
+                    schema.name.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
