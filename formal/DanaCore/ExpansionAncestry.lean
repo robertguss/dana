@@ -25,7 +25,7 @@ theorem alias_deps {b : AnnotatedBag} {i xs n m}
   simp [materialized,Expr.grain,nonempty,expressionLineage,fieldRef]
 
 theorem derive_anchor (j xs) : preservesAnchor (.derive j xs) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ _ next path
   simp only [recoveryParent] at next
   split at next <;> try contradiction
   rename_i intact
@@ -60,7 +60,7 @@ theorem derive_anchor (j xs) : preservesAnchor (.derive j xs) := by
     (List.all_eq_true.mp intact s hs)
 
 theorem longer_anchor (j cols name value) : preservesAnchor (.longer j cols name value) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ _ next path
   simp only [recoveryParent] at next
   split at next <;> try contradiction
   rename_i safe
@@ -97,19 +97,20 @@ theorem longer_anchor (j cols name value) : preservesAnchor (.longer j cols name
   apply projected_anchor anchor render erase (fun z => some z.1)
   · simp [planDeps,longerDeps,safe.1.1,safe.1.2,copies,b]
   · intro z hz x eq; cases eq; exact source z hz
-  intro z hz x ex w hw y ey agree m hm
-  cases ex; cases ey
+  intro z hz x ex
+  cases ex
+  apply project_eq_congr
+  intro m hm
   have mem : m ∈ kept := List.mem_filter.mpr ⟨keep hm,by simp [safe.2 m hm]⟩
-  have same (u) (hu : u ∈ copies) :
-      ((kept ++ [name,value]).zip (render u)).lookup m = (b.ty.names.zip u.1.1).lookup m := by
-    have row := tx.2 _ (indexed_mem (source u hu))
-    have size : (project b.ty.names kept u.1.1).length = kept.length := by
-      simpa [kept,b,TableTy.names,List.filter_map,Function.comp_def] using
-        (filtered_projection _ _ (!cols.contains ·) tx.1 row).1
+  have row := tx.2 _ (indexed_mem (source z hz))
+  have size : (project b.ty.names kept z.1.1).length = kept.length := by
+    simpa [kept,b,TableTy.names,List.filter_map,Function.comp_def] using
+      (filtered_projection _ _ (!cols.contains ·) tx.1 row).1
+  dsimp only
+  have same : ((kept ++ [name,value]).zip (render z)).lookup m = (b.ty.names.zip z.1.1).lookup m := by
     unfold render
     rw [List.append_assoc,lookup_prefix size mem]
     exact lookup_project (row_width row) (fun _ h => (List.mem_filter.mp h).1) mem
-  simpa [retain,TableTy.names,List.filter_map,Function.comp_def,kept,b] using
-    (same z hz).trans ((agree m hm).trans (same w hw).symm)
+  simpa [retain,TableTy.names,List.filter_map,Function.comp_def,kept,b] using same
 
 end DanaCore

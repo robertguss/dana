@@ -46,13 +46,6 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         label = label.join(&x.label);
         failure = failure.join(&x.failure);
         risk = risk.max(x.grain.risk);
-        if x.grain
-            .origins
-            .iter()
-            .any(|o| origins.iter().any(|prior: &Origin| prior.plan == o.plan))
-        {
-            risk = Risk::NonAdditive;
-        }
         origins.extend_from_slice(&x.grain.origins);
         Ok(x.ty)
     };
@@ -94,11 +87,7 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
             if matches!(op, Binary::And | Binary::Or | Binary::Default) {
                 failure = failure.join(&x.label)
             }
-            if (*op == Binary::Div && !matches!(y.term, Term::Lit(_)))
-                || (*op == Binary::Mul
-                    && !matches!(x.term, Term::Lit(_))
-                    && !matches!(y.term, Term::Lit(_)))
-            {
+            if *op == Binary::Div && !matches!(y.term, Term::Lit(_)) {
                 risk = Risk::NonAdditive
             }
             t
@@ -122,6 +111,9 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
             t
         }
     };
+    if !matches!(e.term, Term::Field(_)) && !grain::coherent_origins(&origins) {
+        risk = Risk::NonAdditive;
+    }
     if fallible {
         failure = failure.join(&label)
     }

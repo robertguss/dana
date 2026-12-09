@@ -126,7 +126,7 @@ table \"people\" {
     )?;
     expect_ok(
         declass_src,
-        "allow read db Db \"people\" [pii]\nallow release \"6743c880047c472c32646761be5d56f326fd23e8eccbafed16857cd5103a8829\" \"public id\" [pii]\n",
+        "allow read db Db \"people\" [pii]\nallow release \"4ebb1cd605544d8d8457ebc6754f38bad210242a6b7126301bf2c6541e7099ec\" \"public id\" [pii]\n",
         Some(simple_lock),
     )?;
     let blank_reason = declass_src.replace("public id", "   ");
@@ -486,7 +486,7 @@ sink out = stdout from s
 ";
     expect_err(lock_na, pol_src, Some(lock_src), "E0205")?;
 
-    let overlap = "\
+    let intra_row = "\
 schema Order {
   oid: Int
   uid: Int
@@ -498,7 +498,22 @@ source orders = db(Db, \"orders\") as Order
 pipeline dbl = orders |> derive(x: .amt + .amt) |> group_by(.uid) |> summarize(t: sum(.x))
 sink out = stdout from dbl
 ";
-    expect_err(overlap, pol_src, Some(lock_src), "E0205")?;
+    expect_ok(intra_row, pol_src, Some(lock_src))?;
+
+    let self_join_overlap = "\
+schema Order {
+  oid: Int
+  uid: Int
+  amt: Int
+  avg_cost: Decimal
+  key(.oid)
+}
+source orders = db(Db, \"orders\") as Order
+pipeline rhs = orders |> select(.oid, .amt) |> rename(amt2: .amt)
+pipeline joined = orders |> join_one(rhs, on: .oid) |> derive(x: .amt + .amt2) |> summarize(t: sum(.x))
+sink out = stdout from joined
+";
+    expect_err(self_join_overlap, pol_src, Some(lock_src), "E0205")?;
 
     let bad_upsert = "\
 schema Order {

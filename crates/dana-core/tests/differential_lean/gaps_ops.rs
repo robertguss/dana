@@ -334,6 +334,7 @@ fn relational_and_grain_edge_cases() -> TestResult {
                 risk: Risk::Current,
                 origins: vec![Origin {
                     plan: 1,
+                    stream: 0,
                     determinant: vec![],
                 }],
             },
@@ -347,6 +348,7 @@ fn relational_and_grain_edge_cases() -> TestResult {
                 risk: Risk::Current,
                 origins: vec![Origin {
                     plan: 1,
+                    stream: 0,
                     determinant: vec![],
                 }],
             },

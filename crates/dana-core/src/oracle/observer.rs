@@ -19,8 +19,13 @@ pub fn redacted_tags(tags: &[String]) -> String {
     format!("[REDACTED:{}]", sorted.join(","))
 }
 
-pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
-    if !t.membership.within(clearance) || !t.outcome.within(clearance) {
+pub fn render_bag(
+    t: &TableTy,
+    rows: &Rows,
+    clearance: &TagSet,
+    agent: bool,
+) -> Option<Vec<String>> {
+    if !t.membership.within(clearance) {
         return None;
     }
     let mut visible = rows
@@ -53,6 +58,13 @@ pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Opti
     Some(visible)
 }
 
+pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
+    if !t.outcome.within(clearance) {
+        return None;
+    }
+    render_bag(t, rows, clearance, agent)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Transcript {
     Withheld,
@@ -74,6 +86,38 @@ pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) ->
                     return Transcript::Withheld;
                 };
                 if let Some(values) = render(&s.ty.1, rows, clearance, agent) {
+                    outputs.push((*i, values));
+                }
+            }
+            Transcript::Success(outputs, tests.clone())
+        }
+    }
+}
+
+pub fn observe_released(
+    p: &Program,
+    ctx: &Context,
+    result: &Result,
+    clearance: &TagSet,
+    agent: bool,
+) -> Transcript {
+    if !integrity::residual_outcome(p, Some(ctx)).within(clearance) {
+        return Transcript::Withheld;
+    }
+    match result {
+        Result::Error(code, l)
+            if integrity::job_outcome(p).within(clearance) && l.within(clearance) =>
+        {
+            Transcript::Failure(*code)
+        }
+        Result::Error(..) => Transcript::Withheld,
+        Result::Ok(_, intents, tests) => {
+            let mut outputs = vec![];
+            for Intent(i, rows) in intents {
+                let Some(s) = p.sinks.get(*i) else {
+                    return Transcript::Withheld;
+                };
+                if let Some(values) = render_bag(&s.ty.1, rows, clearance, agent) {
                     outputs.push((*i, values));
                 }
             }

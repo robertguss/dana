@@ -75,24 +75,36 @@ pub fn explain_non_additive_expr(expr: &Expr) -> &'static str {
                 if matches!(op, crate::ir::Binary::Div) && !matches!(b.term, Term::Lit(_)) {
                     return "nonlinear division by variable operand";
                 }
-                if matches!(op, crate::ir::Binary::Mul)
-                    && !matches!(a.term, Term::Lit(_))
-                    && !matches!(b.term, Term::Lit(_))
-                {
-                    return "nonlinear product of variable operands";
-                }
-                if a.grain
-                    .origins
-                    .iter()
-                    .any(|o| b.grain.origins.iter().any(|p| p.plan == o.plan))
-                {
-                    return "combining operands from overlapping source origin";
+                let mut combined = a.grain.origins.clone();
+                combined.extend_from_slice(&b.grain.origins);
+                if !crate::ir::grain::coherent_origins(&combined) {
+                    return "combining operands from conflicting source streams";
                 }
                 stack.extend([b.as_ref(), a.as_ref()]);
             }
-            Term::If(c, a, b) => stack.extend([b.as_ref(), a.as_ref(), c.as_ref()]),
-            Term::Un(_, x) | Term::Bucket(x, _) | Term::Round(x, _) => stack.push(x),
+            Term::If(c, a, b) => {
+                let mut combined = c.grain.origins.clone();
+                combined.extend_from_slice(&a.grain.origins);
+                combined.extend_from_slice(&b.grain.origins);
+                if !crate::ir::grain::coherent_origins(&combined) {
+                    return "combining operands from conflicting source streams";
+                }
+                stack.extend([b.as_ref(), a.as_ref(), c.as_ref()]);
+            }
+            Term::Un(_, x) | Term::Bucket(x, _) | Term::Round(x, _) => {
+                if !crate::ir::grain::coherent_origins(&x.grain.origins) {
+                    return "combining operands from conflicting source streams";
+                }
+                stack.push(x);
+            }
             Term::Interpolate(_, parts) => {
+                let mut combined = Vec::new();
+                for (x, _) in parts {
+                    combined.extend_from_slice(&x.grain.origins);
+                }
+                if !crate::ir::grain::coherent_origins(&combined) {
+                    return "combining operands from conflicting source streams";
+                }
                 for (x, _) in parts.iter().rev() {
                     stack.push(x);
                 }
@@ -163,7 +175,7 @@ pub fn emit_e0205(
         ),
         Some(RiskCause::ExprNonAdditive { span, reason }) => (
             format!("first non-additive step was {reason} {}", line_hint(Some(src_text), span)),
-            "avoid combining same-origin measures or variable products/ratios before repetition-sensitive aggregation".to_owned(),
+            "avoid combining conflicting streams from the same source or dividing by variable operands before repetition-sensitive aggregation".to_owned(),
         ),
         None => match grain.risk {
             Risk::FannedOut => (
@@ -174,7 +186,7 @@ pub fn emit_e0205(
                 let reason = explain_non_additive_expr(expr);
                 (
                     format!("expression has {reason}"),
-                    "avoid combining same-origin measures or variable products/ratios before repetition-sensitive aggregation".to_owned(),
+                    "avoid combining conflicting streams from the same source or dividing by variable operands before repetition-sensitive aggregation".to_owned(),
                 )
             }
         },

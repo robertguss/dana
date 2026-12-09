@@ -8,9 +8,9 @@ theorem projTable_longer (lv : Level) {t out : TableTy} {cols : List String} {a 
     (i : Nat) (n v : String) (first : Field) (cl : Label) (g : ColGrain)
     (hcl : t.labels cols = .ok cl)
     (hl : out.fields.length = ((t.fields.filter fun f : Field => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length)
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length)
     (hlab : ∀ pair ∈ out.fields.zip ((t.fields.filter fun f : Field => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]),
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]),
       lv.keep pair.1.label = lv.keep pair.2.label)
     (prev : projTable lv t a b) :
     projTable lv out (longer t cols a) (longer t cols b) := by
@@ -102,13 +102,27 @@ theorem projTable_longer (lv : Level) {t out : TableTy} {cols : List String} {a 
     rw [List.flatMap_def,List.flatMap_def]
     exact hp.flatten
 
+theorem projRow_canonicalize (lv : Level) (fs : List Field) (row : List Value) :
+    projRow lv (canonicalizeFields fs) row = projRow lv fs row := by
+  unfold canonicalizeFields
+  generalize distinctStreams fs = streams
+  induction fs generalizing row with
+  | nil => simp [projRow]
+  | cons f fs ih =>
+    cases row with
+    | nil => simp [projRow]
+    | cons v vs =>
+      simp only [List.map_cons,projRow,List.zip_cons_cons,List.filterMap_cons,canonicalizeField]
+      unfold projRow at ih
+      rw [ih vs]
+
 theorem projTable_join (lv : Level) {k : Kind} {ta tb out : TableTy} {ns : List String}
     {la lb : Label} {a₁ a₂ b₁ b₂ : Rows}
     (hta₁ : typedBag ta a₁) (hta₂ : typedBag ta a₂)
     (htb₁ : typedBag tb b₁) (htb₂ : typedBag tb b₂)
     (hm : out.membership = ((ta.axes.join tb.axes).join la).join lb)
     (ho : out.order = ((ta.axes.join tb.axes).join la).join lb)
-    (hf : out.fields = joinFields k ta tb ns (((ta.axes.join tb.axes).join la).join lb))
+    (hf : out.fields = canonicalizeFields (joinFields k ta tb ns (((ta.axes.join tb.axes).join la).join lb)))
     (hla : ta.labels ns = .ok la) (hlb : tb.labels ns = .ok lb)
     (pa : projTable lv ta a₁ a₂) (pb : projTable lv tb b₁ b₂) :
     projTable lv out (a₁.flatMap (joinRow k ta tb ns b₁)) (a₂.flatMap (joinRow k ta tb ns b₂)) := by
@@ -131,8 +145,8 @@ theorem projTable_join (lv : Level) {k : Kind} {ta tb out : TableTy} {ns : List 
     unfold matchesOn
     rw [projRow_project lv hla hka hx₁ hx₂ ex,projRow_project lv hlb hkb hy₁ hy₂ ey]
   have hleft_weaken : ∀ fs : List Field,
-      fs.length = (fs.map (leftJoinField tb ns (ta.grain.covers ns) (tb.grain.covers ns))).length ∧
-      ∀ pair ∈ fs.zip (fs.map (leftJoinField tb ns (ta.grain.covers ns) (tb.grain.covers ns))),
+      fs.length = (fs.map (leftJoinField tb (nextStream ta) ns (ta.grain.covers ns) (tb.grain.covers ns))).length ∧
+      ∀ pair ∈ fs.zip (fs.map (leftJoinField tb (nextStream ta) ns (ta.grain.covers ns) (tb.grain.covers ns))),
         lv.keep pair.2.label = true → lv.keep pair.1.label = true := by
     intro fs
     refine ⟨by simp,?_⟩
@@ -159,7 +173,7 @@ theorem projTable_join (lv : Level) {k : Kind} {ta tb out : TableTy} {ns : List 
       (match p₁,p₂ with | none,none => True | some y₁,some y₂ => k ≠ .semi ∧ k ≠ .anti ∧ projRow lv tb.fields y₁ = projRow lv tb.fields y₂ | _,_ => False) →
       projRow lv out.fields (joined k tb ns x₁ p₁) = projRow lv out.fields (joined k tb ns x₂ p₂) := by
     intro x₁ x₂ p₁ p₂ hx₁ hx₂ hp₁ hp₂ ex ep
-    rw [hf]; unfold joinFields
+    rw [hf,projRow_canonicalize,projRow_canonicalize]; unfold joinFields
     by_cases hsa : (k == .semi || k == .anti) = true
     · simp only [hsa,↓reduceIte]
       have hnout : k.outer = false := by cases k <;> simp [Kind.outer] at hsa ⊢
@@ -208,9 +222,9 @@ theorem projTable_join (lv : Level) {k : Kind} {ta tb out : TableTy} {ns : List 
           have hrf_step : ∀ (fs : List Field) (vs₁ vs₂ : List Value),
               vs₁.length = fs.length → vs₂.length = fs.length →
               projRow lv fs vs₁ = projRow lv fs vs₂ →
-              projRow lv (fs.map (rightJoinField k.outer (ta.grain.covers ns) (((ta.axes.join tb.axes).join la).join lb)))
+              projRow lv (fs.map (rightJoinField (nextStream ta) k.outer (ta.grain.covers ns) (((ta.axes.join tb.axes).join la).join lb)))
                 (if k.outer then vs₁.map (fun v => {v with ty := ⟨v.ty.base,true⟩}) else vs₁) =
-              projRow lv (fs.map (rightJoinField k.outer (ta.grain.covers ns) (((ta.axes.join tb.axes).join la).join lb)))
+              projRow lv (fs.map (rightJoinField (nextStream ta) k.outer (ta.grain.covers ns) (((ta.axes.join tb.axes).join la).join lb)))
                 (if k.outer then vs₂.map (fun v => {v with ty := ⟨v.ty.base,true⟩}) else vs₂) := by
             intro fs
             induction fs with

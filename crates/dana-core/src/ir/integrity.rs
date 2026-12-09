@@ -234,11 +234,13 @@ pub(crate) fn check_sinks(
     p: &Program,
     ctx: Option<&Context>,
 ) -> std::result::Result<(), (NodeId, CheckErr)> {
-    let outcome = job_outcome(p);
+    let job_out = job_outcome(p);
+    let res_out = residual_outcome(p, ctx);
     let trusted_control = std::cell::OnceCell::new();
     for (index, sink) in p.sinks.iter().enumerate() {
         let control = || *trusted_control.get_or_init(|| control_trusted(p));
-        check_sink(p, sink, ctx, &outcome, control).map_err(|err| (NodeId::Sink(index), err))?;
+        check_sink(p, sink, ctx, &job_out, &res_out, control)
+            .map_err(|err| (NodeId::Sink(index), err))?;
     }
     Ok(())
 }
@@ -247,12 +249,13 @@ fn check_sink(
     p: &Program,
     s: &Sink,
     ctx: Option<&Context>,
-    outcome: &Label,
+    job_out: &Label,
+    res_out: &Label,
     trusted_control: impl FnOnce() -> bool,
 ) -> std::result::Result<(), CheckErr> {
     check_sink_shape(p, s)?;
     let SinkTy(dest, t, allows) = &s.ty;
-    let l = t.all().join(outcome);
+    let l = t.all().join(res_out);
     let (target, private) = match dest {
         Destination::Stdout => return Ok(()),
         Destination::File(path, private, sanitize) => {
@@ -295,9 +298,9 @@ fn check_sink(
         {
             return Err(CheckErr::WriteDenied);
         }
-        if (!l.tags.is_empty() || !c.approvals.is_empty())
+        if (!l.tags.is_empty() || !c.approvals.is_empty() || !job_out.tags.is_empty())
             && (!c.export_enabled
-                || !private
+                || (!l.tags.is_empty() && !private)
                 || !c
                     .grants
                     .iter()
@@ -307,6 +310,32 @@ fn check_sink(
         }
     }
     Ok(())
+}
+
+pub fn approved_tags(ctx: Option<&Context>) -> TagSet {
+    let mut tags: TagSet = ctx
+        .into_iter()
+        .flat_map(|c| &c.approvals)
+        .flat_map(|(_, _, ts)| ts.iter())
+        .filter(|t| t.as_str() != "secret")
+        .cloned()
+        .collect();
+    tags.sort();
+    tags.dedup();
+    tags
+}
+
+pub fn residual_outcome(p: &Program, ctx: Option<&Context>) -> Label {
+    let outcome = job_outcome(p);
+    let cleared = approved_tags(ctx);
+    Label {
+        tags: outcome
+            .tags
+            .into_iter()
+            .filter(|t| !cleared.contains(t))
+            .collect(),
+        trust: outcome.trust,
+    }
 }
 
 pub fn job_outcome(p: &Program) -> Label {

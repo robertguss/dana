@@ -28,7 +28,7 @@ use dana_core::frontend::check_source_with_export;
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::fixtures::sink_steps;
-use dana_core::ir::integrity::job_outcome;
+use dana_core::ir::integrity::{job_outcome, residual_outcome};
 use dana_core::ir::{Adapter, Destination, Op, Program, Source};
 use db_session::{DbReadSessions, DbTableTarget};
 use preflight::{
@@ -65,17 +65,24 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
         d.render(txt)
     })?;
 
-    let is_protected =
+    let requires_export =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
-    if is_protected && !cfg.allow_export {
+    let withhold_stdout = !residual_outcome(&unit.program, Some(&unit.context)).within(&Vec::new());
+    if requires_export && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
     validate_supported_adapters(&unit.program, cfg)?;
-    let res = execute_checked(cfg, &unit.program, is_protected, enable_pushdown);
+    let res = execute_checked(
+        cfg,
+        &unit.program,
+        requires_export,
+        withhold_stdout,
+        enable_pushdown,
+    );
     match res {
         Ok(out) => Ok(out),
         Err(msg) => {
-            if is_protected {
+            if requires_export {
                 Err("execution failed (protected transcript withheld)".into())
             } else {
                 Err(sanitize_display(&msg))
@@ -92,7 +99,7 @@ struct PreflightEnv<'a> {
     sqlite_read_ids: BTreeSet<FileIdentity>,
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     parquet_compression: ParquetCompression,
-    is_protected: bool,
+    withhold_stdout: bool,
     plan_analysis: Option<PlanAnalysis>,
     db_sessions: DbReadSessions,
     pending: Rc<RefCell<PendingCommits>>,
@@ -101,7 +108,7 @@ struct PreflightEnv<'a> {
 fn prepare_runtime_env<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
-    is_protected: bool,
+    withhold_stdout: bool,
     enable_pushdown: bool,
 ) -> Result<PreflightEnv<'a>, String> {
     let PreparedResources {
@@ -129,7 +136,7 @@ fn prepare_runtime_env<'a>(
         sqlite_read_ids,
         secrets,
         parquet_compression: cfg.parquet_compression,
-        is_protected,
+        withhold_stdout,
         plan_analysis,
         db_sessions: DbReadSessions::default(),
         pending,
@@ -139,10 +146,11 @@ fn prepare_runtime_env<'a>(
 fn execute_checked(
     cfg: &RunConfig,
     program: &Program,
-    is_protected: bool,
+    requires_export: bool,
+    withhold_stdout: bool,
     enable_pushdown: bool,
 ) -> Result<String, String> {
-    let mut env = prepare_runtime_env(cfg, program, is_protected, enable_pushdown)?;
+    let mut env = prepare_runtime_env(cfg, program, withhold_stdout, enable_pushdown)?;
     let pending = Rc::clone(&env.pending);
     let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
@@ -156,7 +164,7 @@ fn execute_checked(
         let placeholder = PendingCommits::new(0);
         std::mem::replace(&mut *guard, placeholder)
     };
-    taken.commit_all(is_protected)
+    taken.commit_all(requires_export, withhold_stdout)
 }
 
 impl LiveHost for PreflightEnv<'_> {
@@ -270,7 +278,7 @@ impl LiveHost for PreflightEnv<'_> {
         let open_ctx = SinkOpenCtx {
             fs_host: self.fs_host.as_ref(),
             parquet_compression: self.parquet_compression,
-            is_protected: self.is_protected,
+            withhold_stdout: self.withhold_stdout,
             defer_sqlite_write,
             pending: Rc::clone(&self.pending),
         };

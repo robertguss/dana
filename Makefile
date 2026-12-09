@@ -19,7 +19,7 @@ formal: lean-bin
 	cd formal && lake env lean DanaCore/Tests.lean > .lake/axioms.txt
 	cat formal/.lake/axioms.txt
 	mkdir -p build
-	awk '/^\(dana-ir 2.0 / {print; exit}' docs/CORE-IR.md > build/truth.ir
+	awk '/^\(dana-ir 2.1 / {print; exit}' docs/CORE-IR.md > build/truth.ir
 	formal/.lake/build/bin/danacore check build/truth.ir
 	formal/.lake/build/bin/danacore fmt build/truth.ir | cmp build/truth.ir -
 	python3 -B tests/audit_formal.py

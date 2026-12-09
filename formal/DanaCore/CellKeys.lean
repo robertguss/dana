@@ -58,7 +58,7 @@ theorem redact_keys (j ns) : preservesKeys (.redact j ns) := by
   rw [retain_names]
   let cell := fun (pair : String × Value) =>
     if ns.contains pair.1 then Value.mk ⟨.text,false⟩ (.text "[REDACTED]") else pair.2
-  have names : ({q.ty with fields := q.ty.fields.map fun f => if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw else f} : TableTy).names = q.ty.names := by
+  have names : ({q.ty with fields := q.ty.fields.map fun f => if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f} : TableTy).names = q.ty.names := by
     rw [TableTy.names,List.map_map]
     apply List.map_congr_left
     intro f _

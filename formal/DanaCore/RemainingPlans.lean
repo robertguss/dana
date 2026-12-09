@@ -146,8 +146,8 @@ theorem summary_parent {p ctx j q base ns aggs} (checked : check p ctx = .ok ())
     exact ⟨t,by simpa [small] using h⟩
   · simp [small] at h
 
-theorem suppression_current (p i ctx bags j q c tags coarser k person drop cols out ys prior)
-    (checked : check p ctx = .ok ()) (parents : lineageParents p i bags prior)
+theorem suppression_current (p i ctx inputs bags j q c tags coarser k person drop cols out ys prior)
+    (checked : check p ctx = .ok ()) (parents : lineageParents p inputs i bags prior)
     (h : (p.plans.take i)[j]? = some q)
     (check : suppressionType p q c tags coarser k person drop cols = .ok out)
     (run : suppress p bags j k person drop cols = .ok ys) :
@@ -183,7 +183,7 @@ theorem groups_current (j k person mode) : preservesCurrent (.groups j k person 
   cases h : (p.plans.take i)[j]? <;> rw [h] at check
   · cases check
   obtain ⟨_,_,check⟩ := ok_bind check
-  exact suppression_current _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ checked parents h check run
+  exact suppression_current _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ checked parents h check run
 
 theorem cells_current (j k person cols) : preservesCurrent (.cells j k person cols) := by
   intro p i ctx t inputs bags perms macs ys prior checked parents _ check run
@@ -191,6 +191,6 @@ theorem cells_current (j k person cols) : preservesCurrent (.cells j k person co
   cases h : (p.plans.take i)[j]? <;> rw [h] at check
   · cases check
   obtain ⟨_,_,check⟩ := ok_bind check
-  exact suppression_current _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ checked parents h check run
+  exact suppression_current _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ checked parents h check run
 
 end DanaCore

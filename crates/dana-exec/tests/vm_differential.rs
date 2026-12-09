@@ -210,6 +210,7 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
         ];
         let orig = vec![Origin {
             plan: 0,
+            stream: 0,
             determinant: vec![],
         }];
         let fields = vec![

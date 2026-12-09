@@ -26,6 +26,7 @@ pub fn window(
         let mut l = d.clone();
         let mut origins = vec![Origin {
             plan: i,
+            stream: 0,
             determinant: vec![],
         }];
         if let Some(e) = w.arg() {
@@ -120,6 +121,7 @@ pub fn longer(t: &TableTy, i: usize, cols: &[String], name: &str, value: &str) -
             risk: Risk::Current,
             origins: vec![Origin {
                 plan: i,
+                stream: 0,
                 determinant: vec![],
             }],
         },

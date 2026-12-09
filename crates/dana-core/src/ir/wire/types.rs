@@ -98,7 +98,7 @@ fn percentile_value(r: &mut Reader) -> Parsed<i128> {
 wire_tuple!(ScalarTy record [] (base, nullable));
 wire_tuple!(Label record [] (tags => set, trust));
 wire_tuple!(Grain record [] (keys => keys, singleton));
-wire_tuple!(Origin record [] (plan, determinant));
+wire_tuple!(Origin record [] (plan, stream, determinant));
 wire_tuple!(ColGrain record [] (risk, origins => set));
 wire_tuple!(Field record [] (name, ty, label, grain, generation));
 wire_tuple!(TableTy record [] (fields, membership, order, grain, outcome), |v| {
@@ -106,7 +106,7 @@ wire_tuple!(TableTy record [] (fields, membership, order, grain, outcome), |v| {
 });
 wire_tuple!(SourceTy tuple [] (0, 1, 2));
 wire_tuple!(SinkTy tuple [] (0, 1, 2 => set));
-wire_tuple!(Program record ["dana-ir", "2.0"] (tags => set, sources, plans, sinks, tests), |v| {
+wire_tuple!(Program record ["dana-ir", "2.1"] (tags => set, sources, plans, sinks, tests), |v| {
     unique(v.sources.iter().map(|s| &s.name))?;
     unique(v.sinks.iter().map(|s| &s.name))?;
     unique(v.tests.iter().map(|t| &t.0))?;
@@ -170,7 +170,7 @@ wire_tuple!(Test tuple [] (0, 1, 2), |v| {
         Fake::Rows(i, _) => Ok(i),
     }))?;
 });
-wire_tuple!(Request record ["eval", "2.0"] (program, context, live, tests));
+wire_tuple!(Request record ["eval", "2.1"] (program, context, live, tests));
 wire_tuple!(Environment record [] (inputs, permutations => set, macs => set), |v| {
     unique(v.inputs.iter().map(|x| match x {
         Input::RowsInput(i, _) => i,
@@ -399,7 +399,7 @@ impl Wire for Result {
         }
         match (grouped, r.atom()?.as_str()) {
             (true, "ok") => {
-                r.tag("2.0")?;
+                r.tag("2.1")?;
                 let bags: Vec<Bag> = r.read()?;
                 let intents: Vec<Intent> = r.read()?;
                 unique(bags.iter().map(|x| x.0))?;
@@ -409,7 +409,7 @@ impl Wire for Result {
                 Ok(v)
             }
             (true, "error") => {
-                r.tag("2.0")?;
+                r.tag("2.1")?;
                 let v = Self::Error(r.read()?, r.read()?);
                 r.close()?;
                 Ok(v)
@@ -421,13 +421,13 @@ impl Wire for Result {
         match self {
             Self::Ok(x0, x1, x2) => list(vec![
                 "ok".into(),
-                "2.0".into(),
+                "2.1".into(),
                 x0.render(),
                 x1.render(),
                 x2.render(),
             ]),
             Self::Error(x0, x1) => {
-                list(vec!["error".into(), "2.0".into(), x0.render(), x1.render()])
+                list(vec!["error".into(), "2.1".into(), x0.render(), x1.render()])
             }
         }
     }

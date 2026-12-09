@@ -668,19 +668,24 @@ sink out = file(\"out.parquet\", sanitize_formulas: true) from src.ok
         "E0202",
     )?;
 
-    let inline_na = "\
+    let inline_mul = "\
 schema R { x: Int }
 source src = file(\"in.csv\") as R
 pipeline p = src.ok |> summarize(tot: sum(.x * .x))
 sink out = stdout from p
 ";
-    let e0205 = check_err(
-        inline_na,
-        "allow read file \"in.csv\" []\n",
-        Some("file \"in.csv\" {\n  row []\n  order []\n  x: bigint []\n}\n"),
-        "E0205",
-    )?;
-    assert!(e0205.contains("nonlinear product"), "{e0205}");
+    let lock_x = "file \"in.csv\" {\n  row []\n  order []\n  x: bigint []\n}\n";
+    let pol_x = "allow read file \"in.csv\" []\n";
+    check_ok(inline_mul, pol_x, Some(lock_x))?;
+
+    let inline_div = "\
+schema R { x: Int }
+source src = file(\"in.csv\") as R
+pipeline p = src.ok |> summarize(tot: sum(.x / .x))
+sink out = stdout from p
+";
+    let e0205 = check_err(inline_div, pol_x, Some(lock_x), "E0205")?;
+    assert!(e0205.contains("nonlinear division"), "{e0205}");
 
     let diag =
         dana_core::frontend::Diagnostic::new("E0301", None, "bad key \x1b[31m\u{202E}spoof\nfake");

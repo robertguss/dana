@@ -39,11 +39,12 @@ def materialized (j : Nat) (deps : Dependencies) (arg : Option Expr) (r : Indexe
   | none => baseOccurrence j r
   | some e => if e.grain.origins.isEmpty then baseOccurrence j r else expressionLineage deps r e
 
-theorem fresh_carries (j) (rows : Rows) : carries ⟨.current,[⟨j,[]⟩]⟩ rows.zipIdx (baseOccurrence j) := by
+theorem fresh_carries (j) (rows : Rows) : carries ⟨.current,[⟨j,0,[]⟩]⟩ rows.zipIdx (baseOccurrence j) := by
   refine ⟨?_,fun u => (fresh_current u j 0 rows).1⟩
   simp [baseOccurrence]
 
-theorem materialized_current {t : TableTy} {rows deps} (fields : currentFields t.fields rows deps)
+theorem materialized_current {t : TableTy} {rows deps}
+    (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j arg) (valid : ∀ e, arg = some e → validExpr t.fields e ∧ e.grain.risk = .current) :
     carries ⟨.current,measureOrigins j arg⟩ rows.zipIdx (materialized j deps arg) := by
   cases arg with
@@ -52,7 +53,7 @@ theorem materialized_current {t : TableTy} {rows deps} (fields : currentFields t
     obtain ⟨ok,active⟩ := valid e rfl
     by_cases h : e.grain.origins.isEmpty
     · simpa [measureOrigins,show materialized j deps (some e) = baseOccurrence j by funext r; simp [materialized,h],h] using fresh_carries j rows
-    · have proof := expression_current fields e ok active
+    · have proof := expression_current fields aligned e ok active
       simpa [carries,measureOrigins,show materialized j deps (some e) = (fun r => expressionLineage deps r e) by funext r; simp [materialized,h],h] using proof
 
 def Agg.sensitive : Agg → Bool
@@ -70,11 +71,12 @@ def groupLineage (t : TableTy) (j : Nat) (deps : Dependencies) (a : Agg)
     (group : List Value × List IndexedRow) : Lineage :=
   group.2.flatMap (contributes (usesInput t a) (materialized j deps a.arg))
 
-theorem grouped_current {t : TableTy} {rows deps} (fields : currentFields t.fields rows deps)
+theorem grouped_current {t : TableTy} {rows deps}
+    (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j ns a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive) :
     carries ⟨.current,measureOrigins j a.arg⟩ (indexedPartitions t.names ns rows)
       (groupLineage t j deps a) := by
-  have valid := materialized_current fields j a.arg (checked_measure ok sensitive)
+  have valid := materialized_current fields aligned j a.arg (checked_measure ok sensitive)
   refine ⟨?_,fun u => summary_contributors u _ _ _ _ _ (valid.2 u)⟩
   intro g hg u hu
   obtain ⟨k,_,rfl⟩ := List.mem_map.mp hg
@@ -88,12 +90,13 @@ theorem individual_mass {xs : List α} {lineage : α → Lineage} {u x}
   have sub : [x].Sublist xs := by simpa using mem
   simpa [multiplicity] using Nat.le_trans (subbag_bound u lineage sub) bound
 
-theorem group_bound {t : TableTy} {rows deps} (fields : currentFields t.fields rows deps)
+theorem group_bound {t : TableTy} {rows deps}
+    (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j ns a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive)
     (g) (mem : g ∈ indexedPartitions t.names ns rows) (u) :
     multiplicity u (contributes (usesInput t a) (materialized j deps a.arg)) g.2 ≤ 1 := by
   rw [multiplicity_flatten]
-  exact individual_mass (lineage := groupLineage t j deps a) ((grouped_current fields j ns a ty ok sensitive).2 u) mem
+  exact individual_mass (lineage := groupLineage t j deps a) ((grouped_current fields aligned j ns a ty ok sensitive).2 u) mem
 
 def actualFrame (t : TableTy) (ns : List String) (os : List Order) (rows : Rows)
     (r : IndexedRow) (width : Option Nat) :=
@@ -101,10 +104,11 @@ def actualFrame (t : TableTy) (ns : List String) (os : List Order) (rows : Rows)
   let stop := sorted.findIdx (·.2 == r.2) + 1
   (sorted.take stop).drop (stop - width.getD stop)
 
-theorem frame_bound {t : TableTy} {rows deps} (fields : currentFields t.fields rows deps)
+theorem frame_bound {t : TableTy} {rows deps}
+    (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j ns os a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive)
     (r width u) :
     multiplicity u (materialized j deps a.arg) ((actualFrame t ns os rows r width).filter (usesInput t a)) ≤ 1 :=
-  window_bound _ _ _ _ _ _ _ _ ((materialized_current fields j a.arg (checked_measure ok sensitive)).2 u)
+  window_bound _ _ _ _ _ _ _ _ ((materialized_current fields aligned j a.arg (checked_measure ok sensitive)).2 u)
 
 end DanaCore

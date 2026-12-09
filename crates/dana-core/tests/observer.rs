@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use dana_core::ir::*;
-use dana_core::oracle::observer::render;
+use dana_core::oracle::observer::{Transcript, observe, observe_released, render};
 
 fn fixture() -> Parsed<Request> {
     let input = include_str!("../../../formal/DanaCore/witnesses.sexpr")
@@ -41,5 +41,189 @@ fn filter_before_sorting_or_hashing() -> Parsed<()> {
     t.membership.tags = vec!["health".into()];
     assert_eq!(render(&t, &vec![], &vec![], true), None);
     assert_eq!(render(&t, &rows, &vec![], true), None);
+    Ok(())
+}
+
+#[test]
+fn observe_released_unlocks_cleared_sinks_and_keeps_errors_and_secret_withheld() -> Parsed<()> {
+    let mut req = fixture()?;
+    let int_ty = ScalarTy::required(Base::Int);
+    let bottom = Label {
+        tags: vec![],
+        trust: Trust::Trusted,
+    };
+    let pii = Label {
+        tags: vec!["pii".into()],
+        trust: Trust::Trusted,
+    };
+    let origin = vec![Origin {
+        plan: 0,
+        stream: 0,
+        determinant: vec!["id".into()],
+    }];
+    let id_pii = Field {
+        name: "id".into(),
+        ty: int_ty,
+        label: pii.clone(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: origin.clone(),
+        },
+        generation: Gen::Raw,
+    };
+    let note_pii = Field {
+        name: "note".into(),
+        ty: int_ty,
+        label: pii.clone(),
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: origin,
+        },
+        generation: Gen::Raw,
+    };
+    let src_ty = TableTy {
+        fields: vec![id_pii.clone(), note_pii.clone()],
+        membership: bottom.clone(),
+        order: bottom.clone(),
+        grain: Grain {
+            keys: vec![vec!["id".into()]],
+            singleton: false,
+        },
+        outcome: pii.clone(),
+    };
+    let mut released_ty = src_ty.clone();
+    released_ty.fields[0].label = bottom.clone();
+    let mut fully_clear_ty = released_ty.clone();
+    fully_clear_ty.fields[1].label = bottom.clone();
+
+    req.program.sources[0].ty = SourceTy(
+        Adapter::Db("store".into(), "t".into()),
+        src_ty.clone(),
+        None,
+    );
+    req.program.sources[0].columns = vec![
+        Column {
+            name: "id".into(),
+            raw: "id".into(),
+            ty: int_ty,
+            label: pii.clone(),
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+        Column {
+            name: "note".into(),
+            raw: "note".into(),
+            ty: int_ty,
+            label: pii.clone(),
+            risk: Risk::Current,
+            person: false,
+            predicate: None,
+        },
+    ];
+    req.program.sources[0].keys = vec![vec!["id".into()]];
+    req.program.plans = vec![
+        Plan(src_ty.clone(), Op::Read(0, Arm::Ok)),
+        Plan(
+            released_ty.clone(),
+            Op::Declassify(0, "id".into(), "ticket".into()),
+        ),
+        Plan(
+            fully_clear_ty.clone(),
+            Op::Declassify(1, "note".into(), "ticket2".into()),
+        ),
+    ];
+    req.program.sinks = vec![
+        Sink {
+            name: "partial".into(),
+            ty: SinkTy(Destination::Stdout, released_ty.clone(), vec![]),
+            plan: 1,
+        },
+        Sink {
+            name: "full".into(),
+            ty: SinkTy(Destination::Stdout, fully_clear_ty.clone(), vec![]),
+            plan: 2,
+        },
+    ];
+    let rows = vec![vec![
+        Value(int_ty, Payload::Int(7)),
+        Value(int_ty, Payload::Int(99)),
+    ]];
+    let ok_res = Result::Ok(
+        vec![(0, rows.clone()), (1, rows.clone()), (2, rows.clone())],
+        vec![Intent(0, rows.clone()), Intent(1, rows.clone())],
+        vec![],
+    );
+
+    let unapproved_ctx = Context {
+        minimum: 5,
+        forbid_manual: false,
+        export_enabled: true,
+        grants: vec![Grant::AllowRead(
+            Target::Db("store".into(), "t".into()),
+            vec!["pii".into()],
+        )],
+        approvals: vec![],
+        coarser: vec![],
+    };
+    assert_eq!(
+        observe(&req.program, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
+    assert_eq!(
+        observe_released(&req.program, &unapproved_ctx, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
+
+    let approved_ctx = Context {
+        approvals: vec![
+            (1, "ticket".into(), vec!["pii".into()]),
+            (2, "ticket2".into(), vec!["pii".into()]),
+        ],
+        ..unapproved_ctx.clone()
+    };
+    assert_eq!(
+        observe(&req.program, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
+    assert_eq!(
+        observe_released(&req.program, &approved_ctx, &ok_res, &vec![], true),
+        Transcript::Success(
+            vec![
+                (0, vec![r#"(((int false) 7) "[REDACTED:pii]")"#.to_owned()]),
+                (1, vec![r#"(((int false) 7) ((int false) 99))"#.to_owned()]),
+            ],
+            vec![],
+        )
+    );
+
+    let err_res = Result::Error(Code::Arithmetic, bottom.clone());
+    assert_eq!(
+        observe_released(&req.program, &approved_ctx, &err_res, &vec![], true),
+        Transcript::Withheld
+    );
+
+    req.program.sinks[0].ty.1.membership = pii.clone();
+    assert_eq!(
+        observe_released(&req.program, &approved_ctx, &ok_res, &vec![], true),
+        Transcript::Success(
+            vec![(1, vec![r#"(((int false) 7) ((int false) 99))"#.to_owned()])],
+            vec![],
+        )
+    );
+
+    let secret = Label {
+        tags: vec!["secret".into()],
+        trust: Trust::Trusted,
+    };
+    req.program.plans[0].0.outcome = secret;
+    let secret_ctx = Context {
+        approvals: vec![(1, "ticket".into(), vec!["secret".into()])],
+        ..unapproved_ctx
+    };
+    assert_eq!(
+        observe_released(&req.program, &secret_ctx, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
     Ok(())
 }

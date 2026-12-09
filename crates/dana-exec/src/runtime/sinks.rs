@@ -86,8 +86,13 @@ impl PendingCommits {
         }
     }
 
-    pub fn commit_all(mut self, is_protected: bool) -> Result<String, String> {
+    pub fn commit_all(
+        mut self,
+        requires_export: bool,
+        withhold_stdout: bool,
+    ) -> Result<String, String> {
         let mut out = String::new();
+        let mut has_stdout = false;
         let effects = std::mem::take(&mut self.effects);
         for maybe_eff in effects {
             let Some(eff) = maybe_eff else {
@@ -146,7 +151,8 @@ impl PendingCommits {
                     }
                 }
                 CommittedEffect::Stdout(txt) => {
-                    if !is_protected {
+                    has_stdout = true;
+                    if !withhold_stdout {
                         out.push_str(&txt);
                     }
                 }
@@ -154,7 +160,7 @@ impl PendingCommits {
         }
         self.committed = true;
         self.created_tmps.clear();
-        if is_protected {
+        if withhold_stdout || (requires_export && !has_stdout) {
             Ok("ok\n".to_owned())
         } else {
             Ok(out)
@@ -257,7 +263,7 @@ enum SinkTargetWriter {
         fields: Vec<Field>,
         hide_rows: bool,
         sort_rows: bool,
-        is_protected: bool,
+        withhold_stdout: bool,
         rows_buf: Vec<String>,
         buf: String,
     },
@@ -272,7 +278,7 @@ pub struct RuntimeSinkWriter {
 pub struct SinkOpenCtx<'a> {
     pub fs_host: Option<&'a HostFs>,
     pub parquet_compression: ParquetCompression,
-    pub is_protected: bool,
+    pub withhold_stdout: bool,
     pub defer_sqlite_write: bool,
     pub pending: Rc<RefCell<PendingCommits>>,
 }
@@ -286,7 +292,7 @@ impl RuntimeSinkWriter {
     ) -> Result<Self, VmError> {
         let fields = sink.ty.1.fields.clone();
         let inner = match &sink.ty.0 {
-            Destination::Stdout => open_stdout_writer(sink, fields, ctx.is_protected),
+            Destination::Stdout => open_stdout_writer(sink, fields, ctx.withhold_stdout),
             Destination::File(rel, private, sanitize) => {
                 let host = ctx
                     .fs_host
@@ -355,15 +361,13 @@ impl RuntimeSinkWriter {
     }
 }
 
-fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, is_protected: bool) -> SinkTargetWriter {
+fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, withhold_stdout: bool) -> SinkTargetWriter {
     let table_ty = &sink.ty.1;
     let empty_tags = Vec::new();
-    let hide_rows = is_protected
-        || !table_ty.membership.within(&empty_tags)
-        || !table_ty.outcome.within(&empty_tags);
+    let hide_rows = withhold_stdout || !table_ty.membership.within(&empty_tags);
     let sort_rows = !table_ty.order.within(&empty_tags);
     let mut buf = String::new();
-    if !is_protected {
+    if !withhold_stdout {
         let _ = writeln!(buf, "== {} ==", sink.name);
         if hide_rows {
             buf.push_str("[WITHHELD]\n");
@@ -381,7 +385,7 @@ fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, is_protected: bool) -> Si
         fields,
         hide_rows,
         sort_rows,
-        is_protected,
+        withhold_stdout,
         rows_buf: Vec::new(),
         buf,
     }
@@ -535,12 +539,12 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 fields,
                 hide_rows,
                 sort_rows,
-                is_protected,
+                withhold_stdout,
                 rows_buf,
                 buf,
                 ..
             } => {
-                if *is_protected || *hide_rows {
+                if *withhold_stdout || *hide_rows {
                     return Ok(());
                 }
                 let mut row_str = String::with_capacity(128);
@@ -619,13 +623,13 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 sink_name,
                 hide_rows,
                 sort_rows,
-                is_protected,
+                withhold_stdout,
                 rows_buf,
                 buf,
                 ..
             } => {
                 let _ = sink_name;
-                if *is_protected {
+                if *withhold_stdout {
                     CommittedEffect::Stdout(String::new())
                 } else {
                     if !*hide_rows && *sort_rows {

@@ -82,6 +82,7 @@ pub fn summary(t: &TableTy, j: usize, ns: &[String], aggs: &[NamedAgg]) -> Parse
             risk: Risk::Current,
             origins: vec![Origin {
                 plan: j,
+                stream: 0,
                 determinant: vec![],
             }],
         };
@@ -92,7 +93,7 @@ pub fn summary(t: &TableTy, j: usize, ns: &[String], aggs: &[NamedAgg]) -> Parse
                 grain = e.grain.clone()
             }
         }
-        if !matches!(a, Agg::Sum(_) | Agg::Count) {
+        if !matches!(a, Agg::Sum(_) | Agg::Count | Agg::CountIf(_)) {
             grain.risk = Risk::NonAdditive
         }
         if !matches!(a, Agg::Min(_) | Agg::Max(_)) {

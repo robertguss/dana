@@ -47,10 +47,10 @@ fn request() -> String {
     let tags = "(\"ferpa\" \"financial\" \"health\" \"pii\" \"secret\")";
     let l = "(() untrusted)";
     let ok = format!(
-        "(((\"id\" (int false) (() trusted) (current ((0 ()))) raw)) {l} {l} (() false) {l})"
+        "(((\"id\" (int false) (() trusted) (current ((0 0 ()))) raw)) {l} {l} (() false) {l})"
     );
     let field = |name: &str, ty: &str| {
-        format!("(\"{name}\" ({ty} false) {l} (current ((1 (\"line\")))) raw)")
+        format!("(\"{name}\" ({ty} false) {l} (current ((1 0 (\"line\")))) raw)")
     };
     let bad = format!(
         "(({} {} {}) {l} {l} (((\"line\")) false) {l})",
@@ -62,10 +62,10 @@ fn request() -> String {
         "(\"s\" ((file \"source.jsonl\") {ok} ({bad})) ((\"id\" \"id\" (int false) (() trusted) current false ())) ())"
     );
     let program = format!(
-        "(dana-ir 2.0 {tags} ({source}) ((p {ok} (read 0 ok)) (p {bad} (read 0 bad))) () ())"
+        "(dana-ir 2.1 {tags} ({source}) ((p {ok} (read 0 ok)) (p {bad} (read 0 bad))) () ())"
     );
     format!(
-        "(eval 2.0 {program} (5 false false ((allow-read (file \"source.jsonl\") ())) () ()) (((rows-input 0 ())) () ()) ())\n"
+        "(eval 2.1 {program} (5 false false ((allow-read (file \"source.jsonl\") ())) () ()) (((rows-input 0 ())) () ()) ())\n"
     )
 }
 
@@ -165,7 +165,7 @@ fn randomized_scalar_and_file_jobs() -> std::result::Result<(), Box<dyn std::err
         compare(
             &String::from_utf8(encode(&r))?,
             if invalid {
-                "(error 2.0 invalid (() trusted))\n"
+                "(error 2.1 invalid (() trusted))\n"
             } else {
                 "ok\n"
             },
@@ -346,7 +346,7 @@ fn suppression_is_complementary_without_approval()
         &String::from_utf8(encode(&expected))?,
     )?;
     r.program.sources[0].columns[0].person = false;
-    let invalid = "(error 2.0 invalid (() trusted))\n";
+    let invalid = "(error 2.1 invalid (() trusted))\n";
     compare(&String::from_utf8(encode(&r))?, invalid, invalid)?;
     Ok(())
 }
@@ -582,6 +582,8 @@ mod coverage;
 mod gaps_ops;
 #[path = "differential_lean/gaps_security.rs"]
 mod gaps_security;
+#[path = "differential_lean/slice1b.rs"]
+mod slice1b;
 
 #[test]
 fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -599,6 +601,7 @@ fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn s
         .iter()
         .map(|k| Origin {
             plan: 0,
+            stream: 0,
             determinant: k.clone(),
         })
         .collect::<Vec<_>>();

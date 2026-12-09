@@ -24,11 +24,12 @@ inductive Traced (p : Program) (inputs : Array (Rows × Rows)) (env : Environmen
       Traced p inputs env needed (bags.push rows)
         (extend h bags.size ⟨q.ty,rows,planDeps p bags.size q.op (historyDraws env needed bags.size q rows) h⟩)
 
-def validHistory (p : Program) (bags : Array Rows) (h : History) :=
-  ∀ i rows, bags[i]? = some rows → (h i).rows = rows ∧ ValidBag p i (h i)
+def validHistory (p : Program) (inputs : Array (Rows × Rows)) (bags : Array Rows) (h : History) :=
+  ∀ i rows, bags[i]? = some rows → (h i).rows = rows ∧ ValidBag p inputs i (h i)
 
-theorem valid_extend {p bags h b} (prior : validHistory p bags h) (next : ValidBag p bags.size b) :
-    validHistory p (bags.push b.rows) (extend h bags.size b) := by
+theorem valid_extend {p inputs bags h b} (prior : validHistory p inputs bags h)
+    (next : ValidBag p inputs bags.size b) :
+    validHistory p inputs (bags.push b.rows) (extend h bags.size b) := by
   intro i rows found
   by_cases lt : i < bags.size
   · rw [Array.getElem?_push_lt lt] at found
@@ -42,13 +43,14 @@ theorem valid_extend {p bags h b} (prior : validHistory p bags h) (next : ValidB
   subst rows
   exact by simp [extend,next]
 
-theorem history_keys {p bags h} (valid : validHistory p bags h) : keyedBags p bags := by
+theorem history_keys {p inputs bags h} (valid : validHistory p inputs bags h) : keyedBags p bags := by
   intro i rows found
   obtain ⟨rfl,v⟩ := valid i rows found
   obtain ⟨q,plan,eq⟩ := v.plan
   exact ⟨q,plan,by dsimp only; rw [eq]; exact v.keys⟩
 
-theorem history_parents {p bags h} (valid : validHistory p bags h) : lineageParents p bags.size bags h := by
+theorem history_parents {p inputs bags h} (valid : validHistory p inputs bags h) :
+    lineageParents p inputs bags.size bags h := by
   intro j t prior
   obtain ⟨q,rows,plan,rfl,lookup,_⟩ := keyed_parents (history_keys valid) j t prior
   obtain ⟨rfl,v⟩ := valid j rows lookup
@@ -63,15 +65,16 @@ theorem checked_at {p ctx i q} (checked : check p ctx = .ok ()) (plan : p.plans[
 
 theorem history_valid {p ctx inputs env needed bags h}
     (checked : check p ctx = .ok ()) (admitted : admittedInputs p inputs)
-    (trace : Traced p inputs env needed bags h) : validHistory p bags h := by
+    (trace : Traced p inputs env needed bags h) : validHistory p inputs bags h := by
   induction trace with
   | start => simp [validHistory]
   | @skip bags h q _ plan _ ih =>
     apply valid_extend (b := ⟨q.ty,[],emptyDeps⟩) ih
     refine ⟨⟨_,plan,rfl⟩,⟨⟨(inferred_raw (checked_at checked plan)).1,by simp⟩,
-      by simp [grainHolds,keyUnique]⟩,?_,?_⟩
-    · simp [AnnotatedBag.good,currentFields,carries,multiplicity]
-    · intro d fuel n key _
+      by simp [grainHolds,keyUnique]⟩,?_,?_,?_⟩
+    · exact ⟨by simp [currentFields,carries,multiplicity],by simp [alignedFields]⟩
+    · exact ⟨fun _ _ _ _ => False,by simp [streamSpec]⟩
+    · intro d fuel n key origKey _
       constructor <;> simp
   | step _ plan _ run ih =>
     have inferred := checked_at checked plan

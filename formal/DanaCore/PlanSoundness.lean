@@ -195,8 +195,8 @@ end DanaCore
 
 namespace DanaCore
 
-theorem union_types (fs gs out : List Field) (len : fs.length = gs.length)
-    (check : (fs.zip gs).mapM unionField = .ok out) :
+theorem union_types (shift : Nat) (fs gs out : List Field) (len : fs.length = gs.length)
+    (check : (fs.zip gs).mapM (unionField shift) = .ok out) :
     out.map Field.ty = fs.map Field.ty ∧ out.map Field.ty = gs.map Field.ty := by
   induction fs generalizing gs out with
   | nil =>
@@ -228,19 +228,19 @@ theorem union_preserves (a b) : preservesSchema (.union a b) := by
   obtain ⟨_,fields,check⟩ := ok_bind check
   cases check
   simp [require] at names
-  obtain ⟨l,r⟩ := union_types _ _ _ (by simpa [TableTy.names] using congrArg List.length names) fields
+  obtain ⟨l,r⟩ := union_types _ _ _ _ (by simpa [TableTy.names] using congrArg List.length names) fields
   obtain ⟨_,xs,_,_,hxs,_,tx⟩ := prior a _ hx
   obtain ⟨_,zs,_,_,hzs,_,tz⟩ := prior b _ hy
   simp only [evalPlan,hxs,hzs] at run
   cases run
   intro row mem
   rcases List.mem_append.mp mem with h|h
-  · exact aligned_relabel (tx _ h) l
-  · exact aligned_relabel (tz _ h) r
+  · exact aligned_relabel (tx _ h) ((canonicalizeFields_types _).trans l)
+  · exact aligned_relabel (tz _ h) ((canonicalizeFields_types _).trans r)
 
 theorem redacted_fields (i : Nat) (ns : List String) (fs vs) (typed : aligned fs vs) :
     aligned (fs.map fun f => if ns.contains f.name then
-      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw else f)
+      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f)
       (((fs.map Field.name).zip vs).map fun (n,v) =>
         if ns.contains n then ⟨⟨.text,false⟩,.text "[REDACTED]"⟩ else v) := by
   induction fs generalizing vs with

@@ -214,7 +214,7 @@ theorem deriveType_facts {t : TableTy} {i : Nat} {xs : List NamedExpr} {out : Ta
         match e with
         | .e _ _ _ _ term =>
           let gen := match term with | .bucket .. => Gen.bucketed | .round .. => .rounded | .un .coarsen _ => .coarsened | _ => .raw
-          let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,[]⟩]} else e.grain
+          let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,0,[]⟩]} else e.grain
           pure ⟨nm,e.ty,e.label,g,gen⟩) = .ok f at hstep
   cases hlu : xs.lookup nm with
   | none =>
@@ -250,7 +250,7 @@ theorem joinType_facts {k : Kind} {ta tb out : TableTy} {ns : List String}
     ∃ la lb, ta.labels ns = .ok la ∧ tb.labels ns = .ok lb ∧
       out.membership = ((ta.axes.join tb.axes).join la).join lb ∧
       out.order = ((ta.axes.join tb.axes).join la).join lb ∧
-      out.fields = joinFields k ta tb ns (((ta.axes.join tb.axes).join la).join lb) := by
+      out.fields = canonicalizeFields (joinFields k ta tb ns (((ta.axes.join tb.axes).join la).join lb)) := by
   unfold joinType at hj
   obtain ⟨_,h1,hj⟩ := ok_bind hj
   obtain ⟨la,hla,hj⟩ := ok_bind hj
@@ -266,9 +266,9 @@ theorem longerType_facts {t out : TableTy} {i : Nat} {cols : List String} {n v :
       t.labels cols = .ok cl ∧
       out.membership = t.membership ∧ out.order = t.order ∧
       out.fields.length = ((t.fields.filter fun f => !cols.contains f.name) ++
-        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length ∧
+        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length ∧
       (∀ (lv : Level) pair, pair ∈ out.fields.zip ((t.fields.filter fun f => !cols.contains f.name) ++
-        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]) →
+        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]) →
         lv.keep pair.1.label = lv.keep pair.2.label) := by
   unfold longerType at hl
   cases hhd : cols.head? with
@@ -283,8 +283,8 @@ theorem longerType_facts {t out : TableTy} {i : Nat} {cols : List String} {n v :
     let g := stacked.foldl (fun g f => g.merge f.grain) {first.grain with risk := .nonAdditive}
     let kept := (t.fields.filter fun f => !cols.contains f.name).map fun f => {f with grain := f.grain.fan}
     let rawFs := (t.fields.filter fun f => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
-    let fields := kept ++ [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
+    let fields := kept ++ [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
     refine ⟨first,cl,g,hcl,by simp [retain],by simp [retain],by simp [retain],?_⟩
     intro lv pair hp
     have h1 : ∀ (xs : List Field), ∀ p ∈ (xs.map fun f => {f with grain := f.grain.fan}).zip xs,
@@ -322,7 +322,7 @@ theorem longerType_facts {t out : TableTy} {i : Nat} {cols : List String} {n v :
           · exact ih bs f hlen hf (fun q hq => hab q (List.mem_cons_of_mem _ hq)) p htl
     let rf : Field → Field := fun f =>
       {f with grain := ⟨f.grain.risk,orderedOrigins (f.grain.origins.map fun o =>
-        if subsetNames o.determinant (kept.map Field.name) then o else ⟨o.plan,[]⟩)⟩}
+        if subsetNames o.determinant (kept.map Field.name) then o else ⟨o.plan,o.stream,[]⟩)⟩}
     simp only [retain] at hp
     exact hret_zip fields rawFs rf (by simp [fields,rawFs,kept]) (fun _ => rfl) hlab_mid pair hp
 

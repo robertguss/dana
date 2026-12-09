@@ -81,6 +81,7 @@ import DanaCore
 #print axioms DanaCore.confidentiality
 #print axioms DanaCore.release_rendering
 #print axioms DanaCore.observer_noninterference
+#print axioms DanaCore.released_observer_noninterference
 
 #print axioms DanaCore.join_grain
 #print axioms DanaCore.summary_grain
