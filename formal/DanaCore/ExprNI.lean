@@ -59,17 +59,12 @@ theorem expr_ni_conf_val (L : TagSet) {fs r₁ r₂ e v₁ v₂}
     | un op x =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
       have xl : x.label.within L = true := by
-        cases op with
-        | validateToken =>
-          simp [annotations,exprChildren] at hann
-          obtain ⟨rfl,_,_⟩ := hann
-          cases hnull : ty.nullable <;> simp [hnull] at low
-          · have h1 : (bottom.join x.label).within L = true := low
-            simpa using h1
-          · simpa using low
-        | _ =>
-          simp [annotations,exprChildren] at hann
-          obtain ⟨rfl,_,_⟩ := hann; simpa using low
+        simp [annotations,exprChildren] at hann
+        obtain ⟨rfl,_,_⟩ := hann
+        split at low
+        · have h1 : (bottom.join x.label).within L = true := low
+          simpa using h1
+        · simpa using low
       rw [evalExpr_un] at ev₁ ev₂
       cases ex₁ : evalExpr ((fs.map Field.name).zip r₁) x <;> simp only [ex₁] at ev₁ <;> try cases ev₁
       cases ex₂ : evalExpr ((fs.map Field.name).zip r₂) x <;> simp only [ex₂] at ev₂ <;> try cases ev₂
@@ -99,7 +94,7 @@ theorem expr_ni_conf_val (L : TagSet) {fs r₁ r₂ e v₁ v₂}
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       have hy : sizeOf y < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       have xyl : x.label.within L = true ∧ y.label.within L = true := by
-        cases op <;> simp [annotations,exprChildren] at hann
+        cases op <;> simp [annotations,exprChildren,binaryArithFallible] at hann
         all_goals
           obtain ⟨rfl,_,_⟩ := hann
           simpa [Bool.and_eq_true] using low
@@ -115,6 +110,26 @@ theorem expr_ni_conf_val (L : TagSet) {fs r₁ r₂ e v₁ v₂}
         cases ey₂ : evalExpr ((fs.map Field.name).zip r₂) y <;> simp only [ey₂] at ev₂ <;> try cases ev₂
         have eqy := ih y hy hsub.2 xyl.2 ey₁ ey₂
         subst eqy; rw [ev₁] at ev₂; cases ev₂; rfl
+    | ter op a b c =>
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      simp [annotations,exprChildren] at hann
+      obtain ⟨rfl,_,_⟩ := hann
+      simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at low
+      rw [evalExpr_ter] at ev₁ ev₂
+      cases ea₁ : evalExpr ((fs.map Field.name).zip r₁) a <;> simp only [ea₁] at ev₁ <;> try cases ev₁
+      cases ea₂ : evalExpr ((fs.map Field.name).zip r₂) a <;> simp only [ea₂] at ev₂ <;> try cases ev₂
+      have eqa := ih a ha hsub.1 low.1.1 ea₁ ea₂
+      subst eqa
+      cases eb₁ : evalExpr ((fs.map Field.name).zip r₁) b <;> simp only [eb₁] at ev₁ <;> try cases ev₁
+      cases eb₂ : evalExpr ((fs.map Field.name).zip r₂) b <;> simp only [eb₂] at ev₂ <;> try cases ev₂
+      have eqb := ih b hb hsub.2.1 low.1.2 eb₁ eb₂
+      subst eqb
+      cases ec₁ : evalExpr ((fs.map Field.name).zip r₁) c <;> simp only [ec₁] at ev₁ <;> try cases ev₁
+      cases ec₂ : evalExpr ((fs.map Field.name).zip r₂) c <;> simp only [ec₂] at ev₂ <;> try cases ev₂
+      have eqc := ih c hc hsub.2.2 low.2 ec₁ ec₂
+      subst eqc; rw [ev₁] at ev₂; cases ev₂; rfl
     | interpolate s parts =>
       have hsub' := hsub
       simp [annotations,exprChildren] at hann
@@ -211,20 +226,11 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
     | un op x =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
       have xf : x.failure.within L = true := by
-        cases op with
-        | neg =>
-          simp [annotations,exprChildren] at hann
-          obtain ⟨_,rfl,_⟩ := hann
-          by_cases hb : ty.base = .int <;> simp [hb] at lowF
-          · exact lowF.1
-          · exact lowF
-        | validateToken =>
-          simp [annotations,exprChildren] at hann
-          obtain ⟨_,rfl,_⟩ := hann
-          simp at lowF; exact lowF.1
-        | _ =>
-          simp [annotations,exprChildren] at hann
-          obtain ⟨_,rfl,_⟩ := hann; simpa using lowF
+        simp [annotations,exprChildren] at hann
+        obtain ⟨_,rfl,_⟩ := hann
+        split at lowF <;> simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
+        · exact lowF.1
+        · exact lowF
       rw [evalExpr_un] at err₁ ⊢
       cases ex₁ : evalExpr ((fs.map Field.name).zip r₁) x with
       | error ec =>
@@ -242,19 +248,16 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
           | error ec =>
             simp only [eu] at err₁; cases err₁
             have xl : x.label.within L = true := by
-              by_cases hv : op = .validateToken
-              · subst hv; simp [annotations,exprChildren] at hann
+              by_cases hfall : (op == .validateToken || unaryArithFallible op x.ty.base) = true
+              · simp [annotations,exprChildren,hfall] at hann
                 obtain ⟨_,rfl,_⟩ := hann
-                simp [Bool.and_eq_true] at lowF; exact lowF.2
-              · by_cases hni : op = .neg ∧ x.ty.base = .int
-                · obtain ⟨rfl,hb⟩ := hni
-                  simp [termType,unaryType,hb] at hty
-                  simp [annotations,exprChildren,hty.symm,hb] at hann
-                  obtain ⟨_,rfl,_⟩ := hann
-                  simp [Bool.and_eq_true] at lowF; exact lowF.2
-                · have sx := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub) ex₁
-                  obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hni hv
-                  rw [hok] at eu; cases eu
+                simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
+                exact lowF.2
+              · simp only [Bool.or_eq_true,beq_iff_eq,not_or] at hfall
+                have hna : unaryArithFallible op x.ty.base = false := Bool.eq_false_iff.mpr hfall.2
+                have sx := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub) ex₁
+                obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna hfall.1
+                rw [hok] at eu; cases eu
             have eqx := expr_ni_conf_val L h₁ h₂ eq hsub xl ex₁ ex₂
             subst eqx; simp only [eu]; rfl
     | bucket x w =>
@@ -295,7 +298,7 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       have hy : sizeOf y < sizeOf (Expr.e ty l f g (.bin op x y)) := by simp; omega
       have xyf : x.failure.within L = true ∧ y.failure.within L = true := by
-        cases op <;> simp [annotations,exprChildren] at hann
+        cases op <;> simp [annotations,exprChildren,binaryArithFallible] at hann
         all_goals
           obtain ⟨_,rfl,_⟩ := hann
           simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
@@ -341,9 +344,9 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
                 have contra := ih y hy h₂ h₁ eq.symm hsub.2 xyf.2 ec ey₂
                 rw [contra] at ey₁; cases ey₁
               | ok vy₂ =>
-                by_cases haop : [Binary.add,.sub,.mul,.div].contains op = true
+                by_cases haop : binaryArithFallible op = true
                 · have xyl : x.label.within L = true ∧ y.label.within L = true := by
-                    cases op <;> simp at haop <;> simp [annotations,exprChildren] at hann
+                    cases op <;> simp [binaryArithFallible] at haop <;> simp [annotations,exprChildren,binaryArithFallible] at hann
                     all_goals
                       obtain ⟨_,rfl,_⟩ := hann
                       simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
@@ -353,8 +356,43 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
                   subst eqx; subst eqy; exact err₁
                 · have sx := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub.1) ex₁
                   have sy := safe_value (expression_sound _ _ (aligned_bindings h₁) y hsub.2) ey₁
-                  obtain ⟨_,hok⟩ := binary_non_arith_ok hty sx.2 sy.2 (by simpa using haop)
+                  obtain ⟨_,hok⟩ := binary_non_arith_ok hty sx.2 sy.2 (Bool.eq_false_iff.mpr haop)
                   rw [hok] at err₁; cases err₁
+    | ter op a b c =>
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      simp [annotations,exprChildren] at hann
+      obtain ⟨_,rfl,_⟩ := hann
+      simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
+      rw [evalExpr_ter] at err₁ ⊢
+      cases ea₁ : evalExpr ((fs.map Field.name).zip r₁) a with
+      | error ec => simp only [ea₁] at err₁; cases err₁; rw [ih a ha h₁ h₂ eq hsub.1 lowF.1.1 code ea₁]
+      | ok va₁ =>
+        simp only [ea₁] at err₁
+        cases ea₂ : evalExpr ((fs.map Field.name).zip r₂) a with
+        | error ec =>
+          have contra := ih a ha h₂ h₁ eq.symm hsub.1 lowF.1.1 ec ea₂
+          rw [contra] at ea₁; cases ea₁
+        | ok va₂ =>
+          cases eb₁ : evalExpr ((fs.map Field.name).zip r₁) b with
+          | error ec => simp only [eb₁] at err₁; cases err₁; simp only [ih b hb h₁ h₂ eq hsub.2.1 lowF.1.2 code eb₁]
+          | ok vb₁ =>
+            simp only [eb₁] at err₁
+            cases eb₂ : evalExpr ((fs.map Field.name).zip r₂) b with
+            | error ec =>
+              have contra := ih b hb h₂ h₁ eq.symm hsub.2.1 lowF.1.2 ec eb₂
+              rw [contra] at eb₁; cases eb₁
+            | ok vb₂ =>
+              cases ec₁ : evalExpr ((fs.map Field.name).zip r₁) c with
+              | error ec => simp only [ec₁] at err₁; cases err₁; simp only [ih c hc h₁ h₂ eq hsub.2.2 lowF.2 code ec₁]
+              | ok vc₁ =>
+                simp only [ec₁] at err₁
+                have sa := safe_value (expression_sound _ _ (aligned_bindings h₁) a hsub.1) ea₁
+                have sb := safe_value (expression_sound _ _ (aligned_bindings h₁) b hsub.2.1) eb₁
+                have sc := safe_value (expression_sound _ _ (aligned_bindings h₁) c hsub.2.2) ec₁
+                obtain ⟨_,hok⟩ := ternary_ok hty sa.2 sb.2 sc.2
+                rw [hok] at err₁; cases err₁
     | interpolate s parts =>
       have hsub' := hsub
       simp [annotations,exprChildren] at hann

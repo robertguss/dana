@@ -13,8 +13,8 @@ namespace DanaCore
   cases a with | mk _ ta => cases b with | mk _ tb => cases ta <;> cases tb <;> rfl
 
 def interpFold (path : List Nat) (row : List (String × Value))
-    (items : List ((Expr × String) × Nat)) (init : Bool × List (List Nat × Except Code String)) :
-    Bool × List (List Nat × Except Code String) :=
+    (items : List ((Expr × String) × Nat)) (init : Bool × ExprValEvents) :
+    Bool × ExprValEvents :=
   items.foldl (fun acc item =>
     if acc.1 then acc else
     let head := exprValidations (path ++ [item.2]) row item.1.1
@@ -78,8 +78,8 @@ theorem exprValidations_interp (path row ty l f g s parts) :
       (interpFold path row parts.zipIdx (false,[])).2 := by
   rw [exprValidations]
   dsimp only [interpFold]
-  have aux : ∀ (l : List ((Expr × String) × Nat)) (init : Bool × List (List Nat × Except Code String)),
-      l.attach.foldl (fun (acc : Bool × List (List Nat × Except Code String)) item =>
+  have aux : ∀ (l : List ((Expr × String) × Nat)) (init : Bool × ExprValEvents),
+      l.attach.foldl (fun (acc : Bool × ExprValEvents) item =>
         if acc.1 then acc else
         let x := item.val.1.1
         let idx := item.val.2
@@ -87,7 +87,7 @@ theorem exprValidations_interp (path row ty l f g s parts) :
         match evalExpr row x with
         | .error _ => (true,acc.2 ++ head)
         | .ok _ => (false,acc.2 ++ head)) init =
-      l.foldl (fun (acc : Bool × List (List Nat × Except Code String)) item =>
+      l.foldl (fun (acc : Bool × ExprValEvents) item =>
         if acc.1 then acc else
         let head := exprValidations (path ++ [item.2]) row item.1.1
         match evalExpr row item.1.1 with
@@ -196,17 +196,16 @@ theorem exprVal_un_arg {path r₁ r₂ ty l f g op x}
     (veq : exprValidations path r₁ (.e ty l f g (.un op x)) =
       exprValidations path r₂ (.e ty l f g (.un op x))) :
     exprValidations (path ++ [0]) r₁ x = exprValidations (path ++ [0]) r₂ x := by
-  cases op with
-  | validateToken =>
-    have filt : ∀ r, (exprValidations path r (.e ty l f g (.un .validateToken x))).filter
-        (fun pair => (path ++ [0]).isPrefixOf pair.1) = exprValidations (path ++ [0]) r x := by
-      intro r
-      have hnot : (path ++ [0]).isPrefixOf path = false := by
-        rw [Bool.eq_false_iff]; intro hp
-        have := (List.isPrefixOf_iff_prefix.mp hp).length_le; simp at this
-        omega
-      rw [exprValidations]
-      cases evalExpr r x with
+  have filt : ∀ r, (exprValidations path r (.e ty l f g (.un op x))).filter
+      (fun pair => (path ++ [0]).isPrefixOf pair.1) = exprValidations (path ++ [0]) r x := by
+    intro r
+    have hnot : (path ++ [0]).isPrefixOf path = false := by
+      rw [Bool.eq_false_iff]; intro hp
+      have := (List.isPrefixOf_iff_prefix.mp hp).length_le; simp at this
+      omega
+    rw [exprValidations]
+    split
+    · cases evalExpr r x with
       | error _ => exact filter_prefix_self (exprValidations_prefix _ _ _)
       | ok vx =>
         dsimp only
@@ -215,9 +214,16 @@ theorem exprVal_un_arg {path r₁ r₂ ty l f g op x}
         | ok p => cases p with
           | text _ => rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _)]; simp [hnot]
           | _ => exact filter_prefix_self (exprValidations_prefix _ _ _)
-    rw [← filt r₁,← filt r₂,veq]
-  | neg | not | lower | trim | empty | toDecimal | coarsen =>
-    simpa [exprValidations] using veq
+    · split
+      · cases evalExpr r x with
+        | error _ => exact filter_prefix_self (exprValidations_prefix _ _ _)
+        | ok vx =>
+          dsimp only
+          cases unary op vx.payload with
+          | ok _ => rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _)]; simp [hnot]
+          | error _ => rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _)]; simp [hnot]
+      · exact filter_prefix_self (exprValidations_prefix _ _ _)
+  rw [← filt r₁,← filt r₂,veq]
 
 theorem exprVal_bin_left {path r₁ r₂ ty l f g op x y}
     (veq : exprValidations path r₁ (.e ty l f g (.bin op x y)) =
@@ -257,11 +263,86 @@ theorem exprVal_bin_right {path r₁ r₂ ty l f g op x y vx₁ vx₂}
     filter_prefix_self (exprValidations_prefix _ _ _)] at hf
   simpa using hf
 
+theorem exprVal_ter_a {path r₁ r₂ ty l f g op a b c}
+    (veq : exprValidations path r₁ (.e ty l f g (.ter op a b c)) =
+      exprValidations path r₂ (.e ty l f g (.ter op a b c))) :
+    exprValidations (path ++ [0]) r₁ a = exprValidations (path ++ [0]) r₂ a := by
+  have filt : ∀ r, (exprValidations path r (.e ty l f g (.ter op a b c))).filter
+      (fun pair => (path ++ [0]).isPrefixOf pair.1) = exprValidations (path ++ [0]) r a := by
+    intro r
+    rw [exprValidations]; dsimp only
+    cases evalExpr r a with
+    | error _ => exact filter_prefix_self (exprValidations_prefix _ _ _)
+    | ok _ =>
+      dsimp only
+      cases evalExpr r b with
+      | error _ =>
+        rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _),
+          filter_prefix_empty (by decide : 0 ≠ 1) (exprValidations_prefix _ _ _),List.append_nil]
+      | ok _ =>
+        rw [List.filter_append,List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _),
+          filter_prefix_empty (by decide : 0 ≠ 1) (exprValidations_prefix _ _ _),
+          filter_prefix_empty (by decide : 0 ≠ 2) (exprValidations_prefix _ _ _),
+          List.append_nil,List.append_nil]
+  rw [← filt r₁,← filt r₂,veq]
+
+theorem exprVal_ter_b {path r₁ r₂ ty l f g op a b c va₁ va₂}
+    (veq : exprValidations path r₁ (.e ty l f g (.ter op a b c)) =
+      exprValidations path r₂ (.e ty l f g (.ter op a b c)))
+    (ea₁ : evalExpr r₁ a = .ok va₁) (ea₂ : evalExpr r₂ a = .ok va₂) :
+    exprValidations (path ++ [1]) r₁ b = exprValidations (path ++ [1]) r₂ b := by
+  have filt : ∀ r va, evalExpr r a = .ok va →
+      (exprValidations path r (.e ty l f g (.ter op a b c))).filter
+        (fun pair => (path ++ [1]).isPrefixOf pair.1) = exprValidations (path ++ [1]) r b := by
+    intro r va ha
+    rw [exprValidations]; dsimp only; rw [ha]; dsimp only
+    cases evalExpr r b with
+    | error _ =>
+      rw [List.filter_append,filter_prefix_empty (by decide : 1 ≠ 0) (exprValidations_prefix _ _ _),
+        filter_prefix_self (exprValidations_prefix _ _ _),List.nil_append]
+    | ok _ =>
+      rw [List.filter_append,List.filter_append,
+        filter_prefix_empty (by decide : 1 ≠ 0) (exprValidations_prefix _ _ _),
+        filter_prefix_self (exprValidations_prefix _ _ _),
+        filter_prefix_empty (by decide : 1 ≠ 2) (exprValidations_prefix _ _ _),
+        List.nil_append,List.append_nil]
+  rw [← filt r₁ va₁ ea₁,← filt r₂ va₂ ea₂,veq]
+
+theorem exprVal_ter_c {path r₁ r₂ ty l f g op a b c va₁ va₂ vb₁ vb₂}
+    (veq : exprValidations path r₁ (.e ty l f g (.ter op a b c)) =
+      exprValidations path r₂ (.e ty l f g (.ter op a b c)))
+    (ea₁ : evalExpr r₁ a = .ok va₁) (ea₂ : evalExpr r₂ a = .ok va₂)
+    (eb₁ : evalExpr r₁ b = .ok vb₁) (eb₂ : evalExpr r₂ b = .ok vb₂) :
+    exprValidations (path ++ [2]) r₁ c = exprValidations (path ++ [2]) r₂ c := by
+  have hf := congrArg (List.filter fun pair => (path ++ [2]).isPrefixOf pair.1) veq
+  rw [exprValidations,exprValidations] at hf
+  dsimp only at hf
+  rw [ea₁,ea₂] at hf
+  dsimp only at hf
+  rw [eb₁,eb₂] at hf
+  rw [List.filter_append,List.filter_append,List.filter_append,List.filter_append,
+    filter_prefix_empty (by decide : 2 ≠ 0) (exprValidations_prefix _ _ _),
+    filter_prefix_empty (by decide : 2 ≠ 0) (exprValidations_prefix _ _ _),
+    filter_prefix_empty (by decide : 2 ≠ 1) (exprValidations_prefix _ _ _),
+    filter_prefix_empty (by decide : 2 ≠ 1) (exprValidations_prefix _ _ _),
+    filter_prefix_self (exprValidations_prefix _ _ _),
+    filter_prefix_self (exprValidations_prefix _ _ _)] at hf
+  simpa using hf
+
 private theorem intResult_ne_val (n : Int) : intResult n ≠ .error .validation := by
   unfold intResult; split <;> intro h <;> cases h
 
 private theorem decimalResult_ne_val (n : Int) : decimalResult n ≠ .error .validation := by
   unfold decimalResult; split <;> intro h <;> cases h
+
+private theorem dateResult_ne_val (n : Int) : dateResult n ≠ .error .validation := by
+  unfold dateResult; split <;> intro h <;> cases h
+
+private theorem timestampResult_ne_val (n : Int) : timestampResult n ≠ .error .validation := by
+  unfold timestampResult; split <;> intro h <;> cases h
+
+private theorem durationResult_ne_val (n : Int) : durationResult n ≠ .error .validation := by
+  unfold durationResult; split <;> intro h <;> cases h
 
 private theorem floatResult_ne_val (n d : Int) : floatResult n d ≠ .error .validation := by
   unfold floatResult
@@ -274,20 +355,16 @@ private theorem floatResult_ne_val (n d : Int) : floatResult n d ≠ .error .val
 
 private theorem unary_ne_val (op : Unary) (p : Payload) (ne : op ≠ .validateToken) :
     unary op p ≠ .error .validation := by
-  unfold unary
-  split
-  · intro h; cases h
-  · exact intResult_ne_val _
-  · intro h; cases h
-  · exact floatResult_ne_val _ _
-  · intro h; cases h
-  · intro h; cases h
-  · intro h; cases h
-  · intro h; cases h
-  · dsimp only; split <;> intro h <;> cases h
-  · intro h; cases h
-  · exact absurd rfl ne
-  · intro h; cases h
+  cases op
+  all_goals try exact absurd rfl ne
+  all_goals cases p <;> simp only [unary]
+  all_goals first
+    | exact intResult_ne_val _
+    | exact decimalResult_ne_val _
+    | exact floatResult_ne_val _ _
+    | exact durationResult_ne_val _
+    | (split <;> intro h <;> cases h)
+    | (intro h; cases h)
 
 private theorem binary_ne_val (op : Binary) (a b : Payload) :
     binary op a b ≠ .error .validation := by
@@ -296,30 +373,40 @@ private theorem binary_ne_val (op : Binary) (a b : Payload) :
   all_goals try (intro h; cases h)
   unfold arithmetic
   split
-  · cases op with
-    | add | sub | mul => exact intResult_ne_val _
-    | div =>
-      dsimp only
-      split
-      · intro h; cases h
-      · exact intResult_ne_val _
-    | _ => intro h; cases h
-  · cases op with
-    | add | sub | mul => exact decimalResult_ne_val _
-    | div =>
-      dsimp only
-      split
-      · intro h; cases h
-      · exact decimalResult_ne_val _
-    | _ => intro h; cases h
-  · cases op with
-    | add | sub | mul | div => exact floatResult_ne_val _ _
-    | _ => intro h; cases h
+  · cases op <;> first
+      | exact intResult_ne_val _
+      | (dsimp only; split <;> first | (intro h; cases h) | exact intResult_ne_val _)
+      | (intro h; cases h)
+  · cases op <;> first
+      | exact decimalResult_ne_val _
+      | (dsimp only; split <;> first | (intro h; cases h) | exact decimalResult_ne_val _)
+      | (intro h; cases h)
+  · cases op <;> first | exact floatResult_ne_val _ _ | (intro h; cases h)
+  · cases op <;> first | exact dateResult_ne_val _ | (intro h; cases h)
   · cases op <;> first | exact intResult_ne_val _ | (intro h; cases h)
+  · cases op <;> first | exact timestampResult_ne_val _ | (intro h; cases h)
+  · cases op <;> first | exact durationResult_ne_val _ | (intro h; cases h)
+  · cases op <;> first | exact durationResult_ne_val _ | (intro h; cases h)
+  · intro h; cases h
 
-private theorem exprValidations_un_other {path row ty l f g op x} (ne : op ≠ .validateToken) :
+private theorem ternary_ne_val (op : Ternary) (a b c : Payload) :
+    ternary op a b c ≠ .error .validation := by
+  unfold ternary
+  split
+  all_goals try (intro h; cases h)
+  split
+  · intro h; cases h
+  · split <;> intro h <;> cases h
+
+private theorem exprValidations_un_err {path row ty l f g op x code}
+    (ex : evalExpr row x = .error code) :
     exprValidations path row (.e ty l f g (.un op x)) = exprValidations (path ++ [0]) row x := by
-  cases op <;> first | exact absurd rfl ne | (rw [exprValidations]; exact ne)
+  rw [exprValidations]
+  split
+  · rw [ex]
+  · split
+    · rw [ex]
+    · rfl
 
 theorem error_validation_mem {fs r e} (_h : aligned fs r) (valid : validExpr fs e = true)
     (path : List Nat) (err : evalExpr ((fs.map Field.name).zip r) e = .error .validation) :
@@ -364,27 +451,22 @@ theorem error_validation_mem {fs r e} (_h : aligned fs r) (valid : validExpr fs 
     | un op x =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
       rw [evalExpr_un] at err
-      by_cases hv : op = .validateToken
-      · subst hv; rw [exprValidations]
-        cases ex : evalExpr ((fs.map Field.name).zip r) x with
-        | error code => simp only [ex] at err ⊢; cases err; exact ih x hx hsub (path ++ [0]) ex
-        | ok vx =>
-          simp only [ex] at err ⊢
-          cases eu : unary .validateToken vx.payload with
-          | ok _ => simp only [eu] at err; cases err
-          | error code =>
-            simp only [eu] at err ⊢; cases err
+      cases ex : evalExpr ((fs.map Field.name).zip r) x with
+      | error code =>
+        simp only [ex] at err; cases err
+        rw [exprValidations_un_err ex]
+        exact ih x hx hsub (path ++ [0]) ex
+      | ok vx =>
+        simp only [ex] at err
+        cases eu : unary op vx.payload with
+        | ok _ => simp only [eu] at err; cases err
+        | error code =>
+          simp only [eu] at err; cases err
+          by_cases hv : op = .validateToken
+          · subst hv; rw [exprValidations]
+            simp only [beq_self_eq_true,↓reduceIte,ex,eu]
             exact ⟨path,List.mem_append_right _ List.mem_cons_self⟩
-      · rw [exprValidations_un_other hv]
-        cases ex : evalExpr ((fs.map Field.name).zip r) x with
-        | error code => simp only [ex] at err; cases err; exact ih x hx hsub (path ++ [0]) ex
-        | ok vx =>
-          simp only [ex] at err
-          cases eu : unary op vx.payload with
-          | ok _ => simp only [eu] at err; cases err
-          | error code =>
-            simp only [eu] at err; cases err
-            exact absurd eu (unary_ne_val op vx.payload hv)
+          · exact absurd eu (unary_ne_val op vx.payload hv)
     | bucket x w =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bucket x w)) := by simp; omega
       rw [evalExpr_bucket] at err; rw [exprValidations]
@@ -431,6 +513,34 @@ theorem error_validation_mem {fs r e} (_h : aligned fs r) (valid : validExpr fs 
             | error code =>
               simp only [eb] at err; cases err
               exact absurd eb (binary_ne_val op vx.payload vy.payload)
+    | ter op a b c =>
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      rw [evalExpr_ter] at err; rw [exprValidations]; dsimp only
+      cases ea : evalExpr ((fs.map Field.name).zip r) a with
+      | error code => simp only [ea] at err ⊢; cases err; exact ih a ha hsub.1 (path ++ [0]) ea
+      | ok va =>
+        simp only [ea] at err ⊢
+        cases eb : evalExpr ((fs.map Field.name).zip r) b with
+        | error code =>
+          simp only [eb] at err ⊢; cases err
+          obtain ⟨p,hp⟩ := ih b hb hsub.2.1 (path ++ [1]) eb
+          exact ⟨p,List.mem_append_right _ hp⟩
+        | ok vb =>
+          simp only [eb] at err ⊢
+          cases ec : evalExpr ((fs.map Field.name).zip r) c with
+          | error code =>
+            simp only [ec] at err; cases err
+            obtain ⟨p,hp⟩ := ih c hc hsub.2.2 (path ++ [2]) ec
+            exact ⟨p,List.mem_append_right _ hp⟩
+          | ok vc =>
+            simp only [ec] at err
+            cases et : ternary op va.payload vb.payload vc.payload with
+            | ok _ => simp only [et] at err; cases err
+            | error code =>
+              simp only [et] at err; cases err
+              exact absurd et (ternary_ne_val op va.payload vb.payload vc.payload)
     | interpolate s parts =>
       rw [evalExpr_interpolate,mapM_interp_attach] at err
       rw [exprValidations_interp]
@@ -504,15 +614,18 @@ theorem ne_validation_no_err {fs r e} (_h : aligned fs r) (valid : validExpr fs 
     | un op x =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.un op x)) := by simp; omega
       rw [evalExpr_un] at hne
-      by_cases hv : op = .validateToken
-      · subst hv; rw [exprValidations]
-        cases ex : evalExpr ((fs.map Field.name).zip r) x with
-        | error code =>
-          simp only [ex] at hne ⊢
-          exact ih x hx hsub (path ++ [0]) (by rw [ex]; exact hne)
-        | ok vx =>
-          simp only [ex] at hne ⊢
-          have ix := ih x hx hsub (path ++ [0]) (by rw [ex]; intro z; cases z)
+      cases ex : evalExpr ((fs.map Field.name).zip r) x with
+      | error code =>
+        simp only [ex] at hne
+        rw [exprValidations_un_err ex]
+        exact ih x hx hsub (path ++ [0]) (by rw [ex]; exact hne)
+      | ok vx =>
+        simp only [ex] at hne
+        have ix := ih x hx hsub (path ++ [0]) (by rw [ex]; intro z; cases z)
+        rw [exprValidations]
+        split
+        · rename_i hv; have hv' : op = .validateToken := beq_iff_eq.mp hv; subst hv'
+          simp only [ex]
           cases eu : unary .validateToken vx.payload with
           | error code =>
             simp only [eu] at hne ⊢
@@ -528,10 +641,22 @@ theorem ne_validation_no_err {fs r e} (_h : aligned fs r) (valid : validExpr fs 
               · exact ix pair h1
               · simp at h2; rw [h2]; intro eq; cases eq
             | _ => exact ix
-      · rw [exprValidations_un_other hv]
-        cases ex : evalExpr ((fs.map Field.name).zip r) x with
-        | error code => exact ih x hx hsub (path ++ [0]) (by rw [ex] at hne; rw [ex]; exact hne)
-        | ok _ => exact ih x hx hsub (path ++ [0]) (by rw [ex]; intro z; cases z)
+        · rename_i hnv
+          have hnv' : op ≠ .validateToken := by simpa using hnv
+          split
+          · simp only [ex]
+            cases eu : unary op vx.payload with
+            | ok p =>
+              intro pair mem
+              rcases List.mem_append.mp mem with h1|h2
+              · exact ix pair h1
+              · simp at h2; rw [h2]; intro eq; cases eq
+            | error code =>
+              intro pair mem
+              rcases List.mem_append.mp mem with h1|h2
+              · exact ix pair h1
+              · simp at h2; rw [h2]; intro eq; cases eq; exact unary_ne_val op vx.payload hnv' eu
+          · exact ix
     | bucket x w =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bucket x w)) := by simp; omega
       rw [evalExpr_bucket] at hne; rw [exprValidations]
@@ -561,6 +686,33 @@ theorem ne_validation_no_err {fs r e} (_h : aligned fs r) (valid : validExpr fs 
           · exact ix pair h1
           · apply ih y hy hsub.2 (path ++ [1]) _ pair h2
             intro ey; rw [ey] at hne; exact hne rfl
+    | ter op a b c =>
+      have ha : sizeOf a < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hb : sizeOf b < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      have hc : sizeOf c < sizeOf (Expr.e ty l f g (.ter op a b c)) := by simp; omega
+      rw [evalExpr_ter] at hne; rw [exprValidations]; dsimp only
+      cases ea : evalExpr ((fs.map Field.name).zip r) a with
+      | error code => simp only [ea] at hne ⊢; exact ih a ha hsub.1 (path ++ [0]) (by rw [ea]; exact hne)
+      | ok va =>
+        simp only [ea] at hne ⊢
+        have ia := ih a ha hsub.1 (path ++ [0]) (by rw [ea]; intro z; cases z)
+        cases eb : evalExpr ((fs.map Field.name).zip r) b with
+        | error code =>
+          simp only [eb] at hne ⊢
+          intro pair mem
+          rcases List.mem_append.mp mem with h1|h2
+          · exact ia pair h1
+          · exact ih b hb hsub.2.1 (path ++ [1]) (by rw [eb]; exact hne) pair h2
+        | ok vb =>
+          simp only [eb] at hne ⊢
+          have ib := ih b hb hsub.2.1 (path ++ [1]) (by rw [eb]; intro z; cases z)
+          intro pair mem
+          rcases List.mem_append.mp mem with h1|h2
+          · rcases List.mem_append.mp h1 with h1a|h1b
+            · exact ia pair h1a
+            · exact ib pair h1b
+          · apply ih c hc hsub.2.2 (path ++ [2]) _ pair h2
+            intro ec; rw [ec] at hne; exact hne rfl
     | interpolate s parts =>
       rw [evalExpr_interpolate,mapM_interp_attach] at hne
       rw [exprValidations_interp]

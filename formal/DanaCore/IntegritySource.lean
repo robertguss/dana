@@ -36,7 +36,7 @@ def dbInputsConform : List Source → List Input → Prop
   | s::ss,x::xs => dbInputConform s x ∧ dbInputsConform ss xs
   | _,_ => False
 
-def rowConstraintTrace (names : List String) (vs : List Value) : List Column → List (List (List Nat × Except Code String))
+def rowConstraintTrace (names : List String) (vs : List Value) : List Column → List ExprValEvents
   | [] => []
   | c::cs =>
     match c.predicate with
@@ -47,7 +47,7 @@ def rowConstraintTrace (names : List String) (vs : List Value) : List Column →
         | .ok ⟨_,.bool true⟩ => rowConstraintTrace names vs cs
         | _ => []
 
-def sourceConstraintTrace (s : Source) (x : Input) : List (List (List (List Nat × Except Code String))) :=
+def sourceConstraintTrace (s : Source) (x : Input) : List (List ExprValEvents) :=
   match s.ty.adapter with
   | .db .. =>
     (inputRecords x).map fun
@@ -56,7 +56,7 @@ def sourceConstraintTrace (s : Source) (x : Input) : List (List (List (List Nat 
   | _ => []
 
 def constraintTraces (ss : List Source) (xs : List Input) :
-    List (List (List (List (List Nat × Except Code String)))) :=
+    List (List (List ExprValEvents)) :=
   (ss.zip xs).map fun (s,x) => sourceConstraintTrace s x
 
 theorem trustLevel_keep_iff (l : Label) : trustLevel.keep l = true ↔ l.trust = .trusted := by
@@ -110,7 +110,7 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
         if let some c := ctx then
           let x := match s.ty.adapter with
             | .db d n => Target.db d n
-            | .file path => Target.file path
+            | .file path _ => Target.file path
           unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw Code.denied) = .ok () →
       (s.columns.map Column.name).Nodup ∧
       (db = true → ∃ ol, s.ty.accepted.labels (s.keys.headD s.ty.accepted.names) = .ok ol ∧
@@ -139,7 +139,7 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
         if let some c := ctx then
           let x := match s.ty.adapter with
             | .db d n => Target.db d n
-            | .file path => Target.file path
+            | .file path _ => Target.file path
           unless c.grants.any (fun | .allowRead y ts => x == y && s.ty.accepted.all.within ts | _ => false) do throw Code.denied) = .ok () := hdo
     obtain ⟨_,_,hpost⟩ := ok_bind hpost
     have hcols_fn : ∀ (cs : List Column),
@@ -486,7 +486,7 @@ theorem admitRows_trust {p : Program} {i : Nat} {s : Source} {ctx : Option Conte
         collectRows_db_proj true rfl hfs hmap rfl (fun _ h => by cases h) (fun _ h => by cases h) h₁ h₂
       refine ⟨orderedRows_db_proj hchk hdb hf₁ hf₂ heq,fun badTy hbq => ?_⟩
       rw [hq] at hbq; simp [declaredQuarantine,ha] at hbq
-    | file path =>
+    | file path _ =>
       have hndb : (match s.ty.adapter with | .db .. => true | _ => false) = false := by simp [ha]
       have hreq := non_db_records_eq hchk hndb hm hmap
       rw [hreq] at h₁; rw [h₁] at h₂; cases h₂
@@ -737,7 +737,7 @@ theorem admitRows_control_eq {p : Program} {i : Nat} {s : Source} {ctx : Option 
       refine ⟨o₁,[],o₂,[],ho1,ho2,hpr,fun badTy hbq => ?_⟩
       obtain ⟨_,hq,_,_,_⟩ := checkSource_trust_facts hchk
       rw [hq] at hbq; simp [declaredQuarantine,ha] at hbq
-  | file path =>
+  | file path _ =>
     have hndb : (match s.ty.adapter with | .db .. => true | _ => false) = false := by simp [ha]
     have hreq := non_db_records_eq hchk hndb hm hmap
     rw [hreq]

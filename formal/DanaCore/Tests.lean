@@ -12,6 +12,7 @@ import DanaCore
 #print axioms DanaCore.unary_sound
 #print axioms DanaCore.float_sound
 #print axioms DanaCore.binary_sound
+#print axioms DanaCore.ternary_sound
 #print axioms DanaCore.expression_sound
 #print axioms DanaCore.regroup_bound
 #print axioms DanaCore.window_bound

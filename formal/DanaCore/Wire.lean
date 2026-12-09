@@ -62,25 +62,60 @@ instance : Wire Unary where
     | .not => .atom "not"
     | .trim => .atom "trim"
     | .lower => .atom "lower"
+    | .upper => .atom "upper"
+    | .len => .atom "len"
     | .empty => .atom "empty"
     | .coarsen => .atom "coarsen"
+    | .year => .atom "year"
+    | .month => .atom "month"
+    | .day => .atom "day"
+    | .hour => .atom "hour"
+    | .dow => .atom "dow"
+    | .toDate => .atom "to-date"
+    | .abs => .atom "abs"
+    | .floor => .atom "floor"
+    | .ceil => .atom "ceil"
     | .validateToken => .atom "validate-token"
     | .toDecimal => .atom "to-decimal"
+    | .tryParseInt => .atom "try-parse-int"
+    | .tryParseDecimal => .atom "try-parse-decimal"
+    | .tryParseFloat => .atom "try-parse-float"
+    | .tryParseBool => .atom "try-parse-bool"
+    | .tryParseDate => .atom "try-parse-date"
+    | .tryParseTimestamp => .atom "try-parse-timestamp"
   get
     | .atom "neg" => some .neg
     | .atom "not" => some .not
     | .atom "trim" => some .trim
     | .atom "lower" => some .lower
+    | .atom "upper" => some .upper
+    | .atom "len" => some .len
     | .atom "empty" => some .empty
     | .atom "coarsen" => some .coarsen
+    | .atom "year" => some .year
+    | .atom "month" => some .month
+    | .atom "day" => some .day
+    | .atom "hour" => some .hour
+    | .atom "dow" => some .dow
+    | .atom "to-date" => some .toDate
+    | .atom "abs" => some .abs
+    | .atom "floor" => some .floor
+    | .atom "ceil" => some .ceil
     | .atom "validate-token" => some .validateToken
     | .atom "to-decimal" => some .toDecimal
+    | .atom "try-parse-int" => some .tryParseInt
+    | .atom "try-parse-decimal" => some .tryParseDecimal
+    | .atom "try-parse-float" => some .tryParseFloat
+    | .atom "try-parse-bool" => some .tryParseBool
+    | .atom "try-parse-date" => some .tryParseDate
+    | .atom "try-parse-timestamp" => some .tryParseTimestamp
     | _ => none
 
 instance : Wire Binary where
   put
     | .mul => .atom "mul"
     | .div => .atom "div"
+    | .mod => .atom "mod"
     | .add => .atom "add"
     | .sub => .atom "sub"
     | .eq => .atom "eq"
@@ -93,9 +128,12 @@ instance : Wire Binary where
     | .or => .atom "or"
     | .default => .atom "default"
     | .contains => .atom "contains"
+    | .startsWith => .atom "starts-with"
+    | .endsWith => .atom "ends-with"
   get
     | .atom "mul" => some .mul
     | .atom "div" => some .div
+    | .atom "mod" => some .mod
     | .atom "add" => some .add
     | .atom "sub" => some .sub
     | .atom "eq" => some .eq
@@ -108,6 +146,30 @@ instance : Wire Binary where
     | .atom "or" => some .or
     | .atom "default" => some .default
     | .atom "contains" => some .contains
+    | .atom "starts-with" => some .startsWith
+    | .atom "ends-with" => some .endsWith
+    | _ => none
+
+instance : Wire Ternary where
+  put
+    | .replace => .atom "replace"
+    | .slice => .atom "slice"
+    | .split => .atom "split"
+  get
+    | .atom "replace" => some .replace
+    | .atom "slice" => some .slice
+    | .atom "split" => some .split
+    | _ => none
+
+instance : Wire ExtraColumns where
+  put
+    | .reject => .atom "reject"
+    | .ignore => .atom "ignore"
+    | .quarantine => .atom "quarantine"
+  get
+    | .atom "reject" => some .reject
+    | .atom "ignore" => some .ignore
+    | .atom "quarantine" => some .quarantine
     | _ => none
 
 instance : Wire Arm where
@@ -230,10 +292,10 @@ instance : Wire TableTy where
 instance : Wire Adapter where
   put
     | .db x0 x1 => .seq [.atom "db", put x0, put x1]
-    | .file x0 => .seq [.atom "file", put x0]
+    | .file x0 x1 => .seq [.atom "file", put x0, put x1]
   get
     | .seq [.atom "db", x0, x1] => do return .db (← get x0) (← get x1)
-    | .seq [.atom "file", x0] => do return .file (← get x0)
+    | .seq [.atom "file", x0, x1] => do return .file (← get x0) (← get x1)
     | _ => none
 
 instance : Wire Destination where
@@ -312,6 +374,7 @@ partial def putExpr : Expr → Sx
       | .if a b c => [.atom "if",putExpr a,putExpr b,putExpr c]
       | .un op a => [.atom "un",put op,putExpr a]
       | .bin op a b => [.atom "bin",put op,putExpr a,putExpr b]
+      | .ter op a b c => [.atom "ter",put op,putExpr a,putExpr b,putExpr c]
       | .bucket a w => [.atom "bucket",putExpr a,put w]
       | .round a n => [.atom "round",putExpr a,put n]
       | .interpolate s xs => [.atom "interpolate",put s,.seq (xs.map fun (e,z) => .seq [putExpr e,put z])]
@@ -325,6 +388,7 @@ partial def getExpr : Sx → Option Expr
       | [.atom "if",a,b,c] => do return .if (← getExpr a) (← getExpr b) (← getExpr c)
       | [.atom "un",op,a] => do return .un (← get op) (← getExpr a)
       | [.atom "bin",op,a,b] => do return .bin (← get op) (← getExpr a) (← getExpr b)
+      | [.atom "ter",op,a,b,c] => do return .ter (← get op) (← getExpr a) (← getExpr b) (← getExpr c)
       | [.atom "bucket",a,w] => do return .bucket (← getExpr a) (← get w)
       | [.atom "round",a,n] => do return .round (← getExpr a) (← get n)
       | [.atom "interpolate",s,.seq xs] => do
