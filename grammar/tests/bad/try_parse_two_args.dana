@@ -1,0 +1,1 @@
+fn f(x: Text) -> Int? { try_parse_int(x, 10) }

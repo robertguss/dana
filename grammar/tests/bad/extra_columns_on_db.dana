@@ -1,0 +1,2 @@
+schema S { id: Int }
+source x = db(D, "t", extra_columns: ignore) as S

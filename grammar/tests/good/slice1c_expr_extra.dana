@@ -1,0 +1,74 @@
+schema Events {
+  year: Int
+  month: Int
+  day: Date
+  hour: Int
+  dow: Int
+  date: Timestamp
+  len: Int
+  upper: Text
+  abs: Decimal
+  floor: Float
+  ceil: Float
+  replace: Text
+  slice: Text
+  split: Text
+  reject: Text
+  ignore: Text
+  quarantine: Text
+  extra_columns: Text
+  key(.year)
+}
+source s_default = file("a.csv") as Events
+source s_reject = file("b.csv", extra_columns: reject) as Events
+source s_ignore = file("c.csv", extra_columns: ignore) as Events
+source s_quar = file("d.jsonl", extra_columns: quarantine) as Events
+pipeline p = s_ignore.ok
+  |> derive(
+    d_next: .day + 7,
+    d_prev: .day - 1,
+    d_diff: .day - Date("2026-01-01"),
+    ts_next: .date + Duration("PT60S"),
+    ts_prev: .date - Duration("PT1S"),
+    ts_diff: .date - Timestamp("2026-01-01T00:00:00Z"),
+    dur_neg: -Duration("PT5S"),
+    y: .day.year,
+    m: .day.month,
+    dy: .day.day,
+    dw: .day.dow,
+    hr: .date.hour,
+    dt: .date.date,
+    up: .upper.upper,
+    ln: .upper.len,
+    sw: .upper.starts_with("A"),
+    ew: .upper.ends_with("Z"),
+    rp: .replace.replace("a", "b"),
+    sl: .slice.slice(0, 3),
+    sp: .split.split(",", 0),
+    pi: try_parse_int(.reject),
+    pd: try_parse_decimal(.ignore),
+    pf: try_parse_float(.quarantine),
+    pb: try_parse_bool(.extra_columns),
+    pdt: try_parse_date(.reject),
+    pts: try_parse_timestamp(.ignore),
+    rm: .year % 10,
+    rmd: .abs % 1.00,
+    ai: .year.abs,
+    ad: .abs.abs,
+    af: .floor.abs,
+    fd: .abs.floor,
+    cd: .abs.ceil,
+    ff: .floor.floor,
+    cf: .ceil.ceil
+  )
+test "slice 1c grammar" {
+  assert (10 % 3) == 1
+  assert (-5).abs == 5
+  assert 1.50.floor == 1.00
+  assert 1.50.ceil == 2.00
+  assert "abc".upper.len == 3
+  assert "abc".starts_with("a") and "abc".ends_with("c")
+  assert "a-b".replace("-", "_").slice(0, 2) == "a_"
+  assert ("a,b".split(",", 1) ?? "") == "b"
+  assert (try_parse_int("42") ?? 0) == 42
+}

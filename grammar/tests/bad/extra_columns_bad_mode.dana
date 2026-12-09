@@ -1,0 +1,2 @@
+schema S { id: Int }
+source x = file("a.csv", extra_columns: drop) as S
