@@ -76,7 +76,7 @@ theorem summary_lineage (b : AnnotatedBag) (j ns aggs out ys)
     have absent : x.name ∉ aggs.map Prod.fst := fun h =>
       separate _ (List.mem_map_of_mem hx) _ h rfl
     simp only [groupDeps,no_named absent]
-    exact reindex_carries size (indexed_group_field (good _ _ hit active) _ _)
+    exact reindex_carries size (indexed_group_field (good.1 _ _ hit active) _ _)
   · obtain ⟨⟨n,a⟩,ha,rfl⟩ := List.mem_map.mp h
     have ok := allowed n a ha
     have checked : a.checkedType b.ty = .ok a.output := by
@@ -87,7 +87,7 @@ theorem summary_lineage (b : AnnotatedBag) (j ns aggs out ys)
     have sensitive : a.sensitive := by cases a <;> simp [summaryField,Agg.sensitive] at active ⊢
     simp only [groupDeps,summaryField,named_lookup distinct ha]
     apply reindex_carries size
-    exact grouped_current good j ns a _ checked sensitive
+    exact grouped_current good.1 good.2 j ns a _ checked sensitive
 
 theorem wider_lineage (b : AnnotatedBag) (n v cols out ys)
     (typed : typedBag b.ty b.rows) (good : b.good) (unique : out.names.Nodup)
@@ -121,6 +121,6 @@ theorem wider_lineage (b : AnnotatedBag) (n v cols out ys)
     cases found
     simp only [widerDeps,List.contains_iff_mem.mpr hc,ite_true]
     apply reindex_carries (by simp)
-    exact projected_groups (good _ _ hit active) _ _ (by simpa using first_keys id _) _
+    exact projected_groups (good.1 _ _ hit active) _ _ (by simpa using first_keys id _) _
 
 end DanaCore

@@ -5,38 +5,38 @@ namespace DanaCore
 theorem indexed_mem {rows : Rows} {x} (h : x ∈ rows.zipIdx) : x.1 ∈ rows := by
   simpa using List.mem_map_of_mem (f := Prod.fst) h
 
-theorem rowwise_anchor {a b d old key n} (h : Anchored a d old key)
+theorem rowwise_anchor {p inputs a b d old key origKey n}
+    (h : Anchored p inputs a d old key origKey)
     {f : List Value → Except Code (List Value)} (run : a.rows.mapM f = .ok b.rows)
     (deps : b.deps n = atRow a.rows.zipIdx (a.deps old))
     (same : ∀ x ∈ a.rows, ∀ y, f x = .ok y → ∀ m ∈ key,
       (b.ty.names.zip y).lookup m = (a.ty.names.zip x).lookup m) :
-    Anchored b d n key := by
-  apply inherited_anchor h (fun y x => ∀ m ∈ key,
-    (b.ty.names.zip y.1).lookup m = (a.ty.names.zip x.1).lookup m)
-  · intro y hy
-    obtain ⟨x,hx,idx,out⟩ := indexed_origin (xs := a.rows.zipIdx) (by simp [mapped_size run]) hy
-    have found := (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hx).2
-    have number : x.2 = y.2 := by
-      have eq := List.getElem?_eq_some_iff.mp idx
-      obtain ⟨_,eq⟩ := eq
-      rw [← eq,List.getElem_zipIdx]
-      simp
-    simp [number] at found
-    exact .inr ⟨x,hx,same _ (indexed_mem hx) _ (mapped_index run _ _ _ found out),by simp [deps,atRow,idx]⟩
-  · intro y x z w r s agree m hm
-    exact (r m hm).trans ((agree m hm).trans (s m hm).symm)
+    Anchored p inputs b d n key origKey := by
+  apply inherited_anchor h
+  intro y hy
+  obtain ⟨x,hx,idx,out⟩ := indexed_origin (xs := a.rows.zipIdx) (by simp [mapped_size run]) hy
+  have found := (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hx).2
+  have number : x.2 = y.2 := by
+    have eq := List.getElem?_eq_some_iff.mp idx
+    obtain ⟨_,eq⟩ := eq
+    rw [← eq,List.getElem_zipIdx]
+    simp
+  simp [number] at found
+  exact .inr ⟨x,hx,project_eq_congr (same _ (indexed_mem hx) _ (mapped_index run _ _ _ found out)),
+    by simp [deps,atRow,idx]⟩
 
-theorem projection_anchor {a b d n key} (h : Anchored a d n key)
+theorem projection_anchor {p inputs a b d n key origKey}
+    (h : Anchored p inputs a d n key origKey)
     (typed : typedBag a.ty a.rows) (sub : b.ty.names ⊆ a.ty.names) (keep : key ⊆ b.ty.names)
     (run : a.rows.map (project a.ty.names b.ty.names) = b.rows)
-    (deps : b.deps n = through a.rows.zipIdx a.deps n) : Anchored b d n key := by
+    (deps : b.deps n = through a.rows.zipIdx a.deps n) : Anchored p inputs b d n key origKey := by
   apply rowwise_anchor h ((pure_map _ _).trans (congrArg Except.ok run)) deps
   intro x hx y eq m hm
   cases eq
   exact lookup_project (row_width (typed.2 x hx)) sub (keep hm)
 
 theorem select_anchor (j ns) : preservesAnchor (.select j ns) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ keep next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ keep next path
   cases next
   simp only [inferRaw] at check
   obtain ⟨_,h,check⟩ := ok_bind check
@@ -55,7 +55,7 @@ theorem select_anchor (j ns) : preservesAnchor (.select j ns) := by
   exact label_names labels
 
 theorem drop_anchor (j ns) : preservesAnchor (.drop j ns) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ keep next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ keep next path
   cases next
   simp only [inferRaw] at check
   obtain ⟨_,h,check⟩ := ok_bind check
@@ -73,7 +73,7 @@ theorem drop_anchor (j ns) : preservesAnchor (.drop j ns) := by
   exact List.mem_map_of_mem (List.mem_filter.mp hf).1
 
 theorem redact_anchor (j ns) : preservesAnchor (.redact j ns) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ _ next path
   simp only [recoveryParent] at next
   split at next <;> try contradiction
   rename_i safe
@@ -96,7 +96,7 @@ theorem redact_anchor (j ns) : preservesAnchor (.redact j ns) := by
   dsimp only
   rw [retain_names,TableTy.names,List.map_map]
   have names (fs : List Field) :
-      (fs.map (fun f => (if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw else f).name)) =
+      (fs.map (fun f => (if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f).name)) =
       fs.map Field.name := by
     apply List.map_congr_left
     intro f _
@@ -106,7 +106,7 @@ theorem redact_anchor (j ns) : preservesAnchor (.redact j ns) := by
   simp [cell,safe.2 m hm]
 
 theorem pseudo_anchor (j name secret version) : preservesAnchor (.pseudonymize j name secret version) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ _ next path
   simp only [recoveryParent] at next
   split at next <;> try contradiction
   rename_i safe
@@ -135,11 +135,29 @@ theorem pseudo_anchor (j name secret version) : preservesAnchor (.pseudonymize j
   rw [retain_names,TableTy.names,← ty,names]
   apply lookup_cells (row_width (typed.2 x hx)) eq
   simp [pseudonymCell,ne]
-
   intro v w h; cases h; rfl
 
+theorem rename_project_eq {pairs : List (String × String)} {ns key : List String} {row : List Value}
+    (distinct : (pairs.map Prod.snd).Nodup) (sub : pairs.map Prod.snd ⊆ ns)
+    (unique : (ns.map (renamed pairs)).Nodup) (width : row.length = ns.length)
+    (keep : key ⊆ ns.map (renamed pairs)) :
+    (project (ns.map (renamed pairs)) key row).map Value.payload =
+      (project ns (key.map fun x => (pairs.lookup x).getD x) row).map Value.payload := by
+  induction key with
+  | nil => rfl
+  | cons k ks ih =>
+    have hk : k ∈ ns.map (renamed pairs) := keep List.mem_cons_self
+    obtain ⟨s,hs,rfl⟩ := List.mem_map.mp hk
+    have inv := rename_inverse distinct sub unique hs
+    have hlu := lookup_renamed (renamed pairs) width unique hs
+    simp only [project,List.map_cons,List.filterMap_cons,inv,hlu]
+    have tail := ih (fun m hm => keep (List.mem_cons_of_mem _ hm))
+    cases (ns.zip row).lookup s with
+    | none => simpa [project] using tail
+    | some v => simpa [project] using tail
+
 theorem rename_anchor (j pairs) : preservesAnchor (.rename j pairs) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents typed check run _ keep next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents typed check run _ keep next path
   cases next
   simp only [inferRaw] at check
   obtain ⟨_,h,check⟩ := ok_bind check
@@ -153,24 +171,24 @@ theorem rename_anchor (j pairs) : preservesAnchor (.rename j pairs) := by
   cases run
   have unique : ((prior j).ty.names.map (renamed pairs)).Nodup := by
     simpa [TableTy.names,Function.comp_def,renamed] using typed.1
-  apply inherited_anchor anchor (fun y x => y = x ∧ x ∈ (prior j).rows.zipIdx)
-  · exact fun y hy => .inr ⟨y,hy,⟨rfl,hy⟩,rfl⟩
-  rintro x _ w _ ⟨rfl,hx⟩ ⟨rfl,hw⟩ agree m hm
-  have mem : m ∈ (prior j).ty.names.map (renamed pairs) := by
-    simpa [TableTy.names,Function.comp_def,renamed] using keep hm
-  obtain ⟨s,hs,rfl⟩ := List.mem_map.mp mem
-  have inv := rename_inverse (labels_unique labels) (label_names labels) unique hs
-  have old := agree _ (List.mem_map_of_mem hm)
-  rw [inv] at old
-  have names : (prior j).ty.names.map (renamed pairs) = (prior j).ty.fields.map (fun f => renamed pairs f.name) := by simp [TableTy.names,Function.comp_def]
+  have names : (prior j).ty.names.map (renamed pairs) =
+      (prior j).ty.fields.map (fun f => renamed pairs f.name) := by
+    simp [TableTy.names,Function.comp_def]
+  apply inherited_anchor anchor
+  intro y hy
+  refine .inr ⟨y,hy,?_,rfl⟩
+  have keep' : key ⊆ (prior j).ty.names.map (renamed pairs) := by
+    simpa [TableTy.names,Function.comp_def,renamed] using keep
+  have eq := rename_project_eq (labels_unique labels) (label_names labels) unique
+    (row_width (tx.2 _ (indexed_mem hy))) keep'
+  dsimp only
   simp only [TableTy.names,List.map_map,Function.comp_def]
-  unfold renamed at names
+  unfold renamed at names eq
   rw [← names]
-  erw [lookup_renamed _ (row_width (tx.2 _ (indexed_mem hx))) unique hs,
-      lookup_renamed _ (row_width (tx.2 _ (indexed_mem hw))) unique hs,old]
+  exact eq
 
 theorem window_anchor (j ns os ws) : preservesAnchor (.window j ns os ws) := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents typed check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents typed check run _ _ next path
   cases next
   simp only [inferRaw] at check
   obtain ⟨_,h,check⟩ := ok_bind check
@@ -193,14 +211,13 @@ theorem window_anchor (j ns os ws) : preservesAnchor (.window j ns os ws) := by
   apply mapped_anchor anchor run some
   · simp only [planDeps,no_named absent,through]; rfl
   · exact fun _ h _ e => Option.some.inj e ▸ h
-  rintro ⟨x,r⟩ hx xx ex y hy ⟨w,s⟩ hw ww ew z hz agree m hm
-  cases ex; cases ew
+  rintro ⟨x,r⟩ hx xx ex y hy
+  cases ex
   obtain ⟨_,_,hy⟩ := ok_bind hy
-  obtain ⟨_,_,hz⟩ := ok_bind hz
-  cases hy; cases hz
+  cases hy
+  apply project_eq_congr
+  intro m hm
   simp only [TableTy.names,List.map_append]
-  erw [lookup_prefix (row_width (tx.2 _ (indexed_mem hx))) (keep hm),
-      lookup_prefix (row_width (tx.2 _ (indexed_mem hw))) (keep hm)]
-  exact agree m hm
+  exact lookup_prefix (row_width (tx.2 _ (indexed_mem hx))) (keep hm) _ _
 
 end DanaCore

@@ -125,14 +125,30 @@ def observeIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : 
   p.sinks[x.sink]?.bind fun s =>
     (observeRows handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
 
+def observeReleasedIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : Intent) :=
+  p.sinks[x.sink]?.bind fun s =>
+    (observeBag handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
+
 def transcript (handle : Payload → String) (L : TagSet) (p : Program) (r : Result) : Transcript :=
   if !(jobOutcome p).within L then .withheld else
   match r with
   | .error code label => if label.within L then .failure code else .withheld
   | .ok _ intents tests => .success (intents.filterMap (observeIntent handle L p)) tests
 
+def releasedTranscript (handle : Payload → String) (L : TagSet) (p : Program) (ctx : Option Context)
+    (r : Result) : Transcript :=
+  if !(residualOutcome p ctx).within L then .withheld else
+  match r with
+  | .error code label =>
+    if (jobOutcome p).within L && label.within L then .failure code else .withheld
+  | .ok _ intents tests => .success (intents.filterMap (observeReleasedIntent handle L p)) tests
+
 def observe (handle : Payload → String) (L : TagSet) (p : Program) (run : Execution) :=
   transcript handle L p run.result
+
+def observeReleased (handle : Payload → String) (L : TagSet) (p : Program) (ctx : Option Context)
+    (run : Execution) :=
+  releasedTranscript handle L p ctx run.result
 
 theorem protected_agent_ack (handle p) (hidden : (jobOutcome p).within [] = false) (run : Execution) :
     observe handle [] p run = Transcript.withheld := by

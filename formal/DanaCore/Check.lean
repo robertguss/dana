@@ -3,7 +3,7 @@ namespace DanaCore
 
 def declaredFields (p : Program) (i : Nat) (s : Source) :=
   let keys := s.ty.accepted.grain.keys
-  let origins := (introIndex p i .ok).toList.flatMap fun j => (if keys.isEmpty then [[]] else keys).map (Origin.mk j)
+  let origins := (introIndex p i .ok).toList.flatMap fun j => (if keys.isEmpty then [[]] else keys).map (Origin.mk j 0)
   s.columns.map fun col => Field.mk col.name col.ty col.label ⟨col.risk,origins⟩ .raw
 
 def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
@@ -13,7 +13,7 @@ def declaredQuarantine (p : Program) (i : Nat) (s : Source) : Option TableTy :=
     let t := s.ty.accepted
     let q := ["line","column","error_kind"].map fun n =>
       Field.mk n ⟨if n == "line" then .int else .text,false⟩ t.all
-        ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,["line"]⟩)⟩ .raw
+        ⟨.current,(introIndex p i .bad).toList.map (fun j => ⟨j,0,["line"]⟩)⟩ .raw
     some ⟨q,t.membership,t.order,⟨[["line"]],false⟩,t.outcome⟩
 
 def admissionOutcome (s : Source) := s.ty.accepted.all
@@ -127,10 +127,20 @@ def sinkControlTrusted (s : Sink) : Bool :=
 def controlTrusted (p : Program) : Bool :=
   p.sources.all sourceControlTrusted && p.plans.all (planControlTrusted p) && p.sinks.all sinkControlTrusted
 
+def approvedTags (ctx : Option Context) : TagSet :=
+  match ctx with
+  | none => []
+  | some c => ((c.approvals.flatMap fun (_,_,ts) => ts).filter (· != "secret")).eraseDups.mergeSort
+
+def residualOutcome (p : Program) (ctx : Option Context) : Label :=
+  (jobOutcome p).clear (approvedTags ctx)
+
 def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit := do
   let t := s.ty.input
   require (identifier s.name && p.plans[s.plan]?.map Plan.ty == some t && subsetNames s.ty.allows p.tags)
-  let l := t.all.join (jobOutcome p)
+  let jobOut := jobOutcome p
+  let resOut := residualOutcome p ctx
+  let l := t.all.join resOut
   if s.ty.destination == .stdout then return ← require s.ty.allows.isEmpty
   let (target,protectedDest) ← (match s.ty.destination with
     | .stdout => throw .invalid
@@ -148,8 +158,8 @@ def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Uni
   if !l.within s.ty.allows || (!l.tags.isEmpty && !protectedDest) then throw .denied
   if let some c := ctx then
     unless c.grants.any (fun | .allowWrite x ts => x == target && l.within ts | _ => false) do throw .denied
-    if !l.tags.isEmpty || !c.approvals.isEmpty then
-      unless c.exportEnabled && protectedDest &&
+    if !l.tags.isEmpty || !c.approvals.isEmpty || !jobOut.tags.isEmpty then
+      unless c.exportEnabled && (l.tags.isEmpty || protectedDest) &&
         c.grants.any (fun | .allowExport x ts => x == target && l.within ts | _ => false) do throw .denied
 
 def checkSink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit :=

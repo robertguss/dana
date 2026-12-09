@@ -20,6 +20,19 @@ def normalize (g : Grain) : Grain :=
   let minimal := keys.filter fun k => !(keys.any fun j => j.length < k.length && subsetNames j k)
   ⟨minimal.mergeSort (fun a b => encode a ≤ encode b),false⟩
 def orderedOrigins (xs : List Origin) := xs.eraseDups.mergeSort (fun a b => encode a ≤ encode b)
+def disjointPlans (a b : List Origin) : Bool :=
+  !a.any fun o => b.any fun p => o.plan == p.plan
+def nextStream (t : TableTy) : Nat :=
+  t.fields.foldl (fun acc f => f.grain.origins.foldl (fun m o => Nat.max m (o.stream + 1)) acc) 0
+def shiftOrigins (shift : Nat) (g : ColGrain) : ColGrain :=
+  {g with origins := orderedOrigins (g.origins.map fun o => {o with stream := o.stream + shift})}
+def distinctStreams (fs : List Field) : List Nat :=
+  ((fs.flatMap fun f => f.grain.origins.map Origin.stream).eraseDups).mergeSort (· ≤ ·)
+def canonicalizeField (streams : List Nat) (f : Field) : Field :=
+  let remap := fun (o : Origin) => {o with stream := streams.idxOf o.stream}
+  {f with grain := {f.grain with origins := orderedOrigins (f.grain.origins.map remap)}}
+def canonicalizeFields (fs : List Field) : List Field :=
+  fs.map (canonicalizeField (distinctStreams fs))
 def ColGrain.fan (g : ColGrain) := {g with risk := worst g.risk .fannedOut}
 def ColGrain.merge (a b : ColGrain) : ColGrain :=
   ⟨worst a.risk b.risk,orderedOrigins (a.origins ++ b.origins)⟩
@@ -29,23 +42,25 @@ def retain (t : TableTy) (ns : List String) : TableTy :=
     {f with grain := {f.grain with origins := orderedOrigins (f.grain.origins.map keep)}}
   {t with fields,grain := {t.grain with keys := t.grain.keys.filter (subsetNames · ns)}}
 
-def leftJoinField (b : TableTy) (ns : List String) (left right : Bool) (f : Field) : Field :=
+def leftJoinField (b : TableTy) (shift : Nat) (ns : List String) (left right : Bool) (f : Field) : Field :=
   let g := if right then f.grain else f.grain.fan
   if ns.contains f.name then
     match b.lookup f.name with
     | .error _ => f
     | .ok other =>
-      let merged := g.merge other.grain
+      let merged := g.merge (shiftOrigins shift other.grain)
       {f with label := f.label.join other.label,grain := if left then merged else merged.fan}
   else {f with grain := g}
 
-def rightJoinField (outer left : Bool) (d : Label) (f : Field) : Field :=
-  {f with grain := if left then f.grain else f.grain.fan,ty := ⟨f.ty.base,outer || f.ty.nullable⟩, label := if outer then f.label.join d else f.label}
+def rightJoinField (shift : Nat) (outer left : Bool) (d : Label) (f : Field) : Field :=
+  let shifted := shiftOrigins shift f.grain
+  {f with grain := if left then shifted else shifted.fan,ty := ⟨f.ty.base,outer || f.ty.nullable⟩, label := if outer then f.label.join d else f.label}
 
 def joinFields (kind : Kind) (a b : TableTy) (ns : List String) (d : Label) :=
   if kind == .semi || kind == .anti then a.fields else
-  a.fields.map (leftJoinField b ns (a.grain.covers ns) (b.grain.covers ns)) ++
-    (b.fields.filter fun f => !ns.contains f.name).map (rightJoinField kind.outer (a.grain.covers ns) d)
+  let shift := nextStream a
+  a.fields.map (leftJoinField b shift ns (a.grain.covers ns) (b.grain.covers ns)) ++
+    (b.fields.filter fun f => !ns.contains f.name).map (rightJoinField shift kind.outer (a.grain.covers ns) d)
 
 def joinGrain (kind : Kind) (a b : TableTy) (ns : List String) : Except Code Grain :=
   if kind == .semi || kind == .anti then pure a.grain else do
@@ -67,11 +82,11 @@ def joinType (kind : Kind) (a b : TableTy) (ns : List String) : Except Code Tabl
   for n in ns do require ((← a.lookup n).ty == (← b.lookup n).ty)
   let t := {(a.both d) with outcome := a.outcome.join b.outcome}
   let grain ← joinGrain kind a b ns
-  return {t with fields := joinFields kind a b ns d, grain}
+  return {t with fields := canonicalizeFields (joinFields kind a b ns d), grain}
 
 def measureOrigins (i : Nat) (arg : Option Expr) :=
   let origins := (arg.map fun e => e.grain.origins).getD []
-  if origins.isEmpty then [Origin.mk i []] else origins
+  if origins.isEmpty then [Origin.mk i 0 []] else origins
 
 def measureLabel (d : Label) (arg : Option Expr) :=
   match arg with | none => d | some e => d.join e.label
@@ -81,7 +96,7 @@ def measureFailure (l : Label) (arg : Option Expr) :=
 
 def summaryField (j : Nat) (d : Label) (x : NamedAgg) : Field :=
   let (n,a) := x
-  let risk := match a with | .sum _ | .count => Risk.current | _ => .nonAdditive
+  let risk := match a with | .sum _ | .count | .countIf _ => Risk.current | _ => .nonAdditive
   ⟨n,a.output,measureLabel d a.arg,⟨risk,measureOrigins j a.arg⟩,.raw⟩
 
 def summaryType (t : TableTy) (j : Nat) (ns : List String) (aggs : List NamedAgg) : Except Code TableTy := do
@@ -146,7 +161,7 @@ def longerType (t : TableTy) (i : Nat) (cols : List String) (n v : String) : Exc
   require (stacked.all (fun f => f.ty == first.ty))
   let g := stacked.foldl (fun g f => g.merge f.grain) {first.grain with risk := Risk.nonAdditive}
   let kept := (t.fields.filter (fun f => !cols.contains f.name)).map fun f => {f with grain := f.grain.fan}
-  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,[⟨i,[]⟩]⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
+  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,[⟨i,0,[]⟩]⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
   let out := retain {t with fields} (kept.map Field.name)
   return {out with grain := ⟨out.grain.keys.map (· ++ [n]),out.grain.singleton && cols.length == 1⟩}
 
@@ -359,33 +374,46 @@ def recoveryParent (p : Program) (n : String) (key : List String) : Op → Optio
   | .distinct j | .dedupe j .. | .shuffle j | .window j .. | .declassify j .. => some (j,n,key)
   | _ => none
 
-def certifiedPath (p : Program) (domain : Nat) : Nat → Nat → String → List String → Bool
-  | 0,_,_,_ => false
+def certifiedPath (p : Program) (domain : Nat) : Nat → Nat → String → List String → Option (Nat × Key)
+  | 0,_,_,_ => none
   | fuel+1,i,n,key =>
     match p.plans[i]? with
-    | none => false
+    | none => none
     | some q =>
       match q.ty.fields.find? (·.name == n) with
-      | none => false
+      | none => none
       | some f =>
-        !key.isEmpty && subsetNames key q.ty.names &&
-        f.grain.origins.all (·.plan == domain) && f.grain.origins.any (sameKey key ·.determinant) &&
-        match q.op with
-        | .read j .ok => introIndex p j .ok == some domain &&
-            (p.sources[j]?.map (fun s => s.keys.any (sameKey key))).getD false
-        | op => match recoveryParent p n key op with
-          | none => false
-          | some (j,m,k) => certifiedPath p domain fuel j m k
+        if !key.isEmpty && subsetNames key q.ty.names &&
+            f.grain.origins.all (·.plan == domain) && f.grain.origins.any (sameKey key ·.determinant) then
+          match q.op with
+          | .read j .ok =>
+            if introIndex p j .ok == some domain &&
+                (p.sources[j]?.map (fun s => s.keys.any (sameKey key))).getD false then
+              some (domain,key)
+            else none
+          | .union a b =>
+            if a < i && b < i then
+              match certifiedPath p domain fuel a n key, certifiedPath p domain fuel b n key with
+              | some left, some right => if left == right then some left else none
+              | _, _ => none
+            else none
+          | op => match recoveryParent p n key op with
+            | none => none
+            | some (j,m,k) => if j < i then certifiedPath p domain fuel j m k else none
+        else none
 
-def recoverable (p : Program) (fuel i : Nat) (n : String) (key : List String) :=
+def recoverable (p : Program) (fuel i : Nat) (n : String) (key : List String) : Bool :=
   match p.plans[i]?.bind (fun q => (q.ty.fields.find? (·.name == n)).bind (·.grain.origins.head?)) with
   | none => false
-  | some first => certifiedPath p first.plan fuel i n key
+  | some first => (certifiedPath p first.plan fuel i n key).isSome
 
-def unionField (pair : Field × Field) : Except Code Field := do
+def unionField (shift : Nat) (pair : Field × Field) : Except Code Field := do
   let (f,g) := pair
   require (f.ty == g.ty)
-  return {f with label := f.label.join g.label,grain := (f.grain.merge g.grain).fan,gen := .raw}
+  let keepCurrent := f.grain.risk == .current && g.grain.risk == .current &&
+    disjointPlans f.grain.origins g.grain.origins
+  let merged := f.grain.merge (shiftOrigins shift g.grain)
+  return {f with label := f.label.join g.label,grain := if keepCurrent then merged else merged.fan,gen := .raw}
 
 def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : Except Code Field := do
   match xs.lookup n with
@@ -397,7 +425,7 @@ def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : E
     let .e _ _ _ _ term := e
     let gen := match term with
       | .bucket .. => Gen.bucketed | .round .. => .rounded | .un .coarsen _ => .coarsened | _ => .raw
-    let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,[]⟩]} else e.grain
+    let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,0,[]⟩]} else e.grain
     return ⟨n,e.ty,e.label,g,gen⟩
 
 def deriveType (t : TableTy) (i : Nat) (xs : List NamedExpr) : Except Code TableTy := do
@@ -430,8 +458,8 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
     let x ← prior a
     let y ← prior b
     require (x.names == y.names)
-    let fields ← (x.fields.zip y.fields).mapM unionField
-    return ⟨fields,x.membership.join y.membership,x.axes.join y.axes,⟨[],false⟩,x.outcome.join y.outcome⟩
+    let fields ← (x.fields.zip y.fields).mapM (unionField (nextStream x))
+    return ⟨canonicalizeFields fields,x.membership.join y.membership,x.axes.join y.axes,⟨[],false⟩,x.outcome.join y.outcome⟩
   | .where j e => do
     let t ← prior j
     require (validExpr t.fields e && e.ty == ⟨.bool,false⟩)
@@ -448,7 +476,7 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
       return retain {t with fields} (fields.map Field.name)
     | _ =>
       let fields := t.fields.map fun f => if ns.contains f.name then
-        Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw else f
+        Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f
       return retain {t with fields} (t.names.filter fun n => !ns.contains n)
   | .rename j pairs => do
     let t ← prior j
@@ -480,5 +508,25 @@ def inferPlan (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except 
   let t ← inferRaw p i op ctx
   require (!t.fields.isEmpty && t.names.all identifier && t.names.Nodup)
   return {t with grain := normalize t.grain}
+
+theorem canonicalizeFields_length (fs : List Field) : (canonicalizeFields fs).length = fs.length := by
+  simp [canonicalizeFields]
+
+theorem canonicalizeFields_names (fs : List Field) :
+    (canonicalizeFields fs).map Field.name = fs.map Field.name := by
+  simp [canonicalizeFields,canonicalizeField,List.map_map,Function.comp_def]
+
+theorem canonicalizeFields_types (fs : List Field) :
+    (canonicalizeFields fs).map Field.ty = fs.map Field.ty := by
+  simp [canonicalizeFields,canonicalizeField,List.map_map,Function.comp_def]
+
+theorem canonicalizeFields_labels (fs : List Field) :
+    (canonicalizeFields fs).map Field.label = fs.map Field.label := by
+  simp [canonicalizeFields,canonicalizeField,List.map_map,Function.comp_def]
+
+theorem canonicalizeFields_getElem (fs : List Field) (k : Nat) (hk : k < fs.length) :
+    (canonicalizeFields fs)[k]'(by simpa [canonicalizeFields_length] using hk) =
+      canonicalizeField (distinctStreams fs) (fs[k]'hk) := by
+  simp [canonicalizeFields]
 
 end DanaCore

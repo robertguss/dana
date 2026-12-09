@@ -92,14 +92,14 @@ theorem unique_lookup (t : TableTy) (unique : t.names.Nodup) (f) (member : f ∈
     · have ne : g.name ≠ f.name := fun eq => fresh (eq ▸ List.mem_map.mpr ⟨f,mem,rfl⟩)
       simp [ne,ih tail mem]
 
-theorem padded_fields (fs : List Field) (left d) :
-    aligned (fs.map (rightJoinField true left d)) (fs.map fun f => ⟨⟨f.ty.base,true⟩,.none⟩) := by
+theorem padded_fields (fs : List Field) (shift : Nat) (left d) :
+    aligned (fs.map (rightJoinField shift true left d)) (fs.map fun f => ⟨⟨f.ty.base,true⟩,.none⟩) := by
   induction fs with
   | nil => simp [aligned]
   | cons f fs ih => exact aligned_cons.mpr ⟨⟨rfl,rfl⟩,ih⟩
 
-theorem matched_fields (fs vs outer left d) (typed : aligned fs vs) :
-    aligned (fs.map (rightJoinField outer left d))
+theorem matched_fields (fs vs shift outer left d) (typed : aligned fs vs) :
+    aligned (fs.map (rightJoinField shift outer left d))
       (if outer then vs.map (fun v => {v with ty := ⟨v.ty.base,true⟩}) else vs) := by
   induction fs generalizing vs with
   | nil => cases vs <;> simp_all [aligned]
@@ -118,7 +118,7 @@ theorem joined_rows (kind a b ns ys x d) (unique : b.names.Nodup)
     ∀ row ∈ joinRow kind a b ns ys x, aligned (joinFields kind a b ns d) row := by
   intro row member
   obtain ⟨partner,h,rfl⟩ := List.mem_map.mp member
-  have first : aligned (a.fields.map (leftJoinField b ns (a.grain.covers ns) (b.grain.covers ns))) x := by
+  have first : aligned (a.fields.map (leftJoinField b (nextStream a) ns (a.grain.covers ns) (b.grain.covers ns))) x := by
     apply aligned_relabel left
     rw [List.map_map]
     apply List.map_congr_left
@@ -129,7 +129,7 @@ theorem joined_rows (kind a b ns ys x d) (unique : b.names.Nodup)
   cases partner with
   | none =>
     cases kind <;> simp [joinPartners,Kind.outer] at h
-    all_goals first | exact left | exact aligned_append first (padded_fields _ _ _)
+    all_goals first | exact left | exact aligned_append first (padded_fields _ _ _ _)
   | some y =>
     have hit : y ∈ ys ∧ (kind == .semi || kind == .anti) = false := by
       cases kind <;> simp [joinPartners,Kind.outer] at h ⊢ <;> grind
@@ -153,7 +153,7 @@ theorem join_schema (kind a b ns out) (xs ys : Rows) (checked : joinType kind a 
     (unique : b.names.Nodup) (left : ∀ x ∈ xs, rowConforms a x)
     (right : ∀ y ∈ ys, rowConforms b y) :
     ∀ row ∈ xs.flatMap (joinRow kind a b ns ys), rowConforms out row := by
-  have fields : ∃ d, out.fields = joinFields kind a b ns d := by
+  have fields : ∃ d, out.fields = canonicalizeFields (joinFields kind a b ns d) := by
     unfold joinType at checked
     repeat obtain ⟨_,_,checked⟩ := ok_bind checked
     cases checked
@@ -163,6 +163,7 @@ theorem join_schema (kind a b ns out) (xs ys : Rows) (checked : joinType kind a 
   obtain ⟨x,h,hrow⟩ := List.mem_flatMap.mp member
   unfold rowConforms
   rw [eq]
-  exact joined_rows _ _ _ _ _ _ _ unique (left x h) right _ hrow
+  exact aligned_relabel (joined_rows _ _ _ _ _ _ _ unique (left x h) right _ hrow)
+    (canonicalizeFields_types _)
 
 end DanaCore

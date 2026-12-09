@@ -108,12 +108,13 @@ def termType (fields : List Field) : Term → Option ScalarTy
   | .bucket x w => if x.ty.base == .int && w > 0 then some x.ty else none
   | .round x n => if x.ty.base == .decimal && n ≤ 18 then some x.ty else none
 
-def operandRisk : List Expr → Risk
-  | [] => .current
-  | e :: rest =>
-    if e.grain.origins.any (fun o => rest.any fun x => x.grain.origins.any (·.plan == o.plan)) then
-      .nonAdditive
-    else worst e.grain.risk (operandRisk rest)
+def coherentOrigins (os : List Origin) : Bool :=
+  !os.any fun o1 => os.any fun o2 => o1.plan == o2.plan && o1.stream != o2.stream
+
+def operandRisk (es : List Expr) : Risk :=
+  let origins := es.flatMap (·.grain.origins)
+  if !coherentOrigins origins then .nonAdditive
+  else es.foldl (fun r e => worst r e.grain.risk) .current
 
 def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : List Expr) :
     Label × Label × ColGrain := Id.run do
@@ -129,8 +130,8 @@ def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : L
   | .un .validateToken x => return (if t.nullable then l else ⟨l.tags,x.failure.trust⟩,f.join l,g)
   | .un .neg _ => return (l,if t.base == .int then f.join l else f,g)
   | .bucket .. | .round .. => return (l,f.join l,g)
-  | .bin op x y =>
-    let nonlinear := (op == .div && !y.literal) || (op == .mul && !x.literal && !y.literal)
+  | .bin op _ y =>
+    let nonlinear := op == .div && !y.literal
     let fail := if [Binary.add,.sub,.mul,.div].contains op then f.join l else f
     return (l,fail,if nonlinear then {g with risk := .nonAdditive} else g)
   | _ => return (l,f,g)

@@ -249,16 +249,16 @@ theorem join_grain (kind a b ns out xs ys) (checked : joinType kind a b ns = .ok
     cases hg
     simp at h
     have sub := selected_sublist (existence_sublist a b ns ys xs kind h)
-    rcases h with rfl|rfl <;> exact (selected_grain sub ga).2
+    rcases h with rfl|rfl <;> simpa [TableTy.names,canonicalizeFields_names,joinFields] using (selected_grain sub ga).2
   rename_i ordinary
   simp at ordinary
   obtain ⟨_,_,hg⟩ := ok_bind hg
   obtain ⟨_,_,hg⟩ := ok_bind hg
   cases hg
-  simp only [TableTy.names,join_names ordinary] at unique ⊢
+  simp only [TableTy.names,canonicalizeFields_names,join_names ordinary] at unique ⊢
   have width : ∀ x ∈ xs, ∀ r ∈ joinRow kind a b ns ys x, r.length = (a.names ++ extraNames b ns).length := by
     intro x hx r hr
-    simpa only [TableTy.names,join_names ordinary] using
+    simpa only [TableTy.names,canonicalizeFields_names,join_names ordinary] using
       row_width (typed r (List.mem_flatMap.mpr ⟨x,hx,hr⟩))
   intro k hk
   have build := join_key (k := k) ordinary (label_names ha) (label_names hb) unique left right width

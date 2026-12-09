@@ -2,14 +2,14 @@ import DanaCore.FieldLineage
 
 namespace DanaCore
 
-def lineageParents (p : Program) (i : Nat) (bags : Array Rows) (prior : Nat → AnnotatedBag) :=
+def lineageParents (p : Program) (inputs : Array (Rows × Rows)) (i : Nat) (bags : Array Rows) (prior : Nat → AnnotatedBag) :=
   ∀ j t, priorTy p i j = .ok t →
     ∃ q, p.plans[j]? = some q ∧ q.ty = t ∧ (prior j).ty = t ∧
-      bags[j]? = some (prior j).rows ∧ ValidBag p j (prior j)
+      bags[j]? = some (prior j).rows ∧ ValidBag p inputs j (prior j)
 
 def preservesCurrent (op : Op) :=
   ∀ p i ctx t inputs bags perms macs ys prior,
-    check p ctx = .ok () → lineageParents p i bags prior → typedBag t ys →
+    check p ctx = .ok () → lineageParents p inputs i bags prior → typedBag t ys →
     inferRaw p i op ctx = .ok t →
     evalPlan p i ⟨t,op⟩ inputs bags perms macs = .ok ys →
     currentFields t.fields ys (planDeps p i op perms prior)
@@ -54,20 +54,101 @@ theorem join_current (kind a b ns) : preservesCurrent (.join kind a b ns) := by
   exact join_lineage _ _ _ _ _ va.keys vb.keys va.good vb.good check typed.1
 
 theorem union_current (a b) : preservesCurrent (.union a b) := by
-  intro p i ctx t inputs bags perms macs ys prior _ _ _ check _
+  intro p i ctx t inputs bags perms macs ys prior _ parents _ check run
   simp only [inferRaw] at check
-  obtain ⟨_,_,check⟩ := ok_bind check
-  obtain ⟨_,_,check⟩ := ok_bind check
-  obtain ⟨_,_,check⟩ := ok_bind check
-  obtain ⟨_,fields,check⟩ := ok_bind check
+  obtain ⟨tx,ha,check⟩ := ok_bind check
+  obtain ⟨ty,hb,check⟩ := ok_bind check
+  obtain ⟨_,names,check⟩ := ok_bind check
+  obtain ⟨ufs,fields,check⟩ := ok_bind check
   cases check
-  apply current_of_members
+  obtain ⟨_,pa,rfl,ta,xa,va⟩ := parents a _ ha
+  obtain ⟨_,pb,rfl,tb,xb,vb⟩ := parents b _ hb
+  simp only [evalPlan,xa,xb] at run
+  cases run
+  simp only [require,beq_iff_eq] at names
+  split at names <;> try contradiction
+  rename_i sameNames
+  apply canonicalize_current
   intro f hf active
-  obtain ⟨⟨x,y⟩,_,h⟩ := mapped_ok fields f hf
-  unfold unionField at h
-  obtain ⟨_,_,h⟩ := ok_bind h
-  cases h
-  exact False.elim (fan_inactive _ active)
+  obtain ⟨⟨x,y⟩,hxy,huf⟩ := mapped_ok fields f hf
+  unfold unionField at huf
+  obtain ⟨_,_,huf⟩ := ok_bind huf
+  cases huf
+  dsimp only at active ⊢
+  split at active
+  · rename_i keep
+    rw [ite_eq_left keep]
+    simp only [Bool.and_eq_true,beq_iff_eq] at keep
+    obtain ⟨⟨curx,cury⟩,disj⟩ := keep
+    have hxmem : x ∈ (prior a).ty.fields := ta ▸ (List.of_mem_zip hxy).1
+    have hymem : y ∈ (prior b).ty.fields := tb ▸ (List.of_mem_zip hxy).2
+    rw [← ta,← tb] at sameNames hxy
+    have sameName : x.name = y.name := by
+      obtain ⟨k,hk,eqxy⟩ := List.getElem_of_mem hxy
+      simp only [List.getElem_zip] at eqxy
+      have hlen : (prior a).ty.fields.length = (prior b).ty.fields.length := by
+        simpa [TableTy.names] using congrArg List.length sameNames
+      have hkx : k < (prior a).ty.fields.length := by simp only [List.length_zip] at hk; omega
+      have hky : k < (prior b).ty.fields.length := by simp only [List.length_zip] at hk; omega
+      have hn := congrArg (fun l => l[k]?) sameNames
+      simp only [TableTy.names,List.getElem?_map,List.getElem?_eq_getElem hkx,List.getElem?_eq_getElem hky,Option.map_some,Option.some.injEq] at hn
+      have hx_eq : (prior a).ty.fields[k]'hkx = x := congrArg Prod.fst eqxy
+      have hy_eq : (prior b).ty.fields[k]'hky = y := congrArg Prod.snd eqxy
+      rw [← hx_eq,← hy_eq]
+      exact hn
+    have cx := field_current va.keys.1 va.good hxmem curx
+    have cy := field_current vb.keys.1 vb.good hymem cury
+    have size : ((prior a).rows ++ (prior b).rows).length =
+        ((prior a).rows.zipIdx.map ((prior a).deps x.name) ++
+         (prior b).rows.zipIdx.map ((prior b).deps x.name)).length := by simp
+    simp only [planDeps]
+    apply reindex_carries size
+    refine ⟨?_,?_⟩
+    · intro lin hlin u hu
+      rcases List.mem_append.mp hlin with hl|hr
+      · obtain ⟨rx,hrx,rfl⟩ := List.mem_map.mp hl
+        obtain ⟨o,ho,eq⟩ := cx.1 rx hrx u hu
+        exact ⟨o,mem_orderedOrigins.mpr (List.mem_append_left _ ho),eq⟩
+      · obtain ⟨ry,hry,rfl⟩ := List.mem_map.mp hr
+        rw [sameName] at hu
+        obtain ⟨o,ho,eq⟩ := cy.1 ry hry u hu
+        exact ⟨{o with stream := o.stream + nextStream (prior a).ty},
+          mem_orderedOrigins.mpr (List.mem_append_right _ (mem_shiftOrigins.mpr ⟨o,ho,by rw [ta]⟩)),eq⟩
+    · intro u
+      rw [multiplicity,List.map_append,List.sum_append]
+      change multiplicity u id ((prior a).rows.zipIdx.map ((prior a).deps x.name)) +
+        multiplicity u id ((prior b).rows.zipIdx.map ((prior b).deps x.name)) ≤ 1
+      have ma : multiplicity u id ((prior a).rows.zipIdx.map ((prior a).deps x.name)) =
+          multiplicity u ((prior a).deps x.name) (prior a).rows.zipIdx := by
+        simp [multiplicity,List.map_map,Function.comp_def]
+      have mb : multiplicity u id ((prior b).rows.zipIdx.map ((prior b).deps x.name)) =
+          multiplicity u ((prior b).deps y.name) (prior b).rows.zipIdx := by
+        simp [multiplicity,List.map_map,Function.comp_def,sameName]
+      rw [ma,mb]
+      by_cases inA : ∃ o ∈ x.grain.origins, o.plan = u.domain
+      · obtain ⟨ox,hox,eqx⟩ := inA
+        have zeroB : multiplicity u ((prior b).deps y.name) (prior b).rows.zipIdx = 0 := by
+          unfold multiplicity
+          have z : ∀ r ∈ (prior b).rows.zipIdx, ((prior b).deps y.name r).count u = 0 := by
+            intro r hr
+            apply List.count_eq_zero_of_not_mem
+            intro hu
+            obtain ⟨oy,hoy,eqy⟩ := cy.1 r hr u hu
+            exact disjointPlans_iff.mp disj ox hox oy hoy (eqx.trans eqy.symm)
+          rw [List.map_congr_left (g := fun _ => 0) z,sum_const,Nat.mul_zero]
+        rw [zeroB,Nat.add_zero]
+        exact cx.2 u
+      · have zeroA : multiplicity u ((prior a).deps x.name) (prior a).rows.zipIdx = 0 := by
+          unfold multiplicity
+          have z : ∀ r ∈ (prior a).rows.zipIdx, ((prior a).deps x.name r).count u = 0 := by
+            intro r hr
+            apply List.count_eq_zero_of_not_mem
+            intro hu
+            exact inA (cx.1 r hr u hu)
+          rw [List.map_congr_left (g := fun _ => 0) z,sum_const,Nat.mul_zero]
+        rw [zeroA,Nat.zero_add]
+        exact cy.2 u
+  · exact False.elim (fan_inactive _ active)
 
 theorem longer_current (j cols n v) : preservesCurrent (.longer j cols n v) := by
   intro p i ctx t inputs bags perms macs ys prior _ parents typed check _
@@ -209,7 +290,7 @@ theorem pseudo_current (j n key version) : preservesCurrent (.pseudonymize j n k
     exact through_current valid.keys.1 valid.good (mapped_size run) hx active
 
 theorem selected_current {p i t op inputs bags perms macs ys j prior a}
-    (parents : lineageParents p i bags prior) (h : priorTy p i j = .ok a)
+    (parents : lineageParents p inputs i bags prior) (h : priorTy p i j = .ok a)
     (parent : simpleSelection op = some j)
     (deps : planDeps p i op perms prior =
       through (selectedIndices i op (prior j).ty (prior j).rows perms) (prior j).deps)

@@ -2,36 +2,90 @@ import DanaCore.MatchedLineage
 
 namespace DanaCore
 
-def agrees (names key : List String) (x y : IndexedRow) :=
-  ∀ n ∈ key, (names.zip x.1).lookup n = (names.zip y.1).lookup n
-
-structure Anchored (b : AnnotatedBag) (domain : Nat) (n : String) (key : List String) : Prop where
+structure Anchored (p : Program) (inputs : Array (Rows × Rows)) (b : AnnotatedBag)
+    (domain : Nat) (n : String) (key origKey : List String) : Prop where
   source : ∀ x ∈ b.rows.zipIdx, ∀ u ∈ b.deps n x, u.domain = domain
   single : ∀ x ∈ b.rows.zipIdx, ∀ u, (b.deps n x).count u ≤ 1
-  stable : ∀ x ∈ b.rows.zipIdx, ∀ y ∈ b.rows.zipIdx, ∀ u, u ∈ b.deps n x → u ∈ b.deps n y →
-    agrees b.ty.names key x y
+  bound : ∀ x ∈ b.rows.zipIdx, ∀ u ∈ b.deps n x,
+    ∃ t rows srcRow, readSourceRows p inputs domain = some (t, rows) ∧
+      rows[u.index]? = some srcRow ∧
+      (project b.ty.names key x.1).map Value.payload =
+        (project t.names origKey srcRow).map Value.payload
 
-def recoverySound (p : Program) (i : Nat) (b : AnnotatedBag) :=
-  ∀ d fuel n key, certifiedPath p d fuel i n key → Anchored b d n key
+def recoverySound (p : Program) (inputs : Array (Rows × Rows)) (i : Nat) (b : AnnotatedBag) :=
+  ∀ d fuel n key origKey, certifiedPath p d fuel i n key = some (d, origKey) →
+    Anchored p inputs b d n key origKey
 
-theorem Anchored.determinant {b d n key} (h : Anchored b d n key) (u) :
+theorem certifiedPath_domain {p d fuel i n key d' origKey}
+    (h : certifiedPath p d fuel i n key = some (d', origKey)) : d' = d := by
+  induction fuel generalizing i n key with
+  | zero => simp [certifiedPath] at h
+  | succ fuel ih =>
+    unfold certifiedPath at h
+    split at h <;> try contradiction
+    split at h <;> try contradiction
+    split at h <;> try contradiction
+    split at h
+    · split at h <;> try contradiction
+      cases h; rfl
+    · split at h <;> try contradiction
+      split at h <;> try contradiction
+      rename_i left right hl _
+      split at h <;> try contradiction
+      cases h
+      exact ih hl
+    · split at h <;> try contradiction
+      split at h <;> try contradiction
+      exact ih h
+
+theorem project_eq_of_payloads {t : TableTy} {key : List String} {x y : List Value}
+    (unique : t.names.Nodup) (hx : rowConforms t x) (hy : rowConforms t y)
+    (eq : (project t.names key x).map Value.payload = (project t.names key y).map Value.payload) :
+    project t.names key x = project t.names key y := by
+  induction key with
+  | nil => simp [project]
+  | cons k ks ih =>
+    simp only [project,List.filterMap_cons] at eq ⊢
+    by_cases mem : k ∈ t.names
+    · obtain ⟨f,hf,rfl⟩ := List.mem_map.mp mem
+      obtain ⟨vx,hvx,tx,_⟩ := lookup_value hx (unique_lookup t unique f hf)
+      obtain ⟨vy,hvy,ty,_⟩ := lookup_value hy (unique_lookup t unique f hf)
+      rw [hvx,hvy] at eq ⊢
+      simp only [List.map_cons,List.cons.injEq] at eq ⊢
+      have veq : vx = vy := by
+        cases vx; cases vy
+        simp only [Value.mk.injEq]
+        exact ⟨tx.trans ty.symm,eq.1⟩
+      exact ⟨veq,ih eq.2⟩
+    · rw [lookup_missing mem,lookup_missing mem] at eq ⊢
+      exact ih eq
+
+theorem Anchored.determinant {p inputs b d n key origKey}
+    (typed : typedBag b.ty b.rows) (h : Anchored p inputs b d n key origKey) (u) :
     determined u (b.deps n) (project b.ty.names key ∘ Prod.fst) b.rows.zipIdx := by
   by_cases present : ∃ x ∈ b.rows.zipIdx, u ∈ b.deps n x
   · obtain ⟨x,hx,hu⟩ := present
+    obtain ⟨t,rows,srcRow,hread,hsrc,hpx⟩ := h.bound x hx u hu
     refine ⟨project b.ty.names key x.1,?_⟩
     intro y hy
     by_cases mem : u ∈ b.deps n y
     · have pos := List.count_pos_iff.mpr mem
       have bound := h.single y hy u
-      exact .inr ⟨by omega,project_congr key (h.stable y hy x hx u mem hu)⟩
+      obtain ⟨t',rows',srcRow',hread',hsrc',hpy⟩ := h.bound y hy u mem
+      rw [hread] at hread'; cases hread'
+      rw [hsrc] at hsrc'; cases hsrc'
+      have hx' : x.1 ∈ b.rows := by simpa using List.mem_map_of_mem (f := Prod.fst) hx
+      have hy' : y.1 ∈ b.rows := by simpa using List.mem_map_of_mem (f := Prod.fst) hy
+      exact .inr ⟨by omega,project_eq_of_payloads typed.1 (typed.2 y.1 hy') (typed.2 x.1 hx') (hpy.trans hpx.symm)⟩
     exact .inl (List.count_eq_zero_of_not_mem mem)
   exact ⟨[],fun x hx => .inl (List.count_eq_zero_of_not_mem (fun hu => present ⟨x,hx,hu⟩))⟩
 
-structure ValidBag (p : Program) (i : Nat) (b : AnnotatedBag) : Prop where
+structure ValidBag (p : Program) (inputs : Array (Rows × Rows)) (i : Nat) (b : AnnotatedBag) : Prop where
   plan : ∃ q, p.plans[i]? = some q ∧ q.ty = b.ty
   keys : keyBag b.ty b.rows
   good : b.good
-  recover : recoverySound p i b
+  stream : ∃ S, streamSpec p inputs i b S
+  recover : recoverySound p inputs i b
 
 theorem found_field {t : TableTy} (unique : t.names.Nodup) {f} (mem : f ∈ t.fields) :
     t.fields.find? (·.name == f.name) = some f := by
@@ -41,7 +95,7 @@ theorem found_field {t : TableTy} (unique : t.names.Nodup) {f} (mem : f ∈ t.fi
   cases lookup
   assumption
 
-theorem recovered_carries {p i b} (valid : ValidBag p i b) {f key}
+theorem recovered_carries {p inputs i b} (valid : ValidBag p inputs i b) {f key}
     (mem : f ∈ b.ty.fields) (cert : recoverable p p.plans.length i f.name key) :
     carries f.grain (retainedIndices (project b.ty.names key) b.rows) (b.deps f.name) := by
   obtain ⟨q,plan,ty⟩ := valid.plan
@@ -51,10 +105,17 @@ theorem recovered_carries {p i b} (valid : ValidBag p i b) {f key}
   | none => rw [h] at cert; contradiction
   | some o =>
     rw [h] at cert
-    have anchor := valid.recover o.plan _ _ _ cert
-    refine ⟨?_,fun u => recovered_mass _ _ _ _ (anchor.determinant u)⟩
-    intro x hx u hu
-    exact ⟨o,List.mem_of_mem_head? h,(anchor.source x (firstPer_subset _ _ _ hx) u hu).symm⟩
+    dsimp only at cert
+    cases hp : certifiedPath p o.plan p.plans.length i f.name key with
+    | none => rw [hp] at cert; contradiction
+    | some pair =>
+      obtain ⟨d',origKey⟩ := pair
+      have eqd := certifiedPath_domain hp
+      subst eqd
+      have anchor := valid.recover o.plan _ _ _ origKey hp
+      refine ⟨?_,fun u => recovered_mass _ _ _ _ (anchor.determinant valid.keys.1 u)⟩
+      intro x hx u hu
+      exact ⟨o,List.mem_of_mem_head? h,(anchor.source x (firstPer_subset _ _ _ hx) u hu).symm⟩
 
 theorem read_lineage {p ctx i t j arm s} (checked : check p ctx = .ok ())
     (plan : p.plans[i]? = some ⟨t,.read j arm⟩) (src : p.sources[j]? = some s)
@@ -85,7 +146,7 @@ theorem read_lineage {p ctx i t j arm s} (checked : check p ctx = .ok ())
       obtain ⟨_,_,rfl⟩ := List.mem_map.mp hf
       cases s.ty.accepted.grain.keys with
       | nil => simp [h]
-      | cons k ks => exact ⟨⟨d,k⟩,by simp [h],rfl⟩
+      | cons k ks => exact ⟨⟨d,0,k⟩,by simp [h],rfl⟩
     · obtain ⟨q,hq,rfl⟩ := ty
       rw [bad] at hq
       unfold declaredQuarantine at hq
@@ -114,7 +175,7 @@ theorem derive_lineage (b : AnnotatedBag) (i xs t ys) (good : b.good)
     unfold TableTy.lookup at found
     split at found <;> try contradiction
     cases found
-    exact good _ _ (by assumption) active
+    exact good.1 _ _ (by assumption) active
   rename_i e
   have mem : (n,e) ∈ xs := by
     obtain ⟨_,_,eq,_⟩ := List.lookup_eq_some_iff.mp h
@@ -130,7 +191,7 @@ theorem derive_lineage (b : AnnotatedBag) (i xs t ys) (good : b.good)
     rename_i hit
     cases old
     rw [ite_eq_left identity]
-    have prior := good _ _ hit
+    have prior := good.1 _ _ hit
     exact prior active
   · rename_i changed
     rw [ite_eq_right changed]
@@ -139,7 +200,7 @@ theorem derive_lineage (b : AnnotatedBag) (i xs t ys) (good : b.good)
     simp only at active ⊢
     split at active <;> rename_i h <;> simp [h] at active ⊢
     all_goals
-      have proof := materialized_current (t := b.ty) good i (some (.e ty l f g term))
+      have proof := materialized_current (t := b.ty) good.1 good.2 i (some (.e ty l f g term))
         (by intro x eq; cases eq; exact ⟨ok,active⟩)
       simpa [carries,measureOrigins,h] using proof
 

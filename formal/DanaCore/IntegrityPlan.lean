@@ -134,7 +134,7 @@ theorem evalPlan_trust_step {p : Program} {ctx : Context} {i : Nat} {q : Plan}
     obtain ⟨r₁,hb₁,ev₁⟩ := eval_bags_lookup ev₁; obtain ⟨r₂,hb₂,ev₂⟩ := eval_bags_lookup ev₂
     cases ev₁; cases ev₂
     let rfs := prev.ty.fields.map fun f => if ns.contains f.name then
-      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,[]⟩]⟩ .raw else f
+      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f
     let mid : TableTy := {prev.ty with fields := rfs}
     have hrl : mid.fields.length = prev.ty.fields.length := by simp [mid,rfs]
     have hrlab : ∀ k (hk : k < prev.ty.fields.length),
@@ -203,14 +203,15 @@ theorem evalPlan_trust_step {p : Program} {ctx : Context} {i : Nat} {q : Plan}
       split at hnames <;> try cases hnames
       rename_i hne; have := congrArg List.length hne; simpa [TableTy.names] using this
     have hulen : qty.fields.length = pa.ty.fields.length := by
-      rw [hfs,mapM_length hufs,List.length_zip,hneq,Nat.min_self]
+      rw [hfs,canonicalizeFields_length,mapM_length hufs,List.length_zip,hneq,Nat.min_self]
     have hulab : ∀ k (hk : k < pa.ty.fields.length),
         (qty.fields[k]'(by omega)).label = (pa.ty.fields[k]'hk).label.join (pb.ty.fields[k]'(by omega)).label := by
       intro k hk
       have hstep := mapM_getElem hufs (k := k) (by simp [hneq]; omega)
       unfold unionField at hstep; simp only [List.getElem_zip] at hstep
       obtain ⟨_,hreq,hstep⟩ := ok_bind hstep; injection hstep with hfk
-      have hqeq : qty.fields[k]'(by omega) = ufs[k]'(by rw [mapM_length hufs]; simp [hneq]; omega) := by simp [hfs]
+      have hqeq : (qty.fields[k]'(by omega)).label = (ufs[k]'(by rw [mapM_length hufs]; simp [hneq]; omega)).label := by
+        simp [hfs,canonicalizeFields,canonicalizeField]
       rw [hqeq,← hfk]
     have hw₁ : ∀ pair ∈ pa.ty.fields.zip qty.fields, trustLevel.keep pair.2.label = true → trustLevel.keep pair.1.label = true := by
       intro pair hp h2

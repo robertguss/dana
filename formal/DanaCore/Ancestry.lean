@@ -2,12 +2,35 @@ import DanaCore.RemainingPlans
 
 namespace DanaCore
 
-theorem inherited_anchor {a b d old key n out} (h : Anchored a d old key)
-    (rel : IndexedRow → IndexedRow → Prop)
+theorem project_payloads_congr {ns1 ns2 key : List String} {r1 r2 : List Value}
+    (h : ∀ m ∈ key, ((ns1.zip r1).lookup m).map Value.payload = ((ns2.zip r2).lookup m).map Value.payload) :
+    (project ns1 key r1).map Value.payload = (project ns2 key r2).map Value.payload := by
+  induction key with
+  | nil => rfl
+  | cons k ks ih =>
+    have hk := h k List.mem_cons_self
+    have hks := ih (fun m hm => h m (List.mem_cons_of_mem _ hm))
+    simp only [project,List.filterMap_cons]
+    cases h1 : (ns1.zip r1).lookup k <;> cases h2 : (ns2.zip r2).lookup k <;> rw [h1,h2] at hk
+    · exact hks
+    · cases hk
+    · cases hk
+    · simp only [Option.map_some,Option.some.injEq] at hk
+      simpa [project,hk] using hks
+
+theorem project_eq_congr {ns1 ns2 key : List String} {r1 r2 : List Value}
+    (h : ∀ m ∈ key, (ns1.zip r1).lookup m = (ns2.zip r2).lookup m) :
+    (project ns1 key r1).map Value.payload = (project ns2 key r2).map Value.payload :=
+  project_payloads_congr (fun m hm => congrArg (Option.map Value.payload) (h m hm))
+
+theorem inherited_anchor {p inputs a b d old key origKey n out}
+    (h : Anchored p inputs a d old key origKey)
     (copy : ∀ y ∈ b.rows.zipIdx, b.deps n y = [] ∨
-      ∃ x ∈ a.rows.zipIdx, rel y x ∧ b.deps n y = a.deps old x)
-    (intact : ∀ y x z w, rel y x → rel z w → agrees a.ty.names key x w → agrees b.ty.names out y z) :
-    Anchored b d n out := by
+      ∃ x ∈ a.rows.zipIdx,
+        (project b.ty.names out y.1).map Value.payload =
+          (project a.ty.names key x.1).map Value.payload ∧
+        b.deps n y = a.deps old x) :
+    Anchored p inputs b d n out origKey := by
   constructor
   · intro y hy u hu
     rcases copy y hy with empty|⟨x,hx,_,eq⟩
@@ -18,12 +41,11 @@ theorem inherited_anchor {a b d old key n out} (h : Anchored a d old key)
     · simp [empty]
     rw [eq]
     exact h.single x hx u
-  · intro y hy z hz u hu hv
-    rcases copy y hy with empty|⟨x,hx,r,eq⟩
+  · intro y hy u hu
+    rcases copy y hy with empty|⟨x,hx,same,eq⟩
     · simp [empty] at hu
-    rcases copy z hz with empty|⟨w,hw,s,other⟩
-    · simp [empty] at hv
-    exact intact y x z w r s (h.stable x hx w hw u (eq ▸ hu) (other ▸ hv))
+    obtain ⟨t,rows,srcRow,hread,hsrc,hp⟩ := h.bound x hx u (eq ▸ hu)
+    exact ⟨t,rows,srcRow,hread,hsrc,same.trans hp⟩
 
 theorem indexed_origin {xs : List α} {rows : Rows} (size : rows.length = xs.length)
     {y} (mem : y ∈ rows.zipIdx) :
@@ -33,112 +55,137 @@ theorem indexed_origin {xs : List α} {rows : Rows} (size : rows.length = xs.len
   have lt : i < xs.length := size ▸ (List.getElem?_eq_some_iff.mp found).choose
   exact ⟨xs[i],List.getElem_mem lt,List.getElem?_eq_getElem lt,found⟩
 
-theorem mapped_anchor {α : Type} {a b d old key n out} (h : Anchored a d old key)
+theorem mapped_anchor {α : Type} {p inputs a b d old key origKey n out}
+    (h : Anchored p inputs a d old key origKey)
     {xs : List α} {compute : α → Except Code (List Value)}
     (run : xs.mapM compute = .ok b.rows) (parent : α → Option IndexedRow)
     (deps : b.deps n = atRow xs (fun t => ((parent t).map (a.deps old)).getD []))
     (source : ∀ t ∈ xs, ∀ x, parent t = some x → x ∈ a.rows.zipIdx)
     (intact : ∀ t ∈ xs, ∀ x, parent t = some x → ∀ y, compute t = .ok y →
-      ∀ s ∈ xs, ∀ w, parent s = some w → ∀ z, compute s = .ok z →
-      agrees a.ty.names key x w → ∀ m ∈ out, (b.ty.names.zip y).lookup m = (b.ty.names.zip z).lookup m) :
-    Anchored b d n out := by
-  apply inherited_anchor h (fun y x => ∃ t ∈ xs, parent t = some x ∧ compute t = .ok y.1)
-  · intro y hy
-    obtain ⟨t,ht,hx,found⟩ := indexed_origin (mapped_size run) hy
-    rw [deps,atRow,hx]
-    cases hp : parent t with
-    | none => simp [hp]
-    | some x => exact .inr ⟨x,source t ht x hp,⟨t,ht,hp,mapped_index run _ _ _ hx found⟩,by simp [hp]⟩
-  · rintro y x z w ⟨t,ht,hp,hy⟩ ⟨s,hs,hq,hz⟩
-    exact intact t ht x hp y.1 hy s hs w hq z.1 hz
+      (project b.ty.names out y).map Value.payload =
+        (project a.ty.names key x.1).map Value.payload) :
+    Anchored p inputs b d n out origKey := by
+  apply inherited_anchor h
+  intro y hy
+  obtain ⟨t,ht,hx,found⟩ := indexed_origin (mapped_size run) hy
+  rw [deps,atRow,hx]
+  cases hp : parent t with
+  | none => simp [hp]
+  | some x =>
+    exact .inr ⟨x,source t ht x hp,intact t ht x hp y.1 (mapped_index run _ _ _ hx found),by simp [hp]⟩
 
-theorem projected_anchor {α : Type} {a b d old key n out} (h : Anchored a d old key)
+theorem projected_anchor {α : Type} {p inputs a b d old key origKey n out}
+    (h : Anchored p inputs a d old key origKey)
     {xs : List α} (render : α → List Value) (eq : xs.map render = b.rows)
     (parent : α → Option IndexedRow)
     (deps : b.deps n = atRow xs (fun t => ((parent t).map (a.deps old)).getD []))
     (source : ∀ t ∈ xs, ∀ x, parent t = some x → x ∈ a.rows.zipIdx)
     (intact : ∀ t ∈ xs, ∀ x, parent t = some x →
-      ∀ s ∈ xs, ∀ w, parent s = some w →
-      agrees a.ty.names key x w → ∀ m ∈ out,
-        (b.ty.names.zip (render t)).lookup m = (b.ty.names.zip (render s)).lookup m) :
-    Anchored b d n out := by
+      (project b.ty.names out (render t)).map Value.payload =
+        (project a.ty.names key x.1).map Value.payload) :
+    Anchored p inputs b d n out origKey := by
   apply mapped_anchor h ((pure_map xs render).trans (congrArg Except.ok eq)) parent deps source
-  rintro t ht x hx y hy s hs w hw z hz
+  intro t ht x hx y hy
   cases hy
-  cases hz
-  exact intact t ht x hx s hs w hw
+  exact intact t ht x hx
 
-theorem unchanged_anchor {a b d n key} (h : Anchored a d n key)
+theorem unchanged_anchor {p inputs a b d n key origKey}
+    (h : Anchored p inputs a d n key origKey)
     {xs : List IndexedRow} (eq : xs.map Prod.fst = b.rows) (sub : selected a.rows.zipIdx xs)
     (names : b.ty.names = a.ty.names) (deps : b.deps n = atRow xs (a.deps n)) :
-    Anchored b d n key := by
+    Anchored p inputs b d n key origKey := by
   apply projected_anchor h _ eq some deps
   · rintro x hx _ eq; cases eq
     obtain ⟨_,keep,perm⟩ := sub
     exact keep.subset (perm.mem_iff.mpr hx)
-  · rintro x _ _ e y _ _ f same; cases e; cases f
+  · rintro x _ _ e; cases e
     rw [names]
-    exact same
 
-theorem path_info {p d fuel i n key q} (plan : p.plans[i]? = some q)
-    (path : certifiedPath p d (fuel+1) i n key) :
+theorem path_info {p d fuel i n key origKey q} (plan : p.plans[i]? = some q)
+    (path : certifiedPath p d (fuel+1) i n key = some (d, origKey)) :
     key ⊆ q.ty.names ∧ (∃ f, q.ty.fields.find? (·.name == n) = some f ∧ f.grain.origins ≠ []) ∧
-    ((∃ j, q.op = .read j .ok ∧ introIndex p j .ok = some d) ∨
-      ∃ j m k, recoveryParent p n key q.op = some (j,m,k) ∧ certifiedPath p d fuel j m k) := by
-  simp only [certifiedPath,plan] at path
+    ((∃ j, q.op = .read j .ok ∧ introIndex p j .ok = some d ∧ origKey = key) ∨
+     (∃ a b, q.op = .union a b ∧ a < i ∧ b < i ∧
+       certifiedPath p d fuel a n key = some (d, origKey) ∧
+       certifiedPath p d fuel b n key = some (d, origKey)) ∨
+      ∃ j m k, recoveryParent p n key q.op = some (j,m,k) ∧ j < i ∧
+        certifiedPath p d fuel j m k = some (d, origKey)) := by
+  unfold certifiedPath at path
+  rw [plan] at path
+  dsimp only at path
   cases h : q.ty.fields.find? (·.name == n) <;> rw [h] at path <;> try contradiction
   rename_i f
-  simp only [Bool.and_eq_true] at path
-  obtain ⟨⟨⟨⟨_,sub⟩,_⟩,someOrigin⟩,tail⟩ := path
+  dsimp only at path
+  split at path <;> try contradiction
+  rename_i cond
+  simp only [Bool.and_eq_true] at cond
+  obtain ⟨⟨⟨_,sub⟩,_⟩,someOrigin⟩ := cond
   refine ⟨intact_key sub,⟨f,rfl,fun empty => by simp [empty] at someOrigin⟩,?_⟩
-  split at tail
+  split at path
   · rename_i j eq
-    exact .inl ⟨j,eq,beq_iff_eq.mp (Bool.and_eq_true_iff.mp tail).1⟩
-  · split at tail <;> try contradiction
-    exact .inr ⟨_,_,_,by assumption,tail⟩
+    split at path <;> try contradiction
+    rename_i rcond
+    cases path
+    exact .inl ⟨j,eq,beq_iff_eq.mp (Bool.and_eq_true_iff.mp rcond).1,rfl⟩
+  · rename_i a b eq
+    split at path <;> try contradiction
+    rename_i bounds
+    simp only [Bool.and_eq_true,decide_eq_true_eq] at bounds
+    split at path <;> try contradiction
+    rename_i left right hl hr
+    split at path <;> try contradiction
+    rename_i eqpair
+    cases path
+    have eqr : (d,origKey) = right := beq_iff_eq.mp eqpair
+    subst eqr
+    exact .inr (.inl ⟨a,b,eq,bounds.1,bounds.2,hl,hr⟩)
+  · split at path <;> try contradiction
+    rename_i j m k hrec
+    split at path <;> try contradiction
+    rename_i hlt
+    exact .inr (.inr ⟨j,m,k,hrec,by simpa using hlt,path⟩)
 
 end DanaCore
 
 namespace DanaCore
 
 def preservesAnchor (op : Op) :=
-  ∀ p i ctx t inputs bags perms macs ys prior d fuel n key j m k,
-    lineageParents p i bags prior → typedBag t ys →
+  ∀ p i ctx t inputs bags perms macs ys prior d fuel n key origKey j m k,
+    lineageParents p inputs i bags prior → typedBag t ys →
     inferRaw p i op ctx = .ok t →
     evalPlan p i ⟨t,op⟩ inputs bags perms macs = .ok ys →
     n ∈ t.names → key ⊆ t.names →
-    recoveryParent p n key op = some (j,m,k) → certifiedPath p d fuel j m k →
-    Anchored ⟨t,ys,planDeps p i op perms prior⟩ d n key
+    recoveryParent p n key op = some (j,m,k) → certifiedPath p d fuel j m k = some (d, origKey) →
+    Anchored p inputs ⟨t,ys,planDeps p i op perms prior⟩ d n key origKey
 
-theorem parent_anchor {p i bags prior j t d fuel m k}
-    (parents : lineageParents p i bags prior) (h : priorTy p i j = .ok t)
-    (path : certifiedPath p d fuel j m k) :
+theorem parent_anchor {p inputs i bags prior j t d fuel m k origKey}
+    (parents : lineageParents p inputs i bags prior) (h : priorTy p i j = .ok t)
+    (path : certifiedPath p d fuel j m k = some (d, origKey)) :
     (prior j).ty = t ∧ bags[j]? = some (prior j).rows ∧ typedBag (prior j).ty (prior j).rows ∧
       k ⊆ (prior j).ty.names ∧
       (∃ f, (prior j).ty.fields.find? (·.name == m) = some f ∧ f.grain.origins ≠ []) ∧
-      Anchored (prior j) d m k := by
+      Anchored p inputs (prior j) d m k origKey := by
   obtain ⟨q,plan,rfl,ty,lookup,valid⟩ := parents j _ h
-  refine ⟨ty,lookup,valid.keys.1,?_,?_,valid.recover _ _ _ _ path⟩
+  refine ⟨ty,lookup,valid.keys.1,?_,?_,valid.recover _ _ _ _ _ path⟩
   all_goals cases fuel <;> try contradiction
   all_goals rw [ty]
   · exact (path_info plan path).1
   · exact (path_info plan path).2.1
 
-theorem read_anchor (t rows d n key) :
-    Anchored ⟨t,rows,fun _ => baseOccurrence d⟩ d n key := by
+theorem read_anchor {p inputs t rows d n key}
+    (hread : readSourceRows p inputs d = some (t, rows)) :
+    Anchored p inputs ⟨t,rows,fun _ => baseOccurrence d⟩ d n key key := by
   constructor
   · simp [baseOccurrence]
   · intro x _ u
     simp [baseOccurrence,List.count_cons]
     split <;> decide
-  · intro x hx y hy u hu hv
-    simp [baseOccurrence] at hu hv
-    have eq : x.2 = y.2 := congrArg Occurrence.index (hu.symm.trans hv)
-    have a := (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hx).2
-    have b := (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hy).2
-    rw [eq,b] at a
-    intro m _
-    rw [Option.some.inj a]
+  · intro x hx u hu
+    simp [baseOccurrence] at hu
+    subst hu
+    have found : rows[x.2]? = some x.1 := by
+      simpa using (List.mem_zipIdx_iff_le_and_getElem?_sub.mp hx).2
+    exact ⟨t,rows,x.1,hread,found,rfl⟩
 
 theorem selection_anchor (op j) (simple : simpleSelection op = some j)
     (edge : ∀ p n key, recoveryParent p n key op = some (j,n,key))
@@ -146,14 +193,14 @@ theorem selection_anchor (op j) (simple : simpleSelection op = some j)
       through (selectedIndices i op (prior j).ty (prior j).rows perms) (prior j).deps)
     (names : ∀ p i t ctx, inferRaw p i op ctx = .ok t →
       ∃ a, priorTy p i j = .ok a ∧ t.names = a.names) : preservesAnchor op := by
-  intro p i ctx t inputs bags perms macs ys prior d fuel n key j' m k parents _ check run _ _ next path
+  intro p i ctx t inputs bags perms macs ys prior d fuel n key origKey j' m k parents _ check run _ _ next path
   rw [edge] at next
   cases next
   obtain ⟨_,h,same⟩ := names _ _ _ _ check
   obtain ⟨q,plan,rfl,ty,lookup,valid⟩ := parents j _ h
   obtain ⟨sub,eq⟩ := exact_selection simple plan lookup run
   rw [← ty] at sub eq same
-  exact unchanged_anchor (valid.recover _ _ _ _ path) eq sub same (by simp [deps,through])
+  exact unchanged_anchor (valid.recover _ _ _ _ _ path) eq sub same (by simp [deps,through])
 
 theorem where_anchor (j e) : preservesAnchor (.where j e) := by
   apply selection_anchor _ j rfl (by intros; rfl) (by intros; rfl)

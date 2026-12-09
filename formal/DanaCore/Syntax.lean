@@ -111,6 +111,7 @@ structure Grain where
 
 structure Origin where
   plan : Nat
+  stream : Nat
   determinant : (List String)
   deriving Repr, DecidableEq
 

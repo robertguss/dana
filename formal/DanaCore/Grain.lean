@@ -20,11 +20,11 @@ theorem checked_window {b : AnnotatedBag} (good : b.good) (j ns os w)
     simp [Win.allowed,Win.arg] at ok
     intro r member u
   case runningSum e =>
-    exact frame_bound (t := b.ty) good j ns os (.sum e) (Agg.sum e).output (by
+    exact frame_bound (t := b.ty) good.1 good.2 j ns os (.sum e) (Agg.sum e).output (by
       unfold Agg.checkedType
       simp [Agg.arg,ok.1,ok.2]) rfl r none u
   case rollingMean e k =>
-    exact frame_bound (t := b.ty) good j ns os (.mean e) (Agg.mean e).output (by
+    exact frame_bound (t := b.ty) good.1 good.2 j ns os (.mean e) (Agg.mean e).output (by
       unfold Agg.checkedType
       simp [Agg.arg,ok.1,ok.2.2]) rfl r (some k) u
 
@@ -35,7 +35,7 @@ def reductionsBounded (p : Program) (bags : Array Rows) (h : History) :=
   (∀ (i : Nat) t j ns os ws, p.plans[i]? = some ⟨t,.window j ns os ws⟩ → j < bags.size →
     ∀ x ∈ ws, boundedWindow (h j) j ns os x.2)
 
-theorem evaluated_parent {p bags h i j t} (valid : validHistory p bags h)
+theorem evaluated_parent {p inputs bags h i j t} (valid : validHistory p inputs bags h)
     (lt : j < bags.size) (prior : priorTy p i j = .ok t) : (h j).ty = t ∧ (h j).good := by
   obtain ⟨_,v⟩ := valid j _ (Array.getElem?_eq_getElem lt)
   obtain ⟨q,plan,eq⟩ := v.plan
@@ -48,8 +48,8 @@ theorem evaluated_parent {p bags h i j t} (valid : validHistory p bags h)
   cases prior
   exact ⟨eq.symm,v.good⟩
 
-theorem checked_reductions {p ctx bags h} (checked : check p ctx = .ok ())
-    (valid : validHistory p bags h) : reductionsBounded p bags h := by
+theorem checked_reductions {p ctx inputs bags h} (checked : check p ctx = .ok ())
+    (valid : validHistory p inputs bags h) : reductionsBounded p bags h := by
   constructor
   · intro i t j ns aggs plan lt x hx sensitive g hg u
     obtain ⟨_,_,raw,_⟩ := inferred_raw (checked_at checked plan)
@@ -64,7 +64,7 @@ theorem checked_reductions {p ctx bags h} (checked : check p ctx = .ok ())
     simp [require] at allowed
     have ok := allowed x.1 x.2 hx
     cases eq : x.2.checkedType (h j).ty <;> rw [eq] at ok <;> try contradiction
-    exact group_bound (t := (h j).ty) good j ns x.2 _ eq sensitive g hg u
+    exact group_bound (t := (h j).ty) good.1 good.2 j ns x.2 _ eq sensitive g hg u
   · intro i t j ns os ws plan lt x hx
     obtain ⟨_,_,raw,_⟩ := inferred_raw (checked_at checked plan)
     simp only [inferRaw] at raw
@@ -85,7 +85,7 @@ def semanticGrain (p : Program) (inputs : Array (Rows × Rows)) (env : Environme
     (q.ty.grain.singleton → rows.length ≤ 1) ∧
     ∀ k ∈ q.ty.grain.keys, ∀ a b : Fin rows.length,
       project q.ty.names k rows[a] = project q.ty.names k rows[b] → a = b) ∧
-  ∀ h, Traced p inputs env needed bags h → validHistory p bags h ∧ reductionsBounded p bags h
+  ∀ h, Traced p inputs env needed bags h → validHistory p inputs bags h ∧ reductionsBounded p bags h
 
 theorem traced_grain {p ctx inputs env needed bags} (checked : check p ctx = .ok ())
     (admitted : admittedInputs p inputs) (existsTrace : ∃ h, Traced p inputs env needed bags h) :
