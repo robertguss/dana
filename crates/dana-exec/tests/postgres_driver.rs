@@ -495,8 +495,7 @@ sink dst = db_upsert(Store, "comp_items", key: .tenant_id, .item_id, allows: [])
 allow write db Store "comp_items" []
 "#,
     )?;
-    let mut db_bindings = BTreeMap::new();
-    db_bindings.insert("Store".to_owned(), pg.uri_verify_full());
+    let db_bindings = BTreeMap::from([("Store".to_owned(), pg.uri_verify_full())]);
     let cfg = RunConfig {
         file: src_path,
         policy,
@@ -504,6 +503,7 @@ allow write db Store "comp_items" []
         root: None,
         db_bindings,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };

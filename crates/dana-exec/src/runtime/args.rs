@@ -20,8 +20,17 @@ pub struct RunConfig {
     pub root: Option<PathBuf>,
     pub db_bindings: BTreeMap<String, String>,
     pub secret_files: BTreeMap<String, PathBuf>,
+    pub params: BTreeMap<String, String>,
     pub allow_export: bool,
     pub parquet_compression: ParquetCompression,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceArgs {
+    pub file: PathBuf,
+    pub policy: Policy,
+    pub lock: Option<SchemaLock>,
+    pub params: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for RunConfig {
@@ -38,10 +47,21 @@ impl fmt::Debug for RunConfig {
             .field("root", &self.root)
             .field("db_bindings", &redacted_dbs)
             .field("secret_files", &self.secret_files)
+            .field("params", &self.params)
             .field("allow_export", &self.allow_export)
             .field("parquet_compression", &self.parquet_compression)
             .finish()
     }
+}
+
+fn parse_param_kv(arg: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = arg.split_once('=') else {
+        return Err("expected NAME=VALUE after --param".into());
+    };
+    if k.is_empty() {
+        return Err("empty parameter name after --param".into());
+    }
+    Ok((k.to_owned(), v.to_owned()))
 }
 
 fn parse_kv_str(arg: &str, flag: &str) -> Result<(String, String), String> {
@@ -143,6 +163,7 @@ fn parse_exec_args(
     let mut root: Option<PathBuf> = None;
     let mut db_bindings: BTreeMap<String, String> = BTreeMap::new();
     let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
     let mut allow_export = false;
     let mut parquet_compression = ParquetCompression::Zstd;
     let mut file: Option<PathBuf> = None;
@@ -197,6 +218,16 @@ fn parse_exec_args(
                     return Err(format!("duplicate --secret-file binding for '{key}'"));
                 }
             }
+            "--param" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
+                let (name, value) = parse_param_kv(val)?;
+                if params.insert(name.clone(), value).is_some() {
+                    return Err(format!("duplicate --param binding for '{name}'"));
+                }
+            }
             "--allow-export" if allow_write_flags => {
                 allow_export = true;
             }
@@ -228,9 +259,9 @@ fn parse_exec_args(
 
     let file = file.ok_or_else(|| {
         if allow_write_flags {
-            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
         } else {
-            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... FILE".to_owned()
+            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... FILE".to_owned()
         }
     })?;
 
@@ -246,6 +277,7 @@ fn parse_exec_args(
         root,
         db_bindings,
         secret_files,
+        params,
         allow_export,
         parquet_compression,
     })
@@ -326,12 +358,10 @@ pub(crate) fn read_host_policy_and_lock(
     Ok((policy, lock))
 }
 
-pub fn parse_source_args(
-    rest: &[String],
-    cmd: &str,
-) -> Result<(PathBuf, Policy, Option<SchemaLock>), String> {
+pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, String> {
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
     let mut file: Option<PathBuf> = None;
     let mut i = 0;
     while i < rest.len() {
@@ -353,6 +383,16 @@ pub fn parse_source_args(
                 }
                 lock_path = Some(PathBuf::from(val));
             }
+            "--param" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
+                let (name, value) = parse_param_kv(val)?;
+                if params.insert(name.clone(), value).is_some() {
+                    return Err(format!("duplicate --param binding for '{name}'"));
+                }
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",
@@ -371,11 +411,17 @@ pub fn parse_source_args(
         }
         i += 1;
     }
-    let file =
-        file.ok_or_else(|| format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] FILE"))?;
+    let file = file.ok_or_else(|| {
+        format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... FILE")
+    })?;
 
     let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
-    Ok((file, maybe_policy.unwrap_or_default(), lock))
+    Ok(SourceArgs {
+        file,
+        policy: maybe_policy.unwrap_or_default(),
+        lock,
+        params,
+    })
 }
 
 pub(crate) fn effective_root(root: Option<PathBuf>) -> Result<Option<PathBuf>, String> {

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
-use dana_core::frontend::{check_source, format_source};
-use dana_exec::{runtime::parse_source_args, vm::fixtures::run_tests};
+use dana_core::frontend::{check_bundle, format_source};
+use dana_exec::{
+    runtime::{load_entry_workspace, parse_source_args},
+    vm::fixtures::run_tests_bundle,
+};
 use std::{
     env, fs,
     io::{self, Write},
@@ -68,12 +71,10 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("write error: {e}"))
         }
         "check" => {
-            let (file, policy, lock) = parse_source_args(&rest, "check")?;
-            let bytes = fs::read(&file).map_err(|e| format!("failed to read file: {e}"))?;
-            let unit = check_source(&bytes, &policy, lock.as_ref()).map_err(|d| {
-                let txt = std::str::from_utf8(&bytes).ok();
-                d.render(txt)
-            })?;
+            let args = parse_source_args(&rest, "check")?;
+            let bundle = load_entry_workspace(&args.file)?;
+            let unit = check_bundle(&bundle, &args.params, &args.policy, args.lock.as_ref())
+                .map_err(|d| d.render())?;
             writeln!(
                 io::stdout(),
                 "ok (digest: {})",
@@ -82,12 +83,10 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("write error: {e}"))
         }
         "test" => {
-            let (file, policy, lock) = parse_source_args(&rest, "test")?;
-            let bytes = fs::read(&file).map_err(|e| format!("failed to read file: {e}"))?;
-            let summary = run_tests(&bytes, &policy, lock.as_ref()).map_err(|d| {
-                let txt = std::str::from_utf8(&bytes).ok();
-                d.render(txt)
-            })?;
+            let args = parse_source_args(&rest, "test")?;
+            let bundle = load_entry_workspace(&args.file)?;
+            let summary = run_tests_bundle(&bundle, &args.params, &args.policy, args.lock.as_ref())
+                .map_err(|d| d.render())?;
             writeln!(io::stdout(), "ok ({} passed)", summary.passed)
                 .map_err(|e| format!("write error: {e}"))
         }

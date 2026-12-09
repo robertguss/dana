@@ -120,6 +120,7 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
         root: Some(root.clone()),
         db_bindings: db_bindings.clone(),
         secret_files: secret_files.clone(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };

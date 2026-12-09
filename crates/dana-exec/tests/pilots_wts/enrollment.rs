@@ -226,6 +226,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         root: Some(root.clone()),
         db_bindings: db_bindings.clone(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -389,6 +390,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
         root: Some(root.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };

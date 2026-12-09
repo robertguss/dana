@@ -445,6 +445,7 @@ sink w = db_upsert(Store, "out_tbl", key: .id, allows: []) from p"#;
             root: None,
             db_bindings,
             secret_files: BTreeMap::new(),
+            params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
         };

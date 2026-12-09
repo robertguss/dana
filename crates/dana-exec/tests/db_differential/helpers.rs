@@ -95,6 +95,7 @@ pub fn run_live_both_modes(
         root: None,
         db_bindings,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };
@@ -125,6 +126,7 @@ pub fn run_live_both_modes_err(
         root: None,
         db_bindings,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };

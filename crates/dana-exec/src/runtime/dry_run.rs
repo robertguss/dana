@@ -7,6 +7,7 @@ use crate::formats::{ExactKeySet, StreamSinks, encode_payload_key};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::runtime::args::{RunConfig, parse_dry_run_args};
 use crate::runtime::db_session::{DbReadSessions, DbTableTarget};
+use crate::runtime::loader::load_entry_workspace;
 use crate::runtime::preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
@@ -14,7 +15,7 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
-use dana_core::frontend::check_source;
+use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::integrity::job_outcome;
@@ -26,7 +27,6 @@ use dana_core::oracle::observer::render as observer_render;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 use std::rc::Rc;
 
@@ -52,20 +52,23 @@ pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
-    let bytes = fs::read(&cfg.file).map_err(|e| {
-        sanitize_display(&format!("failed to read file {}: {e}", cfg.file.display()))
-    })?;
-    dry_run_source_with_config(&bytes, cfg)
+    let bundle = load_entry_workspace(&cfg.file)?;
+    dry_run_bundle_with_config(&bundle, cfg)
 }
 
 pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<String, String> {
+    dry_run_bundle_with_config(&SourceBundle::unnamed(bytes.to_vec()), cfg)
+}
+
+pub fn dry_run_bundle_with_config(
+    bundle: &SourceBundle,
+    cfg: &RunConfig,
+) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
-    let unit = check_source(bytes, &cfg.policy, cfg.lock.as_ref()).map_err(|d| {
-        let txt = std::str::from_utf8(bytes).ok();
-        d.render(txt)
-    })?;
+    let unit = check_bundle(bundle, &cfg.params, &cfg.policy, cfg.lock.as_ref())
+        .map_err(|d| d.render())?;
 
     validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
     let is_protected =
