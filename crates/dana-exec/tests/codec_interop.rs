@@ -111,7 +111,11 @@ fn make_file_source(name: &str, path: &str, cols: Vec<IrColumn>, keys: Vec<Vec<S
     };
     Source {
         name: name.to_owned(),
-        ty: SourceTy(Adapter::File(path.to_owned()), ty, None),
+        ty: SourceTy(
+            Adapter::File(path.to_owned(), dana_core::ir::ExtraColumns::Reject),
+            ty,
+            None,
+        ),
         columns: cols,
         keys,
     }

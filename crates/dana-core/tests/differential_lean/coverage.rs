@@ -137,7 +137,7 @@ fn all_scalar_forms() -> TestResult {
 fn file_double_and_sink_contracts() -> TestResult {
     let mut r = base_request()?;
     let s = &mut r.program.sources[0];
-    s.ty.0 = Adapter::File("in.csv".into());
+    s.ty.0 = Adapter::File("in.csv".into(), ExtraColumns::Reject);
     r.context.grants = vec![
         Grant::AllowRead(Target::File("in.csv".into()), vec![]),
         Grant::AllowWrite(Target::File("out.csv".into()), vec![]),

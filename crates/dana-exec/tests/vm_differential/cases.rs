@@ -82,7 +82,11 @@ pub(crate) fn base_request() -> Request {
     };
     let src = Source {
         name: "s".into(),
-        ty: SourceTy(Adapter::File("in.csv".into()), ok_t.clone(), Some(bad_t)),
+        ty: SourceTy(
+            Adapter::File("in.csv".into(), ExtraColumns::Reject),
+            ok_t.clone(),
+            Some(bad_t),
+        ),
         columns: vec![col],
         keys: vec![],
     };
@@ -649,7 +653,7 @@ fn test_reshape_suppress_shuffle_union_three_way(lean_bin: &Path) -> Result<(), 
         b"
 allow read file \"x.csv\" [pii]
 allow read file \"y.csv\" [pii]
-allow release \"f739f299ee449f3b56e7ca1c4b546a1419ac1d8961676b8543ab61904ef14225\" \"approved_audit\" [pii]
+allow release \"4f335acc762d039a9d1154aaca5b44e5d2f728c8a4290724cedb4d943effc175\" \"approved_audit\" [pii]
 ",
     )
     .map_err(|e| e.to_string())?;

@@ -126,7 +126,11 @@ fn fuzz_source(path: &str) -> Source {
     };
     Source {
         name: "fuzz".into(),
-        ty: SourceTy(Adapter::File(path.into()), ty, None),
+        ty: SourceTy(
+            Adapter::File(path.into(), dana_core::ir::ExtraColumns::Reject),
+            ty,
+            None,
+        ),
         columns: cols,
         keys: vec![],
     }

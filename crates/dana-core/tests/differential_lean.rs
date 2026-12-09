@@ -59,7 +59,7 @@ fn request() -> String {
         field("error_kind", "text")
     );
     let source = format!(
-        "(\"s\" ((file \"source.jsonl\") {ok} ({bad})) ((\"id\" \"id\" (int false) (() trusted) current false ())) ())"
+        "(\"s\" ((file \"source.jsonl\" reject) {ok} ({bad})) ((\"id\" \"id\" (int false) (() trusted) current false ())) ())"
     );
     let program = format!(
         "(dana-ir 2.1 {tags} ({source}) ((p {ok} (read 0 ok)) (p {bad} (read 0 bad))) () ())"
@@ -584,6 +584,8 @@ mod gaps_ops;
 mod gaps_security;
 #[path = "differential_lean/slice1b.rs"]
 mod slice1b;
+#[path = "differential_lean/slice1c.rs"]
+mod slice1c;
 
 #[test]
 fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn std::error::Error>> {

@@ -617,7 +617,7 @@ fn runtime_quarantine_file() -> TestResult {
     let it = ScalarTy::required(Base::Int);
     let tt = ScalarTy::required(Base::Text);
     let s = &mut r.program.sources[0];
-    s.ty.0 = Adapter::File("in.csv".into());
+    s.ty.0 = Adapter::File("in.csv".into(), ExtraColumns::Reject);
     let pred = ann(
         closed(
             Base::Bool,
