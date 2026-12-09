@@ -30,6 +30,45 @@ fn format_decl(decl: &Decl, out: &mut String) {
         Decl::Fn(f) => format_fn(f, out),
         Decl::Sink(s) => format_sink(s, out),
         Decl::Test(t) => format_test(t, out),
+        Decl::Param(p) => format_param(p, out),
+        Decl::Import(imp) => {
+            let _ = write!(out, "import {}", fmt_str(&imp.path));
+        }
+    }
+}
+
+fn format_param(p: &ParamDecl, out: &mut String) {
+    let _ = write!(out, "param {}: {}", p.name.name, fmt_ty(p.ty));
+    if let Some(def) = &p.default {
+        out.push_str(" = ");
+        if def.neg {
+            out.push('-');
+        }
+        format_lit(&def.lit, out);
+    }
+}
+
+fn format_lit(lit: &Lit, out: &mut String) {
+    match lit {
+        Lit::Int(s) | Lit::Decimal(s) => out.push_str(s),
+        Lit::Float(s) => {
+            out.push_str(s);
+            out.push('f');
+        }
+        Lit::Str(s) => out.push_str(&fmt_str(s)),
+        Lit::Bool(true) => out.push_str("true"),
+        Lit::Bool(false) => out.push_str("false"),
+        Lit::None => out.push_str("none"),
+        Lit::Typed(base, payload) => {
+            let name = match base {
+                Base::Bytes => "Bytes",
+                Base::Date => "Date",
+                Base::Timestamp => "Timestamp",
+                Base::Duration => "Duration",
+                _ => "",
+            };
+            let _ = write!(out, "{name}({})", fmt_str(payload));
+        }
     }
 }
 

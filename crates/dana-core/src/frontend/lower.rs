@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::{
-    Diagnostic, Span,
+    Diagnostic, SourceMap, Span,
     ast::*,
     grain::RiskCause,
     resolve::ResolvedProgram,
@@ -40,7 +40,7 @@ const MAX_PLAN_NODES: usize = 16_384;
 const MAX_PIPELINE_CALL_DEPTH: usize = 64;
 
 pub fn lower_pre_clearance(
-    src_text: &str,
+    src_text: &SourceMap,
     ast: &super::ast::Program,
     resolved: &ResolvedProgram,
     policy: &Policy,
@@ -55,7 +55,7 @@ pub fn lower_pre_clearance(
 
     for decl in &ast.decls {
         match decl {
-            Decl::Tag(..) => (),
+            Decl::Tag(..) | Decl::Param(..) | Decl::Import(..) => (),
             Decl::Schema(s) => {
                 schemas.insert(s.name.name.clone(), s);
             }
@@ -329,7 +329,7 @@ enum LowerWork<'a> {
 }
 
 pub(crate) struct LowerState<'a> {
-    pub(crate) src_text: &'a str,
+    pub(crate) src_text: &'a SourceMap,
     pub(crate) program: Program,
     pub(crate) meta: PlanMeta,
     pub(crate) schemas: &'a BTreeMap<String, &'a SchemaDecl>,

@@ -3,39 +3,26 @@ pub mod ast;
 mod doubles;
 pub mod format;
 pub mod grain;
+pub mod imports;
 pub mod json;
 pub mod lexer;
 pub mod literal;
 pub mod lower;
+pub mod params;
 pub mod parser;
 pub mod policy;
 pub mod privacy;
 pub mod resolve;
+pub mod sources;
 pub mod types;
+
+pub use sources::{FileId, SourceBundle, SourceFile, SourceMap, Span, line_col};
 
 use crate::{
     host::{lock::SchemaLock, policy::Policy},
     ir::{Context, Environment, Program, Request},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl Span {
-    pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    pub fn join(self, other: Self) -> Self {
-        Self {
-            start: self.start.min(other.start),
-            end: self.end.max(other.end),
-        }
-    }
-}
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -61,39 +48,24 @@ impl Diagnostic {
     }
 
     pub fn render(&self, src: Option<&str>) -> String {
-        let loc = match (self.span, src) {
-            (Some(sp), Some(text)) => {
-                let (line, col) = line_col(text, sp.start);
-                format!("{line}:{col}: ")
-            }
-            _ => String::new(),
-        };
-        let msg = crate::host::sanitize_display(&self.message);
-        let mut out = format!("error[{}]: {}{msg}", self.code, loc);
-        if let Some(hint) = &self.hint {
-            let clean_hint = crate::host::sanitize_display(hint);
-            out.push_str(&format!("\nhint: {clean_hint}"));
-        }
-        out
+        sources::render_diagnostic(self, None, src)
+    }
+
+    pub fn render_in(&self, map: &SourceMap) -> String {
+        sources::render_diagnostic(self, Some(map), None)
     }
 }
 
-pub fn line_col(text: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(text.len());
-    let mut line = 1usize;
-    let mut col = 1usize;
-    for (i, ch) in text.char_indices() {
-        if i >= clamped {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
+#[derive(Clone, Debug)]
+pub struct BundleDiagnostic {
+    pub diagnostic: Diagnostic,
+    pub sources: SourceMap,
+}
+
+impl BundleDiagnostic {
+    pub fn render(&self) -> String {
+        self.diagnostic.render_in(&self.sources)
     }
-    (line, col)
 }
 
 #[derive(Clone, Debug)]
@@ -158,15 +130,45 @@ pub fn check_source_with_export(
     lock: Option<&SchemaLock>,
     allow_export: bool,
 ) -> Result<CheckedUnit, Diagnostic> {
-    let text = decode_source(bytes)?;
-    let ast = parser::parse(lexer::lex(text)?)?;
-    let resolved = resolve::resolve(&ast)?;
-    let pre = lower::lower_pre_clearance(text, &ast, &resolved, policy, lock)?;
-    let mut checked = privacy::apply_releases(pre, policy)?;
+    let bundle = SourceBundle::unnamed(bytes.to_vec());
+    let params = BTreeMap::new();
+    check_bundle_with_export(&bundle, &params, policy, lock, allow_export)
+        .map_err(|err| err.diagnostic)
+}
+
+pub fn check_bundle(
+    bundle: &SourceBundle,
+    cli_params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<CheckedUnit, BundleDiagnostic> {
+    let mut unit = check_bundle_with_export(bundle, cli_params, policy, lock, true)?;
+    unit.context.export_enabled = false;
+    Ok(unit)
+}
+
+pub fn check_bundle_with_export(
+    bundle: &SourceBundle,
+    cli_params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    allow_export: bool,
+) -> Result<CheckedUnit, BundleDiagnostic> {
+    let (sources, merged) = imports::load_and_merge_bundle(bundle);
+    let wrap = |diagnostic: Diagnostic| BundleDiagnostic {
+        diagnostic,
+        sources: sources.clone(),
+    };
+    let mut ast = merged.map_err(wrap)?;
+    let resolved = resolve::resolve(&ast).map_err(wrap)?;
+    let bound = params::resolve_params(&ast, cli_params).map_err(wrap)?;
+    params::substitute_params(&mut ast, &bound);
+    let pre = lower::lower_pre_clearance(&sources, &ast, &resolved, policy, lock).map_err(wrap)?;
+    let mut checked = privacy::apply_releases(pre, policy).map_err(wrap)?;
     checked.context.export_enabled = allow_export;
     crate::ir::check::check_detailed(&checked.program, Some(&checked.context))
-        .map_err(|(node, err)| policy::check_diagnostic(&checked, node, err))?;
-    policy::verify_destination_locks(&checked, lock)?;
+        .map_err(|(node, err)| wrap(policy::check_diagnostic(&checked, node, err)))?;
+    policy::verify_destination_locks(&checked, lock).map_err(wrap)?;
     Ok(CheckedUnit {
         program: checked.program,
         context: checked.context,

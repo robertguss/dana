@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{Diagnostic, Span};
+use super::{Diagnostic, SourceMap, Span};
 use crate::ir::{ColGrain, Expr, Risk, Term};
 use std::collections::BTreeMap;
 
@@ -35,6 +35,18 @@ pub fn line_hint(src: Option<&str>, span: Span) -> String {
     if let Some(s) = src {
         let (line, col) = super::line_col(s, span.start);
         format!("at {line}:{col}")
+    } else {
+        format!("at byte {}", span.start)
+    }
+}
+
+pub fn line_hint_in(sources: &SourceMap, span: Span) -> String {
+    if let Some(f) = sources.get(span.file) {
+        let (line, col) = super::line_col(&f.text, span.start);
+        match &f.name {
+            Some(name) => format!("at {}:{line}:{col}", crate::host::sanitize_display(name)),
+            None => format!("at {line}:{col}"),
+        }
     } else {
         format!("at byte {}", span.start)
     }
@@ -118,7 +130,7 @@ pub fn explain_non_additive_expr(expr: &Expr) -> &'static str {
 }
 
 pub fn emit_e0205(
-    src_text: &str,
+    sources: &SourceMap,
     consume_span: Span,
     op_name: &str,
     parent_idx: usize,
@@ -133,7 +145,7 @@ pub fn emit_e0205(
             span,
             dedupe_hint,
         }) => {
-            let loc = line_hint(Some(src_text), span);
+            let loc = line_hint_in(sources, span);
             let step = format!("first expanding step was {verb} {loc}");
             let hint = if let Some(k) = dedupe_hint {
                 format!(
@@ -147,27 +159,27 @@ pub fn emit_e0205(
             (step, hint)
         }
         Some(RiskCause::UnionFanOut { span }) => (
-            format!("first expanding step was union {}", line_hint(Some(src_text), span)),
+            format!("first expanding step was union {}", line_hint_in(sources, span)),
             "aggregate disjoint inputs before union, or dedupe on a certified unique origin key before reducing".to_owned(),
         ),
         Some(RiskCause::LongerFanOut { span }) => (
             format!(
                 "first expanding/non-additive step was pivot_longer {}",
-                line_hint(Some(src_text), span)
+                line_hint_in(sources, span)
             ),
             "aggregate before pivot_longer, or use repetition-tolerant count_distinct/min/max".to_owned(),
         ),
         Some(RiskCause::SummarizeNonAdditive { span }) => (
             format!(
                 "first non-additive step was summarize {}",
-                line_hint(Some(src_text), span)
+                line_hint_in(sources, span)
             ),
             "to combine means or ratios across groups, carry disjoint sums and counts and divide their totals".to_owned(),
         ),
         Some(RiskCause::WindowNonAdditive { span }) => (
             format!(
                 "first non-additive step was window {}",
-                line_hint(Some(src_text), span)
+                line_hint_in(sources, span)
             ),
             "window outputs are non-additive; avoid re-aggregating window measures with repetition-sensitive reductions".to_owned(),
         ),
@@ -176,7 +188,7 @@ pub fn emit_e0205(
             "use repetition-tolerant count_distinct, min, or max instead of summing or averaging a non_additive measure".to_owned(),
         ),
         Some(RiskCause::ExprNonAdditive { span, reason }) => (
-            format!("first non-additive step was {reason} {}", line_hint(Some(src_text), span)),
+            format!("first non-additive step was {reason} {}", line_hint_in(sources, span)),
             "avoid combining conflicting streams from the same source or dividing by variable operands before repetition-sensitive aggregation".to_owned(),
         ),
         None => match grain.risk {

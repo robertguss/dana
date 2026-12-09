@@ -21,6 +21,7 @@ pub enum DeclKind {
     Pipeline(usize),
     Fn(usize),
     Sink(usize),
+    Param(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +32,7 @@ pub struct ResolvedProgram {
     pub pipeline_map: BTreeMap<String, usize>,
     pub source_map: BTreeMap<String, usize>,
     pub schema_map: BTreeMap<String, usize>,
+    pub param_map: BTreeMap<String, usize>,
     pub closed_pipelines: Vec<usize>,
 }
 
@@ -49,6 +51,7 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
     let mut pipeline_map = BTreeMap::new();
     let mut source_map = BTreeMap::new();
     let mut schema_map = BTreeMap::new();
+    let mut param_map = BTreeMap::new();
     let mut closed_pipelines = Vec::new();
     let mut test_titles = BTreeSet::new();
 
@@ -88,6 +91,11 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
                 (f.name.name.clone(), f.name.span, DeclKind::Fn(idx))
             }
             Decl::Sink(s) => (s.name.name.clone(), s.name.span, DeclKind::Sink(idx)),
+            Decl::Param(p) => {
+                param_map.insert(p.name.name.clone(), idx);
+                (p.name.name.clone(), p.name.span, DeclKind::Param(idx))
+            }
+            Decl::Import(_) => continue,
             Decl::Test(t) => {
                 if !test_titles.insert(t.title.clone()) {
                     return Err(Diagnostic::new(
@@ -121,11 +129,12 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
         pipeline_map: &pipeline_map,
         source_map: &source_map,
         schema_map: &schema_map,
+        param_map: &param_map,
     };
 
     for decl in &program.decls {
         match decl {
-            Decl::Tag(..) => (),
+            Decl::Tag(..) | Decl::Param(..) | Decl::Import(..) => (),
             Decl::Schema(s) => check_schema(&ctx, s)?,
             Decl::Source(s) => check_source(&ctx, s)?,
             Decl::Fn(f) => check_fn(&ctx, f)?,
@@ -145,6 +154,7 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
         pipeline_map,
         source_map,
         schema_map,
+        param_map,
         closed_pipelines,
     })
 }
@@ -156,6 +166,7 @@ pub(crate) struct ResolveCtx<'a> {
     pub(crate) pipeline_map: &'a BTreeMap<String, usize>,
     pub(crate) source_map: &'a BTreeMap<String, usize>,
     pub(crate) schema_map: &'a BTreeMap<String, usize>,
+    pub(crate) param_map: &'a BTreeMap<String, usize>,
 }
 
 impl<'a> ResolveCtx<'a> {

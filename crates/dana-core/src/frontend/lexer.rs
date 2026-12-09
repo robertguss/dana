@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{Diagnostic, Span};
+use super::{Diagnostic, FileId, Span};
 
 #[path = "lexer_words.rs"]
 mod lexer_words;
@@ -57,6 +57,8 @@ pub enum TokenKind {
     Hour,
     If,
     Ignore,
+    Import,
+    In,
     TyInt,
     JoinMany,
     JoinManyToOne,
@@ -68,6 +70,7 @@ pub enum TokenKind {
     LeftJoinManyToOne,
     LeftJoinOne,
     Len,
+    Let,
     Limit,
     Lower,
     Mask,
@@ -84,6 +87,7 @@ pub enum TokenKind {
     On,
     Or,
     OrderBy,
+    Param,
     PartitionBy,
     Percentile,
     Pipeline,
@@ -210,11 +214,16 @@ fn push_token(tokens: &mut Vec<Token>, token: Token) -> Result<(), Diagnostic> {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
+    lex_with_file(FileId(0), src)
+}
+
+pub fn lex_with_file(file: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
+    let span = |s: usize, e: usize| Span::in_file(file, s, e);
     for (idx, ch) in src.char_indices() {
         if crate::host::is_forbidden_scalar(ch) {
             return Err(Diagnostic::new(
                 "E0001",
-                Some(Span::new(idx, idx)),
+                Some(span(idx, idx)),
                 format!("invalid UTF-8 or forbidden Unicode scalar at byte {idx}"),
             ));
         }
@@ -246,7 +255,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: word.to_owned(),
                 },
             )?;
@@ -257,7 +266,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             if b == b'0' && pos < bytes.len() && bytes[pos].is_ascii_digit() {
                 return Err(Diagnostic::new(
                     "E0001",
-                    Some(Span::new(start, pos + 1)),
+                    Some(span(start, pos + 1)),
                     "leading zero in integer literal",
                 ));
             }
@@ -275,7 +284,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 if pos - dot > 19 && bytes.get(pos).copied() != Some(b'f') {
                     return Err(Diagnostic::new(
                         "E0001",
-                        Some(Span::new(start, pos)),
+                        Some(span(start, pos)),
                         "decimal literal exceeds 18 fractional digits",
                     ));
                 }
@@ -288,7 +297,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             if pos < bytes.len() && (is_letter(bytes[pos]) || bytes[pos].is_ascii_digit()) {
                 return Err(Diagnostic::new(
                     "E0001",
-                    Some(Span::new(start, pos + 1)),
+                    Some(span(start, pos + 1)),
                     "invalid numeric literal suffix",
                 ));
             }
@@ -306,7 +315,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: raw.to_owned(),
                 },
             )?;
@@ -314,7 +323,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
         }
 
         if b == b'"' {
-            let tok = lex_string_part(src, &mut pos, start, false, depth, &mut holes)?;
+            let tok = lex_string_part(file, src, &mut pos, start, false, depth, &mut holes)?;
             push_token(&mut tokens, tok)?;
             continue;
         }
@@ -325,7 +334,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind: TokenKind::LBrace,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: "{".into(),
                 },
             )?;
@@ -335,14 +344,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
         if b == b'}' {
             if holes.last().copied() == Some(depth) {
                 holes.pop();
-                let tok = lex_string_part(src, &mut pos, start, true, depth, &mut holes)?;
+                let tok = lex_string_part(file, src, &mut pos, start, true, depth, &mut holes)?;
                 push_token(&mut tokens, tok)?;
                 continue;
             }
             if depth == 0 {
                 return Err(Diagnostic::new(
                     "E0001",
-                    Some(Span::new(start, pos)),
+                    Some(span(start, pos)),
                     "unmatched '}'",
                 ));
             }
@@ -351,7 +360,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind: TokenKind::RBrace,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: "}".into(),
                 },
             )?;
@@ -364,7 +373,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind: TokenKind::Dash,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: "---".into(),
                 },
             )?;
@@ -387,7 +396,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 &mut tokens,
                 Token {
                     kind: pair_kind,
-                    span: Span::new(start, pos),
+                    span: span(start, pos),
                     lexeme: src[start..pos].to_owned(),
                 },
             )?;
@@ -415,7 +424,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             _ => {
                 return Err(Diagnostic::new(
                     "E0001",
-                    Some(Span::new(start, pos)),
+                    Some(span(start, pos)),
                     "unexpected character",
                 ));
             }
@@ -424,7 +433,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             &mut tokens,
             Token {
                 kind: single,
-                span: Span::new(start, pos),
+                span: span(start, pos),
                 lexeme: src[start..pos].to_owned(),
             },
         )?;
@@ -433,20 +442,21 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     if !holes.is_empty() {
         return Err(Diagnostic::new(
             "E0001",
-            Some(Span::new(bytes.len(), bytes.len())),
+            Some(span(bytes.len(), bytes.len())),
             "unclosed string interpolation",
         ));
     }
 
     tokens.push(Token {
         kind: TokenKind::Eof,
-        span: Span::new(bytes.len(), bytes.len()),
+        span: span(bytes.len(), bytes.len()),
         lexeme: String::new(),
     });
     Ok(tokens)
 }
 
 fn lex_string_part(
+    file: FileId,
     src: &str,
     pos: &mut usize,
     start: usize,
@@ -454,6 +464,7 @@ fn lex_string_part(
     depth: usize,
     holes: &mut Vec<usize>,
 ) -> Result<Token, Diagnostic> {
+    let span = |s: usize, e: usize| Span::in_file(file, s, e);
     let mut value = String::new();
     let tail = &src[*pos..];
     let mut chars = tail.char_indices();
@@ -468,7 +479,7 @@ fn lex_string_part(
             };
             return Ok(Token {
                 kind,
-                span: Span::new(start, end),
+                span: span(start, end),
                 lexeme: value,
             });
         }
@@ -476,7 +487,7 @@ fn lex_string_part(
             let err_pos = *pos + off;
             return Err(Diagnostic::new(
                 "E0001",
-                Some(Span::new(err_pos, err_pos + 1)),
+                Some(span(err_pos, err_pos + 1)),
                 "raw control character in string literal",
             ));
         }
@@ -485,7 +496,7 @@ fn lex_string_part(
                 let err_pos = *pos + off;
                 return Err(Diagnostic::new(
                     "E0001",
-                    Some(Span::new(err_pos, src.len())),
+                    Some(span(err_pos, src.len())),
                     "unterminated escape in string literal",
                 ));
             };
@@ -500,7 +511,7 @@ fn lex_string_part(
                     let err_pos = *pos + esc_off;
                     return Err(Diagnostic::new(
                         "E0001",
-                        Some(Span::new(err_pos, err_pos + esc.len_utf8())),
+                        Some(span(err_pos, err_pos + esc.len_utf8())),
                         "unknown escape sequence in string literal",
                     ));
                 }
@@ -516,7 +527,7 @@ fn lex_string_part(
             };
             return Ok(Token {
                 kind,
-                span: Span::new(start, end),
+                span: span(start, end),
                 lexeme: value,
             });
         } else {
@@ -525,7 +536,7 @@ fn lex_string_part(
     }
     Err(Diagnostic::new(
         "E0001",
-        Some(Span::new(start, src.len())),
+        Some(span(start, src.len())),
         "unterminated string literal",
     ))
 }

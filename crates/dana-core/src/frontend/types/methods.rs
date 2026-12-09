@@ -1,22 +1,61 @@
 #![forbid(unsafe_code)]
 use super::budget::{LowerBudget, LoweredArg};
-use super::{ExprLowerCtx, LowerErr, default_payload, lift_opt, lower_res, make_expr};
+use super::{
+    ExprLowerCtx, LowerEnv, LowerErr, VarScope, default_payload, lift_opt, lower_res, make_expr,
+};
 use crate::frontend::{
     Diagnostic, Span,
-    ast::{Expr, MethodKind, RawNum},
+    ast::{Expr, ExprKind, MethodKind, RawNum},
     literal::{parse_pos_usize, parse_usize},
 };
 use crate::ir::{Base, Binary, Expr as IrExpr, Payload, ScalarTy, Term, Ternary, Unary, Value};
 use std::collections::BTreeMap;
 
+pub(super) fn lower_let(
+    mut expr: &Expr,
+    ctx_base: Option<Base>,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let mut frame: BTreeMap<String, LoweredArg> = BTreeMap::new();
+    let mut first = true;
+    while let ExprKind::Let(ident, val, body) = &expr.kind {
+        if !first {
+            budget.charge(env.ctx.ir_budget, 1, expr.span)?;
+        }
+        first = false;
+        let step_scope = VarScope::Frame {
+            parent: env.scope,
+            bindings: &frame,
+        };
+        let step_env = LowerEnv {
+            ctx: env.ctx,
+            scope: &step_scope,
+        };
+        let lowered_val = lower_res(val, None, step_env, budget)?;
+        let arg = LoweredArg::new(lowered_val, val.span)?;
+        frame.insert(ident.name.clone(), arg);
+        expr = body;
+    }
+    let body_scope = VarScope::Frame {
+        parent: env.scope,
+        bindings: &frame,
+    };
+    let body_env = LowerEnv {
+        ctx: env.ctx,
+        scope: &body_scope,
+    };
+    lower_res(expr, ctx_base, body_env, budget)
+}
+
 pub(super) fn lower_bucket(
     inner: &Expr,
     w: &RawNum,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     let width = parse_pos_usize(&w.raw, Some(w.span))?;
-    let x = lower_res(inner, Some(Base::Int), ctx, budget)?;
+    let x = lower_res(inner, Some(Base::Int), env, budget)?;
     if x.ty.base != Base::Int {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -29,10 +68,10 @@ pub(super) fn lower_bucket(
 
 pub(super) fn lower_coarsen(
     inner: &Expr,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
-    let x = lower_res(inner, Some(Base::Date), ctx, budget)?;
+    let x = lower_res(inner, Some(Base::Date), env, budget)?;
     if x.ty.base != Base::Date {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -45,10 +84,10 @@ pub(super) fn lower_coarsen(
 
 pub(super) fn lower_validate_token(
     inner: &Expr,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
-    let x = lower_res(inner, Some(Base::Text), ctx, budget)?;
+    let x = lower_res(inner, Some(Base::Text), env, budget)?;
     if x.ty.base != Base::Text {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -61,10 +100,10 @@ pub(super) fn lower_validate_token(
 
 pub(super) fn lower_to_decimal(
     inner: &Expr,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
-    let x = lower_res(inner, Some(Base::Int), ctx, budget)?;
+    let x = lower_res(inner, Some(Base::Int), env, budget)?;
     if x.ty.base != Base::Int {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -84,10 +123,10 @@ pub(super) fn lower_to_decimal(
 pub(super) fn lower_try_parse(
     target: Base,
     inner: &Expr,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
-    let x = lower_res(inner, Some(Base::Text), ctx, budget)?;
+    let x = lower_res(inner, Some(Base::Text), env, budget)?;
     if x.ty.base != Base::Text {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -113,9 +152,10 @@ pub(super) fn lower_call(
     name: &str,
     args: &[Expr],
     span: Span,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
+    let ctx = env.ctx;
     let f = ctx.fns.get(name).copied().ok_or_else(|| {
         LowerErr::Diag(Diagnostic::new(
             "E0101",
@@ -136,7 +176,7 @@ pub(super) fn lower_call(
     }
     let mut arg_map = BTreeMap::new();
     for (param, arg) in f.params.iter().zip(args) {
-        let mut val = lower_res(arg, Some(param.ty.base), ctx, budget)?;
+        let mut val = lower_res(arg, Some(param.ty.base), env, budget)?;
         if val.ty.base != param.ty.base {
             return Err(LowerErr::Diag(Diagnostic::new(
                 "E0102",
@@ -177,7 +217,12 @@ pub(super) fn lower_call(
         fns: ctx.fns,
         ir_budget: ctx.ir_budget,
     };
-    let mut body = lower_res(&f.body, Some(f.ret.base), &sub_ctx, budget)?;
+    let sub_scope = VarScope::Root(&arg_map);
+    let sub_env = LowerEnv {
+        ctx: &sub_ctx,
+        scope: &sub_scope,
+    };
+    let mut body = lower_res(&f.body, Some(f.ret.base), sub_env, budget)?;
     if body.ty.base != f.ret.base || (body.ty.nullable && !f.ret.nullable) {
         return Err(LowerErr::Diag(Diagnostic::new(
             "E0102",
@@ -195,7 +240,7 @@ pub(super) fn lower_call(
 pub(super) fn lower_method(
     recv: &Expr,
     method: &MethodKind,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     match method {
@@ -204,7 +249,7 @@ pub(super) fn lower_method(
         | MethodKind::Upper
         | MethodKind::Len
         | MethodKind::Empty => {
-            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Text), env, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -228,7 +273,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Year | MethodKind::Month | MethodKind::Day | MethodKind::Dow => {
-            let r = lower_res(recv, None, ctx, budget)?;
+            let r = lower_res(recv, None, env, budget)?;
             if !matches!(r.ty.base, Base::Date | Base::Timestamp) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -251,7 +296,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Hour | MethodKind::DatePart => {
-            let r = lower_res(recv, Some(Base::Timestamp), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Timestamp), env, budget)?;
             if r.ty.base != Base::Timestamp {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -272,7 +317,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Abs => {
-            let r = lower_res(recv, None, ctx, budget)?;
+            let r = lower_res(recv, None, env, budget)?;
             if !matches!(r.ty.base, Base::Int | Base::Decimal | Base::Float) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -283,7 +328,7 @@ pub(super) fn lower_method(
             Ok(make_expr(r.ty, Term::Un(Unary::Abs, Box::new(r))))
         }
         MethodKind::Floor | MethodKind::Ceil => {
-            let r = lower_res(recv, None, ctx, budget)?;
+            let r = lower_res(recv, None, env, budget)?;
             if !matches!(r.ty.base, Base::Decimal | Base::Float) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -299,7 +344,7 @@ pub(super) fn lower_method(
             Ok(make_expr(r.ty, Term::Un(op, Box::new(r))))
         }
         MethodKind::Contains(arg) | MethodKind::StartsWith(arg) | MethodKind::EndsWith(arg) => {
-            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Text), env, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -307,7 +352,7 @@ pub(super) fn lower_method(
                     "string predicate requires Text receiver",
                 )));
             }
-            let sub = lower_res(arg, Some(Base::Text), ctx, budget)?;
+            let sub = lower_res(arg, Some(Base::Text), env, budget)?;
             if sub.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -329,7 +374,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Replace(a, b) => {
-            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Text), env, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -337,7 +382,7 @@ pub(super) fn lower_method(
                     ".replace requires Text receiver",
                 )));
             }
-            let old = lower_res(a, Some(Base::Text), ctx, budget)?;
+            let old = lower_res(a, Some(Base::Text), env, budget)?;
             if old.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -345,7 +390,7 @@ pub(super) fn lower_method(
                     ".replace requires Text pattern argument",
                 )));
             }
-            let rep = lower_res(b, Some(Base::Text), ctx, budget)?;
+            let rep = lower_res(b, Some(Base::Text), env, budget)?;
             if rep.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -362,7 +407,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Slice(a, b) => {
-            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Text), env, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -370,7 +415,7 @@ pub(super) fn lower_method(
                     ".slice requires Text receiver",
                 )));
             }
-            let start = lower_res(a, Some(Base::Int), ctx, budget)?;
+            let start = lower_res(a, Some(Base::Int), env, budget)?;
             if start.ty.base != Base::Int {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -378,7 +423,7 @@ pub(super) fn lower_method(
                     ".slice start must be Int",
                 )));
             }
-            let len = lower_res(b, Some(Base::Int), ctx, budget)?;
+            let len = lower_res(b, Some(Base::Int), env, budget)?;
             if len.ty.base != Base::Int {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -395,7 +440,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::Split(a, b) => {
-            let r = lower_res(recv, Some(Base::Text), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Text), env, budget)?;
             if r.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -403,7 +448,7 @@ pub(super) fn lower_method(
                     ".split requires Text receiver",
                 )));
             }
-            let sep = lower_res(a, Some(Base::Text), ctx, budget)?;
+            let sep = lower_res(a, Some(Base::Text), env, budget)?;
             if sep.ty.base != Base::Text {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -411,7 +456,7 @@ pub(super) fn lower_method(
                     ".split separator must be Text",
                 )));
             }
-            let idx = lower_res(b, Some(Base::Int), ctx, budget)?;
+            let idx = lower_res(b, Some(Base::Int), env, budget)?;
             if idx.ty.base != Base::Int {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -425,7 +470,7 @@ pub(super) fn lower_method(
             ))
         }
         MethodKind::RoundTo(n) => {
-            let r = lower_res(recv, Some(Base::Decimal), ctx, budget)?;
+            let r = lower_res(recv, Some(Base::Decimal), env, budget)?;
             if r.ty.base != Base::Decimal {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",

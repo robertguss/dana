@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use super::fmt_str_inner;
 use crate::frontend::ast::*;
-use crate::ir::Base;
+use crate::ir::{Base, Payload};
 
 fn strip_parens(mut e: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &e.kind {
@@ -12,6 +12,7 @@ fn strip_parens(mut e: &Expr) -> &Expr {
 
 fn prec(e: &Expr) -> u8 {
     match &strip_parens(e).kind {
+        ExprKind::Let(..) => 0,
         ExprKind::Bin(op, ..) => match op {
             BinOp::Coalesce => 0,
             BinOp::Or => 1,
@@ -37,12 +38,14 @@ fn write_expr_min(root: &Expr, root_min_prec: u8, out: &mut String) {
     enum Step<'a> {
         Visit(&'a Expr, u8),
         Raw(&'a str),
+        Owned(String),
         Esc(&'a str),
     }
     let mut stack = vec![Step::Visit(root, root_min_prec)];
     while let Some(step) = stack.pop() {
         match step {
             Step::Raw(s) => out.push_str(s),
+            Step::Owned(s) => out.push_str(&s),
             Step::Esc(s) => fmt_str_inner(s, out),
             Step::Visit(e, min_prec) => {
                 let core = strip_parens(e);
@@ -80,6 +83,14 @@ fn write_expr_min(root: &Expr, root_min_prec: u8, out: &mut String) {
                             stack.push(Step::Raw(name));
                         }
                     },
+                    ExprKind::Const(val) => match &val.1 {
+                        Payload::Text(s) => {
+                            stack.push(Step::Raw("\""));
+                            stack.push(Step::Esc(s));
+                            stack.push(Step::Raw("\""));
+                        }
+                        p => stack.push(Step::Owned(crate::oracle::scalar::display(p))),
+                    },
                     ExprKind::Var(n) => stack.push(Step::Raw(n)),
                     ExprKind::Field(n) => {
                         stack.push(Step::Raw(n));
@@ -98,13 +109,26 @@ fn write_expr_min(root: &Expr, root_min_prec: u8, out: &mut String) {
                         stack.push(Step::Raw(name));
                     }
                     ExprKind::If(c, a, b) => {
-                        stack.push(Step::Raw(" }"));
-                        stack.push(Step::Visit(b, 0));
-                        stack.push(Step::Raw(" } else { "));
+                        if matches!(strip_parens(b).kind, ExprKind::If(..)) {
+                            stack.push(Step::Visit(b, 0));
+                            stack.push(Step::Raw(" } else "));
+                        } else {
+                            stack.push(Step::Raw(" }"));
+                            stack.push(Step::Visit(b, 0));
+                            stack.push(Step::Raw(" } else { "));
+                        }
                         stack.push(Step::Visit(a, 0));
                         stack.push(Step::Raw(" { "));
                         stack.push(Step::Visit(c, 0));
                         stack.push(Step::Raw("if "));
+                    }
+                    ExprKind::Let(name, val, body) => {
+                        stack.push(Step::Visit(body, 0));
+                        stack.push(Step::Raw(" in "));
+                        stack.push(Step::Visit(val, 0));
+                        stack.push(Step::Raw(" = "));
+                        stack.push(Step::Raw(&name.name));
+                        stack.push(Step::Raw("let "));
                     }
                     ExprKind::Interpolate(prefix, parts) => {
                         stack.push(Step::Raw("\""));

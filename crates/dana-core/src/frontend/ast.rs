@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::Span;
-use crate::ir::{Arm, Base, ExtraColumns, Kind, Mode, ScalarTy};
+use crate::ir::{Arm, Base, ExtraColumns, Kind, Mode, ScalarTy, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ident {
@@ -28,6 +28,30 @@ pub enum Decl {
     Fn(FnDecl),
     Sink(SinkDecl),
     Test(TestDecl),
+    Param(ParamDecl),
+    Import(ImportDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamDecl {
+    pub name: Ident,
+    pub ty: ScalarTy,
+    pub default: Option<ParamLit>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamLit {
+    pub neg: bool,
+    pub lit: Lit,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,7 +294,11 @@ impl Drop for Expr {
                 .map(|mut e: Expr| std::mem::replace(&mut e.kind, ExprKind::Lit(Lit::None)))
         }) {
             match kind {
-                ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Field(_) => {}
+                ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) | ExprKind::Field(_) => {}
+                ExprKind::Let(_, mut val, mut body) => {
+                    stack.push(take(&mut val));
+                    stack.push(take(&mut body));
+                }
                 ExprKind::Call(_, mut args) => stack.append(&mut args),
                 ExprKind::Paren(mut x)
                 | ExprKind::Bucket(mut x, _)
@@ -316,11 +344,13 @@ impl Drop for Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Lit(Lit),
+    Const(Value),
     Var(String),
     Field(String),
     Call(String, Vec<Expr>),
     Paren(Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Let(Ident, Box<Expr>, Box<Expr>),
     Interpolate(String, Vec<(Expr, String)>),
     Bucket(Box<Expr>, RawNum),
     Coarsen(Box<Expr>),

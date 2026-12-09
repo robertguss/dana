@@ -16,6 +16,9 @@ impl Parser {
     }
 
     fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
+        if self.at(&TokenKind::Let) {
+            return self.parse_let();
+        }
         let left = self.parse_disj()?;
         if self.eat(&TokenKind::Coalesce) {
             let right = self.parse_expr()?;
@@ -27,6 +30,65 @@ impl Parser {
         } else {
             Ok(left)
         }
+    }
+
+    fn parse_let(&mut self) -> Result<Expr, Diagnostic> {
+        let mut bindings = Vec::new();
+        while self.at(&TokenKind::Let) {
+            self.charge_node()?;
+            let start = self.advance().span;
+            let tok = self.cur().clone();
+            if !tok.kind.is_var_name() {
+                return Err(self.err("expected variable name after 'let'"));
+            }
+            self.advance();
+            let name = Ident {
+                name: tok.lexeme,
+                span: tok.span,
+            };
+            self.expect(&TokenKind::Assign, "'='")?;
+            let val = self.parse_expr()?;
+            self.expect(&TokenKind::In, "'in'")?;
+            bindings.push((start, name, val));
+        }
+        let mut acc = self.parse_expr()?;
+        for (start, name, val) in bindings.into_iter().rev() {
+            let span = start.join(acc.span);
+            acc = Expr {
+                kind: ExprKind::Let(name, Box::new(val), Box::new(acc)),
+                span,
+            };
+        }
+        Ok(acc)
+    }
+
+    fn parse_if(&mut self) -> Result<Expr, Diagnostic> {
+        let mut branches = Vec::new();
+        loop {
+            let start = self.advance().span;
+            let cond = self.parse_expr()?;
+            self.expect(&TokenKind::LBrace, "'{'")?;
+            let then_b = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            self.expect(&TokenKind::Else, "'else'")?;
+            branches.push((start, cond, then_b));
+            if self.at(&TokenKind::If) {
+                self.charge_node()?;
+                continue;
+            }
+            break;
+        }
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut acc = self.parse_expr()?;
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        for (start, cond, then_b) in branches.into_iter().rev() {
+            let span = start.join(end);
+            acc = Expr {
+                kind: ExprKind::If(Box::new(cond), Box::new(then_b), Box::new(acc)),
+                span,
+            };
+        }
+        Ok(acc)
     }
 
     fn parse_disj(&mut self) -> Result<Expr, Diagnostic> {
@@ -303,21 +365,7 @@ impl Parser {
                     span: tok.span.join(end),
                 })
             }
-            TokenKind::If => {
-                self.advance();
-                let cond = self.parse_expr()?;
-                self.expect(&TokenKind::LBrace, "'{'")?;
-                let then_b = self.parse_expr()?;
-                self.expect(&TokenKind::RBrace, "'}'")?;
-                self.expect(&TokenKind::Else, "'else'")?;
-                self.expect(&TokenKind::LBrace, "'{'")?;
-                let else_b = self.parse_expr()?;
-                let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
-                Ok(Expr {
-                    kind: ExprKind::If(Box::new(cond), Box::new(then_b), Box::new(else_b)),
-                    span: tok.span.join(end),
-                })
-            }
+            TokenKind::If => self.parse_if(),
             TokenKind::Start(prefix) => {
                 self.advance();
                 let mut parts = Vec::new();
