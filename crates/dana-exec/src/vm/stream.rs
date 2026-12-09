@@ -16,14 +16,49 @@ use std::rc::Rc;
 pub enum VmError {
     Code(Code),
     Host(String),
+    Located {
+        location: String,
+        source: Box<VmError>,
+    },
 }
 
 impl VmError {
+    #[must_use]
+    pub fn at_step(self, step: usize) -> Self {
+        match self {
+            Self::Located { .. } => self,
+            other => Self::Located {
+                location: format!("step=p{step}"),
+                source: Box::new(other),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn at_sink(self, sink: &str) -> Self {
+        match self {
+            Self::Located { .. } => self,
+            other => Self::Located {
+                location: format!("sink={sink}"),
+                source: Box::new(other),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn unwrap_location(self) -> (Option<String>, Self) {
+        match self {
+            Self::Located { location, source } => (Some(location), *source),
+            other => (None, other),
+        }
+    }
+
     #[must_use]
     pub fn into_code(self) -> Code {
         match self {
             Self::Code(c) => c,
             Self::Host(_) => Code::Invalid,
+            Self::Located { source, .. } => source.into_code(),
         }
     }
 
@@ -32,6 +67,7 @@ impl VmError {
         match self {
             Self::Code(c) => format!("execution error: {}", Wire::render(&c)),
             Self::Host(s) => s,
+            Self::Located { source, .. } => source.into_message(),
         }
     }
 }
@@ -382,13 +418,22 @@ impl UnaryStage {
 }
 
 pub struct ChainConsumer {
-    stages: Vec<UnaryStage>,
+    stages: Vec<(Option<usize>, UnaryStage)>,
     tail: Box<dyn BatchConsumer>,
 }
 
 impl ChainConsumer {
     #[must_use]
     pub fn wrap(stages: Vec<UnaryStage>, tail: Box<dyn BatchConsumer>) -> Box<dyn BatchConsumer> {
+        let located = stages.into_iter().map(|s| (None, s)).collect();
+        Self::wrap_located(located, tail)
+    }
+
+    #[must_use]
+    pub fn wrap_located(
+        stages: Vec<(Option<usize>, UnaryStage)>,
+        tail: Box<dyn BatchConsumer>,
+    ) -> Box<dyn BatchConsumer> {
         if stages.is_empty() {
             tail
         } else {
@@ -401,13 +446,16 @@ impl BatchConsumer for ChainConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
         let mut cur = vec![batch];
         let mut next = Vec::new();
-        for stage in &mut self.stages {
+        for (step, stage) in &mut self.stages {
             if cur.is_empty() {
                 return Ok(());
             }
             next.clear();
             for b in cur.drain(..) {
-                stage.process_batch(b, &mut next)?;
+                stage.process_batch(b, &mut next).map_err(|e| match *step {
+                    Some(st) => e.at_step(st),
+                    None => e,
+                })?;
             }
             std::mem::swap(&mut cur, &mut next);
         }
@@ -420,10 +468,13 @@ impl BatchConsumer for ChainConsumer {
     fn finish(&mut self) -> Result<(), VmError> {
         let mut pending: Vec<ColumnBatch> = Vec::new();
         let mut next: Vec<ColumnBatch> = Vec::new();
-        for stage in &mut self.stages {
+        for (step, stage) in &mut self.stages {
             next.clear();
             for b in pending.drain(..) {
-                stage.process_batch(b, &mut next)?;
+                stage.process_batch(b, &mut next).map_err(|e| match *step {
+                    Some(st) => e.at_step(st),
+                    None => e,
+                })?;
             }
             stage.finish_stage(&mut next);
             std::mem::swap(&mut pending, &mut next);
@@ -436,6 +487,7 @@ impl BatchConsumer for ChainConsumer {
 }
 
 pub struct SummarizeConsumer {
+    step: Option<usize>,
     state: Option<HashAggregateState>,
     slot: Option<Rc<RefCell<Option<SummaryResult>>>>,
     next: Option<Box<dyn BatchConsumer>>,
@@ -447,8 +499,10 @@ impl SummarizeConsumer {
         state: HashAggregateState,
         slot: Option<Rc<RefCell<Option<SummaryResult>>>>,
         next: Option<Box<dyn BatchConsumer>>,
+        step: Option<usize>,
     ) -> Self {
         Self {
+            step,
             state: Some(state),
             slot,
             next,
@@ -459,7 +513,13 @@ impl SummarizeConsumer {
 impl BatchConsumer for SummarizeConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
         if let Some(st) = self.state.as_mut() {
-            st.push_batch(&batch)?;
+            st.push_batch(&batch).map_err(|e| {
+                let err = VmError::from(e);
+                match self.step {
+                    Some(s) => err.at_step(s),
+                    None => err,
+                }
+            })?;
         }
         Ok(())
     }
@@ -468,7 +528,13 @@ impl BatchConsumer for SummarizeConsumer {
         let Some(st) = self.state.take() else {
             return Ok(());
         };
-        let summary = st.finish()?;
+        let summary = st.finish().map_err(|e| {
+            let err = VmError::from(e);
+            match self.step {
+                Some(s) => err.at_step(s),
+                None => err,
+            }
+        })?;
         let batches_opt = if self.next.is_some() {
             Some(summary.batches.clone())
         } else {

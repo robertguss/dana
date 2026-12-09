@@ -10,11 +10,11 @@ mod preflight;
 pub mod schema_sync;
 pub mod sinks;
 
-pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
 pub use args::{
-    RunConfig, SourceArgs, load_host_policy_and_lock, parse_dry_run_args, parse_run_args,
-    parse_source_args,
+    DryRunConfig, ExplainArgs, PreviewMode, RunConfig, SourceArgs, load_host_policy_and_lock,
+    parse_dry_run_args, parse_explain_args, parse_run_args, parse_source_args,
 };
+pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
 pub use loader::load_entry_workspace;
 
 use crate::db::DbBinding;
@@ -27,12 +27,13 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
+use dana_core::firewall::{redact_uri_credentials, scrub_bearer_headers, scrub_embedded_uris};
 use dana_core::frontend::check_bundle_with_export;
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::fixtures::sink_steps;
 use dana_core::ir::integrity::{job_outcome, residual_outcome};
-use dana_core::ir::{Adapter, Destination, Op, Program, Source};
+use dana_core::ir::{Adapter, Code, Destination, Op, Program, Source, Wire};
 use db_session::{DbReadSessions, DbTableTarget};
 use preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
@@ -75,7 +76,14 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     if requires_export && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
-    validate_supported_adapters(&unit.program, cfg)?;
+    validate_supported_adapters(&unit.program, cfg).map_err(|m| {
+        let clean = redact_operator_error(&m);
+        if requires_export {
+            format!("execution failed [stage=preflight]: {clean}")
+        } else {
+            clean
+        }
+    })?;
     let res = execute_checked(
         cfg,
         &unit.program,
@@ -85,12 +93,91 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     );
     match res {
         Ok(out) => Ok(out),
-        Err(msg) => {
-            if requires_export {
+        Err(failure) => {
+            if requires_export && !cfg.allow_export {
                 Err("execution failed (protected transcript withheld)".into())
+            } else if requires_export {
+                Err(failure.render_operator())
             } else {
-                Err(sanitize_display(&msg))
+                Err(failure.render_public())
             }
+        }
+    }
+}
+
+pub(crate) fn redact_operator_error(msg: &str) -> String {
+    let mut text = scrub_embedded_uris(msg);
+    text = scrub_bearer_headers(&text);
+    text = redact_uri_credentials(&text);
+    sanitize_display(&text)
+}
+
+enum RunFailure {
+    Preflight(String),
+    ExecCode {
+        location: Option<String>,
+        code: Code,
+    },
+    ExecHost {
+        location: Option<String>,
+        detail: String,
+    },
+    Commit {
+        sink: Option<String>,
+        detail: String,
+    },
+}
+
+impl RunFailure {
+    fn render_operator(&self) -> String {
+        match self {
+            Self::Preflight(detail) => {
+                format!(
+                    "execution failed [stage=preflight]: {}",
+                    redact_operator_error(detail)
+                )
+            }
+            Self::ExecCode { location, code } => {
+                let code_str = Wire::render(code);
+                match location {
+                    Some(loc) => format!(
+                        "execution failed [stage=exec {} code={code_str}]",
+                        sanitize_display(loc)
+                    ),
+                    None => format!("execution failed [stage=exec code={code_str}]"),
+                }
+            }
+            Self::ExecHost { location, detail } => {
+                let clean = redact_operator_error(detail);
+                match location {
+                    Some(loc) => {
+                        format!(
+                            "execution failed [stage=exec {}]: {clean}",
+                            sanitize_display(loc)
+                        )
+                    }
+                    None => format!("execution failed [stage=exec]: {clean}"),
+                }
+            }
+            Self::Commit { sink, detail } => {
+                let clean = redact_operator_error(detail);
+                match sink {
+                    Some(name) => format!(
+                        "execution failed [stage=commit sink={}]: {clean}",
+                        sanitize_display(name)
+                    ),
+                    None => format!("execution failed [stage=commit]: {clean}"),
+                }
+            }
+        }
+    }
+
+    fn render_public(&self) -> String {
+        match self {
+            Self::Preflight(detail)
+            | Self::ExecHost { detail, .. }
+            | Self::Commit { detail, .. } => redact_operator_error(detail),
+            Self::ExecCode { code, .. } => format!("execution error: {}", Wire::render(code)),
         }
     }
 }
@@ -153,13 +240,22 @@ fn execute_checked(
     requires_export: bool,
     withhold_stdout: bool,
     enable_pushdown: bool,
-) -> Result<String, String> {
-    let mut env = prepare_runtime_env(cfg, program, withhold_stdout, enable_pushdown)?;
+) -> Result<String, RunFailure> {
+    let mut env = prepare_runtime_env(cfg, program, withhold_stdout, enable_pushdown)
+        .map_err(RunFailure::Preflight)?;
     let pending = Rc::clone(&env.pending);
     let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
         pending.borrow_mut().rollback_and_cleanup();
-        return Err(err.into_message());
+        let (location, inner) = err.unwrap_location();
+        return Err(match inner {
+            VmError::Code(code) => RunFailure::ExecCode { location, code },
+            VmError::Host(detail) => RunFailure::ExecHost { location, detail },
+            VmError::Located { .. } => RunFailure::ExecCode {
+                location,
+                code: inner.into_code(),
+            },
+        });
     }
     let pending_owned = Rc::clone(&env.pending);
     drop(env);
@@ -168,7 +264,13 @@ fn execute_checked(
         let placeholder = PendingCommits::new(0);
         std::mem::replace(&mut *guard, placeholder)
     };
-    taken.commit_all(requires_export, withhold_stdout)
+    let sink_names: Vec<String> = program.sinks.iter().map(|s| s.name.clone()).collect();
+    taken
+        .commit_all(&sink_names, requires_export, withhold_stdout)
+        .map_err(|e| RunFailure::Commit {
+            sink: e.sink,
+            detail: e.detail,
+        })
 }
 
 impl LiveHost for PreflightEnv<'_> {

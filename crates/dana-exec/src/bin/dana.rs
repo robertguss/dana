@@ -38,6 +38,13 @@ fn run() -> Result<(), String> {
     {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
+    if cmd != "dry-run"
+        && rest
+            .iter()
+            .any(|a| a == "--allow-preview" || a.starts_with("--allow-preview="))
+    {
+        return Err("--allow-preview is only accepted by 'dana dry-run'".into());
+    }
     match cmd.as_str() {
         "--help" if rest.is_empty() => {
             writeln!(io::stdout(), "{USAGE}").map_err(|e| format!("write error: {e}"))

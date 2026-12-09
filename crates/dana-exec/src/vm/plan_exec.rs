@@ -15,6 +15,7 @@ use std::rc::Rc;
 pub(crate) type BatchSlot = Rc<RefCell<Option<Rc<Vec<ColumnBatch>>>>>;
 
 pub(crate) struct LiveSinkConsumer {
+    pub(crate) sink_name: String,
     pub(crate) writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
 }
 
@@ -25,6 +26,7 @@ impl BatchConsumer for LiveSinkConsumer {
             .as_mut()
             .ok_or_else(|| VmError::Host("sink writer already finished".to_owned()))?;
         w.write_batch(&batch)
+            .map_err(|e| e.at_sink(&self.sink_name))
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -73,11 +75,12 @@ impl BatchConsumer for DiscardConsumer {
 }
 
 pub(crate) fn make_sink_consumer(
+    sink_name: String,
     step_ty: &TableTy,
     sink_ty: &TableTy,
     writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
 ) -> Result<Box<dyn BatchConsumer>, VmError> {
-    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { writer });
+    let base: Box<dyn BatchConsumer> = Box::new(LiveSinkConsumer { sink_name, writer });
     if step_ty.names() == sink_ty.names() {
         Ok(base)
     } else {

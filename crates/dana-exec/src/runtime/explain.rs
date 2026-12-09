@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-use crate::plan::{StepDecision, analyze_program};
-use crate::runtime::args::parse_source_args;
+use crate::plan::{PlanAnalysis, StepDecision, analyze_program};
+use crate::runtime::args::parse_explain_args;
 use crate::runtime::loader::load_entry_workspace;
+use dana_core::discover::{label_json, risk_name, scalar_ty_name, string_array};
+use dana_core::frontend::json::Json;
 use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
@@ -16,9 +18,25 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 pub fn explain_cli(rest: &[String]) -> Result<(), String> {
-    let args = parse_source_args(rest, "explain")?;
-    let bundle = load_entry_workspace(&args.file)?;
-    let out = explain_bundle(&bundle, &args.params, &args.policy, args.lock.as_ref())?;
+    let args = parse_explain_args(rest)?;
+    let bundle = load_entry_workspace(&args.source.file)?;
+    let out = if args.json {
+        let mut s = explain_bundle_json(
+            &bundle,
+            &args.source.params,
+            &args.source.policy,
+            args.source.lock.as_ref(),
+        )?;
+        s.push('\n');
+        s
+    } else {
+        explain_bundle(
+            &bundle,
+            &args.source.params,
+            &args.source.policy,
+            args.source.lock.as_ref(),
+        )?
+    };
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(|e| format!("write error: {e}"))
@@ -31,6 +49,15 @@ pub fn explain_source(
 ) -> Result<String, String> {
     let bundle = SourceBundle::unnamed(bytes.to_vec());
     explain_bundle(&bundle, &BTreeMap::new(), policy, lock)
+}
+
+pub fn explain_source_json(
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<String, String> {
+    let bundle = SourceBundle::unnamed(bytes.to_vec());
+    explain_bundle_json(&bundle, &BTreeMap::new(), policy, lock)
 }
 
 pub fn explain_bundle(
@@ -47,6 +74,17 @@ pub fn explain_bundle(
         &unit.digest,
         &analysis,
     ))
+}
+
+pub fn explain_bundle_json(
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<String, String> {
+    let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
+    let analysis = analyze_program(&unit.program, lock);
+    Ok(build_explain_json(&unit.program, &unit.context, &unit.digest, &analysis).to_json_string())
 }
 
 fn render_explain(
@@ -367,4 +405,311 @@ fn fmt_op_static(op: &Op) -> String {
         Op::Shuffle(j) => format!("shuffle(p{j})"),
         Op::Declassify(j, col, _) => format!("declassify(p{j}, {col})"),
     }
+}
+
+fn build_explain_json(
+    program: &Program,
+    context: &dana_core::ir::Context,
+    digest: &dana_core::ir::Digest,
+    analysis: &PlanAnalysis,
+) -> Json {
+    let outcome = job_outcome(program);
+    let residual = residual_outcome(program, Some(context));
+    let requires_export = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
+    let withhold_stdout = !residual.within(&Vec::new());
+
+    let sources: Vec<Json> = program
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(si, src)| {
+            let mut obj = vec![
+                ("index".into(), Json::Number(si.to_string())),
+                ("name".into(), Json::String(sanitize_display(&src.name))),
+            ];
+            match &src.ty.0 {
+                Adapter::Db(conn, tbl) => {
+                    obj.push(("adapter".into(), Json::String("db".into())));
+                    obj.push(("database".into(), Json::String(conn.clone())));
+                    obj.push(("target".into(), Json::String(sanitize_display(tbl))));
+                }
+                Adapter::File(path, extra) => {
+                    obj.push(("adapter".into(), Json::String("file".into())));
+                    obj.push(("target".into(), Json::String(sanitize_display(path))));
+                    obj.push((
+                        "extra_columns".into(),
+                        Json::String(extra.render().to_owned()),
+                    ));
+                }
+            }
+            obj.push(("row".into(), label_json(&src.ty.1.membership)));
+            obj.push(("order".into(), label_json(&src.ty.1.order)));
+            obj.push(("outcome".into(), label_json(&src.ty.1.outcome)));
+            obj.push(("keys".into(), keys_json(&src.keys)));
+            obj.push(("fields".into(), fields_json(&src.ty.1.fields)));
+            Json::Object(obj)
+        })
+        .collect();
+
+    let plans: Vec<Json> = program
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(pi, plan)| {
+            let exec = match analysis.step_decisions.get(pi) {
+                Some(StepDecision::Pushed {
+                    group_root,
+                    db_conn,
+                    dialect,
+                }) => Json::Object(vec![
+                    ("mode".into(), Json::String("sql_pushdown".into())),
+                    ("group_root".into(), Json::Number(group_root.to_string())),
+                    ("database".into(), Json::String(db_conn.clone())),
+                    ("dialect".into(), Json::String(dialect.as_str().to_owned())),
+                ]),
+                Some(StepDecision::Vm { reason }) => Json::Object(vec![
+                    ("mode".into(), Json::String("vm".into())),
+                    ("reason".into(), Json::String(sanitize_display(reason))),
+                ]),
+                None => Json::Object(vec![("mode".into(), Json::String("vm".into()))]),
+            };
+            Json::Object(vec![
+                ("step".into(), Json::Number(pi.to_string())),
+                ("op".into(), Json::String(fmt_op_static(&plan.1))),
+                ("row".into(), label_json(&plan.0.membership)),
+                ("order".into(), label_json(&plan.0.order)),
+                ("outcome".into(), label_json(&plan.0.outcome)),
+                ("keys".into(), keys_json(&plan.0.grain.keys)),
+                ("singleton".into(), Json::Bool(plan.0.grain.singleton)),
+                ("fields".into(), fields_json(&plan.0.fields)),
+                ("execution".into(), exec),
+            ])
+        })
+        .collect();
+
+    let pushdown_groups: Vec<Json> = analysis
+        .groups
+        .iter()
+        .map(|g| {
+            Json::Object(vec![
+                ("root_step".into(), Json::Number(g.root_step.to_string())),
+                ("database".into(), Json::String(g.db_conn.clone())),
+                (
+                    "dialect".into(),
+                    Json::String(g.dialect.as_str().to_owned()),
+                ),
+                (
+                    "steps".into(),
+                    Json::Array(
+                        g.pushed_steps
+                            .iter()
+                            .map(|s| Json::Number(s.to_string()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "bound_params".into(),
+                    Json::Number(g.params.len().to_string()),
+                ),
+                (
+                    "post_ops".into(),
+                    Json::Number(g.post_ops.len().to_string()),
+                ),
+                ("sql".into(), Json::String(sanitize_display(&g.sql))),
+            ])
+        })
+        .collect();
+
+    let mut releases = Vec::new();
+    for (pi, plan) in program.plans.iter().enumerate() {
+        let kind = match &plan.1 {
+            Op::Redact(_, cols) => Some(("redact", cols.join(","))),
+            Op::Pseudonymize(_, col, key, ver) => Some((
+                "pseudonymize",
+                format!("{col} key={} v={ver}", sanitize_display(key)),
+            )),
+            Op::Groups(_, k, person, mode) => Some((
+                "suppression",
+                format!("groups min={k} distinct_by={person} mode={mode:?}"),
+            )),
+            Op::Cells(_, k, person, cols) => Some((
+                "suppression",
+                format!(
+                    "cells min={k} distinct_by={person} cols=[{}]",
+                    cols.join(",")
+                ),
+            )),
+            Op::Shuffle(_) => Some(("shuffle", String::new())),
+            Op::Declassify(_, col, reason) => Some((
+                "declassify",
+                format!("{col} reason=\"{}\"", sanitize_display(reason)),
+            )),
+            _ => None,
+        };
+        if let Some((reason_kind, detail)) = kind {
+            let approvals: Vec<Json> = context
+                .approvals
+                .iter()
+                .filter(|a| a.0 == pi)
+                .map(|a| {
+                    Json::Object(vec![
+                        ("reason".into(), Json::String(sanitize_display(&a.1))),
+                        ("tags".into(), string_array(&a.2)),
+                    ])
+                })
+                .collect();
+            let coarser: Vec<String> = context
+                .coarser
+                .iter()
+                .filter(|c| c.0 == pi)
+                .flat_map(|c| c.1.iter().cloned())
+                .collect();
+            releases.push(Json::Object(vec![
+                ("step".into(), Json::Number(pi.to_string())),
+                ("kind".into(), Json::String(reason_kind.to_owned())),
+                ("detail".into(), Json::String(detail)),
+                ("approvals".into(), Json::Array(approvals)),
+                ("coarser".into(), string_array(&coarser)),
+            ]));
+        }
+    }
+
+    let sinks: Vec<Json> = program
+        .sinks
+        .iter()
+        .enumerate()
+        .map(|(si, sink)| {
+            let eff_lbl = sink.ty.1.all().join(&residual);
+            let needs_export = match &sink.ty.0 {
+                Destination::Stdout => requires_export,
+                Destination::File(..) | Destination::DbUpsert(..) => {
+                    !eff_lbl.tags.is_empty()
+                        || !context.approvals.is_empty()
+                        || !outcome.tags.is_empty()
+                }
+            };
+            let mut obj = vec![
+                ("index".into(), Json::Number(si.to_string())),
+                ("name".into(), Json::String(sanitize_display(&sink.name))),
+                ("plan".into(), Json::Number(sink.plan.to_string())),
+            ];
+            match &sink.ty.0 {
+                Destination::Stdout => {
+                    obj.push(("kind".into(), Json::String("stdout".into())));
+                }
+                Destination::File(path, priv_flag, san_flag) => {
+                    obj.push(("kind".into(), Json::String("file".into())));
+                    obj.push(("target".into(), Json::String(sanitize_display(path))));
+                    obj.push(("private".into(), Json::Bool(*priv_flag)));
+                    obj.push(("sanitize_formulas".into(), Json::Bool(*san_flag)));
+                }
+                Destination::DbUpsert(conn, tbl, keys) => {
+                    obj.push(("kind".into(), Json::String("db_upsert".into())));
+                    obj.push(("database".into(), Json::String(conn.clone())));
+                    obj.push(("target".into(), Json::String(sanitize_display(tbl))));
+                    obj.push(("key".into(), string_array(keys)));
+                }
+            }
+            obj.push(("allows".into(), string_array(&sink.ty.2)));
+            obj.push(("effective".into(), label_json(&eff_lbl)));
+            obj.push((
+                "export_gate".into(),
+                Json::String(
+                    if needs_export {
+                        "required"
+                    } else {
+                        "not_required"
+                    }
+                    .into(),
+                ),
+            ));
+            Json::Object(obj)
+        })
+        .collect();
+
+    Json::Object(vec![
+        ("digest".into(), Json::String(hex(digest))),
+        (
+            "outcome".into(),
+            Json::Object(vec![
+                ("tags".into(), string_array(&outcome.tags)),
+                (
+                    "trust".into(),
+                    Json::String(
+                        match outcome.trust {
+                            Trust::Trusted => "trusted",
+                            Trust::Untrusted => "untrusted",
+                        }
+                        .into(),
+                    ),
+                ),
+                ("protected".into(), Json::Bool(requires_export)),
+            ]),
+        ),
+        (
+            "residual_outcome".into(),
+            Json::Object(vec![
+                ("tags".into(), string_array(&residual.tags)),
+                (
+                    "trust".into(),
+                    Json::String(
+                        match residual.trust {
+                            Trust::Trusted => "trusted",
+                            Trust::Untrusted => "untrusted",
+                        }
+                        .into(),
+                    ),
+                ),
+                (
+                    "stdout_visibility".into(),
+                    Json::String(
+                        if withhold_stdout {
+                            "withheld"
+                        } else {
+                            "visible"
+                        }
+                        .into(),
+                    ),
+                ),
+            ]),
+        ),
+        ("sources".into(), Json::Array(sources)),
+        ("plan".into(), Json::Array(plans)),
+        ("sql_pushdown_groups".into(), Json::Array(pushdown_groups)),
+        ("releases".into(), Json::Array(releases)),
+        ("sinks".into(), Json::Array(sinks)),
+    ])
+}
+
+fn fields_json(fields: &[Field]) -> Json {
+    Json::Array(
+        fields
+            .iter()
+            .map(|f| {
+                Json::Object(vec![
+                    ("name".into(), Json::String(f.name.clone())),
+                    ("type".into(), Json::String(scalar_ty_name(f.ty))),
+                    ("tags".into(), string_array(&f.label.tags)),
+                    (
+                        "trust".into(),
+                        Json::String(
+                            match f.label.trust {
+                                Trust::Trusted => "trusted",
+                                Trust::Untrusted => "untrusted",
+                            }
+                            .into(),
+                        ),
+                    ),
+                    (
+                        "grain_risk".into(),
+                        Json::String(risk_name(f.grain.risk).into()),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn keys_json(keys: &[Vec<String>]) -> Json {
+    Json::Array(keys.iter().map(|k| string_array(k)).collect())
 }

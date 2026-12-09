@@ -1,0 +1,164 @@
+#![forbid(unsafe_code)]
+
+use crate::runtime::dry_run::DryRunUpsertDiff;
+use dana_core::host::sanitize_display;
+use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Value};
+use dana_core::oracle::observer::render as observer_render;
+use dana_core::oracle::scalar::display;
+use std::fmt::Write as _;
+
+pub(super) const MAX_PREVIEW_ROWS: usize = 50;
+pub(super) const MAX_DIFF_SAMPLES: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpsertSample {
+    Insert(Vec<Value>),
+    Update {
+        before: Vec<Payload>,
+        after: Vec<Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HumanUpsertDiff {
+    pub(super) summary: DryRunUpsertDiff,
+    pub(super) samples: Vec<UpsertSample>,
+}
+
+pub(super) fn render_sink_preview_bounded(
+    sink: &Sink,
+    rows: &[Vec<Value>],
+    total_rows: usize,
+    clearance: &TagSet,
+    diff: Option<&DryRunUpsertDiff>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
+    let owned_rows = rows.to_vec();
+    let Some(rendered_rows) = observer_render(&sink.ty.1, &owned_rows, clearance, true) else {
+        out.push_str("[WITHHELD]\n");
+        return out;
+    };
+    let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
+        && sink.ty.1.membership.within(clearance)
+        && sink.ty.1.order.within(clearance)
+        && sink.ty.1.outcome.within(clearance);
+    if diff_allowed && let Some(d) = diff {
+        let _ = writeln!(
+            out,
+            "diff: inserts={} updates={} unchanged={}",
+            d.inserts, d.updates, d.unchanged
+        );
+    } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
+        out.push_str("diff: [WITHHELD]\n");
+    }
+    let display_total = total_rows.max(rendered_rows.len());
+    let _ = writeln!(out, "rows: {display_total}");
+    for line in rendered_rows.iter().take(MAX_PREVIEW_ROWS) {
+        let _ = writeln!(out, "{}", sanitize_display(line));
+    }
+    if display_total > MAX_PREVIEW_ROWS {
+        let _ = writeln!(
+            out,
+            "... ({} more rows omitted)",
+            display_total - MAX_PREVIEW_ROWS
+        );
+    }
+    out
+}
+
+pub(super) fn render_human_sink_preview(
+    sink: &Sink,
+    rows: &[Vec<Value>],
+    total_rows: usize,
+    diff: Option<&HumanUpsertDiff>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
+    let fields = &sink.ty.1.fields;
+
+    if let Some(d) = diff {
+        let _ = writeln!(
+            out,
+            "diff: inserts={} updates={} unchanged={}",
+            d.summary.inserts, d.summary.updates, d.summary.unchanged
+        );
+        for sample in &d.samples {
+            match sample {
+                UpsertSample::Insert(vals) => {
+                    let cells: Vec<String> = fields
+                        .iter()
+                        .zip(vals.iter())
+                        .map(|(f, v)| format_human_cell(f, &v.1))
+                        .collect();
+                    let _ = writeln!(out, "  + insert: | {} |", cells.join(" | "));
+                }
+                UpsertSample::Update { before, after } => {
+                    let cells: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, f)| {
+                            let new_cell = format_human_cell(f, &after[ci].1);
+                            let old_cell = before
+                                .get(ci)
+                                .map_or_else(|| "none".to_owned(), |p| format_human_cell(f, p));
+                            if old_cell == new_cell {
+                                new_cell
+                            } else {
+                                format!("{old_cell} -> {new_cell}")
+                            }
+                        })
+                        .collect();
+                    let _ = writeln!(out, "  ~ update: | {} |", cells.join(" | "));
+                }
+            }
+        }
+        let changed = d.summary.inserts.saturating_add(d.summary.updates);
+        if changed > d.samples.len() {
+            let _ = writeln!(
+                out,
+                "  ... ({} more change(s) omitted)",
+                changed - d.samples.len()
+            );
+        }
+    } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
+        out.push_str("diff: [WITHHELD]\n");
+    }
+
+    let display_total = total_rows.max(rows.len());
+    let _ = writeln!(out, "rows: {display_total}");
+    if !fields.is_empty() {
+        let headers: Vec<String> = fields.iter().map(|f| sanitize_display(&f.name)).collect();
+        let dashes: Vec<&str> = fields.iter().map(|_| "---").collect();
+        let _ = writeln!(out, "| {} |", headers.join(" | "));
+        let _ = writeln!(out, "| {} |", dashes.join(" | "));
+        for row in rows.iter().take(MAX_PREVIEW_ROWS) {
+            let cells: Vec<String> = fields
+                .iter()
+                .zip(row.iter())
+                .map(|(f, v)| format_human_cell(f, &v.1))
+                .collect();
+            let _ = writeln!(out, "| {} |", cells.join(" | "));
+        }
+        if display_total > MAX_PREVIEW_ROWS {
+            let _ = writeln!(
+                out,
+                "... ({} more rows omitted)",
+                display_total - MAX_PREVIEW_ROWS
+            );
+        }
+    }
+    out
+}
+
+fn format_human_cell(field: &Field, payload: &Payload) -> String {
+    if field.label.tags.iter().any(|t| t == "secret") {
+        return "[REDACTED:secret]".to_owned();
+    }
+    let clean = sanitize_display(&display(payload));
+    if matches!(payload, Payload::Text(_)) {
+        format!("\"{}\"", clean.replace('"', "\\\""))
+    } else {
+        clean
+    }
+}

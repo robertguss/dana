@@ -55,6 +55,11 @@ pub struct PendingCommits {
     committed: bool,
 }
 
+pub struct CommitFailure {
+    pub sink: Option<String>,
+    pub detail: String,
+}
+
 impl PendingCommits {
     #[must_use]
     pub fn new(num_sinks: usize) -> Self {
@@ -88,16 +93,21 @@ impl PendingCommits {
 
     pub fn commit_all(
         mut self,
+        sink_names: &[String],
         requires_export: bool,
         withhold_stdout: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, CommitFailure> {
         let mut out = String::new();
         let mut has_stdout = false;
         let effects = std::mem::take(&mut self.effects);
-        for maybe_eff in effects {
+        for (idx, maybe_eff) in effects.into_iter().enumerate() {
+            let sink = sink_names.get(idx).cloned();
             let Some(eff) = maybe_eff else {
                 self.rollback_and_cleanup();
-                return Err("internal runtime error: incomplete sink commit state".into());
+                return Err(CommitFailure {
+                    sink,
+                    detail: "internal runtime error: incomplete sink commit state".into(),
+                });
             };
             match eff {
                 CommittedEffect::File {
@@ -107,14 +117,14 @@ impl PendingCommits {
                 } => {
                     if let Err(e) = commit_file_atomic(&tmp_path, &final_path, private) {
                         self.rollback_and_cleanup();
-                        return Err(e);
+                        return Err(CommitFailure { sink, detail: e });
                     }
                     self.created_tmps.retain(|p| p != &tmp_path);
                 }
                 CommittedEffect::Sqlite(tx) => {
                     if let Err(e) = tx.commit() {
                         self.rollback_and_cleanup();
-                        return Err(e);
+                        return Err(CommitFailure { sink, detail: e });
                     }
                 }
                 CommittedEffect::SqliteDeferred {
@@ -141,13 +151,13 @@ impl PendingCommits {
                     })();
                     if let Err(e) = write_res {
                         self.rollback_and_cleanup();
-                        return Err(e);
+                        return Err(CommitFailure { sink, detail: e });
                     }
                 }
                 CommittedEffect::Postgres(tx) => {
                     if let Err(e) = tx.commit() {
                         self.rollback_and_cleanup();
-                        return Err(e);
+                        return Err(CommitFailure { sink, detail: e });
                     }
                 }
                 CommittedEffect::Stdout(txt) => {

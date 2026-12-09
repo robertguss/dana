@@ -25,12 +25,30 @@ pub struct RunConfig {
     pub parquet_compression: ParquetCompression,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMode {
+    Strict,
+    AllowPreview,
+}
+
+#[derive(Clone, Debug)]
+pub struct DryRunConfig {
+    pub run: RunConfig,
+    pub preview: PreviewMode,
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceArgs {
     pub file: PathBuf,
     pub policy: Policy,
     pub lock: Option<SchemaLock>,
     pub params: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExplainArgs {
+    pub source: SourceArgs,
+    pub json: bool,
 }
 
 impl fmt::Debug for RunConfig {
@@ -143,21 +161,32 @@ pub(super) fn lookup_env_secret<'a>(
 }
 
 pub fn parse_run_args(rest: &[String]) -> Result<RunConfig, String> {
-    parse_exec_args(rest, true, "run")
+    if rest
+        .iter()
+        .any(|a| a == "--allow-preview" || a.starts_with("--allow-preview="))
+    {
+        return Err("--allow-preview is only accepted by 'dana dry-run'".into());
+    }
+    let (cfg, _) = parse_exec_args(rest, true, "run")?;
+    Ok(cfg)
 }
 
-pub fn parse_dry_run_args(rest: &[String]) -> Result<RunConfig, String> {
-    if rest.iter().any(|a| a == "--allow-export") {
+pub fn parse_dry_run_args(rest: &[String]) -> Result<DryRunConfig, String> {
+    if rest
+        .iter()
+        .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
+    {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
-    parse_exec_args(rest, false, "dry-run")
+    let (run, preview) = parse_exec_args(rest, false, "dry-run")?;
+    Ok(DryRunConfig { run, preview })
 }
 
 fn parse_exec_args(
     rest: &[String],
     allow_write_flags: bool,
     cmd: &str,
-) -> Result<RunConfig, String> {
+) -> Result<(RunConfig, PreviewMode), String> {
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
@@ -165,6 +194,7 @@ fn parse_exec_args(
     let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut params: BTreeMap<String, String> = BTreeMap::new();
     let mut allow_export = false;
+    let mut preview = PreviewMode::Strict;
     let mut parquet_compression = ParquetCompression::Zstd;
     let mut file: Option<PathBuf> = None;
 
@@ -231,6 +261,9 @@ fn parse_exec_args(
             "--allow-export" if allow_write_flags => {
                 allow_export = true;
             }
+            "--allow-preview" if !allow_write_flags => {
+                preview = PreviewMode::AllowPreview;
+            }
             "--parquet-compression" if allow_write_flags => {
                 i += 1;
                 let val = rest
@@ -261,7 +294,7 @@ fn parse_exec_args(
         if allow_write_flags {
             "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
         } else {
-            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... FILE".to_owned()
+            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-preview] FILE".to_owned()
         }
     })?;
 
@@ -270,17 +303,20 @@ fn parse_exec_args(
 
     let root = effective_root(root)?;
 
-    Ok(RunConfig {
-        file,
-        policy,
-        lock,
-        root,
-        db_bindings,
-        secret_files,
-        params,
-        allow_export,
-        parquet_compression,
-    })
+    Ok((
+        RunConfig {
+            file,
+            policy,
+            lock,
+            root,
+            db_bindings,
+            secret_files,
+            params,
+            allow_export,
+            parquet_compression,
+        },
+        preview,
+    ))
 }
 
 pub fn load_host_policy_and_lock(
@@ -358,7 +394,39 @@ pub(crate) fn read_host_policy_and_lock(
     Ok((policy, lock))
 }
 
+pub fn parse_explain_args(rest: &[String]) -> Result<ExplainArgs, String> {
+    let mut json = false;
+    let mut filtered: Vec<String> = Vec::with_capacity(rest.len());
+    for arg in rest {
+        if arg == "--json" {
+            json = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let source = parse_source_args(&filtered, "explain").map_err(|e| {
+        if e.starts_with("usage: dana explain ") {
+            "usage: dana explain [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... [--json] FILE".to_owned()
+        } else {
+            e
+        }
+    })?;
+    Ok(ExplainArgs { source, json })
+}
+
 pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, String> {
+    if rest
+        .iter()
+        .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
+    {
+        return Err("--allow-export is only accepted by 'dana run'".into());
+    }
+    if rest
+        .iter()
+        .any(|a| a == "--allow-preview" || a.starts_with("--allow-preview="))
+    {
+        return Err("--allow-preview is only accepted by 'dana dry-run'".into());
+    }
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
     let mut params: BTreeMap<String, String> = BTreeMap::new();

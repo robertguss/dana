@@ -5,21 +5,100 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::rel::eval_shuffle_checked;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, VmError, execute_live_program};
-use dana_core::frontend::{
-    BundleDiagnostic, Diagnostic, SourceBundle, SourceMap, TestSummary, check_bundle,
-};
-use dana_core::host::{lock::SchemaLock, policy::Policy};
+use dana_core::frontend::{BundleDiagnostic, Diagnostic, SourceBundle, TestSummary, check_bundle};
+use dana_core::host::{lock::SchemaLock, policy::Policy, sanitize_display};
 use dana_core::ir::fixtures::reachable;
 use dana_core::ir::{
     Assertion, Code, Destination, Environment, Fake, Input, MacEntry, Parsed, Payload, Program,
-    Record, Sink, SinkTy, Source, TableTy, Test, Wire,
+    Record, Sink, SinkTy, Source, TableTy, Test, Value, Wire,
 };
 use dana_core::oracle::{
-    admission::admit, fixtures::table, plan::Rows, scalar::eval_expr, sink::intent,
+    admission::admit, fixtures::table, plan::Rows, scalar::display, scalar::eval_expr, sink::intent,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::rc::Rc;
+
+const MAX_DIFF_ROWS: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestFailure {
+    pub test_idx: usize,
+    pub title: String,
+    pub assertion_idx: Option<usize>,
+    pub kind: TestFailureKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestFailureKind {
+    BoolFalse,
+    TableMismatch {
+        step: usize,
+        headers: Vec<String>,
+        expected: Rows,
+        actual: Rows,
+    },
+    Runtime {
+        stage: &'static str,
+        code: Code,
+    },
+}
+
+impl TestFailure {
+    #[must_use]
+    pub fn into_code(&self) -> Code {
+        match &self.kind {
+            TestFailureKind::BoolFalse | TestFailureKind::TableMismatch { .. } => Code::Assertion,
+            TestFailureKind::Runtime { code, .. } => *code,
+        }
+    }
+
+    #[must_use]
+    pub fn to_diagnostic(&self, span: Option<dana_core::frontend::Span>) -> Diagnostic {
+        let title = sanitize_display(&self.title);
+        match &self.kind {
+            TestFailureKind::BoolFalse => {
+                let idx = self.assertion_idx.map_or(1, |i| i + 1);
+                Diagnostic::new(
+                    "E0301",
+                    span,
+                    format!(
+                        "test \"{title}\" assertion {idx} failed: boolean assertion evaluated to false"
+                    ),
+                )
+            }
+            TestFailureKind::TableMismatch {
+                step,
+                headers,
+                expected,
+                actual,
+            } => {
+                let idx = self.assertion_idx.map_or(1, |i| i + 1);
+                let msg = format!(
+                    "test \"{title}\" assertion {idx} failed: table mismatch at p{step} (expected {} row(s), got {} row(s))",
+                    expected.len(),
+                    actual.len()
+                );
+                let detail = render_table_diff(headers, expected, actual);
+                Diagnostic::new("E0301", span, msg).with_detail(detail)
+            }
+            TestFailureKind::Runtime { stage, code } => {
+                let rendered_code = Wire::render(code);
+                let msg = match self.assertion_idx {
+                    Some(i) => format!(
+                        "test \"{title}\" assertion {} failed during {stage} stage ({rendered_code})",
+                        i + 1
+                    ),
+                    None => {
+                        format!("test \"{title}\" failed during {stage} stage ({rendered_code})")
+                    }
+                };
+                Diagnostic::new("E0301", span, msg)
+            }
+        }
+    }
+}
 
 pub enum FixtureBindings<'a> {
     Local(&'a [Fake]),
@@ -155,6 +234,25 @@ pub fn run_fixture(
     replay: Option<&Environment>,
     batch_size: usize,
 ) -> Parsed<()> {
+    run_fixture_detailed(p, 0, test, replay, batch_size).map_err(|f| f.into_code())
+}
+
+pub fn run_fixture_detailed(
+    p: &Program,
+    test_idx: usize,
+    test: &Test,
+    replay: Option<&Environment>,
+    batch_size: usize,
+) -> Result<(), Box<TestFailure>> {
+    let runtime_err = |stage: &'static str, assertion_idx: Option<usize>, code: Code| {
+        Box::new(TestFailure {
+            test_idx,
+            title: test.0.clone(),
+            assertion_idx,
+            kind: TestFailureKind::Runtime { stage, code },
+        })
+    };
+
     let mut inputs = vec![None; p.sources.len()];
     let mut supplied = replay.map(|env| env.inputs.iter());
     for (index, source) in p.sources.iter().enumerate() {
@@ -164,19 +262,22 @@ pub fn run_fixture(
         }) else {
             continue;
         };
-        let records: Vec<_> = table(expr_rows, &source.ty.1)?
+        let records: Vec<_> = table(expr_rows, &source.ty.1)
+            .map_err(|code| runtime_err("fixture", None, code))?
             .into_iter()
             .map(Record::Row)
             .collect();
         if let Some(supplied) = &mut supplied {
             let Some(Input::RowsInput(i, actual)) = supplied.next() else {
-                return Err(Code::Invalid);
+                return Err(runtime_err("fixture", None, Code::Invalid));
             };
             if *i != index || *actual != records {
-                return Err(Code::Invalid);
+                return Err(runtime_err("fixture", None, Code::Invalid));
             }
         }
-        inputs[index] = Some(admit(source, records.into_iter())?);
+        let admitted = admit(source, records.into_iter())
+            .map_err(|code| runtime_err("fixture", None, code))?;
+        inputs[index] = Some(admitted);
     }
     if supplied.is_some_and(|mut records| records.next().is_some())
         || replay.is_some_and(|env| {
@@ -185,7 +286,7 @@ pub fn run_fixture(
                 .any(|(_, n, rows)| !rows.iter().copied().eq(0..*n))
         })
     {
-        return Err(Code::Invalid);
+        return Err(runtime_err("fixture", None, Code::Invalid));
     }
 
     let needed = reachable(p, test);
@@ -206,7 +307,8 @@ pub fn run_fixture(
             Assertion::Assert(_) => None,
         }));
     let bindings = replay.map_or(FixtureBindings::Local(&test.1), FixtureBindings::Replay);
-    let outputs = collect_fixture_outputs(&fixture, &inputs, bindings, batch_size, true)?;
+    let outputs = collect_fixture_outputs(&fixture, &inputs, bindings, batch_size, true)
+        .map_err(|code| runtime_err("pipeline", None, code))?;
     for (idx, (sink, rows)) in fixture
         .sinks
         .iter()
@@ -214,19 +316,50 @@ pub fn run_fixture(
         .take(sink_count)
         .enumerate()
     {
-        intent(idx, sink, rows)?;
+        intent(idx, sink, rows).map_err(|code| runtime_err("sink", None, code))?;
     }
 
     let mut observed = outputs[sink_count..].iter();
-    for assertion in &test.2 {
-        let passed = match assertion {
-            Assertion::Assert(e) => eval_expr(e, &[], &[])?.1 == Payload::Bool(true),
-            Assertion::Equal(step, rows) => {
-                observed.next().ok_or(Code::Invalid)? == &table(rows, &p.plans[*step].0)?
+    for (assertion_idx, assertion) in test.2.iter().enumerate() {
+        match assertion {
+            Assertion::Assert(e) => {
+                let val = eval_expr(e, &[], &[])
+                    .map_err(|code| runtime_err("assert", Some(assertion_idx), code))?;
+                if val.1 != Payload::Bool(true) {
+                    return Err(Box::new(TestFailure {
+                        test_idx,
+                        title: test.0.clone(),
+                        assertion_idx: Some(assertion_idx),
+                        kind: TestFailureKind::BoolFalse,
+                    }));
+                }
             }
-        };
-        if !passed {
-            return Err(Code::Assertion);
+            Assertion::Equal(step, rows) => {
+                let actual = observed
+                    .next()
+                    .ok_or_else(|| runtime_err("assert", Some(assertion_idx), Code::Invalid))?;
+                let expected = table(rows, &p.plans[*step].0)
+                    .map_err(|code| runtime_err("assert", Some(assertion_idx), code))?;
+                if actual != &expected {
+                    let headers = p.plans[*step]
+                        .0
+                        .fields
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect();
+                    return Err(Box::new(TestFailure {
+                        test_idx,
+                        title: test.0.clone(),
+                        assertion_idx: Some(assertion_idx),
+                        kind: TestFailureKind::TableMismatch {
+                            step: *step,
+                            headers,
+                            expected,
+                            actual: actual.clone(),
+                        },
+                    }));
+                }
+            }
         }
     }
     Ok(())
@@ -250,21 +383,79 @@ pub fn run_tests_bundle(
     let unit = check_bundle(bundle, params, policy, lock)?;
     let p = &unit.program;
     let protected = !dana_core::ir::integrity::job_outcome(p).within(&vec![]);
-    for test in &p.tests {
-        run_fixture(p, test, None, DEFAULT_BATCH_SIZE).map_err(|code| {
-            let message = if protected {
-                "test execution failed (protected transcript withheld)".to_owned()
-            } else {
-                format!("test execution failed ({})", Wire::render(&code))
-            };
-            BundleDiagnostic {
-                diagnostic: Diagnostic::new("E0301", None, message),
-                sources: SourceMap::new(),
-            }
-        })?;
+    for (test_idx, test) in p.tests.iter().enumerate() {
+        if let Err(failure) = run_fixture_detailed(p, test_idx, test, None, DEFAULT_BATCH_SIZE) {
+            let span = failure
+                .assertion_idx
+                .and_then(|ai| {
+                    unit.meta
+                        .test_assertion_spans
+                        .get(test_idx)
+                        .and_then(|spans| spans.get(ai))
+                        .copied()
+                })
+                .or_else(|| unit.meta.test_spans.get(test_idx).copied());
+            return Err(BundleDiagnostic {
+                diagnostic: failure.to_diagnostic(span),
+                sources: unit.sources.clone(),
+            });
+        }
     }
     Ok(TestSummary {
         passed: p.tests.len(),
         protected,
     })
+}
+
+fn render_table_diff(headers: &[String], expected: &Rows, actual: &Rows) -> String {
+    let mut out = String::new();
+    let clean_headers: Vec<String> = headers.iter().map(|h| sanitize_display(h)).collect();
+    let _ = writeln!(out, "headers: | {} |", clean_headers.join(" | "));
+    let total = expected.len().max(actual.len());
+    let mut shown = 0usize;
+    let mut diffs = 0usize;
+    for i in 0..total {
+        let exp_row = expected.get(i);
+        let act_row = actual.get(i);
+        if exp_row == act_row {
+            continue;
+        }
+        diffs += 1;
+        if shown < MAX_DIFF_ROWS {
+            let _ = writeln!(out, "row {}:", i + 1);
+            let _ = writeln!(out, "  expected: {}", format_opt_row(exp_row));
+            let _ = writeln!(out, "  actual:   {}", format_opt_row(act_row));
+            shown += 1;
+        }
+    }
+    if diffs > MAX_DIFF_ROWS {
+        let _ = writeln!(
+            out,
+            "... ({} more differing row(s) omitted)",
+            diffs - MAX_DIFF_ROWS
+        );
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn format_opt_row(row: Option<&Vec<Value>>) -> String {
+    match row {
+        Some(cells) => {
+            let parts: Vec<String> = cells.iter().map(format_diff_cell).collect();
+            format!("| {} |", parts.join(" | "))
+        }
+        None => "(missing)".to_owned(),
+    }
+}
+
+fn format_diff_cell(v: &Value) -> String {
+    let clean = sanitize_display(&display(&v.1));
+    if matches!(v.1, Payload::Text(_)) {
+        format!("\"{}\"", clean.replace('"', "\\\""))
+    } else {
+        clean
+    }
 }
