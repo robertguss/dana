@@ -11,10 +11,12 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
     for k in n {
         require(a.field(k)?.ty == b.field(k)?.ty)?
     }
+    let shift = grain::next_stream(a);
     let mut t = a.clone();
     t.axes_to(d.clone());
     t.outcome = a.outcome.join(&b.outcome);
     if matches!(kind, Kind::Semi | Kind::Anti) {
+        grain::canonicalize_streams(&mut t.fields);
         return Ok(t);
     }
     let (left, right) = (a.grain.covers(n), b.grain.covers(n));
@@ -30,7 +32,8 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
         if n.contains(&f.name) {
             let g = b.field(&f.name)?;
             f.label = f.label.join(&g.label);
-            f.grain.merge(&g.grain);
+            let shifted = grain::shift_origins(&g.grain, shift);
+            f.grain.merge(&shifted);
             if !left {
                 f.grain.fan()
             }
@@ -42,6 +45,7 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
         }
         require(a.field(&g.name).is_err())?;
         let mut f = g.clone();
+        f.grain = grain::shift_origins(&f.grain, shift);
         if !left {
             f.grain.fan()
         }
@@ -51,6 +55,7 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
         }
         t.fields.push(f)
     }
+    grain::canonicalize_streams(&mut t.fields);
     let mut keys = vec![];
     if right {
         keys.extend_from_slice(&a.grain.keys)
@@ -113,13 +118,21 @@ pub(crate) fn infer_detailed(
             let mut t = get(*a)?.clone();
             let u = get(*b)?;
             require(t.names() == u.names())?;
+            let shift = grain::next_stream(&t);
             for (f, g) in t.fields.iter_mut().zip(&u.fields) {
                 require(f.ty == g.ty)?;
                 f.label = f.label.join(&g.label);
-                f.grain.merge(&g.grain);
-                f.grain.fan();
+                let keep_current = f.grain.risk == Risk::Current
+                    && g.grain.risk == Risk::Current
+                    && grain::disjoint_plans(&f.grain.origins, &g.grain.origins);
+                let shifted = grain::shift_origins(&g.grain, shift);
+                f.grain.merge(&shifted);
+                if !keep_current {
+                    f.grain.fan();
+                }
                 f.generation = Gen::Raw
             }
+            grain::canonicalize_streams(&mut t.fields);
             t.order = t.axes().join(&u.axes());
             t.membership = t.membership.join(&u.membership);
             t.outcome = t.outcome.join(&u.outcome);
@@ -170,6 +183,7 @@ pub(crate) fn infer_detailed(
                                     risk: Risk::Current,
                                     origins: vec![Origin {
                                         plan: i,
+                                        stream: 0,
                                         determinant: vec![],
                                     }],
                                 },
@@ -232,6 +246,7 @@ pub(crate) fn infer_detailed(
                 if g.origins.is_empty() {
                     g.origins.push(Origin {
                         plan: i,
+                        stream: 0,
                         determinant: vec![],
                     })
                 }

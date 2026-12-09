@@ -60,6 +60,7 @@ pub struct Grain {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Origin {
     pub plan: usize,
+    pub stream: usize,
     pub determinant: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

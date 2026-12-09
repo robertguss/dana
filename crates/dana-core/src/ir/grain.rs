@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 use super::*;
+use std::collections::BTreeMap;
+
 impl Grain {
     pub fn covers(&self, names: &[String]) -> bool {
         self.singleton
@@ -39,6 +41,65 @@ impl ColGrain {
         self.origins.dedup()
     }
 }
+
+pub fn coherent_origins(origins: &[Origin]) -> bool {
+    !origins.iter().any(|o1| {
+        origins
+            .iter()
+            .any(|o2| o1.plan == o2.plan && o1.stream != o2.stream)
+    })
+}
+
+pub fn disjoint_plans(a: &[Origin], b: &[Origin]) -> bool {
+    !a.iter().any(|o| b.iter().any(|p| o.plan == p.plan))
+}
+
+pub fn next_stream(t: &TableTy) -> usize {
+    t.fields
+        .iter()
+        .flat_map(|f| &f.grain.origins)
+        .map(|o| o.stream + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn shift_origins(g: &ColGrain, shift: usize) -> ColGrain {
+    let mut origins: Vec<Origin> = g
+        .origins
+        .iter()
+        .map(|o| Origin {
+            plan: o.plan,
+            stream: o.stream + shift,
+            determinant: o.determinant.clone(),
+        })
+        .collect();
+    origins.sort_by_cached_key(Wire::render);
+    origins.dedup();
+    ColGrain {
+        risk: g.risk,
+        origins,
+    }
+}
+
+pub fn canonicalize_streams(fields: &mut [Field]) {
+    let mut streams: Vec<usize> = fields
+        .iter()
+        .flat_map(|f| &f.grain.origins)
+        .map(|o| o.stream)
+        .collect();
+    streams.sort_unstable();
+    streams.dedup();
+    for f in fields {
+        for o in &mut f.grain.origins {
+            if let Ok(pos) = streams.binary_search(&o.stream) {
+                o.stream = pos;
+            }
+        }
+        f.grain.origins.sort_by_cached_key(Wire::render);
+        f.grain.origins.dedup();
+    }
+}
+
 pub fn retain(t: &mut TableTy, names: &[String]) {
     t.grain.keys.retain(|k| k.iter().all(|n| names.contains(n)));
     for f in &mut t.fields {
@@ -52,72 +113,123 @@ pub fn retain(t: &mut TableTy, names: &[String]) {
     }
 }
 
-pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> bool {
-    let mut n = name.to_owned();
-    let mut key = names.to_vec();
-    let mut domain = None;
-    for _ in 0..p.plans.len() {
-        let Some(q) = p.plans.get(i) else {
-            return false;
-        };
-        let Ok(f) = q.0.field(&n) else { return false };
-        let Some(first) = f.grain.origins.first() else {
-            return false;
-        };
-        let origin = *domain.get_or_insert(first.plan);
-        let same = |k: &[String]| k.len() == key.len() && key.iter().all(|x| k.contains(x));
+fn same_key(key: &[String], k: &[String]) -> bool {
+    k.len() == key.len() && key.iter().all(|x| k.contains(x))
+}
+
+type PathMemo = BTreeMap<(usize, String, Key), Option<(usize, Key)>>;
+
+fn certified_path(
+    p: &Program,
+    domain: usize,
+    fuel: usize,
+    i: usize,
+    name: &str,
+    key: &[String],
+    memo: &mut PathMemo,
+) -> Option<(usize, Key)> {
+    if fuel == 0 {
+        return None;
+    }
+    let memo_key = (i, name.to_owned(), key.to_vec());
+    if let Some(cached) = memo.get(&memo_key) {
+        return cached.clone();
+    }
+    let res = (|| {
+        let q = p.plans.get(i)?;
+        let f = q.0.field(name).ok()?;
         if key.is_empty()
             || key.iter().any(|x| q.0.field(x).is_err())
-            || !f.grain.origins.iter().all(|o| o.plan == origin)
-            || !f.grain.origins.iter().any(|o| same(&o.determinant))
+            || !f.grain.origins.iter().all(|o| o.plan == domain)
+            || !f
+                .grain
+                .origins
+                .iter()
+                .any(|o| same_key(key, &o.determinant))
         {
-            return false;
+            return None;
         }
-        i = match &q.1 {
+        match &q.1 {
             Op::Read(j, Arm::Ok) => {
-                return i == origin
+                let intro = p.plans.iter().position(|x| x.1 == Op::Read(*j, Arm::Ok));
+                (intro == Some(domain)
                     && p.sources
                         .get(*j)
-                        .is_some_and(|s| s.keys.iter().any(|k| same(k)));
+                        .is_some_and(|s| s.keys.iter().any(|k| same_key(key, k))))
+                .then(|| (domain, key.to_vec()))
+            }
+            Op::Union(a, b) => {
+                if *a >= i || *b >= i {
+                    return None;
+                }
+                let left = certified_path(p, domain, fuel - 1, *a, name, key, memo)?;
+                let right = certified_path(p, domain, fuel - 1, *b, name, key, memo)?;
+                (left == right).then_some(left)
             }
             Op::Rename(j, pairs) => {
-                for x in std::iter::once(&mut n).chain(&mut key) {
-                    if let Some((_, old)) = pairs.iter().find(|pair| pair.0 == *x) {
-                        x.clone_from(old);
-                    }
+                if *j >= i {
+                    return None;
                 }
-                *j
+                let map_old = |x: &str| {
+                    pairs
+                        .iter()
+                        .find(|pair| pair.0 == x)
+                        .map_or_else(|| x.to_owned(), |(_, old)| old.clone())
+                };
+                let next_name = map_old(name);
+                let next_key: Vec<String> = key.iter().map(|x| map_old(x)).collect();
+                certified_path(p, domain, fuel - 1, *j, &next_name, &next_key, memo)
             }
             Op::Join(kind, a, b, ns) => {
-                if ns.contains(&n) && !matches!(kind, Kind::Semi | Kind::Anti) {
-                    return false;
+                if ns.iter().any(|x| x == name) && !matches!(kind, Kind::Semi | Kind::Anti) {
+                    return None;
                 }
-                if p.plans.get(*a).is_some_and(|q| q.0.field(&n).is_ok()) {
+                let parent = if p.plans.get(*a).is_some_and(|q| q.0.field(name).is_ok()) {
                     *a
                 } else {
                     *b
+                };
+                if parent >= i {
+                    return None;
                 }
+                certified_path(p, domain, fuel - 1, parent, name, key, memo)
             }
             Op::Derive(j, xs) => {
+                if *j >= i {
+                    return None;
+                }
                 for (k, e) in xs {
-                    if key.contains(k) && !matches!(&e.term,Term::Field(old) if old == k) {
-                        return false;
+                    if key.contains(k) && !matches!(&e.term, Term::Field(old) if old == k) {
+                        return None;
                     }
                 }
-                if let Some((_, e)) = xs.iter().find(|a| a.0 == n) {
+                let next_name = if let Some((_, e)) = xs.iter().find(|a| a.0 == name) {
                     let Term::Field(old) = &e.term else {
-                        return false;
+                        return None;
                     };
-                    n = old.clone();
-                }
-                *j
+                    old.as_str()
+                } else {
+                    name
+                };
+                certified_path(p, domain, fuel - 1, *j, next_name, key, memo)
             }
-            Op::Redact(j, ns) if !ns.contains(&n) && !key.iter().any(|x| ns.contains(x)) => *j,
-            Op::Pseudonymize(j, m, ..) if !key.contains(m) => *j,
-            Op::Longer(j, cols, name, value)
-                if n != *name && n != *value && !key.iter().any(|x| cols.contains(x)) =>
+            Op::Redact(j, ns)
+                if *j < i
+                    && !ns.iter().any(|x| x == name)
+                    && !key.iter().any(|x| ns.contains(x)) =>
             {
-                *j
+                certified_path(p, domain, fuel - 1, *j, name, key, memo)
+            }
+            Op::Pseudonymize(j, m, ..) if *j < i && !key.contains(m) => {
+                certified_path(p, domain, fuel - 1, *j, name, key, memo)
+            }
+            Op::Longer(j, cols, lname, value)
+                if *j < i
+                    && name != lname
+                    && name != value
+                    && !key.iter().any(|x| cols.contains(x)) =>
+            {
+                certified_path(p, domain, fuel - 1, *j, name, key, memo)
             }
             Op::Where(j, _)
             | Op::Select(j, _)
@@ -128,9 +240,27 @@ pub fn recoverable(p: &Program, mut i: usize, name: &str, names: &[String]) -> b
             | Op::Dedupe(j, _)
             | Op::Shuffle(j)
             | Op::Window(j, ..)
-            | Op::Declassify(j, ..) => *j,
-            _ => return false,
-        };
-    }
-    false
+            | Op::Declassify(j, ..)
+                if *j < i =>
+            {
+                certified_path(p, domain, fuel - 1, *j, name, key, memo)
+            }
+            _ => None,
+        }
+    })();
+    memo.insert(memo_key, res.clone());
+    res
+}
+
+pub fn recoverable(p: &Program, i: usize, name: &str, names: &[String]) -> bool {
+    let Some(first) = p
+        .plans
+        .get(i)
+        .and_then(|q| q.0.field(name).ok())
+        .and_then(|f| f.grain.origins.first())
+    else {
+        return false;
+    };
+    let mut memo = PathMemo::new();
+    certified_path(p, first.plan, p.plans.len(), i, name, names, &mut memo).is_some()
 }

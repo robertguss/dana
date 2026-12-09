@@ -6,7 +6,7 @@ use dana_core::frontend::check_source;
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use dana_core::host::sanitize_display;
-use dana_core::ir::integrity::job_outcome;
+use dana_core::ir::integrity::{job_outcome, residual_outcome};
 use dana_core::ir::{Adapter, Destination, Field, Label, Op, Program, Risk, Trust, hex};
 use std::fmt::Write as _;
 use std::fs;
@@ -48,14 +48,30 @@ fn render_explain(
 ) -> String {
     let mut out = String::new();
     let outcome = job_outcome(program);
-    let protected = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
+    let residual = residual_outcome(program, Some(context));
+    let requires_export = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
+    let withhold_stdout = !residual.within(&Vec::new());
 
     let _ = writeln!(out, "digest: {}", hex(digest));
     let _ = writeln!(
         out,
         "outcome: {} ({})",
         fmt_label(&outcome),
-        if protected { "protected" } else { "public" }
+        if requires_export {
+            "protected"
+        } else {
+            "public"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "residual_outcome: {} ({})",
+        fmt_label(&residual),
+        if withhold_stdout {
+            "withheld"
+        } else {
+            "visible"
+        }
     );
 
     out.push_str("\nsources:\n");
@@ -216,11 +232,13 @@ fn render_explain(
                 ),
             };
             let allows = sink.ty.2.join(", ");
-            let eff_lbl = sink.ty.1.all().join(&outcome);
+            let eff_lbl = sink.ty.1.all().join(&residual);
             let needs_export = match &sink.ty.0 {
-                Destination::Stdout => protected,
+                Destination::Stdout => requires_export,
                 Destination::File(..) | Destination::DbUpsert(..) => {
-                    !eff_lbl.tags.is_empty() || !context.approvals.is_empty()
+                    !eff_lbl.tags.is_empty()
+                        || !context.approvals.is_empty()
+                        || !outcome.tags.is_empty()
                 }
             };
             let _ = writeln!(

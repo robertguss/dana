@@ -356,6 +356,7 @@ impl<'a> LowerState<'a> {
         let origins = if grain.keys.is_empty() {
             vec![Origin {
                 plan: plan_idx,
+                stream: 0,
                 determinant: Vec::new(),
             }]
         } else {
@@ -364,6 +365,7 @@ impl<'a> LowerState<'a> {
                 .iter()
                 .map(|k| Origin {
                     plan: plan_idx,
+                    stream: 0,
                     determinant: k.clone(),
                 })
                 .collect()
@@ -381,6 +383,7 @@ impl<'a> LowerState<'a> {
             for f in &mut bad.fields {
                 f.grain.origins = vec![Origin {
                     plan: plan_idx,
+                    stream: 0,
                     determinant: vec!["line".into()],
                 }];
             }

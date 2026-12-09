@@ -9,7 +9,7 @@ use crate::{
         Adapter, Destination, Label, Program, Risk, Target, Wire,
         check::{CheckErr, NodeId},
         hex,
-        integrity::job_outcome,
+        integrity::residual_outcome,
         release::is_certified_person_id,
     },
 };
@@ -30,7 +30,7 @@ pub fn verify_destination_locks(
         .collect();
     let mut seen_sink_targets: BTreeSet<Target> = BTreeSet::new();
 
-    let outcome = job_outcome(p);
+    let outcome = residual_outcome(p, Some(&checked.context));
     for (idx, s) in p.sinks.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
         match &s.ty.0 {
@@ -178,7 +178,7 @@ pub(super) fn check_diagnostic(
                         Diagnostic::new(
                             "E0203",
                             span,
-                            format!("missing allow export grant or private: true for protected sink '{}'", sink.name),
+                            format!("missing allow export grant for sink '{}'", sink.name),
                         )
                     }
                 }

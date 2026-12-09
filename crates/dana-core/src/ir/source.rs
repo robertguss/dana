@@ -44,6 +44,7 @@ pub fn source(
         None => vec![],
         Some(j) if grain.keys.is_empty() => vec![Origin {
             plan: j,
+            stream: 0,
             determinant: vec![],
         }],
         Some(j) => grain
@@ -51,6 +52,7 @@ pub fn source(
             .iter()
             .map(|k| Origin {
                 plan: j,
+                stream: 0,
                 determinant: k.clone(),
             })
             .collect(),
@@ -107,6 +109,7 @@ pub fn source(
                     origins: intro(Arm::Bad)
                         .map(|j| Origin {
                             plan: j,
+                            stream: 0,
                             determinant: vec!["line".into()],
                         })
                         .into_iter()

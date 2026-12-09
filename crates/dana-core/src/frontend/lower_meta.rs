@@ -183,6 +183,9 @@ impl<'a> LowerState<'a> {
             }
             Op::Union(a, b) => {
                 for f in &ty.fields {
+                    if f.grain.risk == Risk::Current {
+                        continue;
+                    }
                     let c = self
                         .meta
                         .risk_causes
