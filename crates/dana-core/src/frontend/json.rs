@@ -49,6 +49,45 @@ impl Json {
         };
         entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
+
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(256);
+        encode_json(self, &mut out);
+        out
+    }
+}
+
+pub fn encode_json(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Number(n) => out.push_str(n),
+        Json::String(s) => write_string(out, s, true),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                encode_json(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(out, k, true);
+                out.push(':');
+                encode_json(v, out);
+            }
+            out.push('}');
+        }
+    }
 }
 
 pub fn parse(src: &str) -> Result<Json, String> {

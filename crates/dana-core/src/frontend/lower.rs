@@ -10,7 +10,7 @@ use crate::{
     host::{lock::SchemaLock, policy::Policy},
     ir::{
         Arm, Assertion, Base, Destination, Fake, Field, Op, Origin, Plan, Program, Risk, ScalarTy,
-        Sink, SinkTy, TableTy, Test, Wire,
+        Sink, SinkTy, Test, Wire,
     },
 };
 use std::collections::BTreeMap;
@@ -26,6 +26,7 @@ pub struct PlanMeta {
     pub source_spans: Vec<Span>,
     pub sink_spans: Vec<Span>,
     pub test_spans: Vec<Span>,
+    pub test_assertion_spans: Vec<Vec<Span>>,
     pub risk_causes: BTreeMap<(usize, String), RiskCause>,
     pub sink_dest_spans: Vec<Span>,
 }
@@ -124,6 +125,7 @@ pub fn lower_pre_clearance(
             source_spans,
             sink_spans: Vec::new(),
             test_spans: Vec::new(),
+            test_assertion_spans: Vec::new(),
             risk_causes: BTreeMap::new(),
             sink_dest_spans: Vec::new(),
         },
@@ -235,6 +237,7 @@ pub fn lower_pre_clearance(
             }
         }
         let mut assertions = Vec::with_capacity(t.assertions.len());
+        let mut assertion_spans = Vec::with_capacity(t.assertions.len());
         let empty_fields: Vec<Field> = Vec::new();
         let empty_vars = BTreeMap::new();
         let expr_ctx = ExprLowerCtx {
@@ -245,15 +248,17 @@ pub fn lower_pre_clearance(
         };
         for a in &t.assertions {
             match a {
-                AssertionSpec::Bool(e, _) => {
+                AssertionSpec::Bool(e, sp) => {
                     let ir_e = check_expr_ty(e, ScalarTy::required(Base::Bool), &expr_ctx)?;
                     assertions.push(Assertion::Assert(ir_e));
+                    assertion_spans.push(*sp);
                 }
-                AssertionSpec::TableEq(r, tbl, _) => {
+                AssertionSpec::TableEq(r, tbl, sp) => {
                     let plan_idx = state.lower_ref(r)?;
                     let target_ty = &state.program.plans[plan_idx].0;
                     let rows = lower_sources::lower_table_cells(tbl, target_ty, &fns, &ir_budget)?;
                     assertions.push(Assertion::Equal(plan_idx, rows));
+                    assertion_spans.push(*sp);
                 }
             }
         }
@@ -262,6 +267,7 @@ pub fn lower_pre_clearance(
             .tests
             .push(Test(t.title.clone(), fakes, assertions));
         state.meta.test_spans.push(t.span);
+        state.meta.test_assertion_spans.push(assertion_spans);
     }
 
     state.drain_unused_call_args()?;
@@ -646,7 +652,7 @@ impl<'a> LowerState<'a> {
                             "internal parameter stack underflow",
                         )
                     })?;
-                    check_pipeline_arg_matches_schema(
+                    lower_verbs::check_pipeline_arg_matches_schema(
                         &self.program.plans[arg_idx].0,
                         schema,
                         arg_span,
@@ -725,49 +731,4 @@ impl<'a> LowerState<'a> {
             )
         })
     }
-}
-
-fn check_pipeline_arg_matches_schema(
-    actual: &TableTy,
-    schema: &SchemaDecl,
-    span: Span,
-) -> Result<(), Diagnostic> {
-    if actual.fields.len() != schema.fields.len() {
-        return Err(Diagnostic::new(
-            "E0102",
-            Some(span),
-            format!(
-                "pipeline argument has {} columns, expected schema '{}' with {}",
-                actual.fields.len(),
-                schema.name.name,
-                schema.fields.len()
-            ),
-        ));
-    }
-    for (f, sf) in actual.fields.iter().zip(&schema.fields) {
-        if f.name != sf.name.name || f.ty != sf.ty {
-            return Err(Diagnostic::new(
-                "E0102",
-                Some(span),
-                format!(
-                    "pipeline argument column '{}' does not match schema '{}' field '{}'",
-                    f.name, schema.name.name, sf.name.name
-                ),
-            ));
-        }
-    }
-    for (k, _) in &schema.keys {
-        let key_names: Vec<String> = k.iter().map(|i| i.name.clone()).collect();
-        if !actual.grain.covers(&key_names) {
-            return Err(Diagnostic::new(
-                "E0204",
-                Some(span),
-                format!(
-                    "pipeline argument does not guarantee schema '{}' key",
-                    schema.name.name
-                ),
-            ));
-        }
-    }
-    Ok(())
 }

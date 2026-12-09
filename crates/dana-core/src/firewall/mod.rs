@@ -4,7 +4,7 @@ use crate::host::{is_forbidden_scalar, sanitize_display};
 pub use crate::oracle::observer::{redacted_tags, untrusted_handle};
 use std::path::{Path, PathBuf};
 
-pub const MIN_LITERAL_SECRET_LEN: usize = 4;
+pub const MIN_LITERAL_SECRET_LEN: usize = 12;
 
 #[derive(Debug)]
 pub struct FirewallRules<S: AsRef<[u8]> = Vec<u8>> {
@@ -439,5 +439,21 @@ mod tests {
         assert!(!scrubbed.contains("supersecret-token"));
         assert!(scrubbed.contains("<host-path>/job.dana"));
         assert!(scrubbed.contains("[REDACTED:secret]"));
+    }
+
+    #[test]
+    fn short_literal_secrets_below_threshold_do_not_corrupt_text() {
+        let mut rules = FirewallRules::default();
+        rules.add_secret_value(b"test");
+        rules.add_secret_value(b"none");
+        rules.add_secret_value(b"rows");
+        rules.add_secret_value(b"elevenbytes");
+        rules.add_secret_value(b"twelve_bytes");
+        let raw = "test none rows elevenbytes twelve_bytes postgres://u:pw@db:5432/x Authorization: Bearer abc";
+        let scrubbed = rules.scrub_error(raw);
+        assert!(scrubbed.contains("test none rows elevenbytes"));
+        assert!(!scrubbed.contains("twelve_bytes"));
+        assert!(!scrubbed.contains("pw@"));
+        assert!(!scrubbed.contains("Bearer abc"));
     }
 }

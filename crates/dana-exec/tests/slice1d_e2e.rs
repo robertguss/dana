@@ -606,10 +606,8 @@ test "fail" {
         .err()
         .ok_or("expected protected test failure")?;
     let prot_txt = prot_err.render();
-    assert!(prot_txt.contains("withheld"), "{prot_txt}");
-    assert!(
-        !prot_txt.contains("42") && !prot_txt.contains("99"),
-        "{prot_txt}"
-    );
+    assert!(prot_txt.contains("prot.dana:11:"), "{prot_txt}");
+    assert!(prot_txt.contains("expected: | 99 |"), "{prot_txt}");
+    assert!(prot_txt.contains("actual:   | 42 |"), "{prot_txt}");
     Ok(())
 }

@@ -1,36 +1,41 @@
 #![forbid(unsafe_code)]
 
+#[path = "dry_run_render.rs"]
+mod render;
+
 use crate::db::DbBinding;
 use crate::ffi::SecretBuf;
 use crate::formats::fs_safe::{FileIdentity, HostFs};
 use crate::formats::{ExactKeySet, StreamSinks, encode_payload_key};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
-use crate::runtime::args::{RunConfig, parse_dry_run_args};
+use crate::runtime::args::{PreviewMode, RunConfig, parse_dry_run_args};
 use crate::runtime::db_session::{DbReadSessions, DbTableTarget};
 use crate::runtime::loader::load_entry_workspace;
 use crate::runtime::preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
+use crate::runtime::redact_operator_error;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
+use dana_core::discover::catalog::entry_tags_within_grant;
 use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::{EntryLock, SchemaLock};
-use dana_core::host::sanitize_display;
 use dana_core::ir::integrity::job_outcome;
 use dana_core::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
     Value,
 };
-use dana_core::oracle::observer::render as observer_render;
+use render::{
+    HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
+    render_sink_preview_bounded,
+};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::rc::Rc;
 
-const MAX_PREVIEW_ROWS: usize = 50;
 pub const PROTECTED_DRY_RUN_ACK: &str = "dry-run: protected transcript withheld\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,27 +47,43 @@ pub struct DryRunUpsertDiff {
 
 pub fn dry_run_cli(rest: &[String]) -> Result<(), String> {
     let cfg = parse_dry_run_args(rest)?;
-    let out = dry_run_with_config(&cfg)?;
+    let out = dry_run_with_preview(&cfg.run, cfg.preview)?;
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(|e| format!("write error: {e}"))
 }
 
 pub fn dry_run_with_config(cfg: &RunConfig) -> Result<String, String> {
+    dry_run_with_preview(cfg, PreviewMode::Strict)
+}
+
+pub fn dry_run_with_preview(cfg: &RunConfig, preview: PreviewMode) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
     let bundle = load_entry_workspace(&cfg.file)?;
-    dry_run_bundle_with_config(&bundle, cfg)
+    dry_run_bundle_with_preview(&bundle, cfg, preview)
 }
 
 pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<String, String> {
-    dry_run_bundle_with_config(&SourceBundle::unnamed(bytes.to_vec()), cfg)
+    dry_run_bundle_with_preview(
+        &SourceBundle::unnamed(bytes.to_vec()),
+        cfg,
+        PreviewMode::Strict,
+    )
 }
 
 pub fn dry_run_bundle_with_config(
     bundle: &SourceBundle,
     cfg: &RunConfig,
+) -> Result<String, String> {
+    dry_run_bundle_with_preview(bundle, cfg, PreviewMode::Strict)
+}
+
+pub fn dry_run_bundle_with_preview(
+    bundle: &SourceBundle,
+    cfg: &RunConfig,
+    preview: PreviewMode,
 ) -> Result<String, String> {
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
@@ -70,18 +91,19 @@ pub fn dry_run_bundle_with_config(
     let unit = check_bundle(bundle, &cfg.params, &cfg.policy, cfg.lock.as_ref())
         .map_err(|d| d.render())?;
 
-    validate_supported_adapters(&unit.program, cfg).map_err(|m| sanitize_display(&m))?;
+    validate_supported_adapters(&unit.program, cfg).map_err(|m| redact_operator_error(&m))?;
     let is_protected =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
-    if is_protected {
-        let _ = prepare_resources(&unit.program, cfg, true).map_err(|m| sanitize_display(&m))?;
+    if is_protected && preview == PreviewMode::Strict {
+        let _ =
+            prepare_resources(&unit.program, cfg, true).map_err(|m| redact_operator_error(&m))?;
         return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
     }
-    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context)
-        .map_err(|m| sanitize_display(&m))?;
-    match execute_dry_run_live(&mut host, &unit.program, &unit.context) {
+    let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, preview)
+        .map_err(|m| redact_operator_error(&m))?;
+    match execute_dry_run_live(&mut host, &unit.program, &unit.context, preview) {
         Ok(rendered) => Ok(rendered),
-        Err(msg) => Err(sanitize_display(&msg)),
+        Err(msg) => Err(redact_operator_error(&msg)),
     }
 }
 
@@ -100,6 +122,7 @@ struct DryRunHost<'a> {
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     plan_analysis: PlanAnalysis,
     db_sessions: DbReadSessions,
+    preview: PreviewMode,
     sink_diff_allowed: Vec<bool>,
     collected: Rc<RefCell<Vec<CollectedSink>>>,
 }
@@ -167,6 +190,25 @@ fn has_allow_read_db(ctx: &Context, conn: &str, table: &str) -> bool {
         .any(|g| matches!(g, Grant::AllowRead(t, _) if *t == target))
 }
 
+fn has_allow_read_db_covering_lock(
+    ctx: &Context,
+    conn: &str,
+    table: &str,
+    entry_lock: &EntryLock,
+) -> bool {
+    let target = Target::Db(conn.to_owned(), table.to_owned());
+    ctx.grants.iter().any(|g| {
+        if let Grant::AllowRead(t, tags) = g
+            && *t == target
+        {
+            let set: BTreeSet<String> = tags.iter().cloned().collect();
+            entry_tags_within_grant(entry_lock, &set)
+        } else {
+            false
+        }
+    })
+}
+
 fn is_public_upsert_diff_allowed(
     ctx: &Context,
     lock: Option<&SchemaLock>,
@@ -188,10 +230,47 @@ fn is_public_upsert_diff_allowed(
         && sink.ty.1.outcome.within(&empty)
 }
 
+fn is_human_upsert_diff_allowed(
+    ctx: &Context,
+    lock: Option<&SchemaLock>,
+    sink: &Sink,
+    conn: &str,
+    table: &str,
+) -> bool {
+    let Some(entry_lock) = lock.and_then(|l| l.lookup_db(conn, table)) else {
+        return false;
+    };
+    let lock_has_secret = entry_lock.row.iter().any(|t| t == "secret")
+        || entry_lock.order.iter().any(|t| t == "secret")
+        || entry_lock
+            .columns
+            .iter()
+            .any(|c| c.tags.iter().any(|t| t == "secret"));
+    let sink_has_secret = sink.ty.1.all().tags.iter().any(|t| t == "secret");
+    !lock_has_secret
+        && !sink_has_secret
+        && has_allow_read_db_covering_lock(ctx, conn, table, entry_lock)
+}
+
+fn is_upsert_diff_allowed(
+    ctx: &Context,
+    lock: Option<&SchemaLock>,
+    sink: &Sink,
+    conn: &str,
+    table: &str,
+    preview: PreviewMode,
+) -> bool {
+    match preview {
+        PreviewMode::Strict => is_public_upsert_diff_allowed(ctx, lock, sink, conn, table),
+        PreviewMode::AllowPreview => is_human_upsert_diff_allowed(ctx, lock, sink, conn, table),
+    }
+}
+
 fn prepare_dry_run_host<'a>(
     cfg: &'a RunConfig,
     program: &'a Program,
     ctx: &'a Context,
+    preview: PreviewMode,
 ) -> Result<DryRunHost<'a>, String> {
     let PreparedResources {
         fs_host,
@@ -204,7 +283,7 @@ fn prepare_dry_run_host<'a>(
         .iter()
         .map(|sink| {
             if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
-                is_public_upsert_diff_allowed(ctx, cfg.lock.as_ref(), sink, conn, table)
+                is_upsert_diff_allowed(ctx, cfg.lock.as_ref(), sink, conn, table, preview)
             } else {
                 false
             }
@@ -225,6 +304,7 @@ fn prepare_dry_run_host<'a>(
         secrets,
         plan_analysis,
         db_sessions: DbReadSessions::default(),
+        preview,
         sink_diff_allowed,
         collected,
     })
@@ -234,6 +314,7 @@ fn execute_dry_run_live(
     host: &mut DryRunHost<'_>,
     program: &Program,
     ctx: &Context,
+    preview: PreviewMode,
 ) -> Result<String, String> {
     execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(VmError::into_message)?;
 
@@ -257,11 +338,17 @@ fn execute_dry_run_live(
             host.db_sessions
                 .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)?;
             if host.sink_diff_allowed[si]
-                && is_public_upsert_diff_allowed(ctx, host.lock, sink, conn, table)
+                && is_upsert_diff_allowed(ctx, host.lock, sink, conn, table, preview)
             {
                 let incoming = full_rows.as_deref().unwrap_or(&[]);
                 Some(compute_readonly_upsert_diff(
-                    host, conn, table, sink, keys, incoming,
+                    host,
+                    conn,
+                    table,
+                    sink,
+                    keys,
+                    incoming,
+                    preview == PreviewMode::AllowPreview,
                 )?)
             } else {
                 None
@@ -270,21 +357,35 @@ fn execute_dry_run_live(
             None
         };
 
-        if let Some(ref rows) = full_rows {
-            out.push_str(&render_sink_preview(
-                sink,
-                rows,
-                &empty_clearance,
-                diff.as_ref(),
-            ));
-        } else {
-            out.push_str(&render_sink_preview_bounded(
-                sink,
-                &slot.preview_rows,
-                slot.total_rows,
-                &empty_clearance,
-                diff.as_ref(),
-            ));
+        match preview {
+            PreviewMode::Strict => {
+                let summary_ref = diff.as_ref().map(|d| &d.summary);
+                if let Some(ref rows) = full_rows {
+                    out.push_str(&render_sink_preview(
+                        sink,
+                        rows,
+                        &empty_clearance,
+                        summary_ref,
+                    ));
+                } else {
+                    out.push_str(&render_sink_preview_bounded(
+                        sink,
+                        &slot.preview_rows,
+                        slot.total_rows,
+                        &empty_clearance,
+                        summary_ref,
+                    ));
+                }
+            }
+            PreviewMode::AllowPreview => {
+                let rows_slice = full_rows.as_deref().unwrap_or(&slot.preview_rows);
+                out.push_str(&render_human_sink_preview(
+                    sink,
+                    rows_slice,
+                    slot.total_rows,
+                    diff.as_ref(),
+                ));
+            }
         }
     }
     Ok(out)
@@ -299,48 +400,6 @@ pub fn render_sink_preview(
     render_sink_preview_bounded(sink, rows, rows.len(), clearance, diff)
 }
 
-fn render_sink_preview_bounded(
-    sink: &Sink,
-    rows: &[Vec<Value>],
-    total_rows: usize,
-    clearance: &TagSet,
-    diff: Option<&DryRunUpsertDiff>,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
-    let owned_rows = rows.to_vec();
-    let Some(rendered_rows) = observer_render(&sink.ty.1, &owned_rows, clearance, true) else {
-        out.push_str("[WITHHELD]\n");
-        return out;
-    };
-    let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
-        && sink.ty.1.membership.within(clearance)
-        && sink.ty.1.order.within(clearance)
-        && sink.ty.1.outcome.within(clearance);
-    if diff_allowed && let Some(d) = diff {
-        let _ = writeln!(
-            out,
-            "diff: inserts={} updates={} unchanged={}",
-            d.inserts, d.updates, d.unchanged
-        );
-    } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
-        out.push_str("diff: [WITHHELD]\n");
-    }
-    let display_total = total_rows.max(rendered_rows.len());
-    let _ = writeln!(out, "rows: {display_total}");
-    for line in rendered_rows.iter().take(MAX_PREVIEW_ROWS) {
-        let _ = writeln!(out, "{}", sanitize_display(line));
-    }
-    if display_total > MAX_PREVIEW_ROWS {
-        let _ = writeln!(
-            out,
-            "... ({} more rows omitted)",
-            display_total - MAX_PREVIEW_ROWS
-        );
-    }
-    out
-}
-
 fn compute_readonly_upsert_diff(
     host: &DryRunHost<'_>,
     conn: &str,
@@ -348,7 +407,8 @@ fn compute_readonly_upsert_diff(
     sink: &Sink,
     keys: &[String],
     incoming: &[Vec<Value>],
-) -> Result<DryRunUpsertDiff, String> {
+    collect_samples: bool,
+) -> Result<HumanUpsertDiff, String> {
     let (binding, _) = host
         .db_resolved
         .get(conn)
@@ -395,6 +455,7 @@ fn compute_readonly_upsert_diff(
     let mut inserts = 0usize;
     let mut updates = 0usize;
     let mut unchanged = 0usize;
+    let mut samples = Vec::new();
     let mut kbuf = Vec::new();
     for r in incoming {
         kbuf.clear();
@@ -402,22 +463,36 @@ fn compute_readonly_upsert_diff(
             encode_payload_key(&r[ki].1, &mut kbuf);
         }
         match existing_by_key.get(&kbuf) {
-            None => inserts += 1,
+            None => {
+                inserts += 1;
+                if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                    samples.push(UpsertSample::Insert(r.clone()));
+                }
+            }
             Some(prev) => {
                 let same = prev.len() == r.len() && prev.iter().zip(r).all(|(a, b)| a == &b.1);
                 if same {
                     unchanged += 1;
                 } else {
                     updates += 1;
+                    if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                        samples.push(UpsertSample::Update {
+                            before: prev.clone(),
+                            after: r.clone(),
+                        });
+                    }
                 }
             }
         }
     }
 
-    Ok(DryRunUpsertDiff {
-        inserts,
-        updates,
-        unchanged,
+    Ok(HumanUpsertDiff {
+        summary: DryRunUpsertDiff {
+            inserts,
+            updates,
+            unchanged,
+        },
+        samples,
     })
 }
 
@@ -522,7 +597,8 @@ impl LiveHost for DryRunHost<'_> {
             None
         };
         let empty = Vec::new();
-        let collect_all_for_sort = !sink.ty.1.order.within(&empty);
+        let collect_all_for_sort =
+            self.preview == PreviewMode::Strict && !sink.ty.1.order.within(&empty);
         let collect_diff_batches = self.sink_diff_allowed[sink_idx];
         Ok(Box::new(DryRunSinkWriter {
             sink_idx,

@@ -30,6 +30,8 @@ enum LoadStep {
 struct LoaderCtx<'a> {
     workspace_fs: &'a HostFs,
     forbidden_file_ids: &'a BTreeSet<FileIdentity>,
+    host_file_paths: &'a [PathBuf],
+    reject_hardlinks: bool,
     redact_io_errors: bool,
 }
 
@@ -62,6 +64,8 @@ pub fn load_entry_workspace(entry_path: &Path) -> Result<SourceBundle, String> {
     let ctx = LoaderCtx {
         workspace_fs: &workspace_fs,
         forbidden_file_ids: &empty_forbidden,
+        host_file_paths: &[],
+        reject_hardlinks: false,
         redact_io_errors: false,
     };
     load_transitive_imports(
@@ -78,6 +82,7 @@ pub fn load_mcp_workspace(
     workspace_fs: &HostFs,
     entry_rel: &str,
     forbidden_file_ids: &BTreeSet<FileIdentity>,
+    host_file_paths: &[PathBuf],
 ) -> Result<(PathBuf, SourceBundle), String> {
     if !is_valid_import_path(entry_rel) {
         return Err("file path must be a safe relative .dana path within workspace".into());
@@ -85,8 +90,11 @@ pub fn load_mcp_workspace(
     let (file, resolved_path, entry_id) = workspace_fs.open_read(entry_rel).map_err(|_| {
         "workspace file missing, outside workspace, or forbidden symlink".to_owned()
     })?;
-    if forbidden_file_ids.contains(&entry_id) {
+    if is_forbidden_host_id(entry_id, forbidden_file_ids, host_file_paths) {
         return Err("workspace file aliases a host-protected file".into());
+    }
+    if has_multiple_hardlinks(&file) {
+        return Err("workspace file hardlinks are forbidden".into());
     }
     let entry_bytes = read_bounded(file, MAX_WORKSPACE_FILE_BYTES, "workspace .dana file")?;
     let entry_name = entry_rel.to_owned();
@@ -97,6 +105,8 @@ pub fn load_mcp_workspace(
     let ctx = LoaderCtx {
         workspace_fs,
         forbidden_file_ids,
+        host_file_paths,
+        reject_hardlinks: true,
         redact_io_errors: true,
     };
     let bundle = load_transitive_imports(
@@ -108,6 +118,38 @@ pub fn load_mcp_workspace(
         &mut sources,
     )?;
     Ok((resolved_path, bundle))
+}
+
+pub(crate) fn is_forbidden_host_id(
+    id: FileIdentity,
+    startup_ids: &BTreeSet<FileIdentity>,
+    host_file_paths: &[PathBuf],
+) -> bool {
+    if startup_ids.contains(&id) {
+        return true;
+    }
+    for p in host_file_paths {
+        if host_file_identity(p) == Some(id) {
+            return true;
+        }
+        if let Ok(canon) = fs::canonicalize(p)
+            && host_file_identity(&canon) == Some(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn has_multiple_hardlinks(file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map_or(true, |meta| meta.nlink() > 1)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_multiple_hardlinks(_file: &fs::File) -> bool {
+    false
 }
 
 fn load_transitive_imports(
@@ -163,11 +205,19 @@ fn load_transitive_imports(
                     };
                     Diagnostic::new("E0101", Some(span), msg).render_in(sources)
                 })?;
-                if ctx.forbidden_file_ids.contains(&id) {
+                if is_forbidden_host_id(id, ctx.forbidden_file_ids, ctx.host_file_paths) {
                     return Err(Diagnostic::new(
                         "E0101",
                         Some(span),
                         "imported workspace file aliases a host-protected file",
+                    )
+                    .render_in(sources));
+                }
+                if ctx.reject_hardlinks && has_multiple_hardlinks(&file) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(span),
+                        "imported workspace file hardlinks are forbidden",
                     )
                     .render_in(sources));
                 }

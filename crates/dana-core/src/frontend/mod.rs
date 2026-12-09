@@ -29,7 +29,8 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub span: Option<Span>,
     pub message: String,
-    pub hint: Option<String>,
+    pub detail: Option<Box<String>>,
+    pub hint: Option<Box<String>>,
 }
 
 impl Diagnostic {
@@ -38,12 +39,18 @@ impl Diagnostic {
             code,
             span,
             message: message.into(),
+            detail: None,
             hint: None,
         }
     }
 
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(Box::new(detail.into()));
+        self
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
+        self.hint = Some(Box::new(hint.into()));
         self
     }
 
@@ -74,6 +81,7 @@ pub struct CheckedUnit {
     pub context: Context,
     pub meta: lower::PlanMeta,
     pub digest: crate::ir::Digest,
+    pub sources: SourceMap,
 }
 
 impl CheckedUnit {
@@ -174,6 +182,7 @@ pub fn check_bundle_with_export(
         context: checked.context,
         meta: checked.meta,
         digest: checked.digest,
+        sources,
     })
 }
 

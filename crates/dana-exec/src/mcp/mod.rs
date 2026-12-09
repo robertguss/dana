@@ -7,11 +7,11 @@ mod worker;
 
 pub use worker::mcp_worker_cli;
 
-use crate::db::{is_postgres_uri, redact_uri_credentials};
+use crate::db::is_postgres_uri;
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
-use crate::runtime::args::{effective_metadata_paths, effective_root};
-use crate::runtime::loader::load_mcp_workspace;
+use crate::runtime::args::effective_metadata_paths;
+use crate::runtime::loader::{has_multiple_hardlinks, is_forbidden_host_id, load_mcp_workspace};
 use crate::runtime::read_host_policy_and_lock;
 use dana_core::frontend::SourceBundle;
 use dana_core::host::lock::SchemaLock;
@@ -30,42 +30,21 @@ pub struct McpConfig {
     workspace_fs: HostFs,
     pub policy: Policy,
     pub lock: Option<SchemaLock>,
-    pub root: Option<PathBuf>,
-    pub db_bindings: BTreeMap<String, String>,
-    pub secret_files: BTreeMap<String, PathBuf>,
     pub firewall: FirewallContext,
+    host_file_paths: Vec<PathBuf>,
     forbidden_file_ids: BTreeSet<FileIdentity>,
     worker: Option<worker::CompileWorker>,
 }
 
 impl fmt::Debug for McpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_dbs: BTreeMap<&String, String> = self
-            .db_bindings
-            .iter()
-            .map(|(k, v)| (k, redact_uri_credentials(v)))
-            .collect();
         f.debug_struct("McpConfig")
             .field("workspace", &self.workspace_fs.root())
             .field("policy", &self.policy)
             .field("lock", &self.lock)
-            .field("root", &self.root)
-            .field("db_bindings", &redacted_dbs)
-            .field("secret_files", &self.secret_files)
             .field("firewall", &self.firewall)
             .finish()
     }
-}
-
-struct HostBindings<'a> {
-    workspace: PathBuf,
-    policy: Policy,
-    lock: Option<SchemaLock>,
-    root: Option<PathBuf>,
-    policy_paths: &'a [PathBuf],
-    lock_path: Option<&'a PathBuf>,
-    db_bindings: BTreeMap<String, String>,
-    secret_files: BTreeMap<String, PathBuf>,
 }
 
 impl McpConfig {
@@ -73,60 +52,50 @@ impl McpConfig {
         workspace: PathBuf,
         policy: Policy,
         lock: Option<SchemaLock>,
-        root: Option<PathBuf>,
-        db_bindings: BTreeMap<String, String>,
-        secret_files: BTreeMap<String, PathBuf>,
     ) -> Result<Self, String> {
-        Self::build(HostBindings {
-            workspace,
-            policy,
-            lock,
-            root,
-            policy_paths: &[],
-            lock_path: None,
-            db_bindings,
-            secret_files,
-        })
+        Self::with_host_files(workspace, policy, lock, &[], None)
     }
 
-    fn build(b: HostBindings<'_>) -> Result<Self, String> {
-        let workspace_fs = HostFs::new(&b.workspace)?;
-        if let Some(ref root_dir) = b.root {
-            let root_fs = HostFs::new(root_dir)?;
-            if workspace_fs.root().starts_with(root_fs.root())
-                || root_fs.root().starts_with(workspace_fs.root())
-            {
-                return Err("workspace directory must not overlap host --root directory".into());
-            }
-        }
-        let host_files =
-            collect_host_file_paths(b.policy_paths, b.lock_path, &b.secret_files, &b.db_bindings);
-        for hf in &host_files {
+    pub fn with_host_files(
+        workspace: PathBuf,
+        policy: Policy,
+        lock: Option<SchemaLock>,
+        policy_paths: &[PathBuf],
+        lock_path: Option<&PathBuf>,
+    ) -> Result<Self, String> {
+        let workspace_fs = HostFs::new(&workspace)?;
+        let host_file_paths = collect_host_file_paths(policy_paths, lock_path);
+        for hf in &host_file_paths {
             if path_resides_inside(hf, workspace_fs.root()) {
                 return Err("host-protected file must not reside inside agent workspace".into());
             }
         }
+        let empty_dbs = BTreeMap::new();
+        let empty_secs = BTreeMap::new();
         let firewall = FirewallContext::from_host_bindings(
-            &b.workspace,
+            &workspace,
             workspace_fs.root(),
-            b.root.as_ref(),
-            b.policy_paths,
-            b.lock_path,
-            &b.db_bindings,
-            &b.secret_files,
+            None,
+            policy_paths,
+            lock_path,
+            &empty_dbs,
+            &empty_secs,
         );
-        let forbidden_file_ids = collect_forbidden_ids(&host_files);
+        let forbidden_file_ids = collect_forbidden_ids(&host_file_paths);
         Ok(Self {
             workspace_fs,
-            policy: b.policy,
-            lock: b.lock,
-            root: b.root,
-            db_bindings: b.db_bindings,
-            secret_files: b.secret_files,
+            policy,
+            lock,
             firewall,
+            host_file_paths,
             forbidden_file_ids,
             worker: None,
         })
+    }
+
+    #[must_use]
+    pub fn is_forbidden_host_identity(&self, id: FileIdentity) -> bool {
+        is_forbidden_host_id(id, &self.forbidden_file_ids, &self.host_file_paths)
     }
 
     pub fn read_workspace_dana(&self, rel: &str) -> Result<(PathBuf, Vec<u8>), String> {
@@ -143,8 +112,11 @@ impl McpConfig {
         let (file, resolved_path, id) = self.workspace_fs.open_read(rel).map_err(|_| {
             "workspace file missing, outside workspace, or forbidden symlink".to_owned()
         })?;
-        if self.forbidden_file_ids.contains(&id) {
+        if self.is_forbidden_host_identity(id) {
             return Err("workspace file aliases a host-protected file".into());
+        }
+        if has_multiple_hardlinks(&file) {
+            return Err("workspace file hardlinks are forbidden".into());
         }
         let mut bytes = Vec::new();
         let cap = (MAX_WORKSPACE_FILE_BYTES + 1) as u64;
@@ -158,7 +130,12 @@ impl McpConfig {
     }
 
     pub fn load_workspace_bundle(&self, rel: &str) -> Result<(PathBuf, SourceBundle), String> {
-        load_mcp_workspace(&self.workspace_fs, rel, &self.forbidden_file_ids)
+        load_mcp_workspace(
+            &self.workspace_fs,
+            rel,
+            &self.forbidden_file_ids,
+            &self.host_file_paths,
+        )
     }
 }
 
@@ -181,18 +158,38 @@ fn parse_mcp_config(
     rest: &[String],
     mut worker: Option<worker::CompileWorker>,
 ) -> Result<McpConfig, String> {
-    if rest
-        .iter()
-        .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
-    {
-        return Err("--allow-export is forbidden on 'dana mcp'".into());
+    for arg in rest {
+        for (flag, reason) in [
+            (
+                "--allow-export",
+                "--allow-export is forbidden on 'dana mcp'",
+            ),
+            (
+                "--allow-preview",
+                "--allow-preview is forbidden on 'dana mcp'",
+            ),
+            (
+                "--root",
+                "--root is forbidden on 'dana mcp' (zero live data access)",
+            ),
+            (
+                "--db",
+                "--db is forbidden on 'dana mcp' (zero live data access)",
+            ),
+            (
+                "--secret-file",
+                "--secret-file is forbidden on 'dana mcp' (zero live secret access)",
+            ),
+        ] {
+            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+                return Err(reason.into());
+            }
+        }
     }
+
     let mut workspace: Option<PathBuf> = None;
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
-    let mut root: Option<PathBuf> = None;
-    let mut db_bindings: BTreeMap<String, String> = BTreeMap::new();
-    let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     let mut i = 0;
     while i < rest.len() {
@@ -224,42 +221,6 @@ fn parse_mcp_config(
                 }
                 lock_path = Some(PathBuf::from(val));
             }
-            "--root" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --root".to_owned())?;
-                if root.is_some() {
-                    return Err("duplicate --root flag".into());
-                }
-                root = Some(PathBuf::from(val));
-            }
-            "--db" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing NAME=PATH_OR_URI after --db".to_owned())?;
-                let (name, spec) = parse_kv_str(val, "--db")?;
-                if db_bindings.insert(name.clone(), spec).is_some() {
-                    return Err(format!(
-                        "duplicate --db binding for '{}'",
-                        sanitize_display(&name)
-                    ));
-                }
-            }
-            "--secret-file" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing KEY=PATH after --secret-file".to_owned())?;
-                let (key, path) = parse_kv_path(val, "--secret-file")?;
-                if secret_files.insert(key.clone(), path).is_some() {
-                    return Err(format!(
-                        "duplicate --secret-file binding for '{}'",
-                        sanitize_display(&key)
-                    ));
-                }
-            }
             arg => {
                 return Err(format!(
                     "unknown argument '{}' for dana mcp",
@@ -271,10 +232,9 @@ fn parse_mcp_config(
     }
 
     let workspace_dir = workspace.ok_or_else(|| {
-        "usage: dana mcp --workspace DIR [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]...".to_owned()
+        "usage: dana mcp --workspace DIR [--policy PATH]... [--lock PATH]".to_owned()
     })?;
 
-    let root = effective_root(root)?;
     let (effective_policy_paths, effective_lock_path) =
         effective_metadata_paths(&policy_paths, lock_path)?;
     let (maybe_policy, lock) = read_host_policy_and_lock(
@@ -289,34 +249,22 @@ fn parse_mcp_config(
     )?;
     let policy = maybe_policy.unwrap_or_default();
 
-    let mut cfg = McpConfig::build(HostBindings {
-        workspace: workspace_dir,
+    let mut cfg = McpConfig::with_host_files(
+        workspace_dir,
         policy,
         lock,
-        root,
-        policy_paths: &effective_policy_paths,
-        lock_path: effective_lock_path.as_ref(),
-        db_bindings,
-        secret_files,
-    })?;
+        &effective_policy_paths,
+        effective_lock_path.as_ref(),
+    )?;
     cfg.worker = worker;
     Ok(cfg)
 }
 
-fn collect_host_file_paths(
-    policy_paths: &[PathBuf],
-    lock_path: Option<&PathBuf>,
-    secret_files: &BTreeMap<String, PathBuf>,
-    db_bindings: &BTreeMap<String, String>,
-) -> Vec<PathBuf> {
+fn collect_host_file_paths(policy_paths: &[PathBuf], lock_path: Option<&PathBuf>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     paths.extend(policy_paths.iter().cloned());
     if let Some(l) = lock_path {
         paths.push(l.clone());
-    }
-    paths.extend(secret_files.values().cloned());
-    for spec in db_bindings.values() {
-        push_db_host_paths(spec, &mut paths);
     }
     for (k, v) in env::vars() {
         if k.starts_with("DANA_DB_") {
@@ -374,24 +322,4 @@ fn collect_forbidden_ids(paths: &[PathBuf]) -> BTreeSet<FileIdentity> {
         }
     }
     ids
-}
-
-fn parse_kv_str(arg: &str, flag: &str) -> Result<(String, String), String> {
-    let Some((k, v)) = arg.split_once('=') else {
-        return Err(format!("expected NAME=VALUE after {flag}"));
-    };
-    if k.is_empty() || v.is_empty() {
-        return Err(format!("empty name or value after {flag}"));
-    }
-    Ok((k.to_owned(), v.to_owned()))
-}
-
-fn parse_kv_path(arg: &str, flag: &str) -> Result<(String, PathBuf), String> {
-    let Some((k, v)) = arg.split_once('=') else {
-        return Err(format!("expected KEY=PATH after {flag}"));
-    };
-    if k.is_empty() || v.is_empty() {
-        return Err(format!("empty key or path after {flag}"));
-    }
-    Ok((k.to_owned(), PathBuf::from(v)))
 }

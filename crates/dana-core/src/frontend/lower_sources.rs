@@ -161,6 +161,7 @@ pub(super) fn check_parameterized_templates<'a>(
                 source_spans: Vec::new(),
                 sink_spans: Vec::new(),
                 test_spans: Vec::new(),
+                test_assertion_spans: Vec::new(),
                 risk_causes: BTreeMap::new(),
                 sink_dest_spans: Vec::new(),
             },

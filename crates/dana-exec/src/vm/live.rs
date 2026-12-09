@@ -41,8 +41,8 @@ pub fn execute_live_program(
     let secrets = load_secrets(p, &active, host, macs.as_ref())?;
 
     let mut sink_cells = Vec::with_capacity(p.sinks.len());
-    for si in 0..p.sinks.len() {
-        let w = host.open_sink(si)?;
+    for (si, sink) in p.sinks.iter().enumerate() {
+        let w = host.open_sink(si).map_err(|e| e.at_sink(&sink.name))?;
         sink_cells.push(SinkCell {
             writer: Rc::new(RefCell::new(Some(w))),
         });
@@ -97,214 +97,224 @@ pub fn execute_live_program(
             continue;
         }
         if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
-            let mut downstream = ctx.build_downstream(i, 0)?;
+            let mut downstream = ctx.build_downstream(i, 0).map_err(|e| e.at_step(i))?;
             let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
-            host.execute_sql_group(group, &mut push)?;
-            downstream.finish()?;
+            host.execute_sql_group(group, &mut push)
+                .map_err(|e| e.at_step(i))?;
+            downstream.finish().map_err(|e| e.at_step(i))?;
             continue;
         }
-        match &p.plans[i].1 {
-            Op::Read(src_idx, arm) => {
-                let is_bad = *arm == Arm::Bad;
-                if read_done[*src_idx][usize::from(is_bad)] {
-                    continue;
-                }
-                let ok_steps = collect_read_steps(p, &active, ctx.step_done, *src_idx, Arm::Ok);
-                let bad_steps = collect_read_steps(p, &active, ctx.step_done, *src_idx, Arm::Bad);
-
-                let ok_slot_collect = Rc::new(RefCell::new(None));
-                let bad_slot_collect = Rc::new(RefCell::new(None));
-
-                let mut ok_consumer: Option<Box<dyn BatchConsumer>> = if ok_steps.is_empty() {
-                    None
-                } else if ok_steps.len() == 1 {
-                    Some(ctx.build_downstream(ok_steps[0], 0)?)
-                } else {
-                    Some(Box::new(MatCollectConsumer::new(Rc::clone(
-                        &ok_slot_collect,
-                    ))))
-                };
-
-                let mut bad_consumer: Option<Box<dyn BatchConsumer>> = if bad_steps.is_empty() {
-                    None
-                } else if bad_steps.len() == 1 {
-                    Some(ctx.build_downstream(bad_steps[0], 0)?)
-                } else {
-                    Some(Box::new(MatCollectConsumer::new(Rc::clone(
-                        &bad_slot_collect,
-                    ))))
-                };
-
-                let mut push_ok = |batch: ColumnBatch| -> Result<(), VmError> {
-                    if let Some(c) = ok_consumer.as_mut() {
-                        c.push(batch)?;
+        let step_res: Result<(), VmError> = (|| {
+            match &p.plans[i].1 {
+                Op::Read(src_idx, arm) => {
+                    let is_bad = *arm == Arm::Bad;
+                    if read_done[*src_idx][usize::from(is_bad)] {
+                        return Ok(());
                     }
-                    Ok(())
-                };
-                let mut push_bad = |batch: ColumnBatch| -> Result<(), VmError> {
-                    if let Some(c) = bad_consumer.as_mut() {
-                        c.push(batch)?;
-                    }
-                    Ok(())
-                };
+                    let ok_steps = collect_read_steps(p, &active, ctx.step_done, *src_idx, Arm::Ok);
+                    let bad_steps =
+                        collect_read_steps(p, &active, ctx.step_done, *src_idx, Arm::Bad);
 
-                host.read_source(
-                    *src_idx,
-                    &p.sources[*src_idx],
-                    &opts[*src_idx],
-                    SourceCallbacks {
-                        on_ok: (!ok_steps.is_empty()).then_some(&mut push_ok),
-                        on_bad: (!bad_steps.is_empty()).then_some(&mut push_bad),
-                    },
-                )?;
-                if let Some(mut c) = ok_consumer {
-                    c.finish()?;
-                }
-                if let Some(mut c) = bad_consumer {
-                    c.finish()?;
-                }
+                    let ok_slot_collect = Rc::new(RefCell::new(None));
+                    let bad_slot_collect = Rc::new(RefCell::new(None));
 
-                read_done[*src_idx] = [true, true];
-                if ok_steps.len() > 1 {
-                    let data = ok_slot_collect.borrow_mut().take().unwrap_or_default();
-                    for &pi in &ok_steps {
-                        ctx.step_done[pi] = true;
-                        dispatch_batches(pi, data.clone(), &mut ctx)?;
+                    let mut ok_consumer: Option<Box<dyn BatchConsumer>> = if ok_steps.is_empty() {
+                        None
+                    } else if ok_steps.len() == 1 {
+                        Some(ctx.build_downstream(ok_steps[0], 0)?)
+                    } else {
+                        Some(Box::new(MatCollectConsumer::new(Rc::clone(
+                            &ok_slot_collect,
+                        ))))
+                    };
+
+                    let mut bad_consumer: Option<Box<dyn BatchConsumer>> = if bad_steps.is_empty() {
+                        None
+                    } else if bad_steps.len() == 1 {
+                        Some(ctx.build_downstream(bad_steps[0], 0)?)
+                    } else {
+                        Some(Box::new(MatCollectConsumer::new(Rc::clone(
+                            &bad_slot_collect,
+                        ))))
+                    };
+
+                    let mut push_ok = |batch: ColumnBatch| -> Result<(), VmError> {
+                        if let Some(c) = ok_consumer.as_mut() {
+                            c.push(batch)?;
+                        }
+                        Ok(())
+                    };
+                    let mut push_bad = |batch: ColumnBatch| -> Result<(), VmError> {
+                        if let Some(c) = bad_consumer.as_mut() {
+                            c.push(batch)?;
+                        }
+                        Ok(())
+                    };
+
+                    host.read_source(
+                        *src_idx,
+                        &p.sources[*src_idx],
+                        &opts[*src_idx],
+                        SourceCallbacks {
+                            on_ok: (!ok_steps.is_empty()).then_some(&mut push_ok),
+                            on_bad: (!bad_steps.is_empty()).then_some(&mut push_bad),
+                        },
+                    )?;
+                    if let Some(mut c) = ok_consumer {
+                        c.finish()?;
+                    }
+                    if let Some(mut c) = bad_consumer {
+                        c.finish()?;
+                    }
+
+                    read_done[*src_idx] = [true, true];
+                    if ok_steps.len() > 1 {
+                        let data = ok_slot_collect.borrow_mut().take().unwrap_or_default();
+                        for &pi in &ok_steps {
+                            ctx.step_done[pi] = true;
+                            dispatch_batches(pi, data.clone(), &mut ctx)?;
+                        }
+                    }
+                    if bad_steps.len() > 1 {
+                        let data = bad_slot_collect.borrow_mut().take().unwrap_or_default();
+                        for &pi in &bad_steps {
+                            ctx.step_done[pi] = true;
+                            dispatch_batches(pi, data.clone(), &mut ctx)?;
+                        }
                     }
                 }
-                if bad_steps.len() > 1 {
-                    let data = bad_slot_collect.borrow_mut().take().unwrap_or_default();
-                    for &pi in &bad_steps {
-                        ctx.step_done[pi] = true;
-                        dispatch_batches(pi, data.clone(), &mut ctx)?;
+                Op::Summarize(j, keys, aggs) => {
+                    let up = ctx.input_batches(*j, i)?;
+                    let pcols: Vec<usize> = needed_people
+                        .get(&i)
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default();
+                    let res = exec_summarize_batches(
+                        &up,
+                        &eff_tys[*j],
+                        &eff_tys[i],
+                        keys,
+                        aggs,
+                        pcols,
+                        batch_size,
+                    )?;
+                    drop(up);
+                    let batches = res.batches.clone();
+                    if let Some(slot) = &summary_slots[i] {
+                        *slot.borrow_mut() = Some(res);
                     }
+                    dispatch_batches(i, batches, &mut ctx)?;
                 }
-            }
-            Op::Summarize(j, keys, aggs) => {
-                let up = ctx.input_batches(*j, i)?;
-                let pcols: Vec<usize> = needed_people
-                    .get(&i)
-                    .map(|s| s.iter().copied().collect())
-                    .unwrap_or_default();
-                let res = exec_summarize_batches(
-                    &up,
-                    &eff_tys[*j],
-                    &eff_tys[i],
-                    keys,
-                    aggs,
-                    pcols,
-                    batch_size,
-                )?;
-                drop(up);
-                let batches = res.batches.clone();
-                if let Some(slot) = &summary_slots[i] {
-                    *slot.borrow_mut() = Some(res);
+                Op::Groups(j, ..) | Op::Cells(j, ..) => {
+                    let batches = exec_suppress_batches(
+                        p,
+                        &eff_tys,
+                        i,
+                        *j,
+                        summary_slots[*j].as_ref(),
+                        batch_size,
+                    )?;
+                    let more_suppress = ctx.step_consumers[*j].iter().any(|&c| {
+                        c != i
+                            && !ctx.step_done[c]
+                            && matches!(p.plans[c].1, Op::Groups(..) | Op::Cells(..))
+                    });
+                    if !more_suppress && let Some(slot) = &summary_slots[*j] {
+                        *slot.borrow_mut() = None;
+                    }
+                    dispatch_batches(i, batches, &mut ctx)?;
                 }
-                dispatch_batches(i, batches, &mut ctx)?;
-            }
-            Op::Groups(j, ..) | Op::Cells(j, ..) => {
-                let batches = exec_suppress_batches(
-                    p,
-                    &eff_tys,
-                    i,
-                    *j,
-                    summary_slots[*j].as_ref(),
-                    batch_size,
-                )?;
-                let more_suppress = ctx.step_consumers[*j].iter().any(|&c| {
-                    c != i
-                        && !ctx.step_done[c]
-                        && matches!(p.plans[c].1, Op::Groups(..) | Op::Cells(..))
-                });
-                if !more_suppress && let Some(slot) = &summary_slots[*j] {
-                    *slot.borrow_mut() = None;
+                Op::Sort(j, order) => {
+                    let up = ctx.input_batches(*j, i)?;
+                    let out = eval_sort(&up, &eff_tys[*j], order, batch_size)?;
+                    drop(up);
+                    dispatch_batches(i, out, &mut ctx)?;
                 }
-                dispatch_batches(i, batches, &mut ctx)?;
+                Op::Shuffle(j) => {
+                    let up = ctx.input_batches(*j, i)?;
+                    let out = host.shuffle(i, &up, &eff_tys[*j], batch_size)?;
+                    drop(up);
+                    dispatch_batches(i, out, &mut ctx)?;
+                }
+                Op::Window(j, names, orders, wins) => {
+                    let up = ctx.input_batches(*j, i)?;
+                    let out = eval_window(
+                        &up,
+                        &eff_tys[*j],
+                        &eff_tys[i],
+                        names,
+                        orders,
+                        wins,
+                        batch_size,
+                    )?;
+                    drop(up);
+                    dispatch_batches(i, out, &mut ctx)?;
+                }
+                Op::Wider(j, name, val, cols) => {
+                    let up = ctx.input_batches(*j, i)?;
+                    let out =
+                        eval_wider(&up, &eff_tys[*j], &eff_tys[i], name, val, cols, batch_size)?;
+                    drop(up);
+                    dispatch_batches(i, out, &mut ctx)?;
+                }
+                Op::Join(kind, a, b, keys) => {
+                    let left = ctx.input_batches(*a, i)?;
+                    let right = if a == b {
+                        Rc::clone(&left)
+                    } else {
+                        ctx.input_batches(*b, i)?
+                    };
+                    let idx = RightJoinIndex::build(
+                        *kind,
+                        right,
+                        &eff_tys[*a],
+                        &eff_tys[*b],
+                        &eff_tys[i],
+                        keys,
+                        batch_size,
+                    )?;
+                    let out = idx.probe(&left)?;
+                    drop(idx);
+                    drop(left);
+                    dispatch_batches(i, out, &mut ctx)?;
+                }
+                Op::Union(a, b) => {
+                    let left = ctx.input_batches(*a, i)?;
+                    let right = if a == b {
+                        Rc::clone(&left)
+                    } else {
+                        ctx.input_batches(*b, i)?
+                    };
+                    dispatch_batches(i, combine_union_batches(left, right), &mut ctx)?;
+                }
+                op if is_stream_unary(op) => {
+                    let parent = op.parents()[0];
+                    let up = ctx.input_batches(parent, i)?;
+                    let stage = build_unary_stage(
+                        op,
+                        &eff_tys[parent],
+                        &eff_tys[i],
+                        ctx.mac_lookup(),
+                        batch_size,
+                    )?;
+                    let next = ctx.build_downstream(i, 0)?;
+                    let consumer = ChainConsumer::wrap_located(
+                        stage.into_iter().map(|s| (Some(i), s)).collect(),
+                        next,
+                    );
+                    push_batches_through(&up, consumer)?;
+                }
+                _ => return Err(VmError::Code(Code::Invalid)),
             }
-            Op::Sort(j, order) => {
-                let up = ctx.input_batches(*j, i)?;
-                let out = eval_sort(&up, &eff_tys[*j], order, batch_size)?;
-                drop(up);
-                dispatch_batches(i, out, &mut ctx)?;
-            }
-            Op::Shuffle(j) => {
-                let up = ctx.input_batches(*j, i)?;
-                let out = host.shuffle(i, &up, &eff_tys[*j], batch_size)?;
-                drop(up);
-                dispatch_batches(i, out, &mut ctx)?;
-            }
-            Op::Window(j, names, orders, wins) => {
-                let up = ctx.input_batches(*j, i)?;
-                let out = eval_window(
-                    &up,
-                    &eff_tys[*j],
-                    &eff_tys[i],
-                    names,
-                    orders,
-                    wins,
-                    batch_size,
-                )?;
-                drop(up);
-                dispatch_batches(i, out, &mut ctx)?;
-            }
-            Op::Wider(j, name, val, cols) => {
-                let up = ctx.input_batches(*j, i)?;
-                let out = eval_wider(&up, &eff_tys[*j], &eff_tys[i], name, val, cols, batch_size)?;
-                drop(up);
-                dispatch_batches(i, out, &mut ctx)?;
-            }
-            Op::Join(kind, a, b, keys) => {
-                let left = ctx.input_batches(*a, i)?;
-                let right = if a == b {
-                    Rc::clone(&left)
-                } else {
-                    ctx.input_batches(*b, i)?
-                };
-                let idx = RightJoinIndex::build(
-                    *kind,
-                    right,
-                    &eff_tys[*a],
-                    &eff_tys[*b],
-                    &eff_tys[i],
-                    keys,
-                    batch_size,
-                )?;
-                let out = idx.probe(&left)?;
-                drop(idx);
-                drop(left);
-                dispatch_batches(i, out, &mut ctx)?;
-            }
-            Op::Union(a, b) => {
-                let left = ctx.input_batches(*a, i)?;
-                let right = if a == b {
-                    Rc::clone(&left)
-                } else {
-                    ctx.input_batches(*b, i)?
-                };
-                dispatch_batches(i, combine_union_batches(left, right), &mut ctx)?;
-            }
-            op if is_stream_unary(op) => {
-                let parent = op.parents()[0];
-                let up = ctx.input_batches(parent, i)?;
-                let stage = build_unary_stage(
-                    op,
-                    &eff_tys[parent],
-                    &eff_tys[i],
-                    ctx.mac_lookup(),
-                    batch_size,
-                )?;
-                let next = ctx.build_downstream(i, 0)?;
-                let consumer = ChainConsumer::wrap(stage.into_iter().collect(), next);
-                push_batches_through(&up, consumer)?;
-            }
-            _ => return Err(VmError::Code(Code::Invalid)),
-        }
+            Ok(())
+        })();
+        step_res.map_err(|e| e.at_step(i))?;
     }
 
     for (si, cell) in sink_cells.into_iter().enumerate() {
         let _ = sink_done[si];
         if let Some(w) = cell.writer.borrow_mut().take() {
-            w.finish()?;
+            w.finish().map_err(|e| e.at_sink(&p.sinks[si].name))?;
         }
     }
     Ok(())
@@ -343,7 +353,8 @@ fn dispatch_batches(
                 &ctx.p.sinks[si].ty.1,
                 &ctx.sink_cells[si].writer,
                 &batches,
-            )?;
+            )
+            .map_err(|e| e.at_sink(&ctx.p.sinks[si].name))?;
         }
     }
     if ctx.has_batch_consumer(step, None) {
@@ -385,7 +396,7 @@ impl BuildCtx<'_> {
         step: usize,
         depth: usize,
     ) -> Result<Box<dyn BatchConsumer>, VmError> {
-        let mut stages: Vec<UnaryStage> = Vec::new();
+        let mut stages: Vec<(Option<usize>, UnaryStage)> = Vec::new();
         let mut cur = step;
         loop {
             self.step_done[cur] = true;
@@ -420,7 +431,7 @@ impl BuildCtx<'_> {
                     self.mac_lookup(),
                     self.batch_size,
                 )? {
-                    stages.push(stage);
+                    stages.push((Some(next_pi), stage));
                 }
                 cur = next_pi;
                 continue;
@@ -434,6 +445,7 @@ impl BuildCtx<'_> {
             if !self.sink_done[si] {
                 self.sink_done[si] = true;
                 branches.push(make_sink_consumer(
+                    self.p.sinks[si].name.clone(),
                     &self.eff_tys[cur],
                     &self.p.sinks[si].ty.1,
                     Rc::clone(&self.sink_cells[si].writer),
@@ -465,7 +477,10 @@ impl BuildCtx<'_> {
                         self.batch_size,
                     )?;
                     let inner = self.build_downstream(next_pi, depth + 1)?;
-                    branches.push(ChainConsumer::wrap(stage.into_iter().collect(), inner));
+                    branches.push(ChainConsumer::wrap_located(
+                        stage.into_iter().map(|s| (Some(next_pi), s)).collect(),
+                        inner,
+                    ));
                 } else if let Op::Summarize(_, keys, aggs) = next_op {
                     self.step_done[next_pi] = true;
                     let pcols: Vec<usize> = self
@@ -491,6 +506,7 @@ impl BuildCtx<'_> {
                             if !self.sink_done[si] {
                                 self.sink_done[si] = true;
                                 sink_branches.push(make_sink_consumer(
+                                    self.p.sinks[si].name.clone(),
                                     &self.eff_tys[next_pi],
                                     &self.p.sinks[si].ty.1,
                                     Rc::clone(&self.sink_cells[si].writer),
@@ -512,7 +528,12 @@ impl BuildCtx<'_> {
                     } else {
                         Some(self.build_downstream(next_pi, depth + 1)?)
                     };
-                    branches.push(Box::new(SummarizeConsumer::new(st, summary_slot, next_opt)));
+                    branches.push(Box::new(SummarizeConsumer::new(
+                        st,
+                        summary_slot,
+                        next_opt,
+                        Some(next_pi),
+                    )));
                 } else {
                     branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
                         &self.mat_slots[cur],
@@ -527,7 +548,7 @@ impl BuildCtx<'_> {
             1 => branches.remove(0),
             _ => Box::new(TeeConsumer { branches }),
         };
-        Ok(ChainConsumer::wrap(stages, tail))
+        Ok(ChainConsumer::wrap_located(stages, tail))
     }
 }
 

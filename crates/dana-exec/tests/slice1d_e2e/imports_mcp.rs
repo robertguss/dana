@@ -5,7 +5,6 @@ use dana_core::frontend::json::{self, Json};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_exec::mcp::McpConfig;
 use dana_exec::mcp::rpc::serve_stdio;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
@@ -419,7 +418,10 @@ test "mcp params" {
             Json::String(s) => Some(s.as_str()),
             _ => None,
         });
-        if matches!(name, Some("check" | "explain" | "test")) {
+        if matches!(
+            name,
+            Some("check" | "explain" | "test" | "column_lineage" | "quarantine_stub")
+        ) {
             let props = t
                 .obj_get("inputSchema")
                 .and_then(|s| s.obj_get("properties"))
@@ -442,7 +444,8 @@ test "mcp params" {
 
     let (exp_txt, exp_err) = extract_tool_text(&replies[4])?;
     assert!(!exp_err, "{exp_txt}");
-    assert!(exp_txt.contains("sources:"), "{exp_txt}");
+    let exp_json = json::parse(exp_txt)?;
+    assert!(exp_json.obj_get("sources").is_some(), "{exp_txt}");
 
     let (tst_ok, tst_err) = extract_tool_text(&replies[5])?;
     assert!(!tst_err, "{tst_ok}");
@@ -520,14 +523,7 @@ test "mcp params" {
         b"file \"items.csv\" {\n  row []\n  order []\n  id: bigint []\n  price: numeric []\n  key(.id)\n}\n",
     )
     .map_err(|e| e.to_string())?;
-    let inproc_cfg = McpConfig::new(
-        ws.clone(),
-        policy,
-        Some(lock),
-        None,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )?;
+    let inproc_cfg = McpConfig::new(ws.clone(), policy, Some(lock))?;
     let mut inproc_out = Vec::new();
     let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test","arguments":{"file":"jobs/report.dana","params":{"threshold":"10.00"}}}}"#;
     serve_stdio(

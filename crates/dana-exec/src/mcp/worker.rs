@@ -19,6 +19,7 @@ use std::{
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_PARAMS: usize = 256;
+const MAX_WORKER_OPTIONS: usize = 16;
 const MAX_WORKER_ALIASES: usize = MAX_IMPORT_FILES * 4;
 #[cfg(target_os = "linux")]
 const VIRTUAL_MEMORY_KIB: usize = 512 * 1024;
@@ -29,6 +30,7 @@ const FILE: u8 = 3;
 const ALIAS: u8 = 4;
 const PARAM: u8 = 5;
 const DONE: u8 = 6;
+const OPTION: u8 = 7;
 const WORKER_SAFE_ENV_KEYS: [&str; 7] = [
     "PATH",
     "LD_LIBRARY_PATH",
@@ -44,6 +46,8 @@ pub(super) enum CompileTool {
     Check,
     Explain,
     Test,
+    ColumnLineage,
+    QuarantineStub,
 }
 
 impl CompileTool {
@@ -52,6 +56,8 @@ impl CompileTool {
             Self::Check => "check",
             Self::Explain => "explain",
             Self::Test => "test",
+            Self::ColumnLineage => "column_lineage",
+            Self::QuarantineStub => "quarantine_stub",
         }
     }
 }
@@ -109,6 +115,7 @@ impl CompileWorker {
         tool: CompileTool,
         bundle: &SourceBundle,
         params: &BTreeMap<String, String>,
+        options: &BTreeMap<String, String>,
     ) -> Result<Result<String, String>, WorkerError> {
         let mut payload = Vec::new();
         for (path, bytes) in &bundle.files {
@@ -121,6 +128,10 @@ impl CompileWorker {
         }
         for (k, v) in params {
             write_pair_record(&mut payload, PARAM, k.as_bytes(), v.as_bytes())
+                .map_err(|_| WorkerError::Io)?;
+        }
+        for (k, v) in options {
+            write_pair_record(&mut payload, OPTION, k.as_bytes(), v.as_bytes())
                 .map_err(|_| WorkerError::Io)?;
         }
         write_record(&mut payload, DONE, bundle.entry.as_bytes()).map_err(|_| WorkerError::Io)?;
@@ -280,6 +291,8 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
         [arg] if arg == "check" => CompileTool::Check,
         [arg] if arg == "explain" => CompileTool::Explain,
         [arg] if arg == "test" => CompileTool::Test,
+        [arg] if arg == "column_lineage" => CompileTool::ColumnLineage,
+        [arg] if arg == "quarantine_stub" => CompileTool::QuarantineStub,
         _ => return Err("invalid compiler worker command".into()),
     };
     let mut stdin = io::stdin().lock();
@@ -288,6 +301,7 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut params: BTreeMap<String, String> = BTreeMap::new();
+    let mut options: BTreeMap<String, String> = BTreeMap::new();
     let mut remaining = MAX_CONFIG_BYTES;
     let entry = loop {
         let mut header = [0; 5];
@@ -337,6 +351,15 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid UTF-8 param value in worker input")?;
                 params.insert(name, val);
             }
+            OPTION => {
+                if options.len() >= MAX_WORKER_OPTIONS {
+                    return Err("too many options in compiler worker input".into());
+                }
+                let (name, val_bytes) = decode_pair(&data)?;
+                let val = String::from_utf8(val_bytes)
+                    .map_err(|_| "invalid UTF-8 option value in worker input")?;
+                options.insert(name, val);
+            }
             DONE => {
                 let entry = String::from_utf8(data)
                     .map_err(|_| "invalid UTF-8 entry path in worker input")?;
@@ -351,7 +374,7 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
     let bundle = SourceBundle::multi(entry, files, aliases);
     let policy = intersect_policies(&policies);
     let (mut status, mut text) =
-        match compile_bundle(tool, &bundle, &params, &policy, lock.as_ref()) {
+        match compile_bundle(tool, &bundle, &params, &options, &policy, lock.as_ref()) {
             Ok(text) => (0, text),
             Err(text) => (1, text),
         };
@@ -403,15 +426,11 @@ mod tests {
     fn broker_returns_a_request_error_after_worker_exit_and_keeps_serving() -> Result<(), String> {
         use crate::mcp::McpConfig;
         use dana_core::{frontend::json, host::policy::Policy};
-        use std::collections::BTreeMap;
 
         let mut cfg = McpConfig::new(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
             Policy::default(),
             None,
-            None,
-            BTreeMap::new(),
-            BTreeMap::new(),
         )?;
         cfg.worker = Some(CompileWorker::new(PathBuf::from("/bin/false")));
         let input = concat!(

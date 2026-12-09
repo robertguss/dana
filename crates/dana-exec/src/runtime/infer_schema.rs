@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::runtime::args::load_host_policy_and_lock;
+use dana_core::discover::catalog::entry_tags_within_grant;
 use dana_core::frontend::format_source;
 use dana_core::frontend::lexer::{TokenKind, lex};
 use dana_core::frontend::resolve::BUILTIN_TAGS;
@@ -198,15 +199,6 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
 
     let raw_schema = render_schema_from_entry(&name, &custom_tags, entry);
     format_source(raw_schema.as_bytes()).map_err(|d| d.render(Some(&raw_schema)))
-}
-
-fn entry_tags_within_grant(entry: &EntryLock, allowed: &BTreeSet<String>) -> bool {
-    entry.row.iter().all(|t| allowed.contains(t))
-        && entry.order.iter().all(|t| allowed.contains(t))
-        && entry
-            .columns
-            .iter()
-            .all(|c| c.tags.iter().all(|t| allowed.contains(t)))
 }
 
 fn collect_custom_tags(entry: &EntryLock) -> Vec<String> {

@@ -232,23 +232,14 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
     assert!(!root.join("public/monthly.csv").exists());
     assert!(!root.join("private/notes.csv").exists());
 
-    let mcp_cfg = McpConfig::new(
-        ws.clone(),
-        full_policy,
-        Some(lock),
-        Some(root.clone()),
-        BTreeMap::new(),
-        secret_files,
-    )?;
-    for tool in ["check", "explain", "dry_run"] {
+    let mcp_cfg = McpConfig::new(ws.clone(), full_policy, Some(lock))?;
+    for tool in ["check", "explain", "column_lineage", "quarantine_stub"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "release.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("release-mcp-{tool}"), &txt, &sentinels);
         assert_no_host_paths(&format!("release-mcp-{tool}"), &txt, &host_paths);
-        if tool == "dry_run" {
-            assert_eq!(txt, PROTECTED_DRY_RUN_ACK);
-        }
     }
+    let _ = secret_files;
     assert!(!root.join("public/monthly.csv").exists());
     assert!(!root.join("private/notes.csv").exists());
 
