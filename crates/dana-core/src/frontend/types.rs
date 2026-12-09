@@ -17,9 +17,40 @@ use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_metrics, term_literal_bytes};
 #[cfg(test)]
 use budget::{MAX_EXPR_BYTES, MAX_EXPR_NODES, MAX_PROGRAM_IR_BYTES, MAX_PROGRAM_IR_NODES};
 use methods::{
-    lower_bucket, lower_call, lower_coarsen, lower_method, lower_to_decimal, lower_try_parse,
-    lower_validate_token,
+    lower_bucket, lower_call, lower_coarsen, lower_let, lower_method, lower_to_decimal,
+    lower_try_parse, lower_validate_token,
 };
+
+pub(super) enum VarScope<'a> {
+    Root(&'a BTreeMap<String, LoweredArg>),
+    Frame {
+        parent: &'a VarScope<'a>,
+        bindings: &'a BTreeMap<String, LoweredArg>,
+    },
+}
+
+impl VarScope<'_> {
+    pub(super) fn get(&self, name: &str) -> Option<&LoweredArg> {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Root(map) => return map.get(name),
+                Self::Frame { parent, bindings } => {
+                    if let Some(v) = bindings.get(name) {
+                        return Some(v);
+                    }
+                    cur = parent;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LowerEnv<'a> {
+    pub(super) ctx: &'a ExprLowerCtx<'a>,
+    pub(super) scope: &'a VarScope<'a>,
+}
 
 pub struct ExprLowerCtx<'a> {
     pub fields: &'a [Field],
@@ -104,8 +135,13 @@ pub fn check_all_fns(
             bytes: 0,
             modular_fn_check: true,
         };
+        let scope = VarScope::Root(&vars);
+        let env = LowerEnv {
+            ctx: &ctx,
+            scope: &scope,
+        };
         let mut body =
-            lower_res(&f.body, Some(f.ret.base), &ctx, &mut budget).map_err(Diagnostic::from)?;
+            lower_res(&f.body, Some(f.ret.base), env, &mut budget).map_err(Diagnostic::from)?;
         if body.ty.base != f.ret.base {
             return Err(Diagnostic::new(
                 "E0102",
@@ -219,7 +255,9 @@ fn lower_expr_inner(
         bytes: 0,
         modular_fn_check: false,
     };
-    let lowered = lower_res(expr, ctx_base, ctx, &mut budget).map_err(Diagnostic::from)?;
+    let scope = VarScope::Root(ctx.vars);
+    let env = LowerEnv { ctx, scope: &scope };
+    let lowered = lower_res(expr, ctx_base, env, &mut budget).map_err(Diagnostic::from)?;
     expanded_metrics(&lowered, expr.span)?;
     Ok(lowered)
 }
@@ -227,7 +265,7 @@ fn lower_expr_inner(
 fn lower_res(
     expr: &Expr,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     if budget.depth >= MAX_EXPR_DEPTH {
@@ -237,9 +275,9 @@ fn lower_res(
             "expression exceeds maximum static depth",
         )));
     }
-    budget.charge(ctx.ir_budget, 1, expr.span)?;
+    budget.charge(env.ctx.ir_budget, 1, expr.span)?;
     budget.depth += 1;
-    let res = lower_res_step(expr, ctx_base, ctx, budget);
+    let res = lower_res_step(expr, ctx_base, env, budget);
     budget.depth -= 1;
     res
 }
@@ -247,18 +285,24 @@ fn lower_res(
 fn lower_res_step(
     expr: &Expr,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
+    let ctx = env.ctx;
     match &expr.kind {
-        ExprKind::Paren(inner) => lower_res(inner, ctx_base, ctx, budget),
+        ExprKind::Paren(inner) => lower_res(inner, ctx_base, env, budget),
         ExprKind::Lit(lit) => {
             let ir = lower_lit(lit, false, expr.span, ctx_base)?;
             budget.charge_bytes(ctx.ir_budget, term_literal_bytes(&ir.term), expr.span)?;
             Ok(ir)
         }
+        ExprKind::Const(val) => {
+            let ir = make_expr(val.0, Term::Lit(val.clone()));
+            budget.charge_bytes(ctx.ir_budget, term_literal_bytes(&ir.term), expr.span)?;
+            Ok(ir)
+        }
         ExprKind::Var(name) => {
-            let arg = ctx.vars.get(name).ok_or_else(|| {
+            let arg = env.scope.get(name).ok_or_else(|| {
                 Diagnostic::new(
                     "E0101",
                     Some(expr.span),
@@ -269,6 +313,7 @@ fn lower_res_step(
             budget.charge_bytes(ctx.ir_budget, arg.bytes, expr.span)?;
             Ok(arg.expr.clone())
         }
+        ExprKind::Let(..) => lower_let(expr, ctx_base, env, budget),
         ExprKind::Field(name) => {
             let f = ctx.fields.iter().find(|f| f.name == *name).ok_or_else(|| {
                 LowerErr::Diag(Diagnostic::new(
@@ -286,9 +331,9 @@ fn lower_res_step(
                 term: Term::Field(name.clone()),
             })
         }
-        ExprKind::Call(name, args) => lower_call(name, args, expr.span, ctx, budget),
+        ExprKind::Call(name, args) => lower_call(name, args, expr.span, env, budget),
         ExprKind::If(c, a, b) => {
-            let cond = lower_res(c, Some(Base::Bool), ctx, budget)?;
+            let cond = lower_res(c, Some(Base::Bool), env, budget)?;
             if cond.ty != (ScalarTy::required(Base::Bool)) {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -296,7 +341,7 @@ fn lower_res_step(
                     "if condition must be required Bool",
                 )));
             }
-            let (then_e, else_e) = lower_pair(a, b, ctx_base, ctx, budget)?;
+            let (then_e, else_e) = lower_pair(a, b, ctx_base, env, budget)?;
             if then_e.ty.base != else_e.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -323,7 +368,7 @@ fn lower_res_step(
             budget.charge_bytes(ctx.ir_budget, text_bytes, expr.span)?;
             let mut ir_parts = Vec::with_capacity(parts.len());
             for (e, suffix) in parts {
-                let lowered = lower_res(e, None, ctx, budget)?;
+                let lowered = lower_res(e, None, env, budget)?;
                 ir_parts.push((lowered, suffix.clone()));
             }
             Ok(make_expr(
@@ -331,12 +376,12 @@ fn lower_res_step(
                 Term::Interpolate(prefix.clone(), ir_parts),
             ))
         }
-        ExprKind::Bucket(inner, w) => lower_bucket(inner, w, ctx, budget),
-        ExprKind::Coarsen(inner) => lower_coarsen(inner, ctx, budget),
-        ExprKind::ValidateToken(inner) => lower_validate_token(inner, ctx, budget),
-        ExprKind::ToDecimal(inner) => lower_to_decimal(inner, ctx, budget),
-        ExprKind::TryParse(base, inner) => lower_try_parse(*base, inner, ctx, budget),
-        ExprKind::Method(recv, method) => lower_method(recv, method, ctx, budget),
+        ExprKind::Bucket(inner, w) => lower_bucket(inner, w, env, budget),
+        ExprKind::Coarsen(inner) => lower_coarsen(inner, env, budget),
+        ExprKind::ValidateToken(inner) => lower_validate_token(inner, env, budget),
+        ExprKind::ToDecimal(inner) => lower_to_decimal(inner, env, budget),
+        ExprKind::TryParse(base, inner) => lower_try_parse(*base, inner, env, budget),
+        ExprKind::Method(recv, method) => lower_method(recv, method, env, budget),
         ExprKind::Un(UnOp::Neg, inner) => {
             let hint = ctx_base.filter(|base| {
                 matches!(
@@ -349,7 +394,7 @@ fn lower_res_step(
             {
                 return lower_lit(lit, true, expr.span, hint);
             }
-            let x = lower_res(inner, hint, ctx, budget)?;
+            let x = lower_res(inner, hint, env, budget)?;
             if !matches!(
                 x.ty.base,
                 Base::Int | Base::Decimal | Base::Float | Base::Duration
@@ -363,7 +408,7 @@ fn lower_res_step(
             Ok(make_expr(x.ty, Term::Un(Unary::Neg, Box::new(x))))
         }
         ExprKind::Un(UnOp::Not, inner) => {
-            let x = lower_res(inner, Some(Base::Bool), ctx, budget)?;
+            let x = lower_res(inner, Some(Base::Bool), env, budget)?;
             if x.ty.base != Base::Bool {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -373,7 +418,7 @@ fn lower_res_step(
             }
             Ok(make_expr(x.ty, Term::Un(Unary::Not, Box::new(x))))
         }
-        ExprKind::Bin(op, a, b) => lower_bin(*op, a, b, expr.span, ctx_base, ctx, budget),
+        ExprKind::Bin(op, a, b) => lower_bin(*op, a, b, expr.span, ctx_base, env, budget),
     }
 }
 
@@ -414,22 +459,22 @@ fn lower_pair(
     a: &Expr,
     b: &Expr,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<(IrExpr, IrExpr), LowerErr> {
     if let Some(base) = ctx_base {
-        let la = lower_res(a, Some(base), ctx, budget)?;
-        let lb = lower_res(b, Some(base), ctx, budget)?;
+        let la = lower_res(a, Some(base), env, budget)?;
+        let lb = lower_res(b, Some(base), env, budget)?;
         return Ok((la, lb));
     }
-    match lower_res(a, None, ctx, budget) {
+    match lower_res(a, None, env, budget) {
         Ok(la) => {
-            let lb = lower_res(b, Some(la.ty.base), ctx, budget)?;
+            let lb = lower_res(b, Some(la.ty.base), env, budget)?;
             Ok((la, lb))
         }
         Err(LowerErr::AmbiguousNone(_)) => {
-            let lb = lower_res(b, None, ctx, budget)?;
-            let la = lower_res(a, Some(lb.ty.base), ctx, budget)?;
+            let lb = lower_res(b, None, env, budget)?;
+            let la = lower_res(a, Some(lb.ty.base), env, budget)?;
             Ok((la, lb))
         }
         Err(err) => Err(err),
@@ -442,13 +487,13 @@ fn lower_bin(
     b: &Expr,
     span: Span,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     match op {
         BinOp::And | BinOp::Or => {
-            let la = lower_res(a, Some(Base::Bool), ctx, budget)?;
-            let lb = lower_res(b, Some(Base::Bool), ctx, budget)?;
+            let la = lower_res(a, Some(Base::Bool), env, budget)?;
+            let lb = lower_res(b, Some(Base::Bool), env, budget)?;
             if la.ty != (ScalarTy::required(Base::Bool))
                 || lb.ty != (ScalarTy::required(Base::Bool))
             {
@@ -469,7 +514,7 @@ fn lower_bin(
             ))
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let (la, lb) = lower_pair(a, b, None, ctx, budget)?;
+            let (la, lb) = lower_pair(a, b, None, env, budget)?;
             if la.ty.base != lb.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -497,12 +542,12 @@ fn lower_bin(
                 Term::Bin(ir_op, Box::new(la), Box::new(lb)),
             ))
         }
-        BinOp::Add => lower_add(a, b, span, ctx_base, ctx, budget),
-        BinOp::Sub => lower_sub(a, b, span, ctx_base, ctx, budget),
+        BinOp::Add => lower_add(a, b, span, ctx_base, env, budget),
+        BinOp::Sub => lower_sub(a, b, span, ctx_base, env, budget),
         BinOp::Mul | BinOp::Div => {
             let hint =
                 ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal | Base::Float));
-            let (la, lb) = lower_pair(a, b, hint, ctx, budget)?;
+            let (la, lb) = lower_pair(a, b, hint, env, budget)?;
             if !matches!(la.ty.base, Base::Int | Base::Decimal | Base::Float)
                 || la.ty.base != lb.ty.base
             {
@@ -530,7 +575,7 @@ fn lower_bin(
         }
         BinOp::Mod => {
             let hint = ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal));
-            let (la, lb) = lower_pair(a, b, hint, ctx, budget)?;
+            let (la, lb) = lower_pair(a, b, hint, env, budget)?;
             if !matches!(la.ty.base, Base::Int | Base::Decimal) || la.ty.base != lb.ty.base {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -550,7 +595,7 @@ fn lower_bin(
             ))
         }
         BinOp::Coalesce => {
-            let (la, lb) = lower_pair(a, b, ctx_base, ctx, budget)?;
+            let (la, lb) = lower_pair(a, b, ctx_base, env, budget)?;
             if !la.ty.nullable {
                 return Err(LowerErr::Diag(Diagnostic::new(
                     "E0102",
@@ -581,7 +626,7 @@ fn lower_add(
     b: &Expr,
     span: Span,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     let (la, lb) = match ctx_base {
@@ -599,23 +644,23 @@ fn lower_add(
                 x => x,
             };
             (
-                lower_res(a, Some(out), ctx, budget)?,
-                lower_res(b, Some(b_hint), ctx, budget)?,
+                lower_res(a, Some(out), env, budget)?,
+                lower_res(b, Some(b_hint), env, budget)?,
             )
         }
-        _ => match lower_res(a, None, ctx, budget) {
+        _ => match lower_res(a, None, env, budget) {
             Ok(la) => {
                 let b_hint = match la.ty.base {
                     Base::Date => Some(Base::Int),
                     Base::Timestamp => Some(Base::Duration),
                     x => Some(x),
                 };
-                let lb = lower_res(b, b_hint, ctx, budget)?;
+                let lb = lower_res(b, b_hint, env, budget)?;
                 (la, lb)
             }
             Err(LowerErr::AmbiguousNone(_)) => {
-                let lb = lower_res(b, None, ctx, budget)?;
-                let la = lower_res(a, Some(lb.ty.base), ctx, budget)?;
+                let lb = lower_res(b, None, env, budget)?;
+                let la = lower_res(a, Some(lb.ty.base), env, budget)?;
                 (la, lb)
             }
             Err(err) => return Err(err),
@@ -650,23 +695,23 @@ fn lower_sub(
     b: &Expr,
     span: Span,
     ctx_base: Option<Base>,
-    ctx: &ExprLowerCtx<'_>,
+    env: LowerEnv<'_>,
     budget: &mut LowerBudget,
 ) -> Result<IrExpr, LowerErr> {
     let (la, lb) = match ctx_base {
         Some(out @ (Base::Decimal | Base::Float)) => (
-            lower_res(a, Some(out), ctx, budget)?,
-            lower_res(b, Some(out), ctx, budget)?,
+            lower_res(a, Some(out), env, budget)?,
+            lower_res(b, Some(out), env, budget)?,
         ),
         Some(Base::Date) => (
-            lower_res(a, Some(Base::Date), ctx, budget)?,
-            lower_res(b, Some(Base::Int), ctx, budget)?,
+            lower_res(a, Some(Base::Date), env, budget)?,
+            lower_res(b, Some(Base::Int), env, budget)?,
         ),
         Some(Base::Timestamp) => (
-            lower_res(a, Some(Base::Timestamp), ctx, budget)?,
-            lower_res(b, Some(Base::Duration), ctx, budget)?,
+            lower_res(a, Some(Base::Timestamp), env, budget)?,
+            lower_res(b, Some(Base::Duration), env, budget)?,
         ),
-        _ => match lower_res(a, None, ctx, budget) {
+        _ => match lower_res(a, None, env, budget) {
             Ok(la) => {
                 let b_hint = match (la.ty.base, ctx_base) {
                     (Base::Date, Some(Base::Int)) => Some(Base::Date),
@@ -675,12 +720,12 @@ fn lower_sub(
                     (Base::Timestamp, _) => None,
                     (x, _) => Some(x),
                 };
-                let lb = lower_res(b, b_hint, ctx, budget)?;
+                let lb = lower_res(b, b_hint, env, budget)?;
                 (la, lb)
             }
             Err(LowerErr::AmbiguousNone(_)) => {
-                let lb = lower_res(b, None, ctx, budget)?;
-                let la = lower_res(a, Some(lb.ty.base), ctx, budget)?;
+                let lb = lower_res(b, None, env, budget)?;
+                let la = lower_res(a, Some(lb.ty.base), env, budget)?;
                 (la, lb)
             }
             Err(err) => return Err(err),

@@ -194,6 +194,7 @@ allow export file \"out/declassified.csv\" [pii, ferpa, financial]\n";
         root: Some(root.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -247,6 +248,7 @@ allow export file \"out/overwritten.csv\" [pii, ferpa, financial]\n";
         root: Some(root.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -292,6 +294,7 @@ allow export file \"out/overwritten_sorted.csv\" [pii, ferpa, financial]\n";
         root: Some(root.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
     };
@@ -370,6 +373,7 @@ table "items" {
         root: None,
         db_bindings,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };

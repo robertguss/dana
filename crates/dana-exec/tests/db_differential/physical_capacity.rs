@@ -224,6 +224,7 @@ sink one = db_upsert(Store, "dest", key: .id, allows: []) from s
         root: None,
         db_bindings: BTreeMap::from([("Store".into(), path.clone()), ("Alias".into(), path)]),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };
@@ -323,6 +324,7 @@ fn sqlite_non_strict_invalid_cell_fails_under_pushed_count_and_vm() -> Result<()
         root: None,
         db_bindings: BTreeMap::from([("Store".into(), db_path.to_string_lossy().into_owned())]),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };
@@ -401,6 +403,7 @@ fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<()
         root: None,
         db_bindings: BTreeMap::from([("Store".into(), db_path.to_string_lossy().into_owned())]),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
     };

@@ -5,7 +5,9 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::rel::eval_shuffle_checked;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, VmError, execute_live_program};
-use dana_core::frontend::{Diagnostic, TestSummary, check_source};
+use dana_core::frontend::{
+    BundleDiagnostic, Diagnostic, SourceBundle, SourceMap, TestSummary, check_bundle,
+};
 use dana_core::host::{lock::SchemaLock, policy::Policy};
 use dana_core::ir::fixtures::reachable;
 use dana_core::ir::{
@@ -16,6 +18,7 @@ use dana_core::oracle::{
     admission::admit, fixtures::table, plan::Rows, scalar::eval_expr, sink::intent,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub enum FixtureBindings<'a> {
@@ -234,7 +237,17 @@ pub fn run_tests(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<TestSummary, Diagnostic> {
-    let unit = check_source(bytes, policy, lock)?;
+    let bundle = SourceBundle::unnamed(bytes.to_vec());
+    run_tests_bundle(&bundle, &BTreeMap::new(), policy, lock).map_err(|e| e.diagnostic)
+}
+
+pub fn run_tests_bundle(
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<TestSummary, BundleDiagnostic> {
+    let unit = check_bundle(bundle, params, policy, lock)?;
     let p = &unit.program;
     let protected = !dana_core::ir::integrity::job_outcome(p).within(&vec![]);
     for test in &p.tests {
@@ -244,7 +257,10 @@ pub fn run_tests(
             } else {
                 format!("test execution failed ({})", Wire::render(&code))
             };
-            Diagnostic::new("E0301", None, message)
+            BundleDiagnostic {
+                diagnostic: Diagnostic::new("E0301", None, message),
+                sources: SourceMap::new(),
+            }
         })?;
     }
     Ok(TestSummary {

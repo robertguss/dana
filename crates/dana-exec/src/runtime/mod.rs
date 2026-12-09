@@ -5,14 +5,17 @@ mod db_session;
 pub mod dry_run;
 pub mod explain;
 pub mod infer_schema;
+pub mod loader;
 mod preflight;
 pub mod schema_sync;
 pub mod sinks;
 
 pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
 pub use args::{
-    RunConfig, load_host_policy_and_lock, parse_dry_run_args, parse_run_args, parse_source_args,
+    RunConfig, SourceArgs, load_host_policy_and_lock, parse_dry_run_args, parse_run_args,
+    parse_source_args,
 };
+pub use loader::load_entry_workspace;
 
 use crate::db::DbBinding;
 use crate::ffi::SecretBuf;
@@ -24,7 +27,7 @@ use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::VmError;
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
-use dana_core::frontend::check_source_with_export;
+use dana_core::frontend::check_bundle_with_export;
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::fixtures::sink_steps;
@@ -37,7 +40,6 @@ use preflight::{
 use sinks::{PendingCommits, RuntimeSinkWriter, SinkOpenCtx};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, Write};
 use std::rc::Rc;
 
@@ -57,13 +59,15 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
 }
 
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
-    let bytes = fs::read(&cfg.file)
-        .map_err(|e| format!("failed to read file {}: {e}", cfg.file.display()))?;
-    let unit = check_source_with_export(&bytes, &cfg.policy, cfg.lock.as_ref(), cfg.allow_export)
-        .map_err(|d| {
-        let txt = std::str::from_utf8(&bytes).ok();
-        d.render(txt)
-    })?;
+    let bundle = load_entry_workspace(&cfg.file)?;
+    let unit = check_bundle_with_export(
+        &bundle,
+        &cfg.params,
+        &cfg.policy,
+        cfg.lock.as_ref(),
+        cfg.allow_export,
+    )
+    .map_err(|d| d.render())?;
 
     let requires_export =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();

@@ -72,6 +72,7 @@ fn uri_parsing_redaction_and_fail_closed_defaults() -> Result<(), Box<dyn std::e
         root: None,
         db_bindings: dbs,
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };

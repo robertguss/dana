@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
-use super::{MAX_WORKSPACE_FILE_BYTES, rpc::MAX_RPC_LINE_BYTES, tools::compile_source};
+use super::{MAX_WORKSPACE_FILE_BYTES, rpc::MAX_RPC_LINE_BYTES, tools::compile_bundle};
 use crate::runtime::HostConfigKind;
+use dana_core::frontend::{SourceBundle, imports::MAX_IMPORT_FILES};
 use dana_core::host::{
     lock::parse_lock,
     policy::{intersect_policies, parse_policy},
 };
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -16,12 +18,17 @@ use std::{
 };
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKER_PARAMS: usize = 256;
+const MAX_WORKER_ALIASES: usize = MAX_IMPORT_FILES * 4;
 #[cfg(target_os = "linux")]
 const VIRTUAL_MEMORY_KIB: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const POLICY: u8 = 0;
 const LOCK: u8 = 1;
-const SOURCE: u8 = 2;
+const FILE: u8 = 3;
+const ALIAS: u8 = 4;
+const PARAM: u8 = 5;
+const DONE: u8 = 6;
 const WORKER_SAFE_ENV_KEYS: [&str; 7] = [
     "PATH",
     "LD_LIBRARY_PATH",
@@ -100,12 +107,30 @@ impl CompileWorker {
     pub(super) fn run(
         &self,
         tool: CompileTool,
-        source: &[u8],
+        bundle: &SourceBundle,
+        params: &BTreeMap<String, String>,
     ) -> Result<Result<String, String>, WorkerError> {
+        let mut payload = Vec::new();
+        for (path, bytes) in &bundle.files {
+            write_pair_record(&mut payload, FILE, path.as_bytes(), bytes)
+                .map_err(|_| WorkerError::Io)?;
+        }
+        for (alias, target) in &bundle.aliases {
+            write_pair_record(&mut payload, ALIAS, alias.as_bytes(), target.as_bytes())
+                .map_err(|_| WorkerError::Io)?;
+        }
+        for (k, v) in params {
+            write_pair_record(&mut payload, PARAM, k.as_bytes(), v.as_bytes())
+                .map_err(|_| WorkerError::Io)?;
+        }
+        write_record(&mut payload, DONE, bundle.entry.as_bytes()).map_err(|_| WorkerError::Io)?;
+        if self.config.len().saturating_add(payload.len()) > MAX_CONFIG_BYTES {
+            return Err(WorkerError::Io);
+        }
         let mut child = spawn_worker_process(&self.exe, tool.arg()).map_err(|_| WorkerError::Io)?;
         let output = supervise(&mut child, TIME_LIMIT, |mut stdin| {
             stdin.write_all(&self.config)?;
-            write_record(&mut stdin, SOURCE, source)
+            stdin.write_all(&payload)
         })?;
         let (&status, text) = output.split_first().ok_or(WorkerError::Io)?;
         let text = std::str::from_utf8(text).map_err(|_| WorkerError::Io)?;
@@ -215,6 +240,41 @@ fn write_record(mut output: impl Write, tag: u8, contents: &[u8]) -> io::Result<
     output.write_all(contents)
 }
 
+fn write_pair_record(
+    mut output: impl Write,
+    tag: u8,
+    first: &[u8],
+    second: &[u8],
+) -> io::Result<()> {
+    let first_len = u32::try_from(first.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "compiler input too large"))?;
+    let total = 4usize
+        .checked_add(first.len())
+        .and_then(|n| n.checked_add(second.len()))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "compiler input too large"))?;
+    output.write_all(&[tag])?;
+    output.write_all(&total.to_be_bytes())?;
+    output.write_all(&first_len.to_be_bytes())?;
+    output.write_all(first)?;
+    output.write_all(second)
+}
+
+fn decode_pair(data: &[u8]) -> Result<(String, Vec<u8>), String> {
+    if data.len() < 4 {
+        return Err("invalid compiler worker pair record".into());
+    }
+    let first_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let rest = &data[4..];
+    if first_len > rest.len() {
+        return Err("invalid compiler worker pair length".into());
+    }
+    let first = std::str::from_utf8(&rest[..first_len])
+        .map_err(|_| "invalid UTF-8 in compiler worker record")?
+        .to_owned();
+    Ok((first, rest[first_len..].to_vec()))
+}
+
 pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
     let tool = match args {
         [arg] if arg == "check" => CompileTool::Check,
@@ -225,39 +285,76 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
     let mut stdin = io::stdin().lock();
     let mut policies = Vec::new();
     let mut lock = None;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
     let mut remaining = MAX_CONFIG_BYTES;
-    let source = loop {
+    let entry = loop {
         let mut header = [0; 5];
         stdin
             .read_exact(&mut header)
             .map_err(|_| "incomplete compiler worker input")?;
         let [tag, a, b, c, d] = header;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        match tag {
-            SOURCE if len <= MAX_WORKSPACE_FILE_BYTES => (),
-            POLICY | LOCK if len <= remaining.saturating_sub(5) && remaining >= 5 => {
-                remaining -= len + 5;
-            }
-            _ => return Err("invalid compiler worker input".into()),
+        if remaining < 5 || len > remaining - 5 {
+            return Err("invalid compiler worker input".into());
         }
+        remaining -= len + 5;
         let mut data = vec![0; len];
         stdin
             .read_exact(&mut data)
             .map_err(|_| "incomplete compiler worker input")?;
         match tag {
-            SOURCE => break data,
             POLICY => policies.push(parse_policy(&data).map_err(|_| "invalid worker policy")?),
             LOCK if lock.is_none() => {
                 lock = Some(parse_lock(&data).map_err(|_| "invalid worker schema lock")?);
             }
+            FILE => {
+                if files.len() >= MAX_IMPORT_FILES {
+                    return Err("too many workspace files in compiler worker input".into());
+                }
+                let (path, content) = decode_pair(&data)?;
+                if content.len() > MAX_WORKSPACE_FILE_BYTES {
+                    return Err("workspace file exceeds compiler worker limit".into());
+                }
+                files.push((path, content));
+            }
+            ALIAS => {
+                if aliases.len() >= MAX_WORKER_ALIASES {
+                    return Err("too many aliases in compiler worker input".into());
+                }
+                let (alias, target_bytes) = decode_pair(&data)?;
+                let target = String::from_utf8(target_bytes)
+                    .map_err(|_| "invalid UTF-8 alias target in worker input")?;
+                aliases.insert(alias, target);
+            }
+            PARAM => {
+                if params.len() >= MAX_WORKER_PARAMS {
+                    return Err("too many params in compiler worker input".into());
+                }
+                let (name, val_bytes) = decode_pair(&data)?;
+                let val = String::from_utf8(val_bytes)
+                    .map_err(|_| "invalid UTF-8 param value in worker input")?;
+                params.insert(name, val);
+            }
+            DONE => {
+                let entry = String::from_utf8(data)
+                    .map_err(|_| "invalid UTF-8 entry path in worker input")?;
+                if entry.is_empty() || files.is_empty() {
+                    return Err("missing entry file in compiler worker input".into());
+                }
+                break entry;
+            }
             _ => return Err("invalid compiler worker input".into()),
         }
     };
+    let bundle = SourceBundle::multi(entry, files, aliases);
     let policy = intersect_policies(&policies);
-    let (mut status, mut text) = match compile_source(tool, &source, &policy, lock.as_ref()) {
-        Ok(text) => (0, text),
-        Err(text) => (1, text),
-    };
+    let (mut status, mut text) =
+        match compile_bundle(tool, &bundle, &params, &policy, lock.as_ref()) {
+            Ok(text) => (0, text),
+            Err(text) => (1, text),
+        };
     if text.len() >= MAX_RPC_LINE_BYTES {
         status = 2;
         text.clear();

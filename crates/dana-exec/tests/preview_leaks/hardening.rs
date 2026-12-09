@@ -483,6 +483,7 @@ fn static_preflight_errors_cli_flags_and_render_defense_in_depth()
         root: None,
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
     };

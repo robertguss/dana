@@ -22,16 +22,21 @@ fn substitution_charges_the_entire_argument_before_copying() -> Result<(), Diagn
         kind: ExprKind::Var("value".into()),
         span,
     };
+    let scope = VarScope::Root(&vars);
+    let env = LowerEnv {
+        ctx: &ctx,
+        scope: &scope,
+    };
     let mut budget = LowerBudget {
         depth: 0,
         nodes: MAX_EXPR_NODES - 2,
         bytes: 0,
         modular_fn_check: false,
     };
-    assert!(lower_res(&var, Some(Base::Int), &ctx, &mut budget).is_err());
+    assert!(lower_res(&var, Some(Base::Int), env, &mut budget).is_err());
     assert_eq!(budget.nodes, MAX_EXPR_NODES - 1);
     budget.nodes = MAX_EXPR_NODES - 3;
-    assert!(lower_res(&var, Some(Base::Int), &ctx, &mut budget).is_ok());
+    assert!(lower_res(&var, Some(Base::Int), env, &mut budget).is_ok());
     assert_eq!(budget.nodes, MAX_EXPR_NODES);
     Ok(())
 }
@@ -56,14 +61,19 @@ fn literal_byte_amplification_is_charged_before_cloning() -> Result<(), Diagnost
         kind: ExprKind::Var("s".into()),
         span,
     };
+    let scope = VarScope::Root(&vars);
+    let env = LowerEnv {
+        ctx: &ctx,
+        scope: &scope,
+    };
     let mut budget = LowerBudget {
         depth: 0,
         nodes: 0,
         bytes: 0,
         modular_fn_check: false,
     };
-    assert!(lower_res(&var, Some(Base::Text), &ctx, &mut budget).is_ok());
-    assert!(lower_res(&var, Some(Base::Text), &ctx, &mut budget).is_err());
+    assert!(lower_res(&var, Some(Base::Text), env, &mut budget).is_ok());
+    assert!(lower_res(&var, Some(Base::Text), env, &mut budget).is_err());
     assert!(ir_budget.charge_bytes(MAX_PROGRAM_IR_BYTES, span).is_err());
     Ok(())
 }

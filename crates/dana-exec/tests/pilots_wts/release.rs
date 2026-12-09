@@ -199,6 +199,7 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
         root: Some(root.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: secret_files.clone(),
+        params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
     };

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::{
-    Diagnostic, Span,
+    Diagnostic, FileId, Span,
     ast::*,
     lexer::{Token, TokenKind},
 };
@@ -25,10 +25,12 @@ pub(crate) struct Parser {
 
 pub fn parse(mut tokens: Vec<Token>) -> Result<Program, Diagnostic> {
     if tokens.last().is_none_or(|t| t.kind != TokenKind::Eof) {
-        let end = tokens.last().map_or(0, |t| t.span.end);
+        let (file, end) = tokens
+            .last()
+            .map_or((FileId(0), 0), |t| (t.span.file, t.span.end));
         tokens.push(Token {
             kind: TokenKind::Eof,
-            span: Span::new(end, end),
+            span: Span::in_file(file, end, end),
             lexeme: String::new(),
         });
     }
@@ -218,6 +220,8 @@ impl Parser {
             TokenKind::Fn => Ok(Decl::Fn(self.parse_fn()?)),
             TokenKind::Sink => Ok(Decl::Sink(self.parse_sink()?)),
             TokenKind::Test => Ok(Decl::Test(self.parse_test()?)),
+            TokenKind::Param => Ok(Decl::Param(self.parse_param()?)),
+            TokenKind::Import => Ok(Decl::Import(self.parse_import()?)),
             _ => Err(self.err("expected top-level declaration")),
         }
     }
@@ -305,7 +309,7 @@ impl Parser {
         Ok(self.parse_type_spanned()?.0)
     }
 
-    fn parse_type_spanned(&mut self) -> Result<(ScalarTy, Span), Diagnostic> {
+    pub(crate) fn parse_type_spanned(&mut self) -> Result<(ScalarTy, Span), Diagnostic> {
         let base = match self.cur().kind {
             TokenKind::TyInt => Base::Int,
             TokenKind::TyDecimal => Base::Decimal,

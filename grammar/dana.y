@@ -8,10 +8,10 @@
 %token COARSEN COLUMNS CONTAINS COUNT COUNT_DISTINCT COUNT_IF DASH DATE DATE_PART DAY DB DB_UPSERT
 %token DEC DECIMAL DECLASSIFY DEDUPE_BY DERIVE DESC DISTINCT DISTINCT_BY DOW DROP DURATION ELSE
 %token EMPTY ENDS_WITH EQ EXTRA_COLUMNS FAKE_DB FAKE_FILE FAKE_SECRET FALSE FILEKW FINISH FLOAT FLOOR FN FROM
-%token GE GROUP_BY HOUR ID IF IGNORE INT JOIN_MANY JOIN_MANY_TO_ONE JOIN_ONE
-%token KEY LAG LE LEAD LEFT_JOIN_MANY LEFT_JOIN_MANY_TO_ONE LEFT_JOIN_ONE LEN LIMIT
+%token GE GROUP_BY HOUR ID IF IGNORE IMPORT IN INT JOIN_MANY JOIN_MANY_TO_ONE JOIN_ONE
+%token KEY LAG LE LEAD LEFT_JOIN_MANY LEFT_JOIN_MANY_TO_ONE LEFT_JOIN_ONE LEN LET LIMIT
 %token LOWER MASK MAX MEAN MEDIAN MIDDLE MIN MODE MONTH NAMES NE NONE NOT OK ON OR
-%token ORDER_BY PARTITION_BY PERCENTILE PIPE
+%token ORDER_BY PARAM PARTITION_BY PERCENTILE PIPE
 %token PIPELINE PIVOT_LONGER PIVOT_WIDER POS PRIVATE PSEUDONYMIZE QUARANTINE RANK REAL REASON REDACT REJECT
 %token RENAME REPLACE ROLLING_MEAN ROUND_TO ROW_NUMBER RUNNING_SUM SANITIZE_FORMULAS SCHEMA SECRET
 %token SELECT SEMI_JOIN SHUFFLE SINK SLICE SORT SOURCE SPLIT START STARTS_WITH STDDEV STDOUT STR SUM SUMMARIZE
@@ -25,10 +25,14 @@ declaration:
     TAG conf_name
   | SCHEMA ID '{' schema_body '}'
   | SOURCE name '=' input AS ID
-  | PIPELINE name params '=' flow
+  | PIPELINE name table_params '=' flow
   | FN name '(' arguments ')' ARROW type '{' expr '}'
   | SINK name '=' output FROM flow
-  | TEST STR '{' fixtures assertions '}';
+  | TEST STR '{' fixtures assertions '}'
+  | PARAM var_name ':' type param_default
+  | IMPORT STR;
+param_default: %empty | '=' signed_literal;
+signed_literal: literal | '-' natural | '-' DEC | '-' REAL;
 name: conf_name | UNTRUSTED;
 conf_name: non_key_name | KEY;
 non_key_name:
@@ -74,9 +78,9 @@ constraint: %empty | WHERE expr;
 keys: %empty | KEY '(' cols ')' keys;
 type: base | base '?';
 base: INT | DECIMAL | FLOAT | BOOL | TEXT | BYTES | DATE | TIMESTAMP | DURATION;
-params: %empty | '(' tables ')';
-tables: param | tables ',' param;
-param: name ':' TABLETYPE '(' ID ')';
+table_params: %empty | '(' tables ')';
+tables: table_param | tables ',' table_param;
+table_param: name ':' TABLETYPE '(' ID ')';
 arguments: %empty | args;
 args: var_name ':' type | args ',' var_name ':' type;
 input:
@@ -135,7 +139,7 @@ partition: %empty | PARTITION_BY ':' '[' cols ']' ',';
 windows: name ':' win | windows ',' name ':' win;
 win: LAG '(' expr ')' | LEAD '(' expr ')' | ROW_NUMBER '(' ')' | RANK '(' ')'
    | RUNNING_SUM '(' expr ')' | ROLLING_MEAN '(' expr ',' POS ')';
-expr: disj | disj COALESCE expr;
+expr: disj | disj COALESCE expr | LET var_name '=' expr IN expr;
 disj: conj | disj OR conj;
 conj: comparison | conj AND comparison;
 comparison: add | add cmp add;
@@ -153,12 +157,14 @@ method:
   | ROUND_TO '(' natural ')';
 primary:
     literal | var_name | col | var_name '(' expressions ')' | '(' expr ')'
-  | IF expr '{' expr '}' ELSE '{' expr '}'
+  | if_expr
   | START expr segments FINISH
   | BUCKET '(' expr ',' POS ')' | COARSEN '(' expr ')'
   | VALIDATE_TOKEN '(' expr ')' | TO_DECIMAL '(' expr ')'
   | TRY_PARSE_INT '(' expr ')' | TRY_PARSE_DECIMAL '(' expr ')' | TRY_PARSE_FLOAT '(' expr ')'
   | TRY_PARSE_BOOL '(' expr ')' | TRY_PARSE_DATE '(' expr ')' | TRY_PARSE_TIMESTAMP '(' expr ')';
+if_expr: IF expr '{' expr '}' ELSE else_branch;
+else_branch: '{' expr '}' | if_expr;
 segments: %empty | segments MIDDLE expr;
 expressions: %empty | exprs;
 exprs: expr | exprs ',' expr;

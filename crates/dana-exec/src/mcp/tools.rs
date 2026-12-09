@@ -6,14 +6,17 @@ use crate::mcp::firewall::{scrub_error, scrub_text};
 use crate::mcp::rpc::{MAX_RPC_LINE_BYTES, truncate_ident};
 use crate::mcp::worker::CompileTool;
 use crate::runtime::RunConfig;
-use crate::runtime::dry_run::dry_run_source_with_config;
-use crate::runtime::explain::explain_source;
-use crate::vm::fixtures::run_tests;
-use dana_core::frontend::check_source;
+use crate::runtime::dry_run::dry_run_bundle_with_config;
+use crate::runtime::explain::explain_bundle;
+use crate::vm::fixtures::run_tests_bundle;
 use dana_core::frontend::json::Json;
+use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::{lock::SchemaLock, policy::Policy};
+use std::collections::BTreeMap;
 
 pub const ALLOWED_TOOLS: [&str; 5] = ["check", "explain", "dry_run", "test", "guide"];
+const MAX_MCP_PARAMS: usize = 256;
+const MAX_MCP_PARAM_BYTES: usize = 1024 * 1024;
 const GUIDE_REFERENCE: &str = include_str!("../../../../docs/REFERENCE.md");
 const GUIDE_PRIVACY: &str = include_str!("../../../../docs/PRIVACY.md");
 
@@ -22,12 +25,12 @@ pub fn tool_definitions() -> Json {
         tool_def(
             "check",
             "Resolve, type-check, grain-check, and policy-check a workspace .dana file against host-pinned policy and lock.",
-            file_only_schema(),
+            file_and_params_schema(),
         ),
         tool_def(
             "explain",
             "Show checked dependencies, labels, keys, releases, and SQL pushdown decisions without values.",
-            file_only_schema(),
+            file_and_params_schema(),
         ),
         tool_def(
             "dry_run",
@@ -37,7 +40,7 @@ pub fn tool_definitions() -> Json {
         tool_def(
             "test",
             "Run isolated offline tests in a workspace .dana file against host-pinned policy and lock.",
-            file_only_schema(),
+            file_and_params_schema(),
         ),
         tool_def(
             "guide",
@@ -77,49 +80,50 @@ fn run_compile_tool(
     tool: CompileTool,
     args: &Json,
 ) -> Result<Json, (i64, String)> {
-    let file_rel = parse_file_only_arg(args)?;
-    let bytes = match cfg.read_workspace_dana(file_rel) {
-        Ok((_, bytes)) => bytes,
+    let (file_rel, params) = parse_file_and_params_arg(args)?;
+    let bundle = match cfg.load_workspace_bundle(file_rel) {
+        Ok((_, bundle)) => bundle,
         Err(err) => return tool_result(cfg, Err(err), true),
     };
     let result = if let Some(worker) = &cfg.worker {
         worker
-            .run(tool, &bytes)
+            .run(tool, &bundle, &params)
             .map_err(|err| (-32603, err.message().into()))?
     } else {
-        compile_source(tool, &bytes, &cfg.policy, cfg.lock.as_ref())
+        compile_bundle(tool, &bundle, &params, &cfg.policy, cfg.lock.as_ref())
     };
     tool_result(cfg, result, true)
 }
 
-pub(super) fn compile_source(
+pub(super) fn compile_bundle(
     tool: CompileTool,
-    bytes: &[u8],
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
-    let render = |d: dana_core::frontend::Diagnostic| d.render(std::str::from_utf8(bytes).ok());
     match tool {
         CompileTool::Check => {
-            let unit = check_source(bytes, policy, lock).map_err(render)?;
+            let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
             Ok(format!("ok (digest: {})", dana_core::ir::hex(&unit.digest)))
         }
-        CompileTool::Explain => explain_source(bytes, policy, lock),
+        CompileTool::Explain => explain_bundle(bundle, params, policy, lock),
         CompileTool::Test => {
-            let summary = run_tests(bytes, policy, lock).map_err(render)?;
+            let summary = run_tests_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
             Ok(format!("ok ({} passed)", summary.passed))
         }
     }
 }
 
 fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<Result<String, String>, (i64, String)> {
-    let (resolved_path, bytes) = match cfg.read_workspace_dana(rel) {
+    let (resolved_path, bundle) = match cfg.load_workspace_bundle(rel) {
         Ok(pair) => pair,
         Err(err) => return Ok(Err(err)),
     };
+    let empty_params = BTreeMap::new();
     if let Some(worker) = &cfg.worker {
         let checked = worker
-            .run(CompileTool::Check, &bytes)
+            .run(CompileTool::Check, &bundle, &empty_params)
             .map_err(|err| (-32603, err.message().into()))?;
         if let Err(diag) = checked {
             return Ok(Err(diag));
@@ -132,10 +136,11 @@ fn run_dry_run(cfg: &McpConfig, rel: &str) -> Result<Result<String, String>, (i6
         root: cfg.root.clone(),
         db_bindings: cfg.db_bindings.clone(),
         secret_files: cfg.secret_files.clone(),
+        params: empty_params,
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
-    Ok(dry_run_source_with_config(&bytes, &run_cfg))
+    Ok(dry_run_bundle_with_config(&bundle, &run_cfg))
 }
 
 fn tool_result(
@@ -160,6 +165,64 @@ fn tool_result(
         ),
         ("isError".into(), Json::Bool(is_error)),
     ]))
+}
+
+type RpcErr = (i64, String);
+
+fn parse_file_and_params_arg(args: &Json) -> Result<(&str, BTreeMap<String, String>), RpcErr> {
+    let Json::Object(entries) = args else {
+        return Err((-32602, "arguments must be an object".into()));
+    };
+    for (k, _) in entries {
+        if k != "file" && k != "params" {
+            return Err((
+                -32602,
+                format!(
+                    "unexpected argument '{}' (additionalProperties forbidden)",
+                    truncate_ident(k)
+                ),
+            ));
+        }
+    }
+    let file = match args.obj_get("file") {
+        Some(Json::String(s)) if !s.is_empty() => s.as_str(),
+        _ => return Err((-32602, "missing required string argument 'file'".into())),
+    };
+    let mut params = BTreeMap::new();
+    if let Some(raw_params) = args.obj_get("params") {
+        let Json::Object(pairs) = raw_params else {
+            return Err((
+                -32602,
+                "'params' argument must be an object of strings".into(),
+            ));
+        };
+        if pairs.len() > MAX_MCP_PARAMS {
+            return Err((-32602, "too many entries in 'params'".into()));
+        }
+        let mut total_bytes = 0usize;
+        for (k, v) in pairs {
+            if k.is_empty() {
+                return Err((-32602, "empty parameter name in 'params'".into()));
+            }
+            let Json::String(val) = v else {
+                return Err((
+                    -32602,
+                    format!("parameter '{}' value must be a string", truncate_ident(k)),
+                ));
+            };
+            total_bytes = total_bytes
+                .checked_add(k.len() + val.len())
+                .filter(|&n| n <= MAX_MCP_PARAM_BYTES)
+                .ok_or_else(|| (-32602, "'params' exceeds maximum combined byte size".into()))?;
+            if params.insert(k.clone(), val.clone()).is_some() {
+                return Err((
+                    -32602,
+                    format!("duplicate parameter '{}' in 'params'", truncate_ident(k)),
+                ));
+            }
+        }
+    }
+    Ok((file, params))
 }
 
 fn parse_file_only_arg(args: &Json) -> Result<&str, (i64, String)> {
@@ -201,6 +264,49 @@ fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
         ("name".into(), Json::String(name.to_owned())),
         ("description".into(), Json::String(description.to_owned())),
         ("inputSchema".into(), input_schema),
+    ])
+}
+
+fn file_and_params_schema() -> Json {
+    Json::Object(vec![
+        ("type".into(), Json::String("object".into())),
+        (
+            "properties".into(),
+            Json::Object(vec![
+                (
+                    "file".into(),
+                    Json::Object(vec![
+                        ("type".into(), Json::String("string".into())),
+                        (
+                            "description".into(),
+                            Json::String("Relative .dana path within the host workspace.".into()),
+                        ),
+                    ]),
+                ),
+                (
+                    "params".into(),
+                    Json::Object(vec![
+                        ("type".into(), Json::String("object".into())),
+                        (
+                            "description".into(),
+                            Json::String(
+                                "Optional compile-time scalar parameter bindings (NAME -> string value)."
+                                    .into(),
+                            ),
+                        ),
+                        (
+                            "additionalProperties".into(),
+                            Json::Object(vec![("type".into(), Json::String("string".into()))]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "required".into(),
+            Json::Array(vec![Json::String("file".into())]),
+        ),
+        ("additionalProperties".into(), Json::Bool(false)),
     ])
 }
 

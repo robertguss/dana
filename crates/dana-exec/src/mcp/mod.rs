@@ -11,7 +11,9 @@ use crate::db::{is_postgres_uri, redact_uri_credentials};
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
 use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
 use crate::runtime::args::{effective_metadata_paths, effective_root};
+use crate::runtime::loader::load_mcp_workspace;
 use crate::runtime::read_host_policy_and_lock;
+use dana_core::frontend::SourceBundle;
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use dana_core::host::{is_valid_rel_path, sanitize_display};
@@ -153,6 +155,10 @@ impl McpConfig {
             return Err("workspace .dana file exceeds 4 MiB limit".into());
         }
         Ok((resolved_path, bytes))
+    }
+
+    pub fn load_workspace_bundle(&self, rel: &str) -> Result<(PathBuf, SourceBundle), String> {
+        load_mcp_workspace(&self.workspace_fs, rel, &self.forbidden_file_ids)
     }
 }
 

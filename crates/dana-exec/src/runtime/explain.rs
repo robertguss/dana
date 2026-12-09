@@ -2,7 +2,8 @@
 
 use crate::plan::{StepDecision, analyze_program};
 use crate::runtime::args::parse_source_args;
-use dana_core::frontend::check_source;
+use crate::runtime::loader::load_entry_workspace;
+use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use dana_core::host::sanitize_display;
@@ -10,15 +11,14 @@ use dana_core::ir::integrity::{job_outcome, residual_outcome};
 use dana_core::ir::{
     Adapter, Destination, ExtraColumns, Field, Label, Op, Program, Risk, Trust, Wire, hex,
 };
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, Write};
 
 pub fn explain_cli(rest: &[String]) -> Result<(), String> {
-    let (file, policy, lock) = parse_source_args(rest, "explain")?;
-    let bytes =
-        fs::read(&file).map_err(|e| format!("failed to read file {}: {e}", file.display()))?;
-    let out = explain_source(&bytes, &policy, lock.as_ref())?;
+    let args = parse_source_args(rest, "explain")?;
+    let bundle = load_entry_workspace(&args.file)?;
+    let out = explain_bundle(&bundle, &args.params, &args.policy, args.lock.as_ref())?;
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(|e| format!("write error: {e}"))
@@ -29,10 +29,17 @@ pub fn explain_source(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
-    let unit = check_source(bytes, policy, lock).map_err(|d| {
-        let txt = std::str::from_utf8(bytes).ok();
-        d.render(txt)
-    })?;
+    let bundle = SourceBundle::unnamed(bytes.to_vec());
+    explain_bundle(&bundle, &BTreeMap::new(), policy, lock)
+}
+
+pub fn explain_bundle(
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+) -> Result<String, String> {
+    let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
     let analysis = analyze_program(&unit.program, lock);
     Ok(render_explain(
         &unit.program,

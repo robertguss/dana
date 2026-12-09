@@ -6,7 +6,7 @@ This is the language specification for the embedded guide. [Privacy](PRIVACY.md)
 
 A nonempty file contains declarations in any order. Names are unique within the file, fields within a schema, parameters within a signature and test titles within a file. Resolve references statically. Reject cycles including indirect calls and unused cyclic declarations. Braces delimit bodies. Space, tab, LF and CR separate tokens and have no other significance outside strings. No comments or semicolons.
 
-Decode strictly as UTF-8 without normalization. Reject C0 except those three whitespace controls, DEL, C1, BOM, bidi controls, zero-width format controls and invisible selectors anywhere. Exact additional forbidden hex ranges are AD, 034F, 061C, 115F–1160, 17B4–17B5, 180B–180F, 200B–200F, 2028–202E, 2060–206F, 3164, FE00–FE0F, FEFF, FFA0, FFF0–FFFB, 1BCA0–1BCA3, 1D173–1D17A and E0000–E0FFF. Identifiers match ASCII `[A-Za-z_][A-Za-z_0-9]*`. Case matters. Only structural keywords (`tag`, `schema`, `source`, `pipeline`, `fn`, `sink`, `test`, `if`, `else`, `and`, `or`, `not`, `true`, `false`, `none`, `as`, `from`, `where`, `assert`, `table`) and built-in type names (`Int`, `Decimal`, `Float`, `Bool`, `Text`, `Bytes`, `Date`, `Timestamp`, `Duration`, `Table`) are globally reserved; built-in verbs, aggregates, option keys and methods are contextual and valid as schema fields, `.col` selectors, named outputs and table headers (`untrusted` is rejected in `tag` and `allows` positions). Longest tokens win, including `---` in tables.
+Decode strictly as UTF-8 without normalization. Reject C0 except those three whitespace controls, DEL, C1, BOM, bidi controls, zero-width format controls and invisible selectors anywhere. Exact additional forbidden hex ranges are AD, 034F, 061C, 115F–1160, 17B4–17B5, 180B–180F, 200B–200F, 2028–202E, 2060–206F, 3164, FE00–FE0F, FEFF, FFA0, FFF0–FFFB, 1BCA0–1BCA3, 1D173–1D17A and E0000–E0FFF. Identifiers match ASCII `[A-Za-z_][A-Za-z_0-9]*`. Case matters. Only structural keywords (`tag`, `schema`, `source`, `pipeline`, `fn`, `sink`, `test`, `import`, `param`, `if`, `else`, `let`, `in`, `and`, `or`, `not`, `true`, `false`, `none`, `as`, `from`, `where`, `assert`, `table`) and built-in type names (`Int`, `Decimal`, `Float`, `Bool`, `Text`, `Bytes`, `Date`, `Timestamp`, `Duration`, `Table`) are globally reserved; built-in verbs, aggregates, option keys and methods are contextual and valid as schema fields, `.col` selectors, named outputs and table headers (`untrusted` is rejected in `tag` and `allows` positions). Longest tokens win, including `---` in tables.
 
 Double quotes enclose single-line Text. Raw ASCII control characters (including tab `0x09`, LF and CR) are rejected inside strings; escape only quote, backslash, n, r, t and dollar with backslash. In expressions `${expr}` inserts canonical scalar display (Text unchanged, absent spelled none, other values as reference literals). Nesting is legal. All metadata strings, including paths and test titles, are literal only.
 
@@ -43,11 +43,15 @@ test "defaults" { assert amount_or_zero(none) == 0.00 }
 
 A tag declaration uses a fresh name. It adds a confidentiality name to pii, ferpa, health, financial and secret. The independent annotation untrusted affects integrity. An omitted list adds no labels. Reject duplicate annotations. Each schema has at least one field. Optional clauses appear in order as above. Match exact raw headers (default field name), rejecting duplicates, missing or extra fields. Decode the whole row before testing each required Bool predicate in declaration order. Each trailing key lists one or more distinct required fields, unique jointly across accepted records. Check violations before effects and abort on duplicates. Multiple keys are independent promises.
 
-A helper has zero or more typed scalar parameters and exactly one expression of its declared result type. Bare names denote parameters. Dot names read a field of the current row where bound. No implicit captures. Everywhere uses this same precedence, tightest first.
+Top-level `import "rel/path.dana"` loads reusable local modules confined to the workspace root (the entry file's directory on CLI or `--workspace` on `dana mcp`). Paths must be safe relative `.dana` paths without `..`, absolute roots, backslashes or symlinks (`O_NOFOLLOW`). Cycles are rejected and diamond imports deduplicate by canonical file identity. Imported modules may declare only `import`, `tag`, `schema`, `fn`, `pipeline` and `param`; `source`, `sink` and `test` are rejected outside the entry file so external effects remain auditable in one file.
+
+Top-level `param name: ScalarTy` and `param name: ScalarTy = literal` declare compile-time scalar parameters (signed numeric literals, `true`/`false`, `none` for optional types, quoted strings and typed scalar literals; never dynamic file paths, table names or identifiers). Supply or override values via repeatable `--param NAME=VALUE` using bare canonical scalar spelling (`none` for optional types, decimal/int/float without `f`, `YYYY-MM-DD`, UTC ISO timestamps, `[-]PT...S`, lowercase hex bytes, UTF-8 text). Bound parameter values fold to typed IR literals at check time and are cryptographically bound into the plan digest. Missing required parameters, duplicate declarations, unknown `--param` names and type mismatches are rejected.
+
+A helper has zero or more typed scalar parameters and exactly one expression of its declared result type. Bare names denote parameters, top-level `param` values, or lexically enclosing `let` bindings (inner `fn` parameters and `let` bindings shadow outer names). Dot names read a field of the current row where bound. No implicit captures across helpers. Local `let name = expr in expr` binds an immutable subexpression lexically without semicolons (folded via capture-free substitution under static node and byte budgets). Everywhere uses this same precedence, tightest first.
 
 | Layer | Forms and associativity |
 |---|---|
-| Primary | literals, parameters, `.field`, calls, parentheses, interpolation, `if condition { a } else { b }` |
+| Primary | literals, parameters, `.field`, calls, parentheses, interpolation, `if cond { a } else if cond2 { b } else { c }` |
 | Postfix | methods chain left |
 | Prefix | unary `-` (parenthesize nested negation, e.g. `-(-x)`), right-nesting `not` |
 | Product | `*`, `/`, `%`, left |
@@ -55,7 +59,7 @@ A helper has zero or more typed scalar parameters and exactly one expression of 
 | Comparison | `== != < <= > >=`, exactly one per comparison |
 | Conjunction | `and`, left |
 | Disjunction | `or`, left |
-| Default | `??`, right |
+| Default / Let | `??` (right), `let x = e1 in e2` (right; parenthesize on the left of `??` or inside tighter operators) |
 
 Arithmetic needs equal numeric types and preserves them (integer division and `%` remainder truncate toward zero; `%` applies to Int and Decimal with `i64::MIN % -1 == 0`). Temporal arithmetic supports `Date + Int` and `Date - Int` yielding Date (exact day offsets, failing on out-of-range dates), `Date - Date` yielding Int, `Timestamp + Duration` and `Timestamp - Duration` yielding Timestamp, `Timestamp - Timestamp` yielding Duration, `Duration + Duration` and `Duration - Duration` yielding Duration, and unary `-` on Duration (checked signed 64-bit microseconds). Ordered comparisons use scalar order, false first, unsigned bytes and Unicode scalar order. Equality compares like types including absence (two absent equal). Other strict operations lift absence without evaluating the primitive. Boolean connectives require required Bool and short-circuit left first. Conditional evaluates only the chosen branch, requiring Bool and compatible branches. Default requires optional left and evaluates the like-base right only on absence, taking its optionality. Static dependencies include all branches.
 
@@ -159,7 +163,7 @@ In [the examples](../examples/), [examples/schema.lock](../examples/schema.lock)
 
 ## Command surface
 
-Use `dana COMMAND FILE` unless specified. Failures exit nonzero. All rendering follows the same privacy rules.
+Use `dana COMMAND FILE` unless specified. `check`, `run`, `dry-run`, `explain` and `test` accept repeatable `--param NAME=VALUE` bindings. Failures exit nonzero and render sanitized filename, `line:col`, source line excerpts and `^^^` carets where applicable. All rendering follows the same privacy rules.
 
 | Command | Contract |
 |---|---|
@@ -173,4 +177,4 @@ Use `dana COMMAND FILE` unless specified. Failures exit nonzero. All rendering f
 | infer-schema | Propose schema from authorized metadata without samples or lowering floors. |
 | guide | No file. Print embedded reference. |
 
-`dana mcp` is a separate stdio interface to check, explain, dry-run, test and guide only. Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.
+`dana mcp` is a separate stdio interface to check, explain, dry-run, test and guide only (`check`, `explain` and `test` accept optional `params` string maps and resolve workspace-confined imports). Constrain paths to approved workspace inputs, prohibit policy changes and export escalation, and apply the [agent firewall](PRIVACY.md) to every result and error.

@@ -166,6 +166,7 @@ fn deep_unary_and_summarize_chains_execute_live_without_stack_overflow()
         root: Some(dir.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
     };
