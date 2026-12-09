@@ -2,11 +2,11 @@
 
 use crate::formats::{
     AdmissionState, RowOutcome, StreamSinks, format_date_iso, format_decimal_canonical,
-    format_duration_iso, format_float_canonical, format_timestamp_iso,
+    format_duration_iso, format_float_canonical, format_timestamp_iso, source_extra_columns,
 };
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use dana_core::frontend::json::{self, Json};
-use dana_core::ir::{Field, Payload, Source, hex};
+use dana_core::ir::{ExtraColumns, Field, Payload, Source, hex};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -172,7 +172,21 @@ where
         return Ok(RowOutcome::Bad);
     };
     let actual_keys: BTreeSet<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-    if &actual_keys != expected_raw {
+    let has_extra = !actual_keys.is_subset(expected_raw);
+    let has_missing = !expected_raw.is_subset(&actual_keys);
+    if has_extra {
+        match source_extra_columns(source) {
+            ExtraColumns::Reject => {
+                return Err(format!("unexpected extra column in JSON record {rec_line}"));
+            }
+            ExtraColumns::Quarantine => {
+                admit.push_shape_error(rec_line, sinks.on_bad)?;
+                return Ok(RowOutcome::Bad);
+            }
+            ExtraColumns::Ignore => {}
+        }
+    }
+    if has_missing {
         admit.push_shape_error(rec_line, sinks.on_bad)?;
         return Ok(RowOutcome::Bad);
     }

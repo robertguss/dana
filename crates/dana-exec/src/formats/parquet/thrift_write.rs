@@ -267,6 +267,23 @@ impl CompactWriter {
             }
             self.end_struct();
         }
+        if let Some(v2) = &ph.data_page_header_v2 {
+            self.write_field_header(8, CT_STRUCT);
+            self.begin_struct();
+            self.write_i32_field(1, v2.num_values);
+            self.write_i32_field(2, v2.num_nulls);
+            self.write_i32_field(3, v2.num_rows);
+            self.write_i32_field(4, v2.encoding as i32);
+            self.write_i32_field(5, v2.definition_levels_byte_length);
+            self.write_i32_field(6, v2.repetition_levels_byte_length);
+            if let Some(comp) = v2.is_compressed {
+                self.write_bool_field(7, comp);
+            }
+            if let Some(st) = &v2.statistics {
+                self.write_statistics(8, st);
+            }
+            self.end_struct();
+        }
         self.end_struct();
     }
 

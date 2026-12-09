@@ -2,8 +2,10 @@
 
 mod cursor;
 pub mod decode;
+pub mod delta;
 pub mod reader;
 pub mod rle;
+pub mod snappy;
 pub mod stats;
 pub mod thrift;
 mod thrift_meta;

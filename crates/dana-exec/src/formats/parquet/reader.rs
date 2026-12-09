@@ -3,12 +3,12 @@
 use super::cursor::{MAX_FOOTER_BYTES, read_column_chunk};
 use super::decode::{ColDecodeSpec, LeafSpec, validate_column_mapping};
 use super::stats::{RowGroupPred, row_group_may_match};
-use super::thrift::{CompactReader, FileMetaData, Repetition, Statistics};
-use crate::formats::{AdmissionState, StreamSinks, exact_header_permutation};
+use super::thrift::{CompactReader, FileMetaData, Repetition, SchemaElement, Statistics};
+use crate::formats::{AdmissionState, StreamSinks, source_extra_columns};
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
 use dana_core::frontend::json::{self, Json};
-use dana_core::ir::{Base, Field, Payload, ScalarTy, Source};
-use std::collections::BTreeSet;
+use dana_core::ir::{Base, ExtraColumns, Field, Payload, ScalarTy, Source};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 
 pub struct ParquetFileInfo {
@@ -77,37 +77,149 @@ fn parse_duration_metadata(meta: &FileMetaData) -> BTreeSet<String> {
     out
 }
 
-fn build_leaf_specs(
-    info: &ParquetFileInfo,
-    expected: &[(&str, Base)],
-) -> Result<Vec<LeafSpec>, String> {
-    let meta = &info.meta;
-    if meta.schema.len() < 2 {
+enum TopLevelKind<'a> {
+    Leaf {
+        col_idx: usize,
+        element: &'a SchemaElement,
+    },
+    NestedGroup,
+}
+
+struct TopLevelField<'a> {
+    name: &'a str,
+    kind: TopLevelKind<'a>,
+}
+
+struct ParquetSchemaPlan {
+    specs: Vec<LeafSpec>,
+    total_leaf_cols: usize,
+    has_extra: bool,
+}
+
+fn inspect_top_level_schema(
+    schema: &[SchemaElement],
+) -> Result<(Vec<TopLevelField<'_>>, usize), String> {
+    if schema.len() < 2 {
         return Err("Parquet schema must contain a root group and at least one leaf column".into());
     }
-    let root = &meta.schema[0];
-    if root.physical_type.is_some() || root.num_children != Some((meta.schema.len() - 1) as i32) {
+    let root = &schema[0];
+    if root.physical_type.is_some() {
         return Err("nested Parquet schemas are not supported".into());
     }
-    let leaves = &meta.schema[1..];
-    let expected_names: Vec<&str> = expected.iter().map(|(n, _)| *n).collect();
-    let actual_names: Vec<&str> = leaves.iter().map(|s| s.name.as_str()).collect();
-    let perm = exact_header_permutation(&expected_names, &actual_names)?;
+    let root_children = usize::try_from(root.num_children.unwrap_or(-1))
+        .map_err(|_| "invalid Parquet root schema children count".to_owned())?;
+    if root_children == 0 {
+        return Err("Parquet schema must contain at least one top-level column".into());
+    }
+    let mut top_fields = Vec::with_capacity(root_children);
+    let mut cursor = 1usize;
+    let mut leaf_idx = 0usize;
+
+    for _ in 0..root_children {
+        let el = schema
+            .get(cursor)
+            .ok_or_else(|| "truncated Parquet schema tree".to_owned())?;
+        cursor += 1;
+        if let Some(child_count) = el.num_children {
+            let n = usize::try_from(child_count)
+                .map_err(|_| "invalid Parquet nested schema children count".to_owned())?;
+            let mut stack = vec![n];
+            while let Some(rem) = stack.pop() {
+                if rem == 0 {
+                    continue;
+                }
+                if rem > 1 {
+                    stack.push(rem - 1);
+                }
+                let sub = schema
+                    .get(cursor)
+                    .ok_or_else(|| "truncated Parquet nested schema".to_owned())?;
+                cursor += 1;
+                if let Some(sub_count) = sub.num_children {
+                    let sn = usize::try_from(sub_count)
+                        .map_err(|_| "invalid Parquet nested schema children count".to_owned())?;
+                    stack.push(sn);
+                } else {
+                    leaf_idx += 1;
+                }
+            }
+            top_fields.push(TopLevelField {
+                name: el.name.as_str(),
+                kind: TopLevelKind::NestedGroup,
+            });
+        } else {
+            top_fields.push(TopLevelField {
+                name: el.name.as_str(),
+                kind: TopLevelKind::Leaf {
+                    col_idx: leaf_idx,
+                    element: el,
+                },
+            });
+            leaf_idx += 1;
+        }
+    }
+    if cursor != schema.len() {
+        return Err("malformed Parquet schema tree with trailing elements".into());
+    }
+    Ok((top_fields, leaf_idx))
+}
+
+fn build_schema_plan(
+    info: &ParquetFileInfo,
+    expected: &[(&str, Base)],
+    extra: ExtraColumns,
+) -> Result<ParquetSchemaPlan, String> {
+    let (top_fields, total_leaf_cols) = inspect_top_level_schema(&info.meta.schema)?;
+    let mut by_name: BTreeMap<&str, &TopLevelKind<'_>> = BTreeMap::new();
+    let mut has_any_nested = false;
+    for field in &top_fields {
+        if matches!(field.kind, TopLevelKind::NestedGroup) {
+            has_any_nested = true;
+        }
+        if by_name.insert(field.name, &field.kind).is_some() {
+            return Err("duplicate header column in input".into());
+        }
+    }
+
+    let has_extra = top_fields.len() > expected.len();
+    if extra == ExtraColumns::Reject {
+        if has_any_nested {
+            return Err("nested Parquet schemas are not supported".into());
+        }
+        if top_fields.len() != expected.len() {
+            return Err(format!(
+                "header column count mismatch: expected {}, got {}",
+                expected.len(),
+                top_fields.len()
+            ));
+        }
+    }
 
     let mut specs = Vec::with_capacity(expected.len());
-    for ((raw_name, base), &leaf_idx) in expected.iter().zip(&perm) {
-        let el = &leaves[leaf_idx];
+    for (raw_name, base) in expected {
+        let Some(kind) = by_name.get(raw_name).copied() else {
+            return Err(format!("missing required column '{raw_name}' in header"));
+        };
+        let TopLevelKind::Leaf { col_idx, element } = kind else {
+            return Err(format!(
+                "nested or repeated Parquet column '{raw_name}' is unsupported"
+            ));
+        };
         let is_dur = info.duration_cols.contains(*raw_name);
-        let decode = validate_column_mapping(el, *base, is_dur)?;
+        let decode = validate_column_mapping(element, *base, is_dur)?;
         specs.push(LeafSpec {
-            col_idx: leaf_idx,
+            col_idx: *col_idx,
             name: (*raw_name).to_owned(),
             base: *base,
-            nullable_in_file: el.repetition_type == Some(Repetition::Optional),
+            nullable_in_file: element.repetition_type == Some(Repetition::Optional),
             decode,
         });
     }
-    Ok(specs)
+    Ok(ParquetSchemaPlan {
+        specs,
+        total_leaf_cols,
+        has_extra,
+    })
 }
 
 pub fn stream_parquet_source<R: Read + Seek, FOk, FBad>(
@@ -121,12 +233,14 @@ where
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let info = read_parquet_metadata(reader)?;
+    let extra = source_extra_columns(source);
     let expected: Vec<(&str, Base)> = source
         .columns
         .iter()
         .map(|c| (c.raw.as_str(), c.ty.base))
         .collect();
-    let specs = build_leaf_specs(&info, &expected)?;
+    let plan = build_schema_plan(&info, &expected, extra)?;
+    let quarantine_all_extra = plan.has_extra && extra == ExtraColumns::Quarantine;
 
     let mut admit = AdmissionState::with_projection(
         source,
@@ -138,7 +252,7 @@ where
     let mut rec_line = 0usize;
 
     for rg in &info.meta.row_groups {
-        if rg.columns.len() != info.meta.schema.len() - 1 {
+        if rg.columns.len() != plan.total_leaf_cols {
             return Err("Parquet RowGroup column count mismatch".into());
         }
         let rg_rows = usize::try_from(rg.num_rows)
@@ -146,16 +260,23 @@ where
         if rg_rows == 0 {
             continue;
         }
-        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(specs.len());
-        for spec in &specs {
+        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(plan.specs.len());
+        for spec in &plan.specs {
             let chunk = &rg.columns[spec.col_idx];
             let col_vals = read_column_chunk(reader, chunk, spec, rg_rows)
                 .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
             decoded_cols.push(col_vals);
         }
+        if quarantine_all_extra {
+            for _ in 0..rg_rows {
+                rec_line += 1;
+                admit.push_shape_error(rec_line, sinks.on_bad)?;
+            }
+            continue;
+        }
 
         let mut col_iters: Vec<_> = decoded_cols.into_iter().map(Vec::into_iter).collect();
-        let mut row_buf = vec![Payload::None; specs.len()];
+        let mut row_buf = vec![Payload::None; plan.specs.len()];
         for _ in 0..rg_rows {
             rec_line += 1;
             for (value, col) in row_buf.iter_mut().zip(&mut col_iters) {
@@ -180,12 +301,13 @@ pub fn read_parquet_batches<R: Read + Seek>(
         .iter()
         .map(|f| (f.name.as_str(), f.ty.base))
         .collect();
-    let specs = build_leaf_specs(&info, &expected)?;
+    let plan = build_schema_plan(&info, &expected, ExtraColumns::Reject)?;
+    let specs = &plan.specs;
     let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
     let mut batches = Vec::new();
 
     for rg in &info.meta.row_groups {
-        if rg.columns.len() != info.meta.schema.len() - 1 {
+        if rg.columns.len() != plan.total_leaf_cols {
             return Err("Parquet RowGroup column count mismatch".into());
         }
         if info.meta.has_type_defined_column_orders
@@ -210,7 +332,7 @@ pub fn read_parquet_batches<R: Read + Seek>(
             continue;
         }
         let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(specs.len());
-        for spec in &specs {
+        for spec in specs {
             let chunk = &rg.columns[spec.col_idx];
             let col_vals = read_column_chunk(reader, chunk, spec, rg_rows)
                 .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
