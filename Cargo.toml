@@ -1,19 +1,17 @@
-[package]
-name = "dana"
+[workspace]
+resolver = "3"
+members = ["crates/dana-core", "crates/dana-exec"]
+default-members = ["crates/dana-core", "crates/dana-exec"]
+
+[workspace.package]
 version = "0.8.1"
 edition = "2024"
 
-[dependencies]
-
-[dev-dependencies]
-
-[build-dependencies]
-
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

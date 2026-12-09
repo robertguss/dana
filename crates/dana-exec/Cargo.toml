@@ -1,0 +1,14 @@
+[package]
+name = "dana-exec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dana-core = { path = "../dana-core" }
+
+[dev-dependencies]
+
+[build-dependencies]
+
+[lints]
+workspace = true
