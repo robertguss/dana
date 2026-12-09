@@ -171,7 +171,9 @@ fn write_col_line(out: &mut String, col: &ColLock) {
     let nt_str = native_type_spelling(col.native_type);
     let modifier = match col.native_type {
         NativeType::NumericSized { precision, scale } => format!("({precision},{scale})"),
-        NativeType::TimestamptzSized(precision) => format!("({precision})"),
+        NativeType::TimestamptzSized(precision) | NativeType::TimestampSized(precision) => {
+            format!("({precision})")
+        }
         NativeType::TextSized(max_len) => format!("({max_len})"),
         _ => String::new(),
     };
@@ -216,10 +218,12 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
         NativeType::Real => "real",
         NativeType::Boolean => "boolean",
         NativeType::Text | NativeType::TextSized(_) => "text",
+        NativeType::Uuid => "uuid",
         NativeType::Blob => "blob",
         NativeType::Bytea => "bytea",
         NativeType::Date => "date",
         NativeType::Timestamptz | NativeType::TimestamptzSized(_) => "timestamptz",
+        NativeType::Timestamp | NativeType::TimestampSized(_) => "timestamp",
         NativeType::DurationUs => "duration_us",
     }
 }

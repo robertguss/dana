@@ -209,6 +209,14 @@ fn lock_parser_rejects_unsorted_ambiguous_and_unsafe_locks() -> Result<(), Strin
         b"file \"raw.exe\" {\n  row []\n  order []\n  a: bigint []\n}\n",
         b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: blob []\n}\n",
         b"database A sqlite\ntable \"t\" {\n  row []\n  order []\n  a: bytea []\n}\n",
+        b"database A sqlite\ntable \"t\" {\n  row []\n  order []\n  a: uuid []\n}\n",
+        b"file \"a.csv\" {\n  row []\n  order []\n  a: uuid []\n}\n",
+        b"database A sqlite\ntable \"t\" {\n  row []\n  order []\n  a: timestamp []\n}\n",
+        b"file \"a.csv\" {\n  row []\n  order []\n  a: timestamp(6) []\n}\n",
+        b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: uuid(16) []\n}\n",
+        b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: timestamp(7) []\n}\n",
+        b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: timestamp(-0) []\n}\n",
+        b"database A postgres\ntable \"t\" {\n  row []\n  order []\n  a: timestamp(00) []\n}\n",
     ];
     for case in cases {
         assert!(
@@ -257,5 +265,41 @@ file \"payroll.csv\" {
         pay.col("Gross Pay").map(|c| (c.base, c.nullable)),
         Some((Base::Decimal, true))
     );
+
+    let pg_lock_bytes = b"\
+database Pg postgres
+table \"events\" {
+  row []
+  order []
+  event_id: uuid [trusted]
+  created_at: timestamp []
+  updated_at: timestamp(6) []
+  coarse_at: timestamp(3) ? []
+  key(.event_id)
+}
+";
+    let pg_lock = parse_lock(pg_lock_bytes).map_err(|e| e.to_string())?;
+    let formatted = dana_core::host::lock_fmt::format_lock(&pg_lock);
+    assert_eq!(
+        parse_lock(formatted.as_bytes()).map_err(|e| e.to_string())?,
+        pg_lock
+    );
+    let ev = pg_lock
+        .lookup_db("Pg", "events")
+        .ok_or("missing events table")?;
+    let eid = ev.col("event_id").ok_or("missing event_id")?;
+    assert_eq!(eid.native_type, NativeType::Uuid);
+    assert_eq!(eid.base, Base::Text);
+    assert!(eid.native_type.narrows_postgres_write());
+    let created = ev.col("created_at").ok_or("missing created_at")?;
+    assert_eq!(created.native_type, NativeType::Timestamp);
+    assert_eq!(created.base, Base::Timestamp);
+    assert!(!created.native_type.narrows_postgres_write());
+    let updated = ev.col("updated_at").ok_or("missing updated_at")?;
+    assert_eq!(updated.native_type, NativeType::TimestampSized(6));
+    assert!(!updated.native_type.narrows_postgres_write());
+    let coarse = ev.col("coarse_at").ok_or("missing coarse_at")?;
+    assert_eq!(coarse.native_type, NativeType::TimestampSized(3));
+    assert!(coarse.native_type.narrows_postgres_write());
     Ok(())
 }
