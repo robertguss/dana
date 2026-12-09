@@ -45,6 +45,7 @@ pub(super) fn db_request(
     let origins = if grain.keys.is_empty() {
         vec![Origin {
             plan: 0,
+            stream: 0,
             determinant: vec![],
         }]
     } else {
@@ -53,6 +54,7 @@ pub(super) fn db_request(
             .iter()
             .map(|k| Origin {
                 plan: 0,
+                stream: 0,
                 determinant: k.clone(),
             })
             .collect()

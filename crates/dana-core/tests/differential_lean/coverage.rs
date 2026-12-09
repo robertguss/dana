@@ -451,7 +451,7 @@ fn conflicting_host_grants() -> TestResult {
         tags.push("pii".into());
     }
     r.context.grants.push(extra);
-    let invalid = "(error 2.0 invalid (() trusted))\n";
+    let invalid = "(error 2.1 invalid (() trusted))\n";
     compare_modes(&String::from_utf8(encode(&r))?, invalid, invalid, invalid)?;
     Ok(())
 }
@@ -675,7 +675,7 @@ fn suppression_clearance_requires_blending_and_real_coarsening() -> TestResult {
 #[test]
 fn overlapping_origins() -> TestResult {
     for input in [include_str!("alias.eval"), include_str!("overlap.eval")] {
-        let invalid = "(error 2.0 invalid (() trusted))\n";
+        let invalid = "(error 2.1 invalid (() trusted))\n";
         compare(input, invalid, invalid)?;
         let mut r = decode::<Request>(input.as_bytes()).map_err(|_| "fixture")?;
         let Plan(_, Op::Summarize(_, _, _)) = r.program.plans.pop().ok_or("missing reduction")?
@@ -742,18 +742,25 @@ fn operand_domains_ignore_determinant_spelling() -> TestResult {
     a.grain.origins = vec![
         Origin {
             plan: 0,
+            stream: 0,
             determinant: vec!["id".into()],
         },
         Origin {
             plan: 0,
+            stream: 0,
             determinant: vec!["alternate".into()],
         },
     ];
     let mut b = a.clone();
     b.name = "other".into();
-    for (domain, risk) in [(0, Risk::NonAdditive), (1, Risk::Current)] {
+    for (domain, stream, risk) in [
+        (0, 0, Risk::Current),
+        (0, 1, Risk::NonAdditive),
+        (1, 0, Risk::Current),
+    ] {
         b.grain.origins = vec![Origin {
             plan: domain,
+            stream,
             determinant: vec![],
         }];
         let mut e = bin(Binary::Add, field(&a), field(&b));

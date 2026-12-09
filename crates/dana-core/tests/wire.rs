@@ -7,15 +7,15 @@ use dana_core::ir::*;
 fn canonical_program() -> Parsed<()> {
     let bytes = include_str!("../../../docs/CORE-IR.md")
         .lines()
-        .find(|l| l.starts_with("(dana-ir 2.0 "))
+        .find(|l| l.starts_with("(dana-ir 2.1 "))
         .ok_or(Code::Invalid)?
         .to_owned()
         + "\n";
     let p = decode::<Program>(bytes.as_bytes())?;
     assert_eq!(encode(&p), bytes.as_bytes());
     for bad in [
-        bytes.replace(" 2.0 ", " 2.1 "),
-        bytes.replace(" 2.0 ", "  2.0 "),
+        bytes.replace(" 2.1 ", " 2.0 "),
+        bytes.replace(" 2.1 ", "  2.1 "),
         bytes.replace("\"ferpa\"", "\"pii\""),
         bytes.replace("\"ferpa\"", "\"z\""),
         bytes + "\n",
@@ -78,7 +78,7 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
     use std::{fs, process::Command};
     let p = include_str!("../../../docs/CORE-IR.md")
         .lines()
-        .find(|s| s.starts_with("(dana-ir 2.0 "))
+        .find(|s| s.starts_with("(dana-ir 2.1 "))
         .ok_or_else(|| std::io::Error::other("missing witness"))?;
     let path = std::env::temp_dir().join(format!("dana-wire-{}", std::process::id()));
     let mut cases = vec![
@@ -86,7 +86,7 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
         format!("{p}\r\n").into_bytes(),
         p.as_bytes().to_vec(),
         format!("{p}\n{p}\n").into_bytes(),
-        format!("{}\n", p.replace("2.0", "2.1")).into_bytes(),
+        format!("{}\n", p.replace("2.1", "2.0")).into_bytes(),
         format!("{}\n", p.replace("ferpa", "\\u0066erpa")).into_bytes(),
         format!("{}\n", p.replace("ferpa", "pii")).into_bytes(),
     ];
@@ -159,7 +159,7 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
                 assert_eq!(out.status.code(), Some(1), "{} {cmd}", bin.display());
                 assert_eq!(
                     out.stdout,
-                    b"(error 2.0 invalid (() trusted))\n",
+                    b"(error 2.1 invalid (() trusted))\n",
                     "{} {cmd}",
                     bin.display()
                 );

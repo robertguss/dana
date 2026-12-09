@@ -31,6 +31,7 @@ pub(crate) fn base_request() -> Request {
             risk: Risk::Current,
             origins: vec![Origin {
                 plan: 0,
+                stream: 0,
                 determinant: vec![],
             }],
         },
@@ -62,6 +63,7 @@ pub(crate) fn base_request() -> Request {
                 risk: Risk::Current,
                 origins: vec![Origin {
                     plan: 1,
+                    stream: 0,
                     determinant: vec!["line".into()],
                 }],
             },
@@ -283,6 +285,7 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
     };
     r_dup.program.sources[0].ty.1.fields[0].grain.origins = vec![Origin {
         plan: 0,
+        stream: 0,
         determinant: vec!["x".into()],
     }];
     r_dup.program.plans[0].0 = r_dup.program.sources[0].ty.1.clone();
@@ -302,6 +305,7 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
         risk: Risk::Current,
         origins: vec![Origin {
             plan: 0,
+            stream: 0,
             determinant: vec![],
         }],
     };
@@ -645,7 +649,7 @@ fn test_reshape_suppress_shuffle_union_three_way(lean_bin: &Path) -> Result<(), 
         b"
 allow read file \"x.csv\" [pii]
 allow read file \"y.csv\" [pii]
-allow release \"e7f1764f06096cc641ee258f5e3600d630e2ed3bbb533b454a2872641362b3e2\" \"approved_audit\" [pii]
+allow release \"f739f299ee449f3b56e7ca1c4b546a1419ac1d8961676b8543ab61904ef14225\" \"approved_audit\" [pii]
 ",
     )
     .map_err(|e| e.to_string())?;
