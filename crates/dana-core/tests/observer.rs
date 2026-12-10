@@ -227,3 +227,181 @@ fn observe_released_unlocks_cleared_sinks_and_keeps_errors_and_secret_withheld()
     );
     Ok(())
 }
+
+#[test]
+fn observe_released_scopes_clearance_per_sink_and_enforces_export_enabled() -> Parsed<()> {
+    let mut req = fixture()?;
+    let int_ty = ScalarTy::required(Base::Int);
+    let bottom = Label {
+        tags: vec![],
+        trust: Trust::Trusted,
+    };
+    let pii = Label {
+        tags: vec!["pii".into()],
+        trust: Trust::Trusted,
+    };
+    let origin = |plan| {
+        vec![Origin {
+            plan,
+            stream: 0,
+            determinant: vec!["id".into()],
+        }]
+    };
+    let mk_table = |plan, lab: &Label| TableTy {
+        fields: vec![Field {
+            name: "id".into(),
+            ty: int_ty,
+            label: lab.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: origin(plan),
+            },
+            generation: Gen::Raw,
+        }],
+        membership: bottom.clone(),
+        order: bottom.clone(),
+        grain: Grain {
+            keys: vec![vec!["id".into()]],
+            singleton: false,
+        },
+        outcome: lab.clone(),
+    };
+    let src_pii_ty = mk_table(0, &pii);
+    let mut released_ty = src_pii_ty.clone();
+    released_ty.fields[0].label = bottom.clone();
+    let src_pub_ty = mk_table(2, &bottom);
+
+    let col = |lab: &Label| Column {
+        name: "id".into(),
+        raw: "id".into(),
+        ty: int_ty,
+        label: lab.clone(),
+        risk: Risk::Current,
+        person: false,
+        predicate: None,
+    };
+    req.program.sources = vec![
+        Source {
+            name: "a".into(),
+            ty: SourceTy(
+                Adapter::Db("store".into(), "a".into()),
+                src_pii_ty.clone(),
+                None,
+            ),
+            columns: vec![col(&pii)],
+            keys: vec![vec!["id".into()]],
+        },
+        Source {
+            name: "b".into(),
+            ty: SourceTy(
+                Adapter::Db("store".into(), "b".into()),
+                src_pub_ty.clone(),
+                None,
+            ),
+            columns: vec![col(&bottom)],
+            keys: vec![vec!["id".into()]],
+        },
+    ];
+    req.program.plans = vec![
+        Plan(src_pii_ty.clone(), Op::Read(0, Arm::Ok)),
+        Plan(
+            released_ty.clone(),
+            Op::Declassify(0, "id".into(), "ticket_a".into()),
+        ),
+        Plan(src_pub_ty.clone(), Op::Read(1, Arm::Ok)),
+        Plan(
+            released_ty.clone(),
+            Op::Declassify(0, "id".into(), "dead_ticket".into()),
+        ),
+    ];
+    req.program.sinks = vec![
+        Sink {
+            name: "sink_a".into(),
+            ty: SinkTy(Destination::Stdout, released_ty, vec![]),
+            plan: 1,
+        },
+        Sink {
+            name: "sink_b".into(),
+            ty: SinkTy(Destination::Stdout, src_pub_ty.clone(), vec![]),
+            plan: 2,
+        },
+    ];
+
+    let row_a = vec![vec![Value(int_ty, Payload::Int(11))]];
+    let row_b = vec![vec![Value(int_ty, Payload::Int(22))]];
+    let ok_res = Result::Ok(
+        vec![
+            (0, row_a.clone()),
+            (1, row_a.clone()),
+            (2, row_b.clone()),
+            (3, row_a.clone()),
+        ],
+        vec![Intent(0, row_a), Intent(1, row_b.clone())],
+        vec![],
+    );
+
+    let grants = vec![
+        Grant::AllowRead(Target::Db("store".into(), "a".into()), vec!["pii".into()]),
+        Grant::AllowRead(Target::Db("store".into(), "b".into()), vec![]),
+    ];
+
+    let no_export_ctx = Context {
+        minimum: 5,
+        forbid_manual: false,
+        export_enabled: false,
+        grants: grants.clone(),
+        approvals: vec![(1, "ticket_a".into(), vec!["pii".into()])],
+        coarser: vec![],
+    };
+    assert_eq!(
+        observe_released(&req.program, &no_export_ctx, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
+
+    let pipe_a_only_ctx = Context {
+        export_enabled: true,
+        ..no_export_ctx.clone()
+    };
+    assert_eq!(
+        observe_released(&req.program, &pipe_a_only_ctx, &ok_res, &vec![], true),
+        Transcript::Success(vec![(0, vec!["(((int false) 11))".to_owned()])], vec![])
+    );
+
+    let dead_only_ctx = Context {
+        minimum: 5,
+        forbid_manual: false,
+        export_enabled: true,
+        grants,
+        approvals: vec![(3, "dead_ticket".into(), vec!["pii".into()])],
+        coarser: vec![],
+    };
+    assert_eq!(
+        observe_released(&req.program, &dead_only_ctx, &ok_res, &vec![], true),
+        Transcript::Withheld
+    );
+
+    req.program.sources.remove(0);
+    req.program.plans = vec![Plan(src_pub_ty.clone(), Op::Read(0, Arm::Ok))];
+    req.program.sinks = vec![Sink {
+        name: "pub_out".into(),
+        ty: SinkTy(Destination::Stdout, src_pub_ty, vec![]),
+        plan: 0,
+    }];
+    let pub_ok = Result::Ok(vec![(0, row_b.clone())], vec![Intent(0, row_b)], vec![]);
+    let pub_no_export = Context {
+        minimum: 5,
+        forbid_manual: false,
+        export_enabled: false,
+        grants: vec![Grant::AllowRead(
+            Target::Db("store".into(), "b".into()),
+            vec![],
+        )],
+        approvals: vec![],
+        coarser: vec![],
+    };
+    assert_eq!(
+        observe_released(&req.program, &pub_no_export, &pub_ok, &vec![], true),
+        Transcript::Success(vec![(0, vec!["(((int false) 22))".to_owned()])], vec![])
+    );
+    Ok(())
+}
