@@ -28,6 +28,12 @@ pub(super) struct ColumnChunkCursor<'a> {
     page_pos: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageMode {
+    Decode,
+    ValidateFraming,
+}
+
 impl<'a> ColumnChunkCursor<'a> {
     pub(super) fn new(
         chunk: &ColumnChunk,
@@ -84,10 +90,17 @@ impl<'a> ColumnChunkCursor<'a> {
                     self.page_pos = 0;
                 }
             } else {
-                self.load_next_data_page(reader)?;
+                self.load_next_data_page(reader, PageMode::Decode)?;
             }
         }
         Ok(())
+    }
+
+    pub(super) fn validate_framing<R: Read + Seek>(&mut self, reader: &mut R) -> io::Result<()> {
+        while self.remaining_rows > 0 {
+            self.load_next_data_page(reader, PageMode::ValidateFraming)?;
+        }
+        self.finish_row_group()
     }
 
     pub(super) fn finish_row_group(&self) -> io::Result<()> {
@@ -100,7 +113,11 @@ impl<'a> ColumnChunkCursor<'a> {
         Ok(())
     }
 
-    fn load_next_data_page<R: Read + Seek>(&mut self, reader: &mut R) -> io::Result<()> {
+    fn load_next_data_page<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        mode: PageMode,
+    ) -> io::Result<()> {
         if self.remaining_rows == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -149,11 +166,13 @@ impl<'a> ColumnChunkCursor<'a> {
                         ));
                     }
                     let uncomp = decompress_page(&raw_comp, uncomp_sz, self.codec)?;
-                    self.dict = Some(decode_plain_dictionary(
-                        self.spec.decode,
-                        &uncomp,
-                        dict_count,
-                    )?);
+                    if mode == PageMode::Decode {
+                        self.dict = Some(decode_plain_dictionary(
+                            self.spec.decode,
+                            &uncomp,
+                            dict_count,
+                        )?);
+                    }
                 }
                 PageType::DataPage => {
                     let dph = ph.data_page_header.ok_or_else(|| {
@@ -224,21 +243,23 @@ impl<'a> ColumnChunkCursor<'a> {
                     };
                     self.page_buf.clear();
                     self.page_pos = 0;
-                    decode_page_values(
-                        PageDecodeReq {
-                            spec: self.spec.decode,
-                            encoding: dph.encoding,
-                            is_v2: false,
-                            val_bytes: &uncomp[pos..],
-                            present_count,
-                            page_vals,
-                            present_mask: present_mask.as_deref(),
-                            dict: self.dict.as_ref(),
-                        },
-                        &mut self.page_buf,
-                    )?;
+                    if mode == PageMode::Decode {
+                        decode_page_values(
+                            PageDecodeReq {
+                                spec: self.spec.decode,
+                                encoding: dph.encoding,
+                                is_v2: false,
+                                val_bytes: &uncomp[pos..],
+                                present_count,
+                                page_vals,
+                                present_mask: present_mask.as_deref(),
+                                dict: self.dict.as_ref(),
+                            },
+                            &mut self.page_buf,
+                        )?;
+                    }
                     self.remaining_rows -= page_vals;
-                    if !self.page_buf.is_empty() {
+                    if mode == PageMode::ValidateFraming || !self.page_buf.is_empty() {
                         return Ok(());
                     }
                 }
@@ -330,21 +351,23 @@ impl<'a> ColumnChunkCursor<'a> {
                     };
                     self.page_buf.clear();
                     self.page_pos = 0;
-                    decode_page_values(
-                        PageDecodeReq {
-                            spec: self.spec.decode,
-                            encoding: dph2.encoding,
-                            is_v2: true,
-                            val_bytes: &val_bytes,
-                            present_count,
-                            page_vals,
-                            present_mask: present_mask.as_deref(),
-                            dict: self.dict.as_ref(),
-                        },
-                        &mut self.page_buf,
-                    )?;
+                    if mode == PageMode::Decode {
+                        decode_page_values(
+                            PageDecodeReq {
+                                spec: self.spec.decode,
+                                encoding: dph2.encoding,
+                                is_v2: true,
+                                val_bytes: &val_bytes,
+                                present_count,
+                                page_vals,
+                                present_mask: present_mask.as_deref(),
+                                dict: self.dict.as_ref(),
+                            },
+                            &mut self.page_buf,
+                        )?;
+                    }
                     self.remaining_rows -= page_vals;
-                    if !self.page_buf.is_empty() {
+                    if mode == PageMode::ValidateFraming || !self.page_buf.is_empty() {
                         return Ok(());
                     }
                 }

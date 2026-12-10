@@ -273,13 +273,6 @@ where
         if rg_rows == 0 {
             continue;
         }
-        if quarantine_all_extra {
-            for _ in 0..rg_rows {
-                rec_line += 1;
-                admit.push_shape_error(rec_line, sinks.on_bad)?;
-            }
-            continue;
-        }
         let mut cursors: Vec<ColumnChunkCursor<'_>> = plan
             .specs
             .iter()
@@ -288,6 +281,18 @@ where
                     .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if quarantine_all_extra {
+            for (spec, cursor) in plan.specs.iter().zip(&mut cursors) {
+                cursor
+                    .validate_framing(reader)
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
+            }
+            for _ in 0..rg_rows {
+                rec_line += 1;
+                admit.push_shape_error(rec_line, sinks.on_bad)?;
+            }
+            continue;
+        }
 
         let mut remaining = rg_rows;
         while remaining > 0 {
