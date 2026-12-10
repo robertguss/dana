@@ -3,6 +3,7 @@
 use crate::formats::{ExactKeySet, encode_batch_key_row, encode_col_key};
 use crate::vm::batch::{BatchBuilder, ColumnBatch};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row};
+use crate::vm::superacc::FloatSuperAcc;
 use dana_core::ir::bigint::BigInt;
 use dana_core::ir::{
     Agg, Base, Code, Mode, NamedAgg, Op, Parsed, Payload, ScalarTy, TableTy, Value, Wire,
@@ -31,6 +32,7 @@ enum AggAcc {
     },
     SumInt(i128),
     SumDec(Option<i128>, BigInt),
+    SumFloat(Box<FloatSuperAcc>),
     MeanInt {
         count: usize,
         raw_sum: i128,
@@ -41,6 +43,10 @@ enum AggAcc {
         small_sum: Option<i128>,
         big_sum: BigInt,
         out_base: Base,
+    },
+    MeanFloat {
+        count: usize,
+        sum: Box<FloatSuperAcc>,
     },
     Moments {
         agg: Agg,
@@ -68,14 +74,7 @@ impl AggAcc {
             Agg::Sum(_) => match spec.out_ty.base {
                 Base::Int => Self::SumInt(0),
                 Base::Decimal => Self::SumDec(Some(0), BigInt::from(0)),
-                Base::Float => Self::Moments {
-                    agg: spec.agg.clone(),
-                    out_base: Base::Float,
-                    count: 0,
-                    sum: BigInt::from(0),
-                    squares: BigInt::from(0),
-                    need_squares: false,
-                },
+                Base::Float => Self::SumFloat(Box::default()),
                 _ => Self::Count(0),
             },
             Agg::Mean(_) => match spec.arg_base {
@@ -89,6 +88,10 @@ impl AggAcc {
                     small_sum: Some(0),
                     big_sum: BigInt::from(0),
                     out_base: spec.out_ty.base,
+                },
+                Base::Float if spec.out_ty.base == Base::Float => Self::MeanFloat {
+                    count: 0,
+                    sum: Box::default(),
                 },
                 _ => Self::Moments {
                     agg: spec.agg.clone(),
@@ -160,6 +163,12 @@ impl AggAcc {
                     *big = big.add(&BigInt::from(v));
                 }
             }
+            Self::SumFloat(acc) => {
+                let Payload::Float(bits) = *p else {
+                    return Err(Code::Invalid);
+                };
+                acc.add_bits(bits)?;
+            }
             Self::MeanInt { count, raw_sum, .. } => {
                 let Payload::Int(v) = *p else {
                     return Err(Code::Invalid);
@@ -187,6 +196,13 @@ impl AggAcc {
                 } else {
                     *big_sum = big_sum.add(&BigInt::from(v));
                 }
+            }
+            Self::MeanFloat { count, sum } => {
+                let Payload::Float(bits) = *p else {
+                    return Err(Code::Invalid);
+                };
+                *count += 1;
+                sum.add_bits(bits)?;
             }
             Self::Moments {
                 count,
@@ -222,6 +238,7 @@ impl AggAcc {
                 };
                 Ok(Payload::Decimal(tot))
             }
+            Self::SumFloat(acc) => Ok(Payload::Float(acc.finish_bits()?)),
             Self::MeanInt {
                 count,
                 raw_sum,
@@ -249,6 +266,13 @@ impl AggAcc {
                 };
                 let den = BigInt::from(count as i128);
                 finish_ratio(&num, &den, out_base, false)
+            }
+            Self::MeanFloat { count, sum } => {
+                if count == 0 {
+                    Ok(Payload::None)
+                } else {
+                    Ok(Payload::Float(sum.finish_mean_bits(count)?))
+                }
             }
             Self::Moments {
                 agg,

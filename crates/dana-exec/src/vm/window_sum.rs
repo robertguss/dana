@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
+use crate::vm::superacc::FloatSuperAcc;
 use dana_core::ir::{Base, Code, Parsed, Payload, bigint::BigInt};
 use dana_core::oracle::scalar::SCALE;
 
 pub(super) enum WindowSum {
     Int(i128),
     Decimal(BigInt),
-    Float(BigInt),
+    Float(Box<FloatSuperAcc>),
 }
 
 impl WindowSum {
@@ -14,7 +15,7 @@ impl WindowSum {
         match base {
             Base::Int => Ok(Self::Int(0)),
             Base::Decimal => Ok(Self::Decimal(BigInt::from(0))),
-            Base::Float => Ok(Self::Float(BigInt::from(0))),
+            Base::Float => Ok(Self::Float(Box::default())),
             _ => Err(Code::Invalid),
         }
     }
@@ -43,12 +44,11 @@ impl WindowSum {
                 };
             }
             (Self::Float(sum), Payload::Float(value)) => {
-                let value = BigInt::float_units(*value);
-                *sum = if remove {
-                    sum.sub(&value)
+                if remove {
+                    sum.sub_bits(*value)?;
                 } else {
-                    sum.add(&value)
-                };
+                    sum.add_bits(*value)?;
+                }
             }
             _ => return Err(Code::Invalid),
         }
@@ -59,7 +59,7 @@ impl WindowSum {
         Ok(match self {
             Self::Int(sum) => Payload::Int((*sum).try_into().map_err(|_| Code::Arithmetic)?),
             Self::Decimal(sum) => Payload::Decimal(sum.coefficient()?),
-            Self::Float(sum) => Payload::Float(sum.float_bits(&BigInt::from(1), false)?),
+            Self::Float(sum) => Payload::Float(sum.finish_bits()?),
         })
     }
 
@@ -67,14 +67,17 @@ impl WindowSum {
         if count == 0 {
             return Ok(Payload::None);
         }
-        let divisor = BigInt::from(count as i128);
         Ok(match self {
             Self::Int(sum) => {
+                let divisor = BigInt::from(count as i128);
                 let exact = BigInt::from(*sum).mul(&BigInt::from(SCALE));
                 Payload::Decimal(exact.round_div(&divisor)?.coefficient()?)
             }
-            Self::Decimal(sum) => Payload::Decimal(sum.round_div(&divisor)?.coefficient()?),
-            Self::Float(sum) => Payload::Float(sum.float_bits(&divisor, false)?),
+            Self::Decimal(sum) => {
+                let divisor = BigInt::from(count as i128);
+                Payload::Decimal(sum.round_div(&divisor)?.coefficient()?)
+            }
+            Self::Float(sum) => Payload::Float(sum.finish_mean_bits(count)?),
         })
     }
 }

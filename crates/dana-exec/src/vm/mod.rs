@@ -9,6 +9,7 @@ pub mod optimize;
 mod plan_exec;
 pub mod rel;
 pub mod stream;
+pub mod superacc;
 mod window_sum;
 
 pub use live::execute_live_program;
