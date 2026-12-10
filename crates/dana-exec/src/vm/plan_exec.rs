@@ -6,7 +6,7 @@ use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
 use crate::vm::rel::{col_indices, col_pos, eval_shuffle_live};
-use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, UnaryStage, VmError};
+use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, PushFlow, UnaryStage, VmError};
 use dana_core::ir::{Adapter, Agg, Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,13 +20,14 @@ pub(crate) struct LiveSinkConsumer {
 }
 
 impl BatchConsumer for LiveSinkConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         let mut guard = self.writer.borrow_mut();
         let w = guard
             .as_mut()
             .ok_or_else(|| VmError::Host("sink writer already finished".to_owned()))?;
         w.write_batch(&batch)
-            .map_err(|e| e.at_sink(&self.sink_name))
+            .map_err(|e| e.at_sink(&self.sink_name))?;
+        Ok(PushFlow::Continue)
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -49,11 +50,11 @@ impl MatCollectConsumer {
 }
 
 impl BatchConsumer for MatCollectConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         if !batch.is_empty() {
             self.buf.push(batch);
         }
-        Ok(())
+        Ok(PushFlow::Continue)
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -65,8 +66,8 @@ impl BatchConsumer for MatCollectConsumer {
 pub(crate) struct DiscardConsumer;
 
 impl BatchConsumer for DiscardConsumer {
-    fn push(&mut self, _: ColumnBatch) -> Result<(), VmError> {
-        Ok(())
+    fn push(&mut self, _: ColumnBatch) -> Result<PushFlow, VmError> {
+        Ok(PushFlow::Continue)
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -132,7 +133,7 @@ pub trait LiveSinkWriter {
 }
 
 pub struct SourceCallbacks<'a> {
-    pub on_ok: Option<&'a mut dyn FnMut(ColumnBatch) -> Result<(), VmError>>,
+    pub on_ok: Option<&'a mut dyn FnMut(ColumnBatch) -> Result<PushFlow, VmError>>,
     pub on_bad: Option<&'a mut dyn FnMut(ColumnBatch) -> Result<(), VmError>>,
 }
 
@@ -169,7 +170,7 @@ pub trait LiveHost {
     fn execute_sql_group(
         &self,
         group: &SqlGroup,
-        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<PushFlow, VmError>,
     ) -> Result<(), VmError> {
         let _ = (group, on_batch);
         Err(VmError::Host(

@@ -4,8 +4,9 @@ use super::cursor::{ColumnChunkCursor, MAX_FOOTER_BYTES};
 use super::decode::{ColDecodeSpec, LeafSpec, validate_column_mapping};
 use super::stats::{RowGroupPred, row_group_may_match};
 use super::thrift::{CompactReader, FileMetaData, Repetition, SchemaElement, Statistics};
-use crate::formats::{AdmissionState, StreamSinks, source_extra_columns};
+use crate::formats::{AdmissionState, RowOutcome, StreamSinks, source_extra_columns};
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::stream::IntoPushFlow;
 use dana_core::frontend::json::{self, Json};
 use dana_core::ir::{Base, ExtraColumns, Field, Payload, ScalarTy, Source};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,14 +223,15 @@ fn build_schema_plan(
     })
 }
 
-pub fn stream_parquet_source<R: Read + Seek, FOk, FBad>(
+pub fn stream_parquet_source<R: Read + Seek, FOk, FBad, ROk>(
     reader: &mut R,
     source: &Source,
     projected_source_cols: Option<&[usize]>,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let info = read_parquet_metadata(reader)?;
@@ -295,8 +297,11 @@ where
                     for (slot, col) in row_buf.iter_mut().zip(&mut col_iters) {
                         *slot = col.next().unwrap_or(Payload::None);
                     }
-                    let _ =
-                        admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?;
+                    if admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?
+                        == RowOutcome::Done
+                    {
+                        return Ok(());
+                    }
                 }
             }
             remaining -= take;

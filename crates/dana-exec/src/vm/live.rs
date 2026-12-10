@@ -16,11 +16,11 @@ use crate::vm::plan_exec::{
 };
 use crate::vm::rel::{RightJoinIndex, eval_sort, eval_wider, eval_window};
 use crate::vm::stream::{
-    BatchConsumer, ChainConsumer, MacLookup, SummarizeConsumer, TeeConsumer, UnaryStage, VmError,
-    push_batches_through,
+    BatchConsumer, ChainConsumer, MacLookup, PushFlow, SummarizeConsumer, TeeConsumer, UnaryStage,
+    VmError, expr_is_total, push_batches_through,
 };
 use dana_core::ir::fixtures::sink_steps;
-use dana_core::ir::{Arm, Code, MacEntry, Op, Program, TableTy};
+use dana_core::ir::{Adapter, Arm, Code, MacEntry, Op, Program, Source, TableTy};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -132,7 +132,8 @@ pub fn execute_live_program(
         }
         if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
             let mut downstream = ctx.build_downstream(i, 0).map_err(|e| e.at_step(i))?;
-            let mut push = |batch: ColumnBatch| -> Result<(), VmError> { downstream.push(batch) };
+            let mut push =
+                |batch: ColumnBatch| -> Result<PushFlow, VmError> { downstream.push(batch) };
             host.execute_sql_group(group, &mut push)
                 .map_err(|e| e.at_step(i))?;
             downstream.finish().map_err(|e| e.at_step(i))?;
@@ -172,15 +173,21 @@ pub fn execute_live_program(
                         ))))
                     };
 
-                    let mut push_ok = |batch: ColumnBatch| -> Result<(), VmError> {
+                    let allow_source_cancel = bad_steps.is_empty()
+                        && ok_steps.len() == 1
+                        && source_can_cancel_early(&p.sources[*src_idx]);
+                    let mut push_ok = |batch: ColumnBatch| -> Result<PushFlow, VmError> {
                         if let Some(c) = ok_consumer.as_mut() {
-                            c.push(batch)?;
+                            let flow = c.push(batch)?;
+                            if allow_source_cancel && flow == PushFlow::Done {
+                                return Ok(PushFlow::Done);
+                            }
                         }
-                        Ok(())
+                        Ok(PushFlow::Continue)
                     };
                     let mut push_bad = |batch: ColumnBatch| -> Result<(), VmError> {
                         if let Some(c) = bad_consumer.as_mut() {
-                            c.push(batch)?;
+                            let _ = c.push(batch)?;
                         }
                         Ok(())
                     };
@@ -560,9 +567,10 @@ impl BuildCtx<'_> {
                         match sink_branches.len() {
                             0 => None,
                             1 => Some(sink_branches.remove(0)),
-                            _ => Some(Box::new(TeeConsumer {
-                                branches: sink_branches,
-                            }) as Box<dyn BatchConsumer>),
+                            _ => {
+                                Some(Box::new(TeeConsumer::new(sink_branches))
+                                    as Box<dyn BatchConsumer>)
+                            }
                         }
                     } else {
                         Some(self.build_downstream(next_pi, depth + 1)?)
@@ -595,9 +603,23 @@ impl BuildCtx<'_> {
         let tail: Box<dyn BatchConsumer> = match branches.len() {
             0 => Box::new(DiscardConsumer),
             1 => branches.remove(0),
-            _ => Box::new(TeeConsumer { branches }),
+            _ => Box::new(TeeConsumer::new(branches)),
         };
         Ok(ChainConsumer::wrap_located(stages, tail))
+    }
+}
+
+fn source_can_cancel_early(source: &Source) -> bool {
+    let preds_total = source
+        .columns
+        .iter()
+        .all(|c| c.predicate.as_ref().is_none_or(expr_is_total));
+    if !preds_total {
+        return false;
+    }
+    match source.ty.0 {
+        Adapter::File(..) => source.keys.is_empty(),
+        Adapter::Db(..) => true,
     }
 }
 

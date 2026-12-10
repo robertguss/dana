@@ -5,6 +5,7 @@ use crate::formats::{
     format_duration_iso, format_float_canonical, format_timestamp_iso, source_extra_columns,
 };
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
+use crate::vm::stream::IntoPushFlow;
 use dana_core::frontend::json::{self, Json};
 use dana_core::ir::{ExtraColumns, Field, Payload, Source, hex};
 use std::collections::BTreeSet;
@@ -44,14 +45,15 @@ fn read_bounded_jsonl_line<R: BufRead>(
     }
 }
 
-pub fn stream_jsonl_source<R: Read, FOk, FBad>(
+pub fn stream_jsonl_source<R: Read, FOk, FBad, ROk>(
     reader: R,
     source: &Source,
     batch_size: usize,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let mut br = BufReader::with_capacity(64 * 1024, reader);
@@ -79,7 +81,7 @@ where
         rec_line += 1;
         let val = json::parse(trimmed)
             .map_err(|msg| format!("invalid JSON at line {rec_line}: {msg}"))?;
-        let _ = process_json_record(
+        if process_json_record(
             rec_line,
             &val,
             source,
@@ -87,20 +89,24 @@ where
             &mut payloads,
             &mut admit,
             sinks,
-        )?;
+        )? == RowOutcome::Done
+        {
+            return Ok(());
+        }
     }
 
     admit.finish(sinks.on_ok, sinks.on_bad)
 }
 
-pub fn stream_json_array_source<R: Read, FOk, FBad>(
+pub fn stream_json_array_source<R: Read, FOk, FBad, ROk>(
     reader: R,
     source: &Source,
     batch_size: usize,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let mut scanner = JsonStreamScanner::new(BufReader::with_capacity(64 * 1024, reader));
@@ -131,7 +137,7 @@ where
         scanner.read_next_element(&mut elem_buf)?;
         let val = json::parse(&elem_buf)
             .map_err(|msg| format!("invalid JSON element {rec_line}: {msg}"))?;
-        let _ = process_json_record(
+        if process_json_record(
             rec_line,
             &val,
             source,
@@ -139,7 +145,10 @@ where
             &mut payloads,
             &mut admit,
             sinks,
-        )?;
+        )? == RowOutcome::Done
+        {
+            return Ok(());
+        }
         scanner.skip_ws()?;
         match scanner.next_byte()? {
             Some(b',') => scanner.skip_ws()?,
@@ -154,7 +163,7 @@ where
     admit.finish(sinks.on_ok, sinks.on_bad)
 }
 
-pub(crate) fn process_json_record<FOk, FBad>(
+pub(crate) fn process_json_record<FOk, FBad, ROk>(
     rec_line: usize,
     val: &Json,
     source: &Source,
@@ -164,7 +173,8 @@ pub(crate) fn process_json_record<FOk, FBad>(
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<RowOutcome, String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let Json::Object(pairs) = val else {

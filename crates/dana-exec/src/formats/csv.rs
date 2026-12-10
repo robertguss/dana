@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use crate::formats::{
-    AdmissionState, StreamSinks, header_permutation, parse_csv_scalar, source_extra_columns,
+    AdmissionState, RowOutcome, StreamSinks, header_permutation, parse_csv_scalar,
+    source_extra_columns,
 };
 use crate::vm::batch::ColumnBatch;
+use crate::vm::stream::IntoPushFlow;
 use dana_core::ir::{ExtraColumns, Payload, Source};
 use std::io::{self, BufRead, BufReader, Read};
 
@@ -295,7 +297,7 @@ enum FastCsvRow {
     Parsed,
 }
 
-pub fn stream_csv_source<R: Read, FOk, FBad>(
+pub fn stream_csv_source<R: Read, FOk, FBad, ROk>(
     reader: R,
     source: &Source,
     delimiter: u8,
@@ -303,7 +305,8 @@ pub fn stream_csv_source<R: Read, FOk, FBad>(
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let mut csv = CsvReader::new(BufReader::with_capacity(64 * 1024, reader), delimiter);
@@ -377,7 +380,11 @@ where
             admit.push_decode_error(rec_line, bad_col, sinks.on_bad)?;
             continue;
         }
-        let _ = admit.admit_decoded_row(rec_line, &payloads, sinks.on_ok, sinks.on_bad)?;
+        if admit.admit_decoded_row(rec_line, &payloads, sinks.on_ok, sinks.on_bad)?
+            == RowOutcome::Done
+        {
+            return Ok(());
+        }
     }
 
     admit.finish(sinks.on_ok, sinks.on_bad)

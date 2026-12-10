@@ -15,6 +15,7 @@ use crate::runtime::args::{
 };
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
+use crate::vm::stream::IntoPushFlow;
 use dana_core::host::lock::DbEngine;
 use dana_core::ir::fixtures::sink_steps;
 use dana_core::ir::{Adapter, Destination, Op, Program, Source};
@@ -416,7 +417,7 @@ fn check_db_upsert_target_aliases(
     Ok(())
 }
 
-pub(super) fn read_file_source<FOk, FBad>(
+pub(super) fn read_file_source<FOk, FBad, ROk>(
     fs_host: &HostFs,
     rel: &str,
     source: &Source,
@@ -424,7 +425,8 @@ pub(super) fn read_file_source<FOk, FBad>(
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let (fmt, comp) = detect_file_format(rel)?;

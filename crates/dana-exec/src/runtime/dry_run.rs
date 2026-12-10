@@ -17,7 +17,7 @@ use crate::runtime::preflight::{
 use crate::runtime::redact_operator_error;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
-use crate::vm::stream::VmError;
+use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use dana_core::discover::catalog::entry_tags_within_grant;
 use dana_core::frontend::{SourceBundle, check_bundle};
@@ -510,15 +510,18 @@ impl LiveHost for DryRunHost<'_> {
         let collect_ok = on_ok.is_some();
         let collect_bad = on_bad.is_some();
 
-        let mut forward_ok = |batch: ColumnBatch| -> Result<(), String> {
-            if let Some(ref mut cb) = on_ok
-                && let Err(e) = cb(batch)
-            {
-                let msg = e.clone().into_message();
-                *cb_err.borrow_mut() = Some(e);
-                return Err(msg);
+        let mut forward_ok = |batch: ColumnBatch| -> Result<PushFlow, String> {
+            if let Some(ref mut cb) = on_ok {
+                return match cb(batch) {
+                    Ok(flow) => Ok(flow),
+                    Err(e) => {
+                        let msg = e.clone().into_message();
+                        *cb_err.borrow_mut() = Some(e);
+                        Err(msg)
+                    }
+                };
             }
-            Ok(())
+            Ok(PushFlow::Continue)
         };
         let mut forward_bad = |batch: ColumnBatch| -> Result<(), String> {
             if let Some(ref mut cb) = on_bad
@@ -624,7 +627,7 @@ impl LiveHost for DryRunHost<'_> {
     fn execute_sql_group(
         &self,
         group: &SqlGroup,
-        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+        on_batch: &mut dyn FnMut(ColumnBatch) -> Result<PushFlow, VmError>,
     ) -> Result<(), VmError> {
         let Some((binding, _)) = self.db_resolved.get(&group.db_conn) else {
             return Err(VmError::Host(format!(
@@ -647,13 +650,15 @@ impl LiveHost for DryRunHost<'_> {
         }
 
         let cb_err: RefCell<Option<VmError>> = RefCell::new(None);
-        let mut forward = |batch: ColumnBatch| -> Result<(), String> {
-            if let Err(e) = on_batch(batch) {
-                let msg = e.clone().into_message();
-                *cb_err.borrow_mut() = Some(e);
-                return Err(msg);
+        let mut forward = |batch: ColumnBatch| -> Result<PushFlow, String> {
+            match on_batch(batch) {
+                Ok(flow) => Ok(flow),
+                Err(e) => {
+                    let msg = e.clone().into_message();
+                    *cb_err.borrow_mut() = Some(e);
+                    Err(msg)
+                }
             }
-            Ok(())
         };
 
         let res = self.db_sessions.execute_sql_group(

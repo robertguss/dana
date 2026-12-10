@@ -8,6 +8,7 @@ pub mod json_io;
 pub mod parquet;
 
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData};
+use crate::vm::stream::{IntoPushFlow, PushFlow};
 use compress::CompressionKind;
 use dana_core::frontend::literal::{
     parse_date, parse_decimal_lit, parse_duration, parse_int_lit, parse_timestamp,
@@ -51,6 +52,7 @@ pub fn detect_file_format(path: &str) -> Result<(FileFormat, CompressionKind), S
 pub enum RowOutcome {
     Ok,
     Bad,
+    Done,
 }
 
 pub struct StreamSinks<'a, FOk, FBad> {
@@ -180,11 +182,11 @@ impl<'a> AdmissionState<'a> {
         self.emit_bad(record_line, logical_col, Code::Decode, on_bad)
     }
 
-    pub fn admit_decoded_row(
+    pub fn admit_decoded_row<R: IntoPushFlow>(
         &mut self,
         record_line: usize,
         payloads: &[Payload],
-        on_ok: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+        on_ok: &mut impl FnMut(ColumnBatch) -> Result<R, String>,
         on_bad: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
     ) -> Result<RowOutcome, String> {
         if payloads.len() != self.source.columns.len() {
@@ -234,8 +236,9 @@ impl<'a> AdmissionState<'a> {
             }
             if self.ok_builder.is_full()
                 && let Some(batch) = self.ok_builder.flush()
+                && on_ok(batch)?.into_push_flow() == PushFlow::Done
             {
-                on_ok(batch)?;
+                return Ok(RowOutcome::Done);
             }
         }
         Ok(RowOutcome::Ok)
@@ -267,13 +270,13 @@ impl<'a> AdmissionState<'a> {
         Ok(())
     }
 
-    pub fn finish(
+    pub fn finish<R: IntoPushFlow>(
         mut self,
-        on_ok: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+        on_ok: &mut impl FnMut(ColumnBatch) -> Result<R, String>,
         on_bad: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
     ) -> Result<(), String> {
         if let Some(batch) = self.ok_builder.flush() {
-            on_ok(batch)?;
+            let _ = on_ok(batch)?;
         }
         if let Some(batch) = self.bad_builder.flush() {
             on_bad(batch)?;

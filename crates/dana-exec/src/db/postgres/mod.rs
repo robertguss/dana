@@ -12,6 +12,7 @@ pub use catalog::{PgIntrospectedColumn, PgIntrospectedTable};
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::stream::{IntoPushFlow, PushFlow};
 use auth::complete_auth;
 use codec::{decode_pg_cell, encode_pg_param, oid_compatible_with_base, pg_binary_supported};
 use dana_core::host::lock::{EntryLock, NativeType};
@@ -316,31 +317,40 @@ impl PostgresClient {
 pub(crate) fn query_postgres_sql_group_in_tx(
     client: &mut PostgresClient,
     group: &crate::plan::SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
 ) -> Result<(), String> {
+    let mut done = false;
     client.query_batches(
         &group.sql,
         &group.params,
         &group.sql_col_tys,
         &mut |batch| {
+            if done {
+                return Ok(());
+            }
             let finalized = crate::plan::window_post::finalize_window_post_batch(
                 batch,
                 &group.post_ops,
                 &group.out_col_tys,
             )?;
-            on_batch(finalized)
+            if on_batch(finalized)? == PushFlow::Done {
+                done = true;
+            }
+            Ok(())
         },
     )
 }
 
-pub(crate) fn query_postgres_source_in_tx(
+pub(crate) fn query_postgres_source_in_tx<R: IntoPushFlow>(
     client: &mut PostgresClient,
     table: &str,
     lock: &EntryLock,
     source: &Source,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<R, String>,
 ) -> Result<(), String> {
-    scan_postgres_source_in_tx(client, table, Some(lock), source, Some(on_batch))
+    let mut wrap =
+        |b: ColumnBatch| -> Result<PushFlow, String> { Ok(on_batch(b)?.into_push_flow()) };
+    scan_postgres_source_in_tx(client, table, Some(lock), source, Some(&mut wrap))
 }
 
 pub(crate) fn admit_postgres_source_in_tx(
@@ -356,7 +366,7 @@ fn scan_postgres_source_in_tx(
     table: &str,
     lock: Option<&EntryLock>,
     source: &Source,
-    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<(), String>>,
+    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<PushFlow, String>>,
 ) -> Result<(), String> {
     let emit = on_batch.is_some();
     let quoted_table = quote_pg_table_ref(table)?;
@@ -432,8 +442,12 @@ fn scan_postgres_source_in_tx(
     let mut row_payloads = vec![Payload::None; source.columns.len()];
     let mut bb = emit.then(|| BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE));
     let mut checked = false;
+    let mut stopped = false;
 
     let (fields, _) = client.run_extended_query(&sql, &[], Some(&tys), |fields, raw_cells| {
+        if stopped {
+            return Ok(());
+        }
         if !checked {
             validate_pg_result_schema(fields, &tys)?;
             checked = true;
@@ -483,8 +497,9 @@ fn scan_postgres_source_in_tx(
             builder.push_payloads(&row_payloads);
             if builder.is_full()
                 && let Some(batch) = builder.flush()
+                && emit_fn(batch)? == PushFlow::Done
             {
-                emit_fn(batch)?;
+                stopped = true;
             }
         }
         Ok(())
@@ -493,10 +508,11 @@ fn scan_postgres_source_in_tx(
     if !checked {
         validate_pg_result_schema(&fields, &tys)?;
     }
-    if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
+    if !stopped
+        && let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
         && let Some(batch) = builder.flush()
     {
-        emit_fn(batch)?;
+        let _ = emit_fn(batch)?;
     }
     Ok(())
 }

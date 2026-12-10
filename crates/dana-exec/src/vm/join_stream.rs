@@ -4,7 +4,7 @@ use crate::plan::PlanAnalysis;
 use crate::vm::batch::{BatchBuilder, ColumnBatch};
 use crate::vm::plan_exec::{collect_downstream, is_stream_unary};
 use crate::vm::rel::{JoinProbeScratch, RightJoinIndex};
-use crate::vm::stream::{BatchConsumer, VmError};
+use crate::vm::stream::{BatchConsumer, PushFlow, VmError};
 use dana_core::ir::{Arm, Op, Program};
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -21,6 +21,7 @@ pub(crate) struct JoinProbeConsumer {
     bb: BatchBuilder,
     scratch: JoinProbeScratch,
     next: Box<dyn BatchConsumer>,
+    done: bool,
 }
 
 impl JoinProbeConsumer {
@@ -33,23 +34,47 @@ impl JoinProbeConsumer {
             bb,
             scratch,
             next,
+            done: false,
         }
     }
 }
 
 impl BatchConsumer for JoinProbeConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
+        if self.done {
+            return Ok(PushFlow::Done);
+        }
         let next = &mut self.next;
         let step = self.step;
-        self.index
-            .probe_batch(&batch, &mut self.bb, &mut self.scratch, &mut |out| {
-                next.push(out).map_err(|e| e.at_step(step))
-            })
+        let done = &mut self.done;
+        self.index.probe_batch(
+            &batch,
+            &mut self.bb,
+            &mut self.scratch,
+            &mut |out| -> Result<PushFlow, VmError> {
+                if *done {
+                    return Ok(PushFlow::Done);
+                }
+                let flow = next.push(out).map_err(|e| e.at_step(step))?;
+                if flow == PushFlow::Done {
+                    *done = true;
+                }
+                Ok(flow)
+            },
+        )?;
+        Ok(if self.done {
+            PushFlow::Done
+        } else {
+            PushFlow::Continue
+        })
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
-        if let Some(rem) = self.bb.flush() {
-            self.next.push(rem).map_err(|e| e.at_step(self.step))?;
+        if !self.done
+            && let Some(rem) = self.bb.flush()
+            && self.next.push(rem).map_err(|e| e.at_step(self.step))? == PushFlow::Done
+        {
+            self.done = true;
         }
         self.next.finish()
     }
@@ -448,12 +473,15 @@ mod tests {
             if let Some(ref mut on_ok) = callbacks.on_ok {
                 for batch in ColumnBatch::from_rows(&source.ty.1.fields, &self.rows[source_idx], 2)
                 {
-                    on_ok(batch)?;
+                    let flow = on_ok(batch)?;
                     if source_idx == self.left_src_idx
                         && self.out_rows.borrow().len() > written_before
                     {
                         *self.sink_batches_during_left.borrow_mut() += 1;
                         written_before = self.out_rows.borrow().len();
+                    }
+                    if flow == PushFlow::Done {
+                        break;
                     }
                 }
             }

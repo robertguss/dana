@@ -241,13 +241,17 @@ impl RightJoinIndex {
         }
     }
 
-    pub(crate) fn probe_batch<E>(
+    pub(crate) fn probe_batch<E, R>(
         &self,
         lb: &ColumnBatch,
         bb: &mut BatchBuilder,
         scratch: &mut JoinProbeScratch,
-        emit: &mut impl FnMut(ColumnBatch) -> Result<(), E>,
-    ) -> Result<(), E> {
+        emit: &mut impl FnMut(ColumnBatch) -> Result<R, E>,
+    ) -> Result<(), E>
+    where
+        R: crate::vm::stream::IntoPushFlow,
+    {
+        use crate::vm::stream::PushFlow;
         for lr in 0..lb.len {
             scratch.key_buf.clear();
             let valid_key = encode_batch_key_row(&lb.cols, &self.l_idx, lr, &mut scratch.key_buf);
@@ -290,8 +294,9 @@ impl RightJoinIndex {
                             bb.push_payloads(&scratch.row_buf);
                             if bb.is_full()
                                 && let Some(full) = bb.flush()
+                                && emit(full)?.into_push_flow() == PushFlow::Done
                             {
-                                emit(full)?;
+                                return Ok(());
                             }
                         }
                     } else if self.kind.outer() {
@@ -308,8 +313,9 @@ impl RightJoinIndex {
             }
             if bb.is_full()
                 && let Some(full) = bb.flush()
+                && emit(full)?.into_push_flow() == PushFlow::Done
             {
-                emit(full)?;
+                return Ok(());
             }
         }
         Ok(())
@@ -320,7 +326,7 @@ impl RightJoinIndex {
         let mut scratch = self.new_probe_scratch();
         let mut out = Vec::new();
         for lb in left_batches {
-            self.probe_batch::<Code>(lb, &mut bb, &mut scratch, &mut |full| {
+            self.probe_batch::<Code, ()>(lb, &mut bb, &mut scratch, &mut |full| {
                 out.push(full);
                 Ok(())
             })?;
