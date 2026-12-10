@@ -4,12 +4,15 @@ use crate::ffi::SecretBuf;
 use crate::plan::PlanAnalysis;
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::ColumnBatch;
+use crate::vm::join_stream::{
+    ExecItem, JoinIndexSlot, JoinProbeConsumer, MAX_CONSUMER_DEPTH, plan_streaming_joins,
+};
 use crate::vm::plan_exec::{
     BatchSlot, DiscardConsumer, LiveHost, LiveSinkWriter, MatCollectConsumer, SourceCallbacks,
     build_step_links, build_unary_stage, collect_needed_people, collect_read_steps,
-    combine_union_batches, compute_effective_tys, compute_must_mat, compute_parquet_opts,
-    exec_summarize_batches, exec_suppress_batches, is_stream_unary, load_secrets,
-    make_sink_consumer, write_batches_to_sink,
+    combine_union_batches, compute_effective_tys, compute_parquet_opts, exec_summarize_batches,
+    exec_suppress_batches, is_stream_unary, load_secrets, make_sink_consumer,
+    write_batches_to_sink,
 };
 use crate::vm::rel::{RightJoinIndex, eval_sort, eval_wider, eval_window};
 use crate::vm::stream::{
@@ -21,8 +24,6 @@ use dana_core::ir::{Arm, Code, MacEntry, Op, Program, TableTy};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-
-const MAX_CONSUMER_DEPTH: usize = 32;
 
 struct SinkCell {
     writer: Rc<RefCell<Option<Box<dyn LiveSinkWriter>>>>,
@@ -51,10 +52,15 @@ pub fn execute_live_program(
     let (step_consumers, step_sinks) = build_step_links(p, &active);
 
     let sql_plan = host.sql_plan().cloned();
-    let must_mat = compute_must_mat(p, &active, sql_plan.as_ref(), &step_consumers);
+    let join_plan =
+        plan_streaming_joins(p, &active, sql_plan.as_ref(), &step_consumers, &step_sinks);
+    let must_mat = join_plan.must_mat;
+    let stream_left_joins = join_plan.stream_left_joins;
 
     let needed_people = collect_needed_people(p, &eff_tys, &active)?;
     let mat_slots: Vec<BatchSlot> = (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
+    let join_index_slots: Vec<JoinIndexSlot> =
+        (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
     let summary_slots: Vec<Option<Rc<RefCell<Option<SummaryResult>>>>> = (0..n_steps)
         .map(|i| {
             needed_people
@@ -65,6 +71,7 @@ pub fn execute_live_program(
 
     let mut read_done: Vec<[bool; 2]> = vec![[false, false]; p.sources.len()];
     let mut step_done = vec![false; n_steps];
+    let mut join_built = vec![false; n_steps];
     let mut sink_done = vec![false; p.sinks.len()];
     if let Some(ref analysis) = sql_plan {
         for (i, done) in step_done.iter_mut().enumerate() {
@@ -84,15 +91,42 @@ pub fn execute_live_program(
         step_sinks: &step_sinks,
         sink_cells: &sink_cells,
         must_mat: &must_mat,
+        stream_left_joins: &stream_left_joins,
         needed_people: &needed_people,
         summary_slots: &summary_slots,
         mat_slots: &mat_slots,
+        join_index_slots: &join_index_slots,
         step_done: &mut step_done,
+        join_built: &mut join_built,
         sink_done: &mut sink_done,
         batch_size,
     };
 
-    for &i in &active {
+    for item in join_plan.schedule {
+        let i = match item {
+            ExecItem::BuildJoinIndex(join_pi) => {
+                let Op::Join(kind, a, b, keys) = &p.plans[join_pi].1 else {
+                    return Err(VmError::Code(Code::Invalid).at_step(join_pi));
+                };
+                let right = ctx
+                    .input_batches(*b, join_pi)
+                    .map_err(|e| e.at_step(join_pi))?;
+                let idx = RightJoinIndex::build(
+                    *kind,
+                    right,
+                    &eff_tys[*a],
+                    &eff_tys[*b],
+                    &eff_tys[join_pi],
+                    keys,
+                    batch_size,
+                )
+                .map_err(|e| VmError::from(e).at_step(join_pi))?;
+                *ctx.join_index_slots[join_pi].borrow_mut() = Some(idx);
+                ctx.join_built[join_pi] = true;
+                continue;
+            }
+            ExecItem::Step(step) => step,
+        };
         if ctx.step_done[i] {
             continue;
         }
@@ -330,10 +364,13 @@ struct BuildCtx<'a> {
     step_sinks: &'a [Vec<usize>],
     sink_cells: &'a [SinkCell],
     must_mat: &'a [bool],
+    stream_left_joins: &'a BTreeSet<usize>,
     needed_people: &'a BTreeMap<usize, BTreeSet<usize>>,
     summary_slots: &'a [Option<Rc<RefCell<Option<SummaryResult>>>>],
     mat_slots: &'a [BatchSlot],
+    join_index_slots: &'a [JoinIndexSlot],
     step_done: &'a mut [bool],
+    join_built: &'a mut [bool],
     sink_done: &'a mut [bool],
     batch_size: usize,
 }
@@ -375,6 +412,8 @@ impl BuildCtx<'_> {
         self.step_consumers[step].iter().copied().any(|next| {
             Some(next) != except
                 && !self.step_done[next]
+                && !(self.join_built[next]
+                    && matches!(self.p.plans[next].1, Op::Join(_, _, b, _) if b == step))
                 && !matches!(self.p.plans[next].1, Op::Groups(..) | Op::Cells(..))
                 && !self
                     .sql_plan
@@ -534,6 +573,16 @@ impl BuildCtx<'_> {
                         next_opt,
                         Some(next_pi),
                     )));
+                } else if let Op::Join(..) = next_op
+                    && self.stream_left_joins.contains(&next_pi)
+                {
+                    self.step_done[next_pi] = true;
+                    let index = self.join_index_slots[next_pi]
+                        .borrow_mut()
+                        .take()
+                        .ok_or(VmError::Code(Code::Invalid))?;
+                    let inner = self.build_downstream(next_pi, depth + 1)?;
+                    branches.push(Box::new(JoinProbeConsumer::new(next_pi, index, inner)));
                 } else {
                     branches.push(Box::new(MatCollectConsumer::new(Rc::clone(
                         &self.mat_slots[cur],
@@ -594,11 +643,15 @@ mod tests {
         let step_sinks = vec![vec![], vec![], vec![]];
         let sink_cells = vec![];
         let must_mat = vec![true, true, false];
+        let stream_left_joins = BTreeSet::new();
         let needed_people = BTreeMap::new();
         let summary_slots = vec![None, None, None];
         let mat_slots: Vec<BatchSlot> = (0..3).map(|_| Rc::new(RefCell::new(None))).collect();
+        let join_index_slots: Vec<JoinIndexSlot> =
+            (0..3).map(|_| Rc::new(RefCell::new(None))).collect();
         *mat_slots[0].borrow_mut() = Some(Rc::new(vec![ColumnBatch::from_cols(vec![], 0)]));
         let mut step_done = vec![true, false, false];
+        let mut join_built = vec![false; 3];
         let mut sink_done = vec![];
 
         let mut ctx = BuildCtx {
@@ -611,10 +664,13 @@ mod tests {
             step_sinks: &step_sinks,
             sink_cells: &sink_cells,
             must_mat: &must_mat,
+            stream_left_joins: &stream_left_joins,
             needed_people: &needed_people,
             summary_slots: &summary_slots,
             mat_slots: &mat_slots,
+            join_index_slots: &join_index_slots,
             step_done: &mut step_done,
+            join_built: &mut join_built,
             sink_done: &mut sink_done,
             batch_size: 16,
         };

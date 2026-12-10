@@ -180,6 +180,12 @@ pub struct RightJoinIndex {
     batch_size: usize,
 }
 
+pub(crate) struct JoinProbeScratch {
+    key_buf: Vec<u8>,
+    row_buf: Vec<Payload>,
+    left_row_cache: Vec<Payload>,
+}
+
 impl RightJoinIndex {
     pub fn build(
         kind: Kind,
@@ -223,68 +229,101 @@ impl RightJoinIndex {
         })
     }
 
-    pub fn probe(&self, left_batches: &[ColumnBatch]) -> Parsed<Vec<ColumnBatch>> {
-        let mut bb = BatchBuilder::new(self.out_tys.clone(), self.batch_size);
-        let mut out = Vec::new();
-        let mut key_buf = Vec::with_capacity(64);
-        let mut row_buf = Vec::with_capacity(self.out_tys.len());
-        let mut left_row_cache = Vec::with_capacity(self.left_len);
+    pub(crate) fn new_probe_builder(&self) -> BatchBuilder {
+        BatchBuilder::new(self.out_tys.clone(), self.batch_size)
+    }
 
-        for lb in left_batches {
-            for lr in 0..lb.len {
-                key_buf.clear();
-                let valid_key = encode_batch_key_row(&lb.cols, &self.l_idx, lr, &mut key_buf);
-                let matches = if valid_key {
-                    self.r_map.get(key_buf.as_slice()).map(Vec::as_slice)
-                } else {
-                    None
-                };
-                let matched = matches.is_some_and(|m| !m.is_empty());
+    pub(crate) fn new_probe_scratch(&self) -> JoinProbeScratch {
+        JoinProbeScratch {
+            key_buf: Vec::with_capacity(64),
+            row_buf: Vec::with_capacity(self.out_tys.len()),
+            left_row_cache: Vec::with_capacity(self.left_len),
+        }
+    }
 
-                match self.kind {
-                    Kind::Semi => {
-                        if matched {
-                            bb.push_batch_row(lb, lr);
-                        }
-                    }
-                    Kind::Anti => {
-                        if !matched {
-                            bb.push_batch_row(lb, lr);
-                        }
-                    }
-                    _ => {
-                        left_row_cache.clear();
-                        for col in &lb.cols {
-                            left_row_cache.push(col.get_payload(lr));
-                        }
-                        if let Some(ms) = matches {
-                            for &(rbi, rr) in ms {
-                                row_buf.clear();
-                                row_buf.extend(left_row_cache.iter().cloned());
-                                for &rj in &self.r_rest {
-                                    row_buf.push(self.right_batches[rbi].cols[rj].get_payload(rr));
-                                }
-                                bb.push_payloads(&row_buf);
-                                if bb.is_full()
-                                    && let Some(full) = bb.flush()
-                                {
-                                    out.push(full);
-                                }
-                            }
-                        } else if self.kind.outer() {
-                            row_buf.clear();
-                            row_buf.extend(left_row_cache.iter().cloned());
-                            row_buf.resize(self.left_len + self.r_rest.len(), Payload::None);
-                            bb.push_payloads(&row_buf);
-                        }
+    pub(crate) fn probe_batch<E>(
+        &self,
+        lb: &ColumnBatch,
+        bb: &mut BatchBuilder,
+        scratch: &mut JoinProbeScratch,
+        emit: &mut impl FnMut(ColumnBatch) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for lr in 0..lb.len {
+            scratch.key_buf.clear();
+            let valid_key = encode_batch_key_row(&lb.cols, &self.l_idx, lr, &mut scratch.key_buf);
+            let matches = if valid_key {
+                self.r_map
+                    .get(scratch.key_buf.as_slice())
+                    .map(Vec::as_slice)
+            } else {
+                None
+            };
+            let matched = matches.is_some_and(|m| !m.is_empty());
+
+            match self.kind {
+                Kind::Semi => {
+                    if matched {
+                        bb.push_batch_row(lb, lr);
                     }
                 }
-                if bb.is_full()
-                    && let Some(full) = bb.flush()
-                {
-                    out.push(full);
+                Kind::Anti => {
+                    if !matched {
+                        bb.push_batch_row(lb, lr);
+                    }
+                }
+                _ => {
+                    scratch.left_row_cache.clear();
+                    for col in &lb.cols {
+                        scratch.left_row_cache.push(col.get_payload(lr));
+                    }
+                    if let Some(ms) = matches {
+                        for &(rbi, rr) in ms {
+                            scratch.row_buf.clear();
+                            scratch
+                                .row_buf
+                                .extend(scratch.left_row_cache.iter().cloned());
+                            for &rj in &self.r_rest {
+                                scratch
+                                    .row_buf
+                                    .push(self.right_batches[rbi].cols[rj].get_payload(rr));
+                            }
+                            bb.push_payloads(&scratch.row_buf);
+                            if bb.is_full()
+                                && let Some(full) = bb.flush()
+                            {
+                                emit(full)?;
+                            }
+                        }
+                    } else if self.kind.outer() {
+                        scratch.row_buf.clear();
+                        scratch
+                            .row_buf
+                            .extend(scratch.left_row_cache.iter().cloned());
+                        scratch
+                            .row_buf
+                            .resize(self.left_len + self.r_rest.len(), Payload::None);
+                        bb.push_payloads(&scratch.row_buf);
+                    }
                 }
             }
+            if bb.is_full()
+                && let Some(full) = bb.flush()
+            {
+                emit(full)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn probe(&self, left_batches: &[ColumnBatch]) -> Parsed<Vec<ColumnBatch>> {
+        let mut bb = self.new_probe_builder();
+        let mut scratch = self.new_probe_scratch();
+        let mut out = Vec::new();
+        for lb in left_batches {
+            self.probe_batch::<Code>(lb, &mut bb, &mut scratch, &mut |full| {
+                out.push(full);
+                Ok(())
+            })?;
         }
         if let Some(rem) = bb.flush() {
             out.push(rem);

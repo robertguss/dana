@@ -4,6 +4,7 @@ pub mod agg;
 pub mod batch;
 pub mod expr;
 pub mod fixtures;
+mod join_stream;
 mod live;
 pub mod optimize;
 mod plan_exec;
