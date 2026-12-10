@@ -27,10 +27,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_r2_sec_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dana_r2_sec_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         Ok(Self(fs::canonicalize(&dir)?))
@@ -145,7 +143,10 @@ sink out = stdout from s
     )
     .err()
     .ok_or("Bool decode of 987654321 must fail")?;
-    assert!(!bool_err.contains("987654321"), "leaked cell value: {bool_err}");
+    assert!(
+        !bool_err.contains("987654321"),
+        "leaked cell value: {bool_err}"
+    );
     assert!(bool_err.contains("expected 0/1 for Bool"), "{bool_err}");
 
     let flt_job = dir.0.join("flt.dana");
@@ -216,8 +217,15 @@ sink out = db_upsert(App, "dst_tbl", key: .id, allows: []) from s
     let f_ghost = test_field("ghost", Base::Int);
 
     assert!(
-        SqliteUpsertTx::begin(&db_path, DbEngine::Sqlite, "dst_tbl", entry_lock, &[], &["id".into()])
-            .is_err()
+        SqliteUpsertTx::begin(
+            &db_path,
+            DbEngine::Sqlite,
+            "dst_tbl",
+            entry_lock,
+            &[],
+            &["id".into()]
+        )
+        .is_err()
     );
     assert!(
         SqliteUpsertTx::begin(
@@ -436,7 +444,10 @@ sink out = stdout from p
     );
     assert!(sort_out_a.contains("rows: 60"), "{sort_out_a}");
     assert!(sort_out_a.contains("[REDACTED:secret]"), "{sort_out_a}");
-    assert!(!sort_out_a.contains("tok_"), "secret column leaked: {sort_out_a}");
+    assert!(
+        !sort_out_a.contains("tok_"),
+        "secret column leaked: {sort_out_a}"
+    );
 
     let col_job = dir.0.join("col_sec.dana");
     fs::write(
@@ -466,7 +477,10 @@ sink out = stdout from s
         PreviewMode::AllowPreview,
     )?;
     assert!(col_out.contains("rows: 60"), "{col_out}");
-    assert!(col_out.contains("| 1 | [REDACTED:secret] | [REDACTED:secret] |"), "{col_out}");
+    assert!(
+        col_out.contains("| 1 | [REDACTED:secret] | [REDACTED:secret] |"),
+        "{col_out}"
+    );
     assert!(!col_out.contains("tok_"), "{col_out}");
     Ok(())
 }
@@ -534,7 +548,10 @@ test "huge cell capped" {
         .err()
         .ok_or("huge replace mismatch must fail")?;
     let detail = big_diag.detail.as_deref().map_or("", String::as_str);
-    assert!(detail.contains("...\""), "huge cell must truncate with ellipsis: {detail}");
+    assert!(
+        detail.contains("...\""),
+        "huge cell must truncate with ellipsis: {detail}"
+    );
     assert!(
         detail.len() <= 32 * 1024,
         "diff output exceeded 32 KiB: {} bytes",
@@ -589,7 +606,12 @@ fn h5_substitute_params_budget_and_single_param_cap() -> Result<(), Box<dyn Erro
     let single_err = check_bundle(&single_bundle, &huge_param, &policy, Some(&lock))
         .err()
         .ok_or("single 2 MiB CLI param must fail with E0102")?;
-    assert_eq!(single_err.diagnostic.code, "E0102", "{}", single_err.render());
+    assert_eq!(
+        single_err.diagnostic.code,
+        "E0102",
+        "{}",
+        single_err.render()
+    );
     Ok(())
 }
 
@@ -618,7 +640,9 @@ fn h6_loader_bounds_repeated_imports_fifo_and_firewall_scrubbing() -> Result<(),
     #[cfg(unix)]
     {
         let fifo_path = dir.0.join("hang.csv");
-        let st = std::process::Command::new("mkfifo").arg(&fifo_path).status()?;
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()?;
         assert!(st.success(), "mkfifo failed");
         let host = HostFs::new(&dir.0)?;
         let fifo_err = host
@@ -641,12 +665,21 @@ fn h6_loader_bounds_repeated_imports_fifo_and_firewall_scrubbing() -> Result<(),
         "dXNlcjpwYXNz==",
         "tok_xyz",
     ] {
-        assert!(!scrubbed.contains(leaked), "leaked '{leaked}' in: {scrubbed}");
+        assert!(
+            !scrubbed.contains(leaked),
+            "leaked '{leaked}' in: {scrubbed}"
+        );
     }
     assert!(scrubbed.contains("sslmode=require"), "{scrubbed}");
     assert!(scrubbed.contains("ok=1"), "{scrubbed}");
-    assert!(scrubbed.contains("Authorization: Basic [REDACTED:secret]"), "{scrubbed}");
-    assert!(scrubbed.contains("Authorization: Bearer [REDACTED:secret]"), "{scrubbed}");
+    assert!(
+        scrubbed.contains("Authorization: Basic [REDACTED:secret]"),
+        "{scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("Authorization: Bearer [REDACTED:secret]"),
+        "{scrubbed}"
+    );
     Ok(())
 }
 
@@ -659,7 +692,8 @@ fn h8_schema_sync_sqlite_person_id_survives_retype_and_rejects_nullable()
         db_retype.to_str().ok_or("utf8")?,
         SqliteOpenMode::ReadWriteCreate,
     )?;
-    conn1.execute_batch("CREATE TABLE users (pid TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);")?;
+    conn1
+        .execute_batch("CREATE TABLE users (pid TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);")?;
     drop(conn1);
 
     let prev_lock = parse_lock(
@@ -684,7 +718,10 @@ table "users" {
         .lookup_db("App", "users")
         .and_then(|e| e.col("pid"))
         .ok_or("missing pid col")?;
-    assert!(pid_col.person_id, "person_id must survive bigint -> text: {synced_txt}");
+    assert!(
+        pid_col.person_id,
+        "person_id must survive bigint -> text: {synced_txt}"
+    );
 
     let db_nullable = dir.0.join("nullable.sqlite");
     let conn2 = SqliteConn::open_nofollow(

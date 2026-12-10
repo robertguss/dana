@@ -27,10 +27,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_r2_pq_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dana_r2_pq_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         Ok(Self(fs::canonicalize(&dir)?))
@@ -348,10 +346,7 @@ fn c5_parquet_page_num_values_cap_and_varint_overflow_rejected() -> Result<(), B
 
 #[test]
 fn l3_parquet_data_page_v2_num_rows_and_num_nulls_validated() -> Result<(), Box<dyn Error>> {
-    for (num_rows, num_nulls, expect_substr) in [
-        (99, 0, "num_rows"),
-        (2, 1, "num_nulls"),
-    ] {
+    for (num_rows, num_nulls, expect_substr) in [(99, 0, "num_rows"), (2, 1, "num_nulls")] {
         let mut buf = b"PAR1".to_vec();
         let col_off = buf.len() as i64;
         let mut raw = Vec::new();
@@ -450,8 +445,8 @@ fn l3_parquet_data_page_v2_num_rows_and_num_nulls_validated() -> Result<(), Box<
 }
 
 #[test]
-fn m1_parquet_extra_columns_quarantine_with_nan_quarantines_as_shape()
--> Result<(), Box<dyn Error>> {
+fn m1_parquet_extra_columns_quarantine_with_nan_quarantines_as_shape() -> Result<(), Box<dyn Error>>
+{
     let dir = TempDir::new("m1_extra_nan")?;
     let mut buf = b"PAR1".to_vec();
     let mut write_plain = |raw: &[u8]| -> (i64, i64) {

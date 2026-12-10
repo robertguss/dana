@@ -34,10 +34,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_r2_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("dana_r2_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         Ok(Self(fs::canonicalize(&dir)?))

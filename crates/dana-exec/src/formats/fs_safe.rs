@@ -474,11 +474,9 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn open_readonly_nofollow_rejects_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "dana_fs_safe_fifo_{}",
-            std::process::id()
-        ));
+    fn open_readonly_nofollow_rejects_fifo_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("dana_fs_safe_fifo_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         let fifo = dir.join("trap.fifo");

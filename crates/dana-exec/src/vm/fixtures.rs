@@ -8,9 +8,7 @@ use crate::vm::{
     LiveHost, LiveSinkWriter, PushFlow, SourceCallbacks, VmError, execute_live_program,
 };
 use dana_core::frontend::{BundleDiagnostic, Diagnostic, SourceBundle, TestSummary, check_bundle};
-use dana_core::host::{
-    is_forbidden_scalar, lock::SchemaLock, policy::Policy, sanitize_display,
-};
+use dana_core::host::{is_forbidden_scalar, lock::SchemaLock, policy::Policy, sanitize_display};
 use dana_core::ir::fixtures::reachable;
 use dana_core::ir::{
     Assertion, Code, Destination, Environment, Fake, Input, MacEntry, Parsed, Payload, Program,
@@ -449,7 +447,11 @@ fn render_table_diff(headers: &[String], expected: &Rows, actual: &Rows) -> Stri
                 format_opt_row(exp_row),
                 format_opt_row(act_row)
             );
-            if out.len().saturating_add(block.len()).saturating_add(footer_reserve) > MAX_DIFF_BYTES
+            if out
+                .len()
+                .saturating_add(block.len())
+                .saturating_add(footer_reserve)
+                > MAX_DIFF_BYTES
             {
                 let avail = MAX_DIFF_BYTES
                     .saturating_sub(out.len())
@@ -505,14 +507,12 @@ pub(crate) fn format_bounded_payload(payload: &Payload) -> String {
         Payload::Text(s) => {
             let mut out = String::with_capacity(s.len().min(MAX_RENDER_CELL_CHARS) + 8);
             out.push('"');
-            let mut count = 0usize;
             let mut truncated = false;
-            for ch in s.chars() {
+            for (count, ch) in s.chars().enumerate() {
                 if count >= MAX_RENDER_CELL_CHARS {
                     truncated = true;
                     break;
                 }
-                count += 1;
                 match ch {
                     '\\' => out.push_str("\\\\"),
                     '"' => out.push_str("\\\""),

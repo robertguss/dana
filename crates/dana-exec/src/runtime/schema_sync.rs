@@ -667,10 +667,17 @@ table "public.users" {
             .ok_or("expected public.users entry preserved")?;
         assert_eq!(entry.row, vec!["pii"]);
         assert_eq!(entry.order, vec!["pii"]);
-        assert_eq!(entry.columns.len(), 2, "partial column subset must be preserved");
+        assert_eq!(
+            entry.columns.len(),
+            2,
+            "partial column subset must be preserved"
+        );
         let uid = entry.col("user_id").ok_or("missing user_id")?;
         assert_eq!(uid.native_type, NativeType::Uuid);
-        assert!(uid.person_id, "person_id must survive bigint -> uuid migration");
+        assert!(
+            uid.person_id,
+            "person_id must survive bigint -> uuid migration"
+        );
         assert_eq!(uid.tags, vec!["pii"]);
 
         let nullable_err = merge_postgres_tables(

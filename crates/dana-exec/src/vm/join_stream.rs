@@ -338,7 +338,10 @@ impl JoinPlanCtx<'_> {
     fn is_dispatch_mat_step(&self, step: usize) -> bool {
         let mut cur = step;
         loop {
-            if self.sql_plan.is_some_and(|a| a.group_for_root(cur).is_some()) {
+            if self
+                .sql_plan
+                .is_some_and(|a| a.group_for_root(cur).is_some())
+            {
                 return false;
             }
             match &self.p.plans[cur].1 {
@@ -363,7 +366,10 @@ impl JoinPlanCtx<'_> {
             if depth_hops >= MAX_CONSUMER_DEPTH {
                 return None;
             }
-            if self.sql_plan.is_some_and(|a| a.group_for_root(cur).is_some()) {
+            if self
+                .sql_plan
+                .is_some_and(|a| a.group_for_root(cur).is_some())
+            {
                 return Some(cur);
             }
             match &self.p.plans[cur].1 {
