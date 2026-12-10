@@ -245,7 +245,6 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
             lock,
             tables: &tables,
             pushed_steps: &pushed_steps,
-            materialize_ctes: cand.has_fallible,
         }) {
             Ok(group) => {
                 group_roots.insert(i);
@@ -548,7 +547,7 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
     }
 }
 
-fn expr_can_fail(expr: &Expr, dialect: SqlDialect) -> bool {
+pub(crate) fn expr_can_fail(expr: &Expr, dialect: SqlDialect) -> bool {
     match &expr.term {
         Term::Lit(_) | Term::Field(_) => false,
         Term::If(c, a, b) | Term::Ter(_, c, a, b) => {

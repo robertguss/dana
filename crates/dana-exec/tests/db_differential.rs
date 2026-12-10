@@ -230,7 +230,8 @@ sink out = stdout from p
     let plan_pg1 = analyze_program(&unit_pg1.program, Some(&pg_lock));
     assert_eq!(plan_pg1.groups.len(), 1);
     assert!(plan_pg1.groups[0].sql.contains("COLLATE \"C\""));
-    assert!(plan_pg1.groups[0].sql.contains("IS NOT DISTINCT FROM"));
+    assert!(plan_pg1.groups[0].sql.contains("IS NULL"));
+    assert!(!plan_pg1.groups[0].sql.contains("ROW_NUMBER()"));
     assert!(!plan_pg1.groups[0].sql.contains("alpha"));
 
     let oracle1 = oracle_stdout_csv(

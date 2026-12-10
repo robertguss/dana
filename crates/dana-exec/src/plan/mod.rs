@@ -4,6 +4,7 @@ pub mod pushdown;
 mod sql_agg;
 mod sql_expr;
 pub mod sql_gen;
+mod sql_order;
 pub mod window_post;
 
 use crate::db::{SqlDialect, SqlParam};
