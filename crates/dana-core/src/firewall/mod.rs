@@ -286,15 +286,22 @@ pub fn scrub_embedded_uris(input: &str) -> String {
         let after_part = &chunk[after_scheme..];
         let path_delim = after_part.find(['/', '?', '#']).unwrap_or(after_part.len());
         const URI_STOPS: [char; 7] = ['\'', '\x22', ')', ']', '}', ',', ';'];
-        let end = if let Some(rel_at) = after_part[..path_delim].rfind('@') {
-            let after_at = after_scheme + rel_at + 1;
-            let stop = chunk[after_at..]
-                .find(URI_STOPS)
-                .unwrap_or(chunk.len() - after_at);
-            after_at + stop
+        const QUERY_STOPS: [char; 2] = ['\'', '\x22'];
+        let scan_start = if let Some(rel_at) = after_part[..path_delim].rfind('@') {
+            after_scheme + rel_at + 1
         } else {
-            let stop = after_part.find(URI_STOPS).unwrap_or(after_part.len());
-            after_scheme + stop
+            after_scheme
+        };
+        let rest_after = &chunk[scan_start..];
+        let pre_stop = rest_after.find(URI_STOPS).unwrap_or(rest_after.len());
+        let end = if let Some(q_rel) = rest_after[..pre_stop].find('?') {
+            let q_abs = scan_start + q_rel;
+            let q_stop = chunk[q_abs..]
+                .find(QUERY_STOPS)
+                .unwrap_or(chunk.len() - q_abs);
+            q_abs + q_stop
+        } else {
+            scan_start + pre_stop
         };
         let token = &tail[..end];
         out.push_str(&redact_uri_full(token));
@@ -390,12 +397,23 @@ pub fn scrub_bearer_headers(input: &str) -> String {
         while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
             cursor += 1;
         }
-        if lower[cursor..].starts_with("bearer")
+        let scheme_len = if lower[cursor..].starts_with("bearer")
             && bytes
                 .get(cursor + 6)
                 .is_some_and(|&b| matches!(b, b' ' | b'\t'))
         {
-            let mut tok_start = cursor + 6;
+            Some(6)
+        } else if lower[cursor..].starts_with("basic")
+            && bytes
+                .get(cursor + 5)
+                .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+        {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let mut tok_start = cursor + slen;
             while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
                 tok_start += 1;
             }
