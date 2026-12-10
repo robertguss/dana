@@ -214,7 +214,7 @@ sink o3 = stdout from p3"#;
         plan_pg_r
             .groups
             .iter()
-            .any(|g| g.sql.contains("IS NOT DISTINCT FROM"))
+            .any(|g| g.sql.contains("= ($1::timestamptz)"))
     );
 
     let oracle_r = oracle_stdout_csv(

@@ -614,11 +614,11 @@ impl dana_exec::vm::LiveHost for MemParquetHost<'_> {
         let mut on_bad_cb = callbacks.on_bad;
         let collect_ok = on_ok_cb.is_some();
         let collect_bad = on_bad_cb.is_some();
-        let mut ok_fn = |b: ColumnBatch| -> Result<(), String> {
+        let mut ok_fn = |b: ColumnBatch| -> Result<dana_exec::vm::PushFlow, String> {
             if let Some(f) = on_ok_cb.as_deref_mut() {
-                f(b).map_err(dana_exec::vm::VmError::into_message)?;
+                return f(b).map_err(dana_exec::vm::VmError::into_message);
             }
-            Ok(())
+            Ok(dana_exec::vm::PushFlow::Continue)
         };
         let mut bad_fn = |b: ColumnBatch| -> Result<(), String> {
             if let Some(f) = on_bad_cb.as_deref_mut() {

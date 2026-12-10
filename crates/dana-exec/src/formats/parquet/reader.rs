@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-use super::cursor::{MAX_FOOTER_BYTES, read_column_chunk};
+use super::cursor::{ColumnChunkCursor, MAX_FOOTER_BYTES};
 use super::decode::{ColDecodeSpec, LeafSpec, validate_column_mapping};
 use super::stats::{RowGroupPred, row_group_may_match};
 use super::thrift::{CompactReader, FileMetaData, Repetition, SchemaElement, Statistics};
-use crate::formats::{AdmissionState, StreamSinks, source_extra_columns};
+use crate::formats::{AdmissionState, RowOutcome, StreamSinks, source_extra_columns};
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::stream::IntoPushFlow;
 use dana_core::frontend::json::{self, Json};
 use dana_core::ir::{Base, ExtraColumns, Field, Payload, ScalarTy, Source};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,14 +223,15 @@ fn build_schema_plan(
     })
 }
 
-pub fn stream_parquet_source<R: Read + Seek, FOk, FBad>(
+pub fn stream_parquet_source<R: Read + Seek, FOk, FBad, ROk>(
     reader: &mut R,
     source: &Source,
     projected_source_cols: Option<&[usize]>,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
-    FOk: FnMut(ColumnBatch) -> Result<(), String>,
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
     let info = read_parquet_metadata(reader)?;
@@ -251,6 +253,11 @@ where
     );
     let mut rec_line = 0usize;
 
+    let mut col_batches: Vec<Vec<Payload>> = (0..plan.specs.len())
+        .map(|_| Vec::with_capacity(DEFAULT_BATCH_SIZE))
+        .collect();
+    let mut row_buf = vec![Payload::None; plan.specs.len()];
+
     for rg in &info.meta.row_groups {
         if rg.columns.len() != plan.total_leaf_cols {
             return Err("Parquet RowGroup column count mismatch".into());
@@ -260,31 +267,49 @@ where
         if rg_rows == 0 {
             continue;
         }
-        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(plan.specs.len());
-        for spec in &plan.specs {
-            let chunk = &rg.columns[spec.col_idx];
-            let col_vals = read_column_chunk(reader, chunk, spec, rg_rows)
-                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-            decoded_cols.push(col_vals);
-        }
-        if quarantine_all_extra {
-            for _ in 0..rg_rows {
-                rec_line += 1;
-                admit.push_shape_error(rec_line, sinks.on_bad)?;
-            }
-            continue;
-        }
+        let mut cursors: Vec<ColumnChunkCursor<'_>> = plan
+            .specs
+            .iter()
+            .map(|spec| {
+                ColumnChunkCursor::new(&rg.columns[spec.col_idx], spec, rg_rows)
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let mut col_iters: Vec<_> = decoded_cols.into_iter().map(Vec::into_iter).collect();
-        let mut row_buf = vec![Payload::None; plan.specs.len()];
-        for _ in 0..rg_rows {
-            rec_line += 1;
-            for (value, col) in row_buf.iter_mut().zip(&mut col_iters) {
-                *value = col
-                    .next()
-                    .ok_or_else(|| "Parquet column ended before row group".to_owned())?;
+        let mut remaining = rg_rows;
+        while remaining > 0 {
+            let take = remaining.min(DEFAULT_BATCH_SIZE);
+            for (ci, (spec, cursor)) in plan.specs.iter().zip(&mut cursors).enumerate() {
+                cursor
+                    .pull_into(reader, take, &mut col_batches[ci])
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
             }
-            let _ = admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?;
+            if quarantine_all_extra {
+                for _ in 0..take {
+                    rec_line += 1;
+                    admit.push_shape_error(rec_line, sinks.on_bad)?;
+                }
+            } else {
+                let mut col_iters: Vec<_> =
+                    col_batches.iter_mut().map(|col| col.drain(..)).collect();
+                for _ in 0..take {
+                    rec_line += 1;
+                    for (slot, col) in row_buf.iter_mut().zip(&mut col_iters) {
+                        *slot = col.next().unwrap_or(Payload::None);
+                    }
+                    if admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?
+                        == RowOutcome::Done
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            remaining -= take;
+        }
+        for (spec, cursor) in plan.specs.iter().zip(&cursors) {
+            cursor
+                .finish_row_group()
+                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
         }
     }
 
@@ -331,35 +356,303 @@ pub fn read_parquet_batches<R: Read + Seek>(
         if rg_rows == 0 {
             continue;
         }
-        let mut decoded_cols: Vec<Vec<Payload>> = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let chunk = &rg.columns[spec.col_idx];
-            let col_vals = read_column_chunk(reader, chunk, spec, rg_rows)
-                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-            decoded_cols.push(col_vals);
-        }
-        let mut col_iters: Vec<_> = decoded_cols.into_iter().map(Vec::into_iter).collect();
+        let mut cursors: Vec<ColumnChunkCursor<'_>> = specs
+            .iter()
+            .map(|spec| {
+                ColumnChunkCursor::new(&rg.columns[spec.col_idx], spec, rg_rows)
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut col_batches: Vec<Vec<Payload>> = (0..specs.len())
+            .map(|_| Vec::with_capacity(DEFAULT_BATCH_SIZE))
+            .collect();
         let mut bb = BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE);
         let mut row_buf = vec![Payload::None; fields.len()];
-        for _ in 0..rg_rows {
-            for (ci, f) in fields.iter().enumerate() {
-                let p = col_iters[ci].next().unwrap_or(Payload::None);
-                let v = dana_core::ir::Value(f.ty, p.clone());
-                if !v.valid() {
-                    return Err(format!("invalid scalar payload in column '{}'", f.name));
+        let mut remaining = rg_rows;
+        while remaining > 0 {
+            let take = remaining.min(DEFAULT_BATCH_SIZE);
+            for (ci, (spec, cursor)) in specs.iter().zip(&mut cursors).enumerate() {
+                cursor
+                    .pull_into(reader, take, &mut col_batches[ci])
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
+            }
+            let mut col_iters: Vec<_> = col_batches.iter_mut().map(|col| col.drain(..)).collect();
+            for _ in 0..take {
+                for ((slot, col), f) in row_buf.iter_mut().zip(&mut col_iters).zip(fields) {
+                    let p = col.next().unwrap_or(Payload::None);
+                    let v = dana_core::ir::Value(f.ty, p.clone());
+                    if !v.valid() {
+                        return Err(format!("invalid scalar payload in column '{}'", f.name));
+                    }
+                    *slot = p;
                 }
-                row_buf[ci] = p;
+                bb.push_payloads(&row_buf);
+                if bb.is_full()
+                    && let Some(batch) = bb.flush()
+                {
+                    batches.push(batch);
+                }
             }
-            bb.push_payloads(&row_buf);
-            if bb.is_full()
-                && let Some(batch) = bb.flush()
-            {
-                batches.push(batch);
-            }
+            remaining -= take;
+        }
+        for (spec, cursor) in specs.iter().zip(&cursors) {
+            cursor
+                .finish_row_group()
+                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
         }
         if let Some(batch) = bb.flush() {
             batches.push(batch);
         }
     }
     Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::parquet::ParquetCompression;
+    use crate::formats::parquet::thrift::{
+        ColumnChunk, ColumnMetaData, CompactWriter, CompressionCodec, DataPageHeader, Encoding,
+        FileMetaData, PageHeader, PageType, PhysicalType, Repetition, RowGroup, SchemaElement,
+    };
+    use crate::formats::parquet::writer::ParquetWriter;
+    use dana_core::ir::{
+        Adapter, ColGrain, Column as IrColumn, ExtraColumns, Gen, Grain, Label, Risk, SourceTy,
+        TableTy, Trust, Value,
+    };
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    struct TrackingReader {
+        inner: Cursor<Vec<u8>>,
+        max_page_read_end: Rc<Cell<u64>>,
+        footer_start: u64,
+    }
+
+    impl Read for TrackingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let pos = self.inner.position();
+            let n = self.inner.read(buf)?;
+            let end = pos + n as u64;
+            if pos >= 4 && end <= self.footer_start && end > self.max_page_read_end.get() {
+                self.max_page_read_end.set(end);
+            }
+            Ok(n)
+        }
+    }
+
+    impl Seek for TrackingReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn build_multipage_single_rg(pages: usize, rows_per_page: usize) -> (Vec<u8>, u64, u64) {
+        let mut buf = b"PAR1".to_vec();
+        let col0_start = buf.len() as i64;
+        let mut col0_page3_end = 0u64;
+        for p in 0..pages {
+            let mut vals = Vec::with_capacity(rows_per_page * 8);
+            for r in 0..rows_per_page {
+                let v = (p * rows_per_page + r) as i64;
+                vals.extend_from_slice(&v.to_le_bytes());
+            }
+            let ph = PageHeader {
+                page_type: PageType::DataPage,
+                uncompressed_page_size: vals.len() as i32,
+                compressed_page_size: vals.len() as i32,
+                crc: None,
+                data_page_header: Some(DataPageHeader {
+                    num_values: rows_per_page as i32,
+                    encoding: Encoding::Plain,
+                    definition_level_encoding: Encoding::Rle,
+                    repetition_level_encoding: Encoding::Rle,
+                    statistics: None,
+                }),
+                dictionary_page_header: None,
+                data_page_header_v2: None,
+            };
+            let mut cw = CompactWriter::new();
+            cw.write_page_header(&ph);
+            buf.extend_from_slice(&cw.into_bytes());
+            buf.extend_from_slice(&vals);
+            if p == 2 {
+                col0_page3_end = buf.len() as u64;
+            }
+        }
+        let col0_len = buf.len() as i64 - col0_start;
+        let total_rows = (pages * rows_per_page) as i64;
+        let footer_start = buf.len() as u64;
+        let meta = FileMetaData {
+            version: 1,
+            schema: vec![
+                SchemaElement {
+                    physical_type: None,
+                    type_length: None,
+                    repetition_type: None,
+                    name: "root".into(),
+                    num_children: Some(1),
+                    converted_type: None,
+                    scale: None,
+                    precision: None,
+                    field_id: None,
+                    logical_type: None,
+                },
+                SchemaElement {
+                    physical_type: Some(PhysicalType::Int64),
+                    type_length: None,
+                    repetition_type: Some(Repetition::Required),
+                    name: "id".into(),
+                    num_children: None,
+                    converted_type: None,
+                    scale: None,
+                    precision: None,
+                    field_id: None,
+                    logical_type: None,
+                },
+            ],
+            num_rows: total_rows,
+            row_groups: vec![RowGroup {
+                columns: vec![ColumnChunk {
+                    file_path: None,
+                    file_offset: col0_start,
+                    meta_data: Some(ColumnMetaData {
+                        physical_type: PhysicalType::Int64,
+                        encodings: vec![Encoding::Plain],
+                        path_in_schema: vec!["id".into()],
+                        codec: CompressionCodec::Uncompressed,
+                        num_values: total_rows,
+                        total_uncompressed_size: col0_len,
+                        total_compressed_size: col0_len,
+                        key_value_metadata: vec![],
+                        data_page_offset: col0_start,
+                        index_page_offset: None,
+                        dictionary_page_offset: None,
+                        statistics: None,
+                    }),
+                }],
+                total_byte_size: col0_len,
+                num_rows: total_rows,
+                file_offset: Some(col0_start),
+                total_compressed_size: Some(col0_len),
+                ordinal: Some(0),
+            }],
+            key_value_metadata: vec![],
+            created_by: None,
+            has_type_defined_column_orders: false,
+        };
+        let mut fw = CompactWriter::new();
+        fw.write_file_metadata(&meta);
+        let footer = fw.into_bytes();
+        let footer_len = footer.len() as u32;
+        buf.extend_from_slice(&footer);
+        buf.extend_from_slice(&footer_len.to_le_bytes());
+        buf.extend_from_slice(b"PAR1");
+        (buf, col0_page3_end, footer_start)
+    }
+
+    #[test]
+    fn multipage_cursor_streams_batches_before_reading_tail_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (bytes, page3_end, footer_start) = build_multipage_single_rg(6, 1000);
+        let max_read = Rc::new(Cell::new(0u64));
+        let mut reader = TrackingReader {
+            inner: Cursor::new(bytes),
+            max_page_read_end: Rc::clone(&max_read),
+            footer_start,
+        };
+        let lbl = Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        };
+        let field = Field {
+            name: "id".into(),
+            ty: ScalarTy::required(Base::Int),
+            label: lbl.clone(),
+            grain: ColGrain {
+                risk: Risk::Current,
+                origins: vec![],
+            },
+            generation: Gen::Raw,
+        };
+        let table_ty = TableTy {
+            fields: vec![field.clone()],
+            membership: lbl.clone(),
+            order: lbl.clone(),
+            grain: Grain {
+                keys: vec![],
+                singleton: false,
+            },
+            outcome: lbl.clone(),
+        };
+        let source = Source {
+            name: "s".into(),
+            ty: SourceTy(
+                Adapter::File("multi.parquet".into(), ExtraColumns::Reject),
+                table_ty,
+                None,
+            ),
+            columns: vec![IrColumn {
+                name: "id".into(),
+                raw: "id".into(),
+                ty: ScalarTy::required(Base::Int),
+                label: lbl,
+                risk: Risk::Current,
+                person: false,
+                predicate: None,
+            }],
+            keys: vec![],
+        };
+
+        let mut first_batch_read_end = None;
+        let mut total_rows = 0usize;
+        let mut expected_next = 0i64;
+        let mut on_ok = |batch: ColumnBatch| -> Result<(), String> {
+            if first_batch_read_end.is_none() {
+                first_batch_read_end = Some(max_read.get());
+            }
+            for r in 0..batch.len {
+                assert_eq!(batch.cols[0].get_payload(r), Payload::Int(expected_next));
+                expected_next += 1;
+            }
+            total_rows += batch.len;
+            Ok(())
+        };
+        let mut on_bad = |_batch: ColumnBatch| -> Result<(), String> { Ok(()) };
+        let mut sinks = StreamSinks {
+            collect_ok: true,
+            collect_bad: false,
+            on_ok: &mut on_ok,
+            on_bad: &mut on_bad,
+        };
+        stream_parquet_source(&mut reader, &source, None, &mut sinks)?;
+        assert_eq!(total_rows, 6000);
+        let first_end = first_batch_read_end.ok_or("no batch received")?;
+        assert!(
+            first_end <= page3_end && first_end < footer_start,
+            "first batch read {first_end} bytes, expected <= page3_end {page3_end} < footer {footer_start}"
+        );
+
+        for codec in [
+            ParquetCompression::Uncompressed,
+            ParquetCompression::Gzip,
+            ParquetCompression::Zstd,
+        ] {
+            let mut out = Vec::new();
+            let mut w = ParquetWriter::new(&mut out, vec![field.clone()], codec)?;
+            let rows: Vec<Vec<Value>> = (0..5000i64)
+                .map(|i| vec![Value(ScalarTy::required(Base::Int), Payload::Int(i))])
+                .collect();
+            for b in ColumnBatch::from_rows(std::slice::from_ref(&field), &rows, 1024) {
+                w.write_batch(&b)?;
+            }
+            w.finish()?;
+            let mut cur = Cursor::new(out);
+            let batches = read_parquet_batches(&mut cur, std::slice::from_ref(&field), None)?;
+            let n: usize = batches.iter().map(|b| b.len).sum();
+            assert_eq!(n, 5000);
+        }
+        Ok(())
+    }
 }

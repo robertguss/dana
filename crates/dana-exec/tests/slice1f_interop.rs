@@ -491,6 +491,94 @@ sink out2 = stdout from fallback_filter
     Ok(())
 }
 
+const PG_LIVE_1F_LOCK: &[u8] = br#"database Pg postgres
+table "active_events" {
+  row []
+  order []
+  id: uuid ? [trusted]
+  created_at: timestamp ? []
+  n: bigint ? []
+}
+table "mat_events" {
+  row []
+  order []
+  id: uuid ? [trusted]
+  created_at: timestamp ? []
+  n: bigint ? []
+}
+table "upsert_missing_req" {
+  row []
+  order []
+  id: bigint []
+  ts: timestamp []
+  key(.id)
+}
+table "upsert_ts" {
+  row []
+  order []
+  id: bigint []
+  ts: timestamp []
+  key(.id)
+}
+table "wide_events" {
+  row []
+  order []
+  id: uuid [trusted]
+  created_at: timestamp []
+  n: bigint []
+  key(.id)
+}
+"#;
+
+const PG_LIVE_1F_POLICY: &[u8] = br#"allow read db Pg "wide_events" []
+allow read db Pg "active_events" []
+allow read db Pg "mat_events" []
+allow write db Pg "upsert_ts" []
+allow write db Pg "upsert_missing_req" []
+"#;
+
+const PG_LIVE_1F_JOB: &str = r#"schema WideSub {
+  id: Text
+  created_at: Timestamp
+  key(.id)
+}
+schema ViewSub {
+  id: Text?
+  created_at: Timestamp?
+  n: Int?
+}
+source wide = db(Pg, "wide_events") as WideSub
+source vw = db(Pg, "active_events") as ViewSub
+source mv = db(Pg, "mat_events") as ViewSub
+pipeline p_uuid = wide
+  |> where(.id == "01234567-89ab-cdef-0123-456789abcdef" or .id == "NOT-A-UUID" or .id == "01234567-89AB-CDEF-0123-456789ABCDEF")
+  |> sort(asc(.id))
+pipeline p_agg = wide
+  |> summarize(c: count_distinct(.id), mn: min(.id), mx: max(.created_at))
+pipeline p_vw = vw |> sort(asc(.id))
+pipeline p_mv = mv |> sort(asc(.id))
+pipeline to_write = wide
+  |> derive(id_num: if .id == "01234567-89ab-cdef-0123-456789abcdef" { 1 } else { 2 })
+  |> select(.id_num, .created_at)
+  |> rename(id: .id_num, ts: .created_at)
+  |> dedupe_by(.id)
+sink out1 = stdout from p_uuid
+sink out2 = stdout from p_agg
+sink out3 = stdout from p_vw
+sink out4 = stdout from p_mv
+sink dst = db_upsert(Pg, "upsert_ts", key: .id, allows: []) from to_write
+"#;
+
+#[test]
+fn postgres_live_1f_job_checks_statically() -> Result<(), Box<dyn Error>> {
+    let lock = parse_lock(PG_LIVE_1F_LOCK)?;
+    let policy = parse_policy(PG_LIVE_1F_POLICY)?;
+    let unit = check_source(PG_LIVE_1F_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(PG_LIVE_1F_JOB)))?;
+    assert_eq!(unit.program.sinks.len(), 5);
+    Ok(())
+}
+
 #[test]
 fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box<dyn Error>> {
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
@@ -575,88 +663,10 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
     );
 
     let dir = TempDir::new("pg_live_1f")?;
-    let lock = parse_lock(
-        br#"database Pg postgres
-table "active_events" {
-  row []
-  order []
-  id: uuid ? [trusted]
-  created_at: timestamp ? []
-  n: bigint ? []
-}
-table "mat_events" {
-  row []
-  order []
-  id: uuid ? [trusted]
-  created_at: timestamp ? []
-  n: bigint ? []
-}
-table "upsert_missing_req" {
-  row []
-  order []
-  id: bigint []
-  ts: timestamp []
-  key(.id)
-}
-table "upsert_ts" {
-  row []
-  order []
-  id: bigint []
-  ts: timestamp []
-  key(.id)
-}
-table "wide_events" {
-  row []
-  order []
-  id: uuid [trusted]
-  created_at: timestamp []
-  n: bigint []
-  key(.id)
-}
-"#,
-    )?;
-    let policy = parse_policy(
-        br#"allow read db Pg "wide_events" []
-allow read db Pg "active_events" []
-allow read db Pg "mat_events" []
-allow write db Pg "upsert_ts" []
-allow write db Pg "upsert_missing_req" []
-"#,
-    )?;
+    let lock = parse_lock(PG_LIVE_1F_LOCK)?;
+    let policy = parse_policy(PG_LIVE_1F_POLICY)?;
     let job = dir.0.join("pg_job.dana");
-    fs::write(
-        &job,
-        r#"schema WideSub {
-  id: Text
-  created_at: Timestamp
-  key(.id)
-}
-schema ViewSub {
-  id: Text?
-  created_at: Timestamp?
-  n: Int?
-}
-source wide = db(Pg, "wide_events") as WideSub
-source vw = db(Pg, "active_events") as ViewSub
-source mv = db(Pg, "mat_events") as ViewSub
-pipeline p_uuid = wide
-  |> where(.id == "01234567-89ab-cdef-0123-456789abcdef" or .id == "NOT-A-UUID" or .id == "01234567-89AB-CDEF-0123-456789ABCDEF")
-  |> sort(asc(.id))
-pipeline p_agg = wide
-  |> summarize(c: count_distinct(.id), mn: min(.id), mx: max(.created_at))
-pipeline p_vw = vw |> sort(asc(.id))
-pipeline p_mv = mv |> sort(asc(.id))
-pipeline to_write = wide
-  |> derive(id_num: if .id == "01234567-89ab-cdef-0123-456789abcdef" { 1 } else { 2 })
-  |> select(.id_num, .created_at)
-  |> rename(id: .id_num, ts: .created_at)
-sink out1 = stdout from p_uuid
-sink out2 = stdout from p_agg
-sink out3 = stdout from p_vw
-sink out4 = stdout from p_mv
-sink dst = db_upsert(Pg, "upsert_ts", key: .id, allows: []) from to_write
-"#,
-    )?;
+    fs::write(&job, PG_LIVE_1F_JOB)?;
     let cfg = RunConfig {
         file: job,
         policy,

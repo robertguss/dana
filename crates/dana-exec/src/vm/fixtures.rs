@@ -4,7 +4,9 @@ use crate::ffi::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::rel::eval_shuffle_checked;
-use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, VmError, execute_live_program};
+use crate::vm::{
+    LiveHost, LiveSinkWriter, PushFlow, SourceCallbacks, VmError, execute_live_program,
+};
 use dana_core::frontend::{BundleDiagnostic, Diagnostic, SourceBundle, TestSummary, check_bundle};
 use dana_core::host::{lock::SchemaLock, policy::Policy, sanitize_display};
 use dana_core::ir::fixtures::reachable;
@@ -139,7 +141,9 @@ impl LiveHost for FixtureHost<'_> {
         };
         if let Some(push) = callbacks.on_ok {
             for batch in ColumnBatch::from_rows(&source.ty.1.fields, ok, self.batch_size) {
-                push(batch)?;
+                if push(batch)? == PushFlow::Done {
+                    break;
+                }
             }
         }
         if let Some(push) = callbacks.on_bad {

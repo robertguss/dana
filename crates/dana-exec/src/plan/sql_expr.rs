@@ -2,6 +2,7 @@
 
 use crate::db::postgres::codec::is_canonical_lowercase_uuid;
 use crate::db::{SqlDialect, SqlParam, quote_sql_ident};
+use crate::plan::pushdown::expr_can_fail;
 use dana_core::ir::{Base, Binary, Expr, Order, Payload, ScalarTy, TableTy, Term, Unary};
 use std::collections::BTreeMap;
 
@@ -283,6 +284,11 @@ impl SqlGen {
                 let sa = self.compile_expr(a)?;
                 match op {
                     Unary::Not => Ok(format!("(NOT ({sa}))")),
+                    Unary::Neg
+                        if a.ty.base == Base::Int && self.dialect == SqlDialect::Postgres =>
+                    {
+                        Ok(format!("(-(CAST(({sa}) AS BIGINT)))"))
+                    }
                     Unary::Neg if a.ty.base != Base::Duration => Ok(format!("(-({sa}))")),
                     Unary::Neg => Err("Duration negation not pushable".to_owned()),
                     Unary::Trim => match self.dialect {
@@ -330,8 +336,35 @@ impl SqlGen {
                     if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
                         return Ok(native);
                     }
+                    if let Term::Lit(v) = &b.term
+                        && v.1 == Payload::None
+                    {
+                        let sa = self.compile_expr(a)?;
+                        return Ok(format!("(({sa}) IS NULL)"));
+                    }
+                    if let Term::Lit(v) = &a.term
+                        && v.1 == Payload::None
+                    {
+                        let sb = self.compile_expr(b)?;
+                        return Ok(format!("(({sb}) IS NULL)"));
+                    }
                     let sa = self.expr_with_collate(a)?;
                     let sb = self.expr_with_collate(b)?;
+                    if !a.ty.nullable && !b.ty.nullable {
+                        return Ok(format!("(({sa}) = ({sb}))"));
+                    }
+                    if self.dialect == SqlDialect::Postgres {
+                        if matches!(a.term, Term::Field(_))
+                            && matches!(&b.term, Term::Lit(v) if v.1 != Payload::None)
+                        {
+                            return Ok(format!("(({sa}) IS NOT NULL AND ({sa}) = ({sb}))"));
+                        }
+                        if matches!(b.term, Term::Field(_))
+                            && matches!(&a.term, Term::Lit(v) if v.1 != Payload::None)
+                        {
+                            return Ok(format!("(({sb}) IS NOT NULL AND ({sa}) = ({sb}))"));
+                        }
+                    }
                     match self.dialect {
                         SqlDialect::Sqlite => Ok(format!("(({sa}) IS ({sb}))")),
                         SqlDialect::Postgres => Ok(format!("(({sa}) IS NOT DISTINCT FROM ({sb}))")),
@@ -341,8 +374,35 @@ impl SqlGen {
                     if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
                         return Ok(native);
                     }
+                    if let Term::Lit(v) = &b.term
+                        && v.1 == Payload::None
+                    {
+                        let sa = self.compile_expr(a)?;
+                        return Ok(format!("(({sa}) IS NOT NULL)"));
+                    }
+                    if let Term::Lit(v) = &a.term
+                        && v.1 == Payload::None
+                    {
+                        let sb = self.compile_expr(b)?;
+                        return Ok(format!("(({sb}) IS NOT NULL)"));
+                    }
                     let sa = self.expr_with_collate(a)?;
                     let sb = self.expr_with_collate(b)?;
+                    if !a.ty.nullable && !b.ty.nullable {
+                        return Ok(format!("(({sa}) <> ({sb}))"));
+                    }
+                    if self.dialect == SqlDialect::Postgres {
+                        if matches!(a.term, Term::Field(_))
+                            && matches!(&b.term, Term::Lit(v) if v.1 != Payload::None)
+                        {
+                            return Ok(format!("(({sa}) IS NULL OR ({sa}) <> ({sb}))"));
+                        }
+                        if matches!(b.term, Term::Field(_))
+                            && matches!(&a.term, Term::Lit(v) if v.1 != Payload::None)
+                        {
+                            return Ok(format!("(({sb}) IS NULL OR ({sa}) <> ({sb}))"));
+                        }
+                    }
                     match self.dialect {
                         SqlDialect::Sqlite => Ok(format!("(({sa}) IS NOT ({sb}))")),
                         SqlDialect::Postgres => Ok(format!("(({sa}) IS DISTINCT FROM ({sb}))")),
@@ -360,12 +420,20 @@ impl SqlGen {
                 Binary::And => {
                     let sa = self.compile_expr(a)?;
                     let sb = self.compile_expr(b)?;
-                    Ok(format!("(CASE WHEN ({sa}) THEN ({sb}) ELSE FALSE END)"))
+                    if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
+                        Ok(format!("(({sa}) AND ({sb}))"))
+                    } else {
+                        Ok(format!("(CASE WHEN ({sa}) THEN ({sb}) ELSE FALSE END)"))
+                    }
                 }
                 Binary::Or => {
                     let sa = self.compile_expr(a)?;
                     let sb = self.compile_expr(b)?;
-                    Ok(format!("(CASE WHEN ({sa}) THEN TRUE ELSE ({sb}) END)"))
+                    if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
+                        Ok(format!("(({sa}) OR ({sb}))"))
+                    } else {
+                        Ok(format!("(CASE WHEN ({sa}) THEN TRUE ELSE ({sb}) END)"))
+                    }
                 }
                 Binary::Default => {
                     let sa = self.compile_expr(a)?;
@@ -395,7 +463,13 @@ impl SqlGen {
                         Binary::Div => "/",
                         _ => "+",
                     };
-                    Ok(format!("(({sa}) {sym} ({sb}))"))
+                    if self.dialect == SqlDialect::Postgres && a.ty.base == Base::Int {
+                        Ok(format!(
+                            "(CAST(({sa}) AS BIGINT) {sym} CAST(({sb}) AS BIGINT))"
+                        ))
+                    } else {
+                        Ok(format!("(({sa}) {sym} ({sb}))"))
+                    }
                 }
                 Binary::Mod | Binary::StartsWith | Binary::EndsWith => {
                     Err("binary operator not pushable".to_owned())

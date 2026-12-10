@@ -14,6 +14,7 @@ use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::plan::SqlGroup;
 use crate::vm::batch::ColumnBatch;
+use crate::vm::stream::PushFlow;
 use dana_core::host::lock::{EntryLock, NativeType};
 use dana_core::ir::{Field, Payload, ScalarTy, Source, Value};
 use std::cell::RefCell;
@@ -142,7 +143,7 @@ impl DbReadSessions {
         source_idx: usize,
         target: DbTableTarget<'_>,
         source: &Source,
-        on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+        on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
     ) -> Result<(), String> {
         let mut guard = self
             .sessions
@@ -150,12 +151,24 @@ impl DbReadSessions {
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, target.conn_name, target.binding)?;
         session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
+        let already_admitted = self
+            .admitted
+            .try_borrow()
+            .map_err(|_| "re-entrant database admission borrow".to_owned())?
+            .contains(&source_idx);
+        let can_cancel = already_admitted
+            || (matches!(session, ReadSession::Postgres { .. })
+                && !pg_table_needs_admission(source, target.lock));
+        let mut gated = |batch: ColumnBatch| -> Result<PushFlow, String> {
+            let flow = on_batch(batch)?;
+            Ok(if can_cancel { flow } else { PushFlow::Continue })
+        };
         match session {
             ReadSession::Sqlite { conn, .. } => {
-                query_sqlite_source_in_tx(conn, target.table, source, on_batch)?;
+                query_sqlite_source_in_tx(conn, target.table, source, &mut gated)?;
             }
             ReadSession::Postgres { client, .. } => {
-                query_postgres_source_in_tx(client, target.table, target.lock, source, on_batch)?;
+                query_postgres_source_in_tx(client, target.table, target.lock, source, &mut gated)?;
             }
         }
         self.admitted
@@ -171,7 +184,7 @@ impl DbReadSessions {
         locks: &[(&str, &EntryLock)],
         sources: &[Source],
         group: &SqlGroup,
-        on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+        on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
     ) -> Result<(), String> {
         let conn_name = group.db_conn.as_str();
         let mut guard = self

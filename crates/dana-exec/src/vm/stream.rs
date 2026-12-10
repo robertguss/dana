@@ -7,7 +7,10 @@ use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};
 use crate::vm::rel::{col_indices, col_pos, eval_longer_batch};
 use dana_core::ir::sha256::hmac_sha256;
-use dana_core::ir::{Base, Code, Field, MacEntry, ScalarTy, TableTy, Value, Wire, hex, quote};
+use dana_core::ir::{
+    Base, Binary, Code, Expr, Field, MacEntry, ScalarTy, TableTy, Term, Unary, Value, Wire, hex,
+    quote,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -89,24 +92,129 @@ pub enum MacLookup<'a> {
     Secrets(&'a BTreeMap<String, Rc<SecretBuf>>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushFlow {
+    Continue,
+    Done,
+}
+
+pub trait IntoPushFlow {
+    fn into_push_flow(self) -> PushFlow;
+}
+
+impl IntoPushFlow for () {
+    fn into_push_flow(self) -> PushFlow {
+        PushFlow::Continue
+    }
+}
+
+impl IntoPushFlow for PushFlow {
+    fn into_push_flow(self) -> PushFlow {
+        self
+    }
+}
+
+pub(crate) fn expr_is_total(expr: &Expr) -> bool {
+    match &expr.term {
+        Term::Lit(_) | Term::Field(_) => true,
+        Term::If(c, a, b) => expr_is_total(c) && expr_is_total(a) && expr_is_total(b),
+        Term::Un(op, a) => {
+            if !expr_is_total(a) {
+                return false;
+            }
+            match op {
+                Unary::Not
+                | Unary::Trim
+                | Unary::Lower
+                | Unary::Upper
+                | Unary::Len
+                | Unary::Empty
+                | Unary::Coarsen
+                | Unary::Year
+                | Unary::Month
+                | Unary::Day
+                | Unary::Hour
+                | Unary::Dow
+                | Unary::ToDate
+                | Unary::ToDecimal
+                | Unary::TryParseInt
+                | Unary::TryParseDecimal
+                | Unary::TryParseFloat
+                | Unary::TryParseBool
+                | Unary::TryParseDate
+                | Unary::TryParseTimestamp => true,
+                Unary::Neg | Unary::Abs => matches!(a.ty.base, Base::Decimal | Base::Float),
+                Unary::Floor | Unary::Ceil => a.ty.base == Base::Float,
+                Unary::ValidateToken => false,
+            }
+        }
+        Term::Bin(op, a, b) => {
+            if !expr_is_total(a) || !expr_is_total(b) {
+                return false;
+            }
+            match op {
+                Binary::Eq
+                | Binary::Ne
+                | Binary::Lt
+                | Binary::Le
+                | Binary::Gt
+                | Binary::Ge
+                | Binary::And
+                | Binary::Or
+                | Binary::Default
+                | Binary::Contains
+                | Binary::StartsWith
+                | Binary::EndsWith => true,
+                Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Mod => false,
+            }
+        }
+        Term::Ter(_, a, b, c) => expr_is_total(a) && expr_is_total(b) && expr_is_total(c),
+        Term::Interpolate(_, parts) => parts.iter().all(|(e, _)| expr_is_total(e)),
+        Term::Bucket(..) | Term::Round(..) => false,
+    }
+}
+
 pub trait BatchConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError>;
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError>;
     fn finish(&mut self) -> Result<(), VmError>;
 }
 
 pub struct TeeConsumer {
-    pub branches: Vec<Box<dyn BatchConsumer>>,
+    branches: Vec<Box<dyn BatchConsumer>>,
+    done: Vec<bool>,
+}
+
+impl TeeConsumer {
+    #[must_use]
+    pub fn new(branches: Vec<Box<dyn BatchConsumer>>) -> Self {
+        let done = vec![false; branches.len()];
+        Self { branches, done }
+    }
 }
 
 impl BatchConsumer for TeeConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
-        if let Some((last, rest)) = self.branches.split_last_mut() {
-            for b in rest {
-                b.push(batch.clone())?;
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
+        let active: Vec<usize> = self
+            .done
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (!d).then_some(i))
+            .collect();
+        if let Some((&last, rest)) = active.split_last() {
+            for &idx in rest {
+                if self.branches[idx].push(batch.clone())? == PushFlow::Done {
+                    self.done[idx] = true;
+                }
             }
-            last.push(batch)?;
+            if self.branches[last].push(batch)? == PushFlow::Done {
+                self.done[last] = true;
+            }
         }
-        Ok(())
+        if self.done.iter().all(|&d| d) {
+            Ok(PushFlow::Done)
+        } else {
+            Ok(PushFlow::Continue)
+        }
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -128,6 +236,7 @@ pub enum UnaryStage {
     Derive {
         slots: Vec<(usize, CompiledExpr)>,
         out_tys: Vec<ScalarTy>,
+        total: bool,
     },
     Limit {
         remaining: usize,
@@ -182,7 +291,12 @@ impl UnaryStage {
             slots.push((pos, ce));
         }
         let out_tys = out_ty.fields.iter().map(|f| f.ty).collect();
-        Ok(Self::Derive { slots, out_tys })
+        let total = assign.iter().all(|(_, e)| expr_is_total(e));
+        Ok(Self::Derive {
+            slots,
+            out_tys,
+            total,
+        })
     }
 
     #[must_use]
@@ -297,7 +411,7 @@ impl UnaryStage {
                 let cols: Vec<Column> = indices.iter().map(|&i| batch.cols[i].clone()).collect();
                 out.push(ColumnBatch::from_cols(cols, batch.len));
             }
-            Self::Derive { slots, out_tys } => {
+            Self::Derive { slots, out_tys, .. } => {
                 let mut derived_builders: Vec<ColumnBuilder> = slots
                     .iter()
                     .map(|(pos, _)| ColumnBuilder::new(out_tys[*pos], batch.len))
@@ -408,6 +522,23 @@ impl UnaryStage {
         Ok(())
     }
 
+    fn is_total(&self) -> bool {
+        match self {
+            Self::Where { pred, .. } => expr_is_total(pred),
+            Self::Derive { total, .. } => *total,
+            Self::Project { .. }
+            | Self::Limit { .. }
+            | Self::Redact { .. }
+            | Self::Longer { .. }
+            | Self::Dedupe { .. } => true,
+            Self::Pseudonymize { .. } => false,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        matches!(self, Self::Limit { remaining: 0 })
+    }
+
     fn finish_stage(&mut self, out: &mut Vec<ColumnBatch>) {
         if let Self::Dedupe { builder, .. } = self
             && let Some(rem) = builder.flush()
@@ -443,26 +574,39 @@ impl ChainConsumer {
 }
 
 impl BatchConsumer for ChainConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         let mut cur = vec![batch];
         let mut next = Vec::new();
+        let mut all_upstream_total = true;
+        let mut stop_upstream = false;
         for (step, stage) in &mut self.stages {
-            if cur.is_empty() {
-                return Ok(());
+            if !cur.is_empty() {
+                next.clear();
+                for b in cur.drain(..) {
+                    stage.process_batch(b, &mut next).map_err(|e| match *step {
+                        Some(st) => e.at_step(st),
+                        None => e,
+                    })?;
+                }
+                std::mem::swap(&mut cur, &mut next);
             }
-            next.clear();
-            for b in cur.drain(..) {
-                stage.process_batch(b, &mut next).map_err(|e| match *step {
-                    Some(st) => e.at_step(st),
-                    None => e,
-                })?;
+            if all_upstream_total && stage.is_exhausted() {
+                stop_upstream = true;
             }
-            std::mem::swap(&mut cur, &mut next);
+            all_upstream_total &= stage.is_total();
         }
+        let mut tail_done = false;
         for b in cur {
-            self.tail.push(b)?;
+            if self.tail.push(b)? == PushFlow::Done {
+                tail_done = true;
+                break;
+            }
         }
-        Ok(())
+        if stop_upstream || (all_upstream_total && tail_done) {
+            Ok(PushFlow::Done)
+        } else {
+            Ok(PushFlow::Continue)
+        }
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -480,7 +624,9 @@ impl BatchConsumer for ChainConsumer {
             std::mem::swap(&mut pending, &mut next);
         }
         for b in pending {
-            self.tail.push(b)?;
+            if self.tail.push(b)? == PushFlow::Done {
+                break;
+            }
         }
         self.tail.finish()
     }
@@ -511,7 +657,7 @@ impl SummarizeConsumer {
 }
 
 impl BatchConsumer for SummarizeConsumer {
-    fn push(&mut self, batch: ColumnBatch) -> Result<(), VmError> {
+    fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         if let Some(st) = self.state.as_mut() {
             st.push_batch(&batch).map_err(|e| {
                 let err = VmError::from(e);
@@ -521,7 +667,7 @@ impl BatchConsumer for SummarizeConsumer {
                 }
             })?;
         }
-        Ok(())
+        Ok(PushFlow::Continue)
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
@@ -545,7 +691,9 @@ impl BatchConsumer for SummarizeConsumer {
         }
         if let (Some(batches), Some(mut next)) = (batches_opt, self.next.take()) {
             for b in batches {
-                next.push(b)?;
+                if next.push(b)? == PushFlow::Done {
+                    break;
+                }
             }
             next.finish()?;
         }
@@ -558,7 +706,9 @@ pub fn push_batches_through(
     mut consumer: Box<dyn BatchConsumer>,
 ) -> Result<(), VmError> {
     for b in batches {
-        consumer.push(b.clone())?;
+        if consumer.push(b.clone())? == PushFlow::Done {
+            break;
+        }
     }
     consumer.finish()
 }

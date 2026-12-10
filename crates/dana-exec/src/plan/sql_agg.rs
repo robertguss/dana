@@ -24,6 +24,7 @@ pub(crate) fn compile_summarize(
     j: usize,
     keys: &[String],
     aggs: &[(String, Agg)],
+    emit_ord: bool,
 ) -> Result<PostCompileOut, String> {
     let has_sqlite_split_sum = g.dialect == SqlDialect::Sqlite
         && aggs
@@ -108,7 +109,7 @@ pub(crate) fn compile_summarize(
                 let se = g.compile_expr(e)?;
                 match (g.dialect, e.ty.base) {
                     (SqlDialect::Postgres, Base::Int) => {
-                        format!("CAST(COALESCE(SUM({se}), 0) AS BIGINT)")
+                        format!("CAST(COALESCE(SUM(CAST(({se}) AS BIGINT)), 0) AS BIGINT)")
                     }
                     (SqlDialect::Postgres, Base::Decimal) => {
                         format!("COALESCE(SUM({se}), 0::numeric)")
@@ -154,8 +155,13 @@ pub(crate) fn compile_summarize(
             }
         }
         let in_cols = select_quoted_cols(in_ty)?;
+        let ord_part = if group_parts.is_empty() {
+            String::new()
+        } else {
+            format!(", {ORD_COL}")
+        };
         format!(
-            "(SELECT {in_cols}, {ORD_COL}, {} FROM {}) \"__dana$agg_in\"",
+            "(SELECT {in_cols}{ord_part}, {} FROM {}) \"__dana$agg_in\"",
             inner_extras.join(", "),
             SqlGen::cte_name(j)
         )
@@ -164,7 +170,9 @@ pub(crate) fn compile_summarize(
     };
 
     let body = if group_parts.is_empty() {
-        select_parts.push(format!("1 AS {ORD_COL}"));
+        if emit_ord {
+            select_parts.push(format!("1 AS {ORD_COL}"));
+        }
         format!("SELECT {} FROM {from_clause}", select_parts.join(", "))
     } else {
         select_parts.push(format!(
@@ -277,8 +285,13 @@ pub(crate) fn compile_window(
             }
             Win::RunningSum(e) => {
                 let se = g.compile_expr(e)?;
+                let sum_arg = if g.dialect == SqlDialect::Postgres && e.ty.base == Base::Int {
+                    format!("CAST(({se}) AS BIGINT)")
+                } else {
+                    se
+                };
                 let sum_over = format!(
-                    "SUM({se}) OVER ({part_clause}ORDER BY {stable_ord} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+                    "SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
                 );
                 let expr_sql = match (g.dialect, e.ty.base) {
                     (SqlDialect::Postgres, Base::Int) => {
@@ -336,12 +349,17 @@ pub(crate) fn compile_window(
                     }
                     SqlDialect::Postgres => {
                         let se = g.compile_expr(e)?;
+                        let sum_arg = if e.ty.base == Base::Int {
+                            format!("CAST(({se}) AS BIGINT)")
+                        } else {
+                            se.clone()
+                        };
                         let sum_alias = format!("\"__dana$rm_sum_{wi}\"");
                         let cnt_alias = format!("\"__dana$rm_cnt_{wi}\"");
                         let sum_col_idx = final_cols.len();
                         let count_col_idx = sum_col_idx + 1;
                         select_parts.push(format!(
-                            "CAST(SUM({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS TEXT) AS {sum_alias}"
+                            "CAST(SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS TEXT) AS {sum_alias}"
                         ));
                         select_parts.push(format!(
                             "COUNT({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {cnt_alias}"

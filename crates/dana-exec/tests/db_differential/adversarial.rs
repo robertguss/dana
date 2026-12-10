@@ -628,7 +628,7 @@ impl LiveHost for SpyHost {
     fn execute_sql_group(
         &self,
         _group: &SqlGroup,
-        _on_batch: &mut dyn FnMut(ColumnBatch) -> Result<(), VmError>,
+        _on_batch: &mut dyn FnMut(ColumnBatch) -> Result<dana_exec::vm::PushFlow, VmError>,
     ) -> Result<(), VmError> {
         self.sql_group_calls.set(self.sql_group_calls.get() + 1);
         Ok(())

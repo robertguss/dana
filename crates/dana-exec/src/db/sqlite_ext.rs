@@ -8,6 +8,7 @@ use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp
 use crate::plan::SqlGroup;
 use crate::plan::window_post::finalize_window_post_batch;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::stream::PushFlow;
 use dana_core::host::lock::NativeType;
 use dana_core::ir::{Payload, Value, quote};
 use std::path::Path;
@@ -191,7 +192,7 @@ pub fn map_sqlite_declared_type(declared: &str) -> Option<NativeType> {
 pub(crate) fn query_sqlite_sql_group_in_tx(
     conn: &SqliteConn,
     group: &SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
 ) -> Result<(), String> {
     let mut stmt = conn.prepare(&group.sql).map_err(map_sqlite_err)?;
     for (pi, param) in group.params.iter().enumerate() {
@@ -227,13 +228,15 @@ pub(crate) fn query_sqlite_sql_group_in_tx(
             && let Some(batch) = bb.flush()
         {
             let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-            on_batch(finalized)?;
+            if on_batch(finalized)? == PushFlow::Done {
+                return Ok(());
+            }
         }
     }
 
     if let Some(batch) = bb.flush() {
         let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-        on_batch(finalized)?;
+        let _ = on_batch(finalized)?;
     }
     Ok(())
 }

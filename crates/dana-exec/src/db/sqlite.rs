@@ -12,6 +12,7 @@ use crate::formats::{
     parse_decimal_strict,
 };
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData, DEFAULT_BATCH_SIZE};
+use crate::vm::stream::{IntoPushFlow, PushFlow};
 use dana_core::frontend::literal::{parse_date, parse_timestamp};
 use dana_core::host::lock::{DbEngine, EntryLock};
 use dana_core::ir::{Base, Field, Payload, ScalarTy, Source, Value};
@@ -63,13 +64,15 @@ fn read_sqlite_snapshot(
     query_sqlite_source_in_tx(conn, table, source, on_batch)
 }
 
-pub(crate) fn query_sqlite_source_in_tx(
+pub(crate) fn query_sqlite_source_in_tx<R: IntoPushFlow>(
     conn: &SqliteConn,
     table: &str,
     source: &Source,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<(), String>,
+    on_batch: &mut impl FnMut(ColumnBatch) -> Result<R, String>,
 ) -> Result<(), String> {
-    scan_sqlite_source_in_tx(conn, table, source, Some(on_batch))
+    let mut wrap =
+        |b: ColumnBatch| -> Result<PushFlow, String> { Ok(on_batch(b)?.into_push_flow()) };
+    scan_sqlite_source_in_tx(conn, table, source, Some(&mut wrap))
 }
 
 pub(crate) fn admit_sqlite_source_in_tx(
@@ -84,7 +87,7 @@ fn scan_sqlite_source_in_tx(
     conn: &SqliteConn,
     table: &str,
     source: &Source,
-    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<(), String>>,
+    mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<PushFlow, String>>,
 ) -> Result<(), String> {
     let emit = on_batch.is_some();
     let quoted_table = quote_sql_ident(table)?;
@@ -210,8 +213,9 @@ fn scan_sqlite_source_in_tx(
             builder.push_payloads(&row_payloads);
             if builder.is_full()
                 && let Some(batch) = builder.flush()
+                && emit_fn(batch)? == PushFlow::Done
             {
-                emit_fn(batch)?;
+                return Ok(());
             }
         }
     }
@@ -232,14 +236,16 @@ fn scan_sqlite_source_in_tx(
             for r in chunk {
                 builder.push_values(r);
             }
-            if let Some(batch) = builder.flush() {
-                emit_fn(batch)?;
+            if let Some(batch) = builder.flush()
+                && emit_fn(batch)? == PushFlow::Done
+            {
+                return Ok(());
             }
         }
     } else if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
         && let Some(batch) = builder.flush()
     {
-        emit_fn(batch)?;
+        let _ = emit_fn(batch)?;
     }
 
     Ok(())

@@ -155,11 +155,28 @@ catalog verification. Successful admissions are reused by later groups in that
 snapshot. The filter, join or reduction inside the pushed statement cannot
 substitute for source admission.
 
-The Parquet source reader decodes each declared column and sends every row
-through admission before projecting the accepted output. Live scans apply
-predicates in the VM. The lower-level format reader can use row-group statistics
-only with an explicit type-defined column order. Catalog verification and
-Parquet metadata checks alone do not establish that the values are admissible.
+The Parquet source reader decodes each declared column incrementally page-by-page
+via `ColumnChunkCursor` in `O(cols × 1 page)` memory and sends every row through
+admission before projecting the accepted output. Live scans apply predicates in
+the VM. The lower-level format reader can use row-group statistics only with an
+explicit type-defined column order. Catalog verification and Parquet metadata
+checks alone do not establish that the values are admissible.
+
+Parameterized SQL pushdown omits `ROW_NUMBER()` and `AS MATERIALIZED` barriers on
+non-fallible pipelines (`Read -> (Where|Select|Drop|Rename|Derive|Sort|Limit)* ->
+(ungrouped Summarize)?`), defers `ROW_NUMBER()` past non-fallible filters when
+ordering is needed, restricts `AS MATERIALIZED` to CTEs feeding fallible per-row
+expressions over filters (or non-root fallible steps), emits PostgreSQL
+`CAST(... AS BIGINT)` only on integer arithmetic/sum expressions rather than base
+reads, and uses B-tree-indexable `=`/`IS NULL`/`AND`/`OR` predicates when safe.
+In the VM, exact `Float` `sum`, `mean`, and `rolling_mean` use a fixed-size
+288-byte stack Kulisch superaccumulator (`[u64; 36]`, zero heap allocation) with
+single nearest-even rounding matching `Numbers.lean`; eligible single-consumer
+joins build the right index first and stream the left input in `O(right)` memory;
+and `Limit` cancels upstream streaming early (`PushFlow::Done`) only when provably
+sound (no fallible expression upstream of `Limit`, no `.bad` consumer on that
+source, no unverified file `key(...)` uniqueness check, and DB admission already
+satisfied).
 
 PostgreSQL `bpchar` (`char(n)`) is rejected. PostgreSQL `db_upsert` rejects
 physical column types that can silently narrow Dana domains (`integer`,
@@ -190,19 +207,20 @@ depth are bounded at 40. The formatter writes expressions in O(N) streaming
 order, and the live VM collapses unary pipelines iteratively with a depth-32
 materialization boundary for nested branching consumers.
 
-The `dana mcp` CLI runs `check`, `explain`, `test`, and the compilation phase of
-`dry_run` in a fresh worker for each request. The broker opens the workspace
-file and sends its bytes along with the policy and lock snapshots read at
-startup, capped at 16 MiB combined. The worker takes no data paths or credential
-bindings and runs with a stripped environment that retains only minimal loader
-and locale variables (`PATH`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`,
-`DYLD_FALLBACK_LIBRARY_PATH`, `TZ`, `LC_ALL`, `LANG`). On Linux the launcher
-applies a best-effort 512 MiB virtual-memory cap; on macOS it executes the
-worker directly without `ulimit -v`. The broker enforces a five-second
-wall-clock limit, caps worker output at 4 MiB, and caps every JSON-RPC response
-line below 1 MiB. Worker failures return a fixed JSON-RPC error. Protected
-`dry_run` requests return a fixed acknowledgement immediately after static
-preflight without reading source data.
+The `dana mcp` CLI runs `check`, `explain`, `test`, `column_lineage`, and
+`quarantine_stub` in a fresh worker for each request (and serves `lock_catalog`
+and `guide` directly from startup metadata). The broker opens the workspace file
+and sends its bytes along with the policy and lock snapshots read at startup,
+capped at 16 MiB combined. The broker rejects `--root`, `--db`, `--secret-file`,
+`--allow-export`, and `--allow-preview`, and does not expose `dry_run`. The
+worker takes no data paths or credential bindings and runs with a stripped
+environment that retains only minimal loader and locale variables (`PATH`,
+`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `TZ`,
+`LC_ALL`, `LANG`). On Linux the launcher applies a best-effort 512 MiB
+virtual-memory cap; on macOS it executes the worker directly without `ulimit -v`.
+The broker enforces a five-second wall-clock limit, caps worker output at 4 MiB,
+and caps every JSON-RPC response line below 1 MiB. Worker failures return a fixed
+JSON-RPC error.
 
 These worker bounds cover the MCP broker CLI. The in-process library interface
 performs compilation in the caller's process.
