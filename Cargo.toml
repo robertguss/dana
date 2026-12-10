@@ -4,7 +4,7 @@ members = ["crates/dana-core", "crates/dana-exec"]
 default-members = ["crates/dana-core", "crates/dana-exec"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0-alpha"
 edition = "2024"
 
 [workspace.lints.rust]
