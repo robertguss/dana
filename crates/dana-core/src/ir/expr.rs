@@ -193,7 +193,7 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         failure = failure.join(&label)
     }
     if let Term::Un(op, x) = &e.term
-        && ((*op == Unary::ValidateToken && !ty.nullable) || op.is_try_parse())
+        && ((*op == Unary::ValidateToken && !ty.nullable) || (op.is_try_parse() && !x.ty.nullable))
     {
         label.trust = x.failure.trust;
     }

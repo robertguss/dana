@@ -22,9 +22,6 @@ pub fn source(
     )?;
     let db = matches!(adapter, Adapter::Db(..));
     let a = t.all();
-    if let Some(tag) = a.tags.iter().find(|tag| !p.tags.contains(tag)) {
-        return Err(CheckErr::UndeclaredSourceTag(tag.clone()));
-    }
     require(t.outcome == a)?;
     let intro = |arm| p.plans.iter().position(|q| q.1 == Op::Read(i, arm));
     let mut grain = Grain {
@@ -143,6 +140,9 @@ pub fn source(
         {
             return Err(CheckErr::ReadDenied);
         }
+    }
+    if let Some(tag) = a.tags.iter().find(|tag| !p.tags.contains(tag)) {
+        return Err(CheckErr::UndeclaredSourceTag(tag.clone()));
     }
     Ok(())
 }

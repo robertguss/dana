@@ -97,7 +97,7 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
         require (identifier s.name && !s.columns.isEmpty && (s.columns.map Column.name).Nodup && (s.columns.map Column.raw).Nodup)
         let a := s.ty.accepted.all
         let outcome := admissionOutcome s
-        require (a.within p.tags && s.ty.accepted.outcome == outcome)
+        require (s.ty.accepted.outcome == outcome)
         for k in s.keys do
           require (!k.isEmpty)
           discard <| s.ty.accepted.labels k
@@ -111,7 +111,8 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
           let x := match s.ty.adapter with
             | .db d n => Target.db d n
             | .file path _ => Target.file path
-          unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw Code.denied) = .ok () →
+          unless c.grants.any (fun | .allowRead y ts => x == y && a.within ts | _ => false) do throw Code.denied
+        require (a.within p.tags)) = .ok () →
       (s.columns.map Column.name).Nodup ∧
       (db = true → ∃ ol, s.ty.accepted.labels (s.keys.headD s.ty.accepted.names) = .ok ol ∧
         s.ty.accepted.order.join ol = s.ty.accepted.order) ∧
@@ -140,7 +141,8 @@ theorem checkSource_trust_facts {p : Program} {i : Nat} {s : Source} {ctx : Opti
           let x := match s.ty.adapter with
             | .db d n => Target.db d n
             | .file path _ => Target.file path
-          unless c.grants.any (fun | .allowRead y ts => x == y && s.ty.accepted.all.within ts | _ => false) do throw Code.denied) = .ok () := hdo
+          unless c.grants.any (fun | .allowRead y ts => x == y && s.ty.accepted.all.within ts | _ => false) do throw Code.denied
+        require (s.ty.accepted.all.within p.tags)) = .ok () := hdo
     obtain ⟨_,_,hpost⟩ := ok_bind hpost
     have hcols_fn : ∀ (cs : List Column),
         (forIn cs PUnit.unit fun (col : Column) _ => do

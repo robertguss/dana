@@ -33,7 +33,7 @@ theorem admission_label {p i s ctx} (check : checkSource p i s ctx = .ok ()) :
   obtain ⟨_,_,check⟩ := ok_bind check
   obtain ⟨_,eq,_⟩ := ok_bind check
   simp [require] at eq
-  exact eq.2
+  exact eq
 
 theorem job_sources {p ctx L} (checked : check p ctx = .ok ()) (visible : (jobOutcome p).within L) :
     ∀ s ∈ p.sources, s.ty.accepted.all.within L = true := by

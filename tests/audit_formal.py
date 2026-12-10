@@ -24,8 +24,10 @@ if not expected or expected != seen:
 required = {
     "DanaCore.schema_soundness",
     "DanaCore.confidentiality",
+    "DanaCore.released_observer_noninterference",
     "DanaCore.integrity",
     "DanaCore.grain_soundness",
+    "DanaCore.ternary_sound",
 }
 if required - seen:
     raise SystemExit("Missing Phase 1 proofs " + ", ".join(sorted(required - seen)))

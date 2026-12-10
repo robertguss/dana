@@ -239,9 +239,9 @@ pub(crate) fn check_sinks(
     ctx: Option<&Context>,
 ) -> std::result::Result<(), (NodeId, CheckErr)> {
     let job_out = job_outcome(p);
-    let res_out = residual_outcome(p, ctx);
     let trusted_control = std::cell::OnceCell::new();
     for (index, sink) in p.sinks.iter().enumerate() {
+        let res_out = sink_residual_outcome(p, ctx, sink.plan);
         let control = || *trusted_control.get_or_init(|| control_trusted(p));
         check_sink(p, sink, ctx, &job_out, &res_out, control)
             .map_err(|err| (NodeId::Sink(index), err))?;
@@ -261,7 +261,15 @@ fn check_sink(
     let SinkTy(dest, t, allows) = &s.ty;
     let l = t.all().join(res_out);
     let (target, private) = match dest {
-        Destination::Stdout => return Ok(()),
+        Destination::Stdout => {
+            if let Some(c) = ctx
+                && (!l.tags.is_empty() || !c.approvals.is_empty() || !job_out.tags.is_empty())
+                && !c.export_enabled
+            {
+                return Err(CheckErr::ExportDenied);
+            }
+            return Ok(());
+        }
         Destination::File(path, private, sanitize) => {
             if delimited(path) && !*sanitize {
                 let axis_trust = t.axes().trust;
@@ -316,10 +324,21 @@ fn check_sink(
     Ok(())
 }
 
-pub fn approved_tags(ctx: Option<&Context>) -> TagSet {
-    let mut tags: TagSet = ctx
-        .into_iter()
-        .flat_map(|c| &c.approvals)
+pub fn sink_cleared_tags(p: &Program, ctx: Option<&Context>, plan: usize) -> TagSet {
+    let Some(c) = ctx else {
+        return vec![];
+    };
+    let anc = fixtures::plan_ancestors(p, plan);
+    let mut tags: TagSet = c
+        .approvals
+        .iter()
+        .filter(|(idx, reason, _)| {
+            anc.contains(idx)
+                && p.plans
+                    .get(*idx)
+                    .and_then(|q| release::release_point(&q.1))
+                    .is_some_and(|(_, expected)| expected == reason.as_str())
+        })
         .flat_map(|(_, _, ts)| ts.iter())
         .filter(|t| t.as_str() != "secret")
         .cloned()
@@ -329,9 +348,9 @@ pub fn approved_tags(ctx: Option<&Context>) -> TagSet {
     tags
 }
 
-pub fn residual_outcome(p: &Program, ctx: Option<&Context>) -> Label {
+pub fn sink_residual_outcome(p: &Program, ctx: Option<&Context>, plan: usize) -> Label {
     let outcome = job_outcome(p);
-    let cleared = approved_tags(ctx);
+    let cleared = sink_cleared_tags(p, ctx, plan);
     Label {
         tags: outcome
             .tags
