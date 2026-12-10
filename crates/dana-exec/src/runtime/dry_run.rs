@@ -600,8 +600,12 @@ impl LiveHost for DryRunHost<'_> {
             None
         };
         let empty = Vec::new();
-        let collect_all_for_sort =
-            self.preview == PreviewMode::Strict && !sink.ty.1.order.within(&empty);
+        let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
+        let membership_secret = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
+        let collect_all_for_sort = match self.preview {
+            PreviewMode::Strict => !sink.ty.1.order.within(&empty),
+            PreviewMode::AllowPreview => order_secret && !membership_secret,
+        };
         let collect_diff_batches = self.sink_diff_allowed[sink_idx];
         Ok(Box::new(DryRunSinkWriter {
             sink_idx,

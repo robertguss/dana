@@ -8,11 +8,13 @@ use crate::vm::{
     LiveHost, LiveSinkWriter, PushFlow, SourceCallbacks, VmError, execute_live_program,
 };
 use dana_core::frontend::{BundleDiagnostic, Diagnostic, SourceBundle, TestSummary, check_bundle};
-use dana_core::host::{lock::SchemaLock, policy::Policy, sanitize_display};
+use dana_core::host::{
+    is_forbidden_scalar, lock::SchemaLock, policy::Policy, sanitize_display,
+};
 use dana_core::ir::fixtures::reachable;
 use dana_core::ir::{
     Assertion, Code, Destination, Environment, Fake, Input, MacEntry, Parsed, Payload, Program,
-    Record, Sink, SinkTy, Source, TableTy, Test, Value, Wire,
+    Record, Sink, SinkTy, Source, TableTy, Test, Value, Wire, hex,
 };
 use dana_core::oracle::{
     admission::admit, fixtures::table, plan::Rows, scalar::display, scalar::eval_expr, sink::intent,
@@ -23,6 +25,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 const MAX_DIFF_ROWS: usize = 10;
+const MAX_RENDER_CELL_CHARS: usize = 256;
+const MAX_DIFF_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestFailure {
@@ -414,10 +418,23 @@ pub fn run_tests_bundle(
 fn render_table_diff(headers: &[String], expected: &Rows, actual: &Rows) -> String {
     let mut out = String::new();
     let clean_headers: Vec<String> = headers.iter().map(|h| sanitize_display(h)).collect();
-    let _ = writeln!(out, "headers: | {} |", clean_headers.join(" | "));
+    let header_line = format!("headers: | {} |\n", clean_headers.join(" | "));
+    let max_header_bytes = MAX_DIFF_BYTES / 4;
+    if header_line.len() <= max_header_bytes {
+        out.push_str(&header_line);
+    } else {
+        let mut end = max_header_bytes.saturating_sub(8);
+        while end > 0 && !header_line.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&header_line[..end]);
+        out.push_str("... |\n");
+    }
     let total = expected.len().max(actual.len());
     let mut shown = 0usize;
     let mut diffs = 0usize;
+    let mut truncated_bytes = false;
+    let footer_reserve = 64usize;
     for i in 0..total {
         let exp_row = expected.get(i);
         let act_row = actual.get(i);
@@ -425,14 +442,38 @@ fn render_table_diff(headers: &[String], expected: &Rows, actual: &Rows) -> Stri
             continue;
         }
         diffs += 1;
-        if shown < MAX_DIFF_ROWS {
-            let _ = writeln!(out, "row {}:", i + 1);
-            let _ = writeln!(out, "  expected: {}", format_opt_row(exp_row));
-            let _ = writeln!(out, "  actual:   {}", format_opt_row(act_row));
-            shown += 1;
+        if shown < MAX_DIFF_ROWS && !truncated_bytes {
+            let block = format!(
+                "row {}:\n  expected: {}\n  actual:   {}\n",
+                i + 1,
+                format_opt_row(exp_row),
+                format_opt_row(act_row)
+            );
+            if out.len().saturating_add(block.len()).saturating_add(footer_reserve) > MAX_DIFF_BYTES
+            {
+                let avail = MAX_DIFF_BYTES
+                    .saturating_sub(out.len())
+                    .saturating_sub(footer_reserve);
+                if avail > 16 {
+                    let mut end = avail;
+                    while end > 0 && !block.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&block[..end]);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                truncated_bytes = true;
+            } else {
+                out.push_str(&block);
+                shown += 1;
+            }
         }
     }
-    if diffs > MAX_DIFF_ROWS {
+    if truncated_bytes {
+        let _ = writeln!(out, "... (diff output truncated at 32 KiB)");
+    } else if diffs > MAX_DIFF_ROWS {
         let _ = writeln!(
             out,
             "... ({} more differing row(s) omitted)",
@@ -456,10 +497,60 @@ fn format_opt_row(row: Option<&Vec<Value>>) -> String {
 }
 
 fn format_diff_cell(v: &Value) -> String {
-    let clean = sanitize_display(&display(&v.1));
-    if matches!(v.1, Payload::Text(_)) {
-        format!("\"{}\"", clean.replace('"', "\\\""))
-    } else {
-        clean
+    format_bounded_payload(&v.1)
+}
+
+pub(crate) fn format_bounded_payload(payload: &Payload) -> String {
+    match payload {
+        Payload::Text(s) => {
+            let mut out = String::with_capacity(s.len().min(MAX_RENDER_CELL_CHARS) + 8);
+            out.push('"');
+            let mut count = 0usize;
+            let mut truncated = false;
+            for ch in s.chars() {
+                if count >= MAX_RENDER_CELL_CHARS {
+                    truncated = true;
+                    break;
+                }
+                count += 1;
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c.is_control() || is_forbidden_scalar(c) => {
+                        let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            if truncated {
+                out.push_str("...");
+            }
+            out.push('"');
+            out
+        }
+        Payload::Bytes(b) => {
+            let max_bytes = MAX_RENDER_CELL_CHARS / 2;
+            let slice = &b[..b.len().min(max_bytes)];
+            if b.len() > max_bytes {
+                format!("Bytes(\"{}...\")", hex(slice))
+            } else {
+                format!("Bytes(\"{}\")", hex(slice))
+            }
+        }
+        other => {
+            let clean = sanitize_display(&display(other));
+            let mut out = String::new();
+            for (idx, ch) in clean.chars().enumerate() {
+                if idx >= MAX_RENDER_CELL_CHARS {
+                    out.push_str("...");
+                    break;
+                }
+                out.push(ch);
+            }
+            out
+        }
     }
 }
