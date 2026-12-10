@@ -22,6 +22,7 @@ pub struct SqlGroupSpec<'a> {
     pub lock: Option<&'a SchemaLock>,
     pub tables: &'a [(String, usize)],
     pub pushed_steps: &'a [usize],
+    pub has_fallible: bool,
 }
 
 pub fn compile_sql_group(spec: &SqlGroupSpec<'_>) -> Result<SqlGroup, String> {
@@ -33,6 +34,7 @@ pub fn compile_sql_group(spec: &SqlGroupSpec<'_>) -> Result<SqlGroup, String> {
         lock,
         tables,
         pushed_steps,
+        has_fallible,
     } = *spec;
     for &step in pushed_steps {
         for f in &program.plans[step].0.fields {
@@ -467,6 +469,7 @@ pub fn compile_sql_group(spec: &SqlGroupSpec<'_>) -> Result<SqlGroup, String> {
         sql_col_tys,
         out_col_tys,
         post_ops,
+        has_fallible,
     })
 }
 

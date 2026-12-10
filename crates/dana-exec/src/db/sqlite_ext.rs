@@ -211,6 +211,8 @@ pub(crate) fn query_sqlite_sql_group_in_tx(
 
     let mut bb = BatchBuilder::new(group.sql_col_tys.clone(), DEFAULT_BATCH_SIZE);
     let mut row_payloads = vec![Payload::None; group.sql_col_tys.len()];
+    let can_cancel = !group.has_fallible && group.post_ops.is_empty();
+    let mut done = false;
 
     while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
         for (ci, &ty) in group.sql_col_tys.iter().enumerate() {
@@ -228,15 +230,20 @@ pub(crate) fn query_sqlite_sql_group_in_tx(
             && let Some(batch) = bb.flush()
         {
             let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-            if on_batch(finalized)? == PushFlow::Done {
-                return Ok(());
+            if !done && on_batch(finalized)? == PushFlow::Done {
+                if can_cancel {
+                    return Ok(());
+                }
+                done = true;
             }
         }
     }
 
     if let Some(batch) = bb.flush() {
         let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-        let _ = on_batch(finalized)?;
+        if !done {
+            let _ = on_batch(finalized)?;
+        }
     }
     Ok(())
 }

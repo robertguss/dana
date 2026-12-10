@@ -325,15 +325,12 @@ pub(crate) fn query_postgres_sql_group_in_tx(
         &group.params,
         &group.sql_col_tys,
         &mut |batch| {
-            if done {
-                return Ok(());
-            }
             let finalized = crate::plan::window_post::finalize_window_post_batch(
                 batch,
                 &group.post_ops,
                 &group.out_col_tys,
             )?;
-            if on_batch(finalized)? == PushFlow::Done {
+            if !done && on_batch(finalized)? == PushFlow::Done {
                 done = true;
             }
             Ok(())

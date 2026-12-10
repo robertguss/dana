@@ -138,8 +138,21 @@ pub fn execute_live_program(
         }
         if let Some(group) = sql_plan.as_ref().and_then(|a| a.group_for_root(i)) {
             let mut downstream = ctx.build_downstream(i, 0).map_err(|e| e.at_step(i))?;
-            let mut push =
-                |batch: ColumnBatch| -> Result<PushFlow, VmError> { downstream.push(batch) };
+            let can_cancel = !group.has_fallible && group.post_ops.is_empty();
+            let mut downstream_done = false;
+            let mut push = |batch: ColumnBatch| -> Result<PushFlow, VmError> {
+                if downstream_done {
+                    return Ok(PushFlow::Continue);
+                }
+                let flow = downstream.push(batch)?;
+                if flow == PushFlow::Done {
+                    if can_cancel {
+                        return Ok(PushFlow::Done);
+                    }
+                    downstream_done = true;
+                }
+                Ok(PushFlow::Continue)
+            };
             host.execute_sql_group(group, &mut push)
                 .map_err(|e| e.at_step(i))?;
             downstream.finish().map_err(|e| e.at_step(i))?;
@@ -182,11 +195,18 @@ pub fn execute_live_program(
                     let allow_source_cancel = bad_steps.is_empty()
                         && ok_steps.len() == 1
                         && source_can_cancel_early(&p.sources[*src_idx]);
+                    let mut ok_done = false;
                     let mut push_ok = |batch: ColumnBatch| -> Result<PushFlow, VmError> {
+                        if ok_done {
+                            return Ok(PushFlow::Continue);
+                        }
                         if let Some(c) = ok_consumer.as_mut() {
                             let flow = c.push(batch)?;
-                            if allow_source_cancel && flow == PushFlow::Done {
-                                return Ok(PushFlow::Done);
+                            if flow == PushFlow::Done {
+                                if allow_source_cancel {
+                                    return Ok(PushFlow::Done);
+                                }
+                                ok_done = true;
                             }
                         }
                         Ok(PushFlow::Continue)
@@ -624,7 +644,7 @@ fn source_can_cancel_early(source: &Source) -> bool {
         return false;
     }
     match source.ty.0 {
-        Adapter::File(..) => source.keys.is_empty(),
+        Adapter::File(..) => false,
         Adapter::Db(..) => true,
     }
 }

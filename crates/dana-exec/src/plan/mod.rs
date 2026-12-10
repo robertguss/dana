@@ -25,6 +25,7 @@ pub struct SqlGroup {
     pub sql_col_tys: Vec<ScalarTy>,
     pub out_col_tys: Vec<ScalarTy>,
     pub post_ops: Vec<WindowPostOp>,
+    pub has_fallible: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
