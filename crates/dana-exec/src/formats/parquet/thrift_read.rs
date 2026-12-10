@@ -38,7 +38,7 @@ impl<'a> CompactReader<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.read_u8()?;
-            if shift >= 64 {
+            if shift == 63 && (b & 0xFE) != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "thrift varint overflow",

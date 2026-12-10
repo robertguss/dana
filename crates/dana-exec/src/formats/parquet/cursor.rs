@@ -15,7 +15,8 @@ use dana_core::ir::Payload;
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub(super) const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAGE_VALUES: usize = 2_097_152;
 
 pub(super) struct ColumnChunkCursor<'a> {
     spec: &'a LeafSpec,
@@ -141,6 +142,12 @@ impl<'a> ColumnChunkCursor<'a> {
                     let dict_count = usize::try_from(dph.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative dictionary count")
                     })?;
+                    if dict_count > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary count exceeds safety cap",
+                        ));
+                    }
                     let uncomp = decompress_page(&raw_comp, uncomp_sz, self.codec)?;
                     self.dict = Some(decode_plain_dictionary(
                         self.spec.decode,
@@ -155,6 +162,12 @@ impl<'a> ColumnChunkCursor<'a> {
                     let page_vals = usize::try_from(dph.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative page num_values")
                     })?;
+                    if page_vals > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPage num_values exceeds safety cap",
+                        ));
+                    }
                     if page_vals > self.remaining_rows {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -242,6 +255,24 @@ impl<'a> ColumnChunkCursor<'a> {
                     let page_vals = usize::try_from(dph2.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_values")
                     })?;
+                    if page_vals > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPageV2 num_values exceeds safety cap",
+                        ));
+                    }
+                    let page_rows = usize::try_from(dph2.num_rows).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_rows")
+                    })?;
+                    let page_nulls = usize::try_from(dph2.num_nulls).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_nulls")
+                    })?;
+                    if page_rows != page_vals {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "flat Parquet DataPageV2 num_rows must equal num_values",
+                        ));
+                    }
                     if page_vals > self.remaining_rows {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -275,6 +306,12 @@ impl<'a> ColumnChunkCursor<'a> {
                     } else {
                         (None, page_vals)
                     };
+                    if page_nulls != page_vals - present_count {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPageV2 num_nulls mismatch",
+                        ));
+                    }
                     let is_comp = dph2.is_compressed.unwrap_or(true);
                     let val_comp = &raw_comp[def_len..];
                     let val_uncomp_sz = uncomp_sz - def_len;
@@ -355,8 +392,23 @@ fn decode_page_values(req: PageDecodeReq<'_>, out: &mut Vec<Payload>) -> io::Res
                 }
                 let (indices, _) = decode_rle_hybrid(&req.val_bytes[1..], bw, req.present_count)?;
                 let mut vals = Vec::with_capacity(req.present_count.min(65_536));
+                let mut total_bytes = 0usize;
                 for idx in indices {
-                    vals.push(dict.get_payload(idx as usize)?);
+                    let idx_usize = idx as usize;
+                    let cost = dict.payload_byte_cost(idx_usize)?;
+                    total_bytes = total_bytes.checked_add(cost).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary page byte count overflow",
+                        )
+                    })?;
+                    if total_bytes > MAX_PAGE_UNCOMPRESSED_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary page expansion exceeds safety cap",
+                        ));
+                    }
+                    vals.push(dict.get_payload(idx_usize)?);
                 }
                 vals
             }
