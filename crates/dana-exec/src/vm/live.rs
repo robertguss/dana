@@ -52,12 +52,18 @@ pub fn execute_live_program(
     let (step_consumers, step_sinks) = build_step_links(p, &active);
 
     let sql_plan = host.sql_plan().cloned();
-    let join_plan =
-        plan_streaming_joins(p, &active, sql_plan.as_ref(), &step_consumers, &step_sinks);
+    let needed_people = collect_needed_people(p, &eff_tys, &active)?;
+    let suppressed_summaries: BTreeSet<usize> = needed_people.keys().copied().collect();
+    let join_plan = plan_streaming_joins(
+        p,
+        &active,
+        sql_plan.as_ref(),
+        &step_consumers,
+        &step_sinks,
+        &suppressed_summaries,
+    );
     let must_mat = join_plan.must_mat;
     let stream_left_joins = join_plan.stream_left_joins;
-
-    let needed_people = collect_needed_people(p, &eff_tys, &active)?;
     let mat_slots: Vec<BatchSlot> = (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
     let join_index_slots: Vec<JoinIndexSlot> =
         (0..n_steps).map(|_| Rc::new(RefCell::new(None))).collect();
