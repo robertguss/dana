@@ -3,7 +3,7 @@
 use super::string_array;
 use crate::frontend::{CheckedUnit, json::Json};
 use crate::host::lock_fmt::format_dana_string;
-use crate::ir::integrity::residual_outcome;
+use crate::ir::integrity::job_outcome;
 use crate::ir::{Adapter, Base, Column, Expr, Payload, Record, Source, Term, Value, hex};
 use crate::oracle::{admission::admit, scalar::display, scalar::eval_expr};
 use std::collections::BTreeSet;
@@ -19,7 +19,7 @@ pub fn quarantine_stub(unit: &CheckedUnit, source_filter: Option<&str>) -> Resul
         unit.program.sources.iter().collect()
     };
 
-    let res_out = residual_outcome(&unit.program, Some(&unit.context));
+    let res_out = job_outcome(&unit.program);
     let mut used_names: BTreeSet<String> = unit
         .program
         .sources

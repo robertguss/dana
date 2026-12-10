@@ -9,7 +9,7 @@ use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use dana_core::host::sanitize_display;
-use dana_core::ir::integrity::{job_outcome, residual_outcome};
+use dana_core::ir::integrity::{job_outcome, sink_residual_outcome};
 use dana_core::ir::{
     Adapter, Destination, ExtraColumns, Field, Label, Op, Program, Risk, Trust, Wire, hex,
 };
@@ -87,6 +87,47 @@ pub fn explain_bundle_json(
     Ok(build_explain_json(&unit.program, &unit.context, &unit.digest, &analysis).to_json_string())
 }
 
+fn summarize_residual_outcome(
+    program: &Program,
+    context: &dana_core::ir::Context,
+    outcome: &Label,
+) -> (Label, &'static str) {
+    let mut residual = if program.sinks.is_empty() {
+        outcome.clone()
+    } else {
+        Label {
+            tags: Vec::new(),
+            trust: outcome.trust,
+        }
+    };
+    let mut stdout_total = 0usize;
+    let mut stdout_visible = 0usize;
+    for sink in &program.sinks {
+        let sink_res = sink_residual_outcome(program, Some(context), sink.plan);
+        residual = residual.join(&sink_res);
+        if matches!(sink.ty.0, Destination::Stdout) {
+            stdout_total += 1;
+            if sink_res.within(&Vec::new()) {
+                stdout_visible += 1;
+            }
+        }
+    }
+    let visibility = if stdout_total > 0 {
+        if stdout_visible == stdout_total {
+            "visible"
+        } else if stdout_visible == 0 {
+            "withheld"
+        } else {
+            "partial"
+        }
+    } else if residual.within(&Vec::new()) {
+        "visible"
+    } else {
+        "withheld"
+    };
+    (residual, visibility)
+}
+
 fn render_explain(
     program: &Program,
     context: &dana_core::ir::Context,
@@ -95,9 +136,8 @@ fn render_explain(
 ) -> String {
     let mut out = String::new();
     let outcome = job_outcome(program);
-    let residual = residual_outcome(program, Some(context));
+    let (residual, stdout_vis) = summarize_residual_outcome(program, context, &outcome);
     let requires_export = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
-    let withhold_stdout = !residual.within(&Vec::new());
 
     let _ = writeln!(out, "digest: {}", hex(digest));
     let _ = writeln!(
@@ -112,13 +152,8 @@ fn render_explain(
     );
     let _ = writeln!(
         out,
-        "residual_outcome: {} ({})",
+        "residual_outcome: {} ({stdout_vis})",
         fmt_label(&residual),
-        if withhold_stdout {
-            "withheld"
-        } else {
-            "visible"
-        }
     );
 
     out.push_str("\nsources:\n");
@@ -286,20 +321,26 @@ fn render_explain(
                 ),
             };
             let allows = sink.ty.2.join(", ");
-            let eff_lbl = sink.ty.1.all().join(&residual);
-            let needs_export = match &sink.ty.0 {
-                Destination::Stdout => requires_export,
-                Destination::File(..) | Destination::DbUpsert(..) => {
-                    !eff_lbl.tags.is_empty()
-                        || !context.approvals.is_empty()
-                        || !outcome.tags.is_empty()
+            let sink_res = sink_residual_outcome(program, Some(context), sink.plan);
+            let eff_lbl = sink.ty.1.all().join(&sink_res);
+            let needs_export = !eff_lbl.tags.is_empty()
+                || !context.approvals.is_empty()
+                || !outcome.tags.is_empty();
+            let stdout_suffix = if matches!(sink.ty.0, Destination::Stdout) {
+                if sink_res.within(&Vec::new()) {
+                    " stdout=visible"
+                } else {
+                    " stdout=withheld"
                 }
+            } else {
+                ""
             };
             let _ = writeln!(
                 out,
-                "  k{si} {}: {dest} from p{} allows=[{allows}] effective={} export_gate={}",
+                "  k{si} {}: {dest} from p{} allows=[{allows}] residual_outcome={} effective={} export_gate={}{stdout_suffix}",
                 sanitize_display(&sink.name),
                 sink.plan,
+                fmt_label(&sink_res),
                 fmt_label(&eff_lbl),
                 if needs_export {
                     "required"
@@ -414,9 +455,8 @@ fn build_explain_json(
     analysis: &PlanAnalysis,
 ) -> Json {
     let outcome = job_outcome(program);
-    let residual = residual_outcome(program, Some(context));
+    let (residual, stdout_vis) = summarize_residual_outcome(program, context, &outcome);
     let requires_export = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
-    let withhold_stdout = !residual.within(&Vec::new());
 
     let sources: Vec<Json> = program
         .sources
@@ -579,15 +619,11 @@ fn build_explain_json(
         .iter()
         .enumerate()
         .map(|(si, sink)| {
-            let eff_lbl = sink.ty.1.all().join(&residual);
-            let needs_export = match &sink.ty.0 {
-                Destination::Stdout => requires_export,
-                Destination::File(..) | Destination::DbUpsert(..) => {
-                    !eff_lbl.tags.is_empty()
-                        || !context.approvals.is_empty()
-                        || !outcome.tags.is_empty()
-                }
-            };
+            let sink_res = sink_residual_outcome(program, Some(context), sink.plan);
+            let eff_lbl = sink.ty.1.all().join(&sink_res);
+            let needs_export = !eff_lbl.tags.is_empty()
+                || !context.approvals.is_empty()
+                || !outcome.tags.is_empty();
             let mut obj = vec![
                 ("index".into(), Json::Number(si.to_string())),
                 ("name".into(), Json::String(sanitize_display(&sink.name))),
@@ -611,6 +647,20 @@ fn build_explain_json(
                 }
             }
             obj.push(("allows".into(), string_array(&sink.ty.2)));
+            obj.push(("residual_outcome".into(), label_json(&sink_res)));
+            if matches!(sink.ty.0, Destination::Stdout) {
+                obj.push((
+                    "stdout_visibility".into(),
+                    Json::String(
+                        if sink_res.within(&Vec::new()) {
+                            "visible"
+                        } else {
+                            "withheld"
+                        }
+                        .into(),
+                    ),
+                ));
+            }
             obj.push(("effective".into(), label_json(&eff_lbl)));
             obj.push((
                 "export_gate".into(),
@@ -660,17 +710,7 @@ fn build_explain_json(
                         .into(),
                     ),
                 ),
-                (
-                    "stdout_visibility".into(),
-                    Json::String(
-                        if withhold_stdout {
-                            "withheld"
-                        } else {
-                            "visible"
-                        }
-                        .into(),
-                    ),
-                ),
+                ("stdout_visibility".into(), Json::String(stdout_vis.into())),
             ]),
         ),
         ("sources".into(), Json::Array(sources)),
