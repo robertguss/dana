@@ -82,6 +82,29 @@ In `agent-edit-v1` reports, compare `full` and `edit` across `complete_pairs`. T
 
 If the first revision came after the next turn, its diagnostic replay is stored under `later_probe`. Only immediate revisions contribute to `cleared`. For either replay, `parser_edits` counts continuations with a located `E0002`. The runner compares the text at the original line number (`line_changed`) and checks whether the same parser message recurred at the identical line and column (`same_site`). These indicators count each continuation at most once. Inserting a line earlier can shift the location. The report keeps no line text, positions or fragments.
 
+## Isolate the edit action
+
+The [fragment runner](../eval/agent_fragments.py) gives the model a small existing program with one known defect, its original assignment, guide, policy, lock, tool schemas and initial `check` feedback. The model can request tools and submit as usual. Every change must use a fragment. Supplying `source` or matching the entire file is rejected. This tests the ability to use an edit after being directed to do so. The paired authoring trial measures whether agents choose it on their own.
+
+Run the offline rehearsal first. It reverses the known mutations and exercises the same grader as a live trial. Configure a stateless adapter as above for live work. Use separate fresh paths for each model and condition.
+
+```sh
+python3 -B eval/agent_fragments.py --simulate --out-json build/fragment-rehearsal.json
+python3 -B eval/agent_fragments.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --repeats 3 --out-json build/fragment-standard.json
+python3 -B eval/agent_fragments.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --repeats 3 --batch-guidance --out-json build/fragment-batch.json
+```
+
+Each start allows three model responses, six model-requested tool calls and 240 seconds, with a requested 4,096 output tokens per response. The initial check consumes time but no model turn or tool allowance. The second instruction adds an example that runs `check` and `test` together and asks the model to submit once satisfied. Both conditions use the same tool permissions and independent grader.
+
+Read `agent-fragments-v1` as follows.
+
+- The faulty draft is `seed` at turn zero. Each applied edit creates a revision. A correct draft can still miss the submission deadline. Compare `working_by_turn` with `verified_by_turn` over all starts. `exact_verified` counts verified submissions whose text also matches the reference.
+- `applied` counts sessions with an edit. `edits` counts individual outcomes. Empty matches, unchanged replacements, blank results, oversized drafts, missing matches, ambiguous matches and whole-file attempts are distinct. Invalid JSON actions count separately. `checked_together` counts sessions requesting both checks on an edit turn.
+- A higher submission count with fewer checks may indicate a tradeoff. Inspect the tool trace, independent outputs and any unsubmitted working drafts. A clean initial check can hide a business-rule error. The runner never feeds independent grades back to the model.
+- The runner stops on infrastructure failure and retains earlier traces. Check case coverage and recompute summaries with `agent_fragments.verify_report` before drawing conclusions. See the [isolated repair study](AGENT-FRAGMENTS.md) for evidence and limitations.
+
 ## Read a report
 
 The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.

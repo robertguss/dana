@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from agent_baseline import inspect_reports, unchanged_errors
 from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
+import agent_fragments
 from agent_recovery import compare, parser_change, summarize
 from agent_session import EDIT_OPTION, MAX_SOURCE, TOOLS, parse_action, replace_fragment
 from chat_adapter import complete
@@ -218,9 +219,9 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(replace_fragment("é\nx", dict(old="é\n", new="")), ("x", "applied"))
         for source, old, new, reason in [
             ("aaa", "aa", "b", "ambiguous"), ("a b a", "a", "b", "ambiguous"),
-            ("abc", "d", "e", "missing"), ("abc", "", "x", "invalid"),
-            ("abc", "b", "b", "invalid"), ("abc", "abc", " ", "invalid"),
-            ("abc", "a", "é" * (MAX_SOURCE // 2), "invalid"),
+            ("abc", "d", "e", "missing"), ("abc", "", "x", "empty_match"),
+            ("abc", "b", "b", "unchanged"), ("abc", "abc", " ", "blank_result"),
+            ("abc", "a", "é" * (MAX_SOURCE // 2), "oversize"),
         ]:
             self.assertEqual(replace_fragment(source, dict(old=old, new=new)), (None, reason))
 
@@ -330,6 +331,91 @@ class AgentTest(unittest.TestCase):
                 self.assertEqual(fixed, task.reference_solution)
                 restored.add(task.task_id)
         self.assertEqual(restored, {task.task_id for task in TASKS})
+
+    def test_isolated_repairs_verify_and_keep_the_seed_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "repairs.json"
+            cmd = [sys.executable, "-B", "eval/agent_fragments.py", "--simulate", "--out-json", path]
+            subprocess.run(cmd, check=True, capture_output=True)
+            data = json.loads(path.read_text())
+            self.assertTrue(data["simulated"])
+            self.assertEqual(data["summary"], agent_fragments.summarize(data["runs"]))
+            self.assertEqual(data["summary"]["exact_verified"], len(agent_fragments.CASES))
+            self.assertEqual(data["summary"]["verified_by_turn"]["1"], len(agent_fragments.CASES))
+            for run in data["runs"]:
+                self.assertEqual(run["seed"]["turn"], 0)
+                self.assertEqual(run["seed"]["result"], agent_fragments.CASES[run["case"]][-1])
+                self.assertEqual([v["turn"] for v in run["revisions"]], [1])
+                self.assertEqual(run["trace"][0]["edit"], "applied")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(json.loads(path.read_text()), data)
+            self.assertEqual(agent_fragments.verify_report(data), data["summary"])
+            with self.assertRaisesRegex(ValueError, "duplicated"):
+                agent_fragments.verify_report(dict(data, runs=data["runs"][1:] + data["runs"][1:2]))
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                agent_fragments.verify_report(dict(data, batch_guidance=True))
+            with self.assertRaisesRegex(ValueError, "summary"):
+                agent_fragments.verify_report(dict(data, summary={}))
+            data["runs"][0]["trace"][0]["edit"] = "unchanged"
+            with self.assertRaisesRegex(ValueError, "fragment"):
+                agent_fragments.verify_report(data)
+
+    def test_repair_rejects_whole_file_and_uses_latest_draft(self):
+        def agent(messages, timeout):
+            ctx = json.loads(messages[-1]["content"])
+            if ctx["turn"] == 1:
+                self.assertEqual(ctx["last_tools"], ["check"])
+                self.assertEqual(ctx["feedback"][0]["error"], "E0002")
+                self.assertNotIn("seed", ctx)
+                self.assertNotIn(SOURCE, ctx["current_source"])
+                action = dict(edit=dict(old=ctx["current_source"], new=SOURCE), tools=[CHECK])
+            elif ctx["turn"] == 2:
+                self.assertEqual(ctx["tools_left"], 6)
+                action = dict(source=SOURCE, submit=True)
+            else:
+                self.assertEqual(ctx["tools_left"], 6)
+                action = dict(edit=dict(old="fake_file(receipts, {", new="fake_file(receipts, table {"), submit=True)
+            return dict(text=json.dumps(action))
+
+        run = agent_fragments.repair(BINARY, self.guide, "file_table", agent)
+        self.assertEqual(run["status"], "verified")
+        self.assertEqual([e["edit"] for e in run["trace"]], ["whole_file", "whole_file", "applied"])
+        self.assertNotIn("receipts", json.dumps(run))
+        self.assertEqual(agent_fragments.summarize([run])["verified_by_turn"], {"1": 0, "2": 0, "3": 1})
+
+    def test_fragment_submission_without_edits_still_faces_output_checks(self):
+        def agent(messages, timeout):
+            ctx = json.loads(messages[-1]["content"])
+            self.assertIsNone(ctx["feedback"][0]["error"])
+            self.assertNotIn("output_mismatch", messages[-1]["content"])
+            return dict(text='{"submit":true}')
+
+        run = agent_fragments.repair(BINARY, self.guide, "pay_filter", agent)
+        self.assertEqual(run["status"], "output_mismatch")
+        self.assertEqual(run["revisions"], [])
+        self.assertEqual(agent_fragments.summarize([run])["applied"], 0)
+        lost = agent_fragments.repair(BINARY, self.guide, "total_field", lambda *_: {})
+        self.assertEqual(agent_fragments.summarize([run, lost])["unavailable"], 1)
+
+    def test_repaired_draft_still_requires_submission(self):
+        prompt = agent_fragments.PROMPT + "\n" + agent_fragments.BATCH
+
+        def agent(messages, timeout):
+            self.assertEqual(messages[0]["content"], prompt)
+            ctx = json.loads(messages[-1]["content"])
+            if ctx["turn"] == 1:
+                action = dict(edit=dict(old="sum(.amunt)", new="sum(.amount)"), tools=[CHECK, TEST])
+            else:
+                action = dict(tools=[CHECK])
+            return dict(text=json.dumps(action))
+
+        run = agent_fragments.repair(BINARY, self.guide, "total_field", agent, prompt)
+        stats = agent_fragments.summarize([run])
+        self.assertEqual(run["status"], "turn_limit")
+        self.assertEqual(stats["working_by_turn"]["1"], 1)
+        self.assertEqual(stats["verified_by_turn"]["3"], 0)
+        self.assertEqual(stats["checked_together"], 1)
+        self.assertEqual(stats["tools"], 4)
 
     def test_repair_and_aggregation(self):
         repaired = self.trial(

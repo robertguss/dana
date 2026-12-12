@@ -97,16 +97,20 @@ def unique_fields(pairs):
 
 def replace_fragment(current, edit):
     old, new = edit["old"], edit["new"]
-    if not old or old == new:
-        return None, "invalid"
+    if not old:
+        return None, "empty_match"
+    if old == new:
+        return None, "unchanged"
     start = current.find(old)
     if start < 0:
         return None, "missing"
     if current.rfind(old) != start:
         return None, "ambiguous"
     updated = current[:start] + new + current[start + len(old):]
-    if not updated.strip() or len(updated.encode()) > MAX_SOURCE:
-        return None, "invalid"
+    if not updated.strip():
+        return None, "blank_result"
+    if len(updated.encode()) > MAX_SOURCE:
+        return None, "oversize"
     return updated, "applied"
 
 
@@ -193,7 +197,7 @@ def prepare(root, task):
 
 
 def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
-             pause=False, resume=None, fresh=False, allow_edit=False):
+             pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None):
     deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
     job = prepare(root, task)
     tools = mcp(binary, root, deadline)
@@ -203,7 +207,14 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
                    lock=task.lock, tools=tools, guide=guide)
     messages = [message("system", INSTRUCTIONS)]
     tools_left = budget.tools
-    if resume:
+    if repair_prompt:
+        allow_edit = True
+        messages = [message("system", repair_prompt)]
+        job.write_text(drafts[-1][1])
+        check = dict(name="check", arguments=dict(file="job.dana"))
+        context.update(current_source=drafts[-1][1], feedback=[mcp(binary, root, deadline, check)],
+                       last_tools=["check"])
+    elif resume:
         job.write_text(drafts[-1][1])
         tools_left = resume.tools_left
         if fresh:
@@ -251,11 +262,15 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
         source, calls, submit, edit = action
         if len(calls) > tools_left:
             return "tool_limit"
+        if repair_prompt and (source is not None or (edit and edit["old"] == drafts[-1][1])):
+            event["edit"] = "whole_file"
+            context = dict(error="File unchanged. Replace only a fragment with edit.")
+            continue
         if edit is not None:
             source, event["edit"] = replace_fragment(drafts[-1][1], edit)
             if source is None:
-                context = dict(error=f"Edit rejected ({event['edit']}). File unchanged. "
-                               "Use a unique exact fragment or supply the complete source.")
+                advice = "Use a unique exact fragment" + ("." if repair_prompt else " or supply the complete source.")
+                context = dict(error=f"Edit rejected ({event['edit']}). File unchanged. {advice}")
                 continue
         if source is not None and (not drafts or source != drafts[-1][1]):
             job.write_text(source)
