@@ -42,7 +42,7 @@ The four starts each had another `E0101` labeled `other`. We expanded the fixed 
 
 The [payroll repeat](../eval/results/2026-12-12-agent-payroll-repeat.json) used the same guide, compiler, model ID, instructions and budgets as the earlier comparison. Both prompts led to one verified submission in six starts. The successes came from different pairs. The original prompt used 14 turns and 16 tool calls. The explicit instruction used 17 turns and 22 calls. **Keep the original prompt.** Three successes in three guided starts in the previous experiment did not predict the result here.
 
-All 12 first drafts produced `E0002`. Ten sessions reached the output limit without submitting. The traces cannot identify which parser expectation was missed or why the response budget ran out. The next payroll experiment should record fixed parser categories, then compare the same faulty drafts with 4,096 and 8,192 response tokens. Keep the diagnostic, context and remaining turns fixed. Count verified submissions, time and tokens so a larger allowance has to justify its cost. This does not resolve the earlier wrong payroll output.
+All 12 first drafts produced `E0002`. Ten sessions reached the output limit without submitting. The traces cannot identify which parser expectation was missed or why the response budget ran out. The [payroll follow-up](AGENT-LIMITS.md) recorded fixed parser categories, compared two response limits on the same drafts and tested changes to the compiler and guide. This does not resolve the earlier wrong payroll output.
 
 ## Method and limits
 

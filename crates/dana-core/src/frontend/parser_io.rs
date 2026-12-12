@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::Parser;
-use crate::frontend::{Diagnostic, ast::*, lexer::TokenKind};
+use crate::frontend::{Diagnostic, Span, ast::*, lexer::TokenKind};
 use crate::ir::{Base, ExtraColumns};
 
 fn table_syntax(error: Diagnostic) -> Diagnostic {
@@ -158,9 +158,11 @@ impl Parser {
         }
     }
 
-    fn table_bar(&mut self) -> Result<(), Diagnostic> {
-        self.expect(&TokenKind::Bar, "'|'").map_err(table_syntax)?;
-        Ok(())
+    fn table_bar(&mut self) -> Result<Span, Diagnostic> {
+        Ok(self
+            .expect(&TokenKind::Bar, "'|'")
+            .map_err(table_syntax)?
+            .span)
     }
 
     fn parse_table_lit(&mut self) -> Result<TableLit, Diagnostic> {
@@ -177,7 +179,7 @@ impl Parser {
             headers.push(self.expect_name()?);
             self.table_bar()?;
         }
-        self.table_bar()?;
+        let separator = self.table_bar()?;
         self.expect(&TokenKind::Dash, "'---'")
             .map_err(table_syntax)?;
         self.table_bar()?;
@@ -187,13 +189,23 @@ impl Parser {
             self.table_bar()?;
             seps += 1;
         }
+        let cells = if headers.len() == 1 { "cell" } else { "cells" };
         if seps != headers.len() {
             return Err(table_syntax(
-                self.err("table separator width does not match header width"),
+                Diagnostic::new(
+                    "E0002",
+                    Some(separator),
+                    "table separator width does not match header width",
+                )
+                .with_detail(format!(
+                    "Expected {} separator {cells}, found {seps}.",
+                    headers.len()
+                )),
             ));
         }
         let mut rows = Vec::new();
-        while self.eat(&TokenKind::Bar) {
+        while self.at(&TokenKind::Bar) {
+            let row_start = self.advance().span;
             let mut row = vec![self.parse_expr()?];
             self.table_bar()?;
             while !self.at(&TokenKind::Bar) && !self.at(&TokenKind::RBrace) {
@@ -202,7 +214,17 @@ impl Parser {
             }
             if row.len() != headers.len() {
                 return Err(table_syntax(
-                    self.err("table row width does not match header width"),
+                    Diagnostic::new(
+                        "E0002",
+                        Some(row_start),
+                        "table row width does not match header width",
+                    )
+                    .with_detail(format!(
+                        "In data row {}, expected {} {cells}, found {}.",
+                        rows.len() + 1,
+                        headers.len(),
+                        row.len()
+                    )),
                 ));
             }
             rows.push(row);

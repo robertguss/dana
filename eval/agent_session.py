@@ -200,7 +200,8 @@ def prepare(root, task):
 
 
 def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
-             pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None, batch_guidance=False):
+             pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None, batch_guidance=False,
+             pause_on_parser=False):
     deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
     job = prepare(root, task)
     tools = mcp(binary, root, deadline)
@@ -301,6 +302,9 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
             feedback.append(result)
             remaining(deadline)
         context = dict(feedback=feedback)
+        if pause_on_parser and drafts and turn < budget.turns and any(
+                c["name"] in ("check", "test") and c["error"] == "E0002" for c in event["calls"]):
+            return Stall(messages, feedback, calls, set(), tools_left, remaining(deadline))
         if (pause or repeat_feedback) and drafts and turn < budget.turns:
             repeated = repeated_diagnostics(event, seen)
             if pause and repeated:
@@ -393,6 +397,53 @@ def name_error(note):
     return "other"
 
 
+PUNCTUATION = {
+    "(": "open_paren", ")": "close_paren", "{": "open_brace", "}": "close_brace",
+    "[": "open_bracket", "]": "close_bracket", ":": "colon", ",": "comma", ".": "dot",
+    "=": "assign", "==": "equality", "->": "arrow", "|>": "pipe", "|": "bar", "---": "separator",
+    "?": "optional", "??": "coalesce", ";": "semicolon", '"': "quote",
+}
+PARSER_ERRORS = {
+    **{f"expected '{symbol}'": label for symbol, label in PUNCTUATION.items()},
+    **{f"expected '{word}'": word for word in ("allows", "as", "from", "table", "in", "else", "private")},
+    "expected expression": "expression",
+    "expected field name": "field_name",
+    "expected identifier": "identifier",
+    "expected parameter name": "parameter_name",
+    "expected method name": "method_name",
+    "expected pipeline verb": "pipeline_verb",
+    "expected scalar type": "scalar_type",
+    "expected top-level declaration": "declaration",
+    "expected string literal": "string_literal",
+    "expected confidentiality tag name": "tag_name",
+    "expected schema/connection identifier": "schema_name",
+    "table separator width does not match header width": "separator_width",
+    "table row width does not match header width": "row_width",
+    "test block must contain at least one assertion": "assertion",
+}
+
+
+def parser_error(note, source):
+    match = re.match(r"check: error\[E0002\]: T[0-9]+\.dana:([0-9]+):([0-9]+): ", note)
+    if not match:
+        return dict(expected="other", found="other")
+    message = note[match.end():].partition(" | ")[0]
+    line, column = int(match[1]), int(match[2])
+    lines = source.split("\n")
+    found = "other"
+    if 1 <= line <= len(lines) and lines[line - 1].isascii() and column > 0:
+        rest = lines[line - 1][column - 1:]
+        if not rest:
+            found = "line_end"
+        elif re.match("[A-Za-z_]", rest):
+            found = "word"
+        elif rest[0].isdigit():
+            found = "number"
+        else:
+            found = next((PUNCTUATION[rest[:n]] for n in (3, 2, 1) if rest[:n] in PUNCTUATION), "other")
+    return dict(expected=PARSER_ERRORS.get(message, "other"), found=found)
+
+
 def score(binary, task, status, author_ms, trace, drafts):
     grades = {}
     revisions = []
@@ -404,6 +455,8 @@ def score(binary, task, status, author_ms, trace, drafts):
                 grades[source] = dict(result=classify(grade), diagnostic=diagnostic[1] if diagnostic else None)
                 if diagnostic and diagnostic[1] == "E0101":
                     grades[source]["name_error"] = name_error(grade.note)
+                if diagnostic and diagnostic[1] == "E0002":
+                    grades[source]["parser_error"] = parser_error(grade.note, source)
                 if grade.plan_failures:
                     grades[source]["plan_failures"] = list(grade.plan_failures)
             except (OSError, ValueError, subprocess.SubprocessError):

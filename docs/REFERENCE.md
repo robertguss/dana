@@ -126,19 +126,25 @@ sink internal = file("monthly.parquet", private: true, allows: [pii, health]) fr
 ## Offline tests
 
 ```dana
-schema Item { price: Decimal }
+schema Item {
+  price: Decimal
+  note: Text?
+}
 source purchases = file("items.csv") as Item
 pipeline total = purchases.ok |> summarize(cost: sum(.price))
-test "one purchase" {
+test "two purchases" {
   fake_file(purchases, table {
-    | price |
-    | --- |
-    | 2.50 |
+    | price | note |
+    | --- | --- |
+    | 2.50 | none |
+    | 1.25 | "gift" |
   })
-  assert table(total) == table { | cost | | --- | | 2.50 | }
+  assert table(total) == table { | cost | | --- | | 3.75 | }
   assert true
 }
 ```
+
+Give every row one cell per header, including optional columns. Write `none` for a missing optional value. Adjacent cells share a single `|` and each row starts and ends with `|`.
 
 Before the first assertion, bind each accessed source exactly once. Use `fake_file(purchases, table { ... })` for a file source and `fake_db(orders, table { ... })` for a database source. The first argument is the declared source name. Use logical headers and pre-constraint rows. For a join, bind both sources separately. Bind each used pseudonymization key with `fake_secret("name","value")`. No live fallback. Simulate reachable sinks in memory, fixed test randomness, no writes. Require closed required Bool assertions or exact ordered table equality against a literal typed by the actual schema. Each pipe-bounded header, separator (one triple dash per column) and zero or more expression rows has identical positive width. Whitespace can wrap rows. Fail on missing fixtures or mismatches, reporting exact assertion spans and bounded synthetic scalar diffs (up to 10 differing rows) on all schemas since test fixtures are 100% author-supplied synthetic literals.
 

@@ -12,6 +12,7 @@ Use the [synthetic grader prerequisites](EVAL-PHASE5.md), including PostgreSQL a
 cargo build --locked -p dana-exec --bin dana
 python3 -B eval/agent_eval.py --simulate --out-json build/agent-rehearsal.json
 python3 -B eval/test_agent_eval.py
+python3 -B eval/test_agent_limits.py
 ```
 
 The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 tasks without a model service.
@@ -43,6 +44,20 @@ Use `--repeat-feedback` only for an experimental run. When an allowed tool repea
 When the chat endpoint reports `finish_reason: length` and returns no usable text, the runner records the response as one turn and ends the session with `output_token_limit`. Keep it in the denominator. A missing provider response remains an infrastructure failure.
 
 Pass one combined report or several report paths to the [baseline checker](../eval/agent_baseline.py). It verifies three distinct model IDs, task and repeat coverage, a common guide digest and budgets, turn and draft consistency, and recomputed summaries. It exits nonzero for incomplete evidence, including unavailable infrastructure. Check family independence and provider configuration separately. Preserve failed requests when a provider outage requires a fresh run.
+
+## Compare response limits after a parser error
+
+The [response limit runner](../eval/agent_limits.py) starts with 4,096 output tokens per response. At the first `E0002` from `check` or `test` on a draft with a turn remaining, it saves the conversation in memory. Two independent workspaces then resume with the same draft, history, feedback and remaining budgets. One path requests 4,096 tokens on each subsequent response and one requests 8,192. Odd starts try the smaller limit first. No extra prompt is sent. Budget for both paths and use a stateless adapter that forwards `max_tokens`.
+
+```sh
+python3 -B eval/agent_limits.py --simulate --task T02 --out-json build/limits-rehearsal.json
+python3 -B eval/agent_limits.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --task T02 --repeats 6 --out-json build/limits.json
+```
+
+In `agent-limits-v1`, `initial_statuses` includes every start. Starts without an eligible parser failure have no branches. Each limit's metrics cover complete pairs and include the common initial work, so turn numbers count from the original assignment. Only the top-level usage counts the shared responses once. An output limit is a model outcome. Unavailable infrastructure excludes both paths, stops the CLI and leaves the traces available for inspection. Check the [payroll study](AGENT-LIMITS.md) for the results and verification command.
+
+The independent grader records `parser_error.expected` from a fixed set of messages and `found` from the reported position on an ASCII line. These are coarse labels. For example, `word` groups identifiers and keywords together. An unrecognized diagnostic or ambiguous position has a fallback of `other`. The archive omits the line, position, program and diagnostic text. The grader never adds these labels to model feedback.
 
 ## Compare two ways to recover from a stall
 
