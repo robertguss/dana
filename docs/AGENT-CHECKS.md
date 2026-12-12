@@ -24,6 +24,8 @@ Each row covers 12 starts. Every submitted job passed independent grading. Three
 
 Both tables include unfinished starts. Token totals include repeated conversation history. The provider reported zero cost for all 169 responses. Author time includes the adapter and tools and excludes independent grading. We paced request starts at least 3.15 seconds apart. Removing that local wait still leaves network delay, provider load and concurrent work in the timings.
 
+The [payroll repeat and guide trials](AGENT-GUIDE-TRIALS.md) followed up on both findings. The payroll advantage did not repeat.
+
 ## Where the turns went
 
 Muse Ember wrote a working first draft on every start. In one join session it sent an invalid action before writing. That accounts for its one additional turn. The original example already elicited both checks on every draft from both models. In the [isolated repair study](AGENT-FRAGMENTS.md) the extra guidance also introduced a combined example. Those sessions began with a faulty file and required fragment edits. Pooling them with complete jobs would hide these differences.

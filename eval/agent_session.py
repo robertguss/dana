@@ -353,6 +353,46 @@ def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False, batch
     return score(binary, task, status, author_ms, trace, drafts)
 
 
+NAME_ERRORS = {
+    "unknown column ": "unknown_column",
+    "unknown left join key ": "unknown_left_key",
+    "unknown right join key ": "unknown_right_key",
+    "join column collision ": "join_collision",
+    "unknown table reference ": "unknown_table",
+    "unknown source ": "unknown_source",
+    "unknown schema ": "unknown_schema",
+    "unknown variable ": "unknown_variable",
+    "unknown helper ": "unknown_helper",
+    "undeclared tag ": "undeclared_tag",
+    "tag '": "reserved_tag",
+    "'untrusted' is not valid in allows list": "untrusted_in_allows",
+    "duplicate annotation ": "duplicate_annotation",
+    "duplicate tag ": "duplicate_tag",
+    "duplicate field ": "duplicate_field",
+    "duplicate raw header ": "duplicate_header",
+    "unknown parameterized pipeline ": "unknown_pipeline",
+    "'.ok'/'.bad' arm requires file source": "non_file_arm",
+    "no quarantine arm on source": "no_quarantine_arm",
+    "duplicate aggregate name ": "duplicate_aggregate",
+    "duplicate top-level declaration ": "duplicate_declaration",
+    "duplicate column ": "duplicate_column",
+    "duplicate fake binding ": "duplicate_binding",
+    "database source ": "database_arm",
+    "file source ": "missing_file_arm",
+    "fake_db requires db source": "fake_db_source",
+    "fake_file requires file source": "fake_file_source",
+}
+
+
+def name_error(note):
+    match = re.match(r"check: error\[E0101\]: T[0-9]+\.dana:[0-9]+:[0-9]+: ", note)
+    if match:
+        for prefix, label in NAME_ERRORS.items():
+            if note.startswith(prefix, match.end()):
+                return label
+    return "other"
+
+
 def score(binary, task, status, author_ms, trace, drafts):
     grades = {}
     revisions = []
@@ -362,6 +402,8 @@ def score(binary, task, status, author_ms, trace, drafts):
                 grade = grade_source(binary, task, source)
                 diagnostic = re.match(r"(?:check|test): error\[(E\d+)\]", grade.note)
                 grades[source] = dict(result=classify(grade), diagnostic=diagnostic[1] if diagnostic else None)
+                if diagnostic and diagnostic[1] == "E0101":
+                    grades[source]["name_error"] = name_error(grade.note)
                 if grade.plan_failures:
                     grades[source]["plan_failures"] = list(grade.plan_failures)
             except (OSError, ValueError, subprocess.SubprocessError):

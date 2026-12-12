@@ -5,12 +5,14 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from agent_baseline import validate_run
 from agent_eval import TASKS, capture_guide, positive, simulate, summary
 from agent_session import BATCH_INSTRUCTIONS, INSTRUCTIONS, Budget, adapter_turn, evaluate
 
 PROTOCOL = "agent-checks-v1"
+BINARY_PROTOCOL = "agent-binaries-v1"
 BUDGET = Budget()
 MAX_TOKENS = 4096
 
@@ -20,7 +22,9 @@ def conditions(model_index, task_index, repeat):
     return first, not first
 
 
-def prompt_hashes():
+def prompt_hashes(compare_bins=False):
+    if compare_bins:
+        return {"both": hashlib.sha256(INSTRUCTIONS.encode()).hexdigest()}
     return {key: hashlib.sha256(prompt.encode()).hexdigest() for key, prompt in (
         ("original", INSTRUCTIONS), ("combined", INSTRUCTIONS + "\n" + BATCH_INSTRUCTIONS))}
 
@@ -60,29 +64,37 @@ def metrics(runs):
     return totals
 
 
-def summarize(runs):
-    groups = {"original": [], "combined": []}
+def summarize(runs, compare_bins=False):
+    variant, field = ("candidate", "candidate") if compare_bins else ("combined", "batch_guidance")
+    groups = {"original": [], variant: []}
     outcomes = Counter()
     for i in range(0, len(runs) - 1, 2):
         pair = runs[i:i + 2]
         if any(unavailable(r) for r in pair):
             continue
-        control, candidate = sorted(pair, key=lambda r: r["batch_guidance"])
+        control, candidate = sorted(pair, key=lambda r: r[field])
         groups["original"].append(control)
-        groups["combined"].append(candidate)
+        groups[variant].append(candidate)
         original_ok = control["status"] == "verified"
-        combined_ok = candidate["status"] == "verified"
-        if original_ok == combined_ok:
+        candidate_ok = candidate["status"] == "verified"
+        if original_ok == candidate_ok:
             outcomes["both" if original_ok else "neither"] += 1
         else:
-            outcomes["original" if original_ok else "combined"] += 1
+            outcomes["original" if original_ok else variant] += 1
     return dict(complete_pairs=sum(outcomes.values()), verified_pairs=outcomes,
                 **{key: metrics(group) for key, group in groups.items()})
 
 
 def verify_report(report):
-    if (report["protocol"] != PROTOCOL or report["budget"] != asdict(BUDGET)
-            or report["max_tokens"] != MAX_TOKENS or report["prompts"] != prompt_hashes()
+    compare_bins = report["protocol"] == BINARY_PROTOCOL
+    field, forbidden = ("candidate", "batch_guidance") if compare_bins else ("batch_guidance", "candidate")
+    for key in ("guide_sha256", "binary_sha256"):
+        if (not re.fullmatch("[0-9a-f]{64}", report[key])
+                or compare_bins != ("candidate_" + key in report)
+                or compare_bins and not re.fullmatch("[0-9a-f]{64}", report["candidate_" + key])):
+            raise ValueError("Missing or unexpected comparison digest")
+    if (report["protocol"] not in (PROTOCOL, BINARY_PROTOCOL) or report["budget"] != asdict(BUDGET)
+            or report["max_tokens"] != MAX_TOKENS or report["prompts"] != prompt_hashes(compare_bins)
             or report["repeats"] < 1 or not report["models"] or not report["tasks"]):
         raise ValueError("Unexpected comparison settings")
     names = [m["model"] for m in report["models"]]
@@ -95,9 +107,11 @@ def verify_report(report):
                     for n in range(1, report["repeats"] + 1)
                     for i, task in enumerate(report["tasks"])
                     for position, enabled in enumerate(conditions(m, i, n))]
-        if [(r["task"], r["repeat"], r["batch_guidance"], r["first"]) for r in runs] != expected:
+        if [(r["task"], r["repeat"], r[field], r["first"]) for r in runs] != expected:
             raise ValueError("Incomplete or misordered comparison")
         for run in runs:
+            if forbidden in run:
+                raise ValueError("Mixed comparison conditions")
             validate_run(model["model"], run, BUDGET.turns)
             if unavailable(run) or sum(len(e["calls"]) for e in run["trace"]) > BUDGET.tools:
                 raise ValueError("Unavailable session or invalid tool budget")
@@ -108,15 +122,20 @@ def verify_report(report):
                     raise ValueError("Tool calls tied to an inconsistent revision")
                 if not 0 <= e.get("queue_ms", 0) <= e["model_ms"] or "edit" in e or "repair_hint" in e:
                     raise ValueError("Unexpected timing or intervention")
-        if model["summary"] != summarize(runs):
+        if model["summary"] != summarize(runs, compare_bins):
             raise ValueError("Comparison summary differs from session traces")
 
 
-def new_report(binary, guide_digest, tasks, repeats, simulated=False):
-    return dict(protocol=PROTOCOL, simulated=simulated, models=[], repeats=repeats,
-                tasks=[t.task_id for t in tasks], guide_sha256=guide_digest,
-                binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                prompts=prompt_hashes(), budget=asdict(BUDGET), max_tokens=MAX_TOKENS)
+def new_report(binary, guide_digest, tasks, repeats, simulated=False, candidate=None):
+    report = dict(protocol=BINARY_PROTOCOL if candidate else PROTOCOL, simulated=simulated,
+                  models=[], repeats=repeats, tasks=[t.task_id for t in tasks], guide_sha256=guide_digest,
+                  binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  prompts=prompt_hashes(bool(candidate)), budget=asdict(BUDGET), max_tokens=MAX_TOKENS)
+    if candidate:
+        path, digest = candidate
+        report.update(candidate_binary_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                      candidate_guide_sha256=digest)
+    return report
 
 
 def main():
@@ -128,6 +147,8 @@ def main():
     parser.add_argument("--task", action="append", choices=[t.task_id for t in TASKS])
     parser.add_argument("--repeats", type=positive, default=1)
     parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
+    parser.add_argument("--candidate-bin", type=Path,
+                        help="compare two Dana binaries and their guides with the same original instructions")
     parser.add_argument("--out-json", type=Path, required=True)
     args = parser.parse_args()
     if bool(args.model) != bool(args.adapter) or (args.adapter and not args.adapter.is_file()):
@@ -137,7 +158,16 @@ def main():
         parser.error("models must be distinct")
     tasks = [t for t in TASKS if t.task_id in args.task] if args.task else TASKS[:4]
     guide, digest = capture_guide(args.dana_bin)
-    report = new_report(args.dana_bin, digest, tasks, args.repeats, args.simulate)
+    compare_bins = args.candidate_bin is not None
+    candidate = None
+    variants = [(args.dana_bin, guide, False)]
+    if compare_bins:
+        candidate_guide, candidate_digest = capture_guide(args.candidate_bin)
+        candidate = (args.candidate_bin, candidate_digest)
+        variants.append((args.candidate_bin, candidate_guide, False))
+    else:
+        variants.append((args.dana_bin, guide, True))
+    report = new_report(args.dana_bin, digest, tasks, args.repeats, args.simulate, candidate)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     with args.out_json.open("x") as output:
         for m, name in enumerate(names):
@@ -149,9 +179,11 @@ def main():
                     for position, enabled in enumerate(conditions(m, i, n)):
                         agent = simulate(task) if args.simulate else partial(
                             adapter_turn, args.adapter.resolve(), name, max_tokens=MAX_TOKENS)
-                        run = evaluate(args.dana_bin, task, guide, agent, BUDGET, batch_guidance=enabled)
-                        runs.append(dict(repeat=n, first=position == 0, batch_guidance=enabled, **run))
-                        group["summary"] = summarize(runs)
+                        binary, text, batch = variants[enabled]
+                        run = evaluate(binary, task, text, agent, BUDGET, batch_guidance=batch)
+                        run["candidate" if compare_bins else "batch_guidance"] = enabled
+                        runs.append(dict(repeat=n, first=position == 0, **run))
+                        group["summary"] = summarize(runs, compare_bins)
                         output.seek(0)
                         json.dump(report, output)
                         output.truncate()

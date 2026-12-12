@@ -121,6 +121,19 @@ In `agent-checks-v1`, compare `verified_by_turn` out of all starts per condition
 
 A revision's `plan_failures` lists fixed reasons from the independent grader. These can be `explain_failed`, `missing_stdout`, `extra_sink`, `missing_sink` or `requirement_N`, where N indexes that task's `required_explain_substrings` starting at one. One revision can miss multiple requirements. The summary counts reasons only for submissions rejected at the plan stage. Inspect reasons by task before interpreting the numbered labels.
 
+## Compare changes to the embedded guide
+
+Keep a copy of each Dana executable. Supply `--candidate-bin` to the [same runner](../eval/agent_checks.py) to use the original system instructions in both conditions. Each executable supplies its own guide, tools and independent grading. For a guide experiment, keep the compiler, fixtures and grading rules fixed and verify the only intended change is in the embedded text. For example, use the following commands with two builds and a fresh output path per command.
+
+```sh
+python3 -B eval/agent_checks.py --simulate --task T03 \
+  --dana-bin "$ORIGINAL" --candidate-bin "$CANDIDATE" --out-json build/guide-rehearsal.json
+python3 -B eval/agent_checks.py --adapter eval/chat_adapter.py --model "$MODEL" --task T03 \
+  --dana-bin "$ORIGINAL" --candidate-bin "$CANDIDATE" --repeats 6 --out-json build/guide-trial.json
+```
+
+The `agent-binaries-v1` report records both executable and guide digests, one shared prompt digest and the order of the original and candidate starts. Check `verified_by_turn`, incorrect submissions, time, token usage and tool calls before interpreting a drop in any one diagnostic. See the [guide trials](AGENT-GUIDE-TRIALS.md) for the results and offline checks.
+
 ## Read a report
 
 The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.
@@ -129,6 +142,7 @@ The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each
 - `verified_by_turn` counts correct final submissions by turns 1, 3, 5, 10, 20 and the configured limit, up to that limit. Divide by `sessions`. Inspect `terminal_statuses` for failures, especially `output_mismatch` when the author's checks passed. Exhausting a budget without submission counts as unfinished even if an earlier draft worked.
 - `first_verified_draft_by_turn` counts sessions that produced a working draft by each cutoff. A gap between this and submission can reflect useful verification, a later regression or unnecessary work. Inspect the turn trace before changing a tool. `first_draft_verified` is out of `sessions_with_drafts`.
 - Medians ending in `_completed` cover successful submissions only. `author_ms` includes agent and tool time and excludes independent grading. Each trace records draft changes, tool names, errors, timing and available usage. A repeated error means the same code appeared on consecutive drafts, counted once per pair. It can have different causes.
+- For `E0101`, `name_error` classifies the first independent check diagnostic by a fixed prefix. Unknown formats or messages become `other`. The grader omits identifiers, source excerpts and message text. It withholds these labels from agents. `name_errors` counts labeled drafts and `repeated_name_errors` counts matching known categories on adjacent drafts within a session. Different identifiers can have the same category. A tool-only turn creates no draft. Older reports with no labels omit these summaries.
 - The baseline checker also counts `unchanged_error_turns`. A code counts once per later turn if the same tool already returned that code on the current source. An edit resets this history. Arguments can differ and the same code can describe several causes. Use these counts to find sessions worth examining.
 - The report omits source, raw provider replies, arguments, diagnostic text, credentials and grader data. Token and cost totals are null when unavailable. A failed adapter or unavailable grader calls for investigation. The CLI exits nonzero on infrastructure failures and failed rehearsals. Model mistakes are measured outcomes.
 

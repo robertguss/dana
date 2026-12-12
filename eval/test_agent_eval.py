@@ -12,7 +12,7 @@ import agent_fragments
 from agent_baseline import inspect_reports, unchanged_errors
 from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
 from agent_recovery import compare, parser_change, summarize
-from agent_session import EDIT_OPTION, MAX_SOURCE, TOOLS, parse_action, replace_fragment
+from agent_session import EDIT_OPTION, MAX_SOURCE, TOOLS, name_error, parse_action, replace_fragment
 from chat_adapter import complete
 from phase5_mutations import EDITS, wrong_answers
 
@@ -461,6 +461,53 @@ class AgentTest(unittest.TestCase):
         self.assertNotIn("output_mismatch", json.dumps(self.contexts[1:]))
         self.assertEqual(summary([run], 20)["verified"], 0)
 
+    def test_name_errors_come_only_from_the_first_diagnostic(self):
+        header = "check: error[E0101]: T03.dana:14:59: "
+        for note in (header + "new reason | unknown column '.sensitive'",
+                     "prefix " + header + "unknown source 'sensitive'",
+                     header.replace("E0101", "E0002") + "duplicate aggregate name 'sensitive'",
+                     header + "bad token\n" + header + "unknown source 'sensitive'"):
+            self.assertEqual(name_error(note), "other")
+
+    def test_join_name_errors_are_fixed_labels_and_never_feedback(self):
+        task = TASKS[2]
+        changes = [
+            ("on: .student_id", "on: .sensitive_id", "unknown_column"),
+            ("sum(.credits)", "sum(.sensitive)", "unknown_column"),
+            ("total_credits: sum", "headcount: sum", "duplicate_aggregate"),
+            ("join_many(enrollments", "join_many(sensitive", "unknown_table"),
+            ("fake_db(students", "fake_db(sensitive", "unknown_source"),
+            ("students |>", "students.ok |>", "database_arm"),
+        ]
+        actions = iter([dict(source=task.reference_solution.replace(old, new), tools=[CHECK])
+                        for old, new, _ in changes] + [dict(source=task.reference_solution, submit=True)])
+
+        def agent(messages, timeout):
+            self.assertNotIn("name_error", json.dumps(messages))
+            return dict(text=json.dumps(next(actions)))
+
+        run = evaluate(BINARY, task, self.guide, agent, Budget())
+        self.assertEqual(run["status"], "verified")
+        self.assertEqual([d.get("name_error") for d in run["revisions"]],
+                         [label for _, _, label in changes] + [None])
+        self.assertNotIn("sensitive", json.dumps(run))
+        totals = summary([run], 20)
+        self.assertEqual(totals["name_errors"]["unknown_column"], 2)
+        self.assertEqual(totals["repeated_name_errors"], {"unknown_column": 1})
+        self.assertEqual(totals["repeated_errors"]["E0101"], 5)
+
+    def test_database_fixture_and_tag_failures_are_distinct(self):
+        task = TASKS[2]
+        bad = task.reference_solution.replace("fake_db(", "fake_file(")
+        actions = iter([dict(source=source, tools=[CHECK]) for source in
+                        ("tag pii\n" + bad, bad, bad + "\n")] + [dict(source=task.reference_solution, submit=True)])
+        run = evaluate(BINARY, task, self.guide, lambda *_: dict(text=json.dumps(next(actions))), Budget())
+        self.assertEqual(summary([run], 20)["name_errors"], {"reserved_tag": 1, "fake_file_source": 2})
+        self.assertEqual(summary([run], 20)["repeated_name_errors"], {"fake_file_source": 1})
+        for revision in run["revisions"][:-1]:
+            revision["name_error"] = "other"
+        self.assertEqual(summary([run], 20)["repeated_name_errors"], {})
+
     def test_distinguishes_author_test_and_plan_errors(self):
         failing_test = SOURCE.replace('| "Travel" | 2.00 |', '| "Travel" | 3.00 |')
         missing_sink = SOURCE.replace(
@@ -535,6 +582,31 @@ class AgentTest(unittest.TestCase):
             self.assertEqual(totals[loser]["verified_by_turn"]["20"], 0)
             self.assertEqual(totals[loser]["output_tokens"], 4096)
             self.assertEqual(totals[winner]["verified_with_both_checks"], 0)
+
+    def test_candidate_comparison_keeps_the_original_instructions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.json"
+            candidate = Path(tmp) / "dana"
+            candidate.write_bytes(b"test binary")
+            args = ["agent_checks", "--simulate", "--task", "T01", "--out-json", str(output),
+                    "--candidate-bin", str(candidate)]
+            guides = [("old guide", "a" * 64), ("new guide", "b" * 64)]
+            with patch.object(sys, "argv", args), patch("agent_checks.capture_guide", side_effect=guides), \
+                    patch("agent_checks.evaluate", return_value=self.trial(dict(source=SOURCE, submit=True))) as run, \
+                    patch("builtins.print"):
+                self.assertEqual(agent_checks.main(), 0)
+            self.assertEqual([(c.args[0], c.args[2], c.kwargs["batch_guidance"]) for c in run.call_args_list],
+                             [(candidate, "new guide", False), (BINARY, "old guide", False)])
+            report = json.loads(output.read_text())
+            self.assertEqual(report["protocol"], "agent-binaries-v1")
+            self.assertEqual(report["candidate_guide_sha256"], "b" * 64)
+            self.assertEqual(report["models"][0]["summary"]["candidate"]["verified"], 1)
+            report["models"][0]["sessions"][0]["batch_guidance"] = True
+            with self.assertRaisesRegex(ValueError, "Mixed"):
+                agent_checks.verify_report(report)
+            del report["candidate_guide_sha256"]
+            with self.assertRaisesRegex(ValueError, "digest"):
+                agent_checks.verify_report(report)
 
     def test_combined_comparison_balances_order_and_checks_pair_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:

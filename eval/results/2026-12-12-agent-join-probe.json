@@ -1,0 +1,76 @@
+{
+  "protocol": "agent-iterations-v1",
+  "simulated": false,
+  "guide_sha256": "413dcd1fd63c72c0ba9141a66ada472f3d947dd16f36f2bbc2945523e511931b",
+  "binary_sha256": "c7c0b963b117b4c8581fec871c307f7cb9319cc22626742b773e6fcdc700f15a",
+  "budget": {
+    "turns": 20,
+    "tools": 40,
+    "seconds": 600
+  },
+  "repeats": 4,
+  "repeat_feedback": false,
+  "max_tokens": 4096,
+  "models": {
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {
+      "sessions": [
+        {"task":"T03","status":"verified","turns":6,"author_ms":103320,"first_verified_turn":5,"revisions":[{"turn":2,"result":"check","diagnostic":"E0101","name_error":"other"},{"turn":3,"result":"check","diagnostic":"E0101","name_error":"fake_file_source"},{"turn":4,"result":"check","diagnostic":"E0101","name_error":"unknown_table"},{"turn":5,"result":"verified","diagnostic":null}],"trace":[{"turn":1,"calls":[{"name":"lock_catalog","error":null,"ms":9}],"revision":0,"changed":false,"model_ms":10037,"queue_ms":3159,"input_tokens":13382,"output_tokens":167,"cost_microusd":0},{"turn":2,"calls":[{"name":"check","error":"E0101","ms":9},{"name":"test","error":"E0101","ms":8}],"revision":1,"changed":true,"model_ms":24054,"queue_ms":5746,"input_tokens":13924,"output_tokens":784,"cost_microusd":0},{"turn":3,"calls":[{"name":"check","error":"E0101","ms":10},{"name":"test","error":"E0101","ms":9}],"revision":2,"changed":true,"model_ms":13882,"queue_ms":6918,"input_tokens":14577,"output_tokens":528,"cost_microusd":0},{"turn":4,"calls":[{"name":"check","error":"E0101","ms":9},{"name":"test","error":"E0101","ms":10}],"revision":3,"changed":true,"model_ms":21163,"queue_ms":11910,"input_tokens":15247,"output_tokens":526,"cost_microusd":0},{"turn":5,"calls":[{"name":"check","error":null,"ms":9},{"name":"test","error":null,"ms":15}],"revision":4,"changed":true,"model_ms":30367,"queue_ms":12786,"input_tokens":15909,"output_tokens":555,"cost_microusd":0},{"turn":6,"calls":[],"revision":4,"changed":false,"model_ms":3720,"queue_ms":1300,"input_tokens":16515,"output_tokens":26,"cost_microusd":0}],"repeat":1},
+        {"task":"T03","status":"verified","turns":6,"author_ms":106953,"first_verified_turn":5,"revisions":[{"turn":3,"result":"check","diagnostic":"E0101","name_error":"other"},{"turn":4,"result":"check","diagnostic":"E0101","name_error":"fake_file_source"},{"turn":5,"result":"verified","diagnostic":null}],"trace":[{"turn":1,"calls":[],"revision":0,"changed":false,"model_ms":11796,"queue_ms":6308,"input_tokens":13382,"output_tokens":302,"cost_microusd":0,"error":"invalid_action"},{"turn":2,"calls":[{"name":"lock_catalog","error":null,"ms":4}],"revision":0,"changed":false,"model_ms":8971,"queue_ms":7146,"input_tokens":13461,"output_tokens":51,"cost_microusd":0},{"turn":3,"calls":[{"name":"check","error":"E0101","ms":10},{"name":"test","error":"E0101","ms":11}],"revision":1,"changed":true,"model_ms":17025,"queue_ms":7657,"input_tokens":14003,"output_tokens":616,"cost_microusd":0},{"turn":4,"calls":[{"name":"check","error":"E0101","ms":9},{"name":"test","error":"E0101","ms":8}],"revision":2,"changed":true,"model_ms":22654,"queue_ms":9511,"input_tokens":14653,"output_tokens":535,"cost_microusd":0},{"turn":5,"calls":[{"name":"check","error":null,"ms":15},{"name":"test","error":null,"ms":12}],"revision":3,"changed":true,"model_ms":34403,"queue_ms":15188,"input_tokens":15319,"output_tokens":521,"cost_microusd":0},{"turn":6,"calls":[],"revision":3,"changed":false,"model_ms":12018,"queue_ms":2809,"input_tokens":15919,"output_tokens":469,"cost_microusd":0}],"repeat":2},
+        {"task":"T03","status":"verified","turns":5,"author_ms":78539,"first_verified_turn":4,"revisions":[{"turn":2,"result":"check","diagnostic":"E0101","name_error":"other"},{"turn":3,"result":"check","diagnostic":"E0101","name_error":"fake_file_source"},{"turn":4,"result":"verified","diagnostic":null}],"trace":[{"turn":1,"calls":[{"name":"lock_catalog","error":null,"ms":10}],"revision":0,"changed":false,"model_ms":4546,"queue_ms":9,"input_tokens":13382,"output_tokens":160,"cost_microusd":0},{"turn":2,"calls":[{"name":"check","error":"E0101","ms":9},{"name":"test","error":"E0101","ms":9}],"revision":1,"changed":true,"model_ms":17999,"queue_ms":8102,"input_tokens":13924,"output_tokens":801,"cost_microusd":0},{"turn":3,"calls":[{"name":"check","error":"E0101","ms":10},{"name":"test","error":"E0101","ms":9}],"revision":2,"changed":true,"model_ms":15740,"queue_ms":9014,"input_tokens":14514,"output_tokens":505,"cost_microusd":0},{"turn":4,"calls":[{"name":"check","error":null,"ms":14},{"name":"test","error":null,"ms":9}],"revision":3,"changed":true,"model_ms":21019,"queue_ms":12157,"input_tokens":15126,"output_tokens":469,"cost_microusd":0},{"turn":5,"calls":[],"revision":3,"changed":false,"model_ms":19160,"queue_ms":13164,"input_tokens":15678,"output_tokens":199,"cost_microusd":0}],"repeat":3},
+        {"task":"T03","status":"verified","turns":5,"author_ms":94006,"first_verified_turn":4,"revisions":[{"turn":1,"result":"check","diagnostic":"E0101","name_error":"other"},{"turn":2,"result":"check","diagnostic":"E0101","name_error":"fake_file_source"},{"turn":3,"result":"check","diagnostic":"E0101","name_error":"unknown_table"},{"turn":4,"result":"verified","diagnostic":null}],"trace":[{"turn":1,"calls":[{"name":"check","error":"E0101","ms":10},{"name":"test","error":"E0101","ms":9}],"revision":1,"changed":true,"model_ms":16939,"queue_ms":9402,"input_tokens":13382,"output_tokens":849,"cost_microusd":0},{"turn":2,"calls":[{"name":"check","error":"E0101","ms":10},{"name":"test","error":"E0101","ms":8}],"revision":2,"changed":true,"model_ms":20128,"queue_ms":8311,"input_tokens":14089,"output_tokens":722,"cost_microusd":0},{"turn":3,"calls":[{"name":"check","error":"E0101","ms":9},{"name":"test","error":"E0101","ms":9}],"revision":3,"changed":true,"model_ms":12586,"queue_ms":7073,"input_tokens":14812,"output_tokens":581,"cost_microusd":0},{"turn":4,"calls":[{"name":"check","error":null,"ms":16},{"name":"test","error":null,"ms":18}],"revision":4,"changed":true,"model_ms":25127,"queue_ms":13371,"input_tokens":15527,"output_tokens":597,"cost_microusd":0},{"turn":5,"calls":[],"revision":4,"changed":false,"model_ms":19128,"queue_ms":10247,"input_tokens":16184,"output_tokens":29,"cost_microusd":0}],"repeat":4}
+      ],
+      "summary": {
+        "sessions": 4,
+        "verified": 4,
+        "terminal_statuses": {
+          "verified": 4
+        },
+        "verified_by_turn": {
+          "1": 0,
+          "3": 0,
+          "5": 2,
+          "10": 4,
+          "20": 4
+        },
+        "first_verified_draft_by_turn": {
+          "1": 0,
+          "3": 0,
+          "5": 4,
+          "10": 4,
+          "20": 4
+        },
+        "first_draft_verified": 0,
+        "sessions_with_drafts": 4,
+        "median_turns_completed": 5.5,
+        "median_turns_to_working_draft_completed": 4.5,
+        "median_edits_completed": 2.5,
+        "median_author_ms": 98663.0,
+        "draft_results": {
+          "check": 10,
+          "verified": 4
+        },
+        "tool_calls": {
+          "lock_catalog": 3,
+          "check": 14,
+          "test": 14
+        },
+        "tool_errors": {
+          "E0101": 20
+        },
+        "repeated_errors": {
+          "E0101": 6
+        },
+        "name_errors": {
+          "other": 4,
+          "fake_file_source": 4,
+          "unknown_table": 2
+        },
+        "repeated_name_errors": {},
+        "invalid_actions": 1,
+        "input_tokens": 322909,
+        "output_tokens": 9992,
+        "cost_microusd": 0
+      }
+    }
+  }
+}

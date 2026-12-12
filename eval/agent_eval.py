@@ -18,7 +18,11 @@ def summary(runs, limit):
     calls = [call for event in events for call in event["calls"]]
     cutoffs = sorted({k for k in (1, 3, 5, 10, 20, limit) if k <= limit})
     repeats = Counter()
+    names, repeated_names = Counter(), Counter()
     for run in runs:
+        labels = [d.get("name_error") for d in run["revisions"]]
+        names.update(label for label in labels if label)
+        repeated_names.update(a for a, b in zip(labels, labels[1:]) if a == b and a not in (None, "other"))
         errors = [set() for _ in run["revisions"]]
         for event in run["trace"]:
             if event["revision"]:
@@ -57,6 +61,7 @@ def summary(runs, limit):
         tool_calls=Counter(call["name"] for call in calls),
         tool_errors=Counter(call["error"] for call in calls if call["error"]),
         repeated_errors=repeats,
+        **(dict(name_errors=names, repeated_name_errors=repeated_names) if names else {}),
         invalid_actions=sum(event.get("error") == "invalid_action" for event in events),
         input_tokens=total("input_tokens"), output_tokens=total("output_tokens"),
         cost_microusd=total("cost_microusd"),
