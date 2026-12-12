@@ -116,7 +116,28 @@ def elapsed(start):
     return round((time.monotonic() - start) * 1000)
 
 
-def converse(binary, task, guide, agent, budget, root, trace, drafts):
+def repeated_calls(event, seen):
+    if event["changed"]:
+        seen.clear()
+    errors = {(c["name"], c["error"]) for c in event["calls"] if c["error"]}
+    repeated = seen & errors
+    seen.update(errors)
+    return repeated
+
+
+def repair_hint(repeated):
+    diagnostics = [f"{tool} {code}" for tool, code in sorted(repeated)
+                   if tool in TOOLS and re.fullmatch(r"E[0-9]{4}", code)]
+    if diagnostics:
+        return (
+            f"job.dana is unchanged. The same source produced {', '.join(diagnostics)} again. "
+            "Read the diagnostic above and correct the relevant line. Replace the entire file using "
+            '{"source":"<complete revised program>","tools":[{"name":"check","arguments":{"file":"job.dana"}}]}. '
+            "Calling a tool alone does not edit the file."
+        )
+
+
+def converse(binary, task, guide, agent, budget, root, trace, drafts, repeat_feedback):
     start = time.monotonic()
     deadline = start + budget.seconds
     (root / "workspace").mkdir()
@@ -130,6 +151,7 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts):
                    lock=task.lock, tools=tools, guide=guide)
     messages = [message("system", INSTRUCTIONS)]
     tools_left = budget.tools
+    seen = set()
     for turn in range(1, budget.turns + 1):
         context.update(turn=turn, max_turns=budget.turns, tools_left=tools_left)
         messages.append(message("user", json.dumps(context)))
@@ -187,6 +209,11 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts):
             feedback.append(result)
             remaining(deadline)
         context = dict(feedback=feedback)
+        if repeat_feedback and drafts and tools_left and turn < budget.turns:
+            hint = repair_hint(repeated_calls(event, seen))
+            if hint:
+                context["repair_hint"] = hint
+                event["repair_hint"] = True
     return "turn_limit"
 
 
@@ -210,13 +237,13 @@ def classify(grade):
     return "output_mismatch"
 
 
-def evaluate(binary, task, guide, agent, budget):
+def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False):
     binary = Path(binary).resolve()
     start = time.monotonic()
     trace, drafts = [], []
     try:
         with tempfile.TemporaryDirectory() as workspace:
-            status = converse(binary, task, guide, agent, budget, Path(workspace), trace, drafts)
+            status = converse(binary, task, guide, agent, budget, Path(workspace), trace, drafts, repeat_feedback)
     except Stop as exc:
         status = str(exc)
     except subprocess.TimeoutExpired:

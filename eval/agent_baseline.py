@@ -4,18 +4,14 @@ import json
 from pathlib import Path
 
 from agent_eval import PROTOCOL, TASKS, summary
+from agent_session import repeated_calls
 
 
 def unchanged_errors(run):
     seen = set()
     repeated = Counter()
     for event in run["trace"]:
-        if event["changed"]:
-            seen.clear()
-        errors = {(c["name"], c["error"]) for c in event["calls"] if c["error"]}
-        for code in {code for _, code in errors & seen}:
-            repeated[code] += 1
-        seen.update(errors)
+        repeated.update({code for _, code in repeated_calls(event, seen)})
     return repeated
 
 
@@ -59,9 +55,10 @@ def inspect_reports(reports):
     for report in reports:
         if report["simulated"] is not False or report["protocol"] != PROTOCOL or report["repeats"] != 3:
             raise ValueError("Expected live agent-iterations-v1 reports with three repeats")
-        settings = report["guide_sha256"], report["budget"], report.get("max_tokens")
+        settings = (report["guide_sha256"], report["budget"], report.get("max_tokens"),
+                    report.get("repeat_feedback", False))
         if conditions is not None and conditions != settings:
-            raise ValueError("Guide or budgets differ across reports")
+            raise ValueError("Guide, feedback or budgets differ across reports")
         conditions = settings
         for name, data in report["models"].items():
             if name in models:

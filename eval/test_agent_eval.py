@@ -25,7 +25,7 @@ class AgentTest(unittest.TestCase):
     def setUpClass(cls):
         cls.guide, _ = capture_guide(BINARY)
 
-    def trial(self, *actions, budget=Budget()):
+    def trial(self, *actions, budget=Budget(), repeat_feedback=False):
         stream = iter(actions)
         self.contexts = []
 
@@ -36,7 +36,46 @@ class AgentTest(unittest.TestCase):
             return dict(text=action if isinstance(action, str) else json.dumps(action),
                         input_tokens=50, output_tokens=10, cost_microusd=15)
 
-        return evaluate(BINARY, TASK, self.guide, agent, budget)
+        return evaluate(BINARY, TASK, self.guide, agent, budget, repeat_feedback=repeat_feedback)
+
+    def test_repeated_diagnostic_feedback_is_opt_in_and_resets_on_edits(self):
+        actions = [
+            dict(source="invalid", tools=[CHECK, CHECK]),
+            dict(tools=[TEST]),
+            dict(tools=[dict(name="lock_catalog", arguments={})]),
+            dict(source="invalid", tools=[CHECK, TEST]),
+            dict(source="different", tools=[CHECK]),
+            dict(source="invalid", tools=[CHECK]),
+            dict(source=SOURCE, submit=True),
+        ]
+        self.trial(*actions)
+        standard = self.contexts
+        run = self.trial(*actions, repeat_feedback=True)
+        self.assertEqual(run["status"], "verified")
+        self.assertEqual([e["turn"] for e in run["trace"] if e.get("repair_hint")], [4])
+        hint = self.contexts[4].pop("repair_hint")
+        self.assertIn("check E0002", hint)
+        self.assertIn("test E0002", hint)
+        self.assertIn('"source"', hint)
+        self.assertNotIn("invalid", hint)
+        self.assertEqual(self.contexts, standard)
+        self.assertEqual(unchanged_errors(run), {"E0002": 1})
+
+    def test_no_hint_for_denials_or_after_last_turn(self):
+        denied = dict(name="run", arguments={})
+        run = self.trial(dict(source="invalid", tools=[denied, CHECK]),
+                         dict(tools=[denied]), dict(tools=[CHECK]),
+                         repeat_feedback=True, budget=Budget(turns=3))
+        self.assertEqual(run["status"], "turn_limit")
+        self.assertFalse(any("repair_hint" in event for event in run["trace"]))
+        self.assertFalse(any("repair_hint" in context for context in self.contexts))
+
+    def test_no_check_suggestion_after_tool_budget_is_spent(self):
+        run = self.trial(dict(source="invalid", tools=[CHECK]), dict(tools=[CHECK]),
+                         dict(source=SOURCE, submit=True), repeat_feedback=True, budget=Budget(tools=2))
+        self.assertEqual(run["status"], "verified")
+        self.assertNotIn("repair_hint", self.contexts[-1])
+        self.assertEqual(unchanged_errors(run), {"E0002": 1})
 
     def test_repair_and_aggregation(self):
         repaired = self.trial(
@@ -156,6 +195,7 @@ class AgentTest(unittest.TestCase):
         other = dict(report, models=dict(c=group))
         self.assertEqual(inspect_reports([report, other])["a"]["summary"]["verified"], 36)
         for change in (dict(simulated=True), dict(max_tokens=8192), dict(guide_sha256="different"),
+                       dict(repeat_feedback=True),
                        dict(repeats=1), dict(models={}), dict(models=dict(a=group))):
             with self.assertRaises(ValueError):
                 inspect_reports([report, dict(other, **change)])

@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--max-turns", type=positive, default=Budget.turns)
     parser.add_argument("--max-tools", type=positive, default=Budget.tools)
     parser.add_argument("--max-output-tokens", type=positive)
+    parser.add_argument("--repeat-feedback", action="store_true",
+                        help="show a repair hint after a diagnostic repeats without a source edit")
     parser.add_argument("--seconds", type=positive, default=Budget.seconds)
     parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
     parser.add_argument("--out-json", type=Path, required=True)
@@ -119,7 +121,7 @@ def main():
     guide, digest = capture_guide(args.dana_bin)
     tasks = [t for t in TASKS if not args.task or t.task_id in args.task]
     report = dict(protocol=PROTOCOL, simulated=args.simulate, guide_sha256=digest,
-                  budget=asdict(budget), repeats=args.repeats, models={})
+                  budget=asdict(budget), repeats=args.repeats, repeat_feedback=args.repeat_feedback, models={})
     if args.max_output_tokens is not None:
         report["max_tokens"] = args.max_output_tokens
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +135,8 @@ def main():
                     agent = simulate(task) if args.simulate else partial(
                         adapter_turn, args.adapter.resolve(), model, max_tokens=args.max_output_tokens
                     )
-                    result = evaluate(args.dana_bin, task, guide, agent, budget)
+                    result = evaluate(args.dana_bin, task, guide, agent, budget,
+                                      repeat_feedback=args.repeat_feedback)
                     runs.append(dict(repeat=repeat, **result))
                     totals = summary(runs, budget.turns)
                     report["models"][model] = dict(summary=totals, sessions=runs)

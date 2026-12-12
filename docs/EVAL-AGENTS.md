@@ -2,7 +2,7 @@
 
 The primary measure is **verified submissions by turn budget, out of all sessions**. A short run that ends with the wrong result is a failure. Compare time, edits and cost alongside completion. First-draft correctness is useful for diagnosing onboarding friction and has no pass threshold.
 
-The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations.
+The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations. The [feedback trials](AGENT-FEEDBACK.md) examine two ways to help a stalled agent.
 
 ## Run the offline rehearsal
 
@@ -37,6 +37,8 @@ python3 -B eval/agent_baseline.py build/agent-baseline.json
 For separate providers, run the same command once per model with its own configuration and output file. Preselect the models, versions, provider settings, budget and task set. Record the checkout commit and build with the report. A complete baseline contains 108 sessions, 36 per model. Each starts with a fresh conversation and workspace. The public regression tasks can be familiar to models and are unsuitable for held-out claims.
 
 `--max-output-tokens` requests a per-response `max_tokens` limit from the adapter. Omit it to keep the provider default. Confirm support before a trial. This setting alone cannot cap total spend. Count input tokens, reasoning and repeated calls in the cost budget.
+
+Use `--repeat-feedback` only for an experimental run. When an allowed tool repeats a Dana diagnostic code on unchanged source, the runner can add one `repair_hint` to the next turn showing how to replace the file and check it. It needs a draft and remaining turn and tool budgets. An edit clears the history. The report records the setting and marks turns that generated a reminder. The baseline checker rejects mixtures of enabled and disabled reports. Older reports default to disabled.
 
 When the chat endpoint reports `finish_reason: length` and returns no usable text, the runner records the response as one turn and ends the session with `output_token_limit`. Keep it in the denominator. A missing provider response remains an infrastructure failure.
 
