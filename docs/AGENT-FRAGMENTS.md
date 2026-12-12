@@ -60,6 +60,6 @@ The third payroll attempt reached the output limit. Two window jobs passed their
 
 The first four jobs ran sequentially. We dispatched the other two repetitions concurrently with the same pacing and budgets. A local worker exited with status 143 during the third repetition. We kept the completed first and second repetitions and restarted all four unfinished sessions with fresh histories. Eight provider responses from the interrupted attempts had no completed session trace and are outside the 12 scored starts.
 
-## Next experiment
+## Full assignment comparison
 
-Compare the combined check instruction with the original on complete jobs from the first turn. Alternate the order and use independent starts with the same budgets. Include every start, even if no diagnostic repeats. Track submissions by turn, total tool calls, time, token use and wrong outputs. Keep the fragment action separate so the experiment changes one thing.
+The [follow-up study](AGENT-CHECKS.md) tested explicit guidance from the first turn with fresh starts, alternating order and whole-file replacement. It included all starts, even when no diagnostic repeated.

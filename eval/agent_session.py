@@ -22,6 +22,9 @@ Return one JSON object per turn. No Markdown. Example actions:
 Supply source when changing the file. Tools act on the updated file. You can call several
 in one turn. Submit with the current or a new source and no tools when finished.
 Only these tools are available. There is no live data. Submit within the stated budget."""
+BATCH_INSTRUCTIONS = """When writing or revising job.dana, run check and test together in the same turn.
+If both pass and the job meets the request, submit on the next turn.
+Do not repeat a successful check on unchanged code."""
 EDIT_OPTION = """You can also change job.dana by replacing a single fragment instead of supplying source.
 Use edit with the exact old text (must occur exactly once) and replacement text, for example:
 {"edit":{"old":"wrong fragment","new":"correct fragment"},"tools":[{"name":"check","arguments":{"file":"job.dana"}}]}
@@ -197,7 +200,7 @@ def prepare(root, task):
 
 
 def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
-             pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None):
+             pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None, batch_guidance=False):
     deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
     job = prepare(root, task)
     tools = mcp(binary, root, deadline)
@@ -205,7 +208,8 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
         raise Stop("tool_unavailable")
     context = dict(task=task.task_id, request=task.prompt, policy=task.policy,
                    lock=task.lock, tools=tools, guide=guide)
-    messages = [message("system", INSTRUCTIONS)]
+    instructions = INSTRUCTIONS + ("\n" + BATCH_INSTRUCTIONS if batch_guidance else "")
+    messages = [message("system", instructions)]
     tools_left = budget.tools
     if repair_prompt:
         allow_edit = True
@@ -239,6 +243,10 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
             event["model_ms"] = elapsed(before)
             if not isinstance(reply, dict) or not isinstance(reply.get("text"), str):
                 raise Stop("adapter_unavailable")
+            if "queue_ms" in reply:
+                if type(reply["queue_ms"]) is not int or not 0 <= reply["queue_ms"] <= event["model_ms"]:
+                    raise Stop("adapter_unavailable")
+                event["queue_ms"] = reply["queue_ms"]
             for key in ("input_tokens", "output_tokens", "cost_microusd"):
                 value = reply.get(key)
                 if value is not None and (type(value) is not int or value < 0):
@@ -337,11 +345,11 @@ def run_session(binary, task, guide, agent, budget, trace, drafts, **options):
     return status, elapsed(start)
 
 
-def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False):
+def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False, batch_guidance=False):
     binary = Path(binary).resolve()
     trace, drafts = [], []
     status, author_ms = run_session(binary, task, guide, agent, budget, trace, drafts,
-                                    repeat_feedback=repeat_feedback)
+                                    repeat_feedback=repeat_feedback, batch_guidance=batch_guidance)
     return score(binary, task, status, author_ms, trace, drafts)
 
 
@@ -354,6 +362,8 @@ def score(binary, task, status, author_ms, trace, drafts):
                 grade = grade_source(binary, task, source)
                 diagnostic = re.match(r"(?:check|test): error\[(E\d+)\]", grade.note)
                 grades[source] = dict(result=classify(grade), diagnostic=diagnostic[1] if diagnostic else None)
+                if grade.plan_failures:
+                    grades[source]["plan_failures"] = list(grade.plan_failures)
             except (OSError, ValueError, subprocess.SubprocessError):
                 grades[source] = dict(result="grader_unavailable", diagnostic=None)
         revisions.append(dict(turn=turn, **grades[source]))

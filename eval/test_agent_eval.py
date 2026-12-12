@@ -7,9 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import agent_checks
+import agent_fragments
 from agent_baseline import inspect_reports, unchanged_errors
 from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
-import agent_fragments
 from agent_recovery import compare, parser_change, summarize
 from agent_session import EDIT_OPTION, MAX_SOURCE, TOOLS, parse_action, replace_fragment
 from chat_adapter import complete
@@ -469,7 +470,104 @@ class AgentTest(unittest.TestCase):
                          dict(source=missing_sink, tools=[CHECK]),
                          dict(source=SOURCE, submit=True))
         self.assertEqual([r["result"] for r in run["revisions"]], ["test", "plan", "verified"])
+        self.assertEqual(run["revisions"][1]["plan_failures"],
+                         ["requirement_6", "requirement_7", "missing_stdout", "missing_sink"])
+        self.assertNotIn("plan_failures", json.dumps(self.contexts))
         self.assertEqual(run["trace"][0]["calls"][0]["error"], "E0301")
+
+    def test_extra_output_has_a_fixed_reason_and_no_source_text(self):
+        task = TASKS[3]
+        extra = 'sink extra_output = stdout from sales.bad |> select(.line, .column, .error_kind)\n'
+        program = task.reference_solution.replace('test "', extra + 'test "')
+        run = evaluate(BINARY, task, self.guide,
+                       lambda *_: dict(text=json.dumps(dict(source=program, submit=True))), Budget())
+        self.assertEqual(run["status"], "plan")
+        self.assertEqual(run["revisions"][0]["plan_failures"], ["extra_sink"])
+        self.assertNotIn("extra_output", json.dumps(run))
+        self.assertEqual(agent_checks.metrics([run])["plan_failures"], {"extra_sink": 1})
+
+    def test_combined_advice_changes_only_the_system_message(self):
+        histories = []
+        for enabled in (False, True):
+            actions = iter([dict(source=SOURCE, tools=[CHECK, TEST]), dict(submit=True)])
+
+            def agent(messages, timeout):
+                histories.append(messages.copy())
+                return dict(text=json.dumps(next(actions)), queue_ms=0, input_tokens=40, output_tokens=5)
+
+            run = evaluate(BINARY, TASK, self.guide, agent, Budget(), batch_guidance=enabled)
+            totals = agent_checks.metrics([run])
+            self.assertEqual(totals["verified_by_turn"]["2"], 1)
+            self.assertEqual(totals["verified_with_both_checks"], 1)
+            self.assertEqual(totals["author_ms_without_queue"], run["author_ms"])
+            self.assertEqual(totals["writes_checked_together"], 1)
+            self.assertEqual((totals["turns"], totals["tools"], totals["queue_ms"]), (2, 2, 0))
+            self.assertEqual((totals["input_tokens"], totals["output_tokens"]), (80, 10))
+        self.assertEqual(histories[0][0]["content"], agent_checks.INSTRUCTIONS)
+        self.assertEqual(histories[2][0]["content"], agent_checks.INSTRUCTIONS + "\n" + agent_checks.BATCH_INSTRUCTIONS)
+        self.assertEqual(histories[1][1:], histories[3][1:])
+        self.assertNotIn(EDIT_OPTION, histories[2][0]["content"])
+        for bad_queue in (-1, True, 10 ** 9):
+            run = evaluate(BINARY, TASK, self.guide, lambda *_: dict(text="{}", queue_ms=bad_queue), Budget())
+            self.assertEqual(run["status"], "adapter_unavailable")
+
+    def test_final_check_counts_do_not_transfer_across_revisions(self):
+        changed = self.trial(dict(source=SOURCE, tools=[CHECK, TEST]), dict(source=SOURCE + "\n", submit=True))
+        separate = self.trial(dict(source=SOURCE, tools=[CHECK]), dict(tools=[TEST]), dict(submit=True))
+        totals = agent_checks.metrics([changed, separate])
+        self.assertEqual(totals["verified"], 2)
+        self.assertEqual(totals["writes_checked_together"], 1)
+        self.assertEqual(totals["verified_with_both_checks"], 1)
+        self.assertFalse(agent_checks.checked_final_draft(changed))
+        self.assertTrue(agent_checks.checked_final_draft(separate))
+        self.assertIsNone(totals["author_ms_without_queue"])
+
+    def test_output_limit_keeps_both_starts_in_the_comparison(self):
+        failed = evaluate(BINARY, TASK, self.guide,
+                          lambda *_: dict(text="", finish_reason="length", output_tokens=4096), Budget())
+        passed = self.trial(dict(source=SOURCE, submit=True))
+        for enabled in (False, True):
+            totals = agent_checks.summarize([dict(failed, batch_guidance=enabled),
+                                             dict(passed, batch_guidance=not enabled)])
+            winner, loser = ("original", "combined") if enabled else ("combined", "original")
+            self.assertEqual(totals["verified_pairs"], {winner: 1})
+            self.assertEqual(totals[loser]["sessions"], 1)
+            self.assertEqual(totals[loser]["verified_by_turn"]["20"], 0)
+            self.assertEqual(totals[loser]["output_tokens"], 4096)
+            self.assertEqual(totals[winner]["verified_with_both_checks"], 0)
+
+    def test_combined_comparison_balances_order_and_checks_pair_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "comparison.json"
+            command = [sys.executable, "-B", "eval/agent_checks.py", "--simulate",
+                       "--task", "T01", "--repeats", "2", "--out-json", path]
+            subprocess.run(command, capture_output=True, check=True)
+            report = json.loads(path.read_text())
+            agent_checks.verify_report(report)
+            self.assertTrue(report["simulated"])
+            model = report["models"][0]
+            runs = model["sessions"]
+            self.assertEqual([r["batch_guidance"] for r in runs], [True, False, False, True])
+            self.assertEqual(agent_checks.conditions(1, 0, 1), agent_checks.conditions(0, 1, 1))
+            self.assertEqual(model["summary"]["verified_pairs"], {"both": 2})
+            self.assertIsNone(model["summary"]["original"]["queue_ms"])
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertEqual(json.loads(path.read_text()), report)
+            model["summary"]["original"]["turns"] += 1
+            with self.assertRaisesRegex(ValueError, "summary"):
+                agent_checks.verify_report(report)
+            model["summary"]["original"]["turns"] -= 1
+            runs[0]["trace"][-1]["revision"] -= 1
+            with self.assertRaisesRegex(ValueError, "revision"):
+                agent_checks.verify_report(report)
+            runs[0]["trace"][-1]["revision"] += 1
+            runs[0]["status"] = "adapter_unavailable"
+            self.assertEqual(agent_checks.summarize(runs)["complete_pairs"], 1)
+            with self.assertRaisesRegex(ValueError, "Unavailable"):
+                agent_checks.verify_report(report)
+            runs.pop()
+            with self.assertRaisesRegex(ValueError, "misordered"):
+                agent_checks.verify_report(report)
 
     def test_denials_and_limits(self):
         attempt = dict(name="run", arguments={"file": "job.dana"})

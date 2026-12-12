@@ -15,24 +15,28 @@ def unchanged_errors(run):
     return repeated
 
 
+def validate_run(model, run, limit):
+    turns = run["turns"]
+    if (not 0 <= turns <= limit
+            or [e["turn"] for e in run["trace"]] != list(range(1, turns + 1))):
+        raise ValueError(f"{model} has an inconsistent turn count")
+    revisions = run["revisions"]
+    if [e["turn"] for e in run["trace"] if e["changed"]] != [d["turn"] for d in revisions]:
+        raise ValueError(f"{model} has inconsistent draft turns")
+    first = next((d["turn"] for d in revisions if d["result"] == "verified"), None)
+    if first != run["first_verified_turn"]:
+        raise ValueError(f"{model} has an inconsistent first verified turn")
+    if run["status"] == "verified" and (not revisions or revisions[-1]["result"] != "verified"):
+        raise ValueError(f"{model} lacks a verified final draft")
+
+
 def inspect_model(model, data, limit):
     runs = data["sessions"]
     expected = Counter((task.task_id, repeat) for task in TASKS for repeat in (1, 2, 3))
     if Counter((r["task"], r["repeat"]) for r in runs) != expected:
         raise ValueError(f"{model} needs exactly three independent sessions per task")
     for run in runs:
-        turns = run["turns"]
-        if (not 0 <= turns <= limit
-                or [e["turn"] for e in run["trace"]] != list(range(1, turns + 1))):
-            raise ValueError(f"{model} has an inconsistent turn count")
-        revisions = run["revisions"]
-        if [e["turn"] for e in run["trace"] if e["changed"]] != [d["turn"] for d in revisions]:
-            raise ValueError(f"{model} has inconsistent draft turns")
-        first = next((d["turn"] for d in revisions if d["result"] == "verified"), None)
-        if first != run["first_verified_turn"]:
-            raise ValueError(f"{model} has an inconsistent first verified turn")
-        if run["status"] == "verified" and (not revisions or revisions[-1]["result"] != "verified"):
-            raise ValueError(f"{model} lacks a verified final draft")
+        validate_run(model, run, limit)
     totals = summary(runs, limit)
     if totals != data["summary"]:
         raise ValueError(f"{model} summary disagrees with its session traces")

@@ -24,3 +24,4 @@ class GradeResult:
     passed: bool
     note: str
     outputs_ok: bool | None = None
+    plan_failures: Tuple[str, ...] = ()

@@ -105,6 +105,22 @@ Read `agent-fragments-v1` as follows.
 - A higher submission count with fewer checks may indicate a tradeoff. Inspect the tool trace, independent outputs and any unsubmitted working drafts. A clean initial check can hide a business-rule error. The runner never feeds independent grades back to the model.
 - The runner stops on infrastructure failure and retains earlier traces. Check case coverage and recompute summaries with `agent_fragments.verify_report` before drawing conclusions. See the [isolated repair study](AGENT-FRAGMENTS.md) for evidence and limitations.
 
+## Compare combined checks on full assignments
+
+The [comparison runner](../eval/agent_checks.py) starts every job from an empty workspace. The original instructions already show a write with both `check` and `test`. The experimental instructions explicitly ask for both on every write, submission on the next turn if the results and job are satisfactory, and no repeated successful check on unchanged code. Both versions keep full history and whole-file replacement. Neither offers fragment edits or sends extra reminders.
+
+```sh
+python3 -B eval/agent_checks.py --simulate --out-json build/checks-rehearsal.json
+python3 -B eval/agent_checks.py --adapter eval/chat_adapter.py \
+  --model "$MODEL_A" --model "$MODEL_B" --repeats 3 --out-json build/checks.json
+```
+
+The default tasks are T01–T04. Repeat `--task` to select others. Each model, task and repetition has two independent starts. The first condition alternates across tasks, repetitions and models. Each start has 20 turns, 40 calls and 600 seconds, with 4,096 output tokens requested per response. The runner saves progress to a fresh file and stops on infrastructure failure. Only complete pairs with available infrastructure enter the summaries. Model failures, including output limits, stay in the denominator.
+
+In `agent-checks-v1`, compare `verified_by_turn` out of all starts per condition. The extra turn-two cutoff captures a write with both tools followed by submission. Compare total turns and calls alongside `writes_checked_together` (both tools requested on a draft turn, even if they failed) and `verified_with_both_checks` (both tools passed on the final revision, possibly on separate turns). The independent grader still decides correctness. See the [full assignment study](AGENT-CHECKS.md) for the evidence and offline verification command.
+
+A revision's `plan_failures` lists fixed reasons from the independent grader. These can be `explain_failed`, `missing_stdout`, `extra_sink`, `missing_sink` or `requirement_N`, where N indexes that task's `required_explain_substrings` starting at one. One revision can miss multiple requirements. The summary counts reasons only for submissions rejected at the plan stage. Inspect reasons by task before interpreting the numbered labels.
+
 ## Read a report
 
 The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.
@@ -124,4 +140,4 @@ The [session loop](../eval/agent_session.py) supplies the guide and the seven re
 
 Only after the conversation ends does the [independent grader](EVAL-PHASE5.md) check each distinct draft. Its findings never go back to the agent. The final submitted source must pass checking, formatting, offline tests, plan requirements and synthetic output comparison. Results are limited to the fixtures and plan constraints. They cannot establish general semantic equivalence.
 
-A custom adapter is trusted host code. Pass its executable path with `--adapter`. Python files run under the current interpreter with `-I`. The adapter gets one JSON object on stdin with `model` and the full `messages` array. Return one JSON object with a `text` string and optional nonnegative integers `input_tokens`, `output_tokens` and `cost_microusd` (millionths of a US dollar). Make exactly one model request per invocation. Disable independent tool use, retries and persistent memory. The driver owns the interaction loop. Each invocation starts in a temporary directory with only PATH and the two optional evaluation variables forwarded. This is not an OS sandbox. Never give the model shell access, real metadata, private data or access to the repository.
+A custom adapter is trusted host code. Pass its executable path with `--adapter`. Python files run under the current interpreter with `-I`. The adapter gets one JSON object on stdin with `model` and the full `messages` array. Return one JSON object with a `text` string and optional nonnegative integers `input_tokens`, `output_tokens` and `cost_microusd` (millionths of a US dollar). An adapter that paces requests may report its local wait as integer `queue_ms` between zero and the measured invocation time. The wait counts against the deadline. The comparison reports `author_ms_without_queue` only when all turns report the wait and no session times out. Make exactly one model request per invocation. Disable independent tool use, retries and persistent memory. The driver owns the interaction loop. Each invocation starts in a temporary directory with only PATH and the two optional evaluation variables forwarded. This is not an OS sandbox. Never give the model shell access, real metadata, private data or access to the repository.

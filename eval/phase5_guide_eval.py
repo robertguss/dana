@@ -129,6 +129,7 @@ def grade_source(
 
         ir_ok = False
         ir_note = ""
+        plan_failures = []
         try:
             exp = run_dana(
                 [str(resolved_bin), "explain", str(src_path), "--policy", str(pol_path), "--lock", str(lock_path)],
@@ -136,17 +137,24 @@ def grade_source(
                 timeout_s,
             )
             if exp.returncode != 0:
+                plan_failures.append("explain_failed")
                 detail = (exp.stderr or exp.stdout).strip().replace("\n", " ")[:140]
                 ir_note = "explain: " + (detail if detail else f"exit={exp.returncode}")
             else:
-                missing = [sub for sub in task.required_explain_substrings if sub not in exp.stdout]
+                missing = []
+                for index, sub in enumerate(task.required_explain_substrings, 1):
+                    if sub not in exp.stdout:
+                        missing.append(sub)
+                        plan_failures.append(f"requirement_{index}")
                 stdout_count = count_stdout_sinks(exp.stdout)
                 if stdout_count < task.min_stdout_sinks:
+                    plan_failures.append("missing_stdout")
                     missing.append(f"stdout_sinks>={task.min_stdout_sinks} (got {stdout_count})")
                 sinks = re.findall(r"^  k\d+ \w+: ", exp.stdout.partition("\nsinks:\n")[2], re.M)
                 fixture = FIXTURES[task.task_id]
                 expected = len(fixture.stdout) + bool(fixture.report) + (task.task_id == "T05")
                 if len(sinks) != expected:
+                    plan_failures.append("extra_sink" if len(sinks) > expected else "missing_sink")
                     missing.append(f"exactly {expected} sinks (got {len(sinks)})")
                 ir_ok = len(missing) == 0
                 if not ir_ok:
@@ -179,6 +187,7 @@ def grade_source(
             test_ok=test_ok,
             ir_ok=ir_ok,
             outputs_ok=outputs_ok,
+            plan_failures=tuple(plan_failures),
             passed=outputs_ok is True,
             note="; ".join(notes) if notes else "all gates passed",
         )
