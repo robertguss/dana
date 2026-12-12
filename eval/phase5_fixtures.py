@@ -138,4 +138,62 @@ FIXTURES = {
             dict(ssn="[REDACTED]", age=40, code="Z9", age_band=40, clean_code="Z9"),
         ),
     ),
+    "T13": Fixture(
+        {"stock.csv": "sku,target,ready,incoming\nC,8,3,2\nB,6,1,\nD,4,3,1\nA,9,4,2\nE,2,4,\n"},
+        stdout=("sku,shortage\nB,5\nA,3\nC,3\n",),
+    ),
+    "T14": Fixture(
+        {"meters.csv": "station,revision,reading\nZ,4,8.50\nB,1,2.00\nZ,4,9.75\nB,3,\nZ,2,0.50\n"},
+        stdout=("station,revision,reading\nB,3,\nZ,4,8.5\n",),
+    ),
+    "T15": Fixture(
+        {"charges.csv": "account,bill,amount\n9,7,2.00\n4,7,3.50\n4,6,1.25\n9,2,5.00\n",
+         "settled.csv": "account,bill\n9,7\n9,7\n4,3\n"},
+        report="due.parquet",
+        parquet=(("account", "due"), (4, Decimal("4.75")), (9, Decimal("5.00"))),
+    ),
+    "T16": Fixture(
+        {"samples.csv": "site,low,high\nY,,20\nA,2,\nY,3,18\n"},
+        stdout=("site,metric,value\nY,low,\nY,high,20\nA,low,2\nA,high,\nY,low,3\nY,high,18\n",),
+    ),
+    "T17": Fixture(
+        {"checks.csv": "unit,day,score\n2,2024-04-05,7\n1,2024-04-01,2\n2,2024-04-03,9\n2,2024-04-05,3\n"},
+        stdout=("unit,day,score,previous\n2,2024-04-05,7,2024-04-03\n1,2024-04-01,2,\n"
+                "2,2024-04-03,9,\n2,2024-04-05,3,2024-04-05\n",),
+    ),
+    "T18": Fixture(
+        {"orders.csv": "item,qty\n6,2\n4,3\n6,7\n8,1\n", "packs.csv": "item,size\n8,3\n6,5\n"},
+        stdout=("item,qty,units\n6,2,10\n4,3,3\n6,7,35\n8,1,3\n",),
+    ),
+    "T19": Fixture(
+        {"shipments.csv": "parcel,due,delivered\n8,2024-02-28,2024-03-01\n2,2024-05-01,\n"
+                          "4,2024-04-30,2024-05-01\n3,2024-05-01,2024-04-30\n1,2024-05-01,2024-05-01\n"},
+        stdout=("parcel,days_late\n8,2\n4,1\n",),
+    ),
+    "T20": Fixture(
+        {"requests.csv": "applicant,points,bonus\n6,10,\n8,9,1\n2,9,1\n4,7,4\n1,4,\n"},
+        report="top.jsonl",
+        records=(dict(applicant=4, total=11), dict(applicant=2, total=10), dict(applicant=6, total=10)),
+    ),
+    "T21": Fixture(
+        {"yield.csv": "lot,units,waste\nB,0,0\nA,-3,2\nZ,8,2\nD,three,1\nB,7,1\n"},
+        stdout=("lot,usable\nB,0\nZ,6\nB,6\n", "line,column,error_kind\n2,units,constraint\n4,units,decode\n"),
+    ),
+    "T22": Fixture(
+        {"active.csv": "course\n8\n4\n8\n"},
+        report="best.parquet",
+        parquet=(("student", "attempt_count", "best"), (1, 3, 85), (3, 1, 60)),
+        setup="""
+            CREATE TABLE attempts(student bigint NOT NULL, course bigint NOT NULL, score bigint NOT NULL);
+            INSERT INTO attempts VALUES (3,8,60),(1,4,85),(1,8,50),(2,9,99),(1,4,79);
+        """,
+    ),
+    "T23": Fixture(
+        {"tickets.csv": "team,minutes,agent\nY,10,3\nA,,2\nY,11,3\nB,5,3\nY,99,1\nB,2,1\n"},
+        stdout=("team,staff,typical,total\nY,2,11.0,3\nA,1,,1\nB,2,3.5,2\n",),
+    ),
+    "T24": Fixture(
+        {"parts.csv": "batch,code,qty\n8,BB:0,2\n3,AC:09,9\n1,BC,5\n3,D:12:L,1\n4,R:-2,6\n5,X:3,4\n"},
+        stdout=("batch,part,qty\n8,0,2\n3,12,1\n5,3,4\n",),
+    ),
 }
